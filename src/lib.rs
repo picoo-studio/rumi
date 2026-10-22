@@ -3,6 +3,7 @@ mod copilot;
 mod hub;
 mod intent;
 mod protocol;
+mod theme;
 mod tui;
 mod wire;
 

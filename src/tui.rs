@@ -28,17 +28,9 @@ use crate::cli::ensure_hub;
 use crate::copilot::{self, Ev, Opts};
 use crate::intent::{self, Act};
 use crate::protocol::{hhmm, valid_name, ClientMsg, Hist, Phase, Scope, ServerMsg, RUMI, STOPPED};
+use crate::theme::{self, Palette};
 use crate::wire::{read_msg, write_msg};
 
-const ACCENT: Color = Color::Rgb(208, 208, 208);
-const YOU: Color = Color::Rgb(188, 188, 188);
-const PEER: Color = Color::Rgb(138, 138, 138);
-const SELF_CORNER: Color = Color::Rgb(238, 238, 238);
-const DIM: Color = Color::Rgb(98, 98, 98);
-const GOLD: Color = Color::Rgb(168, 168, 168);
-const MIST: Color = Color::Rgb(118, 118, 118);
-const ERR: Color = Color::Rgb(148, 148, 148);
-const ONLINE: Color = Color::Rgb(158, 158, 158);
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const PROMPT: &str = "❯ ";
 const RECONNECT_MAX: u32 = 6;
@@ -157,6 +149,7 @@ struct UiState {
     pub want_restart: bool,
     pub want_update: bool,
     pub want_reconnect: bool,
+    pub palette: Palette,
 }
 
 pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
@@ -204,6 +197,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         want_restart: false,
         want_update: false,
         want_reconnect: false,
+        palette: theme::load(),
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
     let mut recon_fails: u32 = 0;
@@ -1885,8 +1879,13 @@ fn draw_login(frame: &mut Frame, ui: &UiState) {
     } else {
         ui.login_cursor
     };
-    let mut input = vec![Span::styled("❯ ", Style::default().fg(ACCENT))];
-    input.extend(cursor_spans(shown, at, cols.saturating_sub(4).max(8)));
+    let mut input = vec![Span::styled("❯ ", Style::default().fg(ui.palette.accent))];
+    input.extend(cursor_spans(
+        &ui.palette,
+        shown,
+        at,
+        cols.saturating_sub(4).max(8),
+    ));
     let input_w: usize = input
         .iter()
         .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
@@ -1901,7 +1900,7 @@ fn draw_login(frame: &mut Frame, ui: &UiState) {
         align_center(
             vec![Span::styled(
                 "rumi",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(ui.palette.accent).add_modifier(Modifier::BOLD),
             )],
             cols,
         ),
@@ -1910,23 +1909,24 @@ fn draw_login(frame: &mut Frame, ui: &UiState) {
         Line::from(""),
         align_at(
             login_choice(
+                &ui.palette,
                 ui.pick == LoginPick::Host,
                 &format!("本机  {}", ui.host_name),
             ),
             input_pad,
         ),
         align_at(
-            login_choice(ui.pick == LoginPick::Custom, "自己取名"),
+            login_choice(&ui.palette, ui.pick == LoginPick::Custom, "自己取名"),
             input_pad,
         ),
         Line::from(""),
-        align_center(vec![Span::styled(hint, Style::default().fg(DIM))], cols),
+        align_center(vec![Span::styled(hint, Style::default().fg(ui.palette.dim))], cols),
     ];
     if !ui.toast.is_empty() {
         lines.push(align_center(
             vec![Span::styled(
                 fit(&ui.toast, cols.saturating_sub(2)),
-                Style::default().fg(ERR),
+                Style::default().fg(ui.palette.err),
             )],
             cols,
         ));
@@ -1945,15 +1945,15 @@ fn draw_login(frame: &mut Frame, ui: &UiState) {
     frame.render_widget(Paragraph::new(lines), rect);
 }
 
-fn login_choice(on: bool, label: &str) -> Vec<Span<'static>> {
+fn login_choice(palette: &Palette, on: bool, label: &str) -> Vec<Span<'static>> {
     vec![
         Span::styled(
             if on { "● " } else { "○ " },
-            Style::default().fg(if on { ONLINE } else { DIM }),
+            Style::default().fg(if on { palette.online } else { palette.dim }),
         ),
         Span::styled(
             label.to_string(),
-            Style::default().fg(if on { ACCENT } else { DIM }),
+            Style::default().fg(if on { palette.accent } else { palette.dim }),
         ),
     ]
 }
@@ -2020,7 +2020,7 @@ fn save_name(name: &str) {
 
 fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     let cols = width as usize;
-    let rule = Line::from(Span::styled("─".repeat(cols), Style::default().fg(DIM)));
+    let rule = Line::from(Span::styled("─".repeat(cols), Style::default().fg(ui.palette.dim)));
     let mut lines = vec![online_status(ui, cols)];
     lines.extend(comp_lines(ui, width));
     lines.push(rule.clone());
@@ -2035,12 +2035,12 @@ const INPUT_MAX_ROWS: usize = 6;
 fn input_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
     let prompt_w = UnicodeWidthStr::width(PROMPT).max(1);
     let room = cols.saturating_sub(prompt_w).max(1);
-    let cursor_style = Style::default().bg(ACCENT).fg(Color::Black);
+    let cursor_style = Style::default().bg(ui.palette.accent).fg(ui.palette.ink);
     if ui.input.is_empty() {
         return vec![Line::from(vec![
-            Span::styled(PROMPT, Style::default().fg(ACCENT)),
+            Span::styled(PROMPT, Style::default().fg(ui.palette.accent)),
             Span::styled(" ", cursor_style),
-            Span::styled("说点什么", Style::default().fg(DIM)),
+            Span::styled("说点什么", Style::default().fg(ui.palette.dim)),
         ])];
     }
     let chars: Vec<char> = ui.input.chars().collect();
@@ -2106,7 +2106,7 @@ fn input_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
             }
             rows.last_mut()
                 .unwrap()
-                .push(Span::styled(ch.to_string(), Style::default().fg(DIM)));
+                .push(Span::styled(ch.to_string(), Style::default().fg(ui.palette.dim)));
             used += w;
         }
     }
@@ -2129,13 +2129,13 @@ fn input_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
         .map(|(i, row)| {
             let mut spans = Vec::new();
             if i == 0 {
-                spans.push(Span::styled(PROMPT, Style::default().fg(ACCENT)));
+                spans.push(Span::styled(PROMPT, Style::default().fg(ui.palette.accent)));
             } else if i == start && start > 0 {
                 let mark = "↑";
                 let gap = prompt_w.saturating_sub(UnicodeWidthStr::width(mark));
                 spans.push(Span::styled(
                     format!("{mark}{}", " ".repeat(gap)),
-                    Style::default().fg(DIM),
+                    Style::default().fg(ui.palette.dim),
                 ));
             } else {
                 spans.push(Span::raw(" ".repeat(prompt_w)));
@@ -2149,8 +2149,8 @@ fn input_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
 fn online_status(ui: &UiState, cols: usize) -> Line<'static> {
     align_right(
         vec![
-            Span::styled("● ", Style::default().fg(ONLINE)),
-            Span::styled(online_label(ui), Style::default().fg(DIM)),
+            Span::styled("● ", Style::default().fg(ui.palette.online)),
+            Span::styled(online_label(ui), Style::default().fg(ui.palette.dim)),
         ],
         cols,
     )
@@ -2160,7 +2160,7 @@ fn hint_row(ui: &UiState, cols: usize) -> Line<'static> {
     if !ui.toast.is_empty() {
         return Line::from(Span::styled(
             format!(" {}", fit(&ui.toast, cols.saturating_sub(1))),
-            Style::default().fg(GOLD),
+            Style::default().fg(ui.palette.gold),
         ));
     }
     let parts: &[(&str, &str)] = if !hits(ui).is_empty() {
@@ -2175,7 +2175,7 @@ fn hint_row(ui: &UiState, cols: usize) -> Line<'static> {
         let q = format!("排队 {}", ui.queued);
         let w = UnicodeWidthStr::width(q.as_str());
         if used + w + 3 < cols {
-            spans.push(Span::styled(q, Style::default().fg(GOLD)));
+            spans.push(Span::styled(q, Style::default().fg(ui.palette.gold)));
             used += w;
             need_dot = true;
         }
@@ -2187,14 +2187,14 @@ fn hint_row(ui: &UiState, cols: usize) -> Line<'static> {
             break;
         }
         if need_dot {
-            spans.push(Span::styled(" · ", Style::default().fg(DIM)));
+            spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
         }
         spans.push(Span::styled(
             (*key).to_string(),
-            Style::default().fg(ACCENT),
+            Style::default().fg(ui.palette.accent),
         ));
         spans.push(Span::raw(" "));
-        spans.push(Span::styled((*desc).to_string(), Style::default().fg(DIM)));
+        spans.push(Span::styled((*desc).to_string(), Style::default().fg(ui.palette.dim)));
         used += dot + piece;
         need_dot = true;
     }
@@ -2238,7 +2238,7 @@ fn transcript(ui: &UiState, width: u16) -> Vec<Line<'static>> {
             View::Room => "  还没有话。回车发送，@名字 问对方。",
             View::Dm(_) => "  还没有私信。",
         };
-        lines.push(Line::from(Span::styled(empty, Style::default().fg(DIM))));
+        lines.push(Line::from(Span::styled(empty, Style::default().fg(ui.palette.dim))));
     }
     lines
 }
@@ -2256,7 +2256,7 @@ fn push_bubble(
     cap: usize,
     mine: bool,
 ) {
-    let color = speaker_color(&b.from, b.kind, &ui.name);
+    let color = speaker_color(&ui.palette, &b.from, b.kind, &ui.name);
     let own = b.from == ui.name;
     let name = if b.from == RUMI {
         RUMI.to_string()
@@ -2292,7 +2292,7 @@ fn push_bubble(
     } else {
         format!("  {ts}")
     };
-    meta.push(Span::styled(ts, Style::default().fg(DIM)));
+    meta.push(Span::styled(ts, Style::default().fg(ui.palette.dim)));
     let live = b.phase == Phase::Thinking || (b.text.is_empty() && b.phase == Phase::Streaming);
     let body = if live {
         working_line(ui, &b.status)
@@ -2302,9 +2302,9 @@ fn push_bubble(
         b.text.clone()
     };
     let style = if live {
-        Style::default().fg(MIST)
+        Style::default().fg(ui.palette.mist)
     } else if b.phase == Phase::Error {
-        Style::default().fg(ERR)
+        Style::default().fg(ui.palette.err)
     } else {
         Style::default()
     };
@@ -2320,7 +2320,7 @@ fn push_bubble(
     if mine {
         let block = 2 + meta_w.max(body_w);
         let gap = block.saturating_sub(1 + meta_w);
-        let mut head = vec![Span::styled("┌", Style::default().fg(SELF_CORNER))];
+        let mut head = vec![Span::styled("┌", Style::default().fg(ui.palette.self_corner))];
         if gap > 0 {
             head.push(Span::raw(" ".repeat(gap)));
         }
@@ -2349,13 +2349,13 @@ fn push_bubble(
     lines.push(Line::from(""));
 }
 
-fn speaker_color(name: &str, kind: Kind, me: &str) -> Color {
+fn speaker_color(palette: &Palette, name: &str, kind: Kind, me: &str) -> Color {
     if kind == Kind::Copilot || name == "copilot" {
-        ACCENT
+        palette.accent
     } else if !me.is_empty() && name == me {
-        YOU
+        palette.you
     } else {
-        PEER
+        palette.peer
     }
 }
 
@@ -2423,7 +2423,7 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
     }) {
         return Some((
             at + 1 + name.len(),
-            speaker_color(name, Kind::Human, &ui.name),
+            speaker_color(&ui.palette, name, Kind::Human, &ui.name),
         ));
     }
     if !token_start(text, at) {
@@ -2439,7 +2439,7 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
     }
     Some((
         at + 1 + token.len(),
-        speaker_color(token, Kind::Human, &ui.name),
+        speaker_color(&ui.palette, token, Kind::Human, &ui.name),
     ))
 }
 
@@ -2553,32 +2553,27 @@ fn align_right(spans: Vec<Span<'static>>, cols: usize) -> Line<'static> {
     Line::from(out)
 }
 
-fn cursor_spans(text: &str, cursor: usize, max: usize) -> Vec<Span<'static>> {
+fn cursor_spans(palette: &Palette, text: &str, cursor: usize, max: usize) -> Vec<Span<'static>> {
     let chars: Vec<char> = text.chars().collect();
     let cursor = cursor.min(chars.len());
     let (start, end) = window(&chars, cursor, max.max(1));
+    let mark = Style::default().bg(palette.accent).fg(palette.ink);
     let mut spans = Vec::new();
     if start > 0 {
-        spans.push(Span::styled("‹", Style::default().fg(DIM)));
+        spans.push(Span::styled("‹", Style::default().fg(palette.dim)));
     }
     for (i, ch) in chars.iter().enumerate().take(end).skip(start) {
         if i == cursor {
-            spans.push(Span::styled(
-                ch.to_string(),
-                Style::default().bg(ACCENT).fg(Color::Black),
-            ));
+            spans.push(Span::styled(ch.to_string(), mark));
         } else {
             spans.push(Span::raw(ch.to_string()));
         }
     }
     if cursor == chars.len() {
-        spans.push(Span::styled(
-            " ",
-            Style::default().bg(ACCENT).fg(Color::Black),
-        ));
+        spans.push(Span::styled(" ", mark));
     }
     if end < chars.len() {
-        spans.push(Span::styled("›", Style::default().fg(DIM)));
+        spans.push(Span::styled("›", Style::default().fg(palette.dim)));
     }
     spans
 }
@@ -2820,7 +2815,7 @@ fn comp_lines(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         .take(show)
         .map(|(i, h)| {
             let on = i == ui.comp_i;
-            let color = if on { ACCENT } else { DIM };
+            let color = if on { ui.palette.accent } else { ui.palette.dim };
             let mut spans = Vec::new();
             if indent > 0 {
                 spans.push(Span::raw(" ".repeat(indent)));
@@ -3435,6 +3430,7 @@ mod tests {
             want_restart: false,
             want_update: false,
             want_reconnect: false,
+            palette: Palette::vivid(),
         }
     }
 
@@ -4019,12 +4015,13 @@ mod tests {
                 ts: 1_700_000_000_000,
             },
         ];
+        assert_eq!(ui.palette.accent, Color::Rgb(186, 154, 255));
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let own = cell_at(&term, "┌").unwrap();
         let mine = cell_at(&term, "MINE").unwrap();
         assert!(own.1 < mine.1, "own corner should sit above the text");
         assert_eq!(first_glyph(&term, own.1), Some(own.0));
-        assert_eq!(fg_at(&term, own.0, own.1), Some(SELF_CORNER));
+        assert_eq!(fg_at(&term, own.0, own.1), Some(ui.palette.self_corner));
         assert!(own.0 < mine.0);
 
         let name = cell_at(&term, "bob").unwrap();
@@ -4034,14 +4031,14 @@ mod tests {
             fg_at(&term, corner.0, corner.1),
             fg_at(&term, name.0, name.1)
         );
-        assert_eq!(fg_at(&term, corner.0, corner.1), Some(PEER));
+        assert_eq!(fg_at(&term, corner.0, corner.1), Some(ui.palette.peer));
 
         let at_bob = cell_at(&term, "@bob").unwrap();
         let at_me = cell_at(&term, "@alice").unwrap();
         let at_bot = cell_at(&term, "@copilot").unwrap();
-        assert_eq!(fg_at(&term, at_bob.0, at_bob.1), Some(PEER));
-        assert_eq!(fg_at(&term, at_me.0, at_me.1), Some(YOU));
-        assert_eq!(fg_at(&term, at_bot.0, at_bot.1), Some(ACCENT));
+        assert_eq!(fg_at(&term, at_bob.0, at_bob.1), Some(ui.palette.peer));
+        assert_eq!(fg_at(&term, at_me.0, at_me.1), Some(ui.palette.you));
+        assert_eq!(fg_at(&term, at_bot.0, at_bot.1), Some(ui.palette.accent));
         let plain = cell_at(&term, "问").unwrap();
         assert_ne!(
             fg_at(&term, at_bob.0, at_bob.1),
