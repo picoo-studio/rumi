@@ -1,0 +1,1776 @@
+//! 会话事件循环：读帧、改房间、回推，不等人把 Copilot 跑完。
+//! Job：单 runner 同时一个 inflight，其余排队。断线取消该 runner 的 Job。
+//! 客户端重连后重新 Say，等新 Job 再跑。旧 id 的 Prog 无效。
+//! 完成回推：Done / Error / Note 经 Outbox 进房间或私信。
+//! 慢客户端：WouldBlock / TimedOut / Interrupted 有限重试；BrokenPipe / ConnectionReset 才断。
+//! 队列满只丢旧进度和 Note，Sys / Msg / 终态必留，不因此踢人。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Mutex, Notify};
+use tokio::task::JoinHandle;
+
+use crate::protocol::{
+    now_ms, nid, valid_name, ClientMsg, Hist, Line, Phase, Scope, ServerMsg, RUMI, STOPPED,
+};
+use crate::wire::{frame_of, read_msg, write_frame};
+
+const HISTORY: usize = 80;
+const PROG_KEEP: usize = 4;
+const OUT_SOFT: usize = 48;
+const WRITE_TRIES: u32 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Life {
+    Queued,
+    Inflight,
+}
+
+struct Job {
+    id: String,
+    scope: Scope,
+    asker: String,
+    runner: String,
+    to: Option<String>,
+    text: String,
+    answer: String,
+    life: Life,
+    seq: u64,
+    edit: bool,
+    rumi: bool,
+}
+
+struct Inner {
+    token: String,
+    clients: HashMap<String, Outbox>,
+    agents: HashSet<String>,
+    editor: Option<String>,
+    editors: HashSet<String>,
+    room: VecDeque<Hist>,
+    dms: HashMap<String, VecDeque<Hist>>,
+    jobs: HashMap<String, Job>,
+    data: PathBuf,
+    seq: u64,
+}
+
+pub struct Hub {
+    pub addr: SocketAddr,
+    shutdown: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl Hub {
+    pub async fn shutdown(self) {
+        let _ = self.shutdown.send(true);
+        self.task.abort();
+    }
+}
+
+pub async fn start_hub(host: &str, port: u16, token: String, data: PathBuf) -> std::io::Result<Hub> {
+    let listener = TcpListener::bind((host, port)).await?;
+    let addr = listener.local_addr()?;
+    let (room, dms) = load_disk(&data);
+    let editors = load_editors(&data);
+    let inner = Arc::new(Mutex::new(Inner {
+        token,
+        clients: HashMap::new(),
+        agents: HashSet::new(),
+        editor: None,
+        editors,
+        room,
+        dms,
+        jobs: HashMap::new(),
+        data,
+        seq: 1,
+    }));
+    let (shutdown, mut flag) = watch::channel(false);
+    let hub = inner.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = flag.changed() => {
+                    if *flag.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((sock, _)) = accepted else { break };
+                    let hub = hub.clone();
+                    tokio::spawn(handle(sock, hub));
+                }
+            }
+        }
+    });
+    Ok(Hub { addr, shutdown, task })
+}
+
+async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
+    let _ = sock.set_nodelay(true);
+    let (mut read, mut write) = sock.into_split();
+    let out = Outbox::new();
+    let writer = out.clone();
+    let (dead_tx, mut dead_rx) = watch::channel(String::new());
+    tokio::spawn(async move {
+        if let Err(why) = writer.drain(&mut write).await {
+            let _ = dead_tx.send(why);
+        }
+    });
+
+    let mut name: Option<String> = None;
+    let mut drop_why: Option<String> = None;
+    loop {
+        tokio::select! {
+            biased;
+            msg = read_msg::<ClientMsg>(&mut read) => {
+                match msg {
+                    Ok(m) => {
+                        let mut h = hub.lock().await;
+                        if name.is_none() {
+                            match h.join(&out, m) {
+                                Ok(n) => name = Some(n),
+                                Err(message) => {
+                                    let _ = deliver(&out, &ServerMsg::Err { message });
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        let who = name.clone().unwrap_or_default();
+                        name = Some(h.on_client(&who, m));
+                    }
+                    Err(e) => {
+                        if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                            drop_why = Some(e.to_string());
+                        }
+                        break;
+                    }
+                }
+            }
+            changed = dead_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let why = dead_rx.borrow().clone();
+                if !why.is_empty() {
+                    drop_why = Some(why);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(name) = name {
+        hub.lock().await.leave(&name, drop_why.as_deref());
+    }
+    out.close();
+}
+
+#[derive(Clone)]
+struct Outbox {
+    inner: Arc<StdMutex<OutInner>>,
+    wake: Arc<Notify>,
+}
+
+struct OutInner {
+    q: VecDeque<OutItem>,
+    dead: Option<String>,
+    closed: bool,
+}
+
+struct OutItem {
+    frame: Bytes,
+    job: Option<String>,
+    droppable: bool,
+}
+
+impl Outbox {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(StdMutex::new(OutInner {
+                q: VecDeque::new(),
+                dead: None,
+                closed: false,
+            })),
+            wake: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Live Prog coalesces to `PROG_KEEP`. Droppable frames (live Prog, Note) stay under
+    /// `OUT_SOFT` by dropping the oldest. Sys/Msg/Ok/Err/Presence/Job/终态 are not droppable
+    /// and are never a reason to drop the peer.
+    fn push(&self, frame: Bytes, job: Option<String>, droppable: bool) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(why) = &g.dead {
+            return Err(why.clone());
+        }
+        if g.closed {
+            return Err("连接已关".into());
+        }
+        if let Some(id) = &job {
+            g.q.retain(|item| item.job.as_deref() != Some(id.as_str()));
+            let mut extra = g.q.iter().filter(|item| item.job.is_some()).count();
+            while extra >= PROG_KEEP {
+                if let Some(i) = g.q.iter().position(|item| item.job.is_some()) {
+                    g.q.remove(i);
+                    extra -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        g.q.push_back(OutItem {
+            frame,
+            job,
+            droppable,
+        });
+        while g.q.iter().filter(|item| item.droppable).count() > OUT_SOFT {
+            let Some(i) = g.q.iter().position(|item| item.droppable) else {
+                break;
+            };
+            g.q.remove(i);
+        }
+        drop(g);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    fn close(&self) {
+        self.inner.lock().unwrap().closed = true;
+        self.wake.notify_waiters();
+    }
+
+    fn mark_dead(&self, why: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if g.dead.is_none() {
+            g.dead = Some(why.to_string());
+        }
+        g.closed = true;
+        drop(g);
+        self.wake.notify_waiters();
+    }
+
+    async fn next_frame(&self) -> Option<Bytes> {
+        loop {
+            {
+                let mut g = self.inner.lock().unwrap();
+                if let Some(item) = g.q.pop_front() {
+                    return Some(item.frame);
+                }
+                if g.closed || g.dead.is_some() {
+                    return None;
+                }
+            }
+            self.wake.notified().await;
+        }
+    }
+
+    /// Transient write errors are retried. A closed peer (broken pipe / reset) is the only
+    /// write failure that marks the outbox dead.
+    async fn drain(self, write: &mut tokio::net::tcp::OwnedWriteHalf) -> Result<(), String> {
+        while let Some(frame) = self.next_frame().await {
+            let mut tries = 0u32;
+            loop {
+                match write_frame(write, &frame).await {
+                    Ok(()) => break,
+                    Err(e) if write_transient(&e) && tries < WRITE_TRIES => {
+                        tries += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(20 * u64::from(tries)))
+                            .await;
+                    }
+                    Err(e) => {
+                        let why = format!("写出失败 ({e})");
+                        self.mark_dead(&why);
+                        return Err(why);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn write_transient(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
+    )
+}
+
+fn classify(msg: &ServerMsg) -> (Option<String>, bool) {
+    match msg {
+        ServerMsg::Prog { phase: Phase::Note, .. } => (None, true),
+        ServerMsg::Prog { phase, job_id, .. }
+            if matches!(
+                phase,
+                Phase::Thinking | Phase::Streaming | Phase::Replace
+            ) =>
+        {
+            (Some(job_id.clone()), true)
+        }
+        _ => (None, false),
+    }
+}
+
+fn deliver(out: &Outbox, msg: &ServerMsg) -> Option<String> {
+    let frame = frame_of(msg).ok()?;
+    let (job, droppable) = classify(msg);
+    out.push(frame, job, droppable).err()
+}
+
+fn leave_text(data: &Path, name: &str, why: Option<&str>) -> String {
+    match why.map(str::trim).filter(|w| !w.is_empty()) {
+        Some(w) => {
+            let path = crate::log_err(data, &format!("{name} 离开: {w}"));
+            format!("{name} 离开: {w} · {path}")
+        }
+        None => format!("{name} 离开"),
+    }
+}
+
+impl Inner {
+    fn peers(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.clients.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    fn agents(&self) -> Vec<String> {
+        let mut names: Vec<_> = self
+            .agents
+            .iter()
+            .filter(|n| self.clients.contains_key(n.as_str()))
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn presence(&self) -> ServerMsg {
+        ServerMsg::Presence {
+            peers: self.peers(),
+            agents: self.agents(),
+        }
+    }
+
+    fn push_room(&mut self, item: Hist) {
+        self.room.push_back(item);
+        trim(&mut self.room);
+        self.save();
+    }
+
+    fn push_dm(&mut self, a: &str, b: &str, item: Hist) {
+        let key = pair(a, b);
+        let log = self.dms.entry(key).or_default();
+        log.push_back(item);
+        trim(log);
+        self.save();
+    }
+
+    fn fanout(&mut self, msg: &ServerMsg, except: Option<&str>) {
+        let mut dead = Vec::new();
+        for (name, tx) in &self.clients {
+            if except == Some(name.as_str()) {
+                continue;
+            }
+            if let Some(why) = deliver(tx, msg) {
+                dead.push((name.clone(), why));
+            }
+        }
+        for (name, why) in dead {
+            self.drop_peer(&name, Some(&why));
+        }
+    }
+
+    fn send_to(&mut self, name: &str, msg: &ServerMsg) {
+        let Some(tx) = self.clients.get(name).cloned() else {
+            return;
+        };
+        if let Some(why) = deliver(&tx, msg) {
+            self.drop_peer(name, Some(&why));
+        }
+    }
+
+    fn join(&mut self, tx: &Outbox, msg: ClientMsg) -> Result<String, String> {
+        let ClientMsg::Join { name, token, agent, editor } = msg else {
+            return Err("先登录".into());
+        };
+        let name = name.trim().to_string();
+        if name == RUMI {
+            return Err("rumi 是系统角色".into());
+        }
+        if !valid_name(&name) {
+            return Err("名字 1-24，不能有空格或 /".into());
+        }
+        if !self.token.is_empty() && token != self.token {
+            return Err("token 不对".into());
+        }
+        if self.clients.contains_key(&name) {
+            return Err("名字已被占用".into());
+        }
+        self.clients.insert(name.clone(), tx.clone());
+        if agent {
+            self.agents.insert(name.clone());
+        }
+        let mut shadowed = false;
+        if editor {
+            if self.editor.as_ref().is_some_and(|cur| cur != &name) {
+                shadowed = true;
+            } else {
+                self.editor = Some(name.clone());
+                self.editors.insert(name.clone());
+                save_editors(&self.data, &self.editors);
+            }
+        }
+        let mut dm = Vec::new();
+        for (key, log) in &self.dms {
+            let mut parts = key.split('\0');
+            let a = parts.next().unwrap_or("");
+            let b = parts.next().unwrap_or("");
+            if a == name || b == name {
+                dm.extend(log.iter().cloned());
+            }
+        }
+        dm.sort_by_key(|h| hist_ts(h));
+        let _ = deliver(
+            tx,
+            &ServerMsg::Ok {
+                name: name.clone(),
+                peers: self.peers(),
+                agents: self.agents(),
+                room: self.room.iter().cloned().collect(),
+                dm,
+            },
+        );
+        let note = ServerMsg::Sys {
+            text: format!("{name} 进入"),
+            ts: now_ms(),
+        };
+        self.push_room(Hist::Sys {
+            text: format!("{name} 进入"),
+            ts: now_ms(),
+        });
+        self.fanout(&note, Some(&name));
+        self.fanout(&self.presence(), None);
+        if shadowed {
+            self.send_to(&name, &ServerMsg::Err { message: "已有 rumi 工作空间".into() });
+        }
+        Ok(name)
+    }
+
+    fn leave(&mut self, name: &str, why: Option<&str>) {
+        self.drop_peer(name, why);
+    }
+
+    fn drop_peer(&mut self, name: &str, why: Option<&str>) {
+        let present = self.clients.remove(name).is_some();
+        self.agents.remove(name);
+        if self.editor.as_deref() == Some(name) {
+            self.editor = None;
+        }
+        // 断线取消该 runner 的 Job。留着的话，重连后的新 Say 会排在幽灵 inflight 后面，永远不 launch。
+        // 旧 id 的 Prog 会被忽略。客户端必须重新 Say，等新 Job。
+        self.cancel_runner(name);
+        if !present {
+            return;
+        }
+        if present {
+            let text = leave_text(&self.data, name, why);
+            let ts = now_ms();
+            self.push_room(Hist::Sys { text: text.clone(), ts });
+            self.fanout(&ServerMsg::Sys { text, ts }, None);
+            self.fanout(&self.presence(), None);
+        }
+    }
+
+    fn on_client(&mut self, name: &str, msg: ClientMsg) -> String {
+        match msg {
+            ClientMsg::Join { .. } => {}
+            ClientMsg::Rename { name: next } => return self.rename(name, &next),
+            ClientMsg::Grant { name: who, on } => return self.grant(name, &who, on),
+            ClientMsg::Rumi { to, text } => return self.rumi_say(name, &to, &text),
+            ClientMsg::Say { text, ask, runner } => {
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    return name.to_string();
+                }
+                let raw = runner.filter(|r| !r.is_empty());
+                let rumi_edit = ask && raw.as_deref() == Some(RUMI);
+                let runner = if rumi_edit {
+                    name.to_string()
+                } else {
+                    raw.unwrap_or_else(|| name.to_string())
+                };
+                if ask && !rumi_edit && !self.clients.contains_key(&runner) {
+                    self.send_to(name, &ServerMsg::Err { message: format!("{runner} 不在线") });
+                    return name.to_string();
+                }
+                let ts = now_ms();
+                let id = nid();
+                let entry = Hist::Msg {
+                    id: id.clone(),
+                    scope: Scope::Room,
+                    from: name.to_string(),
+                    to: None,
+                    text: text.clone(),
+                    ts,
+                };
+                self.push_room(entry);
+                self.fanout(
+                    &ServerMsg::Msg {
+                        id,
+                        scope: Scope::Room,
+                        from: name.to_string(),
+                        to: None,
+                        text: text.clone(),
+                        ts,
+                    },
+                    None,
+                );
+                if rumi_edit {
+                    self.start_rumi(name, text);
+                } else if ask {
+                    self.assign(&runner, Scope::Room, name, None, text, false, false);
+                }
+            }
+            ClientMsg::Dm { to, text, ask } => {
+                let to = to.trim().to_string();
+                let text = text.trim().to_string();
+                if to.is_empty() || text.is_empty() {
+                    self.send_to(name, &ServerMsg::Err { message: "用法 /dm 名字 内容".into() });
+                    return name.to_string();
+                }
+                if to == name {
+                    self.send_to(name, &ServerMsg::Err { message: "不能私信自己".into() });
+                    return name.to_string();
+                }
+                if !self.clients.contains_key(&to) {
+                    self.send_to(name, &ServerMsg::Err { message: format!("{to} 不在线") });
+                    return name.to_string();
+                }
+                let ts = now_ms();
+                let id = nid();
+                let hist = Hist::Msg {
+                    id: id.clone(),
+                    scope: Scope::Dm,
+                    from: name.to_string(),
+                    to: Some(to.clone()),
+                    text: text.clone(),
+                    ts,
+                };
+                self.push_dm(name, &to, hist);
+                let msg = ServerMsg::Msg {
+                    id,
+                    scope: Scope::Dm,
+                    from: name.to_string(),
+                    to: Some(to.clone()),
+                    text: text.clone(),
+                    ts,
+                };
+                self.send_to(name, &msg);
+                self.send_to(&to, &msg);
+                if ask {
+                    self.assign(&to, Scope::Dm, name, Some(to.clone()), text, false, false);
+                }
+            }
+            ClientMsg::Prog { job_id, scope, asker, to, phase, text } => {
+                let _ = scope;
+                let _ = asker;
+                let _ = to;
+                let Some(job) = self.jobs.get(&job_id) else {
+                    return name.to_string();
+                };
+                if job.runner != name || job.life != Life::Inflight {
+                    return name.to_string();
+                }
+                match phase {
+                    Phase::Note => {
+                        let copied = self.jobs.get(&job_id).map(|job| {
+                            (job.scope, job.asker.clone(), shown_runner(job), job.to.clone())
+                        });
+                        let Some((scope, asker, voice, to)) = copied else {
+                            return name.to_string();
+                        };
+                        let text = text.trim().to_string();
+                        if text.is_empty() {
+                            return name.to_string();
+                        }
+                        self.publish(
+                            scope,
+                            &asker,
+                            &voice,
+                            to.as_deref(),
+                            nid(),
+                            Phase::Note,
+                            text,
+                        );
+                    }
+                    Phase::Thinking | Phase::Streaming | Phase::Replace => {
+                        if let Some(job) = self.jobs.get_mut(&job_id) {
+                            match phase {
+                                Phase::Streaming => job.answer.push_str(&text),
+                                Phase::Replace => job.answer = text.clone(),
+                                _ => {}
+                            }
+                        }
+                        let Some(job) = self.jobs.get(&job_id) else {
+                            return name.to_string();
+                        };
+                        let msg = ServerMsg::Prog {
+                            job_id,
+                            scope: job.scope,
+                            asker: job.asker.clone(),
+                            runner: shown_runner(job),
+                            to: job.to.clone(),
+                            phase,
+                            text,
+                            ts: now_ms(),
+                        };
+                        self.relay_prog(&msg);
+                    }
+                    Phase::Done | Phase::Error => {
+                        let Some(stored) = self.jobs.remove(&job_id) else {
+                            return name.to_string();
+                        };
+                        let runner = stored.runner.clone();
+                        let stop = phase == Phase::Error && text == STOPPED;
+                        let text = if phase == Phase::Done && text.is_empty() {
+                            stored.answer.clone()
+                        } else {
+                            text
+                        };
+                        self.emit_terminal(&stored, phase, text);
+                        if stop {
+                            self.drop_queued(&runner);
+                        }
+                        self.promote(&runner);
+                    }
+                }
+            }
+        }
+        name.to_string()
+    }
+
+    fn rename(&mut self, old: &str, new: &str) -> String {
+        let new = new.trim().to_string();
+        if new == old {
+            self.send_to(old, &ServerMsg::Name { name: new });
+            return old.to_string();
+        }
+        if new == RUMI {
+            self.send_to(old, &ServerMsg::Err { message: "rumi 是系统角色".into() });
+            return old.to_string();
+        }
+        if !valid_name(&new) {
+            self.send_to(old, &ServerMsg::Err { message: "名字 1-24，不能有空格或 /".into() });
+            return old.to_string();
+        }
+        if self.clients.contains_key(&new) {
+            self.send_to(old, &ServerMsg::Err { message: "名字已被占用".into() });
+            return old.to_string();
+        }
+        let Some(tx) = self.clients.remove(old) else {
+            return old.to_string();
+        };
+        self.clients.insert(new.clone(), tx);
+        if self.agents.remove(old) {
+            self.agents.insert(new.clone());
+        }
+        if self.editor.as_deref() == Some(old) {
+            self.editor = Some(new.clone());
+        }
+        if self.editors.remove(old) {
+            self.editors.insert(new.clone());
+            save_editors(&self.data, &self.editors);
+        }
+        for job in self.jobs.values_mut() {
+            if job.runner == old {
+                job.runner = new.clone();
+            }
+            if job.asker == old {
+                job.asker = new.clone();
+            }
+            if job.to.as_deref() == Some(old) {
+                job.to = Some(new.clone());
+            }
+        }
+        self.rekey_dms(old, &new);
+        self.send_to(&new, &ServerMsg::Name { name: new.clone() });
+        let text = format!("{old} 改名为 {new}");
+        let ts = now_ms();
+        self.push_room(Hist::Sys { text: text.clone(), ts });
+        self.fanout(&ServerMsg::Sys { text, ts }, None);
+        self.fanout(&self.presence(), None);
+        new
+    }
+
+    fn rekey_dms(&mut self, old: &str, new: &str) {
+        let keys: Vec<String> = self
+            .dms
+            .keys()
+            .filter(|k| k.split('\0').any(|p| p == old))
+            .cloned()
+            .collect();
+        for key in keys {
+            let Some(taken) = self.dms.remove(&key) else { continue };
+            let mut parts = key.split('\0');
+            let a = parts.next().unwrap_or("");
+            let b = parts.next().unwrap_or("");
+            let a = if a == old { new } else { a };
+            let b = if b == old { new } else { b };
+            let log = self.dms.entry(pair(a, b)).or_default();
+            log.extend(taken);
+            trim(log);
+        }
+        self.save();
+    }
+
+    fn relay_prog(&mut self, msg: &ServerMsg) {
+        let ServerMsg::Prog { scope, asker, runner, to, .. } = msg else {
+            return;
+        };
+        if *scope == Scope::Room {
+            self.fanout(msg, None);
+            return;
+        }
+        self.send_to(runner, msg);
+        if asker != runner {
+            self.send_to(asker, msg);
+        }
+        if let Some(to) = to {
+            if to != runner && to != asker {
+                self.send_to(to, msg);
+            }
+        }
+    }
+
+    fn start_rumi(&mut self, asker: &str, text: String) {
+        let Some(editor) = self.editor.clone() else {
+            self.note("rumi 的工作空间不在线");
+            return;
+        };
+        if !self.clients.contains_key(&editor) {
+            self.editor = None;
+            self.note("rumi 的工作空间不在线");
+            return;
+        }
+        let may_edit = self.editors.contains(asker);
+        self.assign(&editor, Scope::Room, asker, None, text, may_edit, true);
+    }
+
+    fn rumi_say(&mut self, who: &str, to: &str, text: &str) -> String {
+        if self.editor.as_deref() != Some(who) {
+            self.send_to(who, &ServerMsg::Err { message: "只有工作空间能代表 rumi".into() });
+            return who.to_string();
+        }
+        let text = text.trim();
+        if to.is_empty() || text.is_empty() {
+            return who.to_string();
+        }
+        self.note(text);
+        who.to_string()
+    }
+
+    fn grant(&mut self, who: &str, name: &str, on: bool) -> String {
+        if self.editor.as_deref() != Some(who) {
+            self.send_to(who, &ServerMsg::Err { message: "只有工作空间主人能授权".into() });
+            return who.to_string();
+        }
+        if !valid_name(name) {
+            self.send_to(who, &ServerMsg::Err { message: "用法 /grant 名字".into() });
+            return who.to_string();
+        }
+        if on {
+            self.editors.insert(name.to_string());
+            self.note(&format!("已授权 {name} 修改 rumi"));
+        } else {
+            self.editors.remove(name);
+            self.note(&format!("已收回 {name} 的修改权限"));
+        }
+        save_editors(&self.data, &self.editors);
+        who.to_string()
+    }
+
+    fn note(&mut self, text: &str) {
+        let ts = now_ms();
+        self.push_room(Hist::Sys { text: text.to_string(), ts });
+        self.fanout(&ServerMsg::Sys { text: text.to_string(), ts }, None);
+    }
+
+    fn assign(&mut self, runner: &str, scope: Scope, asker: &str, to: Option<String>, text: String, edit: bool, rumi: bool) {
+        if !self.clients.contains_key(runner) {
+            return;
+        }
+        let busy = self.jobs.values().any(|j| j.runner == runner && j.life == Life::Inflight);
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        let job_id = nid();
+        self.jobs.insert(
+            job_id.clone(),
+            Job {
+                id: job_id.clone(),
+                scope,
+                asker: asker.to_string(),
+                runner: runner.to_string(),
+                to,
+                text,
+                answer: String::new(),
+                life: if busy { Life::Queued } else { Life::Inflight },
+                seq,
+                edit,
+                rumi,
+            },
+        );
+        if !busy {
+            self.launch(&job_id);
+        }
+    }
+
+    fn launch(&mut self, id: &str) {
+        let Some(job) = self.jobs.get(id) else {
+            return;
+        };
+        if !self.clients.contains_key(&job.runner) {
+            return;
+        }
+        let runner = job.runner.clone();
+        let scope = job.scope;
+        let asker = job.asker.clone();
+        let to = job.to.clone();
+        let text = job.text.clone();
+        let edit = job.edit;
+        let rumi = job.rumi;
+        let transcript = self.transcript(scope, &asker, &runner);
+        if let Some(job) = self.jobs.get_mut(id) {
+            job.life = Life::Inflight;
+        }
+        self.send_to(
+            &runner,
+            &ServerMsg::Job {
+                job_id: id.to_string(),
+                scope,
+                asker,
+                to,
+                text,
+                transcript,
+                edit,
+                rumi,
+            },
+        );
+    }
+
+    fn promote(&mut self, runner: &str) {
+        if !self.clients.contains_key(runner) {
+            return;
+        }
+        if self.jobs.values().any(|j| j.runner == runner && j.life == Life::Inflight) {
+            return;
+        }
+        let next = self
+            .jobs
+            .iter()
+            .filter(|(_, j)| j.runner == runner && j.life == Life::Queued)
+            .min_by_key(|(_, j)| j.seq)
+            .map(|(id, _)| id.clone());
+        if let Some(id) = next {
+            self.launch(&id);
+        }
+    }
+
+    fn emit_terminal(&mut self, job: &Job, phase: Phase, text: String) {
+        let voice = shown_runner(job);
+        self.publish(
+            job.scope,
+            &job.asker,
+            &voice,
+            job.to.as_deref(),
+            job.id.clone(),
+            phase,
+            text,
+        );
+    }
+
+    fn publish(
+        &mut self,
+        scope: Scope,
+        asker: &str,
+        runner: &str,
+        to: Option<&str>,
+        job_id: String,
+        phase: Phase,
+        text: String,
+    ) {
+        let ts = now_ms();
+        let msg = ServerMsg::Prog {
+            job_id: job_id.clone(),
+            scope,
+            asker: asker.to_string(),
+            runner: runner.to_string(),
+            to: to.map(str::to_string),
+            phase,
+            text: text.clone(),
+            ts,
+        };
+        let hist = Hist::Prog {
+            job_id,
+            scope,
+            asker: asker.to_string(),
+            runner: runner.to_string(),
+            to: to.map(str::to_string),
+            phase,
+            text,
+            ts,
+        };
+        if scope == Scope::Room {
+            self.push_room(hist);
+        } else if let Some(other) = to.or(Some(asker)) {
+            self.push_dm(asker, other, hist);
+        }
+        self.relay_prog(&msg);
+    }
+
+    /// 断线：删掉这个 runner 的 inflight 和排队，并给房间/私信一个终态。不踢别人。
+    fn cancel_runner(&mut self, name: &str) {
+        let mut ids: Vec<(u64, String)> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.runner == name)
+            .map(|(id, job)| (job.seq, id.clone()))
+            .collect();
+        ids.sort_by_key(|(seq, _)| *seq);
+        for (_, id) in ids {
+            let Some(job) = self.jobs.remove(&id) else { continue };
+            self.emit_terminal(&job, Phase::Error, "断线取消".into());
+        }
+    }
+
+    fn drop_queued(&mut self, runner: &str) {
+        let ids: Vec<String> = self
+            .jobs
+            .iter()
+            .filter(|(_, j)| j.runner == runner && j.life == Life::Queued)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            let Some(job) = self.jobs.remove(&id) else { continue };
+            self.emit_terminal(&job, Phase::Error, STOPPED.into());
+        }
+    }
+
+    fn save(&self) {
+        let dms: Vec<DmLog> = self
+            .dms
+            .iter()
+            .filter_map(|(key, log)| {
+                if log.is_empty() {
+                    return None;
+                }
+                let mut parts = key.split('\0');
+                Some(DmLog {
+                    a: parts.next()?.to_string(),
+                    b: parts.next()?.to_string(),
+                    log: log.clone(),
+                })
+            })
+            .collect();
+        let disk = Disk { room: self.room.clone(), dms };
+        let Ok(bytes) = serde_json::to_vec_pretty(&disk) else {
+            return;
+        };
+        if std::fs::create_dir_all(&self.data).is_err() {
+            return;
+        }
+        let tmp = self.data.join("hist.json.tmp");
+        let path = self.data.join("hist.json");
+        if std::fs::write(&tmp, bytes).is_err() {
+            return;
+        }
+        let _ = std::fs::rename(&tmp, &path);
+    }
+
+    fn transcript(&self, scope: Scope, asker: &str, runner: &str) -> Vec<Line> {
+        let empty = VecDeque::new();
+        let log: &VecDeque<Hist> = if scope == Scope::Room {
+            &self.room
+        } else {
+            self.dms.get(&pair(asker, runner)).unwrap_or(&empty)
+        };
+        log.iter()
+            .rev()
+            .filter_map(hist_line)
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    }
+}
+
+fn pair(a: &str, b: &str) -> String {
+    if a <= b {
+        format!("{a}\0{b}")
+    } else {
+        format!("{b}\0{a}")
+    }
+}
+
+fn shown_runner(job: &Job) -> String {
+    if job.rumi {
+        RUMI.to_string()
+    } else {
+        job.runner.clone()
+    }
+}
+
+fn load_editors(dir: &Path) -> HashSet<String> {
+    let Ok(text) = std::fs::read_to_string(dir.join("editors.json")) else {
+        return HashSet::new();
+    };
+    serde_json::from_str::<Vec<String>>(&text)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| valid_name(n))
+        .collect()
+}
+
+fn save_editors(dir: &Path, editors: &HashSet<String>) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let mut names: Vec<_> = editors.iter().cloned().collect();
+    names.sort();
+    let Ok(bytes) = serde_json::to_vec(&names) else {
+        return;
+    };
+    let _ = std::fs::write(dir.join("editors.json"), bytes);
+}
+
+fn hist_ts(h: &Hist) -> u64 {
+    match h {
+        Hist::Sys { ts, .. } | Hist::Msg { ts, .. } | Hist::Prog { ts, .. } => *ts,
+    }
+}
+
+fn trim(log: &mut VecDeque<Hist>) {
+    while log.len() > HISTORY {
+        log.pop_front();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Disk {
+    #[serde(default)]
+    room: VecDeque<Hist>,
+    #[serde(default)]
+    dms: Vec<DmLog>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DmLog {
+    a: String,
+    b: String,
+    #[serde(default)]
+    log: VecDeque<Hist>,
+}
+
+fn load_disk(dir: &Path) -> (VecDeque<Hist>, HashMap<String, VecDeque<Hist>>) {
+    let path = dir.join("hist.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return (VecDeque::new(), HashMap::new());
+    };
+    if text.trim().is_empty() {
+        return (VecDeque::new(), HashMap::new());
+    }
+    let disk: Disk = match serde_json::from_str(&text) {
+        Ok(disk) => disk,
+        Err(_) => {
+            let _ = std::fs::rename(&path, dir.join("hist.json.bak"));
+            return (VecDeque::new(), HashMap::new());
+        }
+    };
+    let mut room = disk.room;
+    trim(&mut room);
+    let mut dms = HashMap::new();
+    for mut item in disk.dms {
+        if item.a.is_empty() || item.b.is_empty() || item.a == item.b {
+            continue;
+        }
+        trim(&mut item.log);
+        dms.entry(pair(&item.a, &item.b)).or_insert_with(VecDeque::new).extend(item.log);
+    }
+    for log in dms.values_mut() {
+        trim(log);
+    }
+    (room, dms)
+}
+
+fn hist_line(h: &Hist) -> Option<Line> {
+    match h {
+        Hist::Msg { from, text, .. } => Some(Line { from: from.clone(), text: text.clone() }),
+        Hist::Prog { runner, text, phase, .. } if *phase == Phase::Done => Some(Line {
+            from: format!("{runner}·copilot"),
+            text: text.clone(),
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::STOPPED;
+    use crate::wire::{read_msg, write_msg};
+    use std::path::PathBuf;
+    use tokio::net::TcpStream;
+    use tokio::time::{timeout, Duration};
+
+    struct Conn {
+        r: tokio::net::tcp::OwnedReadHalf,
+        w: tokio::net::tcp::OwnedWriteHalf,
+    }
+
+    impl Conn {
+        async fn join(addr: SocketAddr, name: &str) -> Self {
+            Self::enter(addr, name, false, false).await
+        }
+
+        async fn edit(addr: SocketAddr, name: &str) -> Self {
+            Self::enter(addr, name, true, true).await
+        }
+
+        async fn enter(addr: SocketAddr, name: &str, agent: bool, editor: bool) -> Self {
+            let sock = TcpStream::connect(addr).await.unwrap();
+            let _ = sock.set_nodelay(true);
+            let (r, mut w) = sock.into_split();
+            write_msg(
+                &mut w,
+                &ClientMsg::Join {
+                    name: name.into(),
+                    token: String::new(),
+                    agent,
+                    editor,
+                },
+            )
+            .await
+            .unwrap();
+            Self { r, w }
+        }
+
+        async fn send(&mut self, msg: &ClientMsg) {
+            write_msg(&mut self.w, msg).await.unwrap();
+        }
+
+        async fn recv(&mut self) -> ServerMsg {
+            timeout(Duration::from_secs(2), read_msg(&mut self.r))
+                .await
+                .expect("timeout")
+                .expect("read")
+        }
+    }
+
+    async fn until<F>(conn: &mut Conn, mut pred: F) -> ServerMsg
+    where
+        F: FnMut(&ServerMsg) -> bool,
+    {
+        for _ in 0..12 {
+            let msg = conn.recv().await;
+            if pred(&msg) {
+                return msg;
+            }
+        }
+        panic!("missing expected frame");
+    }
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-hist-{}-{}", std::process::id(), nid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn room_job_hits_sender_only() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch()).await.unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut b = Conn::join(hub.addr, "bob").await;
+        let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        a.send(&ClientMsg::Say { runner: None, text: "hi".into(), ask: true }).await;
+        let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
+        match job {
+            ServerMsg::Job { asker, text, .. } => {
+                assert_eq!(asker, "alice");
+                assert_eq!(text, "hi");
+            }
+            _ => unreachable!(),
+        }
+        let msg = until(&mut b, |m| matches!(m, ServerMsg::Msg { .. })).await;
+        assert!(matches!(msg, ServerMsg::Msg { from, text, .. } if from == "alice" && text == "hi"));
+        let late = timeout(Duration::from_millis(200), b.recv()).await;
+        assert!(late.is_err() || !matches!(late.unwrap(), ServerMsg::Job { .. }));
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dm_job_hits_target() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch()).await.unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let mut b = Conn::join(hub.addr, "bob").await;
+        let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        a.send(&ClientMsg::Dm { to: "bob".into(), text: "看一下".into(), ask: true }).await;
+        let job = until(&mut b, |m| matches!(m, ServerMsg::Job { .. })).await;
+        match job {
+            ServerMsg::Job { asker, scope, text, .. } => {
+                assert_eq!(asker, "alice");
+                assert_eq!(scope, Scope::Dm);
+                assert_eq!(text, "看一下");
+            }
+            _ => unreachable!(),
+        }
+        let for_a = timeout(Duration::from_millis(250), async {
+            loop {
+                let msg = a.recv().await;
+                if matches!(msg, ServerMsg::Job { .. }) {
+                    return true;
+                }
+            }
+        })
+        .await;
+        assert!(for_a.is_err());
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn room_at_runs_on_named_peer() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch()).await.unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let mut b = Conn::join(hub.addr, "bob").await;
+        let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        a.send(&ClientMsg::Say {
+            text: "看".into(),
+            ask: true,
+            runner: Some("bob".into()),
+        })
+        .await;
+        let job = until(&mut b, |m| matches!(m, ServerMsg::Job { .. })).await;
+        match job {
+            ServerMsg::Job { asker, scope, text, .. } => {
+                assert_eq!(asker, "alice");
+                assert_eq!(scope, Scope::Room);
+                assert_eq!(text, "看");
+            }
+            _ => unreachable!(),
+        }
+        let late = timeout(Duration::from_millis(200), a.recv()).await;
+        assert!(late.is_err() || !matches!(late.unwrap(), ServerMsg::Job { .. }));
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rumi_edit_runs_on_editor_if_granted() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch()).await.unwrap();
+        let mut owner = Conn::edit(hub.addr, "yong").await;
+        let _ = until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut bob = Conn::join(hub.addr, "bob").await;
+        let _ = until(&mut bob, |m| matches!(m, ServerMsg::Ok { .. })).await;
+
+        bob.send(&ClientMsg::Say {
+            text: "改一下".into(),
+            ask: true,
+            runner: Some(RUMI.into()),
+        })
+        .await;
+        let held = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
+        match held {
+            ServerMsg::Job { asker, edit, rumi, job_id, .. } => {
+                assert_eq!(asker, "bob");
+                assert!(rumi);
+                assert!(!edit);
+                owner.send(&ClientMsg::Prog {
+                    job_id,
+                    scope: Scope::Room,
+                    asker: "bob".into(),
+                    to: None,
+                    phase: Phase::Done,
+                    text: "先不改".into(),
+                })
+                .await;
+            }
+            _ => unreachable!(),
+        }
+        let voice = until(&mut bob, |m| matches!(m, ServerMsg::Prog { phase: Phase::Done, .. })).await;
+        assert!(matches!(voice, ServerMsg::Prog { runner, .. } if runner == RUMI));
+
+        owner.send(&ClientMsg::Grant { name: "bob".into(), on: true }).await;
+        let _ = until(&mut owner, |m| {
+            matches!(m, ServerMsg::Sys { text, .. } if text.contains("已授权"))
+        })
+        .await;
+
+        bob.send(&ClientMsg::Say {
+            text: "改一下".into(),
+            ask: true,
+            runner: Some(RUMI.into()),
+        })
+        .await;
+        let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
+        match job {
+            ServerMsg::Job { asker, text, edit, rumi, .. } => {
+                assert_eq!(asker, "bob");
+                assert_eq!(text, "改一下");
+                assert!(edit);
+                assert!(rumi);
+            }
+            _ => unreachable!(),
+        }
+        let late = timeout(Duration::from_millis(200), bob.recv()).await;
+        assert!(late.is_err() || !matches!(late.unwrap(), ServerMsg::Job { .. }));
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn offline_dm_errors() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch()).await.unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        a.send(&ClientMsg::Dm { to: "carol".into(), text: "hi".into(), ask: true }).await;
+        let err = until(&mut a, |m| matches!(m, ServerMsg::Err { .. })).await;
+        assert!(matches!(err, ServerMsg::Err { message } if message.contains("不在线")));
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bad_token_rejected() {
+        let hub = start_hub("127.0.0.1", 0, "secret".into(), scratch()).await.unwrap();
+        let sock = TcpStream::connect(hub.addr).await.unwrap();
+        let (mut r, mut w) = sock.into_split();
+        write_msg(&mut w, &ClientMsg::Join { name: "alice".into(), token: "nope".into(), agent: false, editor: false })
+            .await
+            .unwrap();
+        let msg: ServerMsg = read_msg(&mut r).await.unwrap();
+        assert!(matches!(msg, ServerMsg::Err { message } if message.contains("token")));
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn progress_relays_to_room() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch()).await.unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let mut b = Conn::join(hub.addr, "bob").await;
+        let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        a.send(&ClientMsg::Say { runner: None, text: "hi".into(), ask: true }).await;
+        let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
+        let ServerMsg::Job { job_id, .. } = job else { unreachable!() };
+        a.send(&ClientMsg::Prog {
+            job_id: job_id.clone(),
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Thinking,
+            text: "思考中".into(),
+        })
+        .await;
+        let seen = until(&mut b, |m| matches!(m, ServerMsg::Prog { phase: Phase::Thinking, .. })).await;
+        assert!(matches!(seen, ServerMsg::Prog { runner, .. } if runner == "alice"));
+        a.send(&ClientMsg::Prog {
+            job_id,
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Done,
+            text: "pong".into(),
+        })
+        .await;
+        let done = until(&mut b, |m| matches!(m, ServerMsg::Prog { phase: Phase::Done, .. })).await;
+        assert!(matches!(done, ServerMsg::Prog { text, .. } if text == "pong"));
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn note_stays_in_room_and_job_continues() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch()).await.unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let mut b = Conn::join(hub.addr, "bob").await;
+        let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        a.send(&ClientMsg::Say { runner: None, text: "hi".into(), ask: true }).await;
+        let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
+        let ServerMsg::Job { job_id, .. } = job else { unreachable!() };
+        a.send(&ClientMsg::Prog {
+            job_id: job_id.clone(),
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Thinking,
+            text: "正在读文件中".into(),
+        })
+        .await;
+        let _ = until(&mut b, |m| matches!(m, ServerMsg::Prog { phase: Phase::Thinking, .. })).await;
+        a.send(&ClientMsg::Prog {
+            job_id: job_id.clone(),
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Note,
+            text: "先看输入框".into(),
+        })
+        .await;
+        let note = until(&mut b, |m| matches!(m, ServerMsg::Prog { phase: Phase::Note, .. })).await;
+        assert!(matches!(note, ServerMsg::Prog { text, job_id: id, .. } if text == "先看输入框" && id != job_id));
+        a.send(&ClientMsg::Prog {
+            job_id,
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Done,
+            text: "改好了".into(),
+        })
+        .await;
+        let done = until(&mut b, |m| {
+            matches!(m, ServerMsg::Prog { phase: Phase::Done, text, .. } if text == "改好了")
+        })
+        .await;
+        assert!(matches!(done, ServerMsg::Prog { text, .. } if text == "改好了"));
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rename_updates_presence() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch()).await.unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        a.send(&ClientMsg::Rename { name: "ada".into() }).await;
+        let renamed = until(&mut a, |m| matches!(m, ServerMsg::Name { .. })).await;
+        assert!(matches!(renamed, ServerMsg::Name { name } if name == "ada"));
+        let peers = until(&mut a, |m| matches!(m, ServerMsg::Presence { .. })).await;
+        assert!(matches!(peers, ServerMsg::Presence { peers, .. } if peers == vec!["ada".to_string()]));
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn done_promotes_queued_job() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch()).await.unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        a.send(&ClientMsg::Say { runner: None, text: "one".into(), ask: true }).await;
+        let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
+        let ServerMsg::Job { job_id, .. } = job else { unreachable!() };
+        a.send(&ClientMsg::Say { runner: None, text: "two".into(), ask: true }).await;
+        assert!(!saw_job(&mut a).await, "second job should stay queued");
+        a.send(&ClientMsg::Prog {
+            job_id,
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Done,
+            text: "pong".into(),
+        })
+        .await;
+        let next = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
+        assert!(matches!(next, ServerMsg::Job { text, .. } if text == "two"));
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn second_ask_waits_for_stop() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch()).await.unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        a.send(&ClientMsg::Say { runner: None, text: "one".into(), ask: true }).await;
+        let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
+        let ServerMsg::Job { job_id, .. } = job else { unreachable!() };
+        a.send(&ClientMsg::Say { runner: None, text: "two".into(), ask: true }).await;
+        assert!(!saw_job(&mut a).await, "queued job launched early");
+        a.send(&ClientMsg::Prog {
+            job_id,
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Error,
+            text: STOPPED.into(),
+        })
+        .await;
+        let err = until(&mut a, |m| matches!(m, ServerMsg::Prog { phase: Phase::Error, .. })).await;
+        assert!(matches!(err, ServerMsg::Prog { text, .. } if text == STOPPED));
+        assert!(!saw_job(&mut a).await, "stop did not clear the queue");
+        hub.shutdown().await;
+    }
+
+    async fn saw_job(conn: &mut Conn) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            match timeout(left, conn.recv()).await {
+                Ok(ServerMsg::Job { .. }) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_drops_job_retry_needs_new_say() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch()).await.unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let mut b = Conn::join(hub.addr, "bob").await;
+        let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        a.send(&ClientMsg::Say { runner: None, text: "hi".into(), ask: true }).await;
+        let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
+        let ServerMsg::Job { job_id, .. } = job else { unreachable!() };
+        a.send(&ClientMsg::Prog {
+            job_id: job_id.clone(),
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Thinking,
+            text: "思考中".into(),
+        })
+        .await;
+        let _ = until(&mut b, |m| matches!(m, ServerMsg::Prog { phase: Phase::Thinking, .. })).await;
+        drop(a);
+        let cancelled = until(&mut b, |m| {
+            matches!(m, ServerMsg::Prog { phase: Phase::Error, text, .. } if text == "断线取消")
+        })
+        .await;
+        assert!(matches!(cancelled, ServerMsg::Prog { job_id: id, .. } if id == job_id));
+        let left = until(&mut b, |m| {
+            matches!(m, ServerMsg::Sys { text, .. } if text.contains("离开"))
+        })
+        .await;
+        assert!(matches!(left, ServerMsg::Sys { text, .. } if text.starts_with("alice 离开")));
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        a.send(&ClientMsg::Prog {
+            job_id: job_id.clone(),
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Done,
+            text: "还在".into(),
+        })
+        .await;
+        assert!(no_done(&mut b).await, "old job id must not complete");
+        a.send(&ClientMsg::Say { runner: None, text: "hi".into(), ask: true }).await;
+        let again = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
+        let ServerMsg::Job { job_id: fresh, .. } = again else { unreachable!() };
+        assert_ne!(fresh, job_id);
+        a.send(&ClientMsg::Prog {
+            job_id: fresh,
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Done,
+            text: "新的".into(),
+        })
+        .await;
+        let done = until(&mut b, |m| matches!(m, ServerMsg::Prog { phase: Phase::Done, .. })).await;
+        assert!(matches!(done, ServerMsg::Prog { text, .. } if text == "新的"));
+        hub.shutdown().await;
+    }
+
+    async fn no_done(conn: &mut Conn) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            match timeout(left, conn.recv()).await {
+                Ok(ServerMsg::Prog { phase: Phase::Done, .. }) => return false,
+                Ok(_) => {}
+                Err(_) => return true,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hist_survives_restart() {
+        let dir = scratch();
+        {
+            let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone()).await.unwrap();
+            let mut a = Conn::join(hub.addr, "alice").await;
+            let mut b = Conn::join(hub.addr, "bob").await;
+            let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+            let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
+            a.send(&ClientMsg::Say { runner: None, text: "记住".into(), ask: false }).await;
+            let _ = until(&mut b, |m| matches!(m, ServerMsg::Msg { text, .. } if text == "记住")).await;
+            a.send(&ClientMsg::Dm { to: "bob".into(), text: "悄悄".into(), ask: false }).await;
+            let _ = until(&mut b, |m| matches!(m, ServerMsg::Msg { text, .. } if text == "悄悄")).await;
+            hub.shutdown().await;
+        }
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir).await.unwrap();
+        let mut b = Conn::join(hub.addr, "bob").await;
+        let ok = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let ServerMsg::Ok { room, dm, .. } = ok else { unreachable!() };
+        assert!(room.iter().any(|h| matches!(h, Hist::Msg { text, .. } if text == "记住")));
+        assert!(dm.iter().any(|h| matches!(h, Hist::Msg { text, .. } if text == "悄悄")));
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn agent_follows_mount_and_rename() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch()).await.unwrap();
+        let mut mounted = Conn::enter(hub.addr, "alice", true, false).await;
+        let ok = until(&mut mounted, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        assert!(matches!(ok, ServerMsg::Ok { agents, .. } if agents == vec!["alice".to_string()]));
+        let mut plain = Conn::enter(hub.addr, "bob", false, false).await;
+        let seen = until(&mut plain, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        assert!(matches!(seen, ServerMsg::Ok { agents, .. } if agents == vec!["alice".to_string()]));
+        mounted.send(&ClientMsg::Rename { name: "ada".into() }).await;
+        let _ = until(&mut plain, |m| {
+            matches!(m, ServerMsg::Presence { agents, .. } if *agents == ["ada".to_string()])
+        })
+        .await;
+        drop(mounted);
+        let _ = until(&mut plain, |m| matches!(m, ServerMsg::Presence { agents, .. } if agents.is_empty())).await;
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn corrupt_hist_does_not_stick() {
+        let dir = scratch();
+        std::fs::write(dir.join("hist.json"), b"not-json").unwrap();
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone()).await.unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let ok = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        assert!(matches!(ok, ServerMsg::Ok { room, .. } if room.is_empty()));
+        assert!(dir.join("hist.json.bak").is_file());
+        hub.shutdown().await;
+    }
+
+    #[test]
+    fn abnormal_leave_names_the_log() {
+        let dir = scratch();
+        let text = leave_text(&dir, "bob", Some("写出失败 (reset)"));
+        assert!(text.starts_with("bob 离开: 写出失败 (reset) · "), "{text}");
+        assert!(text.contains("error.log"), "{text}");
+        assert_eq!(leave_text(&dir, "bob", None), "bob 离开");
+        let log = std::fs::read_to_string(dir.join("error.log")).unwrap();
+        assert!(log.contains("bob 离开: 写出失败 (reset)"), "{log}");
+    }
+
+    #[test]
+    fn outbox_drops_old_prog_not_the_peer() {
+        let out = Outbox::new();
+        for i in 0..1000 {
+            out.push(bytes::Bytes::from(vec![1u8; 8]), Some(format!("j{i}")), true)
+                .unwrap();
+        }
+        out.push(bytes::Bytes::from_static(b"durable"), None, false).unwrap();
+        assert!(out.push(bytes::Bytes::from_static(b"still"), None, false).is_ok());
+        let n = out.inner.lock().unwrap().q.len();
+        assert!(n <= PROG_KEEP + 2, "queued {n}");
+    }
+
+    #[test]
+    fn outbox_soft_cap_drops_notes_keeps_durable() {
+        let out = Outbox::new();
+        out.push(bytes::Bytes::from_static(b"sys"), None, false).unwrap();
+        for i in 0..200u16 {
+            out.push(bytes::Bytes::from(i.to_le_bytes().to_vec()), None, true)
+                .unwrap();
+        }
+        out.push(bytes::Bytes::from_static(b"msg"), None, false).unwrap();
+        let q = &out.inner.lock().unwrap().q;
+        let notes = q.iter().filter(|i| i.droppable).count();
+        assert!(notes <= OUT_SOFT, "{notes}");
+        assert!(q.iter().any(|i| i.frame.as_ref() == b"sys"));
+        assert!(q.iter().any(|i| i.frame.as_ref() == b"msg"));
+    }
+
+    #[test]
+    fn transient_write_is_retried_not_fatal() {
+        assert!(write_transient(&std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "x"
+        )));
+        assert!(write_transient(&std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "x"
+        )));
+        assert!(write_transient(&std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "x"
+        )));
+        assert!(!write_transient(&std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "x"
+        )));
+        assert!(!write_transient(&std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "x"
+        )));
+    }
+
+    #[tokio::test]
+    async fn prog_flood_does_not_drop_peer() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch()).await.unwrap();
+        let mut alice = Conn::join(hub.addr, "alice").await;
+        let mut bob = Conn::join(hub.addr, "bob").await;
+        let _ = until(&mut alice, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let _ = until(&mut bob, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        alice
+            .send(&ClientMsg::Say {
+                runner: None,
+                text: "hi".into(),
+                ask: true,
+            })
+            .await;
+        let job = until(&mut alice, |m| matches!(m, ServerMsg::Job { .. })).await;
+        let ServerMsg::Job { job_id, .. } = job else { unreachable!() };
+        let blob = "x".repeat(4096);
+        for _ in 0..300 {
+            alice
+                .send(&ClientMsg::Prog {
+                    job_id: job_id.clone(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    to: None,
+                    phase: Phase::Streaming,
+                    text: blob.clone(),
+                })
+                .await;
+        }
+        let mut carol = Conn::join(hub.addr, "carol").await;
+        let ok = until(&mut carol, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        match ok {
+            ServerMsg::Ok { peers, .. } => {
+                assert!(peers.iter().any(|p| p == "bob"), "{peers:?}");
+                assert!(peers.iter().any(|p| p == "alice"), "{peers:?}");
+            }
+            _ => unreachable!(),
+        }
+        alice
+            .send(&ClientMsg::Say {
+                runner: None,
+                text: "还在".into(),
+                ask: false,
+            })
+            .await;
+        let saw = timeout(Duration::from_secs(3), async {
+            loop {
+                let msg: ServerMsg = read_msg(&mut bob.r).await.expect("bob dropped");
+                if matches!(msg, ServerMsg::Msg { text, .. } if text == "还在") {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(saw, "durable msg dropped");
+        hub.shutdown().await;
+    }
+}
