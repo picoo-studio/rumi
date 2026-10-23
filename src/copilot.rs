@@ -21,6 +21,8 @@ pub enum Ev {
     Replace(String),
     /// One line worth keeping in the room while the job continues.
     Note(String),
+    /// Key line under the spinner. Sent at minute marks, not a chat line.
+    Pulse(String),
 }
 
 #[derive(Debug, Default)]
@@ -33,6 +35,7 @@ pub struct Acc {
     saw_json: bool,
     pending: String,
     last_note: String,
+    hint: String,
 }
 
 pub struct Opts {
@@ -97,6 +100,9 @@ pub fn prompt_for(
             s.push_str(&line.text);
             s.push('\n');
         }
+    }
+    if edit {
+        s.push_str(&crate::ledger::hint(text));
     }
     s.push_str("当前消息（来自 ");
     s.push_str(asker);
@@ -177,6 +183,10 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             flush_pending(acc, out);
             if !acc.answer.is_empty() || !acc.streamed.is_empty() {
                 out.push(Ev::Replace(String::new()));
+            }
+            let hint = tool_hint(data);
+            if !hint.is_empty() {
+                acc.hint = hint;
             }
             push_status(acc, out, tool_step(data));
         }
@@ -354,13 +364,65 @@ fn beat_wait(started: Instant, sent: usize) -> Duration {
     }
 }
 
-async fn send_due(tx: &mpsc::Sender<Ev>, started: Instant, sent: usize, live: &str) -> usize {
+async fn send_due(
+    tx: &mpsc::Sender<Ev>,
+    started: Instant,
+    sent: usize,
+    live: &str,
+    note: &str,
+    hint: &str,
+) -> usize {
     let mut sent = sent;
-    for mark in due_marks(started.elapsed().as_secs(), sent) {
-        let _ = tx.send(Ev::Note(beat_line(mark, live))).await;
+    for _mark in due_marks(started.elapsed().as_secs(), sent) {
+        let _ = tx.send(Ev::Pulse(key_line(hint, note, live))).await;
         sent += 1;
     }
     sent
+}
+
+/// 分钟点底下那一行。时间在转圈上，这里只留关键信息。
+pub fn key_line(hint: &str, note: &str, live: &str) -> String {
+    let hint = one_line(hint);
+    let note = one_line(note);
+    let live = one_line(live);
+    if !note.is_empty() && !hint.is_empty() && note != hint {
+        return one_line(&format!("{note} · {hint}"));
+    }
+    if !hint.is_empty() {
+        return hint;
+    }
+    if !note.is_empty() {
+        return note;
+    }
+    if live.is_empty() {
+        "仍在进行".into()
+    } else {
+        live
+    }
+}
+
+fn tool_hint(data: Option<&Value>) -> String {
+    let title = str_field(data, "toolTitle");
+    if !title.is_empty() {
+        return one_line(&title);
+    }
+    let args = data
+        .and_then(|d| d.get("arguments"))
+        .or_else(|| data.and_then(|d| d.get("input")));
+    let Some(args) = args else {
+        return String::new();
+    };
+    if let Some(s) = args.as_str() {
+        return one_line(s);
+    }
+    for key in ["path", "file", "filePath", "command", "cmd", "query", "pattern", "url"] {
+        if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
+            if !s.is_empty() {
+                return one_line(s);
+            }
+        }
+    }
+    String::new()
 }
 
 fn tool_step(data: Option<&Value>) -> &'static str {
@@ -717,7 +779,7 @@ impl Engine {
                     }
                 }
                 _ = tokio::time::sleep(wait), if next_mark_secs(sent).is_some() => {
-                    sent = send_due(tx, started, sent, &live).await;
+                    sent = send_due(tx, started, sent, &live, &acc.last_note, &acc.hint).await;
                 }
                 ev = events.recv() => {
                     let Some(ev) = ev else {
@@ -733,7 +795,7 @@ impl Engine {
                         }
                         let _ = tx.send(item).await;
                     }
-                    sent = send_due(tx, started, sent, &live).await;
+                    sent = send_due(tx, started, sent, &live, &acc.last_note, &acc.hint).await;
                     if kind == "session.error" || kind == "session.idle" || kind == "assistant.idle" {
                         break finish(&acc);
                     }
@@ -1052,10 +1114,14 @@ mod tests {
         let edit = prompt_for(Scope::Room, "ada", "改输入框", &[], true, true);
         assert!(edit.contains("已经收到回复"));
         assert!(edit.contains("然后再调工具"));
+        assert!(edit.contains("src/tui/composer.rs"), "{edit}");
+        let missed = prompt_for(Scope::Room, "ada", "写一首诗", &[], true, true);
+        assert!(missed.contains("没有命中"), "{missed}");
         let chat = prompt_for(Scope::Dm, "ada", "在吗", &[], false, false);
         assert!(!chat.contains("然后再调工具"));
-        assert!(!rumi_chat_prompt("ada", "在吗", &[]).contains("然后再调工具"));
-        assert!(!classify_prompt("ada", "在吗").contains("然后再调工具"));
+        assert!(!chat.contains("账本"));
+        assert!(!rumi_chat_prompt("ada", "在吗", &[]).contains("账本"));
+        assert!(!classify_prompt("ada", "在吗").contains("账本"));
         let classified = classify_prompt("ada", "在吗");
         assert!(!classified.contains("再说你会不会改"));
         assert!(classified.contains("不要说不改"));
@@ -1338,6 +1404,10 @@ mod tests {
         assert_eq!(due_marks(1200, 3), vec![1200]);
         assert_eq!(beat_line(300, "正在读文件中"), "5 分钟 · 正在读文件中");
         assert_eq!(beat_line(60, ""), "1 分钟 · 仍在进行");
+        assert_eq!(key_line("看 auth", "先看输入框", "正在读文件中"), "先看输入框 · 看 auth");
+        assert_eq!(key_line("", "先看输入框", "正在思考中"), "先看输入框");
+        assert_eq!(key_line("", "", "正在思考中"), "正在思考中");
+        assert_eq!(key_line("", "", ""), "仍在进行");
     }
 
     struct Stop(PathBuf);

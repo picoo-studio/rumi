@@ -18,7 +18,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .constraints([Constraint::Min(1), Constraint::Length(foot_h)])
         .split(area);
     ui.view_h = chunks[0].height;
-    let (lines, marks, names) = transcript::lines(ui, chunks[0].width);
+    let (lines, marks, replies, names) = transcript::lines(ui, chunks[0].width);
     let height = chunks[0].height as usize;
     let max_off = lines.len().saturating_sub(height);
     if ui.follow {
@@ -33,6 +33,20 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
                 return None;
             }
             Some(super::AskHit {
+                x: chunks[0].x.saturating_add(m.col),
+                y: chunks[0].y.saturating_add((m.line - start) as u16),
+                w: m.w,
+                text: m.text,
+            })
+        })
+        .collect();
+    ui.reply_marks = replies
+        .into_iter()
+        .filter_map(|m| {
+            if m.line < start || m.line >= start + height {
+                return None;
+            }
+            Some(super::ReplyHit {
                 x: chunks[0].x.saturating_add(m.col),
                 y: chunks[0].y.saturating_add((m.line - start) as u16),
                 w: m.w,

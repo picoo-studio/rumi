@@ -15,14 +15,24 @@ pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "
 /// 别人的气泡右缘停在屏宽的 8/10，右边留 2/10。
 /// 同一人五分钟内的连发算一段，只留一次名字和时间。
 /// 连发用连接线接上，不用拐角分隔。一段只在尾行留一个右拐角。
-/// 话没说完不画正文，也不画拐角。进度跟在人名后面，这一行不出时间。
-/// 终稿到了才补时间，正文和拐角跟着一起补。半截和中途替换都会被终稿盖掉，先露再盖就是闪。
+/// 话没说完不画正文，也不画拐角。进度跟在人名后面，这一行不出钟点。
+/// 满一分钟，转圈上改成「N 分钟 · 状态」。关键信息贴在这一行下面，不另起一条。
+/// 终稿到了才补钟点，正文和拐角跟着一起补。半截和中途替换都会被终稿盖掉，先露再盖就是闪。
 /// 带时间的新段前面空一行。
 /// 名字可点。点了往输入框补 @名字，光标留在后面。
+/// 一段定稿的尾巴有 ↩。点了把这段引用进输入框，不发送。
+/// 报错还有 ⚠，点了丢给 rumi。三点菜单要点两次，这里不放。
 const CLUSTER: u64 = 5 * 60 * 1000;
 const AGENT_SEP: &str = " · ";
 
 pub(super) struct AskMark {
+    pub line: usize,
+    pub col: u16,
+    pub w: u16,
+    pub text: String,
+}
+
+pub(super) struct ReplyMark {
     pub line: usize,
     pub col: u16,
     pub w: u16,
@@ -42,12 +52,22 @@ struct NameChip {
     w: usize,
 }
 
-const ASK: &str = "问";
+const ASK: &str = "⚠";
+const REPLY: &str = "↩";
 
-pub(super) fn lines(ui: &UiState, width: u16) -> (Vec<Line<'static>>, Vec<AskMark>, Vec<NameMark>) {
+pub(super) fn lines(
+    ui: &UiState,
+    width: u16,
+) -> (
+    Vec<Line<'static>>,
+    Vec<AskMark>,
+    Vec<ReplyMark>,
+    Vec<NameMark>,
+) {
     let cols = width as usize;
     let mut lines = Vec::new();
     let mut marks = Vec::new();
+    let mut replies = Vec::new();
     let mut names = Vec::new();
     let shown: Vec<&Bubble> = ui.bubbles.iter().filter(|b| visible(b, ui)).collect();
     let mut i = 0;
@@ -68,6 +88,7 @@ pub(super) fn lines(ui: &UiState, width: u16) -> (Vec<Line<'static>>, Vec<AskMar
         push_bubble(
             &mut lines,
             &mut marks,
+            &mut replies,
             &mut names,
             ui,
             &shown[i..j],
@@ -87,7 +108,7 @@ pub(super) fn lines(ui: &UiState, width: u16) -> (Vec<Line<'static>>, Vec<AskMar
             Style::default().fg(ui.palette.dim),
         )));
     }
-    (lines, marks, names)
+    (lines, marks, replies, names)
 }
 
 fn same_turn(a: &Bubble, b: &Bubble) -> bool {
@@ -110,6 +131,7 @@ fn peer_cap(cols: usize) -> usize {
 fn push_bubble(
     lines: &mut Vec<Line<'static>>,
     marks: &mut Vec<AskMark>,
+    replies: &mut Vec<ReplyMark>,
     names: &mut Vec<NameMark>,
     ui: &UiState,
     group: &[&Bubble],
@@ -133,19 +155,20 @@ fn push_bubble(
     } else {
         head.from.clone()
     };
-    // 没说完：进度跟人名同一行，不出时间。说完才把时间补上。
+    // 没说完：进度跟人名同一行，不出钟点。满一分钟才把经过写进转圈。
     let open = group.iter().any(|b| !speech_settled(b.phase));
+    let open_b = group.iter().rev().find(|b| !speech_settled(b.phase));
     let beat = if open {
-        let status = group
-            .iter()
-            .rev()
-            .find(|b| !speech_settled(b.phase))
-            .map(|b| b.status.as_str())
-            .unwrap_or("");
-        working_line(ui, status)
+        let status = open_b.map(|b| b.status.as_str()).unwrap_or("");
+        let ts = open_b.map(|b| b.ts).unwrap_or(head.ts);
+        let marked = open_b
+            .and_then(|b| b.job_id.as_ref())
+            .is_some_and(|id| ui.pulses.contains_key(id));
+        working_line(ui, status, shown_mins(ts, marked))
     } else {
         hhmm(head.ts)
     };
+    let pulse = if open { pulse_text(ui, group) } else { None };
     let reserve = if open {
         2 + UnicodeWidthStr::width(beat.as_str())
     } else {
@@ -203,6 +226,7 @@ fn push_bubble(
         let ask = ask_for(b);
         parts.push((part, width, ask));
     }
+    let quote = reply_quote(group);
     let meta_w = span_width(&meta);
     const GAP: usize = 2;
     if mine {
@@ -215,7 +239,11 @@ fn push_bubble(
         }
         head_spans.extend(meta);
         push_side(lines, head_spans, cols, true);
-        for (rows, width, ask) in parts {
+        if let Some(detail) = &pulse {
+            push_pulse(lines, ui, detail, wrap_w, cols, true);
+        }
+        let last = parts.len().saturating_sub(1);
+        for (i, (rows, width, ask)) in parts.into_iter().enumerate() {
             let block = GAP + width;
             for row in rows {
                 let mut spans = vec![Span::raw(" ".repeat(GAP))];
@@ -227,16 +255,23 @@ fn push_bubble(
                 "╰",
                 Style::default().fg(ui.palette.self_corner),
             )];
-            pad_spans(&mut tail, block);
-            let ask_w = UnicodeWidthStr::width(ASK);
-            if ask.is_some() && block + ask_w <= cols {
-                tail.push(ask_button(ui));
+            let reply = if i == last { quote.clone() } else { None };
+            let fitted = icons_that_fit(tail_icons(ui, reply, ask), block.saturating_sub(1));
+            let mut off = 1usize;
+            let mut placed = Vec::new();
+            for icon in &fitted {
+                let w = icon_width(icon);
+                tail.push(Span::raw(" "));
+                tail.push(icon_span(icon));
+                off += 1;
+                placed.push((off, icon.clone()));
+                off += w;
             }
+            pad_spans(&mut tail, block);
             push_side(lines, tail, cols, true);
-            if let Some(text) = ask {
-                if block + ask_w <= cols {
-                    remember(marks, lines, cols - ask_w, ask_w, text);
-                }
+            let origin = cols.saturating_sub(block);
+            for (glyph_off, icon) in placed {
+                note_icon(marks, replies, lines, origin + glyph_off, &icon);
             }
         }
     } else {
@@ -248,6 +283,9 @@ fn push_bubble(
         head_line.extend(meta);
         push_side(lines, head_line, cols, false);
         remember_names(names, lines, name_at, &chips);
+        if let Some(detail) = &pulse {
+            push_pulse(lines, ui, detail, wrap_w, cols, false);
+        }
         let merged = parts.len() > 1;
         let last_i = parts.len().saturating_sub(1);
         let settled = group.last().is_some_and(|b| speech_settled(b.phase));
@@ -277,17 +315,22 @@ fn push_bubble(
                     tail.push(Span::raw(" ".repeat(at)));
                 }
                 tail.push(Span::styled("╯", Style::default().fg(color)));
-                let ask_w = UnicodeWidthStr::width(ASK);
-                let btn_col = at + 2;
-                if ask.is_some() && btn_col + ask_w <= cols {
+                let icons = tail_icons(ui, quote.clone(), ask);
+                let mut col = at + 2;
+                let mut placed = Vec::new();
+                for icon in &icons {
+                    let w = icon_width(icon);
+                    if col + w > cols {
+                        break;
+                    }
                     tail.push(Span::raw(" "));
-                    tail.push(ask_button(ui));
+                    tail.push(icon_span(icon));
+                    placed.push((col, icon.clone()));
+                    col += 1 + w;
                 }
                 push_side(lines, tail, cols, false);
-                if let Some(text) = ask {
-                    if btn_col + ask_w <= cols {
-                        remember(marks, lines, btn_col, ask_w, text);
-                    }
+                for (col, icon) in placed {
+                    note_icon(marks, replies, lines, col, &icon);
                 }
                 continue;
             }
@@ -351,12 +394,87 @@ fn peer_lead(indent: usize, glyph: Option<&'static str>, color: Color) -> Vec<Sp
 }
 
 fn ask_button(ui: &UiState) -> Span<'static> {
-    Span::styled(
-        ASK,
-        Style::default()
-            .fg(ui.palette.accent)
-            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
-    )
+    icon_span(&TailIcon {
+        glyph: ASK,
+        style: Style::default()
+            .fg(ui.palette.err)
+            .add_modifier(Modifier::BOLD),
+        ask: true,
+        text: String::new(),
+    })
+}
+
+#[derive(Clone)]
+struct TailIcon {
+    glyph: &'static str,
+    style: Style,
+    ask: bool,
+    text: String,
+}
+
+fn tail_icons(ui: &UiState, reply: Option<String>, ask: Option<String>) -> Vec<TailIcon> {
+    let mut icons = Vec::new();
+    if let Some(text) = reply {
+        icons.push(TailIcon {
+            glyph: REPLY,
+            style: Style::default().fg(ui.palette.accent),
+            ask: false,
+            text,
+        });
+    }
+    if let Some(text) = ask {
+        icons.push(TailIcon {
+            glyph: ASK,
+            style: Style::default()
+                .fg(ui.palette.err)
+                .add_modifier(Modifier::BOLD),
+            ask: true,
+            text,
+        });
+    }
+    icons
+}
+
+fn icons_that_fit(icons: Vec<TailIcon>, room: usize) -> Vec<TailIcon> {
+    let need: usize = icons.iter().map(|i| 1 + icon_width(i)).sum();
+    if need <= room {
+        return icons;
+    }
+    if let Some(ask) = icons.iter().find(|i| i.ask) {
+        if 1 + icon_width(ask) <= room {
+            return vec![ask.clone()];
+        }
+    }
+    icons
+        .into_iter()
+        .find(|i| 1 + icon_width(i) <= room)
+        .into_iter()
+        .collect()
+}
+
+fn icon_span(icon: &TailIcon) -> Span<'static> {
+    Span::styled(icon.glyph, icon.style)
+}
+
+fn icon_width(icon: &TailIcon) -> usize {
+    UnicodeWidthStr::width(icon.glyph).max(1)
+}
+
+fn note_icon(
+    marks: &mut Vec<AskMark>,
+    replies: &mut Vec<ReplyMark>,
+    lines: &[Line],
+    col: usize,
+    icon: &TailIcon,
+) {
+    let w = icon_width(icon);
+    // 图标前那格空格也算热区，目标和原来的「问」一样宽。
+    let (col, w) = if col > 0 { (col - 1, w + 1) } else { (col, w) };
+    if icon.ask {
+        remember(marks, lines, col, w, icon.text.clone());
+    } else {
+        remember_reply(replies, lines, col, w, icon.text.clone());
+    }
 }
 
 fn remember(marks: &mut Vec<AskMark>, lines: &[Line], col: usize, w: usize, text: String) {
@@ -364,6 +482,18 @@ fn remember(marks: &mut Vec<AskMark>, lines: &[Line], col: usize, w: usize, text
         return;
     };
     marks.push(AskMark {
+        line,
+        col: col as u16,
+        w: w as u16,
+        text,
+    });
+}
+
+fn remember_reply(marks: &mut Vec<ReplyMark>, lines: &[Line], col: usize, w: usize, text: String) {
+    let Some(line) = lines.len().checked_sub(1) else {
+        return;
+    };
+    marks.push(ReplyMark {
         line,
         col: col as u16,
         w: w as u16,
@@ -435,6 +565,44 @@ fn ask_for(b: &Bubble) -> Option<String> {
         return None;
     }
     Some(handoff_text(&b.from, &b.text))
+}
+
+fn reply_quote(group: &[&Bubble]) -> Option<String> {
+    let mut bits = Vec::new();
+    for b in group {
+        if !speech_settled(b.phase) {
+            continue;
+        }
+        let line = b.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() || line == STOPPED {
+            continue;
+        }
+        bits.push(line);
+    }
+    if bits.is_empty() {
+        return None;
+    }
+    let from = quote_name(group[0]);
+    let body = fit(&bits.join(" · "), 36);
+    Some(if from.is_empty() {
+        format!("{REPLY} {body}")
+    } else {
+        format!("{REPLY} {from}：{body}")
+    })
+}
+
+fn quote_name(b: &Bubble) -> String {
+    if b.kind == Kind::Sys || b.from == RUMI {
+        return RUMI.to_string();
+    }
+    if b.kind == Kind::Copilot {
+        return if b.from.is_empty() {
+            "copilot".into()
+        } else {
+            format!("{}{AGENT_SEP}copilot", b.from)
+        };
+    }
+    b.from.clone()
 }
 
 fn technical_error(phase: Phase, text: &str) -> bool {
@@ -526,7 +694,12 @@ fn paint_body(ui: &UiState, text: &str, base: Style, width: usize) -> Vec<Vec<Sp
             rows.push(vec![Span::styled(String::new(), base)]);
             continue;
         }
-        rows.extend(wrap_spans(paint_mentions(ui, para, base), width));
+        let line_style = if para.starts_with("↩ ") {
+            Style::default().fg(ui.palette.dim)
+        } else {
+            base
+        };
+        rows.extend(wrap_spans(paint_mentions(ui, para, line_style), width));
     }
     if rows.is_empty() {
         rows.push(vec![Span::styled(String::new(), base)]);
@@ -597,14 +770,77 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
     Some((at + 1 + token.len(), ui.palette.mention))
 }
 
-fn working_line(ui: &UiState, status: &str) -> String {
+fn working_line(ui: &UiState, status: &str, mins: u64) -> String {
     let text = status.trim();
     let text = if text.is_empty() {
         "正在思考中"
     } else {
         text
     };
-    format!("{} {text}", SPIN[ui.spin % SPIN.len()])
+    let spin = SPIN[ui.spin % SPIN.len()];
+    if mins == 0 {
+        format!("{spin} {text}")
+    } else {
+        format!("{spin} {}", crate::copilot::beat_line(mins * 60, text))
+    }
+}
+
+fn shown_mins(ts: u64, marked: bool) -> u64 {
+    match open_mins(ts) {
+        Some(0) if marked => 1,
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+fn open_mins(ts: u64) -> Option<u64> {
+    let secs = crate::protocol::now_ms().saturating_sub(ts) / 1000;
+    if secs > 24 * 3600 {
+        return None;
+    }
+    Some(secs / 60)
+}
+
+fn pulse_text(ui: &UiState, group: &[&Bubble]) -> Option<String> {
+    let open = group.iter().rev().find(|b| !speech_settled(b.phase))?;
+    let id = open.job_id.as_deref()?;
+    let detail = ui.pulses.get(id)?.trim();
+    if detail.is_empty() || detail == open.status.trim() {
+        return None;
+    }
+    if group
+        .iter()
+        .any(|b| speech_settled(b.phase) && b.text.trim() == detail)
+    {
+        return None;
+    }
+    Some(detail.to_string())
+}
+
+fn push_pulse(
+    lines: &mut Vec<Line<'static>>,
+    ui: &UiState,
+    detail: &str,
+    wrap_w: usize,
+    cols: usize,
+    mine: bool,
+) {
+    let text = fit(detail, wrap_w.max(1));
+    if text.is_empty() {
+        return;
+    }
+    let span = Span::styled(text, Style::default().fg(ui.palette.dim));
+    if mine {
+        push_side(lines, vec![Span::raw("  "), span], cols, true);
+    } else {
+        let indent = UnicodeWidthStr::width(PROMPT);
+        let mut spans = Vec::new();
+        if indent > 0 {
+            spans.push(Span::raw(" ".repeat(indent)));
+        }
+        spans.push(span);
+        push_side(lines, spans, cols, false);
+    }
 }
 
 #[cfg(test)]
@@ -616,7 +852,7 @@ mod tests {
 
     use super::super::frame::draw;
     use super::super::paint::PROMPT;
-    use super::super::tests::{cell_at, cell_x, fg_at, first_glyph, frame_text, sample};
+    use super::super::tests::{cell_at, cell_x, cell_y, fg_at, first_glyph, frame_text, sample};
     use super::super::{Bubble, Kind};
     use super::{name_chips, paint_mentions, CLUSTER};
     use crate::protocol::{hhmm, Phase, Scope, RUMI};
@@ -635,6 +871,33 @@ mod tests {
         assert!(text.contains("正在读文件中"), "{text}");
         assert!(!text.contains('…'), "{text}");
         assert!(!text.contains("..."), "{text}");
+    }
+
+    #[test]
+    fn minute_sits_on_spinner_key_sits_below() {
+        let backend = TestBackend::new(72, 18);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        let now = crate::protocol::now_ms();
+        ui.bubbles[1].ts = now.saturating_sub(70_000);
+        ui.pulses.insert("j".into(), "看 auth".into());
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        let head = text
+            .lines()
+            .find(|l| l.contains("bob · copilot"))
+            .unwrap_or("");
+        assert!(head.contains("1 分钟"), "{head}\n{text}");
+        assert!(head.contains("正在思考中"), "{head}");
+        assert!(!head.contains("看 auth"), "{head}");
+        assert!(!head.contains(&hhmm(now)), "{head}");
+        assert!(text.contains("看 auth"), "{text}");
+        let name_y = cell_y(&term, "bob · copilot").unwrap();
+        let key_y = text
+            .lines()
+            .position(|l| l.contains("看 auth"))
+            .unwrap() as u16;
+        assert_eq!(key_y, name_y + 1, "{text}");
     }
 
     #[test]
@@ -963,17 +1226,28 @@ mod tests {
         }];
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let corner = cell_at(&term, "╯").unwrap();
-        let btn = cell_at(&term, "问").unwrap();
-        assert_eq!(btn.1, corner.1, "button sits on the tail corner row");
-        assert_eq!(btn.0, corner.0 + 2);
+        let reply = cell_at(&term, "↩").unwrap();
+        let btn = cell_at(&term, "⚠").unwrap();
+        assert_eq!(reply.1, corner.1, "reply sits on the tail corner row");
+        assert_eq!(reply.0, corner.0 + 2);
+        assert_eq!(btn.1, corner.1);
+        assert_eq!(btn.0, reply.0 + 2, "error icon sits beside reply");
+        assert!(cell_at(&term, "问").is_none(), "{}", frame_text(&term));
         assert_eq!(ui.ask_marks.len(), 1);
-        assert_eq!(ui.ask_marks[0].x, btn.0);
+        assert_eq!(ui.ask_marks[0].x, btn.0 - 1);
         assert_eq!(ui.ask_marks[0].y, btn.1);
+        assert_eq!(ui.reply_marks.len(), 1);
+        assert_eq!(ui.reply_marks[0].x, reply.0 - 1);
+        assert_eq!(ui.reply_marks[0].y, reply.1);
         let sent = &ui.ask_marks[0].text;
         assert!(sent.contains("error: boom"), "{sent}");
         assert!(sent.contains("at src"), "{sent}");
         assert!(!sent.contains("tried"), "{sent}");
         assert!(sent.contains("bob"));
+        let quoted = &ui.reply_marks[0].text;
+        assert!(quoted.starts_with("↩ "), "{quoted}");
+        assert!(quoted.contains("bob"), "{quoted}");
+        assert!(quoted.contains("tried"), "{quoted}");
     }
 
     #[test]
@@ -1007,7 +1281,11 @@ mod tests {
         ];
         term.draw(|f| draw(f, &mut ui)).unwrap();
         assert!(cell_at(&term, "问").is_none(), "{}", frame_text(&term));
+        assert!(cell_at(&term, "⚠").is_none(), "{}", frame_text(&term));
         assert!(ui.ask_marks.is_empty());
+        assert_eq!(ui.reply_marks.len(), 1, "{}", frame_text(&term));
+        assert!(ui.reply_marks[0].text.contains("this is an error in chat"));
+        assert!(!ui.reply_marks[0].text.contains("已停止"));
     }
 
     #[test]

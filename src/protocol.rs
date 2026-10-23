@@ -21,6 +21,8 @@ pub enum Phase {
     Replace,
     /// A kept progress line. Does not finish the job or replace the live bubble.
     Note,
+    /// One line under the spinner. Not a chat line, does not finish the job.
+    Pulse,
     Done,
     Error,
 }

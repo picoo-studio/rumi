@@ -2,6 +2,7 @@
 //! Job：单 runner 同时一个 inflight，其余排队。rumi 执行中可再接一段，池子两段。断线取消该 runner 的 Job。
 //! 客户端重连后重新 Say，等新 Job 再跑。旧 id 的 Prog 无效。
 //! 完成回推：Done / Error / Note 经 Outbox 进房间或私信。
+//! Streaming / Replace 不扇出。终稿前不画正文，token 不进房间。Done 自带全文。
 //! 慢客户端：WouldBlock / TimedOut / Interrupted 有限重试；BrokenPipe / ConnectionReset 才断。
 //! 队列满只丢旧进度和 Note，Sys / Msg / 终态必留，不因此踢人。
 
@@ -327,7 +328,7 @@ fn write_transient(e: &std::io::Error) -> bool {
 fn classify(msg: &ServerMsg) -> (Option<String>, bool) {
     match msg {
         ServerMsg::Prog {
-            phase: Phase::Note, ..
+            phase: Phase::Note | Phase::Pulse, ..
         } => (None, true),
         ServerMsg::Prog {
             phase: Phase::Thinking | Phase::Streaming | Phase::Replace,
@@ -712,18 +713,41 @@ impl Inner {
                             ts: now_ms(),
                         });
                     }
-                    Phase::Thinking | Phase::Streaming | Phase::Replace => {
+                    Phase::Pulse => {
+                        let text = text.trim().to_string();
+                        if text.is_empty() {
+                            return name.to_string();
+                        }
+                        let Some(job) = self.jobs.get(&job_id) else {
+                            return name.to_string();
+                        };
+                        let msg = ServerMsg::Prog {
+                            job_id,
+                            scope: job.scope,
+                            asker: job.asker.clone(),
+                            runner: shown_runner(job),
+                            to: job.to.clone(),
+                            phase: Phase::Pulse,
+                            text,
+                            ts: now_ms(),
+                        };
+                        self.relay_prog(&msg);
+                    }
+                    Phase::Streaming | Phase::Replace => {
+                        // 不扇出。仍记下全文，空 Done 和前一段进度还能用。
                         if let Some(job) = self.jobs.get_mut(&job_id) {
                             match phase {
                                 Phase::Streaming => job.answer.push_str(&text),
-                                Phase::Replace => job.answer = text.clone(),
-                                Phase::Thinking => {
-                                    let step = text.trim();
-                                    if !step.is_empty() {
-                                        job.status = step.to_string();
-                                    }
-                                }
+                                Phase::Replace => job.answer = text,
                                 _ => {}
+                            }
+                        }
+                    }
+                    Phase::Thinking => {
+                        if let Some(job) = self.jobs.get_mut(&job_id) {
+                            let step = text.trim();
+                            if !step.is_empty() {
+                                job.status = step.to_string();
                             }
                         }
                         let Some(job) = self.jobs.get(&job_id) else {
@@ -1842,6 +1866,63 @@ mod tests {
                     ..
                 }
             )
+        })
+        .await;
+        assert!(matches!(done, ServerMsg::Prog { text, .. } if text == "pong"));
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_is_not_relayed_done_keeps_answer() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+            .await
+            .unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let mut b = Conn::join(hub.addr, "bob").await;
+        let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        a.send(&ClientMsg::Say {
+            runner: None,
+            text: "hi".into(),
+            ask: true,
+        })
+        .await;
+        let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
+        let ServerMsg::Job { job_id, .. } = job else {
+            unreachable!()
+        };
+        let _ = until(&mut b, |m| matches!(m, ServerMsg::Msg { .. })).await;
+        a.send(&ClientMsg::Prog {
+            job_id: job_id.clone(),
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Streaming,
+            text: "pon".into(),
+        })
+        .await;
+        a.send(&ClientMsg::Prog {
+            job_id: job_id.clone(),
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Replace,
+            text: "pong".into(),
+        })
+        .await;
+        let late = timeout(Duration::from_millis(200), b.recv()).await;
+        assert!(late.is_err(), "token must not fan out: {late:?}");
+        a.send(&ClientMsg::Prog {
+            job_id,
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Done,
+            text: String::new(),
+        })
+        .await;
+        let done = until(&mut b, |m| {
+            matches!(m, ServerMsg::Prog { phase: Phase::Done, .. })
         })
         .await;
         assert!(matches!(done, ServerMsg::Prog { text, .. } if text == "pong"));

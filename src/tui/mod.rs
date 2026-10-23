@@ -153,11 +153,21 @@ struct UiState {
     pub want_update: bool,
     pub want_reconnect: bool,
     pub palette: Palette,
+    /// job_id → 转圈下面那行关键信息。说完就清。
+    pulses: HashMap<String, String>,
     ask_marks: Vec<AskHit>,
+    reply_marks: Vec<ReplyHit>,
     name_marks: Vec<NameHit>,
 }
 
 pub(super) struct AskHit {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub text: String,
+}
+
+pub(super) struct ReplyHit {
     pub x: u16,
     pub y: u16,
     pub w: u16,
@@ -212,7 +222,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         want_update: false,
         want_reconnect: false,
         palette: theme::load(),
+        pulses: HashMap::new(),
         ask_marks: Vec::new(),
+        reply_marks: Vec::new(),
         name_marks: Vec::new(),
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
@@ -250,10 +262,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
 
     loop {
         term.draw(|f| draw(f, &mut ui))?;
-        let thinking = ui
-            .bubbles
-            .iter()
-            .any(|b| b.phase == Phase::Thinking && visible(b, &ui));
+        let thinking = ui.bubbles.iter().any(|b| {
+            visible(b, &ui) && matches!(b.phase, Phase::Thinking | Phase::Streaming)
+        });
         let note = tokio::select! {
             biased;
             note = rx.recv() => note,
@@ -682,7 +693,9 @@ fn handle_key(
         }
         Event::Mouse(mouse) => {
             if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
-                if !hand_error(ui, net_tx, mouse.column, mouse.row) {
+                if !hand_error(ui, net_tx, mouse.column, mouse.row)
+                    && !click_reply(ui, mouse.column, mouse.row)
+                {
                     click_name(ui, mouse.column, mouse.row);
                 }
             }
@@ -1113,6 +1126,38 @@ fn hand_error(
     ui.follow = true;
     ui.scroll = 0;
     true
+}
+
+fn click_reply(ui: &mut UiState, col: u16, row: u16) -> bool {
+    let Some(text) = ui
+        .reply_marks
+        .iter()
+        .find(|m| row == m.y && col >= m.x && col < m.x.saturating_add(m.w))
+        .map(|m| m.text.clone())
+    else {
+        return false;
+    };
+    let rest = strip_reply(&ui.input);
+    ui.input = if rest.is_empty() {
+        format!("{text}\n")
+    } else {
+        format!("{text}\n{rest}")
+    };
+    ui.cursor = ui.input.chars().count();
+    ui.comp_key.clear();
+    ui.comp_i = 0;
+    ui.toast = "在回这句".into();
+    true
+}
+
+fn strip_reply(input: &str) -> String {
+    let Some(rest) = input.strip_prefix("↩ ") else {
+        return input.to_string();
+    };
+    match rest.find('\n') {
+        Some(i) => rest[i + 1..].to_string(),
+        None => String::new(),
+    }
 }
 
 fn click_name(ui: &mut UiState, col: u16, row: u16) {
@@ -2054,11 +2099,12 @@ async fn drive(
             if !stream {
                 continue;
             }
+            // 终稿前不画正文。Delta / Replace 只留在本机 Acc，不进房间。
             let (phase, text) = match ev {
                 Ev::Status(s) => (Phase::Thinking, s),
-                Ev::Delta(s) => (Phase::Streaming, s),
-                Ev::Replace(s) => (Phase::Replace, s),
                 Ev::Note(s) => (Phase::Note, s),
+                Ev::Pulse(s) => (Phase::Pulse, s),
+                Ev::Delta(_) | Ev::Replace(_) => continue,
             };
             let _ = net2.send(prog(&meta, phase, text)).await;
         }
@@ -2211,6 +2257,16 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }),
             };
             let _ = to;
+            if phase == Phase::Pulse {
+                let text = text.trim();
+                if !text.is_empty() {
+                    ui.pulses.insert(job_id, text.to_string());
+                }
+                return;
+            }
+            if matches!(phase, Phase::Done | Phase::Error) {
+                ui.pulses.remove(&job_id);
+            }
             note_unread(ui, scope, peer.as_deref());
             if phase == Phase::Note {
                 let text = text.trim();
@@ -2264,7 +2320,7 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                         b.text = text;
                         b.status.clear();
                     }
-                    Phase::Note => {}
+                    Phase::Note | Phase::Pulse => {}
                 }
             } else {
                 let bubble = Bubble {
@@ -3341,7 +3397,9 @@ mod tests {
             want_update: false,
             want_reconnect: false,
             palette: Palette::vivid(),
+            pulses: HashMap::new(),
             ask_marks: Vec::new(),
+            reply_marks: Vec::new(),
             name_marks: Vec::new(),
         }
     }
@@ -3842,6 +3900,32 @@ mod tests {
         assert_eq!(ui.toast, "已丢给 rumi");
         hand_error(&mut ui, Some(&tx), 1, 1);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reply_icon_quotes_into_the_composer() {
+        let mut ui = sample();
+        ui.reply_marks = vec![ReplyHit {
+            x: 4,
+            y: 2,
+            w: 2,
+            text: "↩ bob：登录态用什么存".into(),
+        }];
+        click_reply(&mut ui, 4, 2);
+        assert_eq!(ui.input, "↩ bob：登录态用什么存\n");
+        assert_eq!(ui.cursor, ui.input.chars().count());
+        assert_eq!(ui.toast, "在回这句");
+
+        ui.input.push_str("接着说");
+        ui.cursor = ui.input.chars().count();
+        ui.reply_marks[0].text = "↩ alice：另一句".into();
+        click_reply(&mut ui, 5, 2);
+        assert_eq!(ui.input, "↩ alice：另一句\n接着说");
+        assert_eq!(ui.cursor, ui.input.chars().count());
+
+        let kept = ui.input.clone();
+        assert!(!click_reply(&mut ui, 0, 0));
+        assert_eq!(ui.input, kept);
     }
 
     #[test]

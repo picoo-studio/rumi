@@ -2,6 +2,7 @@ mod cli;
 mod copilot;
 mod hub;
 mod intent;
+mod ledger;
 mod protocol;
 mod theme;
 mod tui;
