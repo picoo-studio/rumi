@@ -44,7 +44,7 @@ GitHub Actions builds the APK. You do not need Gradle or Android Studio.
 
 The artifact is kept for 30 days.
 
-Pushing a `v*` tag (for example `v0.1.0`) on a commit that changes the Android app or this workflow also runs the build and attaches `rumi.apk` to that GitHub Release. If a tag push does not start a run, use **Run workflow** on the tag, or push the tag together with a commit that touches `mobile/android`.
+Pushing a `v*` tag (for example `v0.1.0`) also runs this workflow and attaches `rumi.apk` to that GitHub Release. Tag pushes are not limited to Android path changes.
 
 ## Signing
 
