@@ -9,20 +9,16 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::Instant;
 
 use crate::protocol::{Line, Scope, STOPPED};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ev {
+    /// Live indicator. The room shows this on the spinner, not as a chat line.
     #[allow(dead_code)]
     Status(String),
     Delta(String),
     Replace(String),
-    /// One line worth keeping in the room while the job continues.
-    Note(String),
-    /// Key line under the spinner. Sent at minute marks, not a chat line.
-    Pulse(String),
     /// Hidden run log. Never a chat line, never sent to the room.
     Trace(String),
 }
@@ -35,9 +31,6 @@ pub struct Acc {
     status: String,
     err: Option<String>,
     saw_json: bool,
-    pending: String,
-    last_note: String,
-    hint: String,
 }
 
 pub struct Opts {
@@ -156,8 +149,7 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
     let data = v.get("data");
     match kind {
         "assistant.turn_start" | "model.call_start" => {
-            // 先 Note，再清 live。句号留在气泡里会被终稿盖掉。
-            flush_pending(acc, out);
+            // 清掉草稿。中途那句不进房间，终稿才进。
             acc.streamed.clear();
             if !acc.answer.is_empty() {
                 out.push(Ev::Replace(String::new()));
@@ -178,13 +170,8 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             }
         }
         "tool.execution_start" => {
-            flush_pending(acc, out);
             if !acc.answer.is_empty() || !acc.streamed.is_empty() {
                 out.push(Ev::Replace(String::new()));
-            }
-            let hint = tool_hint(data);
-            if !hint.is_empty() {
-                acc.hint = hint;
             }
             push_status(acc, out, tool_step(data));
             out.push(Ev::Trace(tool_trace(data)));
@@ -221,23 +208,19 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
         "assistant.message" => {
             if let Some(c) = data.and_then(|d| d.get("content")).and_then(|x| x.as_str()) {
                 let tools = has_tools(data);
-                if !c.is_empty() && c != acc.streamed && !tools {
-                    acc.streamed = c.to_string();
-                    out.push(Ev::Replace(c.to_string()));
-                }
-                if !c.is_empty() {
-                    acc.answer = c.to_string();
-                }
-                let line = one_line(c);
-                if !line.is_empty() {
-                    if tools {
-                        acc.pending.clear();
-                        push_note(acc, out, &line);
+                if tools {
+                    // 带工具的半截只留在终稿里，不另起一条。
+                    if !c.is_empty() {
+                        acc.answer = c.to_string();
                         out.push(Ev::Replace(String::new()));
                         acc.streamed.clear();
-                    } else {
-                        acc.pending = line;
                     }
+                } else if !c.is_empty() {
+                    if c != acc.streamed {
+                        acc.streamed = c.to_string();
+                        out.push(Ev::Replace(c.to_string()));
+                    }
+                    acc.answer = c.to_string();
                 }
             }
         }
@@ -272,23 +255,6 @@ fn push_status(acc: &mut Acc, out: &mut Vec<Ev>, status: impl AsRef<str>) {
     out.push(Ev::Status(acc.status.clone()));
 }
 
-fn flush_pending(acc: &mut Acc, out: &mut Vec<Ev>) {
-    if acc.pending.is_empty() {
-        return;
-    }
-    let line = std::mem::take(&mut acc.pending);
-    push_note(acc, out, &line);
-}
-
-fn push_note(acc: &mut Acc, out: &mut Vec<Ev>, text: &str) {
-    let text = one_line(text);
-    if text.is_empty() || text == acc.last_note {
-        return;
-    }
-    acc.last_note = text.clone();
-    out.push(Ev::Note(text));
-}
-
 fn has_tools(data: Option<&Value>) -> bool {
     data.and_then(|d| d.get("toolRequests"))
         .and_then(|v| v.as_array())
@@ -311,99 +277,6 @@ pub fn one_line(text: &str) -> String {
         out.push(ch);
     }
     out
-}
-
-const MARKS_SECS: &[u64] = &[60, 300, 600];
-
-pub fn next_mark_secs(sent: usize) -> Option<u64> {
-    if sent >= 24 {
-        return None;
-    }
-    if sent < MARKS_SECS.len() {
-        return Some(MARKS_SECS[sent]);
-    }
-    let extra = (sent - MARKS_SECS.len()) as u64 + 1;
-    Some(600 + extra * 600)
-}
-
-pub fn beat_line(secs: u64, live: &str) -> String {
-    let mins = secs / 60;
-    let label = if mins > 0 && secs.is_multiple_of(60) {
-        format!("{mins} 分钟")
-    } else {
-        format!("{secs} 秒")
-    };
-    let live = one_line(live);
-    if live.is_empty() {
-        format!("{label} · 仍在进行")
-    } else {
-        format!("{label} · {live}")
-    }
-}
-
-pub fn due_marks(elapsed_secs: u64, sent: usize) -> Vec<u64> {
-    let mut out = Vec::new();
-    let mut sent = sent;
-    while let Some(mark) = next_mark_secs(sent) {
-        if elapsed_secs < mark {
-            break;
-        }
-        out.push(mark);
-        sent += 1;
-    }
-    out
-}
-
-fn beat_wait(started: Instant, sent: usize) -> Duration {
-    match next_mark_secs(sent) {
-        Some(mark) => Duration::from_secs(mark).saturating_sub(started.elapsed()),
-        None => Duration::from_secs(3600),
-    }
-}
-
-async fn send_due(
-    tx: &mpsc::Sender<Ev>,
-    started: Instant,
-    sent: usize,
-    live: &str,
-    note: &str,
-    hint: &str,
-) -> usize {
-    let mut sent = sent;
-    for _mark in due_marks(started.elapsed().as_secs(), sent) {
-        let _ = tx.send(Ev::Pulse(key_line(hint, note, live))).await;
-        sent += 1;
-    }
-    sent
-}
-
-/// 分钟点底下那一行。时间在转圈上，这里只留关键信息。
-pub fn key_line(hint: &str, note: &str, live: &str) -> String {
-    let hint = one_line(hint);
-    let note = one_line(note);
-    let live = one_line(live);
-    if !note.is_empty() && !hint.is_empty() && note != hint {
-        return one_line(&format!("{note} · {hint}"));
-    }
-    if !hint.is_empty() {
-        return hint;
-    }
-    if !note.is_empty() {
-        return note;
-    }
-    if live.is_empty() {
-        "仍在进行".into()
-    } else {
-        live
-    }
-}
-
-fn tool_hint(data: Option<&Value>) -> String {
-    let title = str_field(data, "toolTitle");
-    if !title.is_empty() {
-        return one_line(&title);
-    }
-    arg_target(data)
 }
 
 /// Path or command. Prefer this over the title: the room never sees it.
@@ -784,11 +657,7 @@ impl Engine {
             return Err(e);
         }
         let mut acc = Acc::default();
-        let started = Instant::now();
-        let mut sent = 0usize;
-        let mut live = String::from("正在发送中");
         let result = loop {
-            let wait = beat_wait(started, sent);
             tokio::select! {
                 biased;
                 changed = cancel.changed() => {
@@ -796,9 +665,6 @@ impl Engine {
                         let _ = self.rpc.call("session.abort", json!({"sessionId": sid})).await;
                         break Err(STOPPED.into());
                     }
-                }
-                _ = tokio::time::sleep(wait), if next_mark_secs(sent).is_some() => {
-                    sent = send_due(tx, started, sent, &live, &acc.last_note, &acc.hint).await;
                 }
                 ev = events.recv() => {
                     let Some(ev) = ev else {
@@ -812,12 +678,8 @@ impl Engine {
                     let mut out = Vec::new();
                     feed(&mut acc, &line, &mut out);
                     for item in out {
-                        if let Ev::Status(s) = &item {
-                            live = s.clone();
-                        }
                         let _ = tx.send(item).await;
                     }
-                    sent = send_due(tx, started, sent, &live, &acc.last_note, &acc.hint).await;
                     if kind == "session.error" || kind == "session.idle" || kind == "assistant.idle" {
                         break finish(&acc);
                     }
@@ -1178,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn speak_then_work_keeps_first_line() {
+    fn speak_then_work_keeps_the_answer_off_the_live_line() {
         let mut acc = Acc::default();
         let mut out = Vec::new();
         feed(
@@ -1192,28 +1054,24 @@ mod tests {
             &mut out,
         );
         assert_eq!(acc.answer, "先看输入框");
-        assert!(!out.iter().any(|e| matches!(e, Ev::Note(_))));
+        assert!(out
+            .iter()
+            .all(|e| !matches!(e, Ev::Status(s) if s.contains("先看输入框"))));
         feed(
             &mut acc,
             r#"{"type":"assistant.turn_start","data":{}}"#,
             &mut out,
         );
-        let note_at = out
+        assert!(out
             .iter()
-            .position(|e| matches!(e, Ev::Note(s) if s == "先看输入框"))
-            .expect("note");
-        let clear_at = out
-            .iter()
-            .position(|e| matches!(e, Ev::Replace(s) if s.is_empty()))
-            .expect("clear");
-        assert!(note_at < clear_at, "note before clear: {out:?}");
+            .any(|e| matches!(e, Ev::Replace(s) if s.is_empty())));
         assert!(acc.streamed.is_empty());
         assert_eq!(acc.answer, "先看输入框");
         assert_eq!(finish(&acc).unwrap(), "先看输入框");
     }
 
     #[test]
-    fn tool_start_clears_live_after_note() {
+    fn tool_start_sets_status_without_echoing_the_line() {
         let mut acc = Acc::default();
         let mut out = Vec::new();
         feed(
@@ -1226,24 +1084,20 @@ mod tests {
             r#"{"type":"assistant.message","data":{"content":"先看输入框"}}"#,
             &mut out,
         );
-        assert!(!out.iter().any(|e| matches!(e, Ev::Note(_))));
         feed(
             &mut acc,
             r#"{"type":"tool.execution_start","data":{"toolName":"view"}}"#,
             &mut out,
         );
-        let note_at = out
+        assert!(out
             .iter()
-            .position(|e| matches!(e, Ev::Note(s) if s == "先看输入框"))
-            .expect("note");
-        let clear_at = out
-            .iter()
-            .position(|e| matches!(e, Ev::Replace(s) if s.is_empty()))
-            .expect("clear");
-        assert!(note_at < clear_at, "note before clear: {out:?}");
+            .any(|e| matches!(e, Ev::Replace(s) if s.is_empty())));
         assert!(out
             .iter()
             .any(|e| matches!(e, Ev::Status(s) if s == "正在读文件中")));
+        assert!(out
+            .iter()
+            .all(|e| !matches!(e, Ev::Status(s) if s.contains("先看输入框"))));
         assert_eq!(acc.answer, "先看输入框");
         assert_eq!(finish(&acc).unwrap(), "先看输入框");
     }
@@ -1356,7 +1210,7 @@ mod tests {
     }
 
     #[test]
-    fn summary_with_tools_is_a_note() {
+    fn summary_with_tools_stays_in_the_answer() {
         let mut acc = Acc::default();
         let mut out = Vec::new();
         feed(
@@ -1364,21 +1218,20 @@ mod tests {
             r#"{"type":"assistant.message","data":{"content":"先看输入框\n然后改","toolRequests":[{"name":"view"}]}}"#,
             &mut out,
         );
-        let note_at = out
+        assert!(out
             .iter()
-            .position(|e| matches!(e, Ev::Note(s) if s == "先看输入框"))
-            .expect("note");
-        let clear_at = out
-            .iter()
-            .position(|e| matches!(e, Ev::Replace(s) if s.is_empty()))
-            .expect("clear");
-        assert!(note_at < clear_at, "note before clear: {out:?}");
+            .any(|e| matches!(e, Ev::Replace(s) if s.is_empty())));
+        assert!(out.iter().all(|e| match e {
+            Ev::Status(s) | Ev::Delta(s) | Ev::Replace(s) | Ev::Trace(s) => {
+                !s.contains("先看输入框")
+            }
+        }));
         assert!(acc.streamed.is_empty());
         assert_eq!(finish(&acc).unwrap(), "先看输入框\n然后改");
     }
 
     #[test]
-    fn final_message_is_not_a_note() {
+    fn final_message_is_the_answer() {
         let mut acc = Acc::default();
         let mut out = Vec::new();
         feed(
@@ -1387,11 +1240,14 @@ mod tests {
             &mut out,
         );
         feed(&mut acc, r#"{"type":"session.idle","data":{}}"#, &mut out);
-        assert!(out.iter().all(|e| !matches!(e, Ev::Note(_))));
+        assert_eq!(finish(&acc).unwrap(), "改好了");
+        assert!(out
+            .iter()
+            .all(|e| !matches!(e, Ev::Status(s) if s.contains("改好了"))));
     }
 
     #[test]
-    fn continued_message_notes_before_next_tool() {
+    fn next_tool_does_not_echo_the_previous_line() {
         let mut acc = Acc::default();
         let mut out = Vec::new();
         feed(
@@ -1406,7 +1262,11 @@ mod tests {
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Note(s) if s == "查完了")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "正在改文件中")));
+        assert!(out
+            .iter()
+            .all(|e| !matches!(e, Ev::Status(s) if s.contains("查完了"))));
+        assert_eq!(finish(&acc).unwrap(), "查完了");
     }
 
     #[test]
@@ -1424,11 +1284,8 @@ mod tests {
             r#"{"type":"session.compaction_complete","data":{"summaryContent":"旧对话：输入框还是单行","success":true}}"#,
             &mut out,
         );
-        assert!(out.iter().all(|e| !matches!(e, Ev::Note(_))));
         assert!(out.iter().all(|e| match e {
-            Ev::Note(s) | Ev::Pulse(s) | Ev::Delta(s) | Ev::Replace(s) | Ev::Trace(s) => {
-                !s.contains("输入框还是单行")
-            }
+            Ev::Delta(s) | Ev::Replace(s) | Ev::Trace(s) => !s.contains("输入框还是单行"),
             Ev::Status(_) => true,
         }));
         assert_eq!(finish(&acc).unwrap(), "改好了");
@@ -1446,23 +1303,6 @@ mod tests {
         assert!(out
             .iter()
             .any(|e| matches!(e, Ev::Status(s) if s == "在改输入框")));
-    }
-
-    #[test]
-    fn beats_at_key_minutes() {
-        assert!(due_marks(59, 0).is_empty());
-        assert_eq!(due_marks(61, 0), vec![60]);
-        assert_eq!(due_marks(600, 0), vec![60, 300, 600]);
-        assert_eq!(due_marks(1200, 3), vec![1200]);
-        assert_eq!(beat_line(300, "正在读文件中"), "5 分钟 · 正在读文件中");
-        assert_eq!(beat_line(60, ""), "1 分钟 · 仍在进行");
-        assert_eq!(
-            key_line("看 auth", "先看输入框", "正在读文件中"),
-            "先看输入框 · 看 auth"
-        );
-        assert_eq!(key_line("", "先看输入框", "正在思考中"), "先看输入框");
-        assert_eq!(key_line("", "", "正在思考中"), "正在思考中");
-        assert_eq!(key_line("", "", ""), "仍在进行");
     }
 
     struct Stop(PathBuf);

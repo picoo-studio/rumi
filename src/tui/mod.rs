@@ -156,8 +156,6 @@ struct UiState {
     pub want_update: bool,
     pub want_reconnect: bool,
     pub palette: Palette,
-    /// job_id → 转圈下面那行关键信息。说完就清。
-    pulses: HashMap<String, String>,
     ask_marks: Vec<AskHit>,
     reply_marks: Vec<ReplyHit>,
     name_marks: Vec<NameHit>,
@@ -225,7 +223,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         want_update: false,
         want_reconnect: false,
         palette: theme::load(),
-        pulses: HashMap::new(),
         ask_marks: Vec::new(),
         reply_marks: Vec::new(),
         name_marks: Vec::new(),
@@ -1884,7 +1881,19 @@ async fn run_rumi(
         let _ = net
             .send(prog(&job, Phase::Thinking, "正在判断这句".into()))
             .await;
-        match judge_steer(&job, &net, &bin, &cwd, &cancel, &asked, &prior, &log, rec.clone()).await {
+        match judge_steer(
+            &job,
+            &net,
+            &bin,
+            &cwd,
+            &cancel,
+            &asked,
+            &prior,
+            &log,
+            rec.clone(),
+        )
+        .await
+        {
             SteerStep::Died(e) => {
                 finish(&net, &job, Err(e)).await;
                 return;
@@ -2173,19 +2182,6 @@ async fn edit_turn(
     }
 }
 
-/// 纯状态已经在转圈上。这种不要再由 rumi 发一条。
-fn rumi_key_text(text: &str) -> Option<&str> {
-    let t = text.trim();
-    if t.is_empty() || t == "仍在进行" || t == "正在思考中" {
-        return None;
-    }
-    if t.starts_with("正在") && t.ends_with('中') && !t.contains('·') && t.chars().count() <= 12
-    {
-        return None;
-    }
-    Some(t)
-}
-
 fn turn_rec(job: &JobReq) -> Option<Arc<crate::archive::Rec>> {
     crate::data_dir()
         .and_then(|dir| crate::archive::open_turn(dir, &job.job_id, &job.asker, &job.text))
@@ -2230,7 +2226,6 @@ async fn drive(
     let net2 = net.clone();
     let meta = job.clone();
     let forward = async move {
-        let mut said = String::new();
         let mut draft = String::new();
         while let Some(ev) = ev_rx.recv().await {
             if let Some(log) = &log {
@@ -2255,31 +2250,12 @@ async fn drive(
             if !stream {
                 continue;
             }
-            // 终稿前不画正文。Delta / Replace 只留在本机 Acc，不进房间。
-            // rumi 的首句不再另起一条插到转圈上面。关键信息由 rumi 一个用户发。
-            if meta.rumi {
-                if let Ev::Note(s) | Ev::Pulse(s) = &ev {
-                    if let Some(text) = rumi_key_text(s) {
-                        if text != said {
-                            said = text.to_string();
-                            let _ = net2
-                                .send(ClientMsg::Rumi {
-                                    to: meta.asker.clone(),
-                                    text: said.clone(),
-                                })
-                                .await;
-                        }
-                    }
-                    continue;
-                }
-            }
-            let (phase, text) = match ev {
-                Ev::Status(s) => (Phase::Thinking, s),
-                Ev::Note(s) => (Phase::Note, s),
-                Ev::Pulse(s) => (Phase::Pulse, s),
-                Ev::Delta(_) | Ev::Replace(_) | Ev::Trace(_) => continue,
+            // 终稿前不画正文。Delta / Replace 只留在本机，不进房间。
+            // 中途状态只更新转圈，不另发一条。
+            let Ev::Status(text) = ev else {
+                continue;
             };
-            let _ = net2.send(prog(&meta, phase, text)).await;
+            let _ = net2.send(prog(&meta, Phase::Thinking, text)).await;
         }
     };
     let voice = voice.to_string();
@@ -2530,41 +2506,10 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }),
             };
             let _ = to;
-            if phase == Phase::Other {
+            if matches!(phase, Phase::Other | Phase::Note | Phase::Pulse) {
                 return;
-            }
-            if phase == Phase::Pulse {
-                let text = text.trim();
-                if !text.is_empty() {
-                    ui.pulses.insert(job_id, text.to_string());
-                }
-                return;
-            }
-            if matches!(phase, Phase::Done | Phase::Error) {
-                ui.pulses.remove(&job_id);
             }
             note_unread(ui, scope, peer.as_deref());
-            if phase == Phase::Note {
-                let text = text.trim();
-                if text.is_empty() {
-                    return;
-                }
-                place_bubble(
-                    ui,
-                    Bubble {
-                        job_id: Some(job_id),
-                        scope,
-                        peer,
-                        kind: Kind::Copilot,
-                        from: runner,
-                        text: text.to_string(),
-                        status: String::new(),
-                        phase: Phase::Done,
-                        ts,
-                    },
-                );
-                return;
-            }
             if let Some(b) = ui
                 .bubbles
                 .iter_mut()
@@ -3389,19 +3334,6 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     #[test]
-    fn rumi_key_skips_bare_status() {
-        assert_eq!(rumi_key_text(""), None);
-        assert_eq!(rumi_key_text("正在思考中"), None);
-        assert_eq!(rumi_key_text("仍在进行"), None);
-        assert_eq!(rumi_key_text("正在读文件中"), None);
-        assert_eq!(rumi_key_text("看 auth"), Some("看 auth"));
-        assert_eq!(
-            rumi_key_text("先看输入框 · 看 auth"),
-            Some("先看输入框 · 看 auth")
-        );
-    }
-
-    #[test]
     fn drop_keeps_the_io_reason() {
         let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unexpected eof");
         assert!(read_why(&eof).starts_with("hub 关掉了连接"));
@@ -3747,7 +3679,6 @@ mod tests {
             want_update: false,
             want_reconnect: false,
             palette: Palette::vivid(),
-            pulses: HashMap::new(),
             ask_marks: Vec::new(),
             reply_marks: Vec::new(),
             name_marks: Vec::new(),
@@ -3847,33 +3778,27 @@ mod tests {
     }
 
     #[test]
-    fn note_lands_above_spinner() {
+    fn note_and_pulse_do_not_become_chat_rows() {
         let mut ui = sample();
-        apply_server(
-            &mut ui,
-            ServerMsg::Prog {
-                job_id: "note1".into(),
-                scope: Scope::Room,
-                asker: "alice".into(),
-                runner: "bob".into(),
-                to: None,
-                phase: Phase::Note,
-                text: "先看输入框".into(),
-                ts: 2,
-            },
-        );
-        let note = ui
-            .bubbles
-            .iter()
-            .position(|b| b.text == "先看输入框")
-            .unwrap();
-        let spin = ui
-            .bubbles
-            .iter()
-            .position(|b| b.phase == Phase::Thinking)
-            .unwrap();
-        assert!(note < spin);
-        assert_eq!(ui.bubbles[spin].phase, Phase::Thinking);
+        let before = ui.bubbles.len();
+        for phase in [Phase::Note, Phase::Pulse] {
+            apply_server(
+                &mut ui,
+                ServerMsg::Prog {
+                    job_id: "note1".into(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    runner: "bob".into(),
+                    to: None,
+                    phase,
+                    text: "先看输入框".into(),
+                    ts: 2,
+                },
+            );
+        }
+        assert_eq!(ui.bubbles.len(), before);
+        assert!(ui.bubbles.iter().all(|b| b.text != "先看输入框"));
+        assert!(ui.bubbles.iter().any(|b| b.phase == Phase::Thinking));
     }
 
     #[test]

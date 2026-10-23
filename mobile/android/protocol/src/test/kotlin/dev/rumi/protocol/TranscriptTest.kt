@@ -7,7 +7,7 @@ import kotlin.test.assertTrue
 
 class TranscriptTest {
     @Test
-    fun progPhasesShareOneLiveRowAndNoteStaysSeparate() {
+    fun progPhasesShareOneLiveRowAndNoteDoesNotOpenAChatLine() {
         val room = Transcript()
         room.on(prog(Phase.Thinking, "正在想"))
         room.on(prog(Phase.Streaming, "hel"))
@@ -18,13 +18,12 @@ class TranscriptTest {
         room.on(prog(Phase.Done, "pong"))
 
         val rows = room.snapshot()
-        assertEquals(2, rows.size)
+        assertEquals(1, rows.size)
         val live = assertIs<Row.Job>(rows[0]).live
         assertEquals(Phase.Done, live.phase)
         assertEquals("pong", live.body)
         assertEquals("", live.status)
         assertEquals("", live.pulse)
-        assertEquals("看了一眼", assertIs<Row.Note>(rows[1]).text)
     }
 
     @Test
@@ -34,7 +33,7 @@ class TranscriptTest {
         room.on(prog(Phase.Pulse, "tick"))
         val mid = assertIs<Row.Job>(room.snapshot().single()).live
         assertEquals("partial", mid.body)
-        assertEquals("tick", mid.pulse)
+        assertEquals("", mid.pulse)
         assertTrue(mid.running)
 
         room.on(prog(Phase.Done, ""))

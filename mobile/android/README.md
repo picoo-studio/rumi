@@ -2,9 +2,9 @@
 
 Jetpack Compose chat client for a rumi hub. It speaks the existing protocol (4-byte little-endian length prefix, then a JSON object tagged with `t`). It does not speak a new one, and it does not run Copilot.
 
-The phone joins with `agent = false` and `editor = false`. Copilot and edit stay on the Mac `rumi --edit` client. Turn on **Ask**, tap that Mac in the presence list (it shows up as a copilot), and Send. The hub hands the job to the desktop client. This app only renders the room: messages, and `Prog` phases `thinking`, `streaming`, `replace`, `note`, `pulse`, `done`, and `error`.
+The phone joins with `agent = false` and `editor = false`. Copilot and edit stay on the Mac `rumi --edit` client. Turn on **Ask**, tap that Mac in the presence list (it shows up as a copilot), and Send. The hub hands the job to the desktop client. This app only renders the room: messages, a live `thinking` line while work runs, and `done` or `error` when it finishes.
 
-The hub does not fan `streaming` or `replace` out to other clients today. The transcript still applies those phases when a frame arrives. What you will see from a current hub is `thinking`, `note`, `pulse`, and `done`.
+The hub does not fan `streaming`, `replace`, `note`, or `pulse` out to other clients. `note` and `pulse` are ignored if an older frame still arrives, so they do not become chat rows. What you will see from a current hub is `thinking`, then `done`.
 
 ## Run against a Mac on the same LAN
 
