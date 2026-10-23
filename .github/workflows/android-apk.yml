@@ -3,17 +3,12 @@ name: Android APK
 on:
   workflow_dispatch:
   pull_request:
-    paths:
-      - "mobile/android/**"
-      - ".github/workflows/android-apk.yml"
   push:
-    branches:
-      - "**"
     tags:
       - "v*"
-    paths:
-      - "mobile/android/**"
-      - ".github/workflows/android-apk.yml"
+    branches:
+      - "**"
+      - "cursor/**"
 
 permissions:
   contents: write
