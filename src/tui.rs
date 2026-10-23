@@ -212,8 +212,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     tokio::spawn(async move {
         let _ = copilot::warm(warm_bin, true).await;
     });
-    let mut history: Vec<String> = Vec::new();
-    let mut hist_pos: Option<usize> = None;
+    let mut input_hist = InputHist::default();
 
     if opts.name.is_some() {
         ui.busy = true;
@@ -249,8 +248,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 if handle_key(
                     &mut ui,
                     ev,
-                    &mut history,
-                    &mut hist_pos,
+                    &mut input_hist,
                     net_tx.as_ref(),
                     &mut inflight,
                     &tx,
@@ -320,8 +318,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             &mut queue,
                             net_tx.as_ref(),
                             &tx,
-                            &bin,
-                            &cwd,
+                            CopilotLoc { bin: &bin, cwd: &cwd },
                             &mut job_gen,
                             &ui.name,
                         );
@@ -334,16 +331,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     Err(e) => {
                         if ui.screen == Screen::Room {
                             let why = format!("重连失败: {e}");
-                            schedule_reconnect(
-                                &mut recon_fails,
-                                &recon_gen,
-                                &tx,
-                                &opts,
-                                &ui.name,
-                                &ui.login,
-                                &mut ui.toast,
-                                &why,
-                            );
+                            schedule_reconnect(&mut ui, &mut recon_fails, &recon_gen, &tx, &opts, &why);
                         } else {
                             ui.screen = Screen::Login;
                             ui.toast = e;
@@ -376,7 +364,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     };
                     if req.scope == Scope::Dm && !ui.accept_dm {
                         if reissue_wait > 0 {
-                            reissue_wait -= 1;
+                            reissue_wait = reissue_wait.saturating_sub(1);
                             note_retry_fail(&mut ui, "未接受私信任务");
                         }
                         if let Some(net) = &net_tx {
@@ -385,21 +373,17 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     } else if tracked(&inflight, &queue, &req.job_id) {
                         // 活着的 job_id 不再开第二轮。待重新指派的旧 id 不算。
                     } else if inflight.is_some() {
-                        if reissue_wait > 0 {
-                            reissue_wait -= 1;
-                        }
+                        reissue_wait = reissue_wait.saturating_sub(1);
                         queue.push_back(req);
                         ui.queued = queue.len();
                     } else if let Some(net) = net_tx.clone() {
-                        if reissue_wait > 0 {
-                            reissue_wait -= 1;
-                        }
+                        reissue_wait = reissue_wait.saturating_sub(1);
                         job_gen = job_gen.wrapping_add(1);
                         inflight = Some(start_job(req, net, tx.clone(), &bin, &cwd, true, job_gen));
                     }
                 } else if let ServerMsg::Err { message } = msg {
                     if reissue_wait > 0 {
-                        reissue_wait -= 1;
+                        reissue_wait = reissue_wait.saturating_sub(1);
                         note_retry_fail(&mut ui, &message);
                     } else {
                         apply_server(&mut ui, ServerMsg::Err { message });
@@ -439,16 +423,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 net_tx = None;
                 if !ui.want_restart {
                     let why = ui.toast.clone();
-                    schedule_reconnect(
-                        &mut recon_fails,
-                        &recon_gen,
-                        &tx,
-                        &opts,
-                        &ui.name,
-                        &ui.login,
-                        &mut ui.toast,
-                        &why,
-                    );
+                    schedule_reconnect(&mut ui, &mut recon_fails, &recon_gen, &tx, &opts, &why);
                 }
             }
             Note::Update(result) => match result {
@@ -470,8 +445,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         &mut queue,
                         net_tx.as_ref(),
                         &tx,
-                        &bin,
-                        &cwd,
+                        CopilotLoc { bin: &bin, cwd: &cwd },
                         &mut job_gen,
                         &ui.name,
                     );
@@ -483,16 +457,20 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 ui.queued = queue.len();
             }
         }
-        let _ = hist_pos;
     }
     Ok(ui.want_restart)
+}
+
+#[derive(Default)]
+struct InputHist {
+    items: Vec<String>,
+    pos: Option<usize>,
 }
 
 fn handle_key(
     ui: &mut UiState,
     ev: Event,
-    history: &mut Vec<String>,
-    hist_pos: &mut Option<usize>,
+    hist: &mut InputHist,
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     inflight: &mut Option<Inflight>,
     notes: &mpsc::UnboundedSender<Note>,
@@ -514,7 +492,7 @@ fn handle_key(
             }
             match ui.screen {
                 Screen::Login => login_key(ui, key, notes, opts),
-                Screen::Room => room_key(ui, key, history, hist_pos, net_tx, inflight),
+                Screen::Room => room_key(ui, key, &mut hist.items, &mut hist.pos, net_tx, inflight),
             }
         }
         Event::Resize(_, _) => false,
@@ -996,21 +974,19 @@ fn backoff_ms(fails: u32) -> u64 {
 }
 
 fn schedule_reconnect(
+    ui: &mut UiState,
     fails: &mut u32,
     gen: &Arc<AtomicU64>,
     notes: &mpsc::UnboundedSender<Note>,
     opts: &ClientOpts,
-    name: &str,
-    login: &str,
-    toast: &mut String,
     why: &str,
 ) {
     *fails += 1;
     if *fails > RECONNECT_MAX {
-        *toast = format!("{why} · 不再重连");
+        ui.toast = format!("{why} · 不再重连");
         return;
     }
-    *toast = format!("{why} · 重连中");
+    ui.toast = format!("{why} · 重连中");
     let wait = Duration::from_millis(backoff_ms(*fails));
     let mine = gen.fetch_add(1, Ordering::SeqCst) + 1;
     let gen = gen.clone();
@@ -1020,10 +996,10 @@ fn schedule_reconnect(
     let token = opts.token.clone();
     let data = opts.data.clone();
     let editor = opts.edit;
-    let who = if name.is_empty() {
-        login.to_string()
+    let who = if ui.name.is_empty() {
+        ui.login.clone()
     } else {
-        name.to_string()
+        ui.name.clone()
     };
     tokio::spawn(async move {
         tokio::time::sleep(wait).await;
@@ -1315,21 +1291,24 @@ fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String> {
     }
 }
 
+struct CopilotLoc<'a> {
+    bin: &'a std::path::Path,
+    cwd: &'a std::path::Path,
+}
+
 fn pump_job(
     inflight: &mut Option<Inflight>,
     queue: &mut VecDeque<JobReq>,
     net: Option<&mpsc::Sender<ClientMsg>>,
     notes: &mpsc::UnboundedSender<Note>,
-    bin: &std::path::Path,
-    cwd: &std::path::Path,
+    loc: CopilotLoc<'_>,
     job_gen: &mut u64,
     name: &str,
 ) -> Pump {
     if inflight.is_some() || net.is_none() {
         return Pump { reissued: false, failed: None };
     }
-    if queue.front().is_some_and(|job| job.reissue) {
-        let job = queue.pop_front().expect("front");
+    if let Some(job) = queue.pop_front_if(|job| job.reissue) {
         let msg = match reissue_msg(&job, name) {
             Ok(msg) => msg,
             Err(why) => return Pump { reissued: false, failed: Some(why) },
@@ -1347,7 +1326,7 @@ fn pump_job(
     let net = net.cloned().expect("online");
     *job_gen = job_gen.wrapping_add(1);
     let gen = *job_gen;
-    *inflight = Some(start_job(job, net, notes.clone(), bin, cwd, true, gen));
+    *inflight = Some(start_job(job, net, notes.clone(), loc.bin, loc.cwd, true, gen));
     Pump { reissued: false, failed: None }
 }
 
@@ -2296,8 +2275,6 @@ fn push_bubble(
     let live = b.phase == Phase::Thinking || (b.text.is_empty() && b.phase == Phase::Streaming);
     let body = if live {
         working_line(ui, &b.status)
-    } else if b.phase == Phase::Error {
-        b.text.clone()
     } else {
         b.text.clone()
     };
@@ -2904,17 +2881,19 @@ fn slot(input: &str, cursor: usize) -> Option<Slot> {
         return gap_name_slot(&chars, cursor);
     }
     let word: String = chars[start..end].iter().collect();
-    if start == 0 && word.starts_with('/') {
-        return Some(Slot::Cmd {
-            typed: word[1..].to_string(),
-            start,
-            end,
-        });
+    if start == 0 {
+        if let Some(typed) = word.strip_prefix('/') {
+            return Some(Slot::Cmd {
+                typed: typed.to_string(),
+                start,
+                end,
+            });
+        }
     }
     let bare = name_cmd_before(&chars, start);
-    if word.starts_with('@') {
+    if let Some(typed) = word.strip_prefix('@') {
         return Some(Slot::At {
-            typed: word[1..].to_string(),
+            typed: typed.to_string(),
             start,
             end,
             bare,
@@ -3253,8 +3232,10 @@ mod tests {
             &mut queue,
             Some(&tx),
             &notes,
-            std::path::Path::new("."),
-            std::path::Path::new("."),
+            CopilotLoc {
+                bin: std::path::Path::new("."),
+                cwd: std::path::Path::new("."),
+            },
             &mut gen,
             "ada",
         );
@@ -3301,8 +3282,10 @@ mod tests {
             &mut queue,
             Some(&tx),
             &notes,
-            std::path::Path::new("."),
-            std::path::Path::new("."),
+            CopilotLoc {
+                bin: std::path::Path::new("."),
+                cwd: std::path::Path::new("."),
+            },
             &mut gen,
             "ada",
         );
@@ -3326,8 +3309,10 @@ mod tests {
             &mut queue,
             Some(&tx),
             &notes,
-            std::path::Path::new("."),
-            std::path::Path::new("."),
+            CopilotLoc {
+                bin: std::path::Path::new("."),
+                cwd: std::path::Path::new("."),
+            },
             &mut gen,
             "ada",
         );

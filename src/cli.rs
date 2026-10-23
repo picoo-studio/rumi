@@ -72,7 +72,7 @@ fn restart_self() -> Result<(), Box<dyn std::error::Error>> {
     {
         use std::os::unix::process::CommandExt;
         let err = Command::new(exe).args(&args).exec();
-        return Err(format!("重启失败: {err}").into());
+        Err(format!("重启失败: {err}").into())
     }
     #[cfg(not(unix))]
     {

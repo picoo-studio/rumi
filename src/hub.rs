@@ -32,6 +32,11 @@ enum Life {
     Inflight,
 }
 
+struct AskFlags {
+    edit: bool,
+    rumi: bool,
+}
+
 struct Job {
     id: String,
     scope: Scope,
@@ -307,14 +312,11 @@ fn write_transient(e: &std::io::Error) -> bool {
 fn classify(msg: &ServerMsg) -> (Option<String>, bool) {
     match msg {
         ServerMsg::Prog { phase: Phase::Note, .. } => (None, true),
-        ServerMsg::Prog { phase, job_id, .. }
-            if matches!(
-                phase,
-                Phase::Thinking | Phase::Streaming | Phase::Replace
-            ) =>
-        {
-            (Some(job_id.clone()), true)
-        }
+        ServerMsg::Prog {
+            phase: Phase::Thinking | Phase::Streaming | Phase::Replace,
+            job_id,
+            ..
+        } => (Some(job_id.clone()), true),
         _ => (None, false),
     }
 }
@@ -438,7 +440,7 @@ impl Inner {
                 dm.extend(log.iter().cloned());
             }
         }
-        dm.sort_by_key(|h| hist_ts(h));
+        dm.sort_by_key(hist_ts);
         let _ = deliver(
             tx,
             &ServerMsg::Ok {
@@ -537,7 +539,7 @@ impl Inner {
                 if rumi_edit {
                     self.start_rumi(name, text);
                 } else if ask {
-                    self.assign(&runner, Scope::Room, name, None, text, false, false);
+                    self.assign(&runner, Scope::Room, name, None, text, AskFlags { edit: false, rumi: false });
                 }
             }
             ClientMsg::Dm { to, text, ask } => {
@@ -577,7 +579,7 @@ impl Inner {
                 self.send_to(name, &msg);
                 self.send_to(&to, &msg);
                 if ask {
-                    self.assign(&to, Scope::Dm, name, Some(to.clone()), text, false, false);
+                    self.assign(&to, Scope::Dm, name, Some(to.clone()), text, AskFlags { edit: false, rumi: false });
                 }
             }
             ClientMsg::Prog { job_id, scope, asker, to, phase, text } => {
@@ -602,15 +604,7 @@ impl Inner {
                         if text.is_empty() {
                             return name.to_string();
                         }
-                        self.publish(
-                            scope,
-                            &asker,
-                            &voice,
-                            to.as_deref(),
-                            nid(),
-                            Phase::Note,
-                            text,
-                        );
+                        self.publish(scope, &asker, &voice, to.as_deref(), nid(), Phase::Note, text);
                     }
                     Phase::Thinking | Phase::Streaming | Phase::Replace => {
                         if let Some(job) = self.jobs.get_mut(&job_id) {
@@ -762,7 +756,14 @@ impl Inner {
             return;
         }
         let may_edit = self.editors.contains(asker);
-        self.assign(&editor, Scope::Room, asker, None, text, may_edit, true);
+        self.assign(
+            &editor,
+            Scope::Room,
+            asker,
+            None,
+            text,
+            AskFlags { edit: may_edit, rumi: true },
+        );
     }
 
     fn rumi_say(&mut self, who: &str, to: &str, text: &str) -> String {
@@ -804,7 +805,7 @@ impl Inner {
         self.fanout(&ServerMsg::Sys { text: text.to_string(), ts }, None);
     }
 
-    fn assign(&mut self, runner: &str, scope: Scope, asker: &str, to: Option<String>, text: String, edit: bool, rumi: bool) {
+    fn assign(&mut self, runner: &str, scope: Scope, asker: &str, to: Option<String>, text: String, flags: AskFlags) {
         if !self.clients.contains_key(runner) {
             return;
         }
@@ -824,8 +825,8 @@ impl Inner {
                 answer: String::new(),
                 life: if busy { Life::Queued } else { Life::Inflight },
                 seq,
-                edit,
-                rumi,
+                edit: flags.edit,
+                rumi: flags.rumi,
             },
         );
         if !busy {
@@ -886,17 +887,11 @@ impl Inner {
 
     fn emit_terminal(&mut self, job: &Job, phase: Phase, text: String) {
         let voice = shown_runner(job);
-        self.publish(
-            job.scope,
-            &job.asker,
-            &voice,
-            job.to.as_deref(),
-            job.id.clone(),
-            phase,
-            text,
-        );
+        self.publish(job.scope, &job.asker, &voice, job.to.as_deref(), job.id.clone(), phase, text);
     }
 
+    // Note 用新 id，终态用 Job id，字段还在 self.jobs 里，收成 &Job 会和可变借用打架。
+    #[allow(clippy::too_many_arguments)]
     fn publish(
         &mut self,
         scope: Scope,

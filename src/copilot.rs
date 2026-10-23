@@ -309,7 +309,7 @@ pub fn next_mark_secs(sent: usize) -> Option<u64> {
 
 pub fn beat_line(secs: u64, live: &str) -> String {
     let mins = secs / 60;
-    let label = if mins > 0 && secs % 60 == 0 {
+    let label = if mins > 0 && secs.is_multiple_of(60) {
         format!("{mins} 分钟")
     } else {
         format!("{secs} 秒")
