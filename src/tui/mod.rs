@@ -1,47 +1,47 @@
 //! 会话事件循环：键盘、网络、任务完成都是 Note。主循环不 sync 等 Copilot。
-//! Job：ask 入队，同时一个 inflight。断线把任务标成待重新指派，重连后重新 Say，等新 Job 再跑。
+//! Job：普通 ask 同时一个 inflight。rumi 执行中可再接一段，池子两段；第二段判续、改、停，从第一段运行日志汇总用户看不到的进展，日志不进房间。断线把任务标成待重新指派，重连后重新 Say，等新 Job 再跑。
 //! 不要对旧 job_id 发 Prog。完成回推：Prog 发回 hub，由房间汇合。/stop 才清队列。
+//! 画面在同目录的部位文件里。这里不要加绘制。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Stdout, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use ratatui::Terminal;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::cli::ensure_hub;
 use crate::copilot::{self, Ev, Opts};
 use crate::intent::{self, Act};
-use crate::protocol::{hhmm, valid_name, ClientMsg, Hist, Phase, Scope, ServerMsg, RUMI, STOPPED};
-use crate::wire::{read_msg, write_msg};
+use crate::protocol::{valid_name, ClientMsg, Hist, Phase, Scope, ServerMsg, RUMI, STOPPED};
+use crate::theme::{self, Palette};
+use crate::wire::{read_msg, skippable_frame, write_msg};
 
-const ACCENT: Color = Color::Rgb(208, 208, 208);
-const YOU: Color = Color::Rgb(188, 188, 188);
-const PEER: Color = Color::Rgb(138, 138, 138);
-const SELF_CORNER: Color = Color::Rgb(238, 238, 238);
-const DIM: Color = Color::Rgb(98, 98, 98);
-const GOLD: Color = Color::Rgb(168, 168, 168);
-const MIST: Color = Color::Rgb(118, 118, 118);
-const ERR: Color = Color::Rgb(148, 148, 148);
-const ONLINE: Color = Color::Rgb(158, 158, 158);
-const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const PROMPT: &str = "❯ ";
+mod composer;
+mod frame;
+mod paint;
+mod status;
+mod suggest;
+mod transcript;
+
+use frame::draw;
+
+const WHEEL: usize = 3;
 const RECONNECT_MAX: u32 = 6;
+const RECONNECT_STABLE: Duration = Duration::from_secs(8);
 
 pub struct ClientOpts {
     pub host: String,
@@ -52,18 +52,6 @@ pub struct ClientOpts {
     pub accept_dm: bool,
     pub edit: bool,
     pub data: std::path::PathBuf,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Screen {
-    Login,
-    Room,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LoginPick {
-    Host,
-    Custom,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -96,6 +84,8 @@ struct Inflight {
     cancel: watch::Sender<bool>,
     job: JobReq,
     gen: u64,
+    /// 前一段运行日志。不进房间。第二段从这里汇总。
+    log: Arc<Mutex<RunLog>>,
 }
 
 #[derive(Clone)]
@@ -110,6 +100,10 @@ struct JobReq {
     rumi: bool,
     /// 断线挂起。job_id 已作废，必须重新 Say，等新 Job。不能拿它发 Prog。
     reissue: bool,
+    /// Non-empty: run on that agent's copilot, not the shared one.
+    voice: String,
+    /// Where the other rumi turn is, if this is the second slot.
+    prior: String,
 }
 
 enum Note {
@@ -126,12 +120,17 @@ enum Note {
     Srv(ServerMsg),
     Down(String),
     JobIdle(u64),
+    SideIdle(u64),
+    VoiceIdle(String, u64),
     Update(Result<(), String>),
 }
 
 struct UiState {
     pub name: String,
     pub peers: Vec<String>,
+    pub agents: Vec<String>,
+    pub mounts: Vec<String>,
+    pub drop_voice: Option<String>,
     pub view: View,
     pub bubbles: Vec<Bubble>,
     pub input: String,
@@ -144,19 +143,45 @@ struct UiState {
     pub queued: usize,
     pub spin: usize,
     pub unread: HashSet<String>,
-    pub screen: Screen,
     pub login: String,
-    pub login_cursor: usize,
     pub host_name: String,
-    pub pick: LoginPick,
     pub busy: bool,
+    pub want_join: Option<String>,
     pub view_h: u16,
     pub comp_i: usize,
     pub comp_key: String,
     pub stop_queued: bool,
+    pub stop_side: bool,
     pub want_restart: bool,
     pub want_update: bool,
     pub want_reconnect: bool,
+    pub palette: Palette,
+    /// job_id → 转圈下面那行关键信息。说完就清。
+    pulses: HashMap<String, String>,
+    ask_marks: Vec<AskHit>,
+    reply_marks: Vec<ReplyHit>,
+    name_marks: Vec<NameHit>,
+}
+
+pub(super) struct AskHit {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub text: String,
+}
+
+pub(super) struct ReplyHit {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub text: String,
+}
+
+pub(super) struct NameHit {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub name: String,
 }
 
 pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
@@ -164,21 +189,17 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Note>();
     let _keys = spawn_keys(tx.clone());
     let host_name = machine_name();
-    let saved = if opts.name.is_some() {
-        None
+    let login = if let Some(name) = opts.name.clone() {
+        name
     } else {
-        saved_name()
+        saved_name().unwrap_or_default()
     };
-    let pick = if saved.is_some() {
-        LoginPick::Custom
-    } else {
-        LoginPick::Host
-    };
-    let login = opts.name.clone().unwrap_or(saved.unwrap_or_default());
-    let login_cursor = login.chars().count();
     let mut ui = UiState {
-        name: opts.name.clone().unwrap_or_default(),
+        name: String::new(),
         peers: Vec::new(),
+        agents: Vec::new(),
+        mounts: Vec::new(),
+        drop_voice: None,
         view: View::Room,
         bubbles: Vec::new(),
         input: String::new(),
@@ -191,38 +212,47 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         queued: 0,
         spin: 0,
         unread: HashSet::new(),
-        screen: Screen::Login,
         login,
-        login_cursor,
         host_name,
-        pick,
         busy: false,
+        want_join: None,
         view_h: 1,
         comp_i: 0,
         comp_key: String::new(),
         stop_queued: false,
+        stop_side: false,
         want_restart: false,
         want_update: false,
         want_reconnect: false,
+        palette: theme::load(),
+        pulses: HashMap::new(),
+        ask_marks: Vec::new(),
+        reply_marks: Vec::new(),
+        name_marks: Vec::new(),
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
     let mut recon_fails: u32 = 0;
+    let mut up_at: Option<Instant> = None;
     let recon_gen = Arc::new(AtomicU64::new(0));
     let mut job_gen = 0u64;
     let mut reissue_wait: u32 = 0;
     let mut queue: VecDeque<JobReq> = VecDeque::new();
     let mut inflight: Option<Inflight> = None;
+    let mut side: Option<Inflight> = None;
+    let mut side_gen = 0u64;
+    let mut voices: HashMap<String, (u64, watch::Sender<bool>)> = HashMap::new();
+    let mut voice_gen = 0u64;
     let bin = copilot::which_bin();
     let cwd = copilot::cwd();
     let warm_bin = bin.clone();
     tokio::spawn(async move {
         let _ = copilot::warm(warm_bin, true).await;
     });
-    let mut history: Vec<String> = Vec::new();
-    let mut hist_pos: Option<usize> = None;
+    let mut input_hist = InputHist::default();
 
-    if opts.name.is_some() {
+    if !ui.login.is_empty() {
         ui.busy = true;
+        ui.toast = "连接中".into();
         spawn_boot(
             tx.clone(),
             opts.host.clone(),
@@ -239,7 +269,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         let thinking = ui
             .bubbles
             .iter()
-            .any(|b| b.phase == Phase::Thinking && visible(b, &ui));
+            .any(|b| visible(b, &ui) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
         let note = tokio::select! {
             biased;
             note = rx.recv() => note,
@@ -252,16 +282,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         let Some(note) = note else { break };
         match note {
             Note::Key(ev) => {
-                if handle_key(
-                    &mut ui,
-                    ev,
-                    &mut history,
-                    &mut hist_pos,
-                    net_tx.as_ref(),
-                    &mut inflight,
-                    &tx,
-                    &opts,
-                ) {
+                if handle_key(&mut ui, ev, &mut input_hist, net_tx.as_ref(), &mut inflight) {
                     break;
                 }
                 if ui.want_update {
@@ -269,37 +290,84 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     ui.toast = "在编译".into();
                     spawn_update(tx.clone());
                 }
+                if let Some(name) = ui.drop_voice.take() {
+                    if let Some((_, cancel)) = voices.remove(&name) {
+                        let _ = cancel.send(true);
+                    }
+                    copilot::drop_voice(&name);
+                }
+                if ui.stop_side {
+                    if let Some(job) = side.take() {
+                        let _ = job.cancel.send(true);
+                    }
+                    ui.stop_side = false;
+                }
                 if ui.stop_queued {
                     if let Some(job) = inflight.take() {
                         let _ = job.cancel.send(true);
+                    }
+                    if let Some(job) = side.take() {
+                        let _ = job.cancel.send(true);
+                    }
+                    for (_, (_, cancel)) in voices.drain() {
+                        let _ = cancel.send(true);
                     }
                     reject_queue(&mut queue, net_tx.as_ref());
                     reissue_wait = 0;
                     ui.queued = queue.len();
                     ui.stop_queued = false;
                 }
-                if ui.want_reconnect {
+                if let Some(name) = ui.want_join.take() {
                     ui.want_reconnect = false;
                     if net_tx.is_some() {
-                        ui.toast = "还连着".into();
-                    } else if ui.screen == Screen::Room {
+                        if let Some(tx) = net_tx.as_ref() {
+                            let _ = tx.try_send(ClientMsg::Rename { name });
+                        }
+                    } else {
                         recon_fails = 0;
                         recon_gen.fetch_add(1, Ordering::SeqCst);
-                        ui.toast = "重连中".into();
-                        let who = if ui.name.is_empty() {
-                            ui.login.clone()
-                        } else {
-                            ui.name.clone()
-                        };
+                        ui.login = name.clone();
+                        ui.busy = true;
+                        ui.toast = "连接中".into();
                         spawn_boot(
                             tx.clone(),
                             opts.host.clone(),
                             opts.port,
                             opts.token.clone(),
-                            who,
+                            name,
                             opts.data.clone(),
                             opts.edit,
                         );
+                    }
+                }
+                if ui.want_reconnect {
+                    ui.want_reconnect = false;
+                    if net_tx.is_some() {
+                        ui.toast = "还连着".into();
+                    } else {
+                        let who = if ui.name.is_empty() {
+                            ui.login.clone()
+                        } else {
+                            ui.name.clone()
+                        };
+                        if who.is_empty() {
+                            ui.toast = "先 /名称 起名".into();
+                        } else {
+                            recon_fails = 0;
+                            recon_gen.fetch_add(1, Ordering::SeqCst);
+                            ui.login = who.clone();
+                            ui.busy = true;
+                            ui.toast = "重连中".into();
+                            spawn_boot(
+                                tx.clone(),
+                                opts.host.clone(),
+                                opts.port,
+                                opts.token.clone(),
+                                who,
+                                opts.data.clone(),
+                                opts.edit,
+                            );
+                        }
                     }
                 }
             }
@@ -307,15 +375,12 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 ui.busy = false;
                 match result {
                     Ok((read, write)) => {
-                        let again = ui.screen == Screen::Room && recon_fails > 0;
-                        ui.screen = Screen::Room;
-                        if ui.name.is_empty() {
+                        let again = recon_fails > 0;
+                        if !ui.login.is_empty() {
                             ui.name = ui.login.clone();
-                        } else {
-                            ui.login = ui.name.clone();
                         }
                         save_name(&ui.name);
-                        recon_fails = 0;
+                        up_at = Some(Instant::now());
                         recon_gen.fetch_add(1, Ordering::SeqCst);
                         let (sx, sr) = mpsc::channel(64);
                         net_tx = Some(sx);
@@ -326,8 +391,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             &mut queue,
                             net_tx.as_ref(),
                             &tx,
-                            &bin,
-                            &cwd,
+                            CopilotLoc {
+                                bin: &bin,
+                                cwd: &cwd,
+                            },
                             &mut job_gen,
                             &ui.name,
                         );
@@ -338,21 +405,18 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         note_pump(&mut ui, &pump, again, true);
                     }
                     Err(e) => {
-                        if ui.screen == Screen::Room {
+                        if ui.name.is_empty() {
+                            ui.toast = e;
+                        } else {
                             let why = format!("重连失败: {e}");
                             schedule_reconnect(
+                                &mut ui,
                                 &mut recon_fails,
                                 &recon_gen,
                                 &tx,
                                 &opts,
-                                &ui.name,
-                                &ui.login,
-                                &mut ui.toast,
                                 &why,
                             );
-                        } else {
-                            ui.screen = Screen::Login;
-                            ui.toast = e;
                         }
                     }
                 }
@@ -367,6 +431,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     transcript,
                     edit,
                     rumi,
+                    voice,
+                    prior,
                 } = msg
                 {
                     let req = JobReq {
@@ -379,44 +445,108 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         edit,
                         rumi,
                         reissue: false,
+                        voice,
+                        prior,
                     };
-                    if req.scope == Scope::Dm && !ui.accept_dm {
+                    let voiced = !req.voice.is_empty() && req.voice != ui.name;
+                    if voiced {
+                        if let Some(net) = net_tx.clone() {
+                            voice_gen = voice_gen.wrapping_add(1);
+                            let gen = voice_gen;
+                            let name = req.voice.clone();
+                            let cancel = start_voice(req, net, tx.clone(), &bin, &cwd, true, gen);
+                            voices.insert(name, (gen, cancel));
+                        }
+                    } else if req.scope == Scope::Dm && !ui.accept_dm {
                         if reissue_wait > 0 {
-                            reissue_wait -= 1;
+                            reissue_wait = reissue_wait.saturating_sub(1);
                             note_retry_fail(&mut ui, "未接受私信任务");
                         }
                         if let Some(net) = &net_tx {
                             let _ = net.try_send(prog(&req, Phase::Error, "未接受私信任务".into()));
                         }
-                    } else if tracked(&inflight, &queue, &req.job_id) {
-                        // 活着的 job_id 不再开第二轮。待重新指派的旧 id 不算。
-                    } else if inflight.is_some() {
-                        if reissue_wait > 0 {
-                            reissue_wait -= 1;
+                    } else {
+                        match admit(
+                            inflight.is_some(),
+                            side.is_some(),
+                            req.rumi,
+                            tracked(&inflight, &side, &queue, &req.job_id),
+                        ) {
+                            Admit::Skip => {}
+                            Admit::Queue => {
+                                reissue_wait = reissue_wait.saturating_sub(1);
+                                queue.push_back(req);
+                                ui.queued = queue.len();
+                            }
+                            Admit::Start => {
+                                if let Some(net) = net_tx.clone() {
+                                    reissue_wait = reissue_wait.saturating_sub(1);
+                                    job_gen = job_gen.wrapping_add(1);
+                                    inflight = Some(start_job(
+                                        req,
+                                        net,
+                                        tx.clone(),
+                                        &bin,
+                                        &cwd,
+                                        true,
+                                        job_gen,
+                                    ));
+                                }
+                            }
+                            Admit::Side => {
+                                if let Some(net) = net_tx.clone() {
+                                    if let Some(main) = inflight.as_ref() {
+                                        let cancel = main.cancel.clone();
+                                        let log = main.log.clone();
+                                        reissue_wait = reissue_wait.saturating_sub(1);
+                                        side_gen = side_gen.wrapping_add(1);
+                                        side = Some(start_side(
+                                            req,
+                                            net,
+                                            tx.clone(),
+                                            &bin,
+                                            &cwd,
+                                            cancel,
+                                            log,
+                                            side_gen,
+                                        ));
+                                    } else {
+                                        reissue_wait = reissue_wait.saturating_sub(1);
+                                        queue.push_back(req);
+                                        ui.queued = queue.len();
+                                    }
+                                }
+                            }
                         }
-                        queue.push_back(req);
-                        ui.queued = queue.len();
-                    } else if let Some(net) = net_tx.clone() {
-                        if reissue_wait > 0 {
-                            reissue_wait -= 1;
-                        }
-                        job_gen = job_gen.wrapping_add(1);
-                        inflight = Some(start_job(req, net, tx.clone(), &bin, &cwd, true, job_gen));
                     }
                 } else if let ServerMsg::Err { message } = msg {
                     if reissue_wait > 0 {
-                        reissue_wait -= 1;
+                        reissue_wait = reissue_wait.saturating_sub(1);
                         note_retry_fail(&mut ui, &message);
                     } else {
                         apply_server(&mut ui, ServerMsg::Err { message });
                     }
                 } else {
+                    let joined = matches!(msg, ServerMsg::Ok { .. });
                     apply_server(&mut ui, msg);
+                    if joined {
+                        if let Some(net) = &net_tx {
+                            for name in &ui.mounts {
+                                let _ = net.try_send(ClientMsg::Mount {
+                                    name: name.clone(),
+                                    on: true,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             Note::Down(why) => {
-                if suspend(&mut inflight, &mut queue) {
+                if suspend(&mut inflight, &mut side, &mut queue) {
                     reissue_wait = 0;
+                }
+                for (_, (_, cancel)) in voices.drain() {
+                    let _ = cancel.send(true);
                 }
                 ui.queued = queue.len();
                 let path = crate::log_err(&opts.data, &format!("连接断了: {why}"));
@@ -444,17 +574,12 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 ui.toast = format!("{shown} · {path}");
                 net_tx = None;
                 if !ui.want_restart {
+                    let up_for = up_at.take().map(|t| t.elapsed());
+                    if reset_fail_streak(up_for) {
+                        recon_fails = 0;
+                    }
                     let why = ui.toast.clone();
-                    schedule_reconnect(
-                        &mut recon_fails,
-                        &recon_gen,
-                        &tx,
-                        &opts,
-                        &ui.name,
-                        &ui.login,
-                        &mut ui.toast,
-                        &why,
-                    );
+                    schedule_reconnect(&mut ui, &mut recon_fails, &recon_gen, &tx, &opts, &why);
                 }
             }
             Note::Update(result) => match result {
@@ -476,8 +601,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         &mut queue,
                         net_tx.as_ref(),
                         &tx,
-                        &bin,
-                        &cwd,
+                        CopilotLoc {
+                            bin: &bin,
+                            cwd: &cwd,
+                        },
                         &mut job_gen,
                         &ui.name,
                     );
@@ -486,29 +613,77 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     }
                     note_pump(&mut ui, &pump, false, false);
                 }
+                fill_side(
+                    &mut side,
+                    &mut inflight,
+                    &mut queue,
+                    net_tx.as_ref(),
+                    &tx,
+                    &bin,
+                    &cwd,
+                    &mut side_gen,
+                );
                 ui.queued = queue.len();
             }
+            Note::SideIdle(gen) => {
+                if side.as_ref().is_some_and(|j| j.gen == gen) {
+                    side = None;
+                }
+                if inflight.is_none() {
+                    let pump = pump_job(
+                        &mut inflight,
+                        &mut queue,
+                        net_tx.as_ref(),
+                        &tx,
+                        CopilotLoc {
+                            bin: &bin,
+                            cwd: &cwd,
+                        },
+                        &mut job_gen,
+                        &ui.name,
+                    );
+                    if pump.reissued {
+                        reissue_wait = reissue_wait.saturating_add(1);
+                    }
+                    note_pump(&mut ui, &pump, false, false);
+                }
+                fill_side(
+                    &mut side,
+                    &mut inflight,
+                    &mut queue,
+                    net_tx.as_ref(),
+                    &tx,
+                    &bin,
+                    &cwd,
+                    &mut side_gen,
+                );
+                ui.queued = queue.len();
+            }
+            Note::VoiceIdle(name, gen) => {
+                if voices.get(&name).is_some_and(|(g, _)| *g == gen) {
+                    voices.remove(&name);
+                }
+            }
         }
-        let _ = hist_pos;
     }
     Ok(ui.want_restart)
+}
+
+#[derive(Default)]
+struct InputHist {
+    items: Vec<String>,
+    pos: Option<usize>,
 }
 
 fn handle_key(
     ui: &mut UiState,
     ev: Event,
-    history: &mut Vec<String>,
-    hist_pos: &mut Option<usize>,
+    hist: &mut InputHist,
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     inflight: &mut Option<Inflight>,
-    notes: &mpsc::UnboundedSender<Note>,
-    opts: &ClientOpts,
 ) -> bool {
     match ev {
         Event::Key(key) if key.kind != KeyEventKind::Release => {
-            if key_quit(&key) && ui.screen == Screen::Login {
-                return true;
-            }
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                 if inflight.is_some() || ui.queued > 0 {
                     stop_job(inflight);
@@ -518,86 +693,22 @@ fn handle_key(
                 }
                 return true;
             }
-            match ui.screen {
-                Screen::Login => login_key(ui, key, notes, opts),
-                Screen::Room => room_key(ui, key, history, hist_pos, net_tx, inflight),
+            room_key(ui, key, &mut hist.items, &mut hist.pos, net_tx, inflight)
+        }
+        Event::Mouse(mouse) => {
+            if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                if !hand_error(ui, net_tx, mouse.column, mouse.row)
+                    && !click_reply(ui, mouse.column, mouse.row)
+                {
+                    click_name(ui, mouse.column, mouse.row);
+                }
             }
+            wheel(ui, mouse.kind);
+            false
         }
         Event::Resize(_, _) => false,
         _ => false,
     }
-}
-
-fn login_key(
-    ui: &mut UiState,
-    key: KeyEvent,
-    notes: &mpsc::UnboundedSender<Note>,
-    opts: &ClientOpts,
-) -> bool {
-    if ui.busy {
-        return false;
-    }
-    match key.code {
-        KeyCode::Enter => {
-            let name = match ui.pick {
-                LoginPick::Host => ui.host_name.clone(),
-                LoginPick::Custom => ui.login.trim().to_string(),
-            };
-            if name == RUMI {
-                ui.toast = "rumi 是系统角色".into();
-                return false;
-            }
-            if !valid_name(&name) {
-                ui.toast = "名字 1-24，不能有空格或 /".into();
-                return false;
-            }
-            ui.login = name.clone();
-            ui.login_cursor = name.chars().count();
-            ui.busy = true;
-            ui.toast.clear();
-            spawn_boot(
-                notes.clone(),
-                opts.host.clone(),
-                opts.port,
-                opts.token.clone(),
-                name,
-                opts.data.clone(),
-                opts.edit,
-            );
-        }
-        KeyCode::Up | KeyCode::Down | KeyCode::Tab => {
-            let next = if ui.pick == LoginPick::Host {
-                LoginPick::Custom
-            } else {
-                LoginPick::Host
-            };
-            if next == LoginPick::Custom && ui.login.is_empty() {
-                ui.login = ui.host_name.clone();
-                ui.login_cursor = ui.login.chars().count();
-            }
-            ui.pick = next;
-            ui.toast.clear();
-        }
-        KeyCode::Backspace if ui.pick == LoginPick::Custom => {
-            del_before(&mut ui.login, &mut ui.login_cursor)
-        }
-        KeyCode::Left if ui.pick == LoginPick::Custom => {
-            ui.login_cursor = ui.login_cursor.saturating_sub(1)
-        }
-        KeyCode::Right if ui.pick == LoginPick::Custom => {
-            ui.login_cursor = (ui.login_cursor + 1).min(ui.login.chars().count());
-        }
-        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            if ui.pick == LoginPick::Host {
-                ui.pick = LoginPick::Custom;
-                ui.login.clear();
-                ui.login_cursor = 0;
-            }
-            insert_at(&mut ui.login, &mut ui.login_cursor, c);
-        }
-        _ => {}
-    }
-    false
 }
 
 fn room_key(
@@ -634,6 +745,9 @@ fn room_key(
             sync_comp(ui);
             if let Some(hit) = selected(ui) {
                 apply_hit(ui, &hit);
+            } else if ui.name.is_empty() && ui.input.is_empty() && valid_name(&ui.host_name) {
+                ui.input = format!("/{}", ui.host_name);
+                ui.cursor = ui.input.chars().count();
             }
         }
         KeyCode::BackTab => {
@@ -685,6 +799,7 @@ fn room_key(
         }
         KeyCode::Esc => {
             stop_job(inflight);
+            ui.stop_side = true;
             ui.toast = "停止".into();
         }
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -708,15 +823,6 @@ fn handle_cmd(
         let arg = parts.next().unwrap_or("").trim();
         match cmd {
             "quit" | "q" => return true,
-            "allow-all" => {
-                ui.allow_tools = true;
-                copilot::reset();
-                let bin = copilot::which_bin();
-                tokio::spawn(async move {
-                    let _ = copilot::warm(bin, true).await;
-                });
-                ui.toast = "已完全授权，可改文件".into();
-            }
             "update" => ui.want_update = true,
             "restart" => {
                 ui.want_restart = true;
@@ -757,35 +863,80 @@ fn handle_cmd(
                     });
                 }
             }
-            "name" => {
-                if arg == RUMI {
-                    ui.toast = "rumi 是系统角色".into();
-                } else if !valid_name(arg) {
-                    ui.toast = "用法 /name 新名字".into();
-                } else if let Some(tx) = net_tx {
-                    let _ = tx.try_send(ClientMsg::Rename {
-                        name: arg.to_string(),
-                    });
+            "name" | "名称" => set_name(ui, net_tx, arg),
+            "agent" => mount_agent(ui, net_tx, arg),
+            "help" => {
+                ui.toast = if ui.name.is_empty() {
+                    "/名称 起名，Tab 补本机名".into()
+                } else {
+                    "/agent 名字 挂进程  /agent -名字 卸下  /stop 停下".into()
+                };
+            }
+            _ => {
+                if ui.name.is_empty() && !ui.busy && arg.is_empty() && valid_name(cmd) {
+                    ui.want_join = Some(cmd.to_string());
+                } else {
+                    ui.toast = format!("未知命令 /{cmd}");
                 }
             }
-            "help" => {
-                ui.toast = "/stop 停下  /reconnect 重连  /update 编译重启".into()
-            }
-            _ => ui.toast = format!("未知命令 /{cmd}"),
         }
+        return false;
+    }
+    if ui.name.is_empty() {
+        ui.toast = if ui.busy {
+            "连接中".into()
+        } else if ui.login.is_empty() {
+            "先 /名称 起名".into()
+        } else {
+            "还没连上".into()
+        };
         return false;
     }
     if let Some(route) = agent_route(ui, text) {
         match route {
             AgentRoute::Bad(msg) => ui.toast = msg,
-            AgentRoute::Mine(body) => send_ask(net_tx, &body, None),
-            AgentRoute::Peer(to, body) => send_ask(net_tx, &body, Some(&to)),
-            AgentRoute::Rumi(body) => send_ask(net_tx, &body, Some(RUMI)),
+            AgentRoute::Mine(_) => send_ask(net_tx, text, None),
+            AgentRoute::Peer(to, _) => send_ask(net_tx, text, Some(&to)),
+            AgentRoute::Rumi(_) => send_ask(net_tx, text, Some(RUMI)),
         }
         return false;
     }
     send_current(ui, net_tx, text, false);
     false
+}
+
+fn set_name(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
+    let raw = arg.trim();
+    let name = if raw.is_empty() {
+        if !ui.name.is_empty() {
+            ui.toast = "用法 /名称 名字".into();
+            return;
+        }
+        ui.host_name.clone()
+    } else {
+        raw.to_string()
+    };
+    if name == RUMI || !valid_name(&name) {
+        ui.toast = if raw.is_empty() {
+            "本机名不能用".into()
+        } else if name == RUMI {
+            "rumi 是系统角色".into()
+        } else {
+            "名字 1-24，不能有空格或 /".into()
+        };
+        return;
+    }
+    if ui.busy {
+        ui.toast = "连接中".into();
+        return;
+    }
+    if !ui.name.is_empty() {
+        if let Some(tx) = net_tx {
+            let _ = tx.try_send(ClientMsg::Rename { name });
+            return;
+        }
+    }
+    ui.want_join = Some(name);
 }
 
 enum AgentRoute {
@@ -804,7 +955,11 @@ fn agent_route(ui: &UiState, text: &str) -> Option<AgentRoute> {
         }
         return Some(AgentRoute::Rumi(body));
     }
-    if !hit.mine && !ui.peers.iter().any(|p| p == &hit.token) {
+    let online = hit.mine
+        || ui.peers.iter().any(|p| p == &hit.token)
+        || ui.agents.iter().any(|a| a == &hit.token)
+        || ui.mounts.iter().any(|a| a == &hit.token);
+    if !online {
         return Some(AgentRoute::Bad(format!("{} 不在线", hit.token)));
     }
     let body = mention_body(text, hit.start, hit.end);
@@ -828,9 +983,14 @@ struct Mention {
 fn find_mention(ui: &UiState, text: &str) -> Option<Mention> {
     let mut names = vec!["copilot".to_string(), RUMI.to_string(), ui.name.clone()];
     names.extend(ui.peers.iter().cloned());
+    names.extend(ui.agents.iter().cloned());
+    names.extend(ui.mounts.iter().cloned());
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
     names.dedup();
+    locate_mention(text, &names, &ui.name)
+}
 
+fn locate_mention(text: &str, names: &[String], me: &str) -> Option<Mention> {
     let mut i = 0;
     while i < text.len() {
         let rel = text[i..].find('@')?;
@@ -845,17 +1005,18 @@ fn find_mention(ui: &UiState, text: &str) -> Option<Mention> {
             .find(|n| after.starts_with(n.as_str()) && trail_boundary(text, at + 1 + n.len()))
         {
             return Some(Mention {
-                mine: name == "copilot" || name == &ui.name,
+                mine: name == "copilot" || name == me,
                 end: skip_punct(text, at + 1 + name.len()),
                 token: name.clone(),
                 start: at,
             });
         }
         if token_start(text, at) {
-            let token = after.split(char::is_whitespace).next().unwrap_or("");
+            let raw = after.split(char::is_whitespace).next().unwrap_or("");
+            let token = raw.trim_end_matches(|c: char| "，。！？、,.!?:：;；".contains(c));
             if !token.is_empty() && !token.contains('/') && valid_name(token) {
                 return Some(Mention {
-                    end: at + 1 + token.len(),
+                    end: skip_punct(text, at + 1 + token.len()),
                     token: token.to_string(),
                     start: at,
                     mine: false,
@@ -865,6 +1026,15 @@ fn find_mention(ui: &UiState, text: &str) -> Option<Mention> {
         i = at + 1;
     }
     None
+}
+
+/// 对话记录留原话。问模型时才拿掉 @，免得把路由记号当问题。
+fn prompt_text(text: &str) -> String {
+    let names = vec!["copilot".to_string(), RUMI.to_string()];
+    match locate_mention(text, &names, "") {
+        Some(hit) => mention_body(text, hit.start, hit.end),
+        None => text.to_string(),
+    }
 }
 
 fn mention_body(text: &str, start: usize, end: usize) -> String {
@@ -925,6 +1095,112 @@ fn send_current(ui: &UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, text: &s
     let _ = tx.try_send(msg);
 }
 
+fn hand_error(
+    ui: &mut UiState,
+    net_tx: Option<&mpsc::Sender<ClientMsg>>,
+    col: u16,
+    row: u16,
+) -> bool {
+    let Some(text) = ui
+        .ask_marks
+        .iter()
+        .find(|m| row == m.y && col >= m.x && col < m.x.saturating_add(m.w))
+        .map(|m| m.text.clone())
+    else {
+        return false;
+    };
+    if net_tx.is_none() {
+        ui.toast = "还没连上".into();
+        return true;
+    }
+    send_ask(net_tx, &text, Some(RUMI));
+    ui.toast = "已丢给 rumi".into();
+    ui.follow = true;
+    ui.scroll = 0;
+    true
+}
+
+fn click_reply(ui: &mut UiState, col: u16, row: u16) -> bool {
+    let Some(text) = ui
+        .reply_marks
+        .iter()
+        .find(|m| row == m.y && col >= m.x && col < m.x.saturating_add(m.w))
+        .map(|m| m.text.clone())
+    else {
+        return false;
+    };
+    let rest = strip_reply(&ui.input);
+    ui.input = if rest.is_empty() {
+        format!("{text}\n")
+    } else {
+        format!("{text}\n{rest}")
+    };
+    ui.cursor = ui.input.chars().count();
+    ui.comp_key.clear();
+    ui.comp_i = 0;
+    ui.toast = "在回这句".into();
+    true
+}
+
+fn strip_reply(input: &str) -> String {
+    let Some(rest) = input.strip_prefix("↩ ") else {
+        return input.to_string();
+    };
+    match rest.find('\n') {
+        Some(i) => rest[i + 1..].to_string(),
+        None => String::new(),
+    }
+}
+
+fn click_name(ui: &mut UiState, col: u16, row: u16) {
+    let Some(name) = ui
+        .name_marks
+        .iter()
+        .find(|m| row == m.y && col >= m.x && col < m.x.saturating_add(m.w))
+        .map(|m| m.name.clone())
+    else {
+        return;
+    };
+    insert_mention(ui, &name);
+}
+
+fn insert_mention(ui: &mut UiState, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    if let Some(Slot::At { start, end, .. }) = slot(&ui.input, ui.cursor) {
+        apply_hit(
+            ui,
+            &Hit {
+                show: format!("@{name}"),
+                hint: "",
+                replace: format!("@{name} "),
+                start,
+                end,
+            },
+        );
+        return;
+    }
+    let chars: Vec<char> = ui.input.chars().collect();
+    let cursor = ui.cursor.min(chars.len());
+    let lead = cursor > 0 && !chars[cursor - 1].is_whitespace();
+    let tail = cursor == chars.len() || !chars[cursor].is_whitespace();
+    let mut piece = String::new();
+    if lead {
+        piece.push(' ');
+    }
+    piece.push('@');
+    piece.push_str(name);
+    if tail {
+        piece.push(' ');
+    }
+    let at = byte_at(&ui.input, cursor);
+    ui.input.insert_str(at, &piece);
+    ui.cursor = cursor + piece.chars().count();
+    ui.comp_key.clear();
+    ui.comp_i = 0;
+}
+
 fn send_ask(net_tx: Option<&mpsc::Sender<ClientMsg>>, text: &str, runner: Option<&str>) {
     let Some(tx) = net_tx else {
         return;
@@ -977,10 +1253,6 @@ fn reject_queue(queue: &mut VecDeque<JobReq>, net: Option<&mpsc::Sender<ClientMs
     }
 }
 
-fn key_quit(key: &KeyEvent) -> bool {
-    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c')
-}
-
 fn spawn_boot(
     tx: mpsc::UnboundedSender<Note>,
     host: String,
@@ -996,27 +1268,30 @@ fn spawn_boot(
     });
 }
 
+/// 连上超过 RECONNECT_STABLE 才把失败次数清零。短连接接着涨，避免刚重连又被踢时每 200ms 再来。
+fn reset_fail_streak(up_for: Option<Duration>) -> bool {
+    up_for.is_some_and(|d| d >= RECONNECT_STABLE)
+}
+
 fn backoff_ms(fails: u32) -> u64 {
     let shift = fails.saturating_sub(1).min(5);
     200u64.saturating_mul(1u64 << shift)
 }
 
 fn schedule_reconnect(
+    ui: &mut UiState,
     fails: &mut u32,
     gen: &Arc<AtomicU64>,
     notes: &mpsc::UnboundedSender<Note>,
     opts: &ClientOpts,
-    name: &str,
-    login: &str,
-    toast: &mut String,
     why: &str,
 ) {
     *fails += 1;
     if *fails > RECONNECT_MAX {
-        *toast = format!("{why} · 不再重连");
+        ui.toast = format!("{why} · 不再重连");
         return;
     }
-    *toast = format!("{why} · 重连中");
+    ui.toast = format!("{why} · 重连中");
     let wait = Duration::from_millis(backoff_ms(*fails));
     let mine = gen.fetch_add(1, Ordering::SeqCst) + 1;
     let gen = gen.clone();
@@ -1026,11 +1301,12 @@ fn schedule_reconnect(
     let token = opts.token.clone();
     let data = opts.data.clone();
     let editor = opts.edit;
-    let who = if name.is_empty() {
-        login.to_string()
+    let who = if ui.name.is_empty() {
+        ui.login.clone()
     } else {
-        name.to_string()
+        ui.name.clone()
     };
+    ui.login = who.clone();
     tokio::spawn(async move {
         tokio::time::sleep(wait).await;
         if gen.load(Ordering::SeqCst) != mine {
@@ -1104,7 +1380,13 @@ async fn net_loop(
                             return;
                         }
                     }
-                    Err(e) => break read_why(&e),
+                    Err(e) => {
+                        if skippable_frame(&e) {
+                            crate::log_err_here(&format!("坏帧，丢掉: {e}"));
+                            continue;
+                        }
+                        break read_why(&e);
+                    }
                 }
             }
         }
@@ -1195,13 +1477,18 @@ fn park_job(inflight: &mut Option<Inflight>, queue: &mut VecDeque<JobReq>) -> bo
 }
 
 /// 断线：inflight 放回队首，队列里已有的任务也改成待重新指派。与 /stop 清队列不同。
-fn suspend(inflight: &mut Option<Inflight>, queue: &mut VecDeque<JobReq>) -> bool {
+fn suspend(
+    inflight: &mut Option<Inflight>,
+    side: &mut Option<Inflight>,
+    queue: &mut VecDeque<JobReq>,
+) -> bool {
     let parked = park_job(inflight, queue);
+    let parked_side = park_job(side, queue);
     let pending = queue.iter().any(|job| !job.reissue);
     for job in queue.iter_mut() {
         mark_reissue(job);
     }
-    parked || pending
+    parked || parked_side || pending
 }
 
 fn mark_reissue(job: &mut JobReq) {
@@ -1224,9 +1511,78 @@ fn next_retry(
     queue.pop_front()
 }
 
-fn tracked(inflight: &Option<Inflight>, queue: &VecDeque<JobReq>, id: &str) -> bool {
+fn tracked(
+    inflight: &Option<Inflight>,
+    side: &Option<Inflight>,
+    queue: &VecDeque<JobReq>,
+    id: &str,
+) -> bool {
     let live = |job: &JobReq| !job.reissue && !job.job_id.is_empty() && job.job_id == id;
-    inflight.as_ref().is_some_and(|j| live(&j.job)) || queue.iter().any(live)
+    inflight.as_ref().is_some_and(|j| live(&j.job))
+        || side.as_ref().is_some_and(|j| live(&j.job))
+        || queue.iter().any(live)
+}
+
+enum Admit {
+    Start,
+    Side,
+    Queue,
+    Skip,
+}
+
+fn admit(busy: bool, side_busy: bool, rumi: bool, known: bool) -> Admit {
+    if known {
+        Admit::Skip
+    } else if !busy {
+        Admit::Start
+    } else if rumi && !side_busy {
+        Admit::Side
+    } else {
+        Admit::Queue
+    }
+}
+
+fn take_rumi(queue: &mut VecDeque<JobReq>) -> Option<JobReq> {
+    let i = queue.iter().position(|j| j.rumi && !j.reissue)?;
+    queue.remove(i)
+}
+
+fn fill_side(
+    side: &mut Option<Inflight>,
+    inflight: &Option<Inflight>,
+    queue: &mut VecDeque<JobReq>,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    notes: &mpsc::UnboundedSender<Note>,
+    bin: &std::path::Path,
+    cwd: &std::path::Path,
+    side_gen: &mut u64,
+) {
+    if side.is_some() || inflight.is_none() {
+        return;
+    }
+    let Some(main) = inflight.as_ref() else {
+        return;
+    };
+    let cancel = main.cancel.clone();
+    let log = main.log.clone();
+    let Some(job) = take_rumi(queue) else {
+        return;
+    };
+    let Some(net) = net.cloned() else {
+        queue.push_front(job);
+        return;
+    };
+    *side_gen = side_gen.wrapping_add(1);
+    *side = Some(start_side(
+        job,
+        net,
+        notes.clone(),
+        bin,
+        cwd,
+        cancel,
+        log,
+        *side_gen,
+    ));
 }
 
 fn reconnect_toast(again: bool, resumed: bool) -> String {
@@ -1321,40 +1677,71 @@ fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String> {
     }
 }
 
+struct CopilotLoc<'a> {
+    bin: &'a std::path::Path,
+    cwd: &'a std::path::Path,
+}
+
 fn pump_job(
     inflight: &mut Option<Inflight>,
     queue: &mut VecDeque<JobReq>,
     net: Option<&mpsc::Sender<ClientMsg>>,
     notes: &mpsc::UnboundedSender<Note>,
-    bin: &std::path::Path,
-    cwd: &std::path::Path,
+    loc: CopilotLoc<'_>,
     job_gen: &mut u64,
     name: &str,
 ) -> Pump {
     if inflight.is_some() || net.is_none() {
-        return Pump { reissued: false, failed: None };
+        return Pump {
+            reissued: false,
+            failed: None,
+        };
     }
-    if queue.front().is_some_and(|job| job.reissue) {
-        let job = queue.pop_front().expect("front");
+    if let Some(job) = queue.pop_front_if(|job| job.reissue) {
         let msg = match reissue_msg(&job, name) {
             Ok(msg) => msg,
-            Err(why) => return Pump { reissued: false, failed: Some(why) },
+            Err(why) => {
+                return Pump {
+                    reissued: false,
+                    failed: Some(why),
+                }
+            }
         };
         // 只发 Say/Dm。等 ServerMsg::Job 再 start_job。不要对旧 id Prog。
         if net.unwrap().try_send(msg).is_err() {
             queue.push_front(job);
-            return Pump { reissued: false, failed: Some("发不出去".into()) };
+            return Pump {
+                reissued: false,
+                failed: Some("发不出去".into()),
+            };
         }
-        return Pump { reissued: true, failed: None };
+        return Pump {
+            reissued: true,
+            failed: None,
+        };
     }
     let Some(job) = next_retry(inflight, queue, true) else {
-        return Pump { reissued: false, failed: None };
+        return Pump {
+            reissued: false,
+            failed: None,
+        };
     };
     let net = net.cloned().expect("online");
     *job_gen = job_gen.wrapping_add(1);
     let gen = *job_gen;
-    *inflight = Some(start_job(job, net, notes.clone(), bin, cwd, true, gen));
-    Pump { reissued: false, failed: None }
+    *inflight = Some(start_job(
+        job,
+        net,
+        notes.clone(),
+        loc.bin,
+        loc.cwd,
+        true,
+        gen,
+    ));
+    Pump {
+        reissued: false,
+        failed: None,
+    }
 }
 
 fn start_job(
@@ -1370,9 +1757,11 @@ fn start_job(
     let bin = bin.to_path_buf();
     let cwd = cwd.to_path_buf();
     let kept = job.clone();
+    let log = Arc::new(Mutex::new(RunLog::default()));
+    let write = log.clone();
     tokio::spawn(async move {
         if job.rumi {
-            run_rumi(job, net, bin, cwd, cancel_rx).await;
+            run_rumi(job, net, bin, cwd, cancel_rx, false, None, write).await;
         } else {
             run_plain(job, net, bin, cwd, allow_tools, cancel_rx).await;
         }
@@ -1382,7 +1771,55 @@ fn start_job(
         cancel,
         job: kept,
         gen,
+        log,
     }
+}
+
+fn start_side(
+    job: JobReq,
+    net: mpsc::Sender<ClientMsg>,
+    notes: mpsc::UnboundedSender<Note>,
+    bin: &std::path::Path,
+    cwd: &std::path::Path,
+    main_cancel: watch::Sender<bool>,
+    log: Arc<Mutex<RunLog>>,
+    gen: u64,
+) -> Inflight {
+    let (cancel, cancel_rx) = watch::channel(false);
+    let bin = bin.to_path_buf();
+    let cwd = cwd.to_path_buf();
+    let kept = job.clone();
+    let seen = log.clone();
+    tokio::spawn(async move {
+        run_rumi(job, net, bin, cwd, cancel_rx, true, Some(main_cancel), seen).await;
+        let _ = notes.send(Note::SideIdle(gen));
+    });
+    Inflight {
+        cancel,
+        job: kept,
+        gen,
+        log,
+    }
+}
+
+fn start_voice(
+    job: JobReq,
+    net: mpsc::Sender<ClientMsg>,
+    notes: mpsc::UnboundedSender<Note>,
+    bin: &std::path::Path,
+    cwd: &std::path::Path,
+    allow_tools: bool,
+    gen: u64,
+) -> watch::Sender<bool> {
+    let (cancel, cancel_rx) = watch::channel(false);
+    let bin = bin.to_path_buf();
+    let cwd = cwd.to_path_buf();
+    let voice = job.voice.clone();
+    tokio::spawn(async move {
+        run_plain(job, net, bin, cwd, allow_tools, cancel_rx).await;
+        let _ = notes.send(Note::VoiceIdle(voice, gen));
+    });
+    cancel
 }
 
 async fn run_plain(
@@ -1396,19 +1833,31 @@ async fn run_plain(
     let _ = net
         .send(prog(&job, Phase::Thinking, "正在接通中".into()))
         .await;
-    let opts = Opts {
-        bin,
-        cwd,
-        prompt: copilot::prompt_for(
-            job.scope,
-            &job.asker,
-            &job.text,
-            &job.transcript,
-            allow_tools,
-            false,
-        ),
-    };
-    finish(&net, &job, drive(&net, &job, opts, cancel, true).await).await;
+    let mut prompt = copilot::prompt_for(
+        job.scope,
+        &job.asker,
+        &prompt_text(&job.text),
+        &job.transcript,
+        allow_tools,
+        false,
+    );
+    if !job.voice.is_empty() {
+        prompt.insert_str(0, &format!("你的名字是 {}。用这个身份回话。\n", job.voice));
+    }
+    let opts = Opts { bin, cwd, prompt };
+    finish(
+        &net,
+        &job,
+        drive(&net, &job, opts, cancel, true, false, &job.voice, None).await,
+    )
+    .await;
+}
+
+enum SteerStep {
+    Follow,
+    Alter,
+    Halt,
+    Died(String),
 }
 
 async fn run_rumi(
@@ -1417,17 +1866,58 @@ async fn run_rumi(
     bin: std::path::PathBuf,
     cwd: std::path::PathBuf,
     cancel: watch::Receiver<bool>,
+    side: bool,
+    main_cancel: Option<watch::Sender<bool>>,
+    log: Arc<Mutex<RunLog>>,
 ) {
-    if !intent::needs_confirm(intent::parse(&job.text)) {
+    let asked = prompt_text(&job.text);
+    let prior = job.prior.clone();
+    let mut stopped = false;
+    if side {
         let _ = net
-            .send(prog(&job, Phase::Thinking, "正在接通中".into()))
+            .send(prog(&job, Phase::Thinking, "正在判断这句".into()))
             .await;
-        let opts = Opts {
-            bin,
-            cwd,
-            prompt: copilot::rumi_chat_prompt(&job.asker, &job.text, &job.transcript),
-        };
-        finish(&net, &job, drive(&net, &job, opts, cancel, true).await).await;
+        match judge_steer(&job, &net, &bin, &cwd, &cancel, &asked, &prior, &log).await {
+            SteerStep::Died(e) => {
+                finish(&net, &job, Err(e)).await;
+                return;
+            }
+            SteerStep::Halt => {
+                halt_main(main_cancel.as_ref());
+                finish(&net, &job, Ok(intent::halt_notice(&job.asker, &prior))).await;
+                return;
+            }
+            SteerStep::Alter if !job.edit => {
+                finish(&net, &job, Ok(intent::hold_notice(&job.asker, &prior))).await;
+                return;
+            }
+            SteerStep::Alter => {
+                halt_main(main_cancel.as_ref());
+                if net
+                    .send(ClientMsg::Rumi {
+                        to: job.asker.clone(),
+                        text: intent::alter_ack(&job.asker, &prior),
+                    })
+                    .await
+                    .is_err()
+                {
+                    finish(&net, &job, Err("回复没发出去".into())).await;
+                    return;
+                }
+                edit_turn(
+                    &job, &net, bin, cwd, cancel, true, &asked, &prior, true, &log,
+                )
+                .await;
+                return;
+            }
+            SteerStep::Follow => {}
+        }
+    }
+    if !intent::needs_confirm(intent::parse(&asked)) {
+        chat_turn(
+            &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log,
+        )
+        .await;
         return;
     }
     let _ = net
@@ -1439,10 +1929,18 @@ async fn run_rumi(
         Opts {
             bin: bin.clone(),
             cwd: cwd.clone(),
-            prompt: copilot::classify_prompt(&job.asker, &job.text),
+            prompt: pin_prior(
+                copilot::classify_prompt(&job.asker, &asked),
+                &prior,
+                stopped,
+                &run_seen(side, &log),
+            ),
         },
         cancel.clone(),
         false,
+        side,
+        "",
+        write_log(side, &log),
     )
     .await
     {
@@ -1454,6 +1952,12 @@ async fn run_rumi(
     };
     match intent::decide(&raw, job.edit, &job.asker) {
         Act::Reply(text) => finish(&net, &job, Ok(text)).await,
+        Act::Chat => {
+            chat_turn(
+                &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log,
+            )
+            .await;
+        }
         Act::Edit { ack } => {
             if net
                 .send(ClientMsg::Rumi {
@@ -1466,44 +1970,193 @@ async fn run_rumi(
                 finish(&net, &job, Err("回复没发出去".into())).await;
                 return;
             }
-            let _ = net
-                .send(prog(&job, Phase::Thinking, "正在改编辑器中".into()))
-                .await;
-            let edited = drive(
-                &net,
-                &job,
-                Opts {
-                    bin,
-                    cwd,
-                    prompt: copilot::prompt_for(
-                        job.scope,
-                        &job.asker,
-                        &job.text,
-                        &job.transcript,
-                        true,
-                        true,
-                    ),
-                },
-                cancel,
-                true,
+            edit_turn(
+                &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log,
             )
             .await;
-            let notice = match &edited {
-                Ok(summary) => Some(intent::done_notice(&job.asker, summary)),
-                Err(e) if e.as_str() != STOPPED => Some(intent::fail_notice(&job.asker, e)),
-                Err(_) => None,
-            };
-            finish(&net, &job, edited).await;
-            if let Some(text) = notice {
-                let _ = net
-                    .send(ClientMsg::Rumi {
-                        to: job.asker.clone(),
-                        text,
-                    })
-                    .await;
-            }
         }
     }
+}
+
+async fn judge_steer(
+    job: &JobReq,
+    net: &mpsc::Sender<ClientMsg>,
+    bin: &std::path::Path,
+    cwd: &std::path::Path,
+    cancel: &watch::Receiver<bool>,
+    asked: &str,
+    prior: &str,
+    log: &Mutex<RunLog>,
+) -> SteerStep {
+    if let Some(steer) = intent::steer_local(asked) {
+        return match steer {
+            intent::Steer::Halt => SteerStep::Halt,
+            intent::Steer::Alter => SteerStep::Alter,
+            intent::Steer::Follow => SteerStep::Follow,
+        };
+    }
+    match drive(
+        net,
+        job,
+        Opts {
+            bin: bin.to_path_buf(),
+            cwd: cwd.to_path_buf(),
+            prompt: copilot::steer_prompt(&job.asker, asked, prior, &run_seen(true, log)),
+        },
+        cancel.clone(),
+        false,
+        true,
+        "",
+        None,
+    )
+    .await
+    {
+        Ok(raw) => match intent::parse_steer(&raw) {
+            intent::Steer::Halt => SteerStep::Halt,
+            intent::Steer::Alter => SteerStep::Alter,
+            intent::Steer::Follow => SteerStep::Follow,
+        },
+        Err(e) if e == STOPPED => SteerStep::Died(e),
+        Err(_) => SteerStep::Follow,
+    }
+}
+
+fn halt_main(cancel: Option<&watch::Sender<bool>>) {
+    if let Some(cancel) = cancel {
+        let _ = cancel.send(true);
+    }
+}
+
+fn pin_prior(prompt: String, prior: &str, stopped: bool, log: &str) -> String {
+    let log = log.trim();
+    if log.is_empty() {
+        if prior.is_empty() {
+            return prompt;
+        }
+        let head = if stopped {
+            format!("前一段已停。进度：{prior}\n按当前这句做。回复里带一句这个进度。\n")
+        } else {
+            format!("前一段还在进行，进度：{prior}\n回复里用一句话带上这个进度。不要停前一段。\n")
+        };
+        return format!("{head}{prompt}");
+    }
+    let note = if stopped {
+        "前一段已停。下面是它的运行日志，用户看不到。对话列表用户看得到，不要复述，也不要只说转圈上的状态。从日志里汇总用户还不知道的关键进展，短。日志里的密钥不要写出来。按当前这句做。\n"
+    } else {
+        "前一段还在进行。下面是它的运行日志，用户看不到。对话列表用户看得到，不要复述，也不要只说转圈上的状态。从日志里汇总用户还不知道的关键进展，短。日志里的密钥不要写出来。不要停前一段。\n"
+    };
+    let block = format!("{note}日志：\n{log}\n");
+    insert_before_ask(prompt, &block)
+}
+
+fn insert_before_ask(prompt: String, block: &str) -> String {
+    for mark in ["当前消息（来自 ", "原话："] {
+        if let Some(i) = prompt.rfind(mark) {
+            let mut out = String::with_capacity(prompt.len() + block.len());
+            out.push_str(&prompt[..i]);
+            out.push_str(block);
+            out.push_str(&prompt[i..]);
+            return out;
+        }
+    }
+    format!("{block}{prompt}")
+}
+
+async fn chat_turn(
+    job: &JobReq,
+    net: &mpsc::Sender<ClientMsg>,
+    bin: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+    cancel: watch::Receiver<bool>,
+    side: bool,
+    asked: &str,
+    prior: &str,
+    stopped: bool,
+    log: &Arc<Mutex<RunLog>>,
+) {
+    let _ = net
+        .send(prog(job, Phase::Thinking, "正在接通中".into()))
+        .await;
+    let opts = Opts {
+        bin,
+        cwd,
+        prompt: pin_prior(
+            copilot::rumi_chat_prompt(&job.asker, asked, &job.transcript),
+            prior,
+            stopped,
+            &run_seen(side, log),
+        ),
+    };
+    finish(
+        net,
+        job,
+        drive(net, job, opts, cancel, true, side, "", write_log(side, log)).await,
+    )
+    .await;
+}
+
+async fn edit_turn(
+    job: &JobReq,
+    net: &mpsc::Sender<ClientMsg>,
+    bin: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+    cancel: watch::Receiver<bool>,
+    side: bool,
+    asked: &str,
+    prior: &str,
+    stopped: bool,
+    log: &Arc<Mutex<RunLog>>,
+) {
+    let _ = net
+        .send(prog(job, Phase::Thinking, "正在改编辑器中".into()))
+        .await;
+    let edited = drive(
+        net,
+        job,
+        Opts {
+            bin,
+            cwd,
+            prompt: pin_prior(
+                copilot::prompt_for(job.scope, &job.asker, asked, &job.transcript, true, true),
+                prior,
+                stopped,
+                &run_seen(side, log),
+            ),
+        },
+        cancel,
+        true,
+        side,
+        "",
+        write_log(side, log),
+    )
+    .await;
+    let notice = match &edited {
+        Ok(summary) => Some(intent::done_notice(&job.asker, summary)),
+        Err(e) if e.as_str() != STOPPED => Some(intent::fail_notice(&job.asker, e)),
+        Err(_) => None,
+    };
+    finish(net, job, edited).await;
+    if let Some(text) = notice {
+        let _ = net
+            .send(ClientMsg::Rumi {
+                to: job.asker.clone(),
+                text,
+            })
+            .await;
+    }
+}
+
+/// 纯状态已经在转圈上。这种不要再由 rumi 发一条。
+fn rumi_key_text(text: &str) -> Option<&str> {
+    let t = text.trim();
+    if t.is_empty() || t == "仍在进行" || t == "正在思考中" {
+        return None;
+    }
+    if t.starts_with("正在") && t.ends_with('中') && !t.contains('·') && t.chars().count() <= 12
+    {
+        return None;
+    }
+    Some(t)
 }
 
 async fn drive(
@@ -1512,26 +2165,172 @@ async fn drive(
     opts: Opts,
     cancel: watch::Receiver<bool>,
     stream: bool,
+    side: bool,
+    voice: &str,
+    log: Option<Arc<Mutex<RunLog>>>,
 ) -> Result<String, String> {
     let (ev_tx, mut ev_rx) = mpsc::channel(32);
     let net2 = net.clone();
     let meta = job.clone();
     let forward = async move {
+        let mut said = String::new();
+        let mut draft = String::new();
         while let Some(ev) = ev_rx.recv().await {
+            if let Some(log) = &log {
+                let mut guard = log.lock().unwrap();
+                match &ev {
+                    Ev::Trace(s) => guard.push(s),
+                    Ev::Delta(s) => {
+                        draft.push_str(s);
+                        guard.set_draft(&draft);
+                    }
+                    Ev::Replace(s) => {
+                        draft = s.clone();
+                        guard.set_draft(&draft);
+                    }
+                    _ => {}
+                }
+            }
+            // Trace 只留在运行日志里，不进房间。
+            if matches!(ev, Ev::Trace(_)) {
+                continue;
+            }
             if !stream {
                 continue;
             }
+            // 终稿前不画正文。Delta / Replace 只留在本机 Acc，不进房间。
+            // rumi 的首句不再另起一条插到转圈上面。关键信息由 rumi 一个用户发。
+            if meta.rumi {
+                if let Ev::Note(s) | Ev::Pulse(s) = &ev {
+                    if let Some(text) = rumi_key_text(s) {
+                        if text != said {
+                            said = text.to_string();
+                            let _ = net2
+                                .send(ClientMsg::Rumi {
+                                    to: meta.asker.clone(),
+                                    text: said.clone(),
+                                })
+                                .await;
+                        }
+                    }
+                    continue;
+                }
+            }
             let (phase, text) = match ev {
                 Ev::Status(s) => (Phase::Thinking, s),
-                Ev::Delta(s) => (Phase::Streaming, s),
-                Ev::Replace(s) => (Phase::Replace, s),
                 Ev::Note(s) => (Phase::Note, s),
+                Ev::Pulse(s) => (Phase::Pulse, s),
+                Ev::Delta(_) | Ev::Replace(_) | Ev::Trace(_) => continue,
             };
             let _ = net2.send(prog(&meta, phase, text)).await;
         }
     };
-    let (res, _) = tokio::join!(copilot::run(opts, ev_tx, cancel), forward);
+    let voice = voice.to_string();
+    let work = async move {
+        if !voice.is_empty() {
+            copilot::run_voice(&voice, opts, ev_tx, cancel).await
+        } else if side {
+            copilot::run_side(opts, ev_tx, cancel).await
+        } else {
+            copilot::run(opts, ev_tx, cancel).await
+        }
+    };
+    let (res, _) = tokio::join!(work, forward);
     res
+}
+
+/// 第一段的运行日志。用户看不到。第二段问询从这里汇总，不从对话列表打住。
+#[derive(Default)]
+struct RunLog {
+    lines: VecDeque<String>,
+    draft: String,
+}
+
+impl RunLog {
+    fn push(&mut self, line: &str) {
+        let line = copilot::one_line(line);
+        if !worth_log(&line) {
+            return;
+        }
+        if self.lines.back().map(String::as_str) == Some(line.as_str()) {
+            return;
+        }
+        self.lines.push_back(line);
+        while self.lines.len() > 12 {
+            self.lines.pop_front();
+        }
+    }
+
+    fn set_draft(&mut self, text: &str) {
+        self.draft = draft_clip(text);
+    }
+
+    fn snapshot(&self) -> String {
+        let mut s = String::new();
+        for line in &self.lines {
+            if !s.is_empty() {
+                s.push('\n');
+            }
+            s.push_str(line);
+        }
+        if !self.draft.is_empty() {
+            if !s.is_empty() {
+                s.push('\n');
+            }
+            s.push_str("草稿：");
+            s.push_str(&self.draft);
+        }
+        s
+    }
+}
+
+fn worth_log(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty()
+        || t == "仍在进行"
+        || t == "正在思考中"
+        || t == "正在接通中"
+        || t == "正在发送中"
+    {
+        return false;
+    }
+    // 转圈上的短状态，用户看得到，不算日志。
+    if t.starts_with("正在") && t.ends_with('中') && !t.contains(' ') && t.chars().count() <= 12
+    {
+        return false;
+    }
+    true
+}
+
+fn draft_clip(text: &str) -> String {
+    let raw = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .next_back()
+        .unwrap_or("");
+    let count = raw.chars().count();
+    if count <= 72 {
+        return raw.to_string();
+    }
+    let mut out = String::from("…");
+    out.extend(raw.chars().skip(count - 71));
+    out
+}
+
+fn run_seen(side: bool, log: &Mutex<RunLog>) -> String {
+    if !side {
+        return String::new();
+    }
+    log.lock().unwrap().snapshot()
+}
+
+fn write_log(side: bool, log: &Arc<Mutex<RunLog>>) -> Option<Arc<Mutex<RunLog>>> {
+    if side {
+        None
+    } else {
+        Some(log.clone())
+    }
 }
 
 async fn finish(net: &mpsc::Sender<ClientMsg>, job: &JobReq, res: Result<String, String>) {
@@ -1580,12 +2379,13 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         ServerMsg::Ok {
             name,
             peers,
+            agents,
             room,
             dm,
-            ..
         } => {
             ui.name = name;
             ui.peers = peers;
+            ui.agents = agents;
             for item in room {
                 if !seen_hist(ui, &item) {
                     apply_hist(ui, item);
@@ -1598,8 +2398,9 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             }
         }
         ServerMsg::Err { message } => ui.toast = message,
-        ServerMsg::Presence { peers, .. } => {
+        ServerMsg::Presence { peers, agents } => {
             ui.peers = peers;
+            ui.agents = agents;
         }
         ServerMsg::Name { name } => {
             let old = std::mem::replace(&mut ui.name, name.clone());
@@ -1614,17 +2415,20 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             save_name(&name);
             ui.toast = format!("已改名为 {name}");
         }
-        ServerMsg::Sys { text, ts } => ui.bubbles.push(Bubble {
-            job_id: None,
-            scope: Scope::Room,
-            peer: None,
-            kind: Kind::Sys,
-            from: RUMI.into(),
-            text,
-            status: String::new(),
-            phase: Phase::Done,
-            ts,
-        }),
+        ServerMsg::Sys { text, ts } => park_above_live(
+            ui,
+            Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Sys,
+                from: RUMI.into(),
+                text,
+                status: String::new(),
+                phase: Phase::Done,
+                ts,
+            },
+        ),
         ServerMsg::Msg {
             id,
             scope,
@@ -1635,17 +2439,20 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         } => {
             let peer = dm_peer(&ui.name, scope, &from, to.as_deref());
             note_unread(ui, scope, peer.as_deref());
-            ui.bubbles.push(Bubble {
-                job_id: Some(id),
-                scope,
-                peer,
-                kind: Kind::Human,
-                from,
-                text,
-                status: String::new(),
-                phase: Phase::Done,
-                ts,
-            });
+            park_above_live(
+                ui,
+                Bubble {
+                    job_id: Some(id),
+                    scope,
+                    peer,
+                    kind: Kind::Human,
+                    from,
+                    text,
+                    status: String::new(),
+                    phase: Phase::Done,
+                    ts,
+                },
+            );
         }
         ServerMsg::Prog {
             job_id,
@@ -1666,6 +2473,19 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }),
             };
             let _ = to;
+            if phase == Phase::Other {
+                return;
+            }
+            if phase == Phase::Pulse {
+                let text = text.trim();
+                if !text.is_empty() {
+                    ui.pulses.insert(job_id, text.to_string());
+                }
+                return;
+            }
+            if matches!(phase, Phase::Done | Phase::Error) {
+                ui.pulses.remove(&job_id);
+            }
             note_unread(ui, scope, peer.as_deref());
             if phase == Phase::Note {
                 let text = text.trim();
@@ -1719,7 +2539,7 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                         b.text = text;
                         b.status.clear();
                     }
-                    Phase::Note => {}
+                    Phase::Note | Phase::Pulse | Phase::Other => {}
                 }
             } else {
                 let bubble = Bubble {
@@ -1749,6 +2569,14 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             }
         }
         ServerMsg::Job { .. } => {}
+    }
+}
+
+fn park_above_live(ui: &mut UiState, bubble: Bubble) {
+    if let Some(i) = transcript::insert_at_before_live(&ui.bubbles, bubble.scope) {
+        ui.bubbles.insert(i, bubble);
+    } else {
+        ui.bubbles.push(bubble);
     }
 }
 
@@ -1845,119 +2673,6 @@ fn visible(b: &Bubble, ui: &UiState) -> bool {
     }
 }
 
-fn draw(frame: &mut Frame, ui: &mut UiState) {
-    if ui.screen == Screen::Login {
-        draw_login(frame, ui);
-        return;
-    }
-    sync_comp(ui);
-    let area = frame.area();
-    let foot = footer(ui, area.width);
-    let foot_h = (foot.len() as u16).clamp(1, area.height.max(1));
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(foot_h)])
-        .split(area);
-    ui.view_h = chunks[0].height;
-    let lines = transcript(ui, chunks[0].width);
-    let height = chunks[0].height as usize;
-    let max_off = lines.len().saturating_sub(height);
-    if ui.follow {
-        ui.scroll = 0;
-    }
-    ui.scroll = ui.scroll.min(max_off);
-    let start = lines.len().saturating_sub(height + ui.scroll);
-    let window: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
-    frame.render_widget(Paragraph::new(window), chunks[0]);
-    frame.render_widget(Paragraph::new(foot), chunks[1]);
-}
-
-fn draw_login(frame: &mut Frame, ui: &UiState) {
-    let area = frame.area();
-    let cols = area.width as usize;
-    let shown = if ui.pick == LoginPick::Host {
-        ui.host_name.as_str()
-    } else {
-        ui.login.as_str()
-    };
-    let at = if ui.pick == LoginPick::Host {
-        shown.chars().count()
-    } else {
-        ui.login_cursor
-    };
-    let mut input = vec![Span::styled("❯ ", Style::default().fg(ACCENT))];
-    input.extend(cursor_spans(shown, at, cols.saturating_sub(4).max(8)));
-    let input_w: usize = input
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-        .sum();
-    let input_pad = cols.saturating_sub(input_w) / 2;
-    let hint = if ui.busy {
-        "连接中"
-    } else {
-        "↑↓ 选择    enter 进入"
-    };
-    let mut lines = vec![
-        align_center(
-            vec![Span::styled(
-                "rumi",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            )],
-            cols,
-        ),
-        Line::from(""),
-        align_center(input, cols),
-        Line::from(""),
-        align_at(
-            login_choice(
-                ui.pick == LoginPick::Host,
-                &format!("本机  {}", ui.host_name),
-            ),
-            input_pad,
-        ),
-        align_at(
-            login_choice(ui.pick == LoginPick::Custom, "自己取名"),
-            input_pad,
-        ),
-        Line::from(""),
-        align_center(vec![Span::styled(hint, Style::default().fg(DIM))], cols),
-    ];
-    if !ui.toast.is_empty() {
-        lines.push(align_center(
-            vec![Span::styled(
-                fit(&ui.toast, cols.saturating_sub(2)),
-                Style::default().fg(ERR),
-            )],
-            cols,
-        ));
-    }
-    let h = lines.len() as u16;
-    let y = area.y
-        + (area.height / 2)
-            .saturating_sub(2)
-            .min(area.height.saturating_sub(h));
-    let rect = Rect {
-        x: area.x,
-        y,
-        width: area.width,
-        height: h.min(area.height.saturating_sub(y - area.y)),
-    };
-    frame.render_widget(Paragraph::new(lines), rect);
-}
-
-fn login_choice(on: bool, label: &str) -> Vec<Span<'static>> {
-    vec![
-        Span::styled(
-            if on { "● " } else { "○ " },
-            Style::default().fg(if on { ONLINE } else { DIM }),
-        ),
-        Span::styled(
-            label.to_string(),
-            Style::default().fg(if on { ACCENT } else { DIM }),
-        ),
-    ]
-}
-
 fn machine_name() -> String {
     let raw = cmd_trim("scutil", &["--get", "ComputerName"])
         .or_else(|| cmd_trim("hostname", &["-s"]))
@@ -2018,582 +2733,6 @@ fn save_name(name: &str) {
     let _ = std::fs::write(path, name);
 }
 
-fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
-    let cols = width as usize;
-    let rule = Line::from(Span::styled("─".repeat(cols), Style::default().fg(DIM)));
-    let mut lines = vec![online_status(ui, cols)];
-    lines.extend(comp_lines(ui, width));
-    lines.push(rule.clone());
-    lines.extend(input_lines(ui, cols));
-    lines.push(rule);
-    lines.push(hint_row(ui, cols));
-    lines
-}
-
-const INPUT_MAX_ROWS: usize = 6;
-
-fn input_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
-    let prompt_w = UnicodeWidthStr::width(PROMPT).max(1);
-    let room = cols.saturating_sub(prompt_w).max(1);
-    let cursor_style = Style::default().bg(ACCENT).fg(Color::Black);
-    if ui.input.is_empty() {
-        return vec![Line::from(vec![
-            Span::styled(PROMPT, Style::default().fg(ACCENT)),
-            Span::styled(" ", cursor_style),
-            Span::styled("说点什么", Style::default().fg(DIM)),
-        ])];
-    }
-    let chars: Vec<char> = ui.input.chars().collect();
-    let cursor = ui.cursor.min(chars.len());
-    let ghost = if cursor == chars.len() {
-        ghost_suffix(ui).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let mut rows: Vec<Vec<Span<'static>>> = vec![Vec::new()];
-    let mut used = 0usize;
-    let mut cursor_row = 0usize;
-    let push_break = |rows: &mut Vec<Vec<Span<'static>>>, used: &mut usize| {
-        if !rows.last().is_some_and(|r| r.is_empty()) {
-            rows.push(Vec::new());
-        }
-        *used = 0;
-    };
-    for (i, ch) in chars.iter().enumerate() {
-        if *ch == '\n' {
-            if i == cursor {
-                cursor_row = rows.len() - 1;
-                rows.last_mut()
-                    .unwrap()
-                    .push(Span::styled(" ", cursor_style));
-            }
-            push_break(&mut rows, &mut used);
-            if i == cursor {
-                cursor_row = rows.len() - 1;
-            }
-            continue;
-        }
-        let w = UnicodeWidthChar::width(*ch).unwrap_or(0).max(1);
-        if used + w > room && used > 0 {
-            push_break(&mut rows, &mut used);
-        }
-        if i == cursor {
-            cursor_row = rows.len() - 1;
-        }
-        let style = if i == cursor {
-            cursor_style
-        } else {
-            Style::default()
-        };
-        rows.last_mut()
-            .unwrap()
-            .push(Span::styled(ch.to_string(), style));
-        used += w;
-    }
-    if cursor == chars.len() {
-        if used + 1 > room && used > 0 {
-            push_break(&mut rows, &mut used);
-        }
-        cursor_row = rows.len() - 1;
-        rows.last_mut()
-            .unwrap()
-            .push(Span::styled(" ", cursor_style));
-        used += 1;
-        for ch in ghost.chars() {
-            let w = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
-            if used + w > room && used > 0 {
-                push_break(&mut rows, &mut used);
-            }
-            rows.last_mut()
-                .unwrap()
-                .push(Span::styled(ch.to_string(), Style::default().fg(DIM)));
-            used += w;
-        }
-    }
-    if rows.is_empty() {
-        rows.push(Vec::new());
-    }
-    let total = rows.len();
-    let show = INPUT_MAX_ROWS.min(total);
-    let start = if total <= show {
-        0
-    } else {
-        cursor_row
-            .saturating_sub(show - 1)
-            .min(total.saturating_sub(show))
-    };
-    rows.into_iter()
-        .enumerate()
-        .skip(start)
-        .take(show)
-        .map(|(i, row)| {
-            let mut spans = Vec::new();
-            if i == 0 {
-                spans.push(Span::styled(PROMPT, Style::default().fg(ACCENT)));
-            } else if i == start && start > 0 {
-                let mark = "↑";
-                let gap = prompt_w.saturating_sub(UnicodeWidthStr::width(mark));
-                spans.push(Span::styled(
-                    format!("{mark}{}", " ".repeat(gap)),
-                    Style::default().fg(DIM),
-                ));
-            } else {
-                spans.push(Span::raw(" ".repeat(prompt_w)));
-            }
-            spans.extend(row);
-            Line::from(spans)
-        })
-        .collect()
-}
-
-fn online_status(ui: &UiState, cols: usize) -> Line<'static> {
-    align_right(
-        vec![
-            Span::styled("● ", Style::default().fg(ONLINE)),
-            Span::styled(online_label(ui), Style::default().fg(DIM)),
-        ],
-        cols,
-    )
-}
-
-fn hint_row(ui: &UiState, cols: usize) -> Line<'static> {
-    if !ui.toast.is_empty() {
-        return Line::from(Span::styled(
-            format!(" {}", fit(&ui.toast, cols.saturating_sub(1))),
-            Style::default().fg(GOLD),
-        ));
-    }
-    let parts: &[(&str, &str)] = if !hits(ui).is_empty() {
-        &[("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]
-    } else {
-        &[("/", "命令")]
-    };
-    let mut spans = vec![Span::raw(" ")];
-    let mut used = 1usize;
-    let mut need_dot = false;
-    if ui.queued > 0 {
-        let q = format!("排队 {}", ui.queued);
-        let w = UnicodeWidthStr::width(q.as_str());
-        if used + w + 3 < cols {
-            spans.push(Span::styled(q, Style::default().fg(GOLD)));
-            used += w;
-            need_dot = true;
-        }
-    }
-    for (key, desc) in parts {
-        let piece = UnicodeWidthStr::width(*key) + 1 + UnicodeWidthStr::width(*desc);
-        let dot = if need_dot { 3 } else { 0 };
-        if used + dot + piece > cols {
-            break;
-        }
-        if need_dot {
-            spans.push(Span::styled(" · ", Style::default().fg(DIM)));
-        }
-        spans.push(Span::styled(
-            (*key).to_string(),
-            Style::default().fg(ACCENT),
-        ));
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled((*desc).to_string(), Style::default().fg(DIM)));
-        used += dot + piece;
-        need_dot = true;
-    }
-    Line::from(spans)
-}
-
-fn ghost_suffix(ui: &UiState) -> Option<String> {
-    let hit = selected(ui)?;
-    if ui.cursor != hit.end {
-        return None;
-    }
-    let typed: Vec<char> = ui
-        .input
-        .chars()
-        .skip(hit.start)
-        .take(hit.end - hit.start)
-        .collect();
-    let repl: Vec<char> = hit.replace.chars().collect();
-    if !repl.starts_with(&typed) {
-        return None;
-    }
-    let rest: String = repl[typed.len()..].iter().collect();
-    let rest = rest.trim_end();
-    if rest.is_empty() {
-        None
-    } else {
-        Some(rest.to_string())
-    }
-}
-
-fn transcript(ui: &UiState, width: u16) -> Vec<Line<'static>> {
-    let cols = width as usize;
-    let cap = bubble_cap(cols);
-    let mut lines = Vec::new();
-    for b in ui.bubbles.iter().filter(|b| visible(b, ui)) {
-        let mine = b.kind == Kind::Human && b.from == ui.name;
-        push_bubble(&mut lines, ui, b, cols, cap, mine);
-    }
-    if lines.is_empty() {
-        let empty = match &ui.view {
-            View::Room => "  还没有话。回车发送，@名字 问对方。",
-            View::Dm(_) => "  还没有私信。",
-        };
-        lines.push(Line::from(Span::styled(empty, Style::default().fg(DIM))));
-    }
-    lines
-}
-
-fn bubble_cap(cols: usize) -> usize {
-    let max = cols.max(1);
-    (cols * 2 / 3).clamp(1, max)
-}
-
-fn push_bubble(
-    lines: &mut Vec<Line<'static>>,
-    ui: &UiState,
-    b: &Bubble,
-    cols: usize,
-    cap: usize,
-    mine: bool,
-) {
-    let color = speaker_color(&b.from, b.kind, &ui.name);
-    let own = b.from == ui.name;
-    let name = if b.from == RUMI {
-        RUMI.to_string()
-    } else if b.kind == Kind::Copilot && own {
-        "copilot".into()
-    } else if b.kind == Kind::Copilot {
-        format!("{} · copilot", b.from)
-    } else if own {
-        String::new()
-    } else {
-        b.from.clone()
-    };
-    let mark = if b.kind == Kind::Copilot {
-        "✶"
-    } else if mine {
-        ""
-    } else {
-        "○"
-    };
-    let mut meta = Vec::new();
-    if !mark.is_empty() {
-        meta.push(Span::styled(format!("{mark} "), Style::default().fg(color)));
-    }
-    if !name.is_empty() {
-        meta.push(Span::styled(
-            fit(&name, cap.saturating_sub(8).max(1)),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ));
-    }
-    let ts = hhmm(b.ts);
-    let ts = if meta.is_empty() {
-        ts
-    } else {
-        format!("  {ts}")
-    };
-    meta.push(Span::styled(ts, Style::default().fg(DIM)));
-    let live = b.phase == Phase::Thinking || (b.text.is_empty() && b.phase == Phase::Streaming);
-    let body = if live {
-        working_line(ui, &b.status)
-    } else if b.phase == Phase::Error {
-        b.text.clone()
-    } else {
-        b.text.clone()
-    };
-    let style = if live {
-        Style::default().fg(MIST)
-    } else if b.phase == Phase::Error {
-        Style::default().fg(ERR)
-    } else {
-        Style::default()
-    };
-    let wrap_w = cap.saturating_sub(2).max(1);
-    let mut rows = paint_body(ui, &body, style, wrap_w);
-    if b.phase == Phase::Streaming && !b.text.is_empty() {
-        if let Some(last) = rows.last_mut() {
-            last.push(Span::styled("▍", style));
-        }
-    }
-    let meta_w = span_width(&meta);
-    let body_w = rows.iter().map(|r| span_width(r)).max().unwrap_or(0);
-    if mine {
-        let block = 2 + meta_w.max(body_w);
-        let gap = block.saturating_sub(1 + meta_w);
-        let mut head = vec![Span::styled("┌", Style::default().fg(SELF_CORNER))];
-        if gap > 0 {
-            head.push(Span::raw(" ".repeat(gap)));
-        }
-        head.extend(meta);
-        push_side(lines, head, cols, true);
-        for row in rows {
-            let mut spans = vec![Span::raw("  ")];
-            spans.extend(row);
-            pad_spans(&mut spans, block);
-            push_side(lines, spans, cols, true);
-        }
-    } else {
-        let right = meta_w.max(2 + body_w + 1);
-        push_side(lines, meta, cols, false);
-        let last = rows.len().saturating_sub(1);
-        for (i, row) in rows.into_iter().enumerate() {
-            let mut spans = vec![Span::raw("  ")];
-            spans.extend(row);
-            if i == last {
-                pad_spans(&mut spans, right);
-                spans.push(Span::styled("┘", Style::default().fg(color)));
-            }
-            push_side(lines, spans, cols, false);
-        }
-    }
-    lines.push(Line::from(""));
-}
-
-fn speaker_color(name: &str, kind: Kind, me: &str) -> Color {
-    if kind == Kind::Copilot || name == "copilot" {
-        ACCENT
-    } else if !me.is_empty() && name == me {
-        YOU
-    } else {
-        PEER
-    }
-}
-
-fn paint_body(ui: &UiState, text: &str, base: Style, width: usize) -> Vec<Vec<Span<'static>>> {
-    let mut rows = Vec::new();
-    for para in text.split('\n') {
-        if para.is_empty() {
-            rows.push(vec![Span::styled(String::new(), base)]);
-            continue;
-        }
-        rows.extend(wrap_spans(paint_mentions(ui, para, base), width));
-    }
-    if rows.is_empty() {
-        rows.push(vec![Span::styled(String::new(), base)]);
-    }
-    rows
-}
-
-fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let mut i = 0;
-    let mut plain = 0;
-    while i < text.len() {
-        if text.as_bytes()[i] == b'@' && lead_boundary(text, i) {
-            if let Some((end, color)) = mention_at(ui, text, i) {
-                if plain < i {
-                    spans.push(Span::styled(text[plain..i].to_string(), base));
-                }
-                spans.push(Span::styled(
-                    text[i..end].to_string(),
-                    Style::default().fg(color),
-                ));
-                i = end;
-                plain = end;
-                continue;
-            }
-        }
-        i += text[i..].chars().next().unwrap().len_utf8();
-    }
-    if plain < text.len() {
-        spans.push(Span::styled(text[plain..].to_string(), base));
-    }
-    if spans.is_empty() {
-        spans.push(Span::styled(String::new(), base));
-    }
-    spans
-}
-
-fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
-    let after = &text[at + 1..];
-    if after.is_empty() {
-        return None;
-    }
-    let mut names = Vec::with_capacity(ui.peers.len() + 3);
-    names.push("copilot".to_string());
-    names.push(RUMI.to_string());
-    if !ui.name.is_empty() {
-        names.push(ui.name.clone());
-    }
-    names.extend(ui.peers.iter().cloned());
-    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
-    names.dedup();
-    if let Some(name) = names.iter().find(|n| {
-        !n.is_empty() && after.starts_with(n.as_str()) && trail_boundary(text, at + 1 + n.len())
-    }) {
-        return Some((
-            at + 1 + name.len(),
-            speaker_color(name, Kind::Human, &ui.name),
-        ));
-    }
-    if !token_start(text, at) {
-        return None;
-    }
-    let raw = after.split(char::is_whitespace).next().unwrap_or("");
-    let token = raw.trim_end_matches(|c: char| "，。！？、,.!?:：;；".contains(c));
-    if token.is_empty() || token.contains('/') || token.contains('@') {
-        return None;
-    }
-    if token != RUMI && token != "copilot" && !valid_name(token) {
-        return None;
-    }
-    Some((
-        at + 1 + token.len(),
-        speaker_color(token, Kind::Human, &ui.name),
-    ))
-}
-
-fn wrap_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
-    if width == 0 {
-        return vec![spans];
-    }
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut buf = String::new();
-    let mut buf_style = Style::default();
-    let mut used = 0usize;
-    for span in spans {
-        for ch in span.content.chars() {
-            let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
-            if used + cw > width && used > 0 {
-                flush_span(&mut row, &mut buf, buf_style);
-                rows.push(std::mem::take(&mut row));
-                used = 0;
-            }
-            if !buf.is_empty() && span.style != buf_style {
-                flush_span(&mut row, &mut buf, buf_style);
-            }
-            buf_style = span.style;
-            buf.push(ch);
-            used += cw;
-        }
-    }
-    flush_span(&mut row, &mut buf, buf_style);
-    if row.is_empty() && rows.is_empty() {
-        row.push(Span::raw(String::new()));
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    rows
-}
-
-fn flush_span(row: &mut Vec<Span<'static>>, buf: &mut String, style: Style) {
-    if !buf.is_empty() {
-        row.push(Span::styled(std::mem::take(buf), style));
-    }
-}
-
-fn span_width(spans: &[Span]) -> usize {
-    spans
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-        .sum()
-}
-
-fn pad_spans(spans: &mut Vec<Span<'static>>, width: usize) {
-    let gap = width.saturating_sub(span_width(spans));
-    if gap > 0 {
-        spans.push(Span::raw(" ".repeat(gap)));
-    }
-}
-
-fn working_line(ui: &UiState, status: &str) -> String {
-    let text = status.trim();
-    let text = if text.is_empty() {
-        "正在思考中"
-    } else {
-        text
-    };
-    format!("{} {text}", SPIN[ui.spin % SPIN.len()])
-}
-
-fn push_side(lines: &mut Vec<Line<'static>>, spans: Vec<Span<'static>>, cols: usize, right: bool) {
-    if right {
-        lines.push(align_right(spans, cols));
-    } else {
-        lines.push(Line::from(spans));
-    }
-}
-
-fn align_at(spans: Vec<Span<'static>>, pad: usize) -> Line<'static> {
-    let mut out = Vec::with_capacity(spans.len() + 1);
-    if pad > 0 {
-        out.push(Span::raw(" ".repeat(pad)));
-    }
-    out.extend(spans);
-    Line::from(out)
-}
-
-fn align_center(spans: Vec<Span<'static>>, cols: usize) -> Line<'static> {
-    let w: usize = spans
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-        .sum();
-    let pad = cols.saturating_sub(w) / 2;
-    let mut out = Vec::with_capacity(spans.len() + 1);
-    if pad > 0 {
-        out.push(Span::raw(" ".repeat(pad)));
-    }
-    out.extend(spans);
-    Line::from(out)
-}
-
-fn align_right(spans: Vec<Span<'static>>, cols: usize) -> Line<'static> {
-    let w: usize = spans
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-        .sum();
-    let pad = cols.saturating_sub(w);
-    let mut out = Vec::with_capacity(spans.len() + 1);
-    if pad > 0 {
-        out.push(Span::raw(" ".repeat(pad)));
-    }
-    out.extend(spans);
-    Line::from(out)
-}
-
-fn cursor_spans(text: &str, cursor: usize, max: usize) -> Vec<Span<'static>> {
-    let chars: Vec<char> = text.chars().collect();
-    let cursor = cursor.min(chars.len());
-    let (start, end) = window(&chars, cursor, max.max(1));
-    let mut spans = Vec::new();
-    if start > 0 {
-        spans.push(Span::styled("‹", Style::default().fg(DIM)));
-    }
-    for (i, ch) in chars.iter().enumerate().take(end).skip(start) {
-        if i == cursor {
-            spans.push(Span::styled(
-                ch.to_string(),
-                Style::default().bg(ACCENT).fg(Color::Black),
-            ));
-        } else {
-            spans.push(Span::raw(ch.to_string()));
-        }
-    }
-    if cursor == chars.len() {
-        spans.push(Span::styled(
-            " ",
-            Style::default().bg(ACCENT).fg(Color::Black),
-        ));
-    }
-    if end < chars.len() {
-        spans.push(Span::styled("›", Style::default().fg(DIM)));
-    }
-    spans
-}
-
-fn window(chars: &[char], cursor: usize, max: usize) -> (usize, usize) {
-    if chars.len() <= max {
-        return (0, chars.len());
-    }
-    let half = max / 2;
-    let start = cursor
-        .saturating_sub(half)
-        .min(chars.len().saturating_sub(max));
-    (start, (start + max).min(chars.len()))
-}
-
 struct Hit {
     show: String,
     hint: &'static str,
@@ -2622,13 +2761,14 @@ enum Slot {
 }
 
 const CMDS: &[(&str, &str, bool)] = &[
-    ("allow-all", "完全授权，可改文件", false),
     ("update", "编译并重启", false),
     ("restart", "重启", false),
     ("stop", "停掉当前任务", false),
     ("grant", "授权改 rumi", true),
     ("revoke", "收回授权", true),
     ("name", "改名", true),
+    ("名称", "起名", true),
+    ("agent", "挂一个 agent", true),
     ("msg", "私信", true),
     ("open", "打开私信", true),
     ("room", "回房间", false),
@@ -2649,21 +2789,7 @@ fn hits(ui: &UiState) -> Vec<Hit> {
 
 fn hits_for(ui: &UiState, slot: &Slot) -> Vec<Hit> {
     match slot {
-        Slot::Cmd { typed, start, end } => CMDS
-            .iter()
-            .filter(|(c, _, _)| c.starts_with(typed))
-            .map(|(c, hint, takes)| Hit {
-                show: format!("/{c}"),
-                hint,
-                replace: if *takes {
-                    format!("/{c} ")
-                } else {
-                    format!("/{c}")
-                },
-                start: *start,
-                end: *end,
-            })
-            .collect(),
+        Slot::Cmd { typed, start, end } => cmd_hits(ui, typed, *start, *end),
         Slot::At {
             typed,
             start,
@@ -2676,12 +2802,81 @@ fn hits_for(ui: &UiState, slot: &Slot) -> Vec<Hit> {
             }
             hits
         }
-        Slot::Name { typed, start, end } => peer_hits(ui, typed, *start, *end, false),
+        Slot::Name { typed, start, end } => name_arg_hits(ui, typed, *start, *end),
     }
 }
 
-fn agent_hits(_ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
-    ["copilot", RUMI]
+fn cmd_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    if ui.name.is_empty() {
+        if let Some(hit) = host_hit(ui, typed, start, end, true) {
+            hits.push(hit);
+        }
+    }
+    let mut cmds: Vec<_> = CMDS
+        .iter()
+        .filter(|(c, _, _)| c.starts_with(typed))
+        .collect();
+    if ui.name.is_empty() {
+        cmds.sort_by_key(|(c, _, _)| (*c != "名称", *c));
+    }
+    hits.extend(cmds.into_iter().map(|(c, hint, takes)| Hit {
+        show: format!("/{c}"),
+        hint,
+        replace: if *takes {
+            format!("/{c} ")
+        } else {
+            format!("/{c}")
+        },
+        start,
+        end,
+    }));
+    hits
+}
+
+fn name_arg_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
+    let mut hits = peer_hits(ui, typed, start, end, false);
+    if naming_arg(&ui.input) {
+        if let Some(hit) = host_hit(ui, typed, start, end, false) {
+            if !hits.iter().any(|h| h.show == hit.show) {
+                hits.insert(0, hit);
+            }
+        }
+    }
+    hits
+}
+
+fn host_hit(ui: &UiState, typed: &str, start: usize, end: usize, slash: bool) -> Option<Hit> {
+    if !valid_name(&ui.host_name) || !ui.host_name.starts_with(typed) {
+        return None;
+    }
+    let name = ui.host_name.as_str();
+    Some(Hit {
+        show: if slash {
+            format!("/{name}")
+        } else {
+            name.to_string()
+        },
+        hint: "本机",
+        replace: if slash {
+            format!("/{name}")
+        } else {
+            format!("{name} ")
+        },
+        start,
+        end,
+    })
+}
+
+fn naming_arg(input: &str) -> bool {
+    let cmd = input.split_whitespace().next().unwrap_or("");
+    matches!(cmd, "/名称" | "/name")
+}
+
+fn agent_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
+    let mut names = vec!["copilot".to_string(), RUMI.to_string()];
+    names.extend(extra_agents(ui));
+    names
         .into_iter()
         .filter(|name| name.starts_with(typed))
         .map(|name| Hit {
@@ -2692,6 +2887,73 @@ fn agent_hits(_ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> 
             end,
         })
         .collect()
+}
+
+fn extra_agents(ui: &UiState) -> Vec<String> {
+    let mut names: Vec<String> = ui
+        .agents
+        .iter()
+        .chain(ui.mounts.iter())
+        .filter(|n| {
+            n.as_str() != ui.name
+                && n.as_str() != "copilot"
+                && n.as_str() != RUMI
+                && !ui.peers.iter().any(|p| p == *n)
+        })
+        .cloned()
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
+    let (on, name) = if let Some(rest) = arg.strip_prefix('-') {
+        (false, rest.trim())
+    } else {
+        (true, arg)
+    };
+    if name == "copilot" || name == RUMI || !valid_name(name) {
+        ui.toast = "用法 /agent 名字，卸下用 /agent -名字".into();
+        return;
+    }
+    let Some(tx) = net_tx else {
+        ui.toast = "没连上".into();
+        return;
+    };
+    if on {
+        if ui.mounts.iter().any(|n| n == name) {
+            ui.toast = format!("{name} 已经挂着");
+            return;
+        }
+        if ui.mounts.len() >= 8 {
+            ui.toast = "最多 8 个".into();
+            return;
+        }
+        ui.mounts.push(name.to_string());
+        let _ = tx.try_send(ClientMsg::Mount {
+            name: name.to_string(),
+            on: true,
+        });
+        let bin = copilot::which_bin();
+        let voice = name.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(e) = copilot::warm_voice(&voice, bin).await {
+                    crate::log_err_here(&format!("{voice} 挂进程失败: {e}"));
+                }
+            });
+        }
+        ui.toast = format!("挂上 {name}");
+    } else {
+        ui.mounts.retain(|n| n != name);
+        ui.drop_voice = Some(name.to_string());
+        let _ = tx.try_send(ClientMsg::Mount {
+            name: name.to_string(),
+            on: false,
+        });
+        ui.toast = format!("卸下 {name}");
+    }
 }
 
 fn online_label(ui: &UiState) -> String {
@@ -2737,7 +2999,9 @@ fn already_complete(slot: &Slot, found: &[Hit]) -> bool {
         return false;
     }
     match slot {
-        Slot::Cmd { typed, .. } => CMDS.iter().any(|(c, _, _)| *c == typed),
+        Slot::Cmd { typed, .. } => {
+            CMDS.iter().any(|(c, _, _)| *c == typed) || found[0].show == format!("/{typed}")
+        }
         Slot::At { typed, .. } => found[0].show.trim_start_matches('@') == typed,
         Slot::Name { typed, .. } => found[0].show == *typed,
     }
@@ -2790,117 +3054,6 @@ fn sync_comp(ui: &mut UiState) {
     }
 }
 
-fn comp_lines(ui: &UiState, width: u16) -> Vec<Line<'static>> {
-    let found = hits(ui);
-    if found.is_empty() {
-        return Vec::new();
-    }
-    let cols = width as usize;
-    let indent = UnicodeWidthStr::width(PROMPT).min(cols);
-    let room = cols.saturating_sub(indent).max(1);
-    let show = 5.min(found.len());
-    let start = ui
-        .comp_i
-        .saturating_sub(show - 1)
-        .min(found.len().saturating_sub(show));
-    let at = found.iter().all(|h| h.show.starts_with('@'));
-    let query = match slot(&ui.input, ui.cursor) {
-        Some(Slot::At { typed, .. }) if at => typed,
-        _ => String::new(),
-    };
-    let label_w = found
-        .iter()
-        .map(|h| UnicodeWidthStr::width(h.show.as_str()))
-        .max()
-        .unwrap_or(0);
-    found
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(show)
-        .map(|(i, h)| {
-            let on = i == ui.comp_i;
-            let color = if on { ACCENT } else { DIM };
-            let mut spans = Vec::new();
-            if indent > 0 {
-                spans.push(Span::raw(" ".repeat(indent)));
-            }
-            if at {
-                spans.extend(mention_spans(
-                    h.show.trim_start_matches('@'),
-                    &query,
-                    color,
-                    room,
-                ));
-            } else {
-                spans.push(Span::styled(
-                    fit(&aligned_hit(h, label_w), room),
-                    Style::default().fg(color),
-                ));
-            }
-            Line::from(spans)
-        })
-        .collect()
-}
-
-fn aligned_hit(h: &Hit, label_w: usize) -> String {
-    if h.hint.is_empty() {
-        return h.show.clone();
-    }
-    let gap = label_w.saturating_sub(UnicodeWidthStr::width(h.show.as_str())) + 2;
-    format!("{}{}{}", h.show, " ".repeat(gap), h.hint)
-}
-
-fn mention_spans(name: &str, query: &str, color: Color, room: usize) -> Vec<Span<'static>> {
-    let style = Style::default().fg(color);
-    let mut spans = vec![Span::styled("@", style)];
-    let q = query.trim_start_matches('@');
-    if !q.is_empty() {
-        let lower = name.to_lowercase();
-        let ql = q.to_lowercase();
-        if let Some(at) = lower.find(&ql) {
-            let end = at + ql.len();
-            if name.is_char_boundary(at) && name.is_char_boundary(end) {
-                if at > 0 {
-                    spans.push(Span::styled(name[..at].to_string(), style));
-                }
-                spans.push(Span::styled(
-                    name[at..end].to_string(),
-                    style.add_modifier(Modifier::REVERSED),
-                ));
-                if end < name.len() {
-                    spans.push(Span::styled(name[end..].to_string(), style));
-                }
-                return clip_spans(spans, room);
-            }
-        }
-    }
-    spans.push(Span::styled(name.to_string(), style));
-    clip_spans(spans, room)
-}
-
-fn clip_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
-    if max == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut used = 0usize;
-    for span in spans {
-        let w = UnicodeWidthStr::width(span.content.as_ref());
-        if used + w <= max {
-            used += w;
-            out.push(span);
-            continue;
-        }
-        let room = max.saturating_sub(used);
-        if room > 0 {
-            out.push(Span::styled(fit(&span.content, room), span.style));
-        }
-        break;
-    }
-    out
-}
-
 fn slot(input: &str, cursor: usize) -> Option<Slot> {
     let chars: Vec<char> = input.chars().collect();
     let cursor = cursor.min(chars.len());
@@ -2909,17 +3062,19 @@ fn slot(input: &str, cursor: usize) -> Option<Slot> {
         return gap_name_slot(&chars, cursor);
     }
     let word: String = chars[start..end].iter().collect();
-    if start == 0 && word.starts_with('/') {
-        return Some(Slot::Cmd {
-            typed: word[1..].to_string(),
-            start,
-            end,
-        });
+    if start == 0 {
+        if let Some(typed) = word.strip_prefix('/') {
+            return Some(Slot::Cmd {
+                typed: typed.to_string(),
+                start,
+                end,
+            });
+        }
     }
     let bare = name_cmd_before(&chars, start);
-    if word.starts_with('@') {
+    if let Some(typed) = word.strip_prefix('@') {
         return Some(Slot::At {
-            typed: word[1..].to_string(),
+            typed: typed.to_string(),
             start,
             end,
             bare,
@@ -2999,25 +3154,10 @@ fn name_cmd_before(chars: &[char], word_start: usize) -> bool {
 }
 
 fn is_name_cmd(word: &str) -> bool {
-    matches!(word, "/msg" | "/open" | "/grant" | "/revoke" | "/name")
-}
-
-fn fit(s: &str, max: usize) -> String {
-    if UnicodeWidthStr::width(s) <= max {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    let mut w = 0usize;
-    for ch in s.chars() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
-        if w + cw > max.saturating_sub(1) {
-            break;
-        }
-        out.push(ch);
-        w += cw;
-    }
-    out.push('…');
-    out
+    matches!(
+        word,
+        "/msg" | "/open" | "/grant" | "/revoke" | "/name" | "/名称"
+    )
 }
 
 fn insert_at(s: &mut String, cursor: &mut usize, ch: char) {
@@ -3092,6 +3232,14 @@ fn recall(ui: &mut UiState, history: &[String], pos: &mut Option<usize>, up: boo
     ui.cursor = ui.input.chars().count();
 }
 
+fn wheel(ui: &mut UiState, kind: MouseEventKind) {
+    match kind {
+        MouseEventKind::ScrollUp => scroll_by(ui, WHEEL, true),
+        MouseEventKind::ScrollDown => scroll_by(ui, WHEEL, false),
+        _ => {}
+    }
+}
+
 fn scroll_by(ui: &mut UiState, n: usize, up: bool) {
     if up {
         ui.follow = false;
@@ -3109,6 +3257,16 @@ fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHandle<()> {
         match crossterm::event::poll(Duration::from_millis(200)) {
             Ok(true) => {
                 if let Ok(ev) = crossterm::event::read() {
+                    if let Event::Mouse(mouse) = &ev {
+                        let scroll = matches!(
+                            mouse.kind,
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                        );
+                        let click = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+                        if !scroll && !click {
+                            continue;
+                        }
+                    }
                     if tx.send(Note::Key(ev)).is_err() {
                         break;
                     }
@@ -3132,7 +3290,14 @@ impl RawTerm {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide)?;
+        // 滚轮交给会话区，终端不要把进程序前的日志翻出来。
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            Clear(ClearType::Purge),
+            EnableMouseCapture,
+            crossterm::cursor::Hide
+        )?;
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
         Ok(Self { terminal })
     }
@@ -3148,6 +3313,7 @@ impl Drop for RawTerm {
         let _ = disable_raw_mode();
         let _ = execute!(
             self.terminal.backend_mut(),
+            DisableMouseCapture,
             LeaveAlternateScreen,
             crossterm::cursor::Show
         );
@@ -3160,7 +3326,22 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
     use tokio::sync::mpsc;
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn rumi_key_skips_bare_status() {
+        assert_eq!(rumi_key_text(""), None);
+        assert_eq!(rumi_key_text("正在思考中"), None);
+        assert_eq!(rumi_key_text("仍在进行"), None);
+        assert_eq!(rumi_key_text("正在读文件中"), None);
+        assert_eq!(rumi_key_text("看 auth"), Some("看 auth"));
+        assert_eq!(
+            rumi_key_text("先看输入框 · 看 auth"),
+            Some("先看输入框 · 看 auth")
+        );
+    }
 
     #[test]
     fn drop_keeps_the_io_reason() {
@@ -3181,6 +3362,8 @@ mod tests {
             edit: false,
             rumi: false,
             reissue: false,
+            voice: String::new(),
+            prior: String::new(),
         }
     }
 
@@ -3191,6 +3374,7 @@ mod tests {
             cancel,
             job: job("run"),
             gen: 1,
+            log: Arc::new(Mutex::new(RunLog::default())),
         });
         let mut queue = VecDeque::from([job("wait")]);
         assert!(park_job(&mut inflight, &mut queue));
@@ -3206,7 +3390,7 @@ mod tests {
     #[test]
     fn suspend_marks_queued_for_reissue() {
         let mut queue = VecDeque::from([job("wait")]);
-        assert!(suspend(&mut None, &mut queue));
+        assert!(suspend(&mut None, &mut None, &mut queue));
         assert!(queue[0].reissue);
         assert!(queue[0].job_id.is_empty());
         assert_eq!(queue[0].text, "wait");
@@ -3230,14 +3414,64 @@ mod tests {
             cancel,
             job: job("run"),
             gen: 1,
+            log: Arc::new(Mutex::new(RunLog::default())),
         });
         let queue = VecDeque::from([job("wait")]);
-        assert!(tracked(&inflight, &queue, "run"));
-        assert!(tracked(&inflight, &queue, "wait"));
-        assert!(!tracked(&inflight, &queue, "other"));
+        assert!(tracked(&inflight, &None, &queue, "run"));
+        assert!(tracked(&inflight, &None, &queue, "wait"));
+        assert!(!tracked(&inflight, &None, &queue, "other"));
         let mut parked = VecDeque::from([job("old")]);
         mark_reissue(&mut parked[0]);
-        assert!(!tracked(&None, &parked, "old"));
+        assert!(!tracked(&None, &None, &parked, "old"));
+    }
+
+    #[test]
+    fn second_ask_reads_run_log_after_transcript() {
+        let prompt = "最近:\nada: 在吗\n当前消息（来自 ada）:\n卡在哪了\n".to_string();
+        let out = pin_prior(
+            prompt,
+            "正在读文件中",
+            false,
+            "正在读文件中 src/tui/mod.rs\n草稿：卡在首句",
+        );
+        let log_at = out.find("运行日志").expect(&out);
+        let recent_at = out.find("最近:").expect(&out);
+        let ask_at = out.find("当前消息").expect(&out);
+        assert!(recent_at < log_at && log_at < ask_at, "{out}");
+        assert!(out.contains("不要复述"), "{out}");
+        assert!(out.contains("src/tui/mod.rs"), "{out}");
+        assert!(!out.contains("回复里用一句话带上这个进度"), "{out}");
+        let bare = pin_prior("正文".into(), "刚开始", false, "");
+        assert!(bare.contains("回复里用一句话带上这个进度"), "{bare}");
+        assert!(!bare.contains("运行日志"), "{bare}");
+    }
+
+    #[test]
+    fn run_log_keeps_targets_and_replaces_draft() {
+        let mut log = RunLog::default();
+        log.push("正在思考中");
+        log.push("正在读文件中");
+        log.push("正在读文件中 src/tui/mod.rs");
+        log.push("正在读文件中 src/tui/mod.rs");
+        log.set_draft("先看输入框");
+        log.set_draft("卡在首句拆条");
+        let s = log.snapshot();
+        assert!(!s.contains("正在思考中"), "{s}");
+        assert!(!s.lines().any(|l| l == "正在读文件中"), "{s}");
+        assert_eq!(s.matches("src/tui/mod.rs").count(), 1, "{s}");
+        assert!(s.contains("草稿：卡在首句拆条"), "{s}");
+        assert!(!s.contains("先看输入框"), "{s}");
+        log.set_draft("");
+        assert!(!log.snapshot().contains("草稿"), "{}", log.snapshot());
+    }
+
+    #[test]
+    fn second_rumi_takes_the_side_slot() {
+        assert!(matches!(admit(false, false, true, false), Admit::Start));
+        assert!(matches!(admit(true, false, true, false), Admit::Side));
+        assert!(matches!(admit(true, true, true, false), Admit::Queue));
+        assert!(matches!(admit(true, false, false, false), Admit::Queue));
+        assert!(matches!(admit(true, false, true, true), Admit::Skip));
     }
 
     #[test]
@@ -3249,17 +3483,20 @@ mod tests {
             cancel,
             job: job("run"),
             gen: 1,
+            log: Arc::new(Mutex::new(RunLog::default())),
         });
         let mut queue = VecDeque::from([job("wait")]);
-        assert!(suspend(&mut inflight, &mut queue));
+        assert!(suspend(&mut inflight, &mut None, &mut queue));
         let mut gen = 1u64;
         let pump = pump_job(
             &mut inflight,
             &mut queue,
             Some(&tx),
             &notes,
-            std::path::Path::new("."),
-            std::path::Path::new("."),
+            CopilotLoc {
+                bin: std::path::Path::new("."),
+                cwd: std::path::Path::new("."),
+            },
             &mut gen,
             "ada",
         );
@@ -3306,8 +3543,10 @@ mod tests {
             &mut queue,
             Some(&tx),
             &notes,
-            std::path::Path::new("."),
-            std::path::Path::new("."),
+            CopilotLoc {
+                bin: std::path::Path::new("."),
+                cwd: std::path::Path::new("."),
+            },
             &mut gen,
             "ada",
         );
@@ -3315,7 +3554,10 @@ mod tests {
         assert_eq!(pump.failed.as_deref(), Some("不是你发起的，需要对方重试"));
         assert!(queue.is_empty());
         assert!(rx.try_recv().is_err());
-        assert_eq!(retry_fail("不是你发起的，需要对方重试"), "断线任务重试失败: 不是你发起的，需要对方重试");
+        assert_eq!(
+            retry_fail("不是你发起的，需要对方重试"),
+            "断线任务重试失败: 不是你发起的，需要对方重试"
+        );
     }
 
     #[test]
@@ -3331,8 +3573,10 @@ mod tests {
             &mut queue,
             Some(&tx),
             &notes,
-            std::path::Path::new("."),
-            std::path::Path::new("."),
+            CopilotLoc {
+                bin: std::path::Path::new("."),
+                cwd: std::path::Path::new("."),
+            },
             &mut gen,
             "ada",
         );
@@ -3348,6 +3592,13 @@ mod tests {
         assert_eq!(reconnect_toast(true, false), "已重连");
         assert_eq!(reconnect_toast(false, true), "断线任务已重试");
         assert!(reconnect_toast(false, false).is_empty());
+    }
+
+    #[test]
+    fn short_session_keeps_the_fail_streak() {
+        assert!(!reset_fail_streak(None));
+        assert!(!reset_fail_streak(Some(Duration::from_secs(1))));
+        assert!(reset_fail_streak(Some(RECONNECT_STABLE)));
     }
 
     #[test]
@@ -3383,10 +3634,13 @@ mod tests {
         assert!(ui.bubbles.iter().any(|b| b.text.starts_with("连接断了")));
     }
 
-    fn sample() -> UiState {
+    pub(super) fn sample() -> UiState {
         UiState {
             name: "alice".into(),
             peers: vec!["alice".into(), "bob".into()],
+            agents: Vec::new(),
+            mounts: Vec::new(),
+            drop_voice: None,
             view: View::Room,
             bubbles: vec![
                 Bubble {
@@ -3422,19 +3676,23 @@ mod tests {
             queued: 0,
             spin: 1,
             unread: HashSet::new(),
-            screen: Screen::Room,
             login: String::new(),
-            login_cursor: 0,
             host_name: "mbp".into(),
-            pick: LoginPick::Host,
             busy: false,
+            want_join: None,
             view_h: 10,
             comp_i: 0,
             comp_key: String::new(),
             stop_queued: false,
+            stop_side: false,
             want_restart: false,
             want_update: false,
             want_reconnect: false,
+            palette: Palette::vivid(),
+            pulses: HashMap::new(),
+            ask_marks: Vec::new(),
+            reply_marks: Vec::new(),
+            name_marks: Vec::new(),
         }
     }
 
@@ -3453,7 +3711,7 @@ mod tests {
         room_key(ui, key, &mut hist, &mut pos, None, &mut inflight)
     }
 
-    fn frame_text(term: &Terminal<TestBackend>) -> String {
+    pub(super) fn frame_text(term: &Terminal<TestBackend>) -> String {
         let mut text = String::new();
         let buf = term.backend().buffer();
         for y in 0..buf.area.height {
@@ -3472,7 +3730,7 @@ mod tests {
         text
     }
 
-    fn cell_x(term: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
+    pub(super) fn cell_x(term: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
         let buf = term.backend().buffer();
         let chars: Vec<char> = needle.chars().collect();
         if chars.is_empty() {
@@ -3494,7 +3752,7 @@ mod tests {
         None
     }
 
-    fn cell_y(term: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
+    pub(super) fn cell_y(term: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
         let buf = term.backend().buffer();
         let chars: Vec<char> = needle.chars().collect();
         if chars.is_empty() {
@@ -3514,186 +3772,6 @@ mod tests {
             }
         }
         None
-    }
-
-    #[test]
-    fn room_frame_shows_thinking() {
-        let backend = TestBackend::new(72, 18);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let mut text = String::new();
-        let buf = term.backend().buffer();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                let cell = &buf[(x, y)];
-                if x > 0
-                    && cell.symbol() == " "
-                    && UnicodeWidthStr::width(buf[(x - 1, y)].symbol()) >= 2
-                {
-                    continue;
-                }
-                text.push_str(cell.symbol());
-            }
-            text.push('\n');
-        }
-        assert!(text.contains("正在思考中"), "{text}");
-        assert!(!text.contains("..."), "{text}");
-        assert!(!text.contains('…'), "{text}");
-        assert!(SPIN.iter().any(|s| text.contains(s)), "{text}");
-        assert!(text.contains("bob · copilot"), "{text}");
-        assert!(!text.contains("任务开"), "{text}");
-        assert!(cell_x(&term, "bob · copilot").unwrap() < 4, "{text}");
-        let icon = cell_x(&term, "●").unwrap();
-        let count = cell_x(&term, "2人").unwrap();
-        assert!(icon > 50, "online should sit right, got {icon}");
-        assert!(
-            count > icon && count - icon <= 2,
-            "icon {icon} count {count}"
-        );
-    }
-
-    #[test]
-    fn at_menu_sits_left_online_sits_right() {
-        let backend = TestBackend::new(72, 16);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.bubbles.clear();
-        ui.input = "@".into();
-        ui.cursor = 1;
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let text = frame_text(&term);
-        let menu = cell_x(&term, "@bob").unwrap();
-        let agent = cell_x(&term, "@copilot").unwrap();
-        let typed = cell_x(&term, "❯").unwrap();
-        let at = UnicodeWidthStr::width(PROMPT) as u16;
-        assert_eq!(typed, 0, "prompt {typed}\n{text}");
-        assert_eq!(menu, at, "mention @ should sit on the typed @\n{text}");
-        assert_eq!(agent, menu, "rows should share a column\n{text}");
-        assert!(
-            cell_y(&term, "●").unwrap() < cell_y(&term, "@bob").unwrap(),
-            "{text}"
-        );
-        assert!(
-            cell_y(&term, "@bob").unwrap() < cell_y(&term, "❯").unwrap(),
-            "{text}"
-        );
-        let icon = cell_x(&term, "●").unwrap();
-        assert!(icon > 50, "online {icon}");
-    }
-
-    #[test]
-    fn empty_stream_shows_step_not_ellipsis() {
-        let backend = TestBackend::new(72, 18);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        let b = &mut ui.bubbles[1];
-        b.phase = Phase::Streaming;
-        b.text.clear();
-        b.status = "正在读文件中".into();
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let text = frame_text(&term);
-        assert!(text.contains("正在读文件中"), "{text}");
-        assert!(!text.contains('…'), "{text}");
-        assert!(!text.contains("..."), "{text}");
-    }
-
-    #[test]
-    fn system_line_is_rumi_dialogue() {
-        let backend = TestBackend::new(72, 16);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.bubbles.insert(
-            0,
-            Bubble {
-                job_id: None,
-                scope: Scope::Room,
-                peer: None,
-                kind: Kind::Sys,
-                from: RUMI.into(),
-                text: "SYSMSG".into(),
-                status: String::new(),
-                phase: Phase::Done,
-                ts: 1_700_000_000_000,
-            },
-        );
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let name = cell_x(&term, "rumi").unwrap();
-        let x = cell_x(&term, "SYSMSG").unwrap();
-        assert!(name < 4, "name {name}");
-        assert!(x < 8, "body {x}");
-    }
-
-    #[test]
-    fn own_words_sit_right_input_stays_left() {
-        let backend = TestBackend::new(72, 16);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.bubbles.insert(
-            0,
-            Bubble {
-                job_id: None,
-                scope: Scope::Room,
-                peer: None,
-                kind: Kind::Human,
-                from: "alice".into(),
-                text: "MINE".into(),
-                status: String::new(),
-                phase: Phase::Done,
-                ts: 1_700_000_000_000,
-            },
-        );
-        ui.input = "hi".into();
-        ui.cursor = 2;
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let mine = cell_x(&term, "MINE").unwrap();
-        let theirs = cell_x(&term, "登").unwrap();
-        let typed = cell_x(&term, "hi").unwrap();
-        assert!(mine > 36, "mine {mine}");
-        assert!(theirs < 8, "theirs {theirs}");
-        assert!(typed < 8, "input {typed}");
-        assert_eq!(cell_x(&term, "❯"), Some(0));
-        assert!(cell_x(&term, "alice").is_none(), "own name still shown");
-    }
-
-    #[test]
-    fn own_copilot_hides_name_others_keep_it() {
-        let backend = TestBackend::new(72, 18);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.bubbles.push(Bubble {
-            job_id: Some("mine-bot".into()),
-            scope: Scope::Room,
-            peer: None,
-            kind: Kind::Copilot,
-            from: "alice".into(),
-            text: "OWNBOT".into(),
-            status: String::new(),
-            phase: Phase::Done,
-            ts: 1_700_000_000_000,
-        });
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        assert!(cell_x(&term, "alice").is_none());
-        assert!(cell_x(&term, "bob · copilot").is_some());
-        assert!(cell_x(&term, "✶").is_some());
-        assert!(cell_x(&term, "OWNBOT").is_some());
-    }
-
-    #[test]
-    fn login_centers_arrow_and_choice() {
-        let backend = TestBackend::new(72, 18);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.screen = Screen::Login;
-        ui.host_name = "mbp".into();
-        ui.pick = LoginPick::Host;
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let arrow = cell_x(&term, "❯").unwrap();
-        assert!(arrow > 24 && arrow < 40, "{arrow}");
-        assert_eq!(cell_x(&term, "●"), Some(arrow));
-        assert_eq!(cell_x(&term, "○"), Some(arrow));
-        assert!(cell_x(&term, "mbp").is_some());
-        assert!(cell_x(&term, "取").is_some());
     }
 
     #[test]
@@ -3741,43 +3819,49 @@ mod tests {
     }
 
     #[test]
-    fn input_wraps_instead_of_clipping() {
-        let backend = TestBackend::new(22, 14);
-        let mut term = Terminal::new(backend).unwrap();
+    fn live_stays_under_system_message() {
         let mut ui = sample();
-        ui.bubbles.clear();
-        ui.input = format!("{}多行", "A".repeat(20));
-        ui.cursor = ui.input.chars().count();
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let text = frame_text(&term);
-        assert!(text.contains("AAAAAAAAAAAAAAAAAAAA"), "{text}");
-        assert!(text.contains("多行"), "{text}");
-        assert!(!text.contains('‹'), "{text}");
-        let lines: Vec<&str> = text.lines().collect();
-        let top = lines.iter().position(|l| l.contains("AAAA")).unwrap();
-        let bot = lines.iter().position(|l| l.contains("多行")).unwrap();
-        assert!(bot > top, "top {top} bot {bot}\n{text}");
-    }
-
-    #[test]
-    fn empty_input_shows_placeholder() {
-        let backend = TestBackend::new(72, 12);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.bubbles.clear();
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        assert_eq!(cell_x(&term, "❯"), Some(0));
-        let ph = cell_x(&term, "说").unwrap();
-        assert!(ph < 6, "{ph}");
+        apply_server(
+            &mut ui,
+            ServerMsg::Sys {
+                text: "收到".into(),
+                ts: 3,
+            },
+        );
+        apply_server(
+            &mut ui,
+            ServerMsg::Msg {
+                id: "later".into(),
+                scope: Scope::Room,
+                from: "carol".into(),
+                to: None,
+                text: "后来的话".into(),
+                ts: 4,
+            },
+        );
+        let sys = ui.bubbles.iter().position(|b| b.text == "收到").unwrap();
+        let msg = ui
+            .bubbles
+            .iter()
+            .position(|b| b.text == "后来的话")
+            .unwrap();
+        let spin = ui
+            .bubbles
+            .iter()
+            .position(|b| b.phase == Phase::Thinking)
+            .unwrap();
+        assert!(sys < spin, "system message should sit above the spinner");
+        assert!(msg < spin, "history should not land under the spinner");
+        assert!(sys < msg);
     }
 
     #[test]
     fn slash_and_at_complete() {
         let mut ui = sample();
-        ui.input = "/al".into();
+        ui.input = "/up".into();
         ui.cursor = 3;
         press(&mut ui, tab());
-        assert_eq!(ui.input, "/allow-all");
+        assert_eq!(ui.input, "/update");
 
         ui.input = "@b".into();
         ui.cursor = 2;
@@ -3793,6 +3877,103 @@ mod tests {
             "{}",
             ui.input
         );
+    }
+
+    #[test]
+    fn unnamed_names_from_slash_and_tab_fills_host() {
+        let mut ui = sample();
+        ui.name.clear();
+        ui.peers.clear();
+        ui.host_name = "mbp".into();
+        press(&mut ui, tab());
+        assert_eq!(ui.input, "/mbp");
+        ui.input = "/".into();
+        ui.cursor = 1;
+        press(&mut ui, tab());
+        assert_eq!(ui.input, "/mbp");
+        press(&mut ui, enter());
+        assert_eq!(ui.want_join.as_deref(), Some("mbp"));
+
+        ui.want_join = None;
+        ui.name.clear();
+        let mut inflight = None;
+        handle_cmd(&mut ui, "/名称", None, &mut inflight);
+        assert_eq!(ui.want_join.as_deref(), Some("mbp"));
+
+        ui.want_join = None;
+        handle_cmd(&mut ui, "/名称 永杰", None, &mut inflight);
+        assert_eq!(ui.want_join.as_deref(), Some("永杰"));
+
+        ui.want_join = None;
+        ui.input = "/名称 ".into();
+        ui.cursor = ui.input.chars().count();
+        press(&mut ui, tab());
+        assert_eq!(ui.input, "/名称 mbp ");
+
+        handle_cmd(&mut ui, "你好", None, &mut inflight);
+        assert_eq!(ui.toast, "先 /名称 起名");
+
+        let (tx, mut rx) = mpsc::channel(1);
+        ui.name = "alice".into();
+        handle_cmd(&mut ui, "/名称 ada", Some(&tx), &mut inflight);
+        match rx.try_recv().unwrap() {
+            ClientMsg::Rename { name } => assert_eq!(name, "ada"),
+            other => panic!("{other:?}"),
+        }
+        assert!(ui.want_join.is_none());
+    }
+
+    #[test]
+    fn agent_command_mounts_and_at_routes() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut ui = sample();
+        let mut inflight = None;
+        handle_cmd(&mut ui, "/agent coder", Some(&tx), &mut inflight);
+        match rx.try_recv().unwrap() {
+            ClientMsg::Mount { name, on } => {
+                assert_eq!(name, "coder");
+                assert!(on);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(ui.mounts, vec!["coder".to_string()]);
+        assert_eq!(ui.toast, "挂上 coder");
+
+        ui.input = "@code".into();
+        ui.cursor = 5;
+        press(&mut ui, tab());
+        assert_eq!(ui.input, "@coder ");
+
+        ui.input = "@coder 看".into();
+        ui.cursor = ui.input.chars().count();
+        let mut hist = Vec::new();
+        let mut pos = None;
+        room_key(
+            &mut ui,
+            enter(),
+            &mut hist,
+            &mut pos,
+            Some(&tx),
+            &mut inflight,
+        );
+        match rx.try_recv().unwrap() {
+            ClientMsg::Say { ask, runner, .. } => {
+                assert!(ask);
+                assert_eq!(runner.as_deref(), Some("coder"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        handle_cmd(&mut ui, "/agent -coder", Some(&tx), &mut inflight);
+        match rx.try_recv().unwrap() {
+            ClientMsg::Mount { name, on } => {
+                assert_eq!(name, "coder");
+                assert!(!on);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(ui.mounts.is_empty());
+        assert_eq!(ui.drop_voice.as_deref(), Some("coder"));
     }
 
     #[test]
@@ -3819,7 +4000,8 @@ mod tests {
         );
         match rx.try_recv().unwrap() {
             ClientMsg::Say { text, ask, runner } => {
-                assert_eq!(text, "看一下");
+                assert_eq!(text, "@copilot 看一下");
+                assert_eq!(prompt_text(&text), "看一下");
                 assert!(ask);
                 assert!(runner.is_none());
             }
@@ -3838,7 +4020,8 @@ mod tests {
         );
         match rx.try_recv().unwrap() {
             ClientMsg::Say { text, ask, runner } => {
-                assert_eq!(text, "看");
+                assert_eq!(text, "@bob 看");
+                assert_eq!(prompt_text(&text), "看");
                 assert!(ask);
                 assert_eq!(runner.as_deref(), Some("bob"));
             }
@@ -3884,7 +4067,8 @@ mod tests {
                     ask,
                     runner: got_runner,
                 } => {
-                    assert_eq!(got, text, "{input}");
+                    assert_eq!(got, input, "{input}");
+                    assert_eq!(prompt_text(&got), text, "{input}");
                     assert!(ask, "{input}");
                     assert_eq!(got_runner.as_deref(), runner, "{input}");
                 }
@@ -3959,7 +4143,7 @@ mod tests {
         }
     }
 
-    fn cell_at(term: &Terminal<TestBackend>, needle: &str) -> Option<(u16, u16)> {
+    pub(super) fn cell_at(term: &Terminal<TestBackend>, needle: &str) -> Option<(u16, u16)> {
         let buf = term.backend().buffer();
         let chars: Vec<char> = needle.chars().collect();
         if chars.is_empty() {
@@ -3981,109 +4165,107 @@ mod tests {
         None
     }
 
-    fn fg_at(term: &Terminal<TestBackend>, x: u16, y: u16) -> Option<Color> {
+    pub(super) fn fg_at(term: &Terminal<TestBackend>, x: u16, y: u16) -> Option<Color> {
         term.backend().buffer()[(x, y)].style().fg
     }
 
-    fn first_glyph(term: &Terminal<TestBackend>, y: u16) -> Option<u16> {
+    pub(super) fn first_glyph(term: &Terminal<TestBackend>, y: u16) -> Option<u16> {
         let buf = term.backend().buffer();
         (0..buf.area.width).find(|&x| buf[(x, y)].symbol() != " ")
     }
 
     #[test]
-    fn corners_follow_speaker_and_mentions_take_name_color() {
-        let backend = TestBackend::new(72, 18);
-        let mut term = Terminal::new(backend).unwrap();
+    fn click_name_fills_mention_and_keeps_the_cursor_after_it() {
         let mut ui = sample();
-        ui.bubbles = vec![
-            Bubble {
-                job_id: None,
-                scope: Scope::Room,
-                peer: None,
-                kind: Kind::Human,
-                from: "alice".into(),
-                text: "MINE".into(),
-                status: String::new(),
-                phase: Phase::Done,
-                ts: 1_700_000_000_000,
-            },
-            Bubble {
-                job_id: None,
-                scope: Scope::Room,
-                peer: None,
-                kind: Kind::Human,
-                from: "bob".into(),
-                text: "问 @bob @alice @copilot".into(),
-                status: String::new(),
-                phase: Phase::Done,
-                ts: 1_700_000_000_000,
-            },
-        ];
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let own = cell_at(&term, "┌").unwrap();
-        let mine = cell_at(&term, "MINE").unwrap();
-        assert!(own.1 < mine.1, "own corner should sit above the text");
-        assert_eq!(first_glyph(&term, own.1), Some(own.0));
-        assert_eq!(fg_at(&term, own.0, own.1), Some(SELF_CORNER));
-        assert!(own.0 < mine.0);
-
-        let name = cell_at(&term, "bob").unwrap();
-        let corner = cell_at(&term, "┘").unwrap();
-        assert!(corner.1 > name.1);
-        assert_eq!(
-            fg_at(&term, corner.0, corner.1),
-            fg_at(&term, name.0, name.1)
-        );
-        assert_eq!(fg_at(&term, corner.0, corner.1), Some(PEER));
-
-        let at_bob = cell_at(&term, "@bob").unwrap();
-        let at_me = cell_at(&term, "@alice").unwrap();
-        let at_bot = cell_at(&term, "@copilot").unwrap();
-        assert_eq!(fg_at(&term, at_bob.0, at_bob.1), Some(PEER));
-        assert_eq!(fg_at(&term, at_me.0, at_me.1), Some(YOU));
-        assert_eq!(fg_at(&term, at_bot.0, at_bot.1), Some(ACCENT));
-        let plain = cell_at(&term, "问").unwrap();
-        assert_ne!(
-            fg_at(&term, at_bob.0, at_bob.1),
-            fg_at(&term, plain.0, plain.1)
-        );
-    }
-
-    #[test]
-    fn own_corner_stays_top_left_when_wrapped() {
-        let backend = TestBackend::new(36, 16);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.bubbles = vec![Bubble {
-            job_id: None,
-            scope: Scope::Room,
-            peer: None,
-            kind: Kind::Human,
-            from: "alice".into(),
-            text: format!("{}BBBBBBBB", "A".repeat(22)),
-            status: String::new(),
-            phase: Phase::Done,
-            ts: 1_700_000_000_000,
+        ui.name_marks = vec![NameHit {
+            x: 2,
+            y: 1,
+            w: 3,
+            name: "bob".into(),
         }];
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let corner = cell_at(&term, "┌").unwrap();
-        let top = cell_at(&term, &"A".repeat(22)).unwrap();
-        let bot = cell_at(&term, "BBBBBBBB").unwrap();
-        assert_eq!(top.0, corner.0 + 2, "text should sit past the corner");
-        assert_eq!(
-            bot.0,
-            corner.0 + 2,
-            "wrapped line should share the text column"
-        );
-        assert!(bot.1 > corner.1);
+        click_name(&mut ui, 2, 1);
+        assert_eq!(ui.input, "@bob ");
+        assert_eq!(ui.cursor, ui.input.chars().count());
+
+        ui.input = "你好".into();
+        ui.cursor = 2;
+        click_name(&mut ui, 4, 1);
+        assert_eq!(ui.input, "你好 @bob ");
+        assert_eq!(ui.cursor, ui.input.chars().count());
+
+        let kept = ui.input.clone();
+        click_name(&mut ui, 0, 0);
+        assert_eq!(ui.input, kept);
+
+        ui.input = "@b".into();
+        ui.cursor = 2;
+        click_name(&mut ui, 2, 1);
+        assert_eq!(ui.input, "@bob ");
+        assert_eq!(ui.cursor, 5);
     }
 
     #[test]
-    fn email_is_not_a_mention() {
-        let ui = sample();
-        let spans = paint_mentions(&ui, "user@bob.com", Style::default());
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].content.as_ref(), "user@bob.com");
-        assert!(spans[0].style.fg.is_none());
+    fn ask_button_sends_the_error_to_rumi() {
+        let mut ui = sample();
+        ui.ask_marks = vec![AskHit {
+            x: 4,
+            y: 2,
+            w: 2,
+            text: "这个报错帮我看一下（bob）：\nerror: boom".into(),
+        }];
+        hand_error(&mut ui, None, 4, 2);
+        assert_eq!(ui.toast, "还没连上");
+
+        let (tx, mut rx) = mpsc::channel(1);
+        hand_error(&mut ui, Some(&tx), 5, 2);
+        match rx.try_recv().unwrap() {
+            ClientMsg::Say { text, ask, runner } => {
+                assert!(ask);
+                assert_eq!(runner.as_deref(), Some(RUMI));
+                assert!(text.contains("error: boom"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(ui.toast, "已丢给 rumi");
+        hand_error(&mut ui, Some(&tx), 1, 1);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reply_icon_quotes_into_the_composer() {
+        let mut ui = sample();
+        ui.reply_marks = vec![ReplyHit {
+            x: 4,
+            y: 2,
+            w: 2,
+            text: "↩ bob：登录态用什么存".into(),
+        }];
+        click_reply(&mut ui, 4, 2);
+        assert_eq!(ui.input, "↩ bob：登录态用什么存\n");
+        assert_eq!(ui.cursor, ui.input.chars().count());
+        assert_eq!(ui.toast, "在回这句");
+
+        ui.input.push_str("接着说");
+        ui.cursor = ui.input.chars().count();
+        ui.reply_marks[0].text = "↩ alice：另一句".into();
+        click_reply(&mut ui, 5, 2);
+        assert_eq!(ui.input, "↩ alice：另一句\n接着说");
+        assert_eq!(ui.cursor, ui.input.chars().count());
+
+        let kept = ui.input.clone();
+        assert!(!click_reply(&mut ui, 0, 0));
+        assert_eq!(ui.input, kept);
+    }
+
+    #[test]
+    fn wheel_scrolls_inside_the_room() {
+        let mut ui = sample();
+        assert!(ui.follow);
+        wheel(&mut ui, MouseEventKind::ScrollUp);
+        assert!(!ui.follow);
+        assert_eq!(ui.scroll, WHEEL);
+        wheel(&mut ui, MouseEventKind::ScrollDown);
+        assert_eq!(ui.scroll, 0);
+        assert!(ui.follow);
     }
 }

@@ -1,0 +1,151 @@
+//! 行为账本。手写。过期就删这一行，不要留错指向。
+//! 只注入 edit prompt。没有命中就说没有，再搜。
+
+struct Row {
+    phrases: &'static [&'static str],
+    at: &'static str,
+    note: &'static str,
+}
+
+const ROWS: &[Row] = &[
+    Row {
+        phrases: &["光标", "输入框", "输入行", "占位", "ghost"],
+        at: "src/tui/composer.rs",
+        note: "只画输入行。回车发送不在这。",
+    },
+    Row {
+        phrases: &["回车", "回车发送", "快捷键"],
+        at: "src/tui/mod.rs",
+        note: "键盘在 room_key。这里不要加绘制。",
+    },
+    Row {
+        phrases: &["补全", "补全候选"],
+        at: "src/tui/mod.rs",
+        note: "候选在这里定。菜单样子在 src/tui/suggest.rs。",
+    },
+    Row {
+        phrases: &["补全", "补全菜单"],
+        at: "src/tui/suggest.rs",
+        note: "只画补全菜单。候选不在这。",
+    },
+    Row {
+        phrases: &["气泡", "思考态", "空态"],
+        at: "src/tui/transcript.rs",
+        note: "对话气泡。折行不在这。",
+    },
+    Row {
+        phrases: &["第一句", "关键信息", "另起一条"],
+        at: "src/tui/mod.rs",
+        note: "被@后的首句不另起一条。关键信息由 rumi 发，不插到转圈上面。",
+    },
+    Row {
+        phrases: &["第二次", "问询", "运行日志", "对话列表"],
+        at: "src/tui/mod.rs",
+        note: "第二次问询读前一段运行日志，不复述对话列表。日志不进房间。",
+    },
+    Row {
+        phrases: &["第二次", "问询", "运行日志"],
+        at: "src/copilot.rs",
+        note: "工具目标进 Trace，不进房间。",
+    },
+    Row {
+        phrases: &["比例", "布局"],
+        at: "src/tui/frame.rs",
+        note: "上对话，下底栏。改比例才动这里。",
+    },
+    Row {
+        phrases: &["在线", "底栏提示"],
+        at: "src/tui/status.rs",
+        note: "在线行和底栏提示。提示文案多在 src/tui/mod.rs。",
+    },
+    Row {
+        phrases: &["折行", "裁切", "对齐"],
+        at: "src/tui/paint.rs",
+        note: "对齐、折行、裁切。部位共用，少改。",
+    },
+    Row {
+        phrases: &["颜色", "主题", "色深", "分割线"],
+        at: "src/theme.rs",
+        note: "主题和色深。分割线在这。",
+    },
+    Row {
+        phrases: &["修改权限", "编辑权限"],
+        at: "src/hub.rs",
+        note: "谁能让 rumi 改代码。Grant 和 editors。",
+    },
+    Row {
+        phrases: &["断连", "断线", "重连"],
+        at: "src/hub.rs",
+        note: "坏帧和未知阶段不断线。旧进程不认识的枚举会踢人。",
+    },
+    Row {
+        phrases: &["断连", "断线", "重连"],
+        at: "src/tui/mod.rs",
+        note: "重连在这。短连接不清失败次数。",
+    },
+];
+
+pub(crate) fn hint(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::new();
+    for row in ROWS {
+        if row.phrases.iter().any(|p| contains(text, &lower, p)) {
+            if out.is_empty() {
+                out.push_str("账本先读这些，不够再搜：\n");
+            }
+            out.push_str("- ");
+            out.push_str(row.at);
+            out.push('：');
+            out.push_str(row.note);
+            out.push('\n');
+        }
+    }
+    if out.is_empty() {
+        "账本没有命中。先搜，不要假装知道在哪。\n".into()
+    } else {
+        out
+    }
+}
+
+fn contains(text: &str, lower: &str, phrase: &str) -> bool {
+    if phrase.is_ascii() {
+        lower.contains(&phrase.to_ascii_lowercase())
+    } else {
+        text.contains(phrase)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_points_at_composer() {
+        let h = hint("把光标改成块状");
+        assert!(h.contains("src/tui/composer.rs"), "{h}");
+        assert!(!h.contains("room_key"), "{h}");
+        assert!(hint("改 Ghost").contains("composer.rs"));
+    }
+
+    #[test]
+    fn enter_does_not_point_at_composer() {
+        let h = hint("回车发送改成 ctrl-enter");
+        assert!(h.contains("src/tui/mod.rs"), "{h}");
+        assert!(h.contains("room_key"), "{h}");
+        assert!(!h.contains("composer.rs"), "{h}");
+    }
+
+    #[test]
+    fn completion_names_both_sites() {
+        let h = hint("补全菜单太高");
+        assert!(h.contains("src/tui/mod.rs"), "{h}");
+        assert!(h.contains("src/tui/suggest.rs"), "{h}");
+    }
+
+    #[test]
+    fn miss_says_so() {
+        let h = hint("写一首诗");
+        assert!(h.contains("没有命中"), "{h}");
+        assert!(!h.contains("src/"), "{h}");
+    }
+}

@@ -1,0 +1,109 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "mobile/android/**"
+      - ".github/workflows/android-apk.yml"
+  push:
+    branches:
+      - "**"
+      - "cursor/**"
+    tags:
+      - "v*"
+    paths:
+      - "mobile/android/**"
+      - ".github/workflows/android-apk.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    name: Build release APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode release keystore
+        id: signing
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SIGNING_KEYSTORE_BASE64}" ] && [ -n "${SIGNING_STORE_PASSWORD}" ] && [ -n "${SIGNING_KEY_ALIAS}" ] && [ -n "${SIGNING_KEY_PASSWORD}" ]; then
+            printf '%s' "${SIGNING_KEYSTORE_BASE64}" | base64 -d > "${RUNNER_TEMP}/release.keystore"
+            delim="SIGNING_EOF_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+            {
+              echo "SIGNING_STORE_FILE=${RUNNER_TEMP}/release.keystore"
+              echo "SIGNING_STORE_PASSWORD<<${delim}"
+              echo "${SIGNING_STORE_PASSWORD}"
+              echo "${delim}"
+              echo "SIGNING_KEY_ALIAS<<${delim}"
+              echo "${SIGNING_KEY_ALIAS}"
+              echo "${delim}"
+              echo "SIGNING_KEY_PASSWORD<<${delim}"
+              echo "${SIGNING_KEY_PASSWORD}"
+              echo "${delim}"
+            } >> "${GITHUB_ENV}"
+            echo "mode=production" >> "${GITHUB_OUTPUT}"
+            echo "Release keystore secrets are set. Signing with that key."
+          else
+            echo "mode=debug-keystore" >> "${GITHUB_OUTPUT}"
+            echo "SIGNING_* secrets are not all set. Signing the release APK with keystore/ci-debug.keystore."
+          fi
+
+      - name: Assemble release APK
+        working-directory: mobile/android
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Collect APK
+        run: |
+          set -euo pipefail
+          src="mobile/android/app/build/outputs/apk/release/app-release.apk"
+          test -f "${src}"
+          cp "${src}" rumi.apk
+          ls -lh rumi.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rumi-apk
+          path: rumi.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: rumi.apk
+          generate_release_notes: true
+          fail_on_unmatched_files: true

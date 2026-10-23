@@ -2,9 +2,14 @@ mod cli;
 mod copilot;
 mod hub;
 mod intent;
+mod ledger;
 mod protocol;
+mod theme;
 mod tui;
 mod wire;
+
+#[cfg(test)]
+mod core_client;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

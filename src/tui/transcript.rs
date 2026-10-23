@@ -1,0 +1,1532 @@
+//! 对话气泡：名字、时间、思考态、空态、正文里的 @。
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
+
+use crate::protocol::{hhmm, valid_name, Phase, RUMI, STOPPED};
+use crate::theme::Palette;
+
+use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, PROMPT};
+use super::{lead_boundary, token_start, trail_boundary, visible, Bubble, Kind, UiState, View};
+
+pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// 别人的气泡右缘停在屏宽的 8/10，右边留 2/10。
+/// 同一人五分钟内的连发算一段，只留一次名字和时间。
+/// 连发用连接线接上，不用拐角分隔。一段只在尾行留一个右拐角。
+/// 没出话时不画正文，也不画拐角。进度跟人名同一行，这一行不出钟点。
+/// 有话之后，进度落到最新一条下面，钟点跟在文案后面。没定稿仍不画拐角。
+/// 满一分钟，转圈上改成「N 分钟 · 状态」。关键信息贴在转圈下面，不另起一条。
+/// 半截和中途替换都会被终稿盖掉，先露再盖就是闪。
+/// 带时间的新段前面空一行。
+/// 名字可点。点了往输入框补 @名字，光标留在后面。
+/// 一段定稿的尾巴有 ↩。点了把这段引用进输入框，不发送。
+/// 报错还有 ⚠，点了丢给 rumi。三点菜单要点两次，这里不放。
+const CLUSTER: u64 = 5 * 60 * 1000;
+const AGENT_SEP: &str = " · ";
+
+pub(super) struct AskMark {
+    pub line: usize,
+    pub col: u16,
+    pub w: u16,
+    pub text: String,
+}
+
+pub(super) struct ReplyMark {
+    pub line: usize,
+    pub col: u16,
+    pub w: u16,
+    pub text: String,
+}
+
+pub(super) struct NameMark {
+    pub line: usize,
+    pub col: u16,
+    pub w: u16,
+    pub name: String,
+}
+
+struct NameChip {
+    name: String,
+    at: usize,
+    w: usize,
+}
+
+const ASK: &str = "⚠";
+const REPLY: &str = "↩";
+
+pub(super) fn lines(
+    ui: &UiState,
+    width: u16,
+) -> (
+    Vec<Line<'static>>,
+    Vec<AskMark>,
+    Vec<ReplyMark>,
+    Vec<NameMark>,
+) {
+    let cols = width as usize;
+    let mut lines = Vec::new();
+    let mut marks = Vec::new();
+    let mut replies = Vec::new();
+    let mut names = Vec::new();
+    let shown: Vec<&Bubble> = ui.bubbles.iter().filter(|b| visible(b, ui)).collect();
+    let mut i = 0;
+    while i < shown.len() {
+        let mut j = i + 1;
+        while j < shown.len() && same_turn(shown[j - 1], shown[j]) {
+            j += 1;
+        }
+        let mine = shown[i].kind == Kind::Human && shown[i].from == ui.name;
+        let cap = if mine {
+            bubble_cap(cols)
+        } else {
+            peer_cap(cols)
+        };
+        if !lines.is_empty() {
+            lines.push(Line::from(""));
+        }
+        push_bubble(
+            &mut lines,
+            &mut marks,
+            &mut replies,
+            &mut names,
+            ui,
+            &shown[i..j],
+            cols,
+            cap,
+            mine,
+        );
+        i = j;
+    }
+    if lines.is_empty() {
+        let empty = match &ui.view {
+            View::Room => "  还没有话。回车发送，@名字 问对方。",
+            View::Dm(_) => "  还没有私信。",
+        };
+        lines.push(Line::from(Span::styled(
+            empty,
+            Style::default().fg(ui.palette.dim),
+        )));
+    }
+    (lines, marks, replies, names)
+}
+
+fn same_turn(a: &Bubble, b: &Bubble) -> bool {
+    a.from == b.from
+        && a.kind == b.kind
+        && a.scope == b.scope
+        && a.peer == b.peer
+        && a.ts.abs_diff(b.ts) <= CLUSTER
+}
+
+/// 系统消息和后来的历史插在整段执行前面。转圈留在系统消息下面，不把历史压到转圈下面。
+pub(super) fn insert_at_before_live(
+    bubbles: &[Bubble],
+    scope: crate::protocol::Scope,
+) -> Option<usize> {
+    let live = bubbles
+        .iter()
+        .position(|b| b.scope == scope && matches!(b.phase, Phase::Thinking | Phase::Streaming))?;
+    let mut at = live;
+    while at > 0 && same_turn(&bubbles[at - 1], &bubbles[live]) {
+        at -= 1;
+    }
+    Some(at)
+}
+
+fn bubble_cap(cols: usize) -> usize {
+    let max = cols.max(1);
+    (cols * 2 / 3).clamp(1, max)
+}
+
+fn peer_cap(cols: usize) -> usize {
+    (cols.saturating_mul(8) / 10).clamp(1, cols.max(1))
+}
+
+fn push_bubble(
+    lines: &mut Vec<Line<'static>>,
+    marks: &mut Vec<AskMark>,
+    replies: &mut Vec<ReplyMark>,
+    names: &mut Vec<NameMark>,
+    ui: &UiState,
+    group: &[&Bubble],
+    cols: usize,
+    cap: usize,
+    mine: bool,
+) {
+    let Some(head) = group.first().copied() else {
+        return;
+    };
+    let color = speaker_color(&ui.palette);
+    let own = head.from == ui.name;
+    let name = if head.from == RUMI {
+        RUMI.to_string()
+    } else if head.kind == Kind::Copilot && own {
+        "copilot".into()
+    } else if head.kind == Kind::Copilot {
+        format!("{}{AGENT_SEP}copilot", head.from)
+    } else if own {
+        String::new()
+    } else {
+        head.from.clone()
+    };
+    // 没出话：进度跟人名同一行，不出钟点。有话后进度落到最新一条下面，钟点跟文案。
+    let open = group.iter().any(|b| !speech_settled(b.phase));
+    let open_b = group.iter().rev().find(|b| !speech_settled(b.phase));
+    let spoken = group
+        .iter()
+        .rev()
+        .find(|b| speech_settled(b.phase) && !b.text.trim().is_empty());
+    let parked = open && spoken.is_some();
+    let spoken_ts = spoken.map(|b| b.ts).unwrap_or(head.ts);
+    let live = if open {
+        let status = open_b.map(|b| b.status.as_str()).unwrap_or("");
+        let ts = open_b.map(|b| b.ts).unwrap_or(head.ts);
+        let marked = open_b
+            .and_then(|b| b.job_id.as_ref())
+            .is_some_and(|id| ui.pulses.contains_key(id));
+        working_line(ui, status, shown_mins(ts, marked))
+    } else {
+        String::new()
+    };
+    let beat = if parked {
+        String::new()
+    } else if open {
+        live.clone()
+    } else {
+        hhmm(head.ts)
+    };
+    let pulse = if open { pulse_text(ui, group) } else { None };
+    let reserve = if beat.is_empty() {
+        0
+    } else if open {
+        2 + UnicodeWidthStr::width(beat.as_str())
+    } else {
+        8
+    };
+    let shown = if name.is_empty() {
+        String::new()
+    } else {
+        fit(&name, cap.saturating_sub(reserve).max(1))
+    };
+    let chips = name_chips(&name, &shown);
+    let mut meta = Vec::new();
+    if !shown.is_empty() {
+        meta.push(Span::styled(
+            shown,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if !beat.is_empty() {
+        let beat = if meta.is_empty() {
+            beat
+        } else {
+            format!("  {beat}")
+        };
+        let beat_style = Style::default().fg(if open {
+            ui.palette.mist
+        } else {
+            ui.palette.dim
+        });
+        meta.push(Span::styled(beat, beat_style));
+    }
+    let indent = UnicodeWidthStr::width(PROMPT);
+    let wrap_w = if mine {
+        cap.saturating_sub(2).max(1)
+    } else {
+        let edge = cap.min(cols).max(indent + 3);
+        // 正文对齐输入。尾行拐角比最长行再右一格，仍停在 8/10 内。
+        edge.saturating_sub(indent + 2)
+            .max(1)
+            .min(cols.saturating_sub(indent + 1).max(1))
+    };
+    let mut parts = Vec::new();
+    for b in group {
+        // 没定稿不画正文。半截、Replace 都会被终稿盖掉，先露再盖就是闪。
+        if !speech_settled(b.phase) {
+            continue;
+        }
+        let body = b.text.clone();
+        let style = if b.phase == Phase::Error {
+            Style::default().fg(ui.palette.err)
+        } else {
+            Style::default().fg(ui.palette.self_corner)
+        };
+        let part = paint_body(ui, &body, style, wrap_w);
+        // 折行后按这一条里最长的一行，不按最后一行。
+        let width = part.iter().map(|r| span_width(r)).max().unwrap_or(0);
+        let ask = ask_for(b);
+        parts.push((part, width, ask));
+    }
+    let quote = reply_quote(group);
+    let meta_w = span_width(&meta);
+    const GAP: usize = 2;
+    if mine {
+        let max_body = parts.iter().map(|(_, w, _)| *w).max().unwrap_or(0);
+        let header_block = GAP + meta_w.max(max_body);
+        let mut head_spans = Vec::new();
+        let lead = header_block.saturating_sub(meta_w);
+        if lead > 0 {
+            head_spans.push(Span::raw(" ".repeat(lead)));
+        }
+        head_spans.extend(meta);
+        push_side(lines, head_spans, cols, true);
+        if let Some(detail) = &pulse {
+            push_pulse(lines, ui, detail, wrap_w, cols, true);
+        }
+        let last = parts.len().saturating_sub(1);
+        for (i, (rows, width, ask)) in parts.into_iter().enumerate() {
+            let block = GAP + width;
+            for row in rows {
+                let mut spans = vec![Span::raw(" ".repeat(GAP))];
+                spans.extend(row);
+                pad_spans(&mut spans, block);
+                push_side(lines, spans, cols, true);
+            }
+            let mut tail = vec![Span::styled(
+                "╰",
+                Style::default().fg(ui.palette.self_corner),
+            )];
+            let reply = if i == last { quote.clone() } else { None };
+            let fitted = icons_that_fit(tail_icons(ui, reply, ask), block.saturating_sub(1));
+            let mut off = 1usize;
+            let mut placed = Vec::new();
+            for icon in &fitted {
+                let w = icon_width(icon);
+                tail.push(Span::raw(" "));
+                tail.push(icon_span(icon));
+                off += 1;
+                placed.push((off, icon.clone()));
+                off += w;
+            }
+            pad_spans(&mut tail, block);
+            push_side(lines, tail, cols, true);
+            let origin = cols.saturating_sub(block);
+            for (glyph_off, icon) in placed {
+                note_icon(marks, replies, lines, origin + glyph_off, &icon);
+            }
+        }
+    } else {
+        let mut head_line = Vec::new();
+        let name_at = indent.saturating_sub(1);
+        if name_at > 0 {
+            head_line.push(Span::raw(" ".repeat(name_at)));
+        }
+        head_line.extend(meta);
+        push_side(lines, head_line, cols, false);
+        remember_names(names, lines, name_at, &chips);
+        if !parked {
+            if let Some(detail) = &pulse {
+                push_pulse(lines, ui, detail, wrap_w, cols, false);
+            }
+        }
+        let merged = parts.len() > 1;
+        let last_i = parts.len().saturating_sub(1);
+        let settled = group.last().is_some_and(|b| speech_settled(b.phase));
+        for (i, (rows, width, ask)) in parts.into_iter().enumerate() {
+            let end = i == last_i;
+            let n = rows.len();
+            let mut rows = rows;
+            let last_row = rows.pop();
+            for (r, row) in rows.into_iter().enumerate() {
+                let mut spans = peer_lead(indent, link_glyph(merged, end, r), color);
+                spans.extend(row);
+                push_side(lines, spans, cols, false);
+            }
+            let r = n.saturating_sub(1);
+            if end {
+                if let Some(row) = last_row {
+                    let mut spans = peer_lead(indent, link_glyph(merged, true, r), color);
+                    spans.extend(row);
+                    if parked {
+                        spans.push(Span::raw("  ".to_string()));
+                        spans.push(Span::styled(
+                            hhmm(spoken_ts),
+                            Style::default().fg(ui.palette.dim),
+                        ));
+                    }
+                    push_side(lines, spans, cols, false);
+                }
+                if parked || !settled {
+                    continue;
+                }
+                let at = indent + width + 1;
+                let mut tail = Vec::new();
+                if at > 0 {
+                    tail.push(Span::raw(" ".repeat(at)));
+                }
+                tail.push(Span::styled("╯", Style::default().fg(color)));
+                let icons = tail_icons(ui, quote.clone(), ask);
+                let mut col = at + 2;
+                let mut placed = Vec::new();
+                for icon in &icons {
+                    let w = icon_width(icon);
+                    if col + w > cols {
+                        break;
+                    }
+                    tail.push(Span::raw(" "));
+                    tail.push(icon_span(icon));
+                    placed.push((col, icon.clone()));
+                    col += 1 + w;
+                }
+                push_side(lines, tail, cols, false);
+                for (col, icon) in placed {
+                    note_icon(marks, replies, lines, col, &icon);
+                }
+                continue;
+            }
+            let Some(row) = last_row else {
+                continue;
+            };
+            let mut spans = peer_lead(indent, link_glyph(merged, false, r), color);
+            spans.extend(row);
+            let Some(text) = ask else {
+                push_side(lines, spans, cols, false);
+                continue;
+            };
+            let ask_w = UnicodeWidthStr::width(ASK);
+            let at = span_width(&spans) + 1;
+            if at + ask_w <= cols {
+                spans.push(Span::raw(" "));
+                spans.push(ask_button(ui));
+                push_side(lines, spans, cols, false);
+                remember(marks, lines, at, ask_w, text);
+            } else {
+                push_side(lines, spans, cols, false);
+                if indent + ask_w <= cols {
+                    let mut tail = peer_lead(indent, Some("│"), color);
+                    tail.push(ask_button(ui));
+                    push_side(lines, tail, cols, false);
+                    remember(marks, lines, indent, ask_w, text);
+                }
+            }
+        }
+        if parked {
+            push_live(lines, ui, &live, cols);
+            if let Some(detail) = &pulse {
+                push_pulse(lines, ui, detail, wrap_w, cols, false);
+            }
+        }
+    }
+}
+
+fn speech_settled(phase: Phase) -> bool {
+    matches!(phase, Phase::Done | Phase::Error)
+}
+
+fn link_glyph(merged: bool, end: bool, row: usize) -> Option<&'static str> {
+    if !merged {
+        None
+    } else if !end {
+        Some("│")
+    } else if row == 0 {
+        Some("└")
+    } else {
+        None
+    }
+}
+
+fn peer_lead(indent: usize, glyph: Option<&'static str>, color: Color) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    if let Some(glyph) = glyph {
+        spans.push(Span::styled(glyph, Style::default().fg(color)));
+        let gap = indent.saturating_sub(UnicodeWidthStr::width(glyph));
+        if gap > 0 {
+            spans.push(Span::raw(" ".repeat(gap)));
+        }
+    } else if indent > 0 {
+        spans.push(Span::raw(" ".repeat(indent)));
+    }
+    spans
+}
+
+fn ask_button(ui: &UiState) -> Span<'static> {
+    icon_span(&TailIcon {
+        glyph: ASK,
+        style: Style::default()
+            .fg(ui.palette.err)
+            .add_modifier(Modifier::BOLD),
+        ask: true,
+        text: String::new(),
+    })
+}
+
+#[derive(Clone)]
+struct TailIcon {
+    glyph: &'static str,
+    style: Style,
+    ask: bool,
+    text: String,
+}
+
+fn tail_icons(ui: &UiState, reply: Option<String>, ask: Option<String>) -> Vec<TailIcon> {
+    let mut icons = Vec::new();
+    if let Some(text) = reply {
+        icons.push(TailIcon {
+            glyph: REPLY,
+            style: Style::default().fg(ui.palette.reply),
+            ask: false,
+            text,
+        });
+    }
+    if let Some(text) = ask {
+        icons.push(TailIcon {
+            glyph: ASK,
+            style: Style::default()
+                .fg(ui.palette.err)
+                .add_modifier(Modifier::BOLD),
+            ask: true,
+            text,
+        });
+    }
+    icons
+}
+
+fn icons_that_fit(icons: Vec<TailIcon>, room: usize) -> Vec<TailIcon> {
+    let need: usize = icons.iter().map(|i| 1 + icon_width(i)).sum();
+    if need <= room {
+        return icons;
+    }
+    if let Some(ask) = icons.iter().find(|i| i.ask) {
+        if 1 + icon_width(ask) <= room {
+            return vec![ask.clone()];
+        }
+    }
+    icons
+        .into_iter()
+        .find(|i| 1 + icon_width(i) <= room)
+        .into_iter()
+        .collect()
+}
+
+fn icon_span(icon: &TailIcon) -> Span<'static> {
+    Span::styled(icon.glyph, icon.style)
+}
+
+fn icon_width(icon: &TailIcon) -> usize {
+    UnicodeWidthStr::width(icon.glyph).max(1)
+}
+
+fn note_icon(
+    marks: &mut Vec<AskMark>,
+    replies: &mut Vec<ReplyMark>,
+    lines: &[Line],
+    col: usize,
+    icon: &TailIcon,
+) {
+    let w = icon_width(icon);
+    // 图标前那格空格也算热区，目标和原来的「问」一样宽。
+    let (col, w) = if col > 0 { (col - 1, w + 1) } else { (col, w) };
+    if icon.ask {
+        remember(marks, lines, col, w, icon.text.clone());
+    } else {
+        remember_reply(replies, lines, col, w, icon.text.clone());
+    }
+}
+
+fn remember(marks: &mut Vec<AskMark>, lines: &[Line], col: usize, w: usize, text: String) {
+    let Some(line) = lines.len().checked_sub(1) else {
+        return;
+    };
+    marks.push(AskMark {
+        line,
+        col: col as u16,
+        w: w as u16,
+        text,
+    });
+}
+
+fn remember_reply(marks: &mut Vec<ReplyMark>, lines: &[Line], col: usize, w: usize, text: String) {
+    let Some(line) = lines.len().checked_sub(1) else {
+        return;
+    };
+    marks.push(ReplyMark {
+        line,
+        col: col as u16,
+        w: w as u16,
+        text,
+    });
+}
+
+fn remember_names(marks: &mut Vec<NameMark>, lines: &[Line], origin: usize, chips: &[NameChip]) {
+    let Some(line) = lines.len().checked_sub(1) else {
+        return;
+    };
+    for chip in chips {
+        if chip.w == 0 || chip.name.is_empty() {
+            continue;
+        }
+        marks.push(NameMark {
+            line,
+            col: (origin + chip.at) as u16,
+            w: chip.w as u16,
+            name: chip.name.clone(),
+        });
+    }
+}
+
+/// 整段名字一个热区。`名字 · copilot` 拆成两个，点谁补谁。裁切掉的不单独成区。
+fn name_chips(label: &str, shown: &str) -> Vec<NameChip> {
+    if shown.is_empty() {
+        return Vec::new();
+    }
+    let Some((person, agent)) = label.split_once(AGENT_SEP) else {
+        return vec![NameChip {
+            name: label.to_string(),
+            at: 0,
+            w: UnicodeWidthStr::width(shown),
+        }];
+    };
+    let mut chips = Vec::new();
+    let person_w = UnicodeWidthStr::width(person);
+    if shown.starts_with(person) {
+        if person_w > 0 {
+            chips.push(NameChip {
+                name: person.to_string(),
+                at: 0,
+                w: person_w,
+            });
+        }
+        let rest = &shown[person.len()..];
+        if let Some(agent_shown) = rest.strip_prefix(AGENT_SEP) {
+            if agent_shown.starts_with(agent) {
+                chips.push(NameChip {
+                    name: agent.to_string(),
+                    at: person_w + UnicodeWidthStr::width(AGENT_SEP),
+                    w: UnicodeWidthStr::width(agent),
+                });
+            }
+        }
+    } else if person.starts_with(shown.trim_end_matches('…')) {
+        chips.push(NameChip {
+            name: person.to_string(),
+            at: 0,
+            w: UnicodeWidthStr::width(shown),
+        });
+    }
+    chips
+}
+
+fn ask_for(b: &Bubble) -> Option<String> {
+    if !technical_error(b.phase, &b.text) {
+        return None;
+    }
+    Some(handoff_text(&b.from, &b.text))
+}
+
+fn reply_quote(group: &[&Bubble]) -> Option<String> {
+    let mut bits = Vec::new();
+    for b in group {
+        if !speech_settled(b.phase) {
+            continue;
+        }
+        let line = b.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() || line == STOPPED {
+            continue;
+        }
+        bits.push(line);
+    }
+    if bits.is_empty() {
+        return None;
+    }
+    let from = quote_name(group[0]);
+    let body = fit(&bits.join(" · "), 36);
+    Some(if from.is_empty() {
+        format!("{REPLY} {body}")
+    } else {
+        format!("{REPLY} {from}：{body}")
+    })
+}
+
+fn quote_name(b: &Bubble) -> String {
+    if b.kind == Kind::Sys || b.from == RUMI {
+        return RUMI.to_string();
+    }
+    if b.kind == Kind::Copilot {
+        return if b.from.is_empty() {
+            "copilot".into()
+        } else {
+            format!("{}{AGENT_SEP}copilot", b.from)
+        };
+    }
+    b.from.clone()
+}
+
+fn technical_error(phase: Phase, text: &str) -> bool {
+    if matches!(
+        phase,
+        Phase::Thinking | Phase::Streaming | Phase::Replace | Phase::Note
+    ) {
+        return false;
+    }
+    let t = text.trim();
+    if t.is_empty() || t == STOPPED {
+        return false;
+    }
+    if phase == Phase::Error {
+        return true;
+    }
+    text.lines().any(error_line)
+}
+
+fn handoff_text(from: &str, text: &str) -> String {
+    let excerpt = error_excerpt(text);
+    if from.is_empty() {
+        format!("这个报错帮我看一下：\n{excerpt}")
+    } else {
+        format!("这个报错帮我看一下（{from}）：\n{excerpt}")
+    }
+}
+
+fn error_excerpt(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|l| error_line(l)).unwrap_or(0);
+    let mut out = String::new();
+    for line in lines.iter().skip(start).take(12) {
+        let line = line.trim_end();
+        if !out.is_empty() && out.len() + line.len() > 600 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+        if out.len() >= 600 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        text.trim().chars().take(600).collect()
+    } else {
+        out
+    }
+}
+
+fn error_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("error:")
+        || lower.starts_with("error[")
+        || t.contains("error[E")
+        || lower.starts_with("fatal:")
+        || lower.starts_with("panic:")
+        || t.contains("panicked at")
+        || (t.starts_with("thread '") && t.contains("panicked"))
+        || lower.starts_with("traceback")
+        || lower.starts_with("exception:")
+        || lower.starts_with("exception in thread")
+        || t.starts_with("npm ERR!")
+        || lower.contains("syntaxerror:")
+        || lower.contains("typeerror:")
+        || lower.contains("referenceerror:")
+}
+
+fn speaker_color(palette: &Palette) -> Color {
+    palette.mention
+}
+
+fn paint_body(ui: &UiState, text: &str, base: Style, width: usize) -> Vec<Vec<Span<'static>>> {
+    let mut rows = Vec::new();
+    for para in text.split('\n') {
+        if para.is_empty() {
+            rows.push(vec![Span::styled(String::new(), base)]);
+            continue;
+        }
+        let line_style = if para.starts_with("↩ ") {
+            Style::default().fg(ui.palette.dim)
+        } else {
+            base
+        };
+        rows.extend(wrap_spans(paint_mentions(ui, para, line_style), width));
+    }
+    if rows.is_empty() {
+        rows.push(vec![Span::styled(String::new(), base)]);
+    }
+    rows
+}
+
+fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    let mut plain = 0;
+    while i < text.len() {
+        if text.as_bytes()[i] == b'@' && lead_boundary(text, i) {
+            if let Some((end, color)) = mention_at(ui, text, i) {
+                if plain < i {
+                    spans.push(Span::styled(text[plain..i].to_string(), base));
+                }
+                spans.push(Span::styled(
+                    text[i..end].to_string(),
+                    Style::default().fg(color),
+                ));
+                i = end;
+                plain = end;
+                continue;
+            }
+        }
+        i += text[i..].chars().next().unwrap().len_utf8();
+    }
+    if plain < text.len() {
+        spans.push(Span::styled(text[plain..].to_string(), base));
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled(String::new(), base));
+    }
+    spans
+}
+
+fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
+    let after = &text[at + 1..];
+    if after.is_empty() {
+        return None;
+    }
+    let mut names = Vec::with_capacity(ui.peers.len() + 3);
+    names.push("copilot".to_string());
+    names.push(RUMI.to_string());
+    if !ui.name.is_empty() {
+        names.push(ui.name.clone());
+    }
+    names.extend(ui.peers.iter().cloned());
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    names.dedup();
+    if let Some(name) = names.iter().find(|n| {
+        !n.is_empty() && after.starts_with(n.as_str()) && trail_boundary(text, at + 1 + n.len())
+    }) {
+        return Some((at + 1 + name.len(), speaker_color(&ui.palette)));
+    }
+    if !token_start(text, at) {
+        return None;
+    }
+    let raw = after.split(char::is_whitespace).next().unwrap_or("");
+    let token = raw.trim_end_matches(|c: char| "，。！？、,.!?:：;；".contains(c));
+    if token.is_empty() || token.contains('/') || token.contains('@') {
+        return None;
+    }
+    if token != RUMI && token != "copilot" && !valid_name(token) {
+        return None;
+    }
+    Some((at + 1 + token.len(), speaker_color(&ui.palette)))
+}
+
+fn working_line(ui: &UiState, status: &str, mins: u64) -> String {
+    let text = status.trim();
+    let text = if text.is_empty() {
+        "正在思考中"
+    } else {
+        text
+    };
+    let spin = SPIN[ui.spin % SPIN.len()];
+    if mins == 0 {
+        format!("{spin} {text}")
+    } else {
+        format!("{spin} {}", crate::copilot::beat_line(mins * 60, text))
+    }
+}
+
+fn shown_mins(ts: u64, marked: bool) -> u64 {
+    match open_mins(ts) {
+        Some(0) if marked => 1,
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+fn open_mins(ts: u64) -> Option<u64> {
+    let secs = crate::protocol::now_ms().saturating_sub(ts) / 1000;
+    if secs > 24 * 3600 {
+        return None;
+    }
+    Some(secs / 60)
+}
+
+fn pulse_text(ui: &UiState, group: &[&Bubble]) -> Option<String> {
+    let open = group.iter().rev().find(|b| !speech_settled(b.phase))?;
+    let id = open.job_id.as_deref()?;
+    let detail = ui.pulses.get(id)?.trim();
+    if detail.is_empty() || detail == open.status.trim() {
+        return None;
+    }
+    if group
+        .iter()
+        .any(|b| speech_settled(b.phase) && b.text.trim() == detail)
+    {
+        return None;
+    }
+    Some(detail.to_string())
+}
+
+fn push_live(lines: &mut Vec<Line<'static>>, ui: &UiState, live: &str, cols: usize) {
+    if live.is_empty() {
+        return;
+    }
+    let indent = UnicodeWidthStr::width(PROMPT);
+    let mut spans = Vec::new();
+    if indent > 0 {
+        spans.push(Span::raw(" ".repeat(indent)));
+    }
+    spans.push(Span::styled(
+        live.to_string(),
+        Style::default().fg(ui.palette.mist),
+    ));
+    push_side(lines, spans, cols, false);
+}
+
+fn push_pulse(
+    lines: &mut Vec<Line<'static>>,
+    ui: &UiState,
+    detail: &str,
+    wrap_w: usize,
+    cols: usize,
+    mine: bool,
+) {
+    let text = fit(detail, wrap_w.max(1));
+    if text.is_empty() {
+        return;
+    }
+    let span = Span::styled(text, Style::default().fg(ui.palette.dim));
+    if mine {
+        push_side(lines, vec![Span::raw("  ".to_string()), span], cols, true);
+    } else {
+        let indent = UnicodeWidthStr::width(PROMPT);
+        let mut spans = Vec::new();
+        if indent > 0 {
+            spans.push(Span::raw(" ".repeat(indent)));
+        }
+        spans.push(span);
+        push_side(lines, spans, cols, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::backend::TestBackend;
+    use ratatui::style::{Color, Style};
+    use ratatui::Terminal;
+    use unicode_width::UnicodeWidthStr;
+
+    use super::super::frame::draw;
+    use super::super::paint::PROMPT;
+    use super::super::tests::{cell_at, cell_x, cell_y, fg_at, first_glyph, frame_text, sample};
+    use super::super::{Bubble, Kind};
+    use super::{name_chips, paint_mentions, CLUSTER};
+    use crate::protocol::{hhmm, Phase, Scope, RUMI};
+
+    #[test]
+    fn empty_stream_shows_step_not_ellipsis() {
+        let backend = TestBackend::new(72, 18);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        let b = &mut ui.bubbles[1];
+        b.phase = Phase::Streaming;
+        b.text.clear();
+        b.status = "正在读文件中".into();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        assert!(text.contains("正在读文件中"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        assert!(!text.contains("..."), "{text}");
+    }
+
+    #[test]
+    fn minute_sits_on_spinner_key_sits_below() {
+        let backend = TestBackend::new(72, 18);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        let now = crate::protocol::now_ms();
+        ui.bubbles[1].ts = now.saturating_sub(70_000);
+        ui.pulses.insert("j".into(), "看 auth".into());
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        let head = text
+            .lines()
+            .find(|l| l.contains("bob · copilot"))
+            .unwrap_or("");
+        assert!(head.contains("1 分钟"), "{head}\n{text}");
+        assert!(head.contains("正在思考中"), "{head}");
+        assert!(!head.contains("看 auth"), "{head}");
+        assert!(!head.contains(&hhmm(now)), "{head}");
+        assert!(text.contains("看 auth"), "{text}");
+        let name_y = cell_y(&term, "bob · copilot").unwrap();
+        let key_y = text.lines().position(|l| l.contains("看 auth")).unwrap() as u16;
+        assert_eq!(key_y, name_y + 1, "{text}");
+    }
+
+    #[test]
+    fn spoken_turn_parks_spinner_under_latest_and_time_after_text() {
+        let backend = TestBackend::new(72, 18);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        let ts = 1_700_000_000_000;
+        ui.bubbles = vec![
+            Bubble {
+                job_id: Some("j".into()),
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Copilot,
+                from: "bob".into(),
+                text: "先看输入框".into(),
+                status: String::new(),
+                phase: Phase::Done,
+                ts,
+            },
+            Bubble {
+                job_id: Some("j".into()),
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Copilot,
+                from: "bob".into(),
+                text: String::new(),
+                status: "正在读文件中".into(),
+                phase: Phase::Thinking,
+                ts: ts + 1_000,
+            },
+        ];
+        ui.pulses.insert("j".into(), "看 auth".into());
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        let clock = hhmm(ts);
+        let head = text
+            .lines()
+            .find(|l| l.contains("bob · copilot"))
+            .unwrap_or("");
+        assert!(!head.contains("正在读文件中"), "{head}");
+        assert!(!head.contains(&clock), "{head}");
+        let body = text
+            .lines()
+            .find(|l| l.contains("先看输入框"))
+            .unwrap_or("");
+        assert!(body.contains(&clock), "{body}\n{text}");
+        let name_y = cell_y(&term, "bob · copilot").unwrap();
+        let text_y = text.lines().position(|l| l.contains("先看输入框")).unwrap() as u16;
+        let spin_y = text
+            .lines()
+            .position(|l| l.contains("正在读文件中"))
+            .unwrap() as u16;
+        let key_y = text.lines().position(|l| l.contains("看 auth")).unwrap() as u16;
+        assert!(text_y > name_y, "{text}");
+        assert!(spin_y > text_y, "{text}");
+        assert_eq!(key_y, spin_y + 1, "{text}");
+        assert!(!text.contains('╯'), "{text}");
+    }
+
+    #[test]
+    fn system_line_is_rumi_dialogue() {
+        let backend = TestBackend::new(72, 16);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        ui.bubbles.insert(
+            0,
+            Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Sys,
+                from: RUMI.into(),
+                text: "SYSMSG".into(),
+                status: String::new(),
+                phase: Phase::Done,
+                ts: 1_700_000_000_000,
+            },
+        );
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let col = UnicodeWidthStr::width(PROMPT) as u16;
+        let name = cell_x(&term, "rumi").unwrap();
+        let x = cell_x(&term, "SYSMSG").unwrap();
+        assert_eq!(name, col - 1, "name {name}");
+        assert_eq!(x, col, "body {x}");
+        let rumi = cell_at(&term, "rumi").unwrap();
+        assert_eq!(fg_at(&term, rumi.0, rumi.1), Some(ui.palette.mention));
+    }
+
+    #[test]
+    fn own_copilot_hides_name_others_keep_it() {
+        let backend = TestBackend::new(72, 18);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        ui.bubbles.push(Bubble {
+            job_id: Some("mine-bot".into()),
+            scope: Scope::Room,
+            peer: None,
+            kind: Kind::Copilot,
+            from: "alice".into(),
+            text: "OWNBOT".into(),
+            status: String::new(),
+            phase: Phase::Done,
+            ts: 1_700_000_000_000,
+        });
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        assert!(cell_x(&term, "alice").is_none());
+        assert!(cell_x(&term, "bob · copilot").is_some());
+        let bot = cell_at(&term, "copilot").unwrap();
+        assert_eq!(fg_at(&term, bot.0, bot.1), Some(ui.palette.mention));
+        assert!(cell_x(&term, "✶").is_none());
+        assert!(cell_x(&term, "OWNBOT").is_some());
+    }
+
+    #[test]
+    fn corners_follow_speaker_and_mentions_take_name_color() {
+        let backend = TestBackend::new(72, 18);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        ui.bubbles = vec![
+            Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Human,
+                from: "alice".into(),
+                text: "MINE".into(),
+                status: String::new(),
+                phase: Phase::Done,
+                ts: 1_700_000_000_000,
+            },
+            Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Human,
+                from: "bob".into(),
+                text: "问 @bob @alice @copilot".into(),
+                status: String::new(),
+                phase: Phase::Done,
+                ts: 1_700_000_000_000,
+            },
+        ];
+        assert_eq!(ui.palette.accent, Color::Rgb(186, 154, 255));
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let own = cell_at(&term, "╰").unwrap();
+        let mine = cell_at(&term, "MINE").unwrap();
+        assert_eq!(
+            own.1,
+            mine.1 + 1,
+            "own corner should sit a line under the text"
+        );
+        assert_eq!(mine.0, own.0 + 2, "text should keep a line-height gap");
+        assert_eq!(first_glyph(&term, own.1), Some(own.0));
+        assert_eq!(fg_at(&term, own.0, own.1), Some(ui.palette.self_corner));
+        assert_eq!(fg_at(&term, mine.0, mine.1), Some(ui.palette.self_corner));
+
+        let name = cell_at(&term, "bob").unwrap();
+        let ask = cell_at(&term, "问").unwrap();
+        let corner = cell_at(&term, "╯").unwrap();
+        assert!(cell_at(&term, "╭").is_none());
+        assert!(
+            cell_at(&term, "│").is_none(),
+            "a single peer line has no link"
+        );
+        assert_eq!(ask.0, UnicodeWidthStr::width(PROMPT) as u16);
+        assert_eq!(corner.1, ask.1 + 1, "tail corner sits under the text");
+        assert_eq!(
+            corner.0,
+            ask.0 + 24,
+            "corner sits two past the longest line"
+        );
+        assert!(corner.1 > name.1);
+        assert_eq!(
+            fg_at(&term, corner.0, corner.1),
+            fg_at(&term, name.0, name.1)
+        );
+        assert_eq!(fg_at(&term, corner.0, corner.1), Some(ui.palette.mention));
+
+        let at_bob = cell_at(&term, "@bob").unwrap();
+        let at_me = cell_at(&term, "@alice").unwrap();
+        let at_bot = cell_at(&term, "@copilot").unwrap();
+        assert_eq!(fg_at(&term, at_bob.0, at_bob.1), Some(ui.palette.mention));
+        assert_eq!(fg_at(&term, at_me.0, at_me.1), Some(ui.palette.mention));
+        assert_eq!(fg_at(&term, at_bot.0, at_bot.1), Some(ui.palette.mention));
+        assert_eq!(
+            fg_at(&term, at_bob.0 + 1, at_bob.1),
+            Some(ui.palette.mention),
+            "@bob stays one blue token"
+        );
+        let plain = cell_at(&term, "问").unwrap();
+        assert_eq!(fg_at(&term, plain.0, plain.1), Some(ui.palette.self_corner));
+        assert_ne!(
+            fg_at(&term, at_bob.0, at_bob.1),
+            fg_at(&term, plain.0, plain.1)
+        );
+    }
+
+    #[test]
+    fn own_corner_stays_top_left_when_wrapped() {
+        let backend = TestBackend::new(36, 16);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        ui.bubbles = vec![Bubble {
+            job_id: None,
+            scope: Scope::Room,
+            peer: None,
+            kind: Kind::Human,
+            from: "alice".into(),
+            text: format!("{}BBBBBBBB", "A".repeat(22)),
+            status: String::new(),
+            phase: Phase::Done,
+            ts: 1_700_000_000_000,
+        }];
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let corner = cell_at(&term, "╰").unwrap();
+        let top = cell_at(&term, &"A".repeat(22)).unwrap();
+        let bot = cell_at(&term, "BBBBBBBB").unwrap();
+        assert_eq!(
+            corner.1,
+            bot.1 + 1,
+            "corner should sit a line under the text"
+        );
+        assert_eq!(top.0, corner.0 + 2, "text should keep a line-height gap");
+        assert_eq!(
+            bot.0,
+            corner.0 + 2,
+            "wrapped line should share the text column"
+        );
+    }
+
+    #[test]
+    fn peer_tail_corner_follows_the_longest_line() {
+        let backend = TestBackend::new(72, 16);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        ui.bubbles = vec![Bubble {
+            job_id: None,
+            scope: Scope::Room,
+            peer: None,
+            kind: Kind::Human,
+            from: "bob".into(),
+            text: "LONGLINE\nzz".into(),
+            status: String::new(),
+            phase: Phase::Done,
+            ts: 1_700_000_000_000,
+        }];
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let long = cell_at(&term, "LONGLINE").unwrap();
+        let short = cell_at(&term, "zz").unwrap();
+        let corner = cell_at(&term, "╯").unwrap();
+        assert!(cell_at(&term, "│").is_none());
+        assert!(cell_at(&term, "└").is_none());
+        assert_eq!(long.0, UnicodeWidthStr::width(PROMPT) as u16);
+        assert_eq!(short.0, long.0);
+        assert_eq!(corner.1, short.1 + 1);
+        assert_eq!(corner.0, long.0 + 9, "two past the longest line, not zz");
+    }
+
+    #[test]
+    fn dialogue_wraps_at_reading_width_not_terminal() {
+        let backend = TestBackend::new(120, 12);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        ui.bubbles = vec![Bubble {
+            job_id: None,
+            scope: Scope::Room,
+            peer: None,
+            kind: Kind::Human,
+            from: "bob".into(),
+            text: String::new(),
+            status: String::new(),
+            phase: Phase::Done,
+            ts: 1_700_000_000_000,
+        }];
+        let cols = 120usize;
+        let edge = cols * 8 / 10;
+        let peer_at = UnicodeWidthStr::width(PROMPT);
+        let wrap = edge - peer_at - 2;
+        ui.bubbles[0].text = "A".repeat(wrap + 20);
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let top = cell_at(&term, &"A".repeat(wrap)).unwrap();
+        assert!(cell_at(&term, &"A".repeat(wrap + 1)).is_none());
+        assert_eq!(top.0, peer_at as u16, "peer text lines up with the input");
+        let corner = cell_at(&term, "╯").unwrap();
+        assert_eq!(
+            corner.0 as usize,
+            edge - 1,
+            "tail corner stops at the 8/10 edge"
+        );
+    }
+
+    #[test]
+    fn nearby_turns_share_one_name() {
+        let backend = TestBackend::new(72, 18);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        let t = 1_700_000_000_000;
+        ui.bubbles = vec![
+            Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Human,
+                from: "bob".into(),
+                text: "ONE\nSTILL".into(),
+                status: String::new(),
+                phase: Phase::Done,
+                ts: t,
+            },
+            Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Human,
+                from: "bob".into(),
+                text: "TWO\nzz".into(),
+                status: String::new(),
+                phase: Phase::Done,
+                ts: t + 3 * 60 * 1000,
+            },
+            Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Human,
+                from: "bob".into(),
+                text: "LATER".into(),
+                status: String::new(),
+                phase: Phase::Done,
+                ts: t + 3 * 60 * 1000 + CLUSTER + 1,
+            },
+        ];
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        assert_eq!(text.matches("bob").count(), 2, "{text}");
+        assert_eq!(text.matches(&hhmm(t)).count(), 1, "{text}");
+        assert_eq!(
+            text.matches(&hhmm(t + 3 * 60 * 1000 + CLUSTER + 1)).count(),
+            1,
+            "{text}"
+        );
+        let one = cell_at(&term, "ONE").unwrap();
+        let still = cell_at(&term, "STILL").unwrap();
+        let two = cell_at(&term, "TWO").unwrap();
+        let tail = cell_at(&term, "zz").unwrap();
+        let later = cell_at(&term, "LATER").unwrap();
+        let name = cell_at(&term, "bob").unwrap();
+        assert_eq!(
+            two.1,
+            one.1 + 2,
+            "link joins wrapped lines without a corner row"
+        );
+        assert_eq!(later.1, tail.1 + 4, "timestamped turn keeps a blank line");
+        assert_eq!(text.matches('╯').count(), 2, "{text}");
+        let corner = cell_at(&term, "╯").unwrap();
+        assert_eq!(corner.1, tail.1 + 1, "only the tail line keeps a corner");
+        assert_eq!(
+            corner.0,
+            two.0 + 4,
+            "corner follows the last message, not zz"
+        );
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(0, one.1)].symbol(), "│");
+        assert_eq!(buf[(0, still.1)].symbol(), "│");
+        assert_eq!(buf[(0, two.1)].symbol(), "└");
+        assert_eq!(buf[(0, tail.1)].symbol(), " ");
+        assert_eq!(buf[(0, later.1)].symbol(), " ");
+        assert_eq!(still.0, one.0);
+        assert_eq!(tail.0, two.0);
+        assert_eq!(fg_at(&term, 0, one.1), fg_at(&term, name.0, name.1));
+        assert_eq!(fg_at(&term, 0, two.1), Some(ui.palette.mention));
+    }
+
+    #[test]
+    fn technical_error_gets_an_ask_button() {
+        let backend = TestBackend::new(72, 16);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        ui.bubbles = vec![Bubble {
+            job_id: None,
+            scope: Scope::Room,
+            peer: None,
+            kind: Kind::Copilot,
+            from: "bob".into(),
+            text: "tried the build\nerror: boom\n   at src/tui.rs:1".into(),
+            status: String::new(),
+            phase: Phase::Error,
+            ts: 1_700_000_000_000,
+        }];
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let corner = cell_at(&term, "╯").unwrap();
+        let reply = cell_at(&term, "↩").unwrap();
+        let btn = cell_at(&term, "⚠").unwrap();
+        assert_eq!(reply.1, corner.1, "reply sits on the tail corner row");
+        assert_eq!(reply.0, corner.0 + 2);
+        assert_eq!(fg_at(&term, reply.0, reply.1), Some(ui.palette.reply));
+        assert_eq!(btn.1, corner.1);
+        assert_eq!(btn.0, reply.0 + 2, "error icon sits beside reply");
+        assert!(cell_at(&term, "问").is_none(), "{}", frame_text(&term));
+        assert_eq!(ui.ask_marks.len(), 1);
+        assert_eq!(ui.ask_marks[0].x, btn.0 - 1);
+        assert_eq!(ui.ask_marks[0].y, btn.1);
+        assert_eq!(ui.reply_marks.len(), 1);
+        assert_eq!(ui.reply_marks[0].x, reply.0 - 1);
+        assert_eq!(ui.reply_marks[0].y, reply.1);
+        let sent = &ui.ask_marks[0].text;
+        assert!(sent.contains("error: boom"), "{sent}");
+        assert!(sent.contains("at src"), "{sent}");
+        assert!(!sent.contains("tried"), "{sent}");
+        assert!(sent.contains("bob"));
+        let quoted = &ui.reply_marks[0].text;
+        assert!(quoted.starts_with("↩ "), "{quoted}");
+        assert!(quoted.contains("bob"), "{quoted}");
+        assert!(quoted.contains("tried"), "{quoted}");
+    }
+
+    #[test]
+    fn plain_and_stopped_have_no_ask_button() {
+        let backend = TestBackend::new(72, 16);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        ui.bubbles = vec![
+            Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Human,
+                from: "bob".into(),
+                text: "this is an error in chat".into(),
+                status: String::new(),
+                phase: Phase::Done,
+                ts: 1_700_000_000_000,
+            },
+            Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Copilot,
+                from: "bob".into(),
+                text: "已停止".into(),
+                status: String::new(),
+                phase: Phase::Error,
+                ts: 1_700_000_060_000,
+            },
+        ];
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        assert!(cell_at(&term, "问").is_none(), "{}", frame_text(&term));
+        assert!(cell_at(&term, "⚠").is_none(), "{}", frame_text(&term));
+        assert!(ui.ask_marks.is_empty());
+        assert_eq!(ui.reply_marks.len(), 1, "{}", frame_text(&term));
+        assert!(ui.reply_marks[0].text.contains("this is an error in chat"));
+        assert!(!ui.reply_marks[0].text.contains("已停止"));
+    }
+
+    #[test]
+    fn unsettled_reply_shows_status_until_final() {
+        let backend = TestBackend::new(72, 16);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        ui.bubbles = vec![Bubble {
+            job_id: Some("j".into()),
+            scope: Scope::Room,
+            peer: None,
+            kind: Kind::Copilot,
+            from: "bob".into(),
+            text: "HALF".into(),
+            status: "正在读文件中".into(),
+            phase: Phase::Streaming,
+            ts: 1_700_000_000_000,
+        }];
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        let ts = hhmm(1_700_000_000_000);
+        let head = text
+            .lines()
+            .find(|l| l.contains("bob · copilot"))
+            .unwrap_or("");
+        assert!(head.contains("正在读文件中"), "{head}");
+        assert!(!head.contains(&ts), "{head}");
+        assert!(!text.contains(&ts), "{text}");
+        assert_eq!(text.matches("正在读文件中").count(), 1, "{text}");
+        assert!(!text.contains("HALF"), "{text}");
+        assert!(!text.contains('▍'), "{text}");
+        assert!(!text.contains('╯'), "{text}");
+        assert!(!text.contains('╰'), "{text}");
+
+        ui.bubbles[0].phase = Phase::Replace;
+        ui.bubbles[0].text = "DRAFT".into();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        assert!(text.contains("正在读文件中"), "{text}");
+        assert!(!text.contains("DRAFT"), "{text}");
+
+        ui.bubbles[0].phase = Phase::Done;
+        ui.bubbles[0].text = "FINAL".into();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let body = cell_at(&term, "FINAL").unwrap();
+        let corner = cell_at(&term, "╯").unwrap();
+        assert_eq!(corner.1, body.1 + 1, "corner waits until the reply settles");
+        let text = frame_text(&term);
+        let head = text
+            .lines()
+            .find(|l| l.contains("bob · copilot"))
+            .unwrap_or("");
+        assert!(head.contains(&ts), "{head}");
+        assert!(!head.contains("正在读文件中"), "{head}");
+        assert!(!text.contains("HALF"), "{text}");
+        assert!(!text.contains("DRAFT"), "{text}");
+        assert!(!text.contains('▍'), "{text}");
+    }
+
+    #[test]
+    fn speaker_name_is_a_click_target() {
+        let backend = TestBackend::new(72, 18);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let bob = cell_at(&term, "bob").unwrap();
+        let hit = ui
+            .name_marks
+            .iter()
+            .find(|m| m.name == "bob" && m.y == bob.1)
+            .expect("bob");
+        assert_eq!(hit.x, bob.0);
+        assert_eq!(hit.w, 3);
+        let copilot = cell_at(&term, "copilot").unwrap();
+        let bot = ui
+            .name_marks
+            .iter()
+            .find(|m| m.name == "copilot")
+            .expect("copilot");
+        assert_eq!((bot.x, bot.y, bot.w), (copilot.0, copilot.1, 7));
+        let ts = hhmm(1_700_000_000_000);
+        let time = cell_at(&term, &ts).unwrap();
+        assert!(ui.name_marks.iter().all(|m| m.x != time.0 || m.y != time.1));
+    }
+
+    #[test]
+    fn copilot_label_splits_into_two_names() {
+        let chips = name_chips("李雷 · copilot", "李雷 · copilot");
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].name, "李雷");
+        assert_eq!((chips[0].at, chips[0].w), (0, 4));
+        assert_eq!(chips[1].name, "copilot");
+        assert_eq!((chips[1].at, chips[1].w), (7, 7));
+        let cut = name_chips("李雷 · copilot", "李…");
+        assert_eq!(cut.len(), 1);
+        assert_eq!(cut[0].name, "李雷");
+        assert_eq!(cut[0].w, UnicodeWidthStr::width("李…"));
+    }
+
+    #[test]
+    fn mention_stays_literal_and_blue() {
+        let ui = sample();
+        let raw = "问 @bob 和 @张三。";
+        let spans = paint_mentions(&ui, raw, Style::default());
+        let painted: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(painted, raw);
+        let bob = spans.iter().find(|s| s.content.as_ref() == "@bob").unwrap();
+        let name = spans
+            .iter()
+            .find(|s| s.content.as_ref() == "@张三")
+            .unwrap();
+        assert_eq!(bob.style.fg, Some(ui.palette.mention));
+        assert_eq!(name.style.fg, Some(ui.palette.mention));
+        assert_eq!(ui.palette.mention, Color::Rgb(90, 170, 255));
+    }
+
+    fn email_is_not_a_mention() {
+        let ui = sample();
+        let spans = paint_mentions(&ui, "user@bob.com", Style::default());
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].content.as_ref(), "user@bob.com");
+        assert!(spans[0].style.fg.is_none());
+    }
+}
