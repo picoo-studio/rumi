@@ -276,9 +276,6 @@ private fun LiveBubble(live: Live, self: String) {
                 fontFamily = FontFamily.Monospace,
                 fontSize = 14.sp,
             )
-            if (live.pulse.isNotEmpty() && live.phase != Phase.Pulse) {
-                Text(live.pulse, color = Dim, fontSize = 13.sp, modifier = Modifier.padding(start = 22.dp))
-            }
             if (live.body.isNotEmpty()) {
                 Text(live.body, color = Color.White, fontSize = 16.sp)
             }

@@ -3,10 +3,9 @@ package dev.rumi.protocol
 /**
  * Room transcript.
  *
- * Thinking / Streaming / Replace / Pulse update one live row per `job_id`.
- * Streaming appends. Replace overwrites. Pulse is a line under that row, not
- * its own chat line. Note is kept as its own line and does not finish the job.
- * Done and Error finish the live row.
+ * Thinking / Streaming / Replace update one live row per `job_id`.
+ * Streaming appends. Replace overwrites. Done and Error finish the live row.
+ * Note and Pulse are ignored, so a chat client does not grow a row for them.
  *
  * The hub does not fan Streaming or Replace out to other clients today. This
  * still applies them, so a frame that does arrive renders the same way the
@@ -75,41 +74,7 @@ class Transcript {
         ts: Long,
     ) {
         if (scope != Scope.Room || phase == Phase.Other) return
-        if (phase == Phase.Note) {
-            val kept = text.trim()
-            if (kept.isEmpty()) return
-            rows += Row.Note(
-                key = "note-$jobId-${nextKey()}",
-                jobId = jobId,
-                runner = runner,
-                text = kept,
-                ts = ts,
-            )
-            return
-        }
-        if (phase == Phase.Pulse) {
-            val line = text.trim()
-            if (line.isEmpty()) return
-            val index = indexOf(jobId)
-            if (index >= 0) {
-                val live = (rows[index] as Row.Job).live
-                rows[index] = Row.Job(live.copy(pulse = line))
-            } else {
-                rows += Row.Job(
-                    Live(
-                        jobId = jobId,
-                        runner = runner,
-                        asker = asker,
-                        phase = Phase.Pulse,
-                        body = "",
-                        status = "",
-                        pulse = line,
-                        ts = ts,
-                    ),
-                )
-            }
-            return
-        }
+        if (phase == Phase.Note || phase == Phase.Pulse) return
         val index = indexOf(jobId)
         if (index >= 0) {
             rows[index] = Row.Job(update((rows[index] as Row.Job).live, phase, text))

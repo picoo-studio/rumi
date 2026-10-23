@@ -100,7 +100,7 @@ pub fn keep(dir: &Path, item: &Hist) {
             runner,
             scope,
             ..
-        } if matches!(phase, Phase::Done | Phase::Error | Phase::Note) => {
+        } if matches!(phase, Phase::Done | Phase::Error) => {
             (*ts, scope_name(*scope), runner.as_str(), text.as_str())
         }
         _ => return,
@@ -329,7 +329,10 @@ mod tests {
         assert!(asked.contains("上一轮全文"), "{asked}");
         assert!(asked.contains("pong"), "{asked}");
         assert!(asked.contains("hello prompt"), "{asked}");
-        assert!(!asked.contains("bb-2\n上一轮全文") && asked.contains("密钥不要写出来"), "{asked}");
+        assert!(
+            !asked.contains("bb-2\n上一轮全文") && asked.contains("密钥不要写出来"),
+            "{asked}"
+        );
         drop(b);
         assert!(open_turn(&dir, "../x", "ada", "no").is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -362,9 +365,23 @@ mod tests {
                 ts: now_ms(),
             },
         );
+        keep(
+            &dir,
+            &Hist::Prog {
+                job_id: "n".into(),
+                scope: Scope::Room,
+                asker: "ada".into(),
+                runner: "ada".into(),
+                to: None,
+                phase: Phase::Note,
+                text: "先看输入框".into(),
+                ts: now_ms(),
+            },
+        );
         let chat = std::fs::read_to_string(dir.join("log/chat")).unwrap();
         assert!(chat.contains("\\n"), "{chat}");
         assert!(!chat.contains("正在思考中"), "{chat}");
+        assert!(!chat.contains("先看输入框"), "{chat}");
         assert!(chat.lines().count() == 1, "{chat}");
         let _ = std::fs::remove_dir_all(&dir);
     }

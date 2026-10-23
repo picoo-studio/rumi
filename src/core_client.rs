@@ -136,16 +136,6 @@ mod tests {
         })
         .await
         .unwrap();
-        mac.send(ClientMsg::Prog {
-            job_id: job_id.clone(),
-            scope,
-            asker,
-            to,
-            phase: Phase::Done,
-            text: "pong".into(),
-        })
-        .await
-        .unwrap();
 
         let thinking = until(&mut pixel, |m| {
             matches!(
@@ -161,28 +151,21 @@ mod tests {
             thinking,
             ServerMsg::Prog { runner, text, .. } if runner == "mac" && text == "正在想"
         ));
-        let note = until(&mut pixel, |m| {
-            matches!(
-                m,
-                ServerMsg::Prog {
-                    phase: Phase::Note,
-                    ..
-                }
-            )
+        let stray = tokio::time::timeout(Duration::from_millis(200), pixel.recv()).await;
+        assert!(
+            stray.is_err(),
+            "note and pulse must not reach a chat client: {stray:?}"
+        );
+        mac.send(ClientMsg::Prog {
+            job_id,
+            scope,
+            asker,
+            to,
+            phase: Phase::Done,
+            text: "pong".into(),
         })
-        .await;
-        assert!(matches!(note, ServerMsg::Prog { text, .. } if text == "先看了一眼"));
-        let pulse = until(&mut pixel, |m| {
-            matches!(
-                m,
-                ServerMsg::Prog {
-                    phase: Phase::Pulse,
-                    ..
-                }
-            )
-        })
-        .await;
-        assert!(matches!(pulse, ServerMsg::Prog { text, .. } if text == "还在"));
+        .await
+        .unwrap();
         let done = until(&mut pixel, |m| {
             matches!(
                 m,

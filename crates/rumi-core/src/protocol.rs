@@ -19,9 +19,9 @@ pub enum Phase {
     Thinking,
     Streaming,
     Replace,
-    /// A kept progress line. Does not finish the job or replace the live bubble.
+    /// Legacy. The hub does not store or fan this out. Not a chat line.
     Note,
-    /// One line under the spinner. Not a chat line, does not finish the job.
+    /// Legacy. The hub does not fan this out. Not a minute beat and not a chat line.
     Pulse,
     Done,
     Error,

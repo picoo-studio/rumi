@@ -17,7 +17,7 @@ pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "
 /// 连发用连接线接上，不用拐角分隔。一段只在尾行留一个右拐角。
 /// 没出话时不画正文，也不画拐角。进度跟人名同一行，这一行不出钟点。
 /// 有话之后，进度落到最新一条下面，钟点跟在文案后面。没定稿仍不画拐角。
-/// 满一分钟，转圈上改成「N 分钟 · 状态」。关键信息贴在转圈下面，不另起一条。
+/// 转圈上的字跟 Copilot 的实时状态走，不按分钟改写，也不在下面再贴一行。
 /// 半截和中途替换都会被终稿盖掉，先露再盖就是闪。
 /// 带时间的新段前面空一行。
 /// 名字可点。点了往输入框补 @名字，光标留在后面。
@@ -182,11 +182,7 @@ fn push_bubble(
     let spoken_ts = spoken.map(|b| b.ts).unwrap_or(head.ts);
     let live = if open {
         let status = open_b.map(|b| b.status.as_str()).unwrap_or("");
-        let ts = open_b.map(|b| b.ts).unwrap_or(head.ts);
-        let marked = open_b
-            .and_then(|b| b.job_id.as_ref())
-            .is_some_and(|id| ui.pulses.contains_key(id));
-        working_line(ui, status, shown_mins(ts, marked))
+        working_line(ui, status)
     } else {
         String::new()
     };
@@ -197,7 +193,6 @@ fn push_bubble(
     } else {
         hhmm(head.ts)
     };
-    let pulse = if open { pulse_text(ui, group) } else { None };
     let reserve = if beat.is_empty() {
         0
     } else if open {
@@ -272,9 +267,6 @@ fn push_bubble(
         }
         head_spans.extend(meta);
         push_side(lines, head_spans, cols, true);
-        if let Some(detail) = &pulse {
-            push_pulse(lines, ui, detail, wrap_w, cols, true);
-        }
         let last = parts.len().saturating_sub(1);
         for (i, (rows, width, ask)) in parts.into_iter().enumerate() {
             let block = GAP + width;
@@ -316,11 +308,6 @@ fn push_bubble(
         head_line.extend(meta);
         push_side(lines, head_line, cols, false);
         remember_names(names, lines, name_at, &chips);
-        if !parked {
-            if let Some(detail) = &pulse {
-                push_pulse(lines, ui, detail, wrap_w, cols, false);
-            }
-        }
         let merged = parts.len() > 1;
         let last_i = parts.len().saturating_sub(1);
         let settled = group.last().is_some_and(|b| speech_settled(b.phase));
@@ -404,9 +391,6 @@ fn push_bubble(
         }
         if parked {
             push_live(lines, ui, &live, cols);
-            if let Some(detail) = &pulse {
-                push_pulse(lines, ui, detail, wrap_w, cols, false);
-            }
         }
     }
 }
@@ -812,7 +796,7 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
     Some((at + 1 + token.len(), speaker_color(&ui.palette)))
 }
 
-fn working_line(ui: &UiState, status: &str, mins: u64) -> String {
+fn working_line(ui: &UiState, status: &str) -> String {
     let text = status.trim();
     let text = if text.is_empty() {
         "正在思考中"
@@ -820,43 +804,7 @@ fn working_line(ui: &UiState, status: &str, mins: u64) -> String {
         text
     };
     let spin = SPIN[ui.spin % SPIN.len()];
-    if mins == 0 {
-        format!("{spin} {text}")
-    } else {
-        format!("{spin} {}", crate::copilot::beat_line(mins * 60, text))
-    }
-}
-
-fn shown_mins(ts: u64, marked: bool) -> u64 {
-    match open_mins(ts) {
-        Some(0) if marked => 1,
-        Some(n) => n,
-        None => 0,
-    }
-}
-
-fn open_mins(ts: u64) -> Option<u64> {
-    let secs = crate::protocol::now_ms().saturating_sub(ts) / 1000;
-    if secs > 24 * 3600 {
-        return None;
-    }
-    Some(secs / 60)
-}
-
-fn pulse_text(ui: &UiState, group: &[&Bubble]) -> Option<String> {
-    let open = group.iter().rev().find(|b| !speech_settled(b.phase))?;
-    let id = open.job_id.as_deref()?;
-    let detail = ui.pulses.get(id)?.trim();
-    if detail.is_empty() || detail == open.status.trim() {
-        return None;
-    }
-    if group
-        .iter()
-        .any(|b| speech_settled(b.phase) && b.text.trim() == detail)
-    {
-        return None;
-    }
-    Some(detail.to_string())
+    format!("{spin} {text}")
 }
 
 fn push_live(lines: &mut Vec<Line<'static>>, ui: &UiState, live: &str, cols: usize) {
@@ -873,32 +821,6 @@ fn push_live(lines: &mut Vec<Line<'static>>, ui: &UiState, live: &str, cols: usi
         Style::default().fg(ui.palette.mist),
     ));
     push_side(lines, spans, cols, false);
-}
-
-fn push_pulse(
-    lines: &mut Vec<Line<'static>>,
-    ui: &UiState,
-    detail: &str,
-    wrap_w: usize,
-    cols: usize,
-    mine: bool,
-) {
-    let text = fit(detail, wrap_w.max(1));
-    if text.is_empty() {
-        return;
-    }
-    let span = Span::styled(text, Style::default().fg(ui.palette.dim));
-    if mine {
-        push_side(lines, vec![Span::raw("  ".to_string()), span], cols, true);
-    } else {
-        let indent = UnicodeWidthStr::width(PROMPT);
-        let mut spans = Vec::new();
-        if indent > 0 {
-            spans.push(Span::raw(" ".repeat(indent)));
-        }
-        spans.push(span);
-        push_side(lines, spans, cols, false);
-    }
 }
 
 #[cfg(test)]
@@ -932,27 +854,22 @@ mod tests {
     }
 
     #[test]
-    fn minute_sits_on_spinner_key_sits_below() {
+    fn spinner_keeps_live_status_without_a_minute_mark() {
         let backend = TestBackend::new(72, 18);
         let mut term = Terminal::new(backend).unwrap();
         let mut ui = sample();
         let now = crate::protocol::now_ms();
         ui.bubbles[1].ts = now.saturating_sub(70_000);
-        ui.pulses.insert("j".into(), "看 auth".into());
+        ui.bubbles[1].status = "正在读文件中".into();
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
         let head = text
             .lines()
             .find(|l| l.contains("bob · copilot"))
             .unwrap_or("");
-        assert!(head.contains("1 分钟"), "{head}\n{text}");
-        assert!(head.contains("正在思考中"), "{head}");
-        assert!(!head.contains("看 auth"), "{head}");
+        assert!(head.contains("正在读文件中"), "{head}\n{text}");
+        assert!(!text.contains("分钟"), "{text}");
         assert!(!head.contains(&hhmm(now)), "{head}");
-        assert!(text.contains("看 auth"), "{text}");
-        let name_y = cell_y(&term, "bob · copilot").unwrap();
-        let key_y = text.lines().position(|l| l.contains("看 auth")).unwrap() as u16;
-        assert_eq!(key_y, name_y + 1, "{text}");
     }
 
     #[test]
@@ -985,7 +902,6 @@ mod tests {
                 ts: ts + 1_000,
             },
         ];
-        ui.pulses.insert("j".into(), "看 auth".into());
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
         let clock = hhmm(ts);
@@ -1006,10 +922,9 @@ mod tests {
             .lines()
             .position(|l| l.contains("正在读文件中"))
             .unwrap() as u16;
-        let key_y = text.lines().position(|l| l.contains("看 auth")).unwrap() as u16;
         assert!(text_y > name_y, "{text}");
         assert!(spin_y > text_y, "{text}");
-        assert_eq!(key_y, spin_y + 1, "{text}");
+        assert!(!text.contains("分钟"), "{text}");
         assert!(!text.contains('╯'), "{text}");
     }
 

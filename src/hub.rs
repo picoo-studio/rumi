@@ -1,11 +1,11 @@
 //! 会话事件循环：读帧、改房间、回推，不等人把 Copilot 跑完。
 //! Job：单 runner 同时一个 inflight，其余排队。rumi 执行中可再接一段，池子两段。断线取消该 runner 的 Job。
 //! 客户端重连后重新 Say，等新 Job 再跑。旧 id 的 Prog 无效。
-//! 完成回推：Done / Error / Note 经 Outbox 进房间或私信。
-//! Streaming / Replace 不扇出。终稿前不画正文，token 不进房间。Done 自带全文。
+//! 完成回推：Done / Error 经 Outbox 进房间或私信。Thinking 只是转圈上的实时状态。
+//! Note / Pulse 不进房间，也不进历史。Streaming / Replace 不扇出。终稿前不画正文。
 //! 慢客户端：WouldBlock / TimedOut / Interrupted 有限重试；BrokenPipe / ConnectionReset 才断。
-//! 坏帧丢掉，不断线。未知阶段（旧进程不认识 pulse）也一样。
-//! 队列满只丢旧进度和 Note，Sys / Msg / 终态必留，不因此踢人。
+//! 坏帧丢掉，不断线。未知阶段也一样。
+//! 队列满只丢旧进度，Sys / Msg / 终态必留，不因此踢人。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -227,8 +227,8 @@ impl Outbox {
         }
     }
 
-    /// Live Prog coalesces to `PROG_KEEP`. Droppable frames (live Prog, Note) stay under
-    /// `OUT_SOFT` by dropping the oldest. Sys/Msg/Ok/Err/Presence/Job/终态 are not droppable
+    /// Live Prog coalesces to `PROG_KEEP`. Droppable frames stay under `OUT_SOFT`
+    /// by dropping the oldest. Sys/Msg/Ok/Err/Presence/Job/终态 are not droppable
     /// and are never a reason to drop the peer.
     fn push(&self, frame: Bytes, job: Option<String>, droppable: bool) -> Result<(), String> {
         let mut g = self.inner.lock().unwrap();
@@ -693,56 +693,8 @@ impl Inner {
                     return name.to_string();
                 }
                 match phase {
-                    Phase::Note => {
-                        let text = text.trim().to_string();
-                        if text.is_empty() {
-                            return name.to_string();
-                        }
-                        if let Some(job) = self.jobs.get_mut(&job_id) {
-                            job.status = text.clone();
-                        }
-                        let copied = self.jobs.get(&job_id).map(|job| {
-                            (
-                                job.scope,
-                                job.asker.clone(),
-                                shown_runner(job),
-                                job.to.clone(),
-                            )
-                        });
-                        let Some((scope, asker, voice, to)) = copied else {
-                            return name.to_string();
-                        };
-                        self.publish(&ServerMsg::Prog {
-                            job_id: nid(),
-                            scope,
-                            asker,
-                            runner: voice,
-                            to,
-                            phase: Phase::Note,
-                            text,
-                            ts: now_ms(),
-                        });
-                    }
-                    Phase::Pulse => {
-                        let text = text.trim().to_string();
-                        if text.is_empty() {
-                            return name.to_string();
-                        }
-                        let Some(job) = self.jobs.get(&job_id) else {
-                            return name.to_string();
-                        };
-                        let msg = ServerMsg::Prog {
-                            job_id,
-                            scope: job.scope,
-                            asker: job.asker.clone(),
-                            runner: shown_runner(job),
-                            to: job.to.clone(),
-                            phase: Phase::Pulse,
-                            text,
-                            ts: now_ms(),
-                        };
-                        self.relay_prog(&msg);
-                    }
+                    // 中途一句和分钟点都不进房间，也不改实时状态。实时状态只跟 Thinking。
+                    Phase::Note | Phase::Pulse => {}
                     Phase::Streaming | Phase::Replace => {
                         // 不扇出。仍记下全文，空 Done 和前一段进度还能用。
                         if let Some(job) = self.jobs.get_mut(&job_id) {
@@ -1341,6 +1293,7 @@ impl Inner {
         let _ = std::fs::rename(&tmp, &path);
     }
 
+    /// Last 8 settled lines. Live status and mid-flight notes are not fed back.
     fn transcript(&self, scope: Scope, asker: &str, runner: &str) -> Vec<Line> {
         let empty = VecDeque::new();
         let log: &VecDeque<Hist> = if scope == Scope::Room {
@@ -1478,12 +1431,14 @@ fn load_disk(dir: &Path) -> (VecDeque<Hist>, HashMap<String, VecDeque<Hist>>) {
         }
     };
     let mut room = disk.room;
+    room.retain(settled_hist);
     trim(&mut room);
     let mut dms = HashMap::new();
     for mut item in disk.dms {
         if item.a.is_empty() || item.b.is_empty() || item.a == item.b {
             continue;
         }
+        item.log.retain(settled_hist);
         trim(&mut item.log);
         dms.entry(pair(&item.a, &item.b))
             .or_insert_with(VecDeque::new)
@@ -1493,6 +1448,16 @@ fn load_disk(dir: &Path) -> (VecDeque<Hist>, HashMap<String, VecDeque<Hist>>) {
         trim(log);
     }
     (room, dms)
+}
+
+fn settled_hist(h: &Hist) -> bool {
+    !matches!(
+        h,
+        Hist::Prog {
+            phase: Phase::Note | Phase::Pulse,
+            ..
+        }
+    )
 }
 
 fn hist_line(h: &Hist) -> Option<Line> {
@@ -1947,7 +1912,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn note_stays_in_room_and_job_continues() {
+    async fn note_and_pulse_stay_out_of_the_room() {
         let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
             .await
             .unwrap();
@@ -1974,7 +1939,7 @@ mod tests {
             text: "正在读文件中".into(),
         })
         .await;
-        let _ = until(&mut b, |m| {
+        let thinking = until(&mut b, |m| {
             matches!(
                 m,
                 ServerMsg::Prog {
@@ -1984,6 +1949,7 @@ mod tests {
             )
         })
         .await;
+        assert!(matches!(thinking, ServerMsg::Prog { text, .. } if text == "正在读文件中"));
         a.send(&ClientMsg::Prog {
             job_id: job_id.clone(),
             scope: Scope::Room,
@@ -1993,18 +1959,19 @@ mod tests {
             text: "先看输入框".into(),
         })
         .await;
-        let note = until(&mut b, |m| {
-            matches!(
-                m,
-                ServerMsg::Prog {
-                    phase: Phase::Note,
-                    ..
-                }
-            )
+        a.send(&ClientMsg::Prog {
+            job_id: job_id.clone(),
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Pulse,
+            text: "5 分钟 · 仍在进行".into(),
         })
         .await;
+        let stray = timeout(Duration::from_millis(200), b.recv()).await;
         assert!(
-            matches!(note, ServerMsg::Prog { text, job_id: id, .. } if text == "先看输入框" && id != job_id)
+            stray.is_err(),
+            "mid-flight note/pulse must not fan out: {stray:?}"
         );
         a.send(&ClientMsg::Prog {
             job_id,
@@ -2021,6 +1988,20 @@ mod tests {
         )
         .await;
         assert!(matches!(done, ServerMsg::Prog { text, .. } if text == "改好了"));
+        let mut c = Conn::join(hub.addr, "cara").await;
+        let ok = until(&mut c, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let ServerMsg::Ok { room, .. } = ok else {
+            unreachable!()
+        };
+        assert!(room.iter().all(|h| match h {
+            Hist::Prog { phase, text, .. } => {
+                !matches!(phase, Phase::Note | Phase::Pulse) && text != "先看输入框"
+            }
+            Hist::Msg { text, .. } | Hist::Sys { text, .. } => text != "先看输入框",
+        }));
+        assert!(room
+            .iter()
+            .any(|h| matches!(h, Hist::Prog { phase: Phase::Done, text, .. } if text == "改好了")));
         hub.shutdown().await;
     }
 
