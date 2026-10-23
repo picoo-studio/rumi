@@ -146,7 +146,7 @@ rumi — 聊天室，本机 copilot 子进程回填
 /update 编译并重启。/restart 重启。/stop 停下。
 / 和 @ 用 Tab 补全。自己的话在右边。
 没名字时，输入 /名称 起名，Tab 补本机名。记住之后下次直接进。/名称 可改。本机连不上 hub 时，会在后台拉起一个。
-断线原因写在 error.log，房间里留一行。断了会重连，未完成的任务会重新向 hub 申请。/reconnect 手动重连。/stop 才清队列。"
+断线原因写在 error.log，房间里留一行。对话在 log/chat，每轮 copilot 全文在 log/t/。断了会重连，未完成的任务会重新向 hub 申请。/reconnect 手动重连。/stop 才清队列。"
     );
 }
 

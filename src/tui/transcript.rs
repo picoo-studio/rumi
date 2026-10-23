@@ -631,7 +631,7 @@ fn reply_quote(group: &[&Bubble]) -> Option<String> {
         return None;
     }
     let from = quote_name(group[0]);
-    let body = fit(&bits.join(" · "), 36);
+    let body = bits.join(" · ");
     Some(if from.is_empty() {
         format!("{REPLY} {body}")
     } else {
@@ -1368,6 +1368,8 @@ mod tests {
         assert!(quoted.starts_with("↩ "), "{quoted}");
         assert!(quoted.contains("bob"), "{quoted}");
         assert!(quoted.contains("tried"), "{quoted}");
+        assert!(quoted.contains("src/tui.rs"), "{quoted}");
+        assert!(!quoted.contains('…'), "{quoted}");
     }
 
     #[test]

@@ -1838,6 +1838,7 @@ async fn run_plain(
     let _ = net
         .send(prog(&job, Phase::Thinking, "正在接通中".into()))
         .await;
+    let rec = turn_rec(&job);
     let mut prompt = copilot::prompt_for(
         job.scope,
         &job.asker,
@@ -1849,7 +1850,7 @@ async fn run_plain(
     if !job.voice.is_empty() {
         prompt.insert_str(0, &format!("你的名字是 {}。用这个身份回话。\n", job.voice));
     }
-    let opts = Opts { bin, cwd, prompt };
+    let opts = packed(bin, cwd, with_log(prompt, &job), "plain", rec);
     finish(
         &net,
         &job,
@@ -1878,11 +1879,12 @@ async fn run_rumi(
     let asked = prompt_text(&job.text);
     let prior = job.prior.clone();
     let mut stopped = false;
+    let rec = turn_rec(&job);
     if side {
         let _ = net
             .send(prog(&job, Phase::Thinking, "正在判断这句".into()))
             .await;
-        match judge_steer(&job, &net, &bin, &cwd, &cancel, &asked, &prior, &log).await {
+        match judge_steer(&job, &net, &bin, &cwd, &cancel, &asked, &prior, &log, rec.clone()).await {
             SteerStep::Died(e) => {
                 finish(&net, &job, Err(e)).await;
                 return;
@@ -1910,7 +1912,7 @@ async fn run_rumi(
                     return;
                 }
                 edit_turn(
-                    &job, &net, bin, cwd, cancel, true, &asked, &prior, true, &log,
+                    &job, &net, bin, cwd, cancel, true, &asked, &prior, true, &log, rec,
                 )
                 .await;
                 return;
@@ -1920,7 +1922,7 @@ async fn run_rumi(
     }
     if !intent::needs_confirm(intent::parse(&asked)) {
         chat_turn(
-            &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log,
+            &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
         )
         .await;
         return;
@@ -1931,16 +1933,21 @@ async fn run_rumi(
     let raw = match drive(
         &net,
         &job,
-        Opts {
-            bin: bin.clone(),
-            cwd: cwd.clone(),
-            prompt: pin_prior(
-                copilot::classify_prompt(&job.asker, &asked),
-                &prior,
-                stopped,
-                &run_seen(side, &log),
+        packed(
+            bin.clone(),
+            cwd.clone(),
+            with_log(
+                pin_prior(
+                    copilot::classify_prompt(&job.asker, &asked),
+                    &prior,
+                    stopped,
+                    &run_seen(side, &log),
+                ),
+                &job,
             ),
-        },
+            "classify",
+            rec.clone(),
+        ),
         cancel.clone(),
         false,
         side,
@@ -1959,7 +1966,7 @@ async fn run_rumi(
         Act::Reply(text) => finish(&net, &job, Ok(text)).await,
         Act::Chat => {
             chat_turn(
-                &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log,
+                &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
             )
             .await;
         }
@@ -1976,7 +1983,7 @@ async fn run_rumi(
                 return;
             }
             edit_turn(
-                &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log,
+                &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
             )
             .await;
         }
@@ -1992,6 +1999,7 @@ async fn judge_steer(
     asked: &str,
     prior: &str,
     log: &Mutex<RunLog>,
+    rec: Option<Arc<crate::archive::Rec>>,
 ) -> SteerStep {
     if let Some(steer) = intent::steer_local(asked) {
         return match steer {
@@ -2003,11 +2011,13 @@ async fn judge_steer(
     match drive(
         net,
         job,
-        Opts {
-            bin: bin.to_path_buf(),
-            cwd: cwd.to_path_buf(),
-            prompt: copilot::steer_prompt(&job.asker, asked, prior, &run_seen(true, log)),
-        },
+        packed(
+            bin.to_path_buf(),
+            cwd.to_path_buf(),
+            copilot::steer_prompt(&job.asker, asked, prior, &run_seen(true, log)),
+            "steer",
+            rec,
+        ),
         cancel.clone(),
         false,
         true,
@@ -2078,20 +2088,26 @@ async fn chat_turn(
     prior: &str,
     stopped: bool,
     log: &Arc<Mutex<RunLog>>,
+    rec: Option<Arc<crate::archive::Rec>>,
 ) {
     let _ = net
         .send(prog(job, Phase::Thinking, "正在接通中".into()))
         .await;
-    let opts = Opts {
+    let opts = packed(
         bin,
         cwd,
-        prompt: pin_prior(
-            copilot::rumi_chat_prompt(&job.asker, asked, &job.transcript),
-            prior,
-            stopped,
-            &run_seen(side, log),
+        with_log(
+            pin_prior(
+                copilot::rumi_chat_prompt(&job.asker, asked, &job.transcript),
+                prior,
+                stopped,
+                &run_seen(side, log),
+            ),
+            job,
         ),
-    };
+        "chat",
+        rec,
+    );
     finish(
         net,
         job,
@@ -2111,6 +2127,7 @@ async fn edit_turn(
     prior: &str,
     stopped: bool,
     log: &Arc<Mutex<RunLog>>,
+    rec: Option<Arc<crate::archive::Rec>>,
 ) {
     let _ = net
         .send(prog(job, Phase::Thinking, "正在改编辑器中".into()))
@@ -2118,16 +2135,21 @@ async fn edit_turn(
     let edited = drive(
         net,
         job,
-        Opts {
+        packed(
             bin,
             cwd,
-            prompt: pin_prior(
-                copilot::prompt_for(job.scope, &job.asker, asked, &job.transcript, true, true),
-                prior,
-                stopped,
-                &run_seen(side, log),
+            with_log(
+                pin_prior(
+                    copilot::prompt_for(job.scope, &job.asker, asked, &job.transcript, true, true),
+                    prior,
+                    stopped,
+                    &run_seen(side, log),
+                ),
+                job,
             ),
-        },
+            "edit",
+            rec,
+        ),
         cancel,
         true,
         side,
@@ -2162,6 +2184,36 @@ fn rumi_key_text(text: &str) -> Option<&str> {
         return None;
     }
     Some(t)
+}
+
+fn turn_rec(job: &JobReq) -> Option<Arc<crate::archive::Rec>> {
+    crate::data_dir()
+        .and_then(|dir| crate::archive::open_turn(dir, &job.job_id, &job.asker, &job.text))
+}
+
+fn with_log(prompt: String, job: &JobReq) -> String {
+    let note = crate::archive::prompt_note(crate::data_dir(), &prompt_text(&job.text), &job.job_id);
+    if note.is_empty() {
+        prompt
+    } else {
+        insert_before_ask(prompt, &note)
+    }
+}
+
+fn packed(
+    bin: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+    prompt: String,
+    kind: &'static str,
+    rec: Option<Arc<crate::archive::Rec>>,
+) -> Opts {
+    Opts {
+        bin,
+        cwd,
+        prompt,
+        kind,
+        rec,
+    }
 }
 
 async fn drive(
@@ -2971,7 +3023,7 @@ fn peer_hits(ui: &UiState, typed: &str, start: usize, end: usize, with_at: bool)
         .peers
         .iter()
         .map(|s| s.as_str())
-        .filter(|p| p.starts_with(typed))
+        .filter(|p| p.starts_with(typed) && !(with_at && *p == ui.name))
         .collect();
     names.sort_unstable();
     names
@@ -3883,6 +3935,22 @@ mod tests {
             "{}",
             ui.input
         );
+    }
+
+    #[test]
+    fn at_list_hides_self() {
+        let mut ui = sample();
+        ui.input = "@".into();
+        ui.cursor = 1;
+        let shows: Vec<_> = hits(&ui).into_iter().map(|h| h.show).collect();
+        assert!(!shows.iter().any(|s| s == "@alice"), "{shows:?}");
+        assert!(shows.iter().any(|s| s == "@bob"), "{shows:?}");
+        assert!(shows.iter().any(|s| s == "@copilot"), "{shows:?}");
+
+        ui.input = "/msg ".into();
+        ui.cursor = 5;
+        let shows: Vec<_> = hits(&ui).into_iter().map(|h| h.show).collect();
+        assert!(shows.iter().any(|s| s == "alice"), "{shows:?}");
     }
 
     #[test]

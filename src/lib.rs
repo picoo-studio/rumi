@@ -1,8 +1,10 @@
+mod archive;
 mod cli;
 mod copilot;
 mod hub;
 mod intent;
 mod ledger;
+mod prompt;
 mod protocol;
 mod theme;
 mod tui;
@@ -18,6 +20,10 @@ static DATA: OnceLock<PathBuf> = OnceLock::new();
 
 pub(crate) fn set_data(dir: PathBuf) {
     let _ = DATA.set(dir);
+}
+
+pub(crate) fn data_dir() -> Option<&'static Path> {
+    DATA.get().map(PathBuf::as_path)
 }
 
 /// Append one line to `{dir}/error.log`. Returns a short path for the room.

@@ -88,6 +88,16 @@ const ROWS: &[Row] = &[
         at: "src/tui/mod.rs",
         note: "重连在这。短连接不清失败次数。",
     },
+    Row {
+        phrases: &["意图", "触发", "反例"],
+        at: "src/intent.rs",
+        note: "意图拆解。文案在 src/prompt.rs。intent.txt 非空则覆盖，下一轮生效。",
+    },
+    Row {
+        phrases: &["日志", "留档", "上一轮"],
+        at: "src/archive.rs",
+        note: "对话追加在 log/chat，copilot 全文在 log/t/<id>。index 记上一轮。不进房间。",
+    },
 ];
 
 pub(crate) fn hint(text: &str) -> String {
@@ -145,6 +155,20 @@ mod tests {
         let h = hint("补全菜单太高");
         assert!(h.contains("src/tui/mod.rs"), "{h}");
         assert!(h.contains("src/tui/suggest.rs"), "{h}");
+    }
+
+    #[test]
+    fn intent_points_at_its_text() {
+        let h = hint("改意图拆解");
+        assert!(h.contains("src/intent.rs"), "{h}");
+        assert!(h.contains("intent.txt"), "{h}");
+    }
+
+    #[test]
+    fn log_points_at_archive() {
+        let h = hint("上一轮日志在哪");
+        assert!(h.contains("src/archive.rs"), "{h}");
+        assert!(h.contains("log/t"), "{h}");
     }
 
     #[test]

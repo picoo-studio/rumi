@@ -398,12 +398,14 @@ impl Inner {
     }
 
     fn push_room(&mut self, item: Hist) {
+        crate::archive::keep(&self.data, &item);
         self.room.push_back(item);
         trim(&mut self.room);
         self.save();
     }
 
     fn push_dm(&mut self, a: &str, b: &str, item: Hist) {
+        crate::archive::keep(&self.data, &item);
         let key = pair(a, b);
         let log = self.dms.entry(key).or_default();
         log.push_back(item);

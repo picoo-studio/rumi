@@ -1,3 +1,28 @@
+/// 改编辑器前的拆解。文案在 src/prompt.rs。数据目录 intent.txt 非空则覆盖，下一轮生效。
+pub(crate) const BUILTIN: &str = crate::prompt::INTENT;
+
+pub(crate) fn brief() -> String {
+    brief_from(crate::data_dir())
+}
+
+pub(crate) fn brief_from(dir: Option<&std::path::Path>) -> String {
+    dir.and_then(read_override)
+        .unwrap_or_else(|| BUILTIN.to_string())
+}
+
+fn read_override(dir: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("intent.txt")).ok()?;
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut out = text.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
+}
+
 /// Whether an @rumi line is asking to change the editor, before any tool runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Intent {
@@ -59,12 +84,11 @@ pub fn decide(raw: &str, may_edit: bool, asker: &str) -> Act {
 }
 
 pub fn done_notice(asker: &str, summary: &str) -> String {
-    let line = summary
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("改完了");
-    address(asker, &format!("改完了。{}", clip(line, 48)))
+    let body = summary.trim();
+    if body.is_empty() {
+        return address(asker, "改完了");
+    }
+    address(asker, &format!("改完了。{body}"))
 }
 
 pub fn fail_notice(asker: &str, err: &str) -> String {
@@ -421,9 +445,32 @@ mod tests {
     }
 
     #[test]
+    fn brief_uses_file_when_present() {
+        let dir = std::env::temp_dir().join(format!("rumi-intent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(brief_from(None).contains("触发："));
+        assert!(brief_from(Some(&dir)).contains("触发："));
+        std::fs::write(dir.join("intent.txt"), "只认这一句").unwrap();
+        let got = brief_from(Some(&dir));
+        assert!(got.contains("只认这一句"), "{got}");
+        assert!(!got.contains("触发："), "{got}");
+        assert!(got.ends_with('\n'));
+        std::fs::write(dir.join("intent.txt"), " \n").unwrap();
+        assert!(brief_from(Some(&dir)).contains("触发："));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn notice_names_the_asker() {
         let n = done_notice("永杰", "光标已改成块状\n其余没动");
         assert!(n.starts_with("永杰，改完了。"), "{n}");
         assert!(n.contains("光标已改成块状"), "{n}");
+        assert!(n.contains("其余没动"), "{n}");
+        assert!(!n.contains('…'), "{n}");
+        let long = "字".repeat(80);
+        let wide = done_notice("永杰", &long);
+        assert!(wide.contains(&long), "{wide}");
+        assert!(!wide.contains('…'), "{wide}");
     }
 }

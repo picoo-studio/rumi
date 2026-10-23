@@ -1,0 +1,371 @@
+//! 留档。追加写，不重写整文件，不走 JSON。
+//! 对话在 log/chat，一行一条。copilot 全文在 log/t/<id>。
+//! 上一轮：读 log/index 尾巴，再打开那一个文件。不扫目录。
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::protocol::{Hist, Phase, Scope};
+
+const CAP: usize = 24 * 1024;
+
+pub struct Rec {
+    file: Mutex<BufWriter<File>>,
+    headed: AtomicBool,
+    n: AtomicUsize,
+}
+
+impl Drop for Rec {
+    fn drop(&mut self) {
+        if let Ok(mut w) = self.file.lock() {
+            let _ = w.flush();
+        }
+    }
+}
+
+impl Rec {
+    pub fn section(&self, name: &str, body: &str) {
+        let mut w = self.file.lock().unwrap();
+        let _ = write!(w, "\n--- {name}\n");
+        let _ = w.write_all(body.as_bytes());
+        if !body.ends_with('\n') {
+            let _ = w.write_all(b"\n");
+        }
+        let _ = w.flush();
+    }
+
+    pub fn event(&self, line: &str) {
+        let mut w = self.file.lock().unwrap();
+        if !self.headed.swap(true, Ordering::Relaxed) {
+            let _ = w.write_all(b"\n--- events\n");
+        }
+        let _ = w.write_all(line.as_bytes());
+        let _ = w.write_all(b"\n");
+        if self.n.fetch_add(1, Ordering::Relaxed) % 32 == 31 {
+            let _ = w.flush();
+        }
+    }
+}
+
+pub fn open_turn(dir: &Path, id: &str, asker: &str, text: &str) -> Option<Arc<Rec>> {
+    if !safe_id(id) {
+        return None;
+    }
+    let root = dir.join("log");
+    let tdir = root.join("t");
+    std::fs::create_dir_all(&tdir).ok()?;
+    let path = tdir.join(id);
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    let fresh = file.metadata().map(|m| m.len() == 0).unwrap_or(true);
+    let line = one_line(text);
+    let mut w = BufWriter::new(file);
+    if fresh {
+        let header = format!("{} {id} {asker} {line}\n", crate::protocol::stamp());
+        let _ = w.write_all(header.as_bytes());
+        let _ = w.flush();
+    }
+    let _ = append_index(
+        dir,
+        &format!("{} {id} {asker} {line}\n", crate::protocol::now_ms()),
+    );
+    Some(Arc::new(Rec {
+        file: Mutex::new(w),
+        headed: AtomicBool::new(false),
+        n: AtomicUsize::new(0),
+    }))
+}
+
+/// Room and DM lines that survive the 80-entry window. One line, no rewrite.
+pub fn keep(dir: &Path, item: &Hist) {
+    let (ts, scope, from, text) = match item {
+        Hist::Sys { text, ts } => (*ts, "room", "sys", text.as_str()),
+        Hist::Msg {
+            scope,
+            from,
+            text,
+            ts,
+            ..
+        } => (*ts, scope_name(*scope), from.as_str(), text.as_str()),
+        Hist::Prog {
+            phase,
+            text,
+            ts,
+            runner,
+            scope,
+            ..
+        } if matches!(phase, Phase::Done | Phase::Error | Phase::Note) => {
+            (*ts, scope_name(*scope), runner.as_str(), text.as_str())
+        }
+        _ => return,
+    };
+    append_chat(dir, ts, scope, from, text);
+}
+
+pub fn prompt_note(dir: Option<&Path>, ask: &str, skip: &str) -> String {
+    let Some(dir) = dir else {
+        return String::new();
+    };
+    let chat = short(&dir.join("log/chat"));
+    let mut s = String::new();
+    if safe_id(skip) {
+        s.push_str("本轮: ");
+        s.push_str(&short(&dir.join("log/t").join(skip)));
+        s.push('\n');
+    }
+    s.push_str("对话: ");
+    s.push_str(&chat);
+    s.push('\n');
+    let prev = index_lines(dir)
+        .into_iter()
+        .rev()
+        .filter_map(|l| parse_hit(&l))
+        .find(|h| h.id != skip);
+    let Some(prev) = prev else {
+        s.push_str("还没有上一轮。\n");
+        return s;
+    };
+    s.push_str("上一轮: ");
+    s.push_str(&short(&dir.join("log/t").join(&prev.id)));
+    s.push(' ');
+    s.push_str(&prev.line);
+    s.push('\n');
+    if !wants(ask) {
+        return s;
+    }
+    s.push_str("日志里的密钥不要写出来。\n");
+    if let Some(body) = read_turn(dir, &prev.id) {
+        s.push_str("上一轮全文:\n");
+        s.push_str(&body);
+        if !s.ends_with('\n') {
+            s.push('\n');
+        }
+    }
+    s
+}
+
+fn wants(ask: &str) -> bool {
+    ask.contains("日志") || ask.contains("上一轮") || ask.contains("留档")
+}
+
+fn read_turn(dir: &Path, id: &str) -> Option<String> {
+    if !safe_id(id) {
+        return None;
+    }
+    let mut f = File::open(dir.join("log/t").join(id)).ok()?;
+    let len = f.metadata().ok()?.len() as usize;
+    if len <= CAP {
+        let mut s = String::new();
+        f.read_to_string(&mut s).ok()?;
+        return Some(s);
+    }
+    let half = CAP / 2;
+    let mut head = vec![0u8; half];
+    f.read_exact(&mut head).ok()?;
+    f.seek(SeekFrom::End(-(half as i64))).ok()?;
+    let mut tail = vec![0u8; half];
+    f.read_exact(&mut tail).ok()?;
+    let mut s = String::from_utf8_lossy(&head).into_owned();
+    s.push_str(&format!("\n…截断，全文 {len} 字节…\n"));
+    s.push_str(&String::from_utf8_lossy(&tail));
+    Some(s)
+}
+
+fn append_chat(dir: &Path, ts: u64, scope: &str, from: &str, text: &str) {
+    let root = dir.join("log");
+    if std::fs::create_dir_all(&root).is_err() {
+        return;
+    }
+    let mut line = format!("{ts}\t{scope}\t{from}\t");
+    escape_into(&mut line, text);
+    line.push('\n');
+    let _ = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("chat"))
+        .and_then(|mut f| f.write_all(line.as_bytes()));
+}
+
+fn append_index(dir: &Path, line: &str) -> std::io::Result<()> {
+    let _g = index_mu().lock().unwrap();
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("log/index"))?;
+    f.write_all(line.as_bytes())?;
+    f.flush()
+}
+
+fn index_lines(dir: &Path) -> Vec<String> {
+    let _g = index_mu().lock().unwrap();
+    let mut f = match File::open(dir.join("log/index")) {
+        Ok(f) => f,
+        Err(_) => return Vec::new(),
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let take = len.min(4096);
+    if f.seek(SeekFrom::End(-(take as i64))).is_err() {
+        return Vec::new();
+    }
+    let mut buf = String::new();
+    if f.read_to_string(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let body = if len > take {
+        buf.split_once('\n').map(|(_, r)| r).unwrap_or("")
+    } else {
+        buf.as_str()
+    };
+    body.lines().map(str::to_string).collect()
+}
+
+fn index_mu() -> &'static Mutex<()> {
+    static M: OnceLock<Mutex<()>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(()))
+}
+
+struct Hit {
+    id: String,
+    line: String,
+}
+
+fn parse_hit(raw: &str) -> Option<Hit> {
+    let mut p = raw.splitn(4, ' ');
+    let _ts = p.next()?;
+    let id = p.next()?.to_string();
+    let _asker = p.next()?;
+    if !safe_id(&id) {
+        return None;
+    }
+    Some(Hit {
+        id,
+        line: p.next().unwrap_or("").to_string(),
+    })
+}
+
+fn scope_name(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Room => "room",
+        Scope::Dm => "dm",
+    }
+}
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn one_line(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.chars().count() >= 80 {
+            out.push('…');
+            break;
+        }
+        out.push(if ch.is_whitespace() { ' ' } else { ch });
+    }
+    out
+}
+
+fn escape_into(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn short(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        if let Ok(rest) = path.strip_prefix(PathBuf::from(home)) {
+            return format!("~/{}", rest.display());
+        }
+    }
+    path.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{now_ms, Hist, Phase, Scope};
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-log-{}-{}",
+            std::process::id(),
+            crate::protocol::nid()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn turn_is_append_and_tail_skips_current() {
+        let dir = scratch();
+        let a = open_turn(&dir, "aa-1", "ada", "第一句").unwrap();
+        a.section("prompt chat", "hello prompt");
+        a.event(r#"{"type":"assistant.message","data":{"content":"pong"}}"#);
+        a.section("result", "pong");
+        drop(a);
+        let b = open_turn(&dir, "bb-2", "ada", "第二句").unwrap();
+        let note = prompt_note(Some(&dir), "在吗", "bb-2");
+        assert!(note.contains("aa-1"), "{note}");
+        assert!(note.contains("第一句"), "{note}");
+        assert!(note.contains("本轮:"), "{note}");
+        assert!(!note.contains("上一轮全文"), "{note}");
+        let asked = prompt_note(Some(&dir), "看上一轮日志", "bb-2");
+        assert!(asked.contains("上一轮全文"), "{asked}");
+        assert!(asked.contains("pong"), "{asked}");
+        assert!(asked.contains("hello prompt"), "{asked}");
+        assert!(!asked.contains("bb-2\n上一轮全文") && asked.contains("密钥不要写出来"), "{asked}");
+        drop(b);
+        assert!(open_turn(&dir, "../x", "ada", "no").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_line_escapes_and_skips_live_status() {
+        let dir = scratch();
+        keep(
+            &dir,
+            &Hist::Msg {
+                id: "m".into(),
+                scope: Scope::Room,
+                from: "ada".into(),
+                to: None,
+                text: "a\nb".into(),
+                ts: now_ms(),
+            },
+        );
+        keep(
+            &dir,
+            &Hist::Prog {
+                job_id: "j".into(),
+                scope: Scope::Room,
+                asker: "ada".into(),
+                runner: "ada".into(),
+                to: None,
+                phase: Phase::Thinking,
+                text: "正在思考中".into(),
+                ts: now_ms(),
+            },
+        );
+        let chat = std::fs::read_to_string(dir.join("log/chat")).unwrap();
+        assert!(chat.contains("\\n"), "{chat}");
+        assert!(!chat.contains("正在思考中"), "{chat}");
+        assert!(chat.lines().count() == 1, "{chat}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
