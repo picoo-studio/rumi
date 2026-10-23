@@ -1,4 +1,5 @@
 //! 主题和色深分开。默认彩色；弱终端降级，不发 `38;2`。
+//! 输入框上下的分割线用德古拉紫。
 //!
 //! - `RUMI_COLOR=truecolor|256|16|0` 强制色深，盖过 `NO_COLOR` / `FORCE_COLOR`。
 //! - `NO_COLOR` 关闭颜色，除非同时设了 `FORCE_COLOR`。
@@ -33,6 +34,7 @@ pub struct Palette {
     pub err: Color,
     pub online: Color,
     pub ink: Color,
+    pub rule: Color,
 }
 
 const ACCENT: (u8, u8, u8) = (186, 154, 255);
@@ -44,6 +46,7 @@ const GOLD: (u8, u8, u8) = (214, 178, 92);
 const MIST: (u8, u8, u8) = (168, 170, 178);
 const ERR: (u8, u8, u8) = (232, 112, 112);
 const ONLINE: (u8, u8, u8) = (72, 199, 116);
+const RULE: (u8, u8, u8) = (189, 147, 249);
 
 pub struct ColorEnv {
     pub no_color: Option<String>,
@@ -173,6 +176,7 @@ impl Palette {
             err: Color::Reset,
             online: Color::Reset,
             ink: Color::Reset,
+            rule: Color::Reset,
         }
     }
 
@@ -189,6 +193,7 @@ impl Palette {
                 err: rgb(ERR),
                 online: rgb(ONLINE),
                 ink: Color::Black,
+                rule: rgb(RULE),
             },
             ColorLevel::Ansi256 => Self {
                 accent: idx(ACCENT),
@@ -201,6 +206,7 @@ impl Palette {
                 err: idx(ERR),
                 online: idx(ONLINE),
                 ink: Color::Black,
+                rule: idx(RULE),
             },
             ColorLevel::Basic => Self {
                 accent: Color::LightMagenta,
@@ -213,6 +219,7 @@ impl Palette {
                 err: Color::Red,
                 online: Color::LightGreen,
                 ink: Color::Black,
+                rule: Color::LightMagenta,
             },
             ColorLevel::None => Self::plain(),
         }
@@ -232,6 +239,7 @@ impl Palette {
                 mist: Color::Indexed(241),
                 dim: Color::Indexed(238),
                 ink: Color::Black,
+                rule: Color::Indexed(238),
             },
             ColorLevel::Basic => Self {
                 self_corner: Color::White,
@@ -244,6 +252,7 @@ impl Palette {
                 mist: Color::DarkGray,
                 dim: Color::DarkGray,
                 ink: Color::Black,
+                rule: Color::DarkGray,
             },
             ColorLevel::None => Self::plain(),
         }
@@ -300,6 +309,7 @@ mod tests {
         assert_eq!(p.err, Color::Rgb(232, 112, 112));
         assert_eq!(p.online, Color::Rgb(72, 199, 116));
         assert_eq!(p.ink, Color::Black);
+        assert_eq!(p.rule, Color::Rgb(189, 147, 249));
     }
 
     #[test]
@@ -326,6 +336,7 @@ mod tests {
         assert_eq!(p.peer, Color::Cyan);
         assert_eq!(p.err, Color::Red);
         assert_eq!(p.online, Color::LightGreen);
+        assert_eq!(p.rule, Color::LightMagenta);
         assert_ne!(p.you, p.online);
     }
 

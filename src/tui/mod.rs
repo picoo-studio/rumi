@@ -1,6 +1,7 @@
 //! 会话事件循环：键盘、网络、任务完成都是 Note。主循环不 sync 等 Copilot。
 //! Job：ask 入队，同时一个 inflight。断线把任务标成待重新指派，重连后重新 Say，等新 Job 再跑。
 //! 不要对旧 job_id 发 Prog。完成回推：Prog 发回 hub，由房间汇合。/stop 才清队列。
+//! 画面在同目录的部位文件里。这里不要加绘制。
 
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, Stdout, Write};
@@ -8,31 +9,38 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use ratatui::Terminal;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::cli::ensure_hub;
 use crate::copilot::{self, Ev, Opts};
 use crate::intent::{self, Act};
-use crate::protocol::{hhmm, valid_name, ClientMsg, Hist, Phase, Scope, ServerMsg, RUMI, STOPPED};
+use crate::protocol::{valid_name, ClientMsg, Hist, Phase, Scope, ServerMsg, RUMI, STOPPED};
 use crate::theme::{self, Palette};
 use crate::wire::{read_msg, write_msg};
 
-const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const PROMPT: &str = "❯ ";
+mod composer;
+mod frame;
+mod login;
+mod paint;
+mod status;
+mod suggest;
+mod transcript;
+
+use frame::draw;
+
+const WHEEL: usize = 3;
 const RECONNECT_MAX: u32 = 6;
 
 pub struct ClientOpts {
@@ -150,6 +158,22 @@ struct UiState {
     pub want_update: bool,
     pub want_reconnect: bool,
     pub palette: Palette,
+    ask_marks: Vec<AskHit>,
+    name_marks: Vec<NameHit>,
+}
+
+pub(super) struct AskHit {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub text: String,
+}
+
+pub(super) struct NameHit {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub name: String,
 }
 
 pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
@@ -198,6 +222,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         want_update: false,
         want_reconnect: false,
         palette: theme::load(),
+        ask_marks: Vec::new(),
+        name_marks: Vec::new(),
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
     let mut recon_fails: u32 = 0;
@@ -318,7 +344,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             &mut queue,
                             net_tx.as_ref(),
                             &tx,
-                            CopilotLoc { bin: &bin, cwd: &cwd },
+                            CopilotLoc {
+                                bin: &bin,
+                                cwd: &cwd,
+                            },
                             &mut job_gen,
                             &ui.name,
                         );
@@ -331,7 +360,14 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     Err(e) => {
                         if ui.screen == Screen::Room {
                             let why = format!("重连失败: {e}");
-                            schedule_reconnect(&mut ui, &mut recon_fails, &recon_gen, &tx, &opts, &why);
+                            schedule_reconnect(
+                                &mut ui,
+                                &mut recon_fails,
+                                &recon_gen,
+                                &tx,
+                                &opts,
+                                &why,
+                            );
                         } else {
                             ui.screen = Screen::Login;
                             ui.toast = e;
@@ -445,7 +481,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         &mut queue,
                         net_tx.as_ref(),
                         &tx,
-                        CopilotLoc { bin: &bin, cwd: &cwd },
+                        CopilotLoc {
+                            bin: &bin,
+                            cwd: &cwd,
+                        },
                         &mut job_gen,
                         &ui.name,
                     );
@@ -494,6 +533,15 @@ fn handle_key(
                 Screen::Login => login_key(ui, key, notes, opts),
                 Screen::Room => room_key(ui, key, &mut hist.items, &mut hist.pos, net_tx, inflight),
             }
+        }
+        Event::Mouse(mouse) => {
+            if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                if !hand_error(ui, net_tx, mouse.column, mouse.row) {
+                    click_name(ui, mouse.column, mouse.row);
+                }
+            }
+            wheel(ui, mouse.kind);
+            false
         }
         Event::Resize(_, _) => false,
         _ => false,
@@ -740,9 +788,7 @@ fn handle_cmd(
                     });
                 }
             }
-            "help" => {
-                ui.toast = "/stop 停下  /reconnect 重连  /update 编译重启".into()
-            }
+            "help" => ui.toast = "/stop 停下  /reconnect 重连  /update 编译重启".into(),
             _ => ui.toast = format!("未知命令 /{cmd}"),
         }
         return false;
@@ -895,6 +941,81 @@ fn send_current(ui: &UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, text: &s
         },
     };
     let _ = tx.try_send(msg);
+}
+
+fn hand_error(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, col: u16, row: u16) -> bool {
+    if ui.screen != Screen::Room {
+        return false;
+    }
+    let Some(text) = ui
+        .ask_marks
+        .iter()
+        .find(|m| row == m.y && col >= m.x && col < m.x.saturating_add(m.w))
+        .map(|m| m.text.clone())
+    else {
+        return false;
+    };
+    if net_tx.is_none() {
+        ui.toast = "还没连上".into();
+        return true;
+    }
+    send_ask(net_tx, &text, Some(RUMI));
+    ui.toast = "已丢给 rumi".into();
+    ui.follow = true;
+    ui.scroll = 0;
+    true
+}
+
+fn click_name(ui: &mut UiState, col: u16, row: u16) {
+    if ui.screen != Screen::Room {
+        return;
+    }
+    let Some(name) = ui
+        .name_marks
+        .iter()
+        .find(|m| row == m.y && col >= m.x && col < m.x.saturating_add(m.w))
+        .map(|m| m.name.clone())
+    else {
+        return;
+    };
+    insert_mention(ui, &name);
+}
+
+fn insert_mention(ui: &mut UiState, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    if let Some(Slot::At { start, end, .. }) = slot(&ui.input, ui.cursor) {
+        apply_hit(
+            ui,
+            &Hit {
+                show: format!("@{name}"),
+                hint: "",
+                replace: format!("@{name} "),
+                start,
+                end,
+            },
+        );
+        return;
+    }
+    let chars: Vec<char> = ui.input.chars().collect();
+    let cursor = ui.cursor.min(chars.len());
+    let lead = cursor > 0 && !chars[cursor - 1].is_whitespace();
+    let tail = cursor == chars.len() || !chars[cursor].is_whitespace();
+    let mut piece = String::new();
+    if lead {
+        piece.push(' ');
+    }
+    piece.push('@');
+    piece.push_str(name);
+    if tail {
+        piece.push(' ');
+    }
+    let at = byte_at(&ui.input, cursor);
+    ui.input.insert_str(at, &piece);
+    ui.cursor = cursor + piece.chars().count();
+    ui.comp_key.clear();
+    ui.comp_i = 0;
 }
 
 fn send_ask(net_tx: Option<&mpsc::Sender<ClientMsg>>, text: &str, runner: Option<&str>) {
@@ -1306,28 +1427,56 @@ fn pump_job(
     name: &str,
 ) -> Pump {
     if inflight.is_some() || net.is_none() {
-        return Pump { reissued: false, failed: None };
+        return Pump {
+            reissued: false,
+            failed: None,
+        };
     }
     if let Some(job) = queue.pop_front_if(|job| job.reissue) {
         let msg = match reissue_msg(&job, name) {
             Ok(msg) => msg,
-            Err(why) => return Pump { reissued: false, failed: Some(why) },
+            Err(why) => {
+                return Pump {
+                    reissued: false,
+                    failed: Some(why),
+                }
+            }
         };
         // 只发 Say/Dm。等 ServerMsg::Job 再 start_job。不要对旧 id Prog。
         if net.unwrap().try_send(msg).is_err() {
             queue.push_front(job);
-            return Pump { reissued: false, failed: Some("发不出去".into()) };
+            return Pump {
+                reissued: false,
+                failed: Some("发不出去".into()),
+            };
         }
-        return Pump { reissued: true, failed: None };
+        return Pump {
+            reissued: true,
+            failed: None,
+        };
     }
     let Some(job) = next_retry(inflight, queue, true) else {
-        return Pump { reissued: false, failed: None };
+        return Pump {
+            reissued: false,
+            failed: None,
+        };
     };
     let net = net.cloned().expect("online");
     *job_gen = job_gen.wrapping_add(1);
     let gen = *job_gen;
-    *inflight = Some(start_job(job, net, notes.clone(), loc.bin, loc.cwd, true, gen));
-    Pump { reissued: false, failed: None }
+    *inflight = Some(start_job(
+        job,
+        net,
+        notes.clone(),
+        loc.bin,
+        loc.cwd,
+        true,
+        gen,
+    ));
+    Pump {
+        reissued: false,
+        failed: None,
+    }
 }
 
 fn start_job(
@@ -1818,125 +1967,6 @@ fn visible(b: &Bubble, ui: &UiState) -> bool {
     }
 }
 
-fn draw(frame: &mut Frame, ui: &mut UiState) {
-    if ui.screen == Screen::Login {
-        draw_login(frame, ui);
-        return;
-    }
-    sync_comp(ui);
-    let area = frame.area();
-    let foot = footer(ui, area.width);
-    let foot_h = (foot.len() as u16).clamp(1, area.height.max(1));
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(foot_h)])
-        .split(area);
-    ui.view_h = chunks[0].height;
-    let lines = transcript(ui, chunks[0].width);
-    let height = chunks[0].height as usize;
-    let max_off = lines.len().saturating_sub(height);
-    if ui.follow {
-        ui.scroll = 0;
-    }
-    ui.scroll = ui.scroll.min(max_off);
-    let start = lines.len().saturating_sub(height + ui.scroll);
-    let window: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
-    frame.render_widget(Paragraph::new(window), chunks[0]);
-    frame.render_widget(Paragraph::new(foot), chunks[1]);
-}
-
-fn draw_login(frame: &mut Frame, ui: &UiState) {
-    let area = frame.area();
-    let cols = area.width as usize;
-    let shown = if ui.pick == LoginPick::Host {
-        ui.host_name.as_str()
-    } else {
-        ui.login.as_str()
-    };
-    let at = if ui.pick == LoginPick::Host {
-        shown.chars().count()
-    } else {
-        ui.login_cursor
-    };
-    let mut input = vec![Span::styled("❯ ", Style::default().fg(ui.palette.accent))];
-    input.extend(cursor_spans(
-        &ui.palette,
-        shown,
-        at,
-        cols.saturating_sub(4).max(8),
-    ));
-    let input_w: usize = input
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-        .sum();
-    let input_pad = cols.saturating_sub(input_w) / 2;
-    let hint = if ui.busy {
-        "连接中"
-    } else {
-        "↑↓ 选择    enter 进入"
-    };
-    let mut lines = vec![
-        align_center(
-            vec![Span::styled(
-                "rumi",
-                Style::default().fg(ui.palette.accent).add_modifier(Modifier::BOLD),
-            )],
-            cols,
-        ),
-        Line::from(""),
-        align_center(input, cols),
-        Line::from(""),
-        align_at(
-            login_choice(
-                &ui.palette,
-                ui.pick == LoginPick::Host,
-                &format!("本机  {}", ui.host_name),
-            ),
-            input_pad,
-        ),
-        align_at(
-            login_choice(&ui.palette, ui.pick == LoginPick::Custom, "自己取名"),
-            input_pad,
-        ),
-        Line::from(""),
-        align_center(vec![Span::styled(hint, Style::default().fg(ui.palette.dim))], cols),
-    ];
-    if !ui.toast.is_empty() {
-        lines.push(align_center(
-            vec![Span::styled(
-                fit(&ui.toast, cols.saturating_sub(2)),
-                Style::default().fg(ui.palette.err),
-            )],
-            cols,
-        ));
-    }
-    let h = lines.len() as u16;
-    let y = area.y
-        + (area.height / 2)
-            .saturating_sub(2)
-            .min(area.height.saturating_sub(h));
-    let rect = Rect {
-        x: area.x,
-        y,
-        width: area.width,
-        height: h.min(area.height.saturating_sub(y - area.y)),
-    };
-    frame.render_widget(Paragraph::new(lines), rect);
-}
-
-fn login_choice(palette: &Palette, on: bool, label: &str) -> Vec<Span<'static>> {
-    vec![
-        Span::styled(
-            if on { "● " } else { "○ " },
-            Style::default().fg(if on { palette.online } else { palette.dim }),
-        ),
-        Span::styled(
-            label.to_string(),
-            Style::default().fg(if on { palette.accent } else { palette.dim }),
-        ),
-    ]
-}
-
 fn machine_name() -> String {
     let raw = cmd_trim("scutil", &["--get", "ComputerName"])
         .or_else(|| cmd_trim("hostname", &["-s"]))
@@ -1995,575 +2025,6 @@ fn save_name(name: &str) {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = std::fs::write(path, name);
-}
-
-fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
-    let cols = width as usize;
-    let rule = Line::from(Span::styled("─".repeat(cols), Style::default().fg(ui.palette.dim)));
-    let mut lines = vec![online_status(ui, cols)];
-    lines.extend(comp_lines(ui, width));
-    lines.push(rule.clone());
-    lines.extend(input_lines(ui, cols));
-    lines.push(rule);
-    lines.push(hint_row(ui, cols));
-    lines
-}
-
-const INPUT_MAX_ROWS: usize = 6;
-
-fn input_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
-    let prompt_w = UnicodeWidthStr::width(PROMPT).max(1);
-    let room = cols.saturating_sub(prompt_w).max(1);
-    let cursor_style = Style::default().bg(ui.palette.accent).fg(ui.palette.ink);
-    if ui.input.is_empty() {
-        return vec![Line::from(vec![
-            Span::styled(PROMPT, Style::default().fg(ui.palette.accent)),
-            Span::styled(" ", cursor_style),
-            Span::styled("说点什么", Style::default().fg(ui.palette.dim)),
-        ])];
-    }
-    let chars: Vec<char> = ui.input.chars().collect();
-    let cursor = ui.cursor.min(chars.len());
-    let ghost = if cursor == chars.len() {
-        ghost_suffix(ui).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let mut rows: Vec<Vec<Span<'static>>> = vec![Vec::new()];
-    let mut used = 0usize;
-    let mut cursor_row = 0usize;
-    let push_break = |rows: &mut Vec<Vec<Span<'static>>>, used: &mut usize| {
-        if !rows.last().is_some_and(|r| r.is_empty()) {
-            rows.push(Vec::new());
-        }
-        *used = 0;
-    };
-    for (i, ch) in chars.iter().enumerate() {
-        if *ch == '\n' {
-            if i == cursor {
-                cursor_row = rows.len() - 1;
-                rows.last_mut()
-                    .unwrap()
-                    .push(Span::styled(" ", cursor_style));
-            }
-            push_break(&mut rows, &mut used);
-            if i == cursor {
-                cursor_row = rows.len() - 1;
-            }
-            continue;
-        }
-        let w = UnicodeWidthChar::width(*ch).unwrap_or(0).max(1);
-        if used + w > room && used > 0 {
-            push_break(&mut rows, &mut used);
-        }
-        if i == cursor {
-            cursor_row = rows.len() - 1;
-        }
-        let style = if i == cursor {
-            cursor_style
-        } else {
-            Style::default()
-        };
-        rows.last_mut()
-            .unwrap()
-            .push(Span::styled(ch.to_string(), style));
-        used += w;
-    }
-    if cursor == chars.len() {
-        if used + 1 > room && used > 0 {
-            push_break(&mut rows, &mut used);
-        }
-        cursor_row = rows.len() - 1;
-        rows.last_mut()
-            .unwrap()
-            .push(Span::styled(" ", cursor_style));
-        used += 1;
-        for ch in ghost.chars() {
-            let w = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
-            if used + w > room && used > 0 {
-                push_break(&mut rows, &mut used);
-            }
-            rows.last_mut()
-                .unwrap()
-                .push(Span::styled(ch.to_string(), Style::default().fg(ui.palette.dim)));
-            used += w;
-        }
-    }
-    if rows.is_empty() {
-        rows.push(Vec::new());
-    }
-    let total = rows.len();
-    let show = INPUT_MAX_ROWS.min(total);
-    let start = if total <= show {
-        0
-    } else {
-        cursor_row
-            .saturating_sub(show - 1)
-            .min(total.saturating_sub(show))
-    };
-    rows.into_iter()
-        .enumerate()
-        .skip(start)
-        .take(show)
-        .map(|(i, row)| {
-            let mut spans = Vec::new();
-            if i == 0 {
-                spans.push(Span::styled(PROMPT, Style::default().fg(ui.palette.accent)));
-            } else if i == start && start > 0 {
-                let mark = "↑";
-                let gap = prompt_w.saturating_sub(UnicodeWidthStr::width(mark));
-                spans.push(Span::styled(
-                    format!("{mark}{}", " ".repeat(gap)),
-                    Style::default().fg(ui.palette.dim),
-                ));
-            } else {
-                spans.push(Span::raw(" ".repeat(prompt_w)));
-            }
-            spans.extend(row);
-            Line::from(spans)
-        })
-        .collect()
-}
-
-fn online_status(ui: &UiState, cols: usize) -> Line<'static> {
-    align_right(
-        vec![
-            Span::styled("● ", Style::default().fg(ui.palette.online)),
-            Span::styled(online_label(ui), Style::default().fg(ui.palette.dim)),
-        ],
-        cols,
-    )
-}
-
-fn hint_row(ui: &UiState, cols: usize) -> Line<'static> {
-    if !ui.toast.is_empty() {
-        return Line::from(Span::styled(
-            format!(" {}", fit(&ui.toast, cols.saturating_sub(1))),
-            Style::default().fg(ui.palette.gold),
-        ));
-    }
-    let parts: &[(&str, &str)] = if !hits(ui).is_empty() {
-        &[("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]
-    } else {
-        &[("/", "命令")]
-    };
-    let mut spans = vec![Span::raw(" ")];
-    let mut used = 1usize;
-    let mut need_dot = false;
-    if ui.queued > 0 {
-        let q = format!("排队 {}", ui.queued);
-        let w = UnicodeWidthStr::width(q.as_str());
-        if used + w + 3 < cols {
-            spans.push(Span::styled(q, Style::default().fg(ui.palette.gold)));
-            used += w;
-            need_dot = true;
-        }
-    }
-    for (key, desc) in parts {
-        let piece = UnicodeWidthStr::width(*key) + 1 + UnicodeWidthStr::width(*desc);
-        let dot = if need_dot { 3 } else { 0 };
-        if used + dot + piece > cols {
-            break;
-        }
-        if need_dot {
-            spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
-        }
-        spans.push(Span::styled(
-            (*key).to_string(),
-            Style::default().fg(ui.palette.accent),
-        ));
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled((*desc).to_string(), Style::default().fg(ui.palette.dim)));
-        used += dot + piece;
-        need_dot = true;
-    }
-    Line::from(spans)
-}
-
-fn ghost_suffix(ui: &UiState) -> Option<String> {
-    let hit = selected(ui)?;
-    if ui.cursor != hit.end {
-        return None;
-    }
-    let typed: Vec<char> = ui
-        .input
-        .chars()
-        .skip(hit.start)
-        .take(hit.end - hit.start)
-        .collect();
-    let repl: Vec<char> = hit.replace.chars().collect();
-    if !repl.starts_with(&typed) {
-        return None;
-    }
-    let rest: String = repl[typed.len()..].iter().collect();
-    let rest = rest.trim_end();
-    if rest.is_empty() {
-        None
-    } else {
-        Some(rest.to_string())
-    }
-}
-
-fn transcript(ui: &UiState, width: u16) -> Vec<Line<'static>> {
-    let cols = width as usize;
-    let cap = bubble_cap(cols);
-    let mut lines = Vec::new();
-    for b in ui.bubbles.iter().filter(|b| visible(b, ui)) {
-        let mine = b.kind == Kind::Human && b.from == ui.name;
-        push_bubble(&mut lines, ui, b, cols, cap, mine);
-    }
-    if lines.is_empty() {
-        let empty = match &ui.view {
-            View::Room => "  还没有话。回车发送，@名字 问对方。",
-            View::Dm(_) => "  还没有私信。",
-        };
-        lines.push(Line::from(Span::styled(empty, Style::default().fg(ui.palette.dim))));
-    }
-    lines
-}
-
-fn bubble_cap(cols: usize) -> usize {
-    let max = cols.max(1);
-    (cols * 2 / 3).clamp(1, max)
-}
-
-fn push_bubble(
-    lines: &mut Vec<Line<'static>>,
-    ui: &UiState,
-    b: &Bubble,
-    cols: usize,
-    cap: usize,
-    mine: bool,
-) {
-    let color = speaker_color(&ui.palette, &b.from, b.kind, &ui.name);
-    let own = b.from == ui.name;
-    let name = if b.from == RUMI {
-        RUMI.to_string()
-    } else if b.kind == Kind::Copilot && own {
-        "copilot".into()
-    } else if b.kind == Kind::Copilot {
-        format!("{} · copilot", b.from)
-    } else if own {
-        String::new()
-    } else {
-        b.from.clone()
-    };
-    let mark = if b.kind == Kind::Copilot {
-        "✶"
-    } else if mine {
-        ""
-    } else {
-        "○"
-    };
-    let mut meta = Vec::new();
-    if !mark.is_empty() {
-        meta.push(Span::styled(format!("{mark} "), Style::default().fg(color)));
-    }
-    if !name.is_empty() {
-        meta.push(Span::styled(
-            fit(&name, cap.saturating_sub(8).max(1)),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ));
-    }
-    let ts = hhmm(b.ts);
-    let ts = if meta.is_empty() {
-        ts
-    } else {
-        format!("  {ts}")
-    };
-    meta.push(Span::styled(ts, Style::default().fg(ui.palette.dim)));
-    let live = b.phase == Phase::Thinking || (b.text.is_empty() && b.phase == Phase::Streaming);
-    let body = if live {
-        working_line(ui, &b.status)
-    } else {
-        b.text.clone()
-    };
-    let style = if live {
-        Style::default().fg(ui.palette.mist)
-    } else if b.phase == Phase::Error {
-        Style::default().fg(ui.palette.err)
-    } else {
-        Style::default()
-    };
-    let wrap_w = cap.saturating_sub(2).max(1);
-    let mut rows = paint_body(ui, &body, style, wrap_w);
-    if b.phase == Phase::Streaming && !b.text.is_empty() {
-        if let Some(last) = rows.last_mut() {
-            last.push(Span::styled("▍", style));
-        }
-    }
-    let meta_w = span_width(&meta);
-    let body_w = rows.iter().map(|r| span_width(r)).max().unwrap_or(0);
-    if mine {
-        let block = 2 + meta_w.max(body_w);
-        let gap = block.saturating_sub(1 + meta_w);
-        let mut head = vec![Span::styled("┌", Style::default().fg(ui.palette.self_corner))];
-        if gap > 0 {
-            head.push(Span::raw(" ".repeat(gap)));
-        }
-        head.extend(meta);
-        push_side(lines, head, cols, true);
-        for row in rows {
-            let mut spans = vec![Span::raw("  ")];
-            spans.extend(row);
-            pad_spans(&mut spans, block);
-            push_side(lines, spans, cols, true);
-        }
-    } else {
-        let right = meta_w.max(2 + body_w + 1);
-        push_side(lines, meta, cols, false);
-        let last = rows.len().saturating_sub(1);
-        for (i, row) in rows.into_iter().enumerate() {
-            let mut spans = vec![Span::raw("  ")];
-            spans.extend(row);
-            if i == last {
-                pad_spans(&mut spans, right);
-                spans.push(Span::styled("┘", Style::default().fg(color)));
-            }
-            push_side(lines, spans, cols, false);
-        }
-    }
-    lines.push(Line::from(""));
-}
-
-fn speaker_color(palette: &Palette, name: &str, kind: Kind, me: &str) -> Color {
-    if kind == Kind::Copilot || name == "copilot" {
-        palette.accent
-    } else if !me.is_empty() && name == me {
-        palette.you
-    } else {
-        palette.peer
-    }
-}
-
-fn paint_body(ui: &UiState, text: &str, base: Style, width: usize) -> Vec<Vec<Span<'static>>> {
-    let mut rows = Vec::new();
-    for para in text.split('\n') {
-        if para.is_empty() {
-            rows.push(vec![Span::styled(String::new(), base)]);
-            continue;
-        }
-        rows.extend(wrap_spans(paint_mentions(ui, para, base), width));
-    }
-    if rows.is_empty() {
-        rows.push(vec![Span::styled(String::new(), base)]);
-    }
-    rows
-}
-
-fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let mut i = 0;
-    let mut plain = 0;
-    while i < text.len() {
-        if text.as_bytes()[i] == b'@' && lead_boundary(text, i) {
-            if let Some((end, color)) = mention_at(ui, text, i) {
-                if plain < i {
-                    spans.push(Span::styled(text[plain..i].to_string(), base));
-                }
-                spans.push(Span::styled(
-                    text[i..end].to_string(),
-                    Style::default().fg(color),
-                ));
-                i = end;
-                plain = end;
-                continue;
-            }
-        }
-        i += text[i..].chars().next().unwrap().len_utf8();
-    }
-    if plain < text.len() {
-        spans.push(Span::styled(text[plain..].to_string(), base));
-    }
-    if spans.is_empty() {
-        spans.push(Span::styled(String::new(), base));
-    }
-    spans
-}
-
-fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
-    let after = &text[at + 1..];
-    if after.is_empty() {
-        return None;
-    }
-    let mut names = Vec::with_capacity(ui.peers.len() + 3);
-    names.push("copilot".to_string());
-    names.push(RUMI.to_string());
-    if !ui.name.is_empty() {
-        names.push(ui.name.clone());
-    }
-    names.extend(ui.peers.iter().cloned());
-    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
-    names.dedup();
-    if let Some(name) = names.iter().find(|n| {
-        !n.is_empty() && after.starts_with(n.as_str()) && trail_boundary(text, at + 1 + n.len())
-    }) {
-        return Some((
-            at + 1 + name.len(),
-            speaker_color(&ui.palette, name, Kind::Human, &ui.name),
-        ));
-    }
-    if !token_start(text, at) {
-        return None;
-    }
-    let raw = after.split(char::is_whitespace).next().unwrap_or("");
-    let token = raw.trim_end_matches(|c: char| "，。！？、,.!?:：;；".contains(c));
-    if token.is_empty() || token.contains('/') || token.contains('@') {
-        return None;
-    }
-    if token != RUMI && token != "copilot" && !valid_name(token) {
-        return None;
-    }
-    Some((
-        at + 1 + token.len(),
-        speaker_color(&ui.palette, token, Kind::Human, &ui.name),
-    ))
-}
-
-fn wrap_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
-    if width == 0 {
-        return vec![spans];
-    }
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut buf = String::new();
-    let mut buf_style = Style::default();
-    let mut used = 0usize;
-    for span in spans {
-        for ch in span.content.chars() {
-            let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
-            if used + cw > width && used > 0 {
-                flush_span(&mut row, &mut buf, buf_style);
-                rows.push(std::mem::take(&mut row));
-                used = 0;
-            }
-            if !buf.is_empty() && span.style != buf_style {
-                flush_span(&mut row, &mut buf, buf_style);
-            }
-            buf_style = span.style;
-            buf.push(ch);
-            used += cw;
-        }
-    }
-    flush_span(&mut row, &mut buf, buf_style);
-    if row.is_empty() && rows.is_empty() {
-        row.push(Span::raw(String::new()));
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    rows
-}
-
-fn flush_span(row: &mut Vec<Span<'static>>, buf: &mut String, style: Style) {
-    if !buf.is_empty() {
-        row.push(Span::styled(std::mem::take(buf), style));
-    }
-}
-
-fn span_width(spans: &[Span]) -> usize {
-    spans
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-        .sum()
-}
-
-fn pad_spans(spans: &mut Vec<Span<'static>>, width: usize) {
-    let gap = width.saturating_sub(span_width(spans));
-    if gap > 0 {
-        spans.push(Span::raw(" ".repeat(gap)));
-    }
-}
-
-fn working_line(ui: &UiState, status: &str) -> String {
-    let text = status.trim();
-    let text = if text.is_empty() {
-        "正在思考中"
-    } else {
-        text
-    };
-    format!("{} {text}", SPIN[ui.spin % SPIN.len()])
-}
-
-fn push_side(lines: &mut Vec<Line<'static>>, spans: Vec<Span<'static>>, cols: usize, right: bool) {
-    if right {
-        lines.push(align_right(spans, cols));
-    } else {
-        lines.push(Line::from(spans));
-    }
-}
-
-fn align_at(spans: Vec<Span<'static>>, pad: usize) -> Line<'static> {
-    let mut out = Vec::with_capacity(spans.len() + 1);
-    if pad > 0 {
-        out.push(Span::raw(" ".repeat(pad)));
-    }
-    out.extend(spans);
-    Line::from(out)
-}
-
-fn align_center(spans: Vec<Span<'static>>, cols: usize) -> Line<'static> {
-    let w: usize = spans
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-        .sum();
-    let pad = cols.saturating_sub(w) / 2;
-    let mut out = Vec::with_capacity(spans.len() + 1);
-    if pad > 0 {
-        out.push(Span::raw(" ".repeat(pad)));
-    }
-    out.extend(spans);
-    Line::from(out)
-}
-
-fn align_right(spans: Vec<Span<'static>>, cols: usize) -> Line<'static> {
-    let w: usize = spans
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-        .sum();
-    let pad = cols.saturating_sub(w);
-    let mut out = Vec::with_capacity(spans.len() + 1);
-    if pad > 0 {
-        out.push(Span::raw(" ".repeat(pad)));
-    }
-    out.extend(spans);
-    Line::from(out)
-}
-
-fn cursor_spans(palette: &Palette, text: &str, cursor: usize, max: usize) -> Vec<Span<'static>> {
-    let chars: Vec<char> = text.chars().collect();
-    let cursor = cursor.min(chars.len());
-    let (start, end) = window(&chars, cursor, max.max(1));
-    let mark = Style::default().bg(palette.accent).fg(palette.ink);
-    let mut spans = Vec::new();
-    if start > 0 {
-        spans.push(Span::styled("‹", Style::default().fg(palette.dim)));
-    }
-    for (i, ch) in chars.iter().enumerate().take(end).skip(start) {
-        if i == cursor {
-            spans.push(Span::styled(ch.to_string(), mark));
-        } else {
-            spans.push(Span::raw(ch.to_string()));
-        }
-    }
-    if cursor == chars.len() {
-        spans.push(Span::styled(" ", mark));
-    }
-    if end < chars.len() {
-        spans.push(Span::styled("›", Style::default().fg(palette.dim)));
-    }
-    spans
-}
-
-fn window(chars: &[char], cursor: usize, max: usize) -> (usize, usize) {
-    if chars.len() <= max {
-        return (0, chars.len());
-    }
-    let half = max / 2;
-    let start = cursor
-        .saturating_sub(half)
-        .min(chars.len().saturating_sub(max));
-    (start, (start + max).min(chars.len()))
 }
 
 struct Hit {
@@ -2762,117 +2223,6 @@ fn sync_comp(ui: &mut UiState) {
     }
 }
 
-fn comp_lines(ui: &UiState, width: u16) -> Vec<Line<'static>> {
-    let found = hits(ui);
-    if found.is_empty() {
-        return Vec::new();
-    }
-    let cols = width as usize;
-    let indent = UnicodeWidthStr::width(PROMPT).min(cols);
-    let room = cols.saturating_sub(indent).max(1);
-    let show = 5.min(found.len());
-    let start = ui
-        .comp_i
-        .saturating_sub(show - 1)
-        .min(found.len().saturating_sub(show));
-    let at = found.iter().all(|h| h.show.starts_with('@'));
-    let query = match slot(&ui.input, ui.cursor) {
-        Some(Slot::At { typed, .. }) if at => typed,
-        _ => String::new(),
-    };
-    let label_w = found
-        .iter()
-        .map(|h| UnicodeWidthStr::width(h.show.as_str()))
-        .max()
-        .unwrap_or(0);
-    found
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(show)
-        .map(|(i, h)| {
-            let on = i == ui.comp_i;
-            let color = if on { ui.palette.accent } else { ui.palette.dim };
-            let mut spans = Vec::new();
-            if indent > 0 {
-                spans.push(Span::raw(" ".repeat(indent)));
-            }
-            if at {
-                spans.extend(mention_spans(
-                    h.show.trim_start_matches('@'),
-                    &query,
-                    color,
-                    room,
-                ));
-            } else {
-                spans.push(Span::styled(
-                    fit(&aligned_hit(h, label_w), room),
-                    Style::default().fg(color),
-                ));
-            }
-            Line::from(spans)
-        })
-        .collect()
-}
-
-fn aligned_hit(h: &Hit, label_w: usize) -> String {
-    if h.hint.is_empty() {
-        return h.show.clone();
-    }
-    let gap = label_w.saturating_sub(UnicodeWidthStr::width(h.show.as_str())) + 2;
-    format!("{}{}{}", h.show, " ".repeat(gap), h.hint)
-}
-
-fn mention_spans(name: &str, query: &str, color: Color, room: usize) -> Vec<Span<'static>> {
-    let style = Style::default().fg(color);
-    let mut spans = vec![Span::styled("@", style)];
-    let q = query.trim_start_matches('@');
-    if !q.is_empty() {
-        let lower = name.to_lowercase();
-        let ql = q.to_lowercase();
-        if let Some(at) = lower.find(&ql) {
-            let end = at + ql.len();
-            if name.is_char_boundary(at) && name.is_char_boundary(end) {
-                if at > 0 {
-                    spans.push(Span::styled(name[..at].to_string(), style));
-                }
-                spans.push(Span::styled(
-                    name[at..end].to_string(),
-                    style.add_modifier(Modifier::REVERSED),
-                ));
-                if end < name.len() {
-                    spans.push(Span::styled(name[end..].to_string(), style));
-                }
-                return clip_spans(spans, room);
-            }
-        }
-    }
-    spans.push(Span::styled(name.to_string(), style));
-    clip_spans(spans, room)
-}
-
-fn clip_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
-    if max == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut used = 0usize;
-    for span in spans {
-        let w = UnicodeWidthStr::width(span.content.as_ref());
-        if used + w <= max {
-            used += w;
-            out.push(span);
-            continue;
-        }
-        let room = max.saturating_sub(used);
-        if room > 0 {
-            out.push(Span::styled(fit(&span.content, room), span.style));
-        }
-        break;
-    }
-    out
-}
-
 fn slot(input: &str, cursor: usize) -> Option<Slot> {
     let chars: Vec<char> = input.chars().collect();
     let cursor = cursor.min(chars.len());
@@ -2976,24 +2326,6 @@ fn is_name_cmd(word: &str) -> bool {
     matches!(word, "/msg" | "/open" | "/grant" | "/revoke" | "/name")
 }
 
-fn fit(s: &str, max: usize) -> String {
-    if UnicodeWidthStr::width(s) <= max {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    let mut w = 0usize;
-    for ch in s.chars() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
-        if w + cw > max.saturating_sub(1) {
-            break;
-        }
-        out.push(ch);
-        w += cw;
-    }
-    out.push('…');
-    out
-}
-
 fn insert_at(s: &mut String, cursor: &mut usize, ch: char) {
     let at = byte_at(s, *cursor);
     s.insert(at, ch);
@@ -3066,6 +2398,17 @@ fn recall(ui: &mut UiState, history: &[String], pos: &mut Option<usize>, up: boo
     ui.cursor = ui.input.chars().count();
 }
 
+fn wheel(ui: &mut UiState, kind: MouseEventKind) {
+    if ui.screen != Screen::Room {
+        return;
+    }
+    match kind {
+        MouseEventKind::ScrollUp => scroll_by(ui, WHEEL, true),
+        MouseEventKind::ScrollDown => scroll_by(ui, WHEEL, false),
+        _ => {}
+    }
+}
+
 fn scroll_by(ui: &mut UiState, n: usize, up: bool) {
     if up {
         ui.follow = false;
@@ -3083,6 +2426,16 @@ fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHandle<()> {
         match crossterm::event::poll(Duration::from_millis(200)) {
             Ok(true) => {
                 if let Ok(ev) = crossterm::event::read() {
+                    if let Event::Mouse(mouse) = &ev {
+                        let scroll = matches!(
+                            mouse.kind,
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                        );
+                        let click = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+                        if !scroll && !click {
+                            continue;
+                        }
+                    }
                     if tx.send(Note::Key(ev)).is_err() {
                         break;
                     }
@@ -3106,7 +2459,14 @@ impl RawTerm {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide)?;
+        // 滚轮交给会话区，终端不要把进程序前的日志翻出来。
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            Clear(ClearType::Purge),
+            EnableMouseCapture,
+            crossterm::cursor::Hide
+        )?;
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
         Ok(Self { terminal })
     }
@@ -3122,6 +2482,7 @@ impl Drop for RawTerm {
         let _ = disable_raw_mode();
         let _ = execute!(
             self.terminal.backend_mut(),
+            DisableMouseCapture,
             LeaveAlternateScreen,
             crossterm::cursor::Show
         );
@@ -3134,7 +2495,9 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
     use tokio::sync::mpsc;
+    use unicode_width::UnicodeWidthStr;
 
     #[test]
     fn drop_keeps_the_io_reason() {
@@ -3293,7 +2656,10 @@ mod tests {
         assert_eq!(pump.failed.as_deref(), Some("不是你发起的，需要对方重试"));
         assert!(queue.is_empty());
         assert!(rx.try_recv().is_err());
-        assert_eq!(retry_fail("不是你发起的，需要对方重试"), "断线任务重试失败: 不是你发起的，需要对方重试");
+        assert_eq!(
+            retry_fail("不是你发起的，需要对方重试"),
+            "断线任务重试失败: 不是你发起的，需要对方重试"
+        );
     }
 
     #[test]
@@ -3363,7 +2729,7 @@ mod tests {
         assert!(ui.bubbles.iter().any(|b| b.text.starts_with("连接断了")));
     }
 
-    fn sample() -> UiState {
+    pub(super) fn sample() -> UiState {
         UiState {
             name: "alice".into(),
             peers: vec!["alice".into(), "bob".into()],
@@ -3416,6 +2782,8 @@ mod tests {
             want_update: false,
             want_reconnect: false,
             palette: Palette::vivid(),
+            ask_marks: Vec::new(),
+            name_marks: Vec::new(),
         }
     }
 
@@ -3434,7 +2802,7 @@ mod tests {
         room_key(ui, key, &mut hist, &mut pos, None, &mut inflight)
     }
 
-    fn frame_text(term: &Terminal<TestBackend>) -> String {
+    pub(super) fn frame_text(term: &Terminal<TestBackend>) -> String {
         let mut text = String::new();
         let buf = term.backend().buffer();
         for y in 0..buf.area.height {
@@ -3453,7 +2821,7 @@ mod tests {
         text
     }
 
-    fn cell_x(term: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
+    pub(super) fn cell_x(term: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
         let buf = term.backend().buffer();
         let chars: Vec<char> = needle.chars().collect();
         if chars.is_empty() {
@@ -3475,7 +2843,7 @@ mod tests {
         None
     }
 
-    fn cell_y(term: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
+    pub(super) fn cell_y(term: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
         let buf = term.backend().buffer();
         let chars: Vec<char> = needle.chars().collect();
         if chars.is_empty() {
@@ -3495,186 +2863,6 @@ mod tests {
             }
         }
         None
-    }
-
-    #[test]
-    fn room_frame_shows_thinking() {
-        let backend = TestBackend::new(72, 18);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let mut text = String::new();
-        let buf = term.backend().buffer();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                let cell = &buf[(x, y)];
-                if x > 0
-                    && cell.symbol() == " "
-                    && UnicodeWidthStr::width(buf[(x - 1, y)].symbol()) >= 2
-                {
-                    continue;
-                }
-                text.push_str(cell.symbol());
-            }
-            text.push('\n');
-        }
-        assert!(text.contains("正在思考中"), "{text}");
-        assert!(!text.contains("..."), "{text}");
-        assert!(!text.contains('…'), "{text}");
-        assert!(SPIN.iter().any(|s| text.contains(s)), "{text}");
-        assert!(text.contains("bob · copilot"), "{text}");
-        assert!(!text.contains("任务开"), "{text}");
-        assert!(cell_x(&term, "bob · copilot").unwrap() < 4, "{text}");
-        let icon = cell_x(&term, "●").unwrap();
-        let count = cell_x(&term, "2人").unwrap();
-        assert!(icon > 50, "online should sit right, got {icon}");
-        assert!(
-            count > icon && count - icon <= 2,
-            "icon {icon} count {count}"
-        );
-    }
-
-    #[test]
-    fn at_menu_sits_left_online_sits_right() {
-        let backend = TestBackend::new(72, 16);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.bubbles.clear();
-        ui.input = "@".into();
-        ui.cursor = 1;
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let text = frame_text(&term);
-        let menu = cell_x(&term, "@bob").unwrap();
-        let agent = cell_x(&term, "@copilot").unwrap();
-        let typed = cell_x(&term, "❯").unwrap();
-        let at = UnicodeWidthStr::width(PROMPT) as u16;
-        assert_eq!(typed, 0, "prompt {typed}\n{text}");
-        assert_eq!(menu, at, "mention @ should sit on the typed @\n{text}");
-        assert_eq!(agent, menu, "rows should share a column\n{text}");
-        assert!(
-            cell_y(&term, "●").unwrap() < cell_y(&term, "@bob").unwrap(),
-            "{text}"
-        );
-        assert!(
-            cell_y(&term, "@bob").unwrap() < cell_y(&term, "❯").unwrap(),
-            "{text}"
-        );
-        let icon = cell_x(&term, "●").unwrap();
-        assert!(icon > 50, "online {icon}");
-    }
-
-    #[test]
-    fn empty_stream_shows_step_not_ellipsis() {
-        let backend = TestBackend::new(72, 18);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        let b = &mut ui.bubbles[1];
-        b.phase = Phase::Streaming;
-        b.text.clear();
-        b.status = "正在读文件中".into();
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let text = frame_text(&term);
-        assert!(text.contains("正在读文件中"), "{text}");
-        assert!(!text.contains('…'), "{text}");
-        assert!(!text.contains("..."), "{text}");
-    }
-
-    #[test]
-    fn system_line_is_rumi_dialogue() {
-        let backend = TestBackend::new(72, 16);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.bubbles.insert(
-            0,
-            Bubble {
-                job_id: None,
-                scope: Scope::Room,
-                peer: None,
-                kind: Kind::Sys,
-                from: RUMI.into(),
-                text: "SYSMSG".into(),
-                status: String::new(),
-                phase: Phase::Done,
-                ts: 1_700_000_000_000,
-            },
-        );
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let name = cell_x(&term, "rumi").unwrap();
-        let x = cell_x(&term, "SYSMSG").unwrap();
-        assert!(name < 4, "name {name}");
-        assert!(x < 8, "body {x}");
-    }
-
-    #[test]
-    fn own_words_sit_right_input_stays_left() {
-        let backend = TestBackend::new(72, 16);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.bubbles.insert(
-            0,
-            Bubble {
-                job_id: None,
-                scope: Scope::Room,
-                peer: None,
-                kind: Kind::Human,
-                from: "alice".into(),
-                text: "MINE".into(),
-                status: String::new(),
-                phase: Phase::Done,
-                ts: 1_700_000_000_000,
-            },
-        );
-        ui.input = "hi".into();
-        ui.cursor = 2;
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let mine = cell_x(&term, "MINE").unwrap();
-        let theirs = cell_x(&term, "登").unwrap();
-        let typed = cell_x(&term, "hi").unwrap();
-        assert!(mine > 36, "mine {mine}");
-        assert!(theirs < 8, "theirs {theirs}");
-        assert!(typed < 8, "input {typed}");
-        assert_eq!(cell_x(&term, "❯"), Some(0));
-        assert!(cell_x(&term, "alice").is_none(), "own name still shown");
-    }
-
-    #[test]
-    fn own_copilot_hides_name_others_keep_it() {
-        let backend = TestBackend::new(72, 18);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.bubbles.push(Bubble {
-            job_id: Some("mine-bot".into()),
-            scope: Scope::Room,
-            peer: None,
-            kind: Kind::Copilot,
-            from: "alice".into(),
-            text: "OWNBOT".into(),
-            status: String::new(),
-            phase: Phase::Done,
-            ts: 1_700_000_000_000,
-        });
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        assert!(cell_x(&term, "alice").is_none());
-        assert!(cell_x(&term, "bob · copilot").is_some());
-        assert!(cell_x(&term, "✶").is_some());
-        assert!(cell_x(&term, "OWNBOT").is_some());
-    }
-
-    #[test]
-    fn login_centers_arrow_and_choice() {
-        let backend = TestBackend::new(72, 18);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.screen = Screen::Login;
-        ui.host_name = "mbp".into();
-        ui.pick = LoginPick::Host;
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let arrow = cell_x(&term, "❯").unwrap();
-        assert!(arrow > 24 && arrow < 40, "{arrow}");
-        assert_eq!(cell_x(&term, "●"), Some(arrow));
-        assert_eq!(cell_x(&term, "○"), Some(arrow));
-        assert!(cell_x(&term, "mbp").is_some());
-        assert!(cell_x(&term, "取").is_some());
     }
 
     #[test]
@@ -3719,37 +2907,6 @@ mod tests {
             .unwrap();
         assert!(note < spin);
         assert_eq!(ui.bubbles[spin].phase, Phase::Thinking);
-    }
-
-    #[test]
-    fn input_wraps_instead_of_clipping() {
-        let backend = TestBackend::new(22, 14);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.bubbles.clear();
-        ui.input = format!("{}多行", "A".repeat(20));
-        ui.cursor = ui.input.chars().count();
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let text = frame_text(&term);
-        assert!(text.contains("AAAAAAAAAAAAAAAAAAAA"), "{text}");
-        assert!(text.contains("多行"), "{text}");
-        assert!(!text.contains('‹'), "{text}");
-        let lines: Vec<&str> = text.lines().collect();
-        let top = lines.iter().position(|l| l.contains("AAAA")).unwrap();
-        let bot = lines.iter().position(|l| l.contains("多行")).unwrap();
-        assert!(bot > top, "top {top} bot {bot}\n{text}");
-    }
-
-    #[test]
-    fn empty_input_shows_placeholder() {
-        let backend = TestBackend::new(72, 12);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.bubbles.clear();
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        assert_eq!(cell_x(&term, "❯"), Some(0));
-        let ph = cell_x(&term, "说").unwrap();
-        assert!(ph < 6, "{ph}");
     }
 
     #[test]
@@ -3940,7 +3097,7 @@ mod tests {
         }
     }
 
-    fn cell_at(term: &Terminal<TestBackend>, needle: &str) -> Option<(u16, u16)> {
+    pub(super) fn cell_at(term: &Terminal<TestBackend>, needle: &str) -> Option<(u16, u16)> {
         let buf = term.backend().buffer();
         let chars: Vec<char> = needle.chars().collect();
         if chars.is_empty() {
@@ -3962,110 +3119,91 @@ mod tests {
         None
     }
 
-    fn fg_at(term: &Terminal<TestBackend>, x: u16, y: u16) -> Option<Color> {
+    pub(super) fn fg_at(term: &Terminal<TestBackend>, x: u16, y: u16) -> Option<Color> {
         term.backend().buffer()[(x, y)].style().fg
     }
 
-    fn first_glyph(term: &Terminal<TestBackend>, y: u16) -> Option<u16> {
+    pub(super) fn first_glyph(term: &Terminal<TestBackend>, y: u16) -> Option<u16> {
         let buf = term.backend().buffer();
         (0..buf.area.width).find(|&x| buf[(x, y)].symbol() != " ")
     }
 
     #[test]
-    fn corners_follow_speaker_and_mentions_take_name_color() {
-        let backend = TestBackend::new(72, 18);
-        let mut term = Terminal::new(backend).unwrap();
+    fn click_name_fills_mention_and_keeps_the_cursor_after_it() {
         let mut ui = sample();
-        ui.bubbles = vec![
-            Bubble {
-                job_id: None,
-                scope: Scope::Room,
-                peer: None,
-                kind: Kind::Human,
-                from: "alice".into(),
-                text: "MINE".into(),
-                status: String::new(),
-                phase: Phase::Done,
-                ts: 1_700_000_000_000,
-            },
-            Bubble {
-                job_id: None,
-                scope: Scope::Room,
-                peer: None,
-                kind: Kind::Human,
-                from: "bob".into(),
-                text: "问 @bob @alice @copilot".into(),
-                status: String::new(),
-                phase: Phase::Done,
-                ts: 1_700_000_000_000,
-            },
-        ];
-        assert_eq!(ui.palette.accent, Color::Rgb(186, 154, 255));
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let own = cell_at(&term, "┌").unwrap();
-        let mine = cell_at(&term, "MINE").unwrap();
-        assert!(own.1 < mine.1, "own corner should sit above the text");
-        assert_eq!(first_glyph(&term, own.1), Some(own.0));
-        assert_eq!(fg_at(&term, own.0, own.1), Some(ui.palette.self_corner));
-        assert!(own.0 < mine.0);
-
-        let name = cell_at(&term, "bob").unwrap();
-        let corner = cell_at(&term, "┘").unwrap();
-        assert!(corner.1 > name.1);
-        assert_eq!(
-            fg_at(&term, corner.0, corner.1),
-            fg_at(&term, name.0, name.1)
-        );
-        assert_eq!(fg_at(&term, corner.0, corner.1), Some(ui.palette.peer));
-
-        let at_bob = cell_at(&term, "@bob").unwrap();
-        let at_me = cell_at(&term, "@alice").unwrap();
-        let at_bot = cell_at(&term, "@copilot").unwrap();
-        assert_eq!(fg_at(&term, at_bob.0, at_bob.1), Some(ui.palette.peer));
-        assert_eq!(fg_at(&term, at_me.0, at_me.1), Some(ui.palette.you));
-        assert_eq!(fg_at(&term, at_bot.0, at_bot.1), Some(ui.palette.accent));
-        let plain = cell_at(&term, "问").unwrap();
-        assert_ne!(
-            fg_at(&term, at_bob.0, at_bob.1),
-            fg_at(&term, plain.0, plain.1)
-        );
-    }
-
-    #[test]
-    fn own_corner_stays_top_left_when_wrapped() {
-        let backend = TestBackend::new(36, 16);
-        let mut term = Terminal::new(backend).unwrap();
-        let mut ui = sample();
-        ui.bubbles = vec![Bubble {
-            job_id: None,
-            scope: Scope::Room,
-            peer: None,
-            kind: Kind::Human,
-            from: "alice".into(),
-            text: format!("{}BBBBBBBB", "A".repeat(22)),
-            status: String::new(),
-            phase: Phase::Done,
-            ts: 1_700_000_000_000,
+        ui.name_marks = vec![NameHit {
+            x: 2,
+            y: 1,
+            w: 3,
+            name: "bob".into(),
         }];
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let corner = cell_at(&term, "┌").unwrap();
-        let top = cell_at(&term, &"A".repeat(22)).unwrap();
-        let bot = cell_at(&term, "BBBBBBBB").unwrap();
-        assert_eq!(top.0, corner.0 + 2, "text should sit past the corner");
-        assert_eq!(
-            bot.0,
-            corner.0 + 2,
-            "wrapped line should share the text column"
-        );
-        assert!(bot.1 > corner.1);
+        click_name(&mut ui, 2, 1);
+        assert_eq!(ui.input, "@bob ");
+        assert_eq!(ui.cursor, ui.input.chars().count());
+
+        ui.input = "你好".into();
+        ui.cursor = 2;
+        click_name(&mut ui, 4, 1);
+        assert_eq!(ui.input, "你好 @bob ");
+        assert_eq!(ui.cursor, ui.input.chars().count());
+
+        let kept = ui.input.clone();
+        click_name(&mut ui, 0, 0);
+        assert_eq!(ui.input, kept);
+
+        ui.input = "@b".into();
+        ui.cursor = 2;
+        click_name(&mut ui, 2, 1);
+        assert_eq!(ui.input, "@bob ");
+        assert_eq!(ui.cursor, 5);
+
+        ui.screen = Screen::Login;
+        ui.input.clear();
+        ui.cursor = 0;
+        click_name(&mut ui, 2, 1);
+        assert!(ui.input.is_empty());
     }
 
     #[test]
-    fn email_is_not_a_mention() {
-        let ui = sample();
-        let spans = paint_mentions(&ui, "user@bob.com", Style::default());
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].content.as_ref(), "user@bob.com");
-        assert!(spans[0].style.fg.is_none());
+    fn ask_button_sends_the_error_to_rumi() {
+        let mut ui = sample();
+        ui.ask_marks = vec![AskHit {
+            x: 4,
+            y: 2,
+            w: 2,
+            text: "这个报错帮我看一下（bob）：\nerror: boom".into(),
+        }];
+        hand_error(&mut ui, None, 4, 2);
+        assert_eq!(ui.toast, "还没连上");
+
+        let (tx, mut rx) = mpsc::channel(1);
+        hand_error(&mut ui, Some(&tx), 5, 2);
+        match rx.try_recv().unwrap() {
+            ClientMsg::Say { text, ask, runner } => {
+                assert!(ask);
+                assert_eq!(runner.as_deref(), Some(RUMI));
+                assert!(text.contains("error: boom"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(ui.toast, "已丢给 rumi");
+        hand_error(&mut ui, Some(&tx), 1, 1);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn wheel_scrolls_inside_the_room() {
+        let mut ui = sample();
+        assert!(ui.follow);
+        wheel(&mut ui, MouseEventKind::ScrollUp);
+        assert!(!ui.follow);
+        assert_eq!(ui.scroll, WHEEL);
+        wheel(&mut ui, MouseEventKind::ScrollDown);
+        assert_eq!(ui.scroll, 0);
+        assert!(ui.follow);
+        ui.screen = Screen::Login;
+        wheel(&mut ui, MouseEventKind::ScrollUp);
+        assert_eq!(ui.scroll, 0);
+        assert!(ui.follow);
     }
 }

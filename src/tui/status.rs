@@ -1,0 +1,66 @@
+//! 在线行和底栏提示。
+
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
+
+use super::paint::{align_right, fit};
+use super::{hits, online_label, UiState};
+
+pub(super) fn online(ui: &UiState, cols: usize) -> Line<'static> {
+    align_right(
+        vec![
+            Span::styled("● ", Style::default().fg(ui.palette.online)),
+            Span::styled(online_label(ui), Style::default().fg(ui.palette.dim)),
+        ],
+        cols,
+    )
+}
+
+pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
+    if !ui.toast.is_empty() {
+        return Line::from(Span::styled(
+            format!(" {}", fit(&ui.toast, cols.saturating_sub(1))),
+            Style::default().fg(ui.palette.gold),
+        ));
+    }
+    let parts: &[(&str, &str)] = if !hits(ui).is_empty() {
+        &[("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]
+    } else {
+        &[("/", "命令")]
+    };
+    let mut spans = vec![Span::raw(" ")];
+    let mut used = 1usize;
+    let mut need_dot = false;
+    if ui.queued > 0 {
+        let q = format!("排队 {}", ui.queued);
+        let w = UnicodeWidthStr::width(q.as_str());
+        if used + w + 3 < cols {
+            spans.push(Span::styled(q, Style::default().fg(ui.palette.gold)));
+            used += w;
+            need_dot = true;
+        }
+    }
+    for (key, desc) in parts {
+        let piece = UnicodeWidthStr::width(*key) + 1 + UnicodeWidthStr::width(*desc);
+        let dot = if need_dot { 3 } else { 0 };
+        if used + dot + piece > cols {
+            break;
+        }
+        if need_dot {
+            spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
+        }
+        spans.push(Span::styled(
+            (*key).to_string(),
+            Style::default().fg(ui.palette.accent),
+        ));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            (*desc).to_string(),
+            Style::default().fg(ui.palette.dim),
+        ));
+        used += dot + piece;
+        need_dot = true;
+    }
+    Line::from(spans)
+}

@@ -42,6 +42,7 @@ pub struct Opts {
 }
 
 /// One warm `copilot --headless --stdio`. Full auth is process-wide, so chat stays on its own process.
+/// `--no-remote` was removed; passing it exits the process and closes stdout.
 pub fn server_args(full: bool) -> Vec<String> {
     let mut args = vec![
         "--headless".into(),
@@ -49,7 +50,6 @@ pub fn server_args(full: bool) -> Vec<String> {
         "--no-auto-update".into(),
         "--log-level".into(),
         "none".into(),
-        "--no-remote".into(),
     ];
     let _ = full;
     args.push("--allow-all".into());
@@ -1053,6 +1053,7 @@ mod tests {
         assert!(chat.iter().any(|a| a == "--stdio"));
         assert!(chat.iter().any(|a| a == "--headless"));
         assert!(chat.iter().any(|a| a == "--allow-all"));
+        assert!(!chat.iter().any(|a| a == "--no-remote"));
         assert!(!chat.iter().any(|a| a == "--allow-all-tools" || a == "--disable-builtin-mcps"));
         let full = server_args(true);
         assert!(full.iter().any(|a| a == "--allow-all"));

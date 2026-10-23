@@ -90,7 +90,7 @@ fn parse_args() -> Result<Args, String> {
         name: None,
         allow_tools: true,
         accept_dm: true,
-        edit: false,
+        edit: true,
         data: None,
         help: false,
     };
@@ -107,7 +107,7 @@ fn parse_args() -> Result<Args, String> {
             "--token" => args.token = next(&mut it, "--token")?,
             "--name" => args.name = Some(next(&mut it, "--name")?),
             "--allow-tools" => args.allow_tools = true,
-            "--chat" => {}
+            "--chat" => args.edit = false,
             "--edit" => args.edit = true,
             "--no-accept-dm" => args.accept_dm = false,
             "--data" => args.data = Some(next(&mut it, "--data")?),
@@ -135,7 +135,8 @@ rumi — 聊天室，本机 copilot 子进程回填
   --port PORT           默认 8787
   --token TOKEN         共享口令
   --allow-tools         启动即可改文件、跑命令（默认就是这样）
-  --edit                这台是 rumi 工作空间，可改代码
+  --edit                这台是 rumi 工作空间（默认就是）
+  --chat                只聊天，不占 rumi 工作空间
   --no-accept-dm        不接受私信触发本机 copilot
   --data DIR            历史目录，默认 ~/.rumi，也可用 RUMI_DATA
 
