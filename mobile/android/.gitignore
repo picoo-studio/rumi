@@ -1,6 +1,7 @@
 .gradle/
 build/
 local.properties
+rumi.apk
 .idea/
 .kotlin/
 *.iml

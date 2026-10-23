@@ -16,9 +16,35 @@ android {
         versionName = "0.1.0"
     }
 
+    val releaseStore = System.getenv("SIGNING_STORE_FILE")?.takeIf { it.isNotBlank() }
+
+    signingConfigs {
+        getByName("debug") {
+            storeFile = rootProject.file("keystore/ci-debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+        if (releaseStore != null) {
+            create("release") {
+                storeFile = file(releaseStore)
+                storePassword = System.getenv("SIGNING_STORE_PASSWORD")
+                keyAlias = System.getenv("SIGNING_KEY_ALIAS")
+                keyPassword = System.getenv("SIGNING_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Production key when SIGNING_* is set. Otherwise the committed
+            // debug keystore, so the release APK still installs.
+            signingConfig = if (releaseStore != null) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

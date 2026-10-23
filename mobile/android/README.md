@@ -31,16 +31,57 @@ Open the app, Connect, type, Send. Your name shows up in the desktop room. Prese
 
 The hub is plain TCP, not TLS. Keep the port on the LAN. The token is the shared secret. Allow inbound TCP 8787 on the Mac firewall if the phone cannot connect.
 
-## Build
+## Download the APK
+
+GitHub Actions builds the APK. You do not need Gradle or Android Studio.
+
+1. Open this repo on GitHub and go to **Actions**.
+2. Open the **Android APK** workflow.
+3. Open a green run. To start one yourself, use **Run workflow** (that is `workflow_dispatch`). Pushes and pull requests that touch `mobile/android` or the workflow file also start a run.
+4. On the run page, scroll to **Artifacts** and download **rumi-apk**.
+5. Unzip it. Install `rumi.apk` on the phone. Android will ask you to allow installs from your browser or files app.
+
+The artifact is kept for 30 days.
+
+Pushing a `v*` tag (for example `v0.1.0`) on a commit that changes the Android app or this workflow also runs the build and attaches `rumi.apk` to that GitHub Release. If a tag push does not start a run, use **Run workflow** on the tag, or push the tag together with a commit that touches `mobile/android`.
+
+## Signing
+
+The workflow runs `:app:assembleRelease`.
+
+If these Actions secrets are all set (repo **Settings → Secrets and variables → Actions**), the APK is signed with your release key:
+
+| Secret | Value |
+| --- | --- |
+| `SIGNING_KEYSTORE_BASE64` | `base64 -w0 release.keystore` (one line, no wrapping) |
+| `SIGNING_STORE_PASSWORD` | keystore password |
+| `SIGNING_KEY_ALIAS` | key alias |
+| `SIGNING_KEY_PASSWORD` | key password |
+
+Create a release keystore once and keep it private. Do not commit it.
+
+```sh
+keytool -genkeypair -v \
+  -keystore release.keystore \
+  -alias rumi \
+  -keyalg RSA -keysize 2048 -validity 10000
+base64 -w0 release.keystore
+```
+
+Paste the base64 output into `SIGNING_KEYSTORE_BASE64`, then re-run **Android APK**.
+
+Until those secrets exist, the release APK is signed with the debug keystore committed at `mobile/android/keystore/ci-debug.keystore` (alias `androiddebugkey`, password `android`). That build installs and updates over older CI builds that used the same key. It is not a Play Store key. Switching from this debug signature to a production `SIGNING_*` key means uninstalling the app first. Android refuses an update whose certificate changed.
+
+## Build locally
 
 Open `mobile/android` in Android Studio (SDK 35), or:
 
 ```sh
 cd mobile/android
-./gradlew :protocol:test :app:assembleDebug
+./gradlew :protocol:test :app:assembleRelease
 ```
 
-`:protocol` is a plain Kotlin module: framing, message types, and the room transcript. `:app` is the Compose UI and the socket.
+The release APK is `app/build/outputs/apk/release/app-release.apk`. `:protocol` is a plain Kotlin module: framing, message types, and the room transcript. `:app` is the Compose UI and the socket.
 
 ## UniFFI
 
