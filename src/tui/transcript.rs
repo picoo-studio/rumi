@@ -250,10 +250,8 @@ fn push_bubble(
         let body = b.text.clone();
         let style = if b.phase == Phase::Error {
             Style::default().fg(ui.palette.err)
-        } else if mine {
-            Style::default().fg(ui.palette.self_corner)
         } else {
-            Style::default().fg(ui.palette.reply)
+            Style::default().fg(ui.palette.self_corner)
         };
         let part = paint_body(ui, &body, style, wrap_w);
         // 折行后按这一条里最长的一行，不按最后一行。
@@ -1146,7 +1144,7 @@ mod tests {
             "@bob stays one blue token"
         );
         let plain = cell_at(&term, "问").unwrap();
-        assert_eq!(fg_at(&term, plain.0, plain.1), Some(ui.palette.reply));
+        assert_eq!(fg_at(&term, plain.0, plain.1), Some(ui.palette.self_corner));
         assert_ne!(
             fg_at(&term, at_bob.0, at_bob.1),
             fg_at(&term, plain.0, plain.1)
