@@ -8,6 +8,9 @@ mod theme;
 mod tui;
 mod wire;
 
+#[cfg(test)]
+mod core_client;
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
