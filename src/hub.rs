@@ -604,7 +604,16 @@ impl Inner {
                         if text.is_empty() {
                             return name.to_string();
                         }
-                        self.publish(scope, &asker, &voice, to.as_deref(), nid(), Phase::Note, text);
+                        self.publish(&ServerMsg::Prog {
+                            job_id: nid(),
+                            scope,
+                            asker,
+                            runner: voice,
+                            to,
+                            phase: Phase::Note,
+                            text,
+                            ts: now_ms(),
+                        });
                     }
                     Phase::Thinking | Phase::Streaming | Phase::Replace => {
                         if let Some(job) = self.jobs.get_mut(&job_id) {
@@ -886,49 +895,48 @@ impl Inner {
     }
 
     fn emit_terminal(&mut self, job: &Job, phase: Phase, text: String) {
-        let voice = shown_runner(job);
-        self.publish(job.scope, &job.asker, &voice, job.to.as_deref(), job.id.clone(), phase, text);
+        self.publish(&ServerMsg::Prog {
+            job_id: job.id.clone(),
+            scope: job.scope,
+            asker: job.asker.clone(),
+            runner: shown_runner(job),
+            to: job.to.clone(),
+            phase,
+            text,
+            ts: now_ms(),
+        });
     }
 
-    // Note 用新 id，终态用 Job id，字段还在 self.jobs 里，收成 &Job 会和可变借用打架。
-    #[allow(clippy::too_many_arguments)]
-    fn publish(
-        &mut self,
-        scope: Scope,
-        asker: &str,
-        runner: &str,
-        to: Option<&str>,
-        job_id: String,
-        phase: Phase,
-        text: String,
-    ) {
-        let ts = now_ms();
-        let msg = ServerMsg::Prog {
-            job_id: job_id.clone(),
-            scope,
-            asker: asker.to_string(),
-            runner: runner.to_string(),
-            to: to.map(str::to_string),
-            phase,
-            text: text.clone(),
-            ts,
-        };
-        let hist = Hist::Prog {
+    fn publish(&mut self, msg: &ServerMsg) {
+        let ServerMsg::Prog {
             job_id,
             scope,
-            asker: asker.to_string(),
-            runner: runner.to_string(),
-            to: to.map(str::to_string),
+            asker,
+            runner,
+            to,
             phase,
             text,
             ts,
+        } = msg
+        else {
+            return;
         };
-        if scope == Scope::Room {
+        let hist = Hist::Prog {
+            job_id: job_id.clone(),
+            scope: *scope,
+            asker: asker.clone(),
+            runner: runner.clone(),
+            to: to.clone(),
+            phase: *phase,
+            text: text.clone(),
+            ts: *ts,
+        };
+        if *scope == Scope::Room {
             self.push_room(hist);
-        } else if let Some(other) = to.or(Some(asker)) {
+        } else if let Some(other) = to.as_deref().or(Some(asker.as_str())) {
             self.push_dm(asker, other, hist);
         }
-        self.relay_prog(&msg);
+        self.relay_prog(msg);
     }
 
     /// 断线：删掉这个 runner 的 inflight 和排队，并给房间/私信一个终态。不踢别人。
