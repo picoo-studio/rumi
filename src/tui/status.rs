@@ -7,6 +7,7 @@ use unicode_width::UnicodeWidthStr;
 use super::paint::{align_right, fit};
 use super::{hits, online_label, UiState};
 
+#[allow(dead_code)] // 在线人数还没做，先不画。
 pub(super) fn online(ui: &UiState, cols: usize) -> Line<'static> {
     align_right(
         vec![

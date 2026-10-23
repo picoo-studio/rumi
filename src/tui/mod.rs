@@ -2961,6 +2961,7 @@ fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: 
     }
 }
 
+#[allow(dead_code)] // 在线人数还没做，先不画。
 fn online_label(ui: &UiState) -> String {
     format!("{}人在线", ui.peers.len())
 }

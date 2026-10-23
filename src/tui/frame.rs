@@ -79,7 +79,9 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         "─".repeat(cols),
         Style::default().fg(ui.palette.rule),
     ));
-    let mut lines = vec![status::online(ui, cols)];
+    // 在线人数还没做，先不画。恢复时换回 status::online。
+    // let mut lines = vec![status::online(ui, cols)];
+    let mut lines = Vec::new();
     lines.extend(suggest::lines(ui, width));
     lines.push(rule.clone());
     lines.extend(composer::lines(ui, cols));
@@ -136,13 +138,8 @@ mod tests {
         assert!(!text.contains("任务开"), "{text}");
         let col = UnicodeWidthStr::width(PROMPT) as u16;
         assert_eq!(cell_x(&term, "bob · copilot").unwrap(), col - 1, "{text}");
-        let icon = cell_x(&term, "●").unwrap();
-        let count = cell_x(&term, "2人").unwrap();
-        assert!(icon > 50, "online should sit right, got {icon}");
-        assert!(
-            count > icon && count - icon <= 2,
-            "icon {icon} count {count}"
-        );
+        assert!(!text.contains("人在线"), "{text}");
+        assert!(!text.contains('●'), "{text}");
     }
 
     #[test]
@@ -163,15 +160,11 @@ mod tests {
         assert_eq!(menu, at, "mention @ should sit on the typed @\n{text}");
         assert_eq!(agent, menu, "rows should share a column\n{text}");
         assert!(
-            cell_y(&term, "●").unwrap() < cell_y(&term, "@bob").unwrap(),
-            "{text}"
-        );
-        assert!(
             cell_y(&term, "@bob").unwrap() < cell_y(&term, "❯").unwrap(),
             "{text}"
         );
-        let icon = cell_x(&term, "●").unwrap();
-        assert!(icon > 50, "online {icon}");
+        assert!(!text.contains("人在线"), "{text}");
+        assert!(!text.contains('●'), "{text}");
     }
 
     #[test]
