@@ -36,10 +36,11 @@ The hub is plain TCP, not TLS. Keep the port on the LAN. The token is the shared
 GitHub Actions builds the APK. You do not need Gradle or Android Studio.
 
 1. Open this repo on GitHub and go to **Actions**.
-2. Open the **Android APK** workflow.
-3. Open a green run. To start one yourself, use **Run workflow** (that is `workflow_dispatch`). Pushes and pull requests that touch `mobile/android` or the workflow file also start a run.
-4. On the run page, scroll to **Artifacts** and download **rumi-apk**.
-5. Unzip it. Install `rumi.apk` on the phone. Android will ask you to allow installs from your browser or files app.
+2. If that page says Actions is disabled, enable it under **Settings → Actions → General** (allow actions for this repository), then come back to **Actions**.
+3. Open the **Android APK** workflow.
+4. Open a green run. To start one yourself, use **Run workflow** (that is `workflow_dispatch`). That button appears after this workflow file is on the default branch. Pushes and pull requests that touch `mobile/android` or the workflow file also start a run.
+5. On the run page, scroll to **Artifacts** and download **rumi-apk**.
+6. Unzip it. Install `rumi.apk` on the phone. Android will ask you to allow installs from your browser or files app.
 
 The artifact is kept for 30 days.
 
