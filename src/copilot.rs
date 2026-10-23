@@ -148,8 +148,12 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
     let data = v.get("data");
     match kind {
         "assistant.turn_start" | "model.call_start" => {
+            // 先 Note，再清 live。句号留在气泡里会被终稿盖掉。
             flush_pending(acc, out);
             acc.streamed.clear();
+            if !acc.answer.is_empty() {
+                out.push(Ev::Replace(String::new()));
+            }
             push_status(acc, out, "正在思考中");
         }
         "assistant.intent" => {
@@ -165,6 +169,9 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
         }
         "tool.execution_start" => {
             flush_pending(acc, out);
+            if !acc.answer.is_empty() || !acc.streamed.is_empty() {
+                out.push(Ev::Replace(String::new()));
+            }
             push_status(acc, out, tool_step(data));
         }
         "tool.execution_progress" => {
@@ -196,7 +203,8 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
         }
         "assistant.message" => {
             if let Some(c) = data.and_then(|d| d.get("content")).and_then(|x| x.as_str()) {
-                if !c.is_empty() && c != acc.streamed {
+                let tools = has_tools(data);
+                if !c.is_empty() && c != acc.streamed && !tools {
                     acc.streamed = c.to_string();
                     out.push(Ev::Replace(c.to_string()));
                 }
@@ -205,9 +213,11 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                 }
                 let line = one_line(c);
                 if !line.is_empty() {
-                    if has_tools(data) {
+                    if tools {
                         acc.pending.clear();
                         push_note(acc, out, &line);
+                        out.push(Ev::Replace(String::new()));
+                        acc.streamed.clear();
                     } else {
                         acc.pending = line;
                     }
@@ -1020,9 +1030,52 @@ mod tests {
             r#"{"type":"assistant.turn_start","data":{}}"#,
             &mut out,
         );
-        assert!(!out.iter().any(|e| matches!(e, Ev::Replace(s) if s.is_empty())));
-        assert!(out.iter().any(|e| matches!(e, Ev::Note(s) if s == "先看输入框")));
+        let note_at = out
+            .iter()
+            .position(|e| matches!(e, Ev::Note(s) if s == "先看输入框"))
+            .expect("note");
+        let clear_at = out
+            .iter()
+            .position(|e| matches!(e, Ev::Replace(s) if s.is_empty()))
+            .expect("clear");
+        assert!(note_at < clear_at, "note before clear: {out:?}");
         assert!(acc.streamed.is_empty());
+        assert_eq!(acc.answer, "先看输入框");
+        assert_eq!(finish(&acc).unwrap(), "先看输入框");
+    }
+
+    #[test]
+    fn tool_start_clears_live_after_note() {
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        feed(
+            &mut acc,
+            r#"{"type":"assistant.message_delta","data":{"deltaContent":"先看输入框"}}"#,
+            &mut out,
+        );
+        feed(
+            &mut acc,
+            r#"{"type":"assistant.message","data":{"content":"先看输入框"}}"#,
+            &mut out,
+        );
+        assert!(!out.iter().any(|e| matches!(e, Ev::Note(_))));
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_start","data":{"toolName":"view"}}"#,
+            &mut out,
+        );
+        let note_at = out
+            .iter()
+            .position(|e| matches!(e, Ev::Note(s) if s == "先看输入框"))
+            .expect("note");
+        let clear_at = out
+            .iter()
+            .position(|e| matches!(e, Ev::Replace(s) if s.is_empty()))
+            .expect("clear");
+        assert!(note_at < clear_at, "note before clear: {out:?}");
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Ev::Status(s) if s == "正在读文件中")));
         assert_eq!(acc.answer, "先看输入框");
         assert_eq!(finish(&acc).unwrap(), "先看输入框");
     }
@@ -1119,7 +1172,16 @@ mod tests {
             r#"{"type":"assistant.message","data":{"content":"先看输入框\n然后改","toolRequests":[{"name":"view"}]}}"#,
             &mut out,
         );
-        assert!(out.iter().any(|e| matches!(e, Ev::Note(s) if s == "先看输入框")));
+        let note_at = out
+            .iter()
+            .position(|e| matches!(e, Ev::Note(s) if s == "先看输入框"))
+            .expect("note");
+        let clear_at = out
+            .iter()
+            .position(|e| matches!(e, Ev::Replace(s) if s.is_empty()))
+            .expect("clear");
+        assert!(note_at < clear_at, "note before clear: {out:?}");
+        assert!(acc.streamed.is_empty());
         assert_eq!(finish(&acc).unwrap(), "先看输入框\n然后改");
     }
 
