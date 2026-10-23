@@ -1,0 +1,49 @@
+# rumi for Android
+
+Jetpack Compose chat client for a rumi hub. It speaks the existing protocol (4-byte little-endian length prefix, then a JSON object tagged with `t`). It does not speak a new one, and it does not run Copilot.
+
+The phone joins with `agent = false` and `editor = false`. Copilot and edit stay on the Mac `rumi --edit` client. Turn on **Ask**, tap that Mac in the presence list (it shows up as a copilot), and Send. The hub hands the job to the desktop client. This app only renders the room: messages, and `Prog` phases `thinking`, `streaming`, `replace`, `note`, `pulse`, `done`, and `error`.
+
+The hub does not fan `streaming` or `replace` out to other clients today. The transcript still applies those phases when a frame arrives. What you will see from a current hub is `thinking`, `note`, `pulse`, and `done`.
+
+## Run against a Mac on the same LAN
+
+On the Mac, listen on every interface. `127.0.0.1` is not reachable from the phone.
+
+```sh
+rumi serve --host 0.0.0.0 --port 8787 --token secret
+```
+
+Leave a desktop client in the room if you want Ask to reach Copilot:
+
+```sh
+rumi --edit --port 8787 --token secret
+```
+
+Find the Mac's LAN address (`ipconfig getifaddr en0`, often `192.168.x.x`). In the Android app:
+
+1. Host: that address
+2. Port: `8787`
+3. Token: `secret` (empty if you omitted `--token`)
+4. Name: 1–24 characters, no spaces or `/`, not `rumi`
+
+Open the app, Connect, type, Send. Your name shows up in the desktop room. Presence lists peers; names with a copilot can be picked when Ask is on.
+
+The hub is plain TCP, not TLS. Keep the port on the LAN. The token is the shared secret. Allow inbound TCP 8787 on the Mac firewall if the phone cannot connect.
+
+## Build
+
+Open `mobile/android` in Android Studio (SDK 35), or:
+
+```sh
+cd mobile/android
+./gradlew :protocol:test :app:assembleDebug
+```
+
+`:protocol` is a plain Kotlin module: framing, message types, and the room transcript. `:app` is the Compose UI and the socket.
+
+## UniFFI
+
+The socket code is Kotlin on purpose. `rumi-core::client::Client` is the Rust client to bind later.
+
+TODO: replace `HubSession` with UniFFI (or the same NDK `.so`) over `rumi_core::client::Client`. Keep join as `Join::chat` (`agent = false`, `editor = false`). Do not port Copilot into the app. The Kotlin types in `:protocol` already match the serde JSON, so the UI can stay when the transport swaps.

@@ -346,10 +346,21 @@ dependencies = [
  "bytes",
  "crossterm",
  "ratatui",
+ "rumi-core",
  "serde",
  "serde_json",
  "tokio",
  "unicode-width 0.2.0",
+]
+
+[[package]]
+name = "rumi-core"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

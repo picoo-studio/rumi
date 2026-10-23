@@ -1,3 +1,7 @@
+[workspace]
+resolver = "2"
+members = [".", "crates/rumi-core"]
+
 [package]
 name = "rumi"
 version = "0.1.0"
@@ -10,6 +14,7 @@ name = "rumi"
 path = "src/main.rs"
 
 [dependencies]
+rumi-core = { path = "crates/rumi-core" }
 bytes = "1"
 ratatui = "0.29"
 crossterm = "0.28"
