@@ -141,7 +141,7 @@ rumi — 聊天室，本机 copilot 子进程回填
   --data DIR            历史目录，默认 ~/.rumi，也可用 RUMI_DATA
 
 回车只发话，不拉 copilot。进房间就能 @。
-句中 @copilot 问本机，不续会话。@名字 问对方。@rumi 先认是不是改编辑器，是才改，要授权。
+房间里没写 @ 的话交给 rumi。句中 @copilot 问本机，不续会话。@名字 问对方。@rumi 先认是不是改编辑器，是才改，要授权。
 /agent 名字 在这台机器挂一个独立 copilot，断线就从列表消失。/agent -名字 卸下。
 /update 编译并重启。/restart 重启。/stop 停下。
 / 和 @ 用 Tab 补全。自己的话在右边。

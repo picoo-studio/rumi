@@ -19,6 +19,11 @@ const ROWS: &[Row] = &[
         note: "键盘在 room_key。这里不要加绘制。",
     },
     Row {
+        phrases: &["任意", "当作", "没写", "默认"],
+        at: "src/tui/mod.rs",
+        note: "房间里没 @ 的输入当作 @rumi。斜杠命令、已有 @、私信不动。",
+    },
+    Row {
         phrases: &["补全", "补全候选"],
         at: "src/tui/mod.rs",
         note: "候选在这里定。菜单样子在 src/tui/suggest.rs。",

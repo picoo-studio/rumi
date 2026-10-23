@@ -901,6 +901,11 @@ fn handle_cmd(
         }
         return false;
     }
+    // 房间里没写 @ 的话，当作 @rumi。斜杠命令和已有 @ 走上面。私信仍发给对方。
+    if matches!(ui.view, View::Room) {
+        send_ask(net_tx, text, Some(RUMI));
+        return false;
+    }
     send_current(ui, net_tx, text, false);
     false
 }
@@ -4089,15 +4094,15 @@ mod tests {
         match rx.try_recv().unwrap() {
             ClientMsg::Say { text, ask, runner } => {
                 assert_eq!(text, "user@bob.com");
-                assert!(!ask);
-                assert!(runner.is_none());
+                assert!(ask);
+                assert_eq!(runner.as_deref(), Some(RUMI));
             }
             other => panic!("{other:?}"),
         }
     }
 
     #[test]
-    fn enter_sends_without_copilot() {
+    fn enter_sends_bare_room_text_to_rumi() {
         let (tx, mut rx) = mpsc::channel(2);
         let mut ui = sample();
         ui.input = "你好".into();
@@ -4116,8 +4121,8 @@ mod tests {
         match rx.try_recv().unwrap() {
             ClientMsg::Say { text, ask, runner } => {
                 assert_eq!(text, "你好");
-                assert!(!ask);
-                assert!(runner.is_none());
+                assert!(ask);
+                assert_eq!(runner.as_deref(), Some(RUMI));
             }
             other => panic!("{other:?}"),
         }
