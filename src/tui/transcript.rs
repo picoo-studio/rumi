@@ -15,7 +15,8 @@ pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "
 /// 别人的气泡右缘停在屏宽的 8/10，右边留 2/10。
 /// 同一人五分钟内的连发算一段，只留一次名字和时间。
 /// 连发用连接线接上，不用拐角分隔。一段只在尾行留一个右拐角。
-/// 话没说完不画拐角，说完再补，免得尾行跟着拐角先露再补全。
+/// 话没说完不画正文，也不画拐角。进度跟在人名后面，这一行不出时间。
+/// 终稿到了才补时间，正文和拐角跟着一起补。半截和中途替换都会被终稿盖掉，先露再盖就是闪。
 /// 带时间的新段前面空一行。
 /// 名字可点。点了往输入框补 @名字，光标留在后面。
 const CLUSTER: u64 = 5 * 60 * 1000;
@@ -132,10 +133,28 @@ fn push_bubble(
     } else {
         head.from.clone()
     };
+    // 没说完：进度跟人名同一行，不出时间。说完才把时间补上。
+    let open = group.iter().any(|b| !speech_settled(b.phase));
+    let beat = if open {
+        let status = group
+            .iter()
+            .rev()
+            .find(|b| !speech_settled(b.phase))
+            .map(|b| b.status.as_str())
+            .unwrap_or("");
+        working_line(ui, status)
+    } else {
+        hhmm(head.ts)
+    };
+    let reserve = if open {
+        2 + UnicodeWidthStr::width(beat.as_str())
+    } else {
+        8
+    };
     let shown = if name.is_empty() {
         String::new()
     } else {
-        fit(&name, cap.saturating_sub(8).max(1))
+        fit(&name, cap.saturating_sub(reserve).max(1))
     };
     let chips = name_chips(&name, &shown);
     let mut meta = Vec::new();
@@ -145,13 +164,17 @@ fn push_bubble(
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
     }
-    let ts = hhmm(head.ts);
-    let ts = if meta.is_empty() {
-        ts
+    let beat = if meta.is_empty() {
+        beat
     } else {
-        format!("  {ts}")
+        format!("  {beat}")
     };
-    meta.push(Span::styled(ts, Style::default().fg(ui.palette.dim)));
+    let beat_style = Style::default().fg(if open {
+        ui.palette.mist
+    } else {
+        ui.palette.dim
+    });
+    meta.push(Span::styled(beat, beat_style));
     let indent = UnicodeWidthStr::width(PROMPT);
     let wrap_w = if mine {
         cap.saturating_sub(2).max(1)
@@ -164,25 +187,17 @@ fn push_bubble(
     };
     let mut parts = Vec::new();
     for b in group {
-        let live = b.phase == Phase::Thinking || (b.text.is_empty() && b.phase == Phase::Streaming);
-        let body = if live {
-            working_line(ui, &b.status)
-        } else {
-            b.text.clone()
-        };
-        let style = if live {
-            Style::default().fg(ui.palette.mist)
-        } else if b.phase == Phase::Error {
+        // 没定稿不画正文。半截、Replace 都会被终稿盖掉，先露再盖就是闪。
+        if !speech_settled(b.phase) {
+            continue;
+        }
+        let body = b.text.clone();
+        let style = if b.phase == Phase::Error {
             Style::default().fg(ui.palette.err)
         } else {
             Style::default()
         };
-        let mut part = paint_body(ui, &body, style, wrap_w);
-        if b.phase == Phase::Streaming && !b.text.is_empty() {
-            if let Some(last) = part.last_mut() {
-                last.push(Span::styled("▍", style));
-            }
-        }
+        let part = paint_body(ui, &body, style, wrap_w);
         // 折行后按这一条里最长的一行，不按最后一行。
         let width = part.iter().map(|r| span_width(r)).max().unwrap_or(0);
         let ask = ask_for(b);
@@ -235,9 +250,7 @@ fn push_bubble(
         remember_names(names, lines, name_at, &chips);
         let merged = parts.len() > 1;
         let last_i = parts.len().saturating_sub(1);
-        let settled = group
-            .last()
-            .is_some_and(|b| speech_settled(b.phase));
+        let settled = group.last().is_some_and(|b| speech_settled(b.phase));
         for (i, (rows, width, ask)) in parts.into_iter().enumerate() {
             let end = i == last_i;
             let n = rows.len();
@@ -568,10 +581,7 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
     if let Some(name) = names.iter().find(|n| {
         !n.is_empty() && after.starts_with(n.as_str()) && trail_boundary(text, at + 1 + n.len())
     }) {
-        return Some((
-            at + 1 + name.len(),
-            speaker_color(&ui.palette, name, Kind::Human, &ui.name),
-        ));
+        return Some((at + 1 + name.len(), ui.palette.mention));
     }
     if !token_start(text, at) {
         return None;
@@ -584,10 +594,7 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
     if token != RUMI && token != "copilot" && !valid_name(token) {
         return None;
     }
-    Some((
-        at + 1 + token.len(),
-        speaker_color(&ui.palette, token, Kind::Human, &ui.name),
-    ))
+    Some((at + 1 + token.len(), ui.palette.mention))
 }
 
 fn working_line(ui: &UiState, status: &str) -> String {
@@ -726,10 +733,17 @@ mod tests {
         let ask = cell_at(&term, "问").unwrap();
         let corner = cell_at(&term, "╯").unwrap();
         assert!(cell_at(&term, "╭").is_none());
-        assert!(cell_at(&term, "│").is_none(), "a single peer line has no link");
+        assert!(
+            cell_at(&term, "│").is_none(),
+            "a single peer line has no link"
+        );
         assert_eq!(ask.0, UnicodeWidthStr::width(PROMPT) as u16);
         assert_eq!(corner.1, ask.1 + 1, "tail corner sits under the text");
-        assert_eq!(corner.0, ask.0 + 24, "corner sits two past the longest line");
+        assert_eq!(
+            corner.0,
+            ask.0 + 24,
+            "corner sits two past the longest line"
+        );
         assert!(corner.1 > name.1);
         assert_eq!(
             fg_at(&term, corner.0, corner.1),
@@ -740,9 +754,14 @@ mod tests {
         let at_bob = cell_at(&term, "@bob").unwrap();
         let at_me = cell_at(&term, "@alice").unwrap();
         let at_bot = cell_at(&term, "@copilot").unwrap();
-        assert_eq!(fg_at(&term, at_bob.0, at_bob.1), Some(ui.palette.peer));
-        assert_eq!(fg_at(&term, at_me.0, at_me.1), Some(ui.palette.you));
-        assert_eq!(fg_at(&term, at_bot.0, at_bot.1), Some(ui.palette.accent));
+        assert_eq!(fg_at(&term, at_bob.0, at_bob.1), Some(ui.palette.mention));
+        assert_eq!(fg_at(&term, at_me.0, at_me.1), Some(ui.palette.mention));
+        assert_eq!(fg_at(&term, at_bot.0, at_bot.1), Some(ui.palette.mention));
+        assert_eq!(
+            fg_at(&term, at_bob.0 + 1, at_bob.1),
+            Some(ui.palette.mention),
+            "@bob stays one blue token"
+        );
         let plain = cell_at(&term, "问").unwrap();
         assert_ne!(
             fg_at(&term, at_bob.0, at_bob.1),
@@ -900,12 +919,20 @@ mod tests {
         let tail = cell_at(&term, "zz").unwrap();
         let later = cell_at(&term, "LATER").unwrap();
         let name = cell_at(&term, "bob").unwrap();
-        assert_eq!(two.1, one.1 + 2, "link joins wrapped lines without a corner row");
+        assert_eq!(
+            two.1,
+            one.1 + 2,
+            "link joins wrapped lines without a corner row"
+        );
         assert_eq!(later.1, tail.1 + 4, "timestamped turn keeps a blank line");
         assert_eq!(text.matches('╯').count(), 2, "{text}");
         let corner = cell_at(&term, "╯").unwrap();
         assert_eq!(corner.1, tail.1 + 1, "only the tail line keeps a corner");
-        assert_eq!(corner.0, two.0 + 4, "corner follows the last message, not zz");
+        assert_eq!(
+            corner.0,
+            two.0 + 4,
+            "corner follows the last message, not zz"
+        );
         let buf = term.backend().buffer();
         assert_eq!(buf[(0, one.1)].symbol(), "│");
         assert_eq!(buf[(0, still.1)].symbol(), "│");
@@ -984,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_reply_draws_the_tail_only_after_it_settles() {
+    fn unsettled_reply_shows_status_until_final() {
         let backend = TestBackend::new(72, 16);
         let mut term = Terminal::new(backend).unwrap();
         let mut ui = sample();
@@ -994,24 +1021,50 @@ mod tests {
             peer: None,
             kind: Kind::Copilot,
             from: "bob".into(),
-            text: "STILL".into(),
-            status: String::new(),
+            text: "HALF".into(),
+            status: "正在读文件中".into(),
             phase: Phase::Streaming,
             ts: 1_700_000_000_000,
         }];
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
-        assert!(text.contains("STILL"), "{text}");
-        assert!(text.contains('▍'), "{text}");
+        let ts = hhmm(1_700_000_000_000);
+        let head = text
+            .lines()
+            .find(|l| l.contains("bob · copilot"))
+            .unwrap_or("");
+        assert!(head.contains("正在读文件中"), "{head}");
+        assert!(!head.contains(&ts), "{head}");
+        assert!(!text.contains(&ts), "{text}");
+        assert_eq!(text.matches("正在读文件中").count(), 1, "{text}");
+        assert!(!text.contains("HALF"), "{text}");
+        assert!(!text.contains('▍'), "{text}");
         assert!(!text.contains('╯'), "{text}");
         assert!(!text.contains('╰'), "{text}");
 
-        ui.bubbles[0].phase = Phase::Done;
+        ui.bubbles[0].phase = Phase::Replace;
+        ui.bubbles[0].text = "DRAFT".into();
         term.draw(|f| draw(f, &mut ui)).unwrap();
-        let body = cell_at(&term, "STILL").unwrap();
+        let text = frame_text(&term);
+        assert!(text.contains("正在读文件中"), "{text}");
+        assert!(!text.contains("DRAFT"), "{text}");
+
+        ui.bubbles[0].phase = Phase::Done;
+        ui.bubbles[0].text = "FINAL".into();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let body = cell_at(&term, "FINAL").unwrap();
         let corner = cell_at(&term, "╯").unwrap();
         assert_eq!(corner.1, body.1 + 1, "corner waits until the reply settles");
-        assert!(!frame_text(&term).contains('▍'));
+        let text = frame_text(&term);
+        let head = text
+            .lines()
+            .find(|l| l.contains("bob · copilot"))
+            .unwrap_or("");
+        assert!(head.contains(&ts), "{head}");
+        assert!(!head.contains("正在读文件中"), "{head}");
+        assert!(!text.contains("HALF"), "{text}");
+        assert!(!text.contains("DRAFT"), "{text}");
+        assert!(!text.contains('▍'), "{text}");
     }
 
     #[test]
@@ -1037,10 +1090,7 @@ mod tests {
         assert_eq!((bot.x, bot.y, bot.w), (copilot.0, copilot.1, 7));
         let ts = hhmm(1_700_000_000_000);
         let time = cell_at(&term, &ts).unwrap();
-        assert!(ui
-            .name_marks
-            .iter()
-            .all(|m| m.x != time.0 || m.y != time.1));
+        assert!(ui.name_marks.iter().all(|m| m.x != time.0 || m.y != time.1));
     }
 
     #[test]
@@ -1058,6 +1108,22 @@ mod tests {
     }
 
     #[test]
+    fn mention_stays_literal_and_blue() {
+        let ui = sample();
+        let raw = "问 @bob 和 @张三。";
+        let spans = paint_mentions(&ui, raw, Style::default());
+        let painted: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(painted, raw);
+        let bob = spans.iter().find(|s| s.content.as_ref() == "@bob").unwrap();
+        let name = spans
+            .iter()
+            .find(|s| s.content.as_ref() == "@张三")
+            .unwrap();
+        assert_eq!(bob.style.fg, Some(ui.palette.mention));
+        assert_eq!(name.style.fg, Some(ui.palette.mention));
+        assert_eq!(ui.palette.mention, Color::Rgb(90, 170, 255));
+    }
+
     fn email_is_not_a_mention() {
         let ui = sample();
         let spans = paint_mentions(&ui, "user@bob.com", Style::default());

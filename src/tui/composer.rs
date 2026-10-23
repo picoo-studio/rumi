@@ -14,10 +14,11 @@ pub(super) fn lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
     let room = cols.saturating_sub(prompt_w).max(1);
     let cursor_style = Style::default().bg(ui.palette.accent).fg(ui.palette.ink);
     if ui.input.is_empty() {
+        let hold = if ui.name.is_empty() && !ui.busy { "/名称" } else { "说点什么" };
         return vec![Line::from(vec![
             Span::styled(PROMPT, Style::default().fg(ui.palette.accent)),
             Span::styled(" ", cursor_style),
-            Span::styled("说点什么", Style::default().fg(ui.palette.dim)),
+            Span::styled(hold, Style::default().fg(ui.palette.dim)),
         ])];
     }
     let chars: Vec<char> = ui.input.chars().collect();
@@ -81,9 +82,10 @@ pub(super) fn lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
             if used + w > room && used > 0 {
                 push_break(&mut rows, &mut used);
             }
-            rows.last_mut()
-                .unwrap()
-                .push(Span::styled(ch.to_string(), Style::default().fg(ui.palette.dim)));
+            rows.last_mut().unwrap().push(Span::styled(
+                ch.to_string(),
+                Style::default().fg(ui.palette.dim),
+            ));
             used += w;
         }
     }
@@ -191,5 +193,18 @@ mod tests {
         assert_eq!(buf[(0, y + 1)].fg, ui.palette.rule);
         assert_eq!(buf[(0, y - 1)].symbol(), "─");
         assert_eq!(buf[(buf.area.width - 1, y + 1)].symbol(), "─");
+    }
+
+    #[test]
+    fn unnamed_placeholder_asks_for_a_name() {
+        let backend = TestBackend::new(72, 12);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        ui.name.clear();
+        ui.bubbles.clear();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        assert!(text.contains("/名称"), "{text}");
+        assert!(text.contains("起名"), "{text}");
     }
 }

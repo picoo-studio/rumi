@@ -6,15 +6,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use super::{composer, login, status, suggest, sync_comp, transcript, Screen, UiState};
+use super::{composer, status, suggest, sync_comp, transcript, UiState};
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
-    if ui.screen == Screen::Login {
-        ui.ask_marks.clear();
-        ui.name_marks.clear();
-        login::draw(frame, ui);
-        return;
-    }
     sync_comp(ui);
     let area = frame.area();
     let foot = footer(ui, area.width);
@@ -91,7 +85,7 @@ mod tests {
     use super::super::transcript::SPIN;
     use super::super::{Bubble, Kind};
     use super::draw;
-    use crate::protocol::{Phase, Scope};
+    use crate::protocol::{hhmm, Phase, Scope};
 
     #[test]
     fn room_frame_shows_thinking() {
@@ -119,6 +113,12 @@ mod tests {
         assert!(!text.contains('…'), "{text}");
         assert!(SPIN.iter().any(|s| text.contains(s)), "{text}");
         assert!(text.contains("bob · copilot"), "{text}");
+        let head = text
+            .lines()
+            .find(|l| l.contains("bob · copilot"))
+            .unwrap_or("");
+        assert!(head.contains("正在思考中"), "{head}");
+        assert!(!head.contains(&hhmm(1_700_000_000_000)), "{head}");
         assert!(!text.contains("任务开"), "{text}");
         let col = UnicodeWidthStr::width(PROMPT) as u16;
         assert_eq!(cell_x(&term, "bob · copilot").unwrap(), col - 1, "{text}");

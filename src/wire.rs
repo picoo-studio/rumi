@@ -1,13 +1,14 @@
 use std::io;
 
 use bytes::Bytes;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{de::DeserializeOwned, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::protocol::MAX_FRAME;
 
 pub fn frame_of(msg: &impl Serialize) -> io::Result<Bytes> {
-    let body = serde_json::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let body =
+        serde_json::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if body.len() > MAX_FRAME {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too big"));
     }
@@ -17,7 +18,10 @@ pub fn frame_of(msg: &impl Serialize) -> io::Result<Bytes> {
     Ok(Bytes::from(buf))
 }
 
-pub async fn write_msg(w: &mut (impl AsyncWriteExt + Unpin), msg: &impl Serialize) -> io::Result<()> {
+pub async fn write_msg(
+    w: &mut (impl AsyncWriteExt + Unpin),
+    msg: &impl Serialize,
+) -> io::Result<()> {
     let framed = frame_of(msg)?;
     w.write_all(&framed).await?;
     w.flush().await?;

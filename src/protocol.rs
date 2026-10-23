@@ -72,6 +72,12 @@ pub enum ClientMsg {
         name: String,
         on: bool,
     },
+    /// This client owns a named agent. Each name is its own copilot process.
+    /// Dropped when the owner disconnects.
+    Mount {
+        name: String,
+        on: bool,
+    },
     /// Editor speaking as rumi. `to` is the asker being answered or notified.
     Rumi {
         to: String,
@@ -127,6 +133,12 @@ pub enum ServerMsg {
         /// This job speaks as rumi, not as the workspace owner.
         #[serde(default)]
         rumi: bool,
+        /// Voice to answer as. Empty means the receiving client.
+        #[serde(default)]
+        voice: String,
+        /// Where the other rumi turn is, if this job is the second slot.
+        #[serde(default)]
+        prior: String,
     },
     Prog {
         job_id: String,

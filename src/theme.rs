@@ -35,6 +35,7 @@ pub struct Palette {
     pub online: Color,
     pub ink: Color,
     pub rule: Color,
+    pub mention: Color,
 }
 
 const ACCENT: (u8, u8, u8) = (186, 154, 255);
@@ -47,6 +48,7 @@ const MIST: (u8, u8, u8) = (168, 170, 178);
 const ERR: (u8, u8, u8) = (232, 112, 112);
 const ONLINE: (u8, u8, u8) = (72, 199, 116);
 const RULE: (u8, u8, u8) = (189, 147, 249);
+const MENTION: (u8, u8, u8) = (90, 170, 255);
 
 pub struct ColorEnv {
     pub no_color: Option<String>,
@@ -138,7 +140,10 @@ fn auto_level(env: &ColorEnv) -> ColorLevel {
         return ColorLevel::Ansi256;
     }
     if term.contains("color")
-        || matches!(term.as_str(), "xterm" | "screen" | "vt100" | "ansi" | "linux")
+        || matches!(
+            term.as_str(),
+            "xterm" | "screen" | "vt100" | "ansi" | "linux"
+        )
     {
         return ColorLevel::Basic;
     }
@@ -177,6 +182,7 @@ impl Palette {
             online: Color::Reset,
             ink: Color::Reset,
             rule: Color::Reset,
+            mention: Color::Reset,
         }
     }
 
@@ -194,6 +200,7 @@ impl Palette {
                 online: rgb(ONLINE),
                 ink: Color::Black,
                 rule: rgb(RULE),
+                mention: rgb(MENTION),
             },
             ColorLevel::Ansi256 => Self {
                 accent: idx(ACCENT),
@@ -207,6 +214,7 @@ impl Palette {
                 online: idx(ONLINE),
                 ink: Color::Black,
                 rule: idx(RULE),
+                mention: idx(MENTION),
             },
             ColorLevel::Basic => Self {
                 accent: Color::LightMagenta,
@@ -220,6 +228,7 @@ impl Palette {
                 online: Color::LightGreen,
                 ink: Color::Black,
                 rule: Color::LightMagenta,
+                mention: Color::LightBlue,
             },
             ColorLevel::None => Self::plain(),
         }
@@ -240,6 +249,7 @@ impl Palette {
                 dim: Color::Indexed(238),
                 ink: Color::Black,
                 rule: Color::Indexed(238),
+                mention: Color::Indexed(253),
             },
             ColorLevel::Basic => Self {
                 self_corner: Color::White,
@@ -253,6 +263,7 @@ impl Palette {
                 dim: Color::DarkGray,
                 ink: Color::Black,
                 rule: Color::DarkGray,
+                mention: Color::White,
             },
             ColorLevel::None => Self::plain(),
         }
@@ -310,13 +321,23 @@ mod tests {
         assert_eq!(p.online, Color::Rgb(72, 199, 116));
         assert_eq!(p.ink, Color::Black);
         assert_eq!(p.rule, Color::Rgb(189, 147, 249));
+        assert_eq!(p.mention, Color::Rgb(90, 170, 255));
     }
 
     #[test]
     fn ansi256_does_not_emit_rgb() {
         let p = Palette::resolve(ThemeKind::Color, ColorLevel::Ansi256);
         let colors = [
-            p.accent, p.you, p.peer, p.self_corner, p.dim, p.gold, p.mist, p.err, p.online,
+            p.accent,
+            p.you,
+            p.peer,
+            p.self_corner,
+            p.dim,
+            p.gold,
+            p.mist,
+            p.err,
+            p.online,
+            p.mention,
         ];
         for c in colors {
             assert!(matches!(c, Color::Indexed(_)), "{c:?}");
@@ -337,6 +358,7 @@ mod tests {
         assert_eq!(p.err, Color::Red);
         assert_eq!(p.online, Color::LightGreen);
         assert_eq!(p.rule, Color::LightMagenta);
+        assert_eq!(p.mention, Color::LightBlue);
         assert_ne!(p.you, p.online);
     }
 
@@ -350,7 +372,7 @@ mod tests {
     #[test]
     fn gray_stays_on_the_ramp() {
         let p = Palette::resolve(ThemeKind::Gray, ColorLevel::TrueColor);
-        for c in [p.accent, p.you, p.peer, p.dim, p.self_corner] {
+        for c in [p.accent, p.you, p.peer, p.dim, p.self_corner, p.mention] {
             match c {
                 Color::Indexed(n) => assert!((232..=255).contains(&n), "{n}"),
                 other => panic!("gray must not be {other:?}"),

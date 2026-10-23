@@ -26,6 +26,8 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     }
     let parts: &[(&str, &str)] = if !hits(ui).is_empty() {
         &[("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]
+    } else if ui.name.is_empty() && !ui.busy {
+        &[("/名称", "起名"), ("tab", "本机名")]
     } else {
         &[("/", "命令")]
     };

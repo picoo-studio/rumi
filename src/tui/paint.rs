@@ -74,29 +74,6 @@ pub(super) fn push_side(
     }
 }
 
-pub(super) fn align_at(spans: Vec<Span<'static>>, pad: usize) -> Line<'static> {
-    let mut out = Vec::with_capacity(spans.len() + 1);
-    if pad > 0 {
-        out.push(Span::raw(" ".repeat(pad)));
-    }
-    out.extend(spans);
-    Line::from(out)
-}
-
-pub(super) fn align_center(spans: Vec<Span<'static>>, cols: usize) -> Line<'static> {
-    let w: usize = spans
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
-        .sum();
-    let pad = cols.saturating_sub(w) / 2;
-    let mut out = Vec::with_capacity(spans.len() + 1);
-    if pad > 0 {
-        out.push(Span::raw(" ".repeat(pad)));
-    }
-    out.extend(spans);
-    Line::from(out)
-}
-
 pub(super) fn align_right(spans: Vec<Span<'static>>, cols: usize) -> Line<'static> {
     let w: usize = spans
         .iter()
