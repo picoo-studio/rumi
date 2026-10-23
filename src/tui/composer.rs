@@ -14,7 +14,11 @@ pub(super) fn lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
     let room = cols.saturating_sub(prompt_w).max(1);
     let cursor_style = Style::default().bg(ui.palette.accent).fg(ui.palette.ink);
     if ui.input.is_empty() {
-        let hold = if ui.name.is_empty() && !ui.busy { "/名称" } else { "说点什么" };
+        let hold = if ui.name.is_empty() && !ui.busy {
+            "/名称"
+        } else {
+            "说点什么"
+        };
         return vec![Line::from(vec![
             Span::styled(PROMPT, Style::default().fg(ui.palette.accent)),
             Span::styled(" ", cursor_style),

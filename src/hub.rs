@@ -4,6 +4,7 @@
 //! 完成回推：Done / Error / Note 经 Outbox 进房间或私信。
 //! Streaming / Replace 不扇出。终稿前不画正文，token 不进房间。Done 自带全文。
 //! 慢客户端：WouldBlock / TimedOut / Interrupted 有限重试；BrokenPipe / ConnectionReset 才断。
+//! 坏帧丢掉，不断线。未知阶段（旧进程不认识 pulse）也一样。
 //! 队列满只丢旧进度和 Note，Sys / Msg / 终态必留，不因此踢人。
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -20,7 +21,7 @@ use tokio::task::JoinHandle;
 use crate::protocol::{
     nid, now_ms, valid_name, ClientMsg, Hist, Line, Phase, Scope, ServerMsg, RUMI, STOPPED,
 };
-use crate::wire::{frame_of, read_msg, write_frame};
+use crate::wire::{frame_of, read_msg, skippable_frame, write_frame};
 
 const HISTORY: usize = 80;
 const PROG_KEEP: usize = 4;
@@ -167,6 +168,10 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                         name = Some(h.on_client(&who, m));
                     }
                     Err(e) => {
+                        if skippable_frame(&e) {
+                            crate::log_err_here(&format!("坏帧，丢掉: {e}"));
+                            continue;
+                        }
                         if e.kind() != std::io::ErrorKind::UnexpectedEof {
                             drop_why = Some(e.to_string());
                         }
@@ -328,7 +333,8 @@ fn write_transient(e: &std::io::Error) -> bool {
 fn classify(msg: &ServerMsg) -> (Option<String>, bool) {
     match msg {
         ServerMsg::Prog {
-            phase: Phase::Note | Phase::Pulse, ..
+            phase: Phase::Note | Phase::Pulse,
+            ..
         } => (None, true),
         ServerMsg::Prog {
             phase: Phase::Thinking | Phase::Streaming | Phase::Replace,
@@ -379,7 +385,9 @@ impl Inner {
         if let Some(owner) = self.mounts.get(runner) {
             return self.clients.contains_key(owner).then(|| owner.clone());
         }
-        self.clients.contains_key(runner).then(|| runner.to_string())
+        self.clients
+            .contains_key(runner)
+            .then(|| runner.to_string())
     }
 
     fn presence(&self) -> ServerMsg {
@@ -765,6 +773,7 @@ impl Inner {
                         };
                         self.relay_prog(&msg);
                     }
+                    Phase::Other => {}
                     Phase::Done | Phase::Error => {
                         let Some(stored) = self.jobs.remove(&job_id) else {
                             return name.to_string();
@@ -1922,7 +1931,13 @@ mod tests {
         })
         .await;
         let done = until(&mut b, |m| {
-            matches!(m, ServerMsg::Prog { phase: Phase::Done, .. })
+            matches!(
+                m,
+                ServerMsg::Prog {
+                    phase: Phase::Done,
+                    ..
+                }
+            )
         })
         .await;
         assert!(matches!(done, ServerMsg::Prog { text, .. } if text == "pong"));
@@ -2125,9 +2140,10 @@ mod tests {
                 on: true,
             })
             .await;
-        let _ = until(&mut owner, |m| {
-            matches!(m, ServerMsg::Sys { text, .. } if text.contains("已授权"))
-        })
+        let _ = until(
+            &mut owner,
+            |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("已授权")),
+        )
         .await;
 
         bob.send(&ClientMsg::Say {
@@ -2137,10 +2153,7 @@ mod tests {
         })
         .await;
         let first = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
-        let ServerMsg::Job {
-            job_id, prior, ..
-        } = first
-        else {
+        let ServerMsg::Job { job_id, prior, .. } = first else {
             unreachable!()
         };
         assert!(prior.is_empty(), "{prior}");
@@ -2181,9 +2194,10 @@ mod tests {
             }
             _ => unreachable!(),
         }
-        let note = until(&mut bob, |m| {
-            matches!(m, ServerMsg::Sys { text, .. } if text.contains("前一段走到"))
-        })
+        let note = until(
+            &mut bob,
+            |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("前一段走到")),
+        )
         .await;
         assert!(matches!(note, ServerMsg::Sys { text, .. } if text.contains("正在改编辑器中")));
 
@@ -2194,9 +2208,10 @@ mod tests {
         })
         .await;
         assert!(!saw_job(&mut owner).await, "third rumi job launched");
-        let wait = until(&mut bob, |m| {
-            matches!(m, ServerMsg::Sys { text, .. } if text.contains("先排队"))
-        })
+        let wait = until(
+            &mut bob,
+            |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("先排队")),
+        )
         .await;
         assert!(matches!(wait, ServerMsg::Sys { text, .. } if text.starts_with("bob")));
         hub.shutdown().await;
@@ -2331,6 +2346,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_phase_does_not_drop() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+            .await
+            .unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let body = br#"{"t":"prog","job_id":"x","scope":"room","asker":"alice","to":null,"phase":"nope","text":"x"}"#;
+        let mut frame = Vec::with_capacity(4 + body.len());
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(body);
+        crate::wire::write_frame(&mut a.w, &frame).await.unwrap();
+        a.send(&ClientMsg::Say {
+            runner: None,
+            text: "还在".into(),
+            ask: false,
+        })
+        .await;
+        let _ = until(
+            &mut a,
+            |m| matches!(m, ServerMsg::Msg { text, .. } if text == "还在"),
+        )
+        .await;
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn hist_survives_restart() {
         let dir = scratch();
         {
@@ -2447,13 +2488,15 @@ mod tests {
             runner: Some("scribe".into()),
         })
         .await;
-        let first = until(&mut owner, |m| {
-            matches!(m, ServerMsg::Job { voice, .. } if voice == "coder")
-        })
+        let first = until(
+            &mut owner,
+            |m| matches!(m, ServerMsg::Job { voice, .. } if voice == "coder"),
+        )
         .await;
-        let second = until(&mut owner, |m| {
-            matches!(m, ServerMsg::Job { voice, .. } if voice == "scribe")
-        })
+        let second = until(
+            &mut owner,
+            |m| matches!(m, ServerMsg::Job { voice, .. } if voice == "scribe"),
+        )
         .await;
         let ServerMsg::Job { job_id, asker, .. } = first else {
             panic!("coder job");

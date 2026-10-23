@@ -25,6 +25,9 @@ pub enum Phase {
     Pulse,
     Done,
     Error,
+    /// 这版不认识的阶段。忽略，不断线。
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -278,6 +281,23 @@ mod tests {
         assert!(!valid_name(""));
         assert!(!valid_name("a b"));
         assert!(!valid_name("a/b"));
+    }
+
+    #[test]
+    fn unknown_phase_is_other() {
+        let phase: Phase = serde_json::from_str("\"nope\"").unwrap();
+        assert_eq!(phase, Phase::Other);
+        let msg: ClientMsg = serde_json::from_str(
+            r#"{"t":"prog","job_id":"x","scope":"room","asker":"a","to":null,"phase":"nope","text":"x"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            msg,
+            ClientMsg::Prog {
+                phase: Phase::Other,
+                ..
+            }
+        ));
     }
 
     #[test]

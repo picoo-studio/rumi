@@ -1,13 +1,13 @@
 //! 会话事件循环：键盘、网络、任务完成都是 Note。主循环不 sync 等 Copilot。
-//! Job：普通 ask 同时一个 inflight。rumi 执行中可再接一段，池子两段；第二段判续、改、停，并报前一段走到哪。断线把任务标成待重新指派，重连后重新 Say，等新 Job 再跑。
+//! Job：普通 ask 同时一个 inflight。rumi 执行中可再接一段，池子两段；第二段判续、改、停，从第一段运行日志汇总用户看不到的进展，日志不进房间。断线把任务标成待重新指派，重连后重新 Say，等新 Job 再跑。
 //! 不要对旧 job_id 发 Prog。完成回推：Prog 发回 hub，由房间汇合。/stop 才清队列。
 //! 画面在同目录的部位文件里。这里不要加绘制。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Stdout, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
@@ -28,7 +28,7 @@ use crate::copilot::{self, Ev, Opts};
 use crate::intent::{self, Act};
 use crate::protocol::{valid_name, ClientMsg, Hist, Phase, Scope, ServerMsg, RUMI, STOPPED};
 use crate::theme::{self, Palette};
-use crate::wire::{read_msg, write_msg};
+use crate::wire::{read_msg, skippable_frame, write_msg};
 
 mod composer;
 mod frame;
@@ -41,6 +41,7 @@ use frame::draw;
 
 const WHEEL: usize = 3;
 const RECONNECT_MAX: u32 = 6;
+const RECONNECT_STABLE: Duration = Duration::from_secs(8);
 
 pub struct ClientOpts {
     pub host: String,
@@ -83,6 +84,8 @@ struct Inflight {
     cancel: watch::Sender<bool>,
     job: JobReq,
     gen: u64,
+    /// 前一段运行日志。不进房间。第二段从这里汇总。
+    log: Arc<Mutex<RunLog>>,
 }
 
 #[derive(Clone)]
@@ -229,6 +232,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
     let mut recon_fails: u32 = 0;
+    let mut up_at: Option<Instant> = None;
     let recon_gen = Arc::new(AtomicU64::new(0));
     let mut job_gen = 0u64;
     let mut reissue_wait: u32 = 0;
@@ -262,9 +266,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
 
     loop {
         term.draw(|f| draw(f, &mut ui))?;
-        let thinking = ui.bubbles.iter().any(|b| {
-            visible(b, &ui) && matches!(b.phase, Phase::Thinking | Phase::Streaming)
-        });
+        let thinking = ui
+            .bubbles
+            .iter()
+            .any(|b| visible(b, &ui) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
         let note = tokio::select! {
             biased;
             note = rx.recv() => note,
@@ -277,13 +282,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         let Some(note) = note else { break };
         match note {
             Note::Key(ev) => {
-                if handle_key(
-                    &mut ui,
-                    ev,
-                    &mut input_hist,
-                    net_tx.as_ref(),
-                    &mut inflight,
-                ) {
+                if handle_key(&mut ui, ev, &mut input_hist, net_tx.as_ref(), &mut inflight) {
                     break;
                 }
                 if ui.want_update {
@@ -381,7 +380,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             ui.name = ui.login.clone();
                         }
                         save_name(&ui.name);
-                        recon_fails = 0;
+                        up_at = Some(Instant::now());
                         recon_gen.fetch_add(1, Ordering::SeqCst);
                         let (sx, sr) = mpsc::channel(64);
                         net_tx = Some(sx);
@@ -455,8 +454,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             voice_gen = voice_gen.wrapping_add(1);
                             let gen = voice_gen;
                             let name = req.voice.clone();
-                            let cancel =
-                                start_voice(req, net, tx.clone(), &bin, &cwd, true, gen);
+                            let cancel = start_voice(req, net, tx.clone(), &bin, &cwd, true, gen);
                             voices.insert(name, (gen, cancel));
                         }
                     } else if req.scope == Scope::Dm && !ui.accept_dm {
@@ -497,8 +495,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             }
                             Admit::Side => {
                                 if let Some(net) = net_tx.clone() {
-                                    if let Some(main) = inflight.as_ref().map(|j| j.cancel.clone())
-                                    {
+                                    if let Some(main) = inflight.as_ref() {
+                                        let cancel = main.cancel.clone();
+                                        let log = main.log.clone();
                                         reissue_wait = reissue_wait.saturating_sub(1);
                                         side_gen = side_gen.wrapping_add(1);
                                         side = Some(start_side(
@@ -507,7 +506,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                             tx.clone(),
                                             &bin,
                                             &cwd,
-                                            main,
+                                            cancel,
+                                            log,
                                             side_gen,
                                         ));
                                     } else {
@@ -574,6 +574,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 ui.toast = format!("{shown} · {path}");
                 net_tx = None;
                 if !ui.want_restart {
+                    let up_for = up_at.take().map(|t| t.elapsed());
+                    if reset_fail_streak(up_for) {
+                        recon_fails = 0;
+                    }
                     let why = ui.toast.clone();
                     schedule_reconnect(&mut ui, &mut recon_fails, &recon_gen, &tx, &opts, &why);
                 }
@@ -741,10 +745,7 @@ fn room_key(
             sync_comp(ui);
             if let Some(hit) = selected(ui) {
                 apply_hit(ui, &hit);
-            } else if ui.name.is_empty()
-                && ui.input.is_empty()
-                && valid_name(&ui.host_name)
-            {
+            } else if ui.name.is_empty() && ui.input.is_empty() && valid_name(&ui.host_name) {
                 ui.input = format!("/{}", ui.host_name);
                 ui.cursor = ui.input.chars().count();
             }
@@ -822,15 +823,6 @@ fn handle_cmd(
         let arg = parts.next().unwrap_or("").trim();
         match cmd {
             "quit" | "q" => return true,
-            "allow-all" => {
-                ui.allow_tools = true;
-                copilot::reset();
-                let bin = copilot::which_bin();
-                tokio::spawn(async move {
-                    let _ = copilot::warm(bin, true).await;
-                });
-                ui.toast = "已完全授权，可改文件".into();
-            }
             "update" => ui.want_update = true,
             "restart" => {
                 ui.want_restart = true;
@@ -1276,6 +1268,11 @@ fn spawn_boot(
     });
 }
 
+/// 连上超过 RECONNECT_STABLE 才把失败次数清零。短连接接着涨，避免刚重连又被踢时每 200ms 再来。
+fn reset_fail_streak(up_for: Option<Duration>) -> bool {
+    up_for.is_some_and(|d| d >= RECONNECT_STABLE)
+}
+
 fn backoff_ms(fails: u32) -> u64 {
     let shift = fails.saturating_sub(1).min(5);
     200u64.saturating_mul(1u64 << shift)
@@ -1383,7 +1380,13 @@ async fn net_loop(
                             return;
                         }
                     }
-                    Err(e) => break read_why(&e),
+                    Err(e) => {
+                        if skippable_frame(&e) {
+                            crate::log_err_here(&format!("坏帧，丢掉: {e}"));
+                            continue;
+                        }
+                        break read_why(&e);
+                    }
                 }
             }
         }
@@ -1557,9 +1560,11 @@ fn fill_side(
     if side.is_some() || inflight.is_none() {
         return;
     }
-    let Some(main) = inflight.as_ref().map(|j| j.cancel.clone()) else {
+    let Some(main) = inflight.as_ref() else {
         return;
     };
+    let cancel = main.cancel.clone();
+    let log = main.log.clone();
     let Some(job) = take_rumi(queue) else {
         return;
     };
@@ -1568,7 +1573,16 @@ fn fill_side(
         return;
     };
     *side_gen = side_gen.wrapping_add(1);
-    *side = Some(start_side(job, net, notes.clone(), bin, cwd, main, *side_gen));
+    *side = Some(start_side(
+        job,
+        net,
+        notes.clone(),
+        bin,
+        cwd,
+        cancel,
+        log,
+        *side_gen,
+    ));
 }
 
 fn reconnect_toast(again: bool, resumed: bool) -> String {
@@ -1743,9 +1757,11 @@ fn start_job(
     let bin = bin.to_path_buf();
     let cwd = cwd.to_path_buf();
     let kept = job.clone();
+    let log = Arc::new(Mutex::new(RunLog::default()));
+    let write = log.clone();
     tokio::spawn(async move {
         if job.rumi {
-            run_rumi(job, net, bin, cwd, cancel_rx, false, None).await;
+            run_rumi(job, net, bin, cwd, cancel_rx, false, None, write).await;
         } else {
             run_plain(job, net, bin, cwd, allow_tools, cancel_rx).await;
         }
@@ -1755,6 +1771,7 @@ fn start_job(
         cancel,
         job: kept,
         gen,
+        log,
     }
 }
 
@@ -1765,20 +1782,23 @@ fn start_side(
     bin: &std::path::Path,
     cwd: &std::path::Path,
     main_cancel: watch::Sender<bool>,
+    log: Arc<Mutex<RunLog>>,
     gen: u64,
 ) -> Inflight {
     let (cancel, cancel_rx) = watch::channel(false);
     let bin = bin.to_path_buf();
     let cwd = cwd.to_path_buf();
     let kept = job.clone();
+    let seen = log.clone();
     tokio::spawn(async move {
-        run_rumi(job, net, bin, cwd, cancel_rx, true, Some(main_cancel)).await;
+        run_rumi(job, net, bin, cwd, cancel_rx, true, Some(main_cancel), seen).await;
         let _ = notes.send(Note::SideIdle(gen));
     });
     Inflight {
         cancel,
         job: kept,
         gen,
+        log,
     }
 }
 
@@ -1828,7 +1848,7 @@ async fn run_plain(
     finish(
         &net,
         &job,
-        drive(&net, &job, opts, cancel, true, false, &job.voice).await,
+        drive(&net, &job, opts, cancel, true, false, &job.voice, None).await,
     )
     .await;
 }
@@ -1848,6 +1868,7 @@ async fn run_rumi(
     cancel: watch::Receiver<bool>,
     side: bool,
     main_cancel: Option<watch::Sender<bool>>,
+    log: Arc<Mutex<RunLog>>,
 ) {
     let asked = prompt_text(&job.text);
     let prior = job.prior.clone();
@@ -1856,7 +1877,7 @@ async fn run_rumi(
         let _ = net
             .send(prog(&job, Phase::Thinking, "正在判断这句".into()))
             .await;
-        match judge_steer(&job, &net, &bin, &cwd, &cancel, &asked, &prior).await {
+        match judge_steer(&job, &net, &bin, &cwd, &cancel, &asked, &prior, &log).await {
             SteerStep::Died(e) => {
                 finish(&net, &job, Err(e)).await;
                 return;
@@ -1883,7 +1904,10 @@ async fn run_rumi(
                     finish(&net, &job, Err("回复没发出去".into())).await;
                     return;
                 }
-                edit_turn(&job, &net, bin, cwd, cancel, true, &asked, &prior, true).await;
+                edit_turn(
+                    &job, &net, bin, cwd, cancel, true, &asked, &prior, true, &log,
+                )
+                .await;
                 return;
             }
             SteerStep::Follow => {}
@@ -1891,7 +1915,7 @@ async fn run_rumi(
     }
     if !intent::needs_confirm(intent::parse(&asked)) {
         chat_turn(
-            &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped,
+            &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log,
         )
         .await;
         return;
@@ -1909,12 +1933,14 @@ async fn run_rumi(
                 copilot::classify_prompt(&job.asker, &asked),
                 &prior,
                 stopped,
+                &run_seen(side, &log),
             ),
         },
         cancel.clone(),
         false,
         side,
         "",
+        write_log(side, &log),
     )
     .await
     {
@@ -1928,7 +1954,7 @@ async fn run_rumi(
         Act::Reply(text) => finish(&net, &job, Ok(text)).await,
         Act::Chat => {
             chat_turn(
-                &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped,
+                &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log,
             )
             .await;
         }
@@ -1944,7 +1970,10 @@ async fn run_rumi(
                 finish(&net, &job, Err("回复没发出去".into())).await;
                 return;
             }
-            edit_turn(&job, &net, bin, cwd, cancel, side, &asked, &prior, stopped).await;
+            edit_turn(
+                &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log,
+            )
+            .await;
         }
     }
 }
@@ -1957,6 +1986,7 @@ async fn judge_steer(
     cancel: &watch::Receiver<bool>,
     asked: &str,
     prior: &str,
+    log: &Mutex<RunLog>,
 ) -> SteerStep {
     if let Some(steer) = intent::steer_local(asked) {
         return match steer {
@@ -1971,12 +2001,13 @@ async fn judge_steer(
         Opts {
             bin: bin.to_path_buf(),
             cwd: cwd.to_path_buf(),
-            prompt: copilot::steer_prompt(&job.asker, asked, prior),
+            prompt: copilot::steer_prompt(&job.asker, asked, prior, &run_seen(true, log)),
         },
         cancel.clone(),
         false,
         true,
         "",
+        None,
     )
     .await
     {
@@ -1996,16 +2027,39 @@ fn halt_main(cancel: Option<&watch::Sender<bool>>) {
     }
 }
 
-fn pin_prior(prompt: String, prior: &str, stopped: bool) -> String {
-    if prior.is_empty() {
-        return prompt;
+fn pin_prior(prompt: String, prior: &str, stopped: bool, log: &str) -> String {
+    let log = log.trim();
+    if log.is_empty() {
+        if prior.is_empty() {
+            return prompt;
+        }
+        let head = if stopped {
+            format!("前一段已停。进度：{prior}\n按当前这句做。回复里带一句这个进度。\n")
+        } else {
+            format!("前一段还在进行，进度：{prior}\n回复里用一句话带上这个进度。不要停前一段。\n")
+        };
+        return format!("{head}{prompt}");
     }
-    let head = if stopped {
-        format!("前一段已停。进度：{prior}\n按当前这句做。回复里带一句这个进度。\n")
+    let note = if stopped {
+        "前一段已停。下面是它的运行日志，用户看不到。对话列表用户看得到，不要复述，也不要只说转圈上的状态。从日志里汇总用户还不知道的关键进展，短。日志里的密钥不要写出来。按当前这句做。\n"
     } else {
-        format!("前一段还在进行，进度：{prior}\n回复里用一句话带上这个进度。不要停前一段。\n")
+        "前一段还在进行。下面是它的运行日志，用户看不到。对话列表用户看得到，不要复述，也不要只说转圈上的状态。从日志里汇总用户还不知道的关键进展，短。日志里的密钥不要写出来。不要停前一段。\n"
     };
-    format!("{head}{prompt}")
+    let block = format!("{note}日志：\n{log}\n");
+    insert_before_ask(prompt, &block)
+}
+
+fn insert_before_ask(prompt: String, block: &str) -> String {
+    for mark in ["当前消息（来自 ", "原话："] {
+        if let Some(i) = prompt.rfind(mark) {
+            let mut out = String::with_capacity(prompt.len() + block.len());
+            out.push_str(&prompt[..i]);
+            out.push_str(block);
+            out.push_str(&prompt[i..]);
+            return out;
+        }
+    }
+    format!("{block}{prompt}")
 }
 
 async fn chat_turn(
@@ -2018,6 +2072,7 @@ async fn chat_turn(
     asked: &str,
     prior: &str,
     stopped: bool,
+    log: &Arc<Mutex<RunLog>>,
 ) {
     let _ = net
         .send(prog(job, Phase::Thinking, "正在接通中".into()))
@@ -2029,9 +2084,15 @@ async fn chat_turn(
             copilot::rumi_chat_prompt(&job.asker, asked, &job.transcript),
             prior,
             stopped,
+            &run_seen(side, log),
         ),
     };
-    finish(net, job, drive(net, job, opts, cancel, true, side, "").await).await;
+    finish(
+        net,
+        job,
+        drive(net, job, opts, cancel, true, side, "", write_log(side, log)).await,
+    )
+    .await;
 }
 
 async fn edit_turn(
@@ -2044,6 +2105,7 @@ async fn edit_turn(
     asked: &str,
     prior: &str,
     stopped: bool,
+    log: &Arc<Mutex<RunLog>>,
 ) {
     let _ = net
         .send(prog(job, Phase::Thinking, "正在改编辑器中".into()))
@@ -2058,12 +2120,14 @@ async fn edit_turn(
                 copilot::prompt_for(job.scope, &job.asker, asked, &job.transcript, true, true),
                 prior,
                 stopped,
+                &run_seen(side, log),
             ),
         },
         cancel,
         true,
         side,
         "",
+        write_log(side, log),
     )
     .await;
     let notice = match &edited {
@@ -2082,6 +2146,19 @@ async fn edit_turn(
     }
 }
 
+/// 纯状态已经在转圈上。这种不要再由 rumi 发一条。
+fn rumi_key_text(text: &str) -> Option<&str> {
+    let t = text.trim();
+    if t.is_empty() || t == "仍在进行" || t == "正在思考中" {
+        return None;
+    }
+    if t.starts_with("正在") && t.ends_with('中') && !t.contains('·') && t.chars().count() <= 12
+    {
+        return None;
+    }
+    Some(t)
+}
+
 async fn drive(
     net: &mpsc::Sender<ClientMsg>,
     job: &JobReq,
@@ -2090,21 +2167,60 @@ async fn drive(
     stream: bool,
     side: bool,
     voice: &str,
+    log: Option<Arc<Mutex<RunLog>>>,
 ) -> Result<String, String> {
     let (ev_tx, mut ev_rx) = mpsc::channel(32);
     let net2 = net.clone();
     let meta = job.clone();
     let forward = async move {
+        let mut said = String::new();
+        let mut draft = String::new();
         while let Some(ev) = ev_rx.recv().await {
+            if let Some(log) = &log {
+                let mut guard = log.lock().unwrap();
+                match &ev {
+                    Ev::Trace(s) => guard.push(s),
+                    Ev::Delta(s) => {
+                        draft.push_str(s);
+                        guard.set_draft(&draft);
+                    }
+                    Ev::Replace(s) => {
+                        draft = s.clone();
+                        guard.set_draft(&draft);
+                    }
+                    _ => {}
+                }
+            }
+            // Trace 只留在运行日志里，不进房间。
+            if matches!(ev, Ev::Trace(_)) {
+                continue;
+            }
             if !stream {
                 continue;
             }
             // 终稿前不画正文。Delta / Replace 只留在本机 Acc，不进房间。
+            // rumi 的首句不再另起一条插到转圈上面。关键信息由 rumi 一个用户发。
+            if meta.rumi {
+                if let Ev::Note(s) | Ev::Pulse(s) = &ev {
+                    if let Some(text) = rumi_key_text(s) {
+                        if text != said {
+                            said = text.to_string();
+                            let _ = net2
+                                .send(ClientMsg::Rumi {
+                                    to: meta.asker.clone(),
+                                    text: said.clone(),
+                                })
+                                .await;
+                        }
+                    }
+                    continue;
+                }
+            }
             let (phase, text) = match ev {
                 Ev::Status(s) => (Phase::Thinking, s),
                 Ev::Note(s) => (Phase::Note, s),
                 Ev::Pulse(s) => (Phase::Pulse, s),
-                Ev::Delta(_) | Ev::Replace(_) => continue,
+                Ev::Delta(_) | Ev::Replace(_) | Ev::Trace(_) => continue,
             };
             let _ = net2.send(prog(&meta, phase, text)).await;
         }
@@ -2121,6 +2237,100 @@ async fn drive(
     };
     let (res, _) = tokio::join!(work, forward);
     res
+}
+
+/// 第一段的运行日志。用户看不到。第二段问询从这里汇总，不从对话列表打住。
+#[derive(Default)]
+struct RunLog {
+    lines: VecDeque<String>,
+    draft: String,
+}
+
+impl RunLog {
+    fn push(&mut self, line: &str) {
+        let line = copilot::one_line(line);
+        if !worth_log(&line) {
+            return;
+        }
+        if self.lines.back().map(String::as_str) == Some(line.as_str()) {
+            return;
+        }
+        self.lines.push_back(line);
+        while self.lines.len() > 12 {
+            self.lines.pop_front();
+        }
+    }
+
+    fn set_draft(&mut self, text: &str) {
+        self.draft = draft_clip(text);
+    }
+
+    fn snapshot(&self) -> String {
+        let mut s = String::new();
+        for line in &self.lines {
+            if !s.is_empty() {
+                s.push('\n');
+            }
+            s.push_str(line);
+        }
+        if !self.draft.is_empty() {
+            if !s.is_empty() {
+                s.push('\n');
+            }
+            s.push_str("草稿：");
+            s.push_str(&self.draft);
+        }
+        s
+    }
+}
+
+fn worth_log(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty()
+        || t == "仍在进行"
+        || t == "正在思考中"
+        || t == "正在接通中"
+        || t == "正在发送中"
+    {
+        return false;
+    }
+    // 转圈上的短状态，用户看得到，不算日志。
+    if t.starts_with("正在") && t.ends_with('中') && !t.contains(' ') && t.chars().count() <= 12
+    {
+        return false;
+    }
+    true
+}
+
+fn draft_clip(text: &str) -> String {
+    let raw = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .next_back()
+        .unwrap_or("");
+    let count = raw.chars().count();
+    if count <= 72 {
+        return raw.to_string();
+    }
+    let mut out = String::from("…");
+    out.extend(raw.chars().skip(count - 71));
+    out
+}
+
+fn run_seen(side: bool, log: &Mutex<RunLog>) -> String {
+    if !side {
+        return String::new();
+    }
+    log.lock().unwrap().snapshot()
+}
+
+fn write_log(side: bool, log: &Arc<Mutex<RunLog>>) -> Option<Arc<Mutex<RunLog>>> {
+    if side {
+        None
+    } else {
+        Some(log.clone())
+    }
 }
 
 async fn finish(net: &mpsc::Sender<ClientMsg>, job: &JobReq, res: Result<String, String>) {
@@ -2205,17 +2415,20 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             save_name(&name);
             ui.toast = format!("已改名为 {name}");
         }
-        ServerMsg::Sys { text, ts } => ui.bubbles.push(Bubble {
-            job_id: None,
-            scope: Scope::Room,
-            peer: None,
-            kind: Kind::Sys,
-            from: RUMI.into(),
-            text,
-            status: String::new(),
-            phase: Phase::Done,
-            ts,
-        }),
+        ServerMsg::Sys { text, ts } => park_above_live(
+            ui,
+            Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Sys,
+                from: RUMI.into(),
+                text,
+                status: String::new(),
+                phase: Phase::Done,
+                ts,
+            },
+        ),
         ServerMsg::Msg {
             id,
             scope,
@@ -2226,17 +2439,20 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         } => {
             let peer = dm_peer(&ui.name, scope, &from, to.as_deref());
             note_unread(ui, scope, peer.as_deref());
-            ui.bubbles.push(Bubble {
-                job_id: Some(id),
-                scope,
-                peer,
-                kind: Kind::Human,
-                from,
-                text,
-                status: String::new(),
-                phase: Phase::Done,
-                ts,
-            });
+            park_above_live(
+                ui,
+                Bubble {
+                    job_id: Some(id),
+                    scope,
+                    peer,
+                    kind: Kind::Human,
+                    from,
+                    text,
+                    status: String::new(),
+                    phase: Phase::Done,
+                    ts,
+                },
+            );
         }
         ServerMsg::Prog {
             job_id,
@@ -2257,6 +2473,9 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }),
             };
             let _ = to;
+            if phase == Phase::Other {
+                return;
+            }
             if phase == Phase::Pulse {
                 let text = text.trim();
                 if !text.is_empty() {
@@ -2320,7 +2539,7 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                         b.text = text;
                         b.status.clear();
                     }
-                    Phase::Note | Phase::Pulse => {}
+                    Phase::Note | Phase::Pulse | Phase::Other => {}
                 }
             } else {
                 let bubble = Bubble {
@@ -2350,6 +2569,14 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             }
         }
         ServerMsg::Job { .. } => {}
+    }
+}
+
+fn park_above_live(ui: &mut UiState, bubble: Bubble) {
+    if let Some(i) = transcript::insert_at_before_live(&ui.bubbles, bubble.scope) {
+        ui.bubbles.insert(i, bubble);
+    } else {
+        ui.bubbles.push(bubble);
     }
 }
 
@@ -2534,7 +2761,6 @@ enum Slot {
 }
 
 const CMDS: &[(&str, &str, bool)] = &[
-    ("allow-all", "完全授权，可改文件", false),
     ("update", "编译并重启", false),
     ("restart", "重启", false),
     ("stop", "停掉当前任务", false),
@@ -2928,7 +3154,10 @@ fn name_cmd_before(chars: &[char], word_start: usize) -> bool {
 }
 
 fn is_name_cmd(word: &str) -> bool {
-    matches!(word, "/msg" | "/open" | "/grant" | "/revoke" | "/name" | "/名称")
+    matches!(
+        word,
+        "/msg" | "/open" | "/grant" | "/revoke" | "/name" | "/名称"
+    )
 }
 
 fn insert_at(s: &mut String, cursor: &mut usize, ch: char) {
@@ -3102,6 +3331,19 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     #[test]
+    fn rumi_key_skips_bare_status() {
+        assert_eq!(rumi_key_text(""), None);
+        assert_eq!(rumi_key_text("正在思考中"), None);
+        assert_eq!(rumi_key_text("仍在进行"), None);
+        assert_eq!(rumi_key_text("正在读文件中"), None);
+        assert_eq!(rumi_key_text("看 auth"), Some("看 auth"));
+        assert_eq!(
+            rumi_key_text("先看输入框 · 看 auth"),
+            Some("先看输入框 · 看 auth")
+        );
+    }
+
+    #[test]
     fn drop_keeps_the_io_reason() {
         let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unexpected eof");
         assert!(read_why(&eof).starts_with("hub 关掉了连接"));
@@ -3132,6 +3374,7 @@ mod tests {
             cancel,
             job: job("run"),
             gen: 1,
+            log: Arc::new(Mutex::new(RunLog::default())),
         });
         let mut queue = VecDeque::from([job("wait")]);
         assert!(park_job(&mut inflight, &mut queue));
@@ -3171,6 +3414,7 @@ mod tests {
             cancel,
             job: job("run"),
             gen: 1,
+            log: Arc::new(Mutex::new(RunLog::default())),
         });
         let queue = VecDeque::from([job("wait")]);
         assert!(tracked(&inflight, &None, &queue, "run"));
@@ -3179,6 +3423,46 @@ mod tests {
         let mut parked = VecDeque::from([job("old")]);
         mark_reissue(&mut parked[0]);
         assert!(!tracked(&None, &None, &parked, "old"));
+    }
+
+    #[test]
+    fn second_ask_reads_run_log_after_transcript() {
+        let prompt = "最近:\nada: 在吗\n当前消息（来自 ada）:\n卡在哪了\n".to_string();
+        let out = pin_prior(
+            prompt,
+            "正在读文件中",
+            false,
+            "正在读文件中 src/tui/mod.rs\n草稿：卡在首句",
+        );
+        let log_at = out.find("运行日志").expect(&out);
+        let recent_at = out.find("最近:").expect(&out);
+        let ask_at = out.find("当前消息").expect(&out);
+        assert!(recent_at < log_at && log_at < ask_at, "{out}");
+        assert!(out.contains("不要复述"), "{out}");
+        assert!(out.contains("src/tui/mod.rs"), "{out}");
+        assert!(!out.contains("回复里用一句话带上这个进度"), "{out}");
+        let bare = pin_prior("正文".into(), "刚开始", false, "");
+        assert!(bare.contains("回复里用一句话带上这个进度"), "{bare}");
+        assert!(!bare.contains("运行日志"), "{bare}");
+    }
+
+    #[test]
+    fn run_log_keeps_targets_and_replaces_draft() {
+        let mut log = RunLog::default();
+        log.push("正在思考中");
+        log.push("正在读文件中");
+        log.push("正在读文件中 src/tui/mod.rs");
+        log.push("正在读文件中 src/tui/mod.rs");
+        log.set_draft("先看输入框");
+        log.set_draft("卡在首句拆条");
+        let s = log.snapshot();
+        assert!(!s.contains("正在思考中"), "{s}");
+        assert!(!s.lines().any(|l| l == "正在读文件中"), "{s}");
+        assert_eq!(s.matches("src/tui/mod.rs").count(), 1, "{s}");
+        assert!(s.contains("草稿：卡在首句拆条"), "{s}");
+        assert!(!s.contains("先看输入框"), "{s}");
+        log.set_draft("");
+        assert!(!log.snapshot().contains("草稿"), "{}", log.snapshot());
     }
 
     #[test]
@@ -3199,6 +3483,7 @@ mod tests {
             cancel,
             job: job("run"),
             gen: 1,
+            log: Arc::new(Mutex::new(RunLog::default())),
         });
         let mut queue = VecDeque::from([job("wait")]);
         assert!(suspend(&mut inflight, &mut None, &mut queue));
@@ -3307,6 +3592,13 @@ mod tests {
         assert_eq!(reconnect_toast(true, false), "已重连");
         assert_eq!(reconnect_toast(false, true), "断线任务已重试");
         assert!(reconnect_toast(false, false).is_empty());
+    }
+
+    #[test]
+    fn short_session_keeps_the_fail_streak() {
+        assert!(!reset_fail_streak(None));
+        assert!(!reset_fail_streak(Some(Duration::from_secs(1))));
+        assert!(reset_fail_streak(Some(RECONNECT_STABLE)));
     }
 
     #[test]
@@ -3527,12 +3819,49 @@ mod tests {
     }
 
     #[test]
+    fn live_stays_under_system_message() {
+        let mut ui = sample();
+        apply_server(
+            &mut ui,
+            ServerMsg::Sys {
+                text: "收到".into(),
+                ts: 3,
+            },
+        );
+        apply_server(
+            &mut ui,
+            ServerMsg::Msg {
+                id: "later".into(),
+                scope: Scope::Room,
+                from: "carol".into(),
+                to: None,
+                text: "后来的话".into(),
+                ts: 4,
+            },
+        );
+        let sys = ui.bubbles.iter().position(|b| b.text == "收到").unwrap();
+        let msg = ui
+            .bubbles
+            .iter()
+            .position(|b| b.text == "后来的话")
+            .unwrap();
+        let spin = ui
+            .bubbles
+            .iter()
+            .position(|b| b.phase == Phase::Thinking)
+            .unwrap();
+        assert!(sys < spin, "system message should sit above the spinner");
+        assert!(msg < spin, "history should not land under the spinner");
+        assert!(sys < msg);
+    }
+
+    #[test]
     fn slash_and_at_complete() {
         let mut ui = sample();
-        ui.input = "/al".into();
+        ui.input = "/up".into();
         ui.cursor = 3;
         press(&mut ui, tab());
-        assert_eq!(ui.input, "/allow-all");
+        assert_eq!(ui.input, "/update");
 
         ui.input = "@b".into();
         ui.cursor = 2;

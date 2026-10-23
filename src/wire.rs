@@ -34,6 +34,11 @@ pub async fn write_frame(w: &mut (impl AsyncWriteExt + Unpin), frame: &[u8]) -> 
     Ok(())
 }
 
+/// 整帧已读完、JSON 不认识。流还对齐，可以丢掉。超长帧没读 body，不能跳。
+pub fn skippable_frame(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::InvalidData && !e.to_string().contains("frame too big")
+}
+
 pub async fn read_msg<T: DeserializeOwned>(r: &mut (impl AsyncReadExt + Unpin)) -> io::Result<T> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf).await?;
@@ -44,4 +49,19 @@ pub async fn read_msg<T: DeserializeOwned>(r: &mut (impl AsyncReadExt + Unpin)) 
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await?;
     serde_json::from_slice(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_error_is_skippable_oversize_is_not() {
+        let parse = io::Error::new(io::ErrorKind::InvalidData, "unknown variant `pulse`");
+        assert!(skippable_frame(&parse));
+        let big = io::Error::new(io::ErrorKind::InvalidData, "frame too big");
+        assert!(!skippable_frame(&big));
+        let eof = io::Error::new(io::ErrorKind::UnexpectedEof, "early eof");
+        assert!(!skippable_frame(&eof));
+    }
 }

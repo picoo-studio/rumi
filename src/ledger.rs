@@ -34,6 +34,21 @@ const ROWS: &[Row] = &[
         note: "对话气泡。折行不在这。",
     },
     Row {
+        phrases: &["第一句", "关键信息", "另起一条"],
+        at: "src/tui/mod.rs",
+        note: "被@后的首句不另起一条。关键信息由 rumi 发，不插到转圈上面。",
+    },
+    Row {
+        phrases: &["第二次", "问询", "运行日志", "对话列表"],
+        at: "src/tui/mod.rs",
+        note: "第二次问询读前一段运行日志，不复述对话列表。日志不进房间。",
+    },
+    Row {
+        phrases: &["第二次", "问询", "运行日志"],
+        at: "src/copilot.rs",
+        note: "工具目标进 Trace，不进房间。",
+    },
+    Row {
         phrases: &["比例", "布局"],
         at: "src/tui/frame.rs",
         note: "上对话，下底栏。改比例才动这里。",
@@ -57,6 +72,16 @@ const ROWS: &[Row] = &[
         phrases: &["修改权限", "编辑权限"],
         at: "src/hub.rs",
         note: "谁能让 rumi 改代码。Grant 和 editors。",
+    },
+    Row {
+        phrases: &["断连", "断线", "重连"],
+        at: "src/hub.rs",
+        note: "坏帧和未知阶段不断线。旧进程不认识的枚举会踢人。",
+    },
+    Row {
+        phrases: &["断连", "断线", "重连"],
+        at: "src/tui/mod.rs",
+        note: "重连在这。短连接不清失败次数。",
     },
 ];
 

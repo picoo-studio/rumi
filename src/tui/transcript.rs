@@ -15,9 +15,10 @@ pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "
 /// 别人的气泡右缘停在屏宽的 8/10，右边留 2/10。
 /// 同一人五分钟内的连发算一段，只留一次名字和时间。
 /// 连发用连接线接上，不用拐角分隔。一段只在尾行留一个右拐角。
-/// 话没说完不画正文，也不画拐角。进度跟在人名后面，这一行不出钟点。
-/// 满一分钟，转圈上改成「N 分钟 · 状态」。关键信息贴在这一行下面，不另起一条。
-/// 终稿到了才补钟点，正文和拐角跟着一起补。半截和中途替换都会被终稿盖掉，先露再盖就是闪。
+/// 没出话时不画正文，也不画拐角。进度跟人名同一行，这一行不出钟点。
+/// 有话之后，进度落到最新一条下面，钟点跟在文案后面。没定稿仍不画拐角。
+/// 满一分钟，转圈上改成「N 分钟 · 状态」。关键信息贴在转圈下面，不另起一条。
+/// 半截和中途替换都会被终稿盖掉，先露再盖就是闪。
 /// 带时间的新段前面空一行。
 /// 名字可点。点了往输入框补 @名字，光标留在后面。
 /// 一段定稿的尾巴有 ↩。点了把这段引用进输入框，不发送。
@@ -119,6 +120,21 @@ fn same_turn(a: &Bubble, b: &Bubble) -> bool {
         && a.ts.abs_diff(b.ts) <= CLUSTER
 }
 
+/// 系统消息和后来的历史插在整段执行前面。转圈留在系统消息下面，不把历史压到转圈下面。
+pub(super) fn insert_at_before_live(
+    bubbles: &[Bubble],
+    scope: crate::protocol::Scope,
+) -> Option<usize> {
+    let live = bubbles
+        .iter()
+        .position(|b| b.scope == scope && matches!(b.phase, Phase::Thinking | Phase::Streaming))?;
+    let mut at = live;
+    while at > 0 && same_turn(&bubbles[at - 1], &bubbles[live]) {
+        at -= 1;
+    }
+    Some(at)
+}
+
 fn bubble_cap(cols: usize) -> usize {
     let max = cols.max(1);
     (cols * 2 / 3).clamp(1, max)
@@ -142,7 +158,7 @@ fn push_bubble(
     let Some(head) = group.first().copied() else {
         return;
     };
-    let color = speaker_color(&ui.palette, &head.from, head.kind, &ui.name);
+    let color = speaker_color(&ui.palette);
     let own = head.from == ui.name;
     let name = if head.from == RUMI {
         RUMI.to_string()
@@ -155,10 +171,16 @@ fn push_bubble(
     } else {
         head.from.clone()
     };
-    // 没说完：进度跟人名同一行，不出钟点。满一分钟才把经过写进转圈。
+    // 没出话：进度跟人名同一行，不出钟点。有话后进度落到最新一条下面，钟点跟文案。
     let open = group.iter().any(|b| !speech_settled(b.phase));
     let open_b = group.iter().rev().find(|b| !speech_settled(b.phase));
-    let beat = if open {
+    let spoken = group
+        .iter()
+        .rev()
+        .find(|b| speech_settled(b.phase) && !b.text.trim().is_empty());
+    let parked = open && spoken.is_some();
+    let spoken_ts = spoken.map(|b| b.ts).unwrap_or(head.ts);
+    let live = if open {
         let status = open_b.map(|b| b.status.as_str()).unwrap_or("");
         let ts = open_b.map(|b| b.ts).unwrap_or(head.ts);
         let marked = open_b
@@ -166,10 +188,19 @@ fn push_bubble(
             .is_some_and(|id| ui.pulses.contains_key(id));
         working_line(ui, status, shown_mins(ts, marked))
     } else {
+        String::new()
+    };
+    let beat = if parked {
+        String::new()
+    } else if open {
+        live.clone()
+    } else {
         hhmm(head.ts)
     };
     let pulse = if open { pulse_text(ui, group) } else { None };
-    let reserve = if open {
+    let reserve = if beat.is_empty() {
+        0
+    } else if open {
         2 + UnicodeWidthStr::width(beat.as_str())
     } else {
         8
@@ -187,17 +218,19 @@ fn push_bubble(
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
     }
-    let beat = if meta.is_empty() {
-        beat
-    } else {
-        format!("  {beat}")
-    };
-    let beat_style = Style::default().fg(if open {
-        ui.palette.mist
-    } else {
-        ui.palette.dim
-    });
-    meta.push(Span::styled(beat, beat_style));
+    if !beat.is_empty() {
+        let beat = if meta.is_empty() {
+            beat
+        } else {
+            format!("  {beat}")
+        };
+        let beat_style = Style::default().fg(if open {
+            ui.palette.mist
+        } else {
+            ui.palette.dim
+        });
+        meta.push(Span::styled(beat, beat_style));
+    }
     let indent = UnicodeWidthStr::width(PROMPT);
     let wrap_w = if mine {
         cap.saturating_sub(2).max(1)
@@ -217,8 +250,10 @@ fn push_bubble(
         let body = b.text.clone();
         let style = if b.phase == Phase::Error {
             Style::default().fg(ui.palette.err)
+        } else if mine {
+            Style::default().fg(ui.palette.self_corner)
         } else {
-            Style::default()
+            Style::default().fg(ui.palette.reply)
         };
         let part = paint_body(ui, &body, style, wrap_w);
         // 折行后按这一条里最长的一行，不按最后一行。
@@ -283,8 +318,10 @@ fn push_bubble(
         head_line.extend(meta);
         push_side(lines, head_line, cols, false);
         remember_names(names, lines, name_at, &chips);
-        if let Some(detail) = &pulse {
-            push_pulse(lines, ui, detail, wrap_w, cols, false);
+        if !parked {
+            if let Some(detail) = &pulse {
+                push_pulse(lines, ui, detail, wrap_w, cols, false);
+            }
         }
         let merged = parts.len() > 1;
         let last_i = parts.len().saturating_sub(1);
@@ -304,9 +341,16 @@ fn push_bubble(
                 if let Some(row) = last_row {
                     let mut spans = peer_lead(indent, link_glyph(merged, true, r), color);
                     spans.extend(row);
+                    if parked {
+                        spans.push(Span::raw("  ".to_string()));
+                        spans.push(Span::styled(
+                            hhmm(spoken_ts),
+                            Style::default().fg(ui.palette.dim),
+                        ));
+                    }
                     push_side(lines, spans, cols, false);
                 }
-                if !settled {
+                if parked || !settled {
                     continue;
                 }
                 let at = indent + width + 1;
@@ -358,6 +402,12 @@ fn push_bubble(
                     push_side(lines, tail, cols, false);
                     remember(marks, lines, indent, ask_w, text);
                 }
+            }
+        }
+        if parked {
+            push_live(lines, ui, &live, cols);
+            if let Some(detail) = &pulse {
+                push_pulse(lines, ui, detail, wrap_w, cols, false);
             }
         }
     }
@@ -417,7 +467,7 @@ fn tail_icons(ui: &UiState, reply: Option<String>, ask: Option<String>) -> Vec<T
     if let Some(text) = reply {
         icons.push(TailIcon {
             glyph: REPLY,
-            style: Style::default().fg(ui.palette.accent),
+            style: Style::default().fg(ui.palette.reply),
             ask: false,
             text,
         });
@@ -677,14 +727,8 @@ fn error_line(line: &str) -> bool {
         || lower.contains("referenceerror:")
 }
 
-fn speaker_color(palette: &Palette, name: &str, kind: Kind, me: &str) -> Color {
-    if kind == Kind::Copilot || name == "copilot" {
-        palette.accent
-    } else if !me.is_empty() && name == me {
-        palette.you
-    } else {
-        palette.peer
-    }
+fn speaker_color(palette: &Palette) -> Color {
+    palette.mention
 }
 
 fn paint_body(ui: &UiState, text: &str, base: Style, width: usize) -> Vec<Vec<Span<'static>>> {
@@ -754,7 +798,7 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
     if let Some(name) = names.iter().find(|n| {
         !n.is_empty() && after.starts_with(n.as_str()) && trail_boundary(text, at + 1 + n.len())
     }) {
-        return Some((at + 1 + name.len(), ui.palette.mention));
+        return Some((at + 1 + name.len(), speaker_color(&ui.palette)));
     }
     if !token_start(text, at) {
         return None;
@@ -767,7 +811,7 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
     if token != RUMI && token != "copilot" && !valid_name(token) {
         return None;
     }
-    Some((at + 1 + token.len(), ui.palette.mention))
+    Some((at + 1 + token.len(), speaker_color(&ui.palette)))
 }
 
 fn working_line(ui: &UiState, status: &str, mins: u64) -> String {
@@ -815,6 +859,22 @@ fn pulse_text(ui: &UiState, group: &[&Bubble]) -> Option<String> {
         return None;
     }
     Some(detail.to_string())
+}
+
+fn push_live(lines: &mut Vec<Line<'static>>, ui: &UiState, live: &str, cols: usize) {
+    if live.is_empty() {
+        return;
+    }
+    let indent = UnicodeWidthStr::width(PROMPT);
+    let mut spans = Vec::new();
+    if indent > 0 {
+        spans.push(Span::raw(" ".repeat(indent)));
+    }
+    spans.push(Span::styled(
+        live.to_string(),
+        Style::default().fg(ui.palette.mist),
+    ));
+    push_side(lines, spans, cols, false);
 }
 
 fn push_pulse(
@@ -893,11 +953,66 @@ mod tests {
         assert!(!head.contains(&hhmm(now)), "{head}");
         assert!(text.contains("看 auth"), "{text}");
         let name_y = cell_y(&term, "bob · copilot").unwrap();
-        let key_y = text
-            .lines()
-            .position(|l| l.contains("看 auth"))
-            .unwrap() as u16;
+        let key_y = text.lines().position(|l| l.contains("看 auth")).unwrap() as u16;
         assert_eq!(key_y, name_y + 1, "{text}");
+    }
+
+    #[test]
+    fn spoken_turn_parks_spinner_under_latest_and_time_after_text() {
+        let backend = TestBackend::new(72, 18);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        let ts = 1_700_000_000_000;
+        ui.bubbles = vec![
+            Bubble {
+                job_id: Some("j".into()),
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Copilot,
+                from: "bob".into(),
+                text: "先看输入框".into(),
+                status: String::new(),
+                phase: Phase::Done,
+                ts,
+            },
+            Bubble {
+                job_id: Some("j".into()),
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Copilot,
+                from: "bob".into(),
+                text: String::new(),
+                status: "正在读文件中".into(),
+                phase: Phase::Thinking,
+                ts: ts + 1_000,
+            },
+        ];
+        ui.pulses.insert("j".into(), "看 auth".into());
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        let clock = hhmm(ts);
+        let head = text
+            .lines()
+            .find(|l| l.contains("bob · copilot"))
+            .unwrap_or("");
+        assert!(!head.contains("正在读文件中"), "{head}");
+        assert!(!head.contains(&clock), "{head}");
+        let body = text
+            .lines()
+            .find(|l| l.contains("先看输入框"))
+            .unwrap_or("");
+        assert!(body.contains(&clock), "{body}\n{text}");
+        let name_y = cell_y(&term, "bob · copilot").unwrap();
+        let text_y = text.lines().position(|l| l.contains("先看输入框")).unwrap() as u16;
+        let spin_y = text
+            .lines()
+            .position(|l| l.contains("正在读文件中"))
+            .unwrap() as u16;
+        let key_y = text.lines().position(|l| l.contains("看 auth")).unwrap() as u16;
+        assert!(text_y > name_y, "{text}");
+        assert!(spin_y > text_y, "{text}");
+        assert_eq!(key_y, spin_y + 1, "{text}");
+        assert!(!text.contains('╯'), "{text}");
     }
 
     #[test]
@@ -925,6 +1040,8 @@ mod tests {
         let x = cell_x(&term, "SYSMSG").unwrap();
         assert_eq!(name, col - 1, "name {name}");
         assert_eq!(x, col, "body {x}");
+        let rumi = cell_at(&term, "rumi").unwrap();
+        assert_eq!(fg_at(&term, rumi.0, rumi.1), Some(ui.palette.mention));
     }
 
     #[test]
@@ -946,6 +1063,8 @@ mod tests {
         term.draw(|f| draw(f, &mut ui)).unwrap();
         assert!(cell_x(&term, "alice").is_none());
         assert!(cell_x(&term, "bob · copilot").is_some());
+        let bot = cell_at(&term, "copilot").unwrap();
+        assert_eq!(fg_at(&term, bot.0, bot.1), Some(ui.palette.mention));
         assert!(cell_x(&term, "✶").is_none());
         assert!(cell_x(&term, "OWNBOT").is_some());
     }
@@ -991,6 +1110,7 @@ mod tests {
         assert_eq!(mine.0, own.0 + 2, "text should keep a line-height gap");
         assert_eq!(first_glyph(&term, own.1), Some(own.0));
         assert_eq!(fg_at(&term, own.0, own.1), Some(ui.palette.self_corner));
+        assert_eq!(fg_at(&term, mine.0, mine.1), Some(ui.palette.self_corner));
 
         let name = cell_at(&term, "bob").unwrap();
         let ask = cell_at(&term, "问").unwrap();
@@ -1012,7 +1132,7 @@ mod tests {
             fg_at(&term, corner.0, corner.1),
             fg_at(&term, name.0, name.1)
         );
-        assert_eq!(fg_at(&term, corner.0, corner.1), Some(ui.palette.peer));
+        assert_eq!(fg_at(&term, corner.0, corner.1), Some(ui.palette.mention));
 
         let at_bob = cell_at(&term, "@bob").unwrap();
         let at_me = cell_at(&term, "@alice").unwrap();
@@ -1026,6 +1146,7 @@ mod tests {
             "@bob stays one blue token"
         );
         let plain = cell_at(&term, "问").unwrap();
+        assert_eq!(fg_at(&term, plain.0, plain.1), Some(ui.palette.reply));
         assert_ne!(
             fg_at(&term, at_bob.0, at_bob.1),
             fg_at(&term, plain.0, plain.1)
@@ -1205,7 +1326,7 @@ mod tests {
         assert_eq!(still.0, one.0);
         assert_eq!(tail.0, two.0);
         assert_eq!(fg_at(&term, 0, one.1), fg_at(&term, name.0, name.1));
-        assert_eq!(fg_at(&term, 0, two.1), Some(ui.palette.peer));
+        assert_eq!(fg_at(&term, 0, two.1), Some(ui.palette.mention));
     }
 
     #[test]
@@ -1230,6 +1351,7 @@ mod tests {
         let btn = cell_at(&term, "⚠").unwrap();
         assert_eq!(reply.1, corner.1, "reply sits on the tail corner row");
         assert_eq!(reply.0, corner.0 + 2);
+        assert_eq!(fg_at(&term, reply.0, reply.1), Some(ui.palette.reply));
         assert_eq!(btn.1, corner.1);
         assert_eq!(btn.0, reply.0 + 2, "error icon sits beside reply");
         assert!(cell_at(&term, "问").is_none(), "{}", frame_text(&term));

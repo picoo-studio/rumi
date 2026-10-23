@@ -1,5 +1,7 @@
 //! 主题和色深分开。默认彩色；弱终端降级，不发 `38;2`。
 //! 输入框上下的分割线用德古拉紫。
+//! 别人的正文和 ↩ 用弱灰。自己的正文用白。256 色的灰走灰阶，不进色立方。
+//! 人名一种颜色，走 mention。不按你、别人、rumi、copilot 分色。
 //!
 //! - `RUMI_COLOR=truecolor|256|16|0` 强制色深，盖过 `NO_COLOR` / `FORCE_COLOR`。
 //! - `NO_COLOR` 关闭颜色，除非同时设了 `FORCE_COLOR`。
@@ -36,6 +38,7 @@ pub struct Palette {
     pub ink: Color,
     pub rule: Color,
     pub mention: Color,
+    pub reply: Color,
 }
 
 const ACCENT: (u8, u8, u8) = (186, 154, 255);
@@ -49,6 +52,9 @@ const ERR: (u8, u8, u8) = (232, 112, 112);
 const ONLINE: (u8, u8, u8) = (72, 199, 116);
 const RULE: (u8, u8, u8) = (189, 147, 249);
 const MENTION: (u8, u8, u8) = (90, 170, 255);
+/// 168。灰阶 248 = 8 + 16×10。
+const REPLY: (u8, u8, u8) = (168, 168, 168);
+const REPLY_RAMP: u8 = 248;
 
 pub struct ColorEnv {
     pub no_color: Option<String>,
@@ -183,6 +189,7 @@ impl Palette {
             ink: Color::Reset,
             rule: Color::Reset,
             mention: Color::Reset,
+            reply: Color::Reset,
         }
     }
 
@@ -201,6 +208,7 @@ impl Palette {
                 ink: Color::Black,
                 rule: rgb(RULE),
                 mention: rgb(MENTION),
+                reply: rgb(REPLY),
             },
             ColorLevel::Ansi256 => Self {
                 accent: idx(ACCENT),
@@ -215,6 +223,7 @@ impl Palette {
                 ink: Color::Black,
                 rule: idx(RULE),
                 mention: idx(MENTION),
+                reply: Color::Indexed(REPLY_RAMP),
             },
             ColorLevel::Basic => Self {
                 accent: Color::LightMagenta,
@@ -229,6 +238,7 @@ impl Palette {
                 ink: Color::Black,
                 rule: Color::LightMagenta,
                 mention: Color::LightBlue,
+                reply: Color::Gray,
             },
             ColorLevel::None => Self::plain(),
         }
@@ -250,6 +260,7 @@ impl Palette {
                 ink: Color::Black,
                 rule: Color::Indexed(238),
                 mention: Color::Indexed(253),
+                reply: Color::Indexed(REPLY_RAMP),
             },
             ColorLevel::Basic => Self {
                 self_corner: Color::White,
@@ -264,6 +275,7 @@ impl Palette {
                 ink: Color::Black,
                 rule: Color::DarkGray,
                 mention: Color::White,
+                reply: Color::Gray,
             },
             ColorLevel::None => Self::plain(),
         }
@@ -322,6 +334,7 @@ mod tests {
         assert_eq!(p.ink, Color::Black);
         assert_eq!(p.rule, Color::Rgb(189, 147, 249));
         assert_eq!(p.mention, Color::Rgb(90, 170, 255));
+        assert_eq!(p.reply, Color::Rgb(168, 168, 168));
     }
 
     #[test]
@@ -338,6 +351,7 @@ mod tests {
             p.err,
             p.online,
             p.mention,
+            p.reply,
         ];
         for c in colors {
             assert!(matches!(c, Color::Indexed(_)), "{c:?}");
@@ -347,6 +361,8 @@ mod tests {
         seen.dedup();
         assert_eq!(seen.len(), colors.len(), "roles must stay distinct");
         assert_eq!(p.accent, Color::Indexed(cube(ACCENT)));
+        assert_eq!(p.reply, Color::Indexed(REPLY_RAMP));
+        assert!((232..=255).contains(&REPLY_RAMP));
     }
 
     #[test]
@@ -359,6 +375,7 @@ mod tests {
         assert_eq!(p.online, Color::LightGreen);
         assert_eq!(p.rule, Color::LightMagenta);
         assert_eq!(p.mention, Color::LightBlue);
+        assert_eq!(p.reply, Color::Gray);
         assert_ne!(p.you, p.online);
     }
 
@@ -372,7 +389,15 @@ mod tests {
     #[test]
     fn gray_stays_on_the_ramp() {
         let p = Palette::resolve(ThemeKind::Gray, ColorLevel::TrueColor);
-        for c in [p.accent, p.you, p.peer, p.dim, p.self_corner, p.mention] {
+        for c in [
+            p.accent,
+            p.you,
+            p.peer,
+            p.dim,
+            p.self_corner,
+            p.mention,
+            p.reply,
+        ] {
             match c {
                 Color::Indexed(n) => assert!((232..=255).contains(&n), "{n}"),
                 other => panic!("gray must not be {other:?}"),

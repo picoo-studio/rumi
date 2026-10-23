@@ -8,7 +8,9 @@ pub enum Intent {
 
 pub enum Act {
     Reply(String),
-    Edit { ack: String },
+    Edit {
+        ack: String,
+    },
     /// 不改。不要向用户解释这个判断。
     Chat,
 }
@@ -128,7 +130,10 @@ pub fn halt_notice(asker: &str, prior: &str) -> String {
 pub fn alter_ack(asker: &str, prior: &str) -> String {
     address(
         asker,
-        &format!("前一段走到：{}。这句是改，前一段停，按这句来。", where_at(prior)),
+        &format!(
+            "前一段走到：{}。这句是改，前一段停，按这句来。",
+            where_at(prior)
+        ),
     )
 }
 
@@ -278,7 +283,16 @@ fn maybe(t: &str) -> bool {
 
 fn halt_line(t: &str) -> bool {
     [
-        "停下", "停止", "别做了", "不要做了", "取消", "终止", "算了", "别改了", "不要改了", "停掉",
+        "停下",
+        "停止",
+        "别做了",
+        "不要做了",
+        "取消",
+        "终止",
+        "算了",
+        "别改了",
+        "不要改了",
+        "停掉",
     ]
     .iter()
     .any(|s| t.contains(s))
@@ -322,9 +336,9 @@ fn narrates_no_edit(reply: &str) -> bool {
 /// 丢掉「这次不改」这类说明。剩下的才是回应。
 fn keep_answer(reply: &str) -> String {
     let mut out = String::new();
-    for clause in reply.split_inclusive(|c| {
-        matches!(c, '。' | '！' | '？' | '；' | '\n' | '!' | '?' | ';')
-    }) {
+    for clause in
+        reply.split_inclusive(|c| matches!(c, '。' | '！' | '？' | '；' | '\n' | '!' | '?' | ';'))
+    {
         let t = clause.trim();
         if t.is_empty() || reply_refuses(t) || narrates_no_edit(t) {
             continue;
