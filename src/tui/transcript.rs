@@ -831,7 +831,7 @@ fn push_pulse(
     }
     let span = Span::styled(text, Style::default().fg(ui.palette.dim));
     if mine {
-        push_side(lines, vec![Span::raw("  "), span], cols, true);
+        push_side(lines, vec![Span::raw("  ".to_string()), span], cols, true);
     } else {
         let indent = UnicodeWidthStr::width(PROMPT);
         let mut spans = Vec::new();
