@@ -151,10 +151,6 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             flush_pending(acc, out);
             acc.streamed.clear();
             push_status(acc, out, "正在思考中");
-            if !acc.answer.is_empty() {
-                acc.answer.clear();
-                out.push(Ev::Replace(String::new()));
-            }
         }
         "assistant.intent" => {
             let intent = str_field(data, "intent");
@@ -1001,6 +997,34 @@ mod tests {
         assert_eq!(deltas, "pong");
         assert!(!out.iter().any(|e| matches!(e, Ev::Replace(_))));
         assert_eq!(finish(&acc).unwrap(), "pong");
+    }
+
+    #[test]
+    fn speak_then_work_keeps_first_line() {
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        feed(
+            &mut acc,
+            r#"{"type":"assistant.turn_start","data":{}}"#,
+            &mut out,
+        );
+        feed(
+            &mut acc,
+            r#"{"type":"assistant.message","data":{"content":"先看输入框"}}"#,
+            &mut out,
+        );
+        assert_eq!(acc.answer, "先看输入框");
+        assert!(!out.iter().any(|e| matches!(e, Ev::Note(_))));
+        feed(
+            &mut acc,
+            r#"{"type":"assistant.turn_start","data":{}}"#,
+            &mut out,
+        );
+        assert!(!out.iter().any(|e| matches!(e, Ev::Replace(s) if s.is_empty())));
+        assert!(out.iter().any(|e| matches!(e, Ev::Note(s) if s == "先看输入框")));
+        assert!(acc.streamed.is_empty());
+        assert_eq!(acc.answer, "先看输入框");
+        assert_eq!(finish(&acc).unwrap(), "先看输入框");
     }
 
     #[test]
