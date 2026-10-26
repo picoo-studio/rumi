@@ -19,8 +19,8 @@ use tokio::sync::{watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::protocol::{
-    dispatch_notice, nid, now_ms, valid_name, valid_source, validate_images, ClientMsg, Hist, Image,
-    Line, Phase, Scope, ServerMsg, RUMI, STOPPED,
+    dispatch_notice, nid, now_ms, valid_name, valid_source, validate_images, ClientKind, ClientMsg,
+    Device, Hist, Image, Line, Phase, Scope, ServerMsg, RUMI, STOPPED,
 };
 use crate::wire::{frame_of, read_msg, skippable_frame, write_frame};
 
@@ -71,11 +71,25 @@ struct Job {
     watch: Option<String>,
 }
 
+/// One live socket. The map key is the person's name for the seat that holds it,
+/// or `/{name}/{device}` for another device of that person.
+struct Seat {
+    person: String,
+    device: String,
+    kind: ClientKind,
+    agent: bool,
+    editor: bool,
+    gen: u64,
+}
+
 struct Inner {
     token: String,
     clients: HashMap<String, Outbox>,
     /// Session keys that must not appear in peers or enter/leave.
     silent: HashSet<String>,
+    /// Present for every non-silent socket, keyed like `clients`.
+    seats: HashMap<String, Seat>,
+    seat_gen: u64,
     agents: HashSet<String>,
     /// Mounted agent name -> owner client. Not a peer. Kept across disconnect.
     mounts: HashMap<String, String>,
@@ -130,6 +144,8 @@ pub async fn start_hub(
         token,
         clients: HashMap::new(),
         silent: HashSet::new(),
+        seats: HashMap::new(),
+        seat_gen: 0,
         agents: HashSet::new(),
         mounts,
         editor: None,
@@ -178,7 +194,7 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
         }
     });
 
-    let mut name: Option<String> = None;
+    let mut seat: Option<(String, u64)> = None;
     let mut drop_why: Option<String> = None;
     loop {
         tokio::select! {
@@ -187,9 +203,9 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                 match msg {
                     Ok(m) => {
                         let mut h = hub.lock().await;
-                        if name.is_none() {
+                        if seat.is_none() {
                             match h.join(&out, m) {
-                                Ok(n) => name = Some(n),
+                                Ok(joined) => seat = Some(joined),
                                 Err(message) => {
                                     let _ = deliver(&out, &ServerMsg::Err { message });
                                     break;
@@ -197,8 +213,9 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                             }
                             continue;
                         }
-                        let who = name.clone().unwrap_or_default();
-                        name = Some(h.on_client(&who, m));
+                        let (who, gen) = seat.clone().unwrap_or_default();
+                        let next = h.on_client(&who, m);
+                        seat = Some((next, gen));
                     }
                     Err(e) => {
                         if skippable_frame(&e) {
@@ -224,8 +241,8 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
             }
         }
     }
-    if let Some(name) = name {
-        hub.lock().await.leave(&name, drop_why.as_deref());
+    if let Some((name, gen)) = seat {
+        hub.lock().await.leave(&name, gen, drop_why.as_deref());
     }
     out.close();
 }
@@ -396,25 +413,80 @@ fn leave_text(data: &Path, name: &str, why: Option<&str>) -> String {
 
 impl Inner {
     fn peers(&self) -> Vec<String> {
-        let mut names: Vec<_> = self
+        let mut names: Vec<String> = self
             .clients
             .keys()
             .filter(|n| !self.silent.contains(n.as_str()))
-            .cloned()
+            .map(|k| self.person_of(k))
             .collect();
         names.sort();
+        names.dedup();
         names
     }
 
+    fn person_of(&self, key: &str) -> String {
+        self.seats
+            .get(key)
+            .map(|s| s.person.clone())
+            .unwrap_or_else(|| key.to_string())
+    }
+
+    fn keys_of(&self, person: &str) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .seats
+            .iter()
+            .filter(|(k, s)| s.person == person && self.clients.contains_key(k.as_str()))
+            .map(|(k, _)| (*k).clone())
+            .collect();
+        keys.sort();
+        keys
+    }
+
     fn live(&self, name: &str) -> bool {
-        self.clients.contains_key(name) && !self.silent.contains(name)
+        if name.is_empty() || self.silent.contains(name) {
+            return false;
+        }
+        self.clients.contains_key(name) || self.seats.values().any(|s| s.person == name)
+    }
+
+    /// Socket that should run jobs for this name. The seat holding the name wins
+    /// when it is an agent; otherwise another agent device of that person.
+    fn agent_socket(&self, person: &str) -> Option<String> {
+        if self.seats.get(person).is_some_and(|s| s.agent) && self.clients.contains_key(person) {
+            return Some(person.to_string());
+        }
+        let mut keys: Vec<String> = self
+            .seats
+            .iter()
+            .filter(|(k, s)| s.person == person && s.agent && self.clients.contains_key(k.as_str()))
+            .map(|(k, _)| (*k).clone())
+            .collect();
+        keys.sort();
+        keys.into_iter().next()
+    }
+
+    fn device_list(&self) -> Vec<Device> {
+        let mut list: Vec<Device> = self
+            .seats
+            .iter()
+            .filter(|(k, _)| {
+                self.clients.contains_key(k.as_str()) && !self.silent.contains(k.as_str())
+            })
+            .map(|(_, s)| Device {
+                name: s.person.clone(),
+                device: s.device.clone(),
+                kind: s.kind,
+            })
+            .collect();
+        list.sort_by(|a, b| (&a.name, &a.device).cmp(&(&b.name, &b.device)));
+        list
     }
 
     fn agents(&self) -> Vec<String> {
         let mut names: Vec<_> = self
             .agents
             .iter()
-            .filter(|n| self.clients.contains_key(n.as_str()))
+            .filter(|n| self.live(n))
             .cloned()
             .collect();
         names.extend(self.mounts.keys().cloned());
@@ -430,6 +502,9 @@ impl Inner {
         if let Some(owner) = self.mounts.get(runner) {
             return self.clients.contains_key(owner).then(|| owner.clone());
         }
+        if let Some(key) = self.agent_socket(runner) {
+            return Some(key);
+        }
         self.clients
             .contains_key(runner)
             .then(|| runner.to_string())
@@ -439,6 +514,18 @@ impl Inner {
         ServerMsg::Presence {
             peers: self.peers(),
             agents: self.agents(),
+            devices: self.device_list(),
+        }
+    }
+
+    fn send_person(&mut self, person: &str, msg: &ServerMsg) {
+        let keys = self.keys_of(person);
+        if keys.is_empty() {
+            self.send_to(person, msg);
+            return;
+        }
+        for key in keys {
+            self.send_to(&key, msg);
         }
     }
 
@@ -482,13 +569,15 @@ impl Inner {
         }
     }
 
-    fn join(&mut self, tx: &Outbox, msg: ClientMsg) -> Result<String, String> {
+    fn join(&mut self, tx: &Outbox, msg: ClientMsg) -> Result<(String, u64), String> {
         let ClientMsg::Join {
             name,
             token,
             agent,
             editor,
             silent,
+            device,
+            client_kind,
         } = msg
         else {
             return Err("先登录".into());
@@ -506,67 +595,219 @@ impl Inner {
         if !valid_name(&name) {
             return Err("名字 1-24，不能有空格或 /".into());
         }
-        if self.clients.contains_key(&name) {
-            return Err("名字已被占用".into());
+        let device = crate::device::normalize_device(&device);
+        if !device.is_empty() {
+            if let Some(key) = self.seat_key(&name, &device) {
+                return self.takeover(tx, &key, &name, &device, client_kind, agent, editor);
+            }
         }
-        self.clients.insert(name.clone(), tx.clone());
+        // The name key is the dispatch address. A second device only branches
+        // off when that key is already held. Reclaiming a free name keeps
+        // mounts and assign pointed at the same person.
+        if self.clients.contains_key(&name) || (device.is_empty() && self.live(&name)) {
+            if device.is_empty() {
+                return Err("名字已被占用".into());
+            }
+            return self.join_extra(tx, &name, &device, client_kind, agent, editor);
+        }
+        self.join_primary(tx, &name, &device, client_kind, agent, editor)
+    }
+
+    fn seat_key(&self, person: &str, device: &str) -> Option<String> {
+        self.seats.iter().find_map(|(key, seat)| {
+            (seat.person == person && seat.device == device).then(|| key.clone())
+        })
+    }
+
+    fn next_gen(&mut self) -> u64 {
+        self.seat_gen = self.seat_gen.wrapping_add(1).max(1);
+        self.seat_gen
+    }
+
+    fn join_primary(
+        &mut self,
+        tx: &Outbox,
+        name: &str,
+        device: &str,
+        kind: ClientKind,
+        agent: bool,
+        editor: bool,
+    ) -> Result<(String, u64), String> {
+        let gen = self.next_gen();
+        let claimed = self.claim_editor(name, editor);
+        self.clients.insert(name.to_string(), tx.clone());
         if agent {
-            self.agents.insert(name.clone());
+            self.agents.insert(name.to_string());
         }
-        let mut shadowed = false;
-        if editor {
-            if self.editor.as_ref().is_some_and(|cur| cur != &name) {
-                shadowed = true;
-            } else {
-                self.editor = Some(name.clone());
-                self.editors.insert(name.clone());
-                save_editors(&self.data, &self.editors);
-            }
-        }
-        let mut dm = Vec::new();
-        for (key, log) in &self.dms {
-            let mut parts = key.split('\0');
-            let a = parts.next().unwrap_or("");
-            let b = parts.next().unwrap_or("");
-            if a == name || b == name {
-                dm.extend(log.iter().cloned());
-            }
-        }
-        dm.sort_by_key(hist_ts);
-        let _ = deliver(
-            tx,
-            &ServerMsg::Ok {
-                name: name.clone(),
-                peers: self.peers(),
-                agents: self.agents(),
-                room: self.room.iter().cloned().collect(),
-                dm,
-                owned: self.owned_by(&name),
+        self.seats.insert(
+            name.to_string(),
+            Seat {
+                person: name.to_string(),
+                device: device.to_string(),
+                kind,
+                agent,
+                editor: editor && !claimed,
+                gen,
             },
         );
-        let note = ServerMsg::Sys {
-            text: format!("{name} 进入"),
-            ts: now_ms(),
-        };
-        self.push_room(Hist::Sys {
-            text: format!("{name} 进入"),
-            ts: now_ms(),
-        });
-        self.fanout(&note, Some(&name));
+        self.greet(tx, name, name, true, claimed)
+    }
+
+    /// Second live client of `name`. The name key stays with the first seat so
+    /// dispatch and DMs keep their old address.
+    fn join_extra(
+        &mut self,
+        tx: &Outbox,
+        name: &str,
+        device: &str,
+        kind: ClientKind,
+        agent: bool,
+        editor: bool,
+    ) -> Result<(String, u64), String> {
+        let key = format!("/{name}/{device}");
+        let gen = self.next_gen();
+        let claimed = self.claim_editor(name, editor);
+        self.clients.insert(key.clone(), tx.clone());
+        if agent {
+            self.agents.insert(name.to_string());
+        }
+        self.seats.insert(
+            key.clone(),
+            Seat {
+                person: name.to_string(),
+                device: device.to_string(),
+                kind,
+                agent,
+                editor: editor && !claimed,
+                gen,
+            },
+        );
+        self.greet(tx, &key, name, true, claimed)
+    }
+
+    /// Same name and the same device label. Replace the socket. No new "进入".
+    fn takeover(
+        &mut self,
+        tx: &Outbox,
+        key: &str,
+        name: &str,
+        device: &str,
+        kind: ClientKind,
+        agent: bool,
+        editor: bool,
+    ) -> Result<(String, u64), String> {
+        let gen = self.next_gen();
+        // The old process will not finish its inflight. Cancel that socket's jobs
+        // before the new one is greeted, or the reissued Say waits forever.
+        self.cancel_host(key);
+        let other_agent = self
+            .seats
+            .iter()
+            .any(|(k, s)| k != key && s.person == name && s.agent && self.clients.contains_key(k));
+        let claimed = self.claim_editor(name, editor);
+        self.clients.insert(key.to_string(), tx.clone());
+        if agent || other_agent {
+            self.agents.insert(name.to_string());
+        } else {
+            self.agents.remove(name);
+        }
+        self.seats.insert(
+            key.to_string(),
+            Seat {
+                person: name.to_string(),
+                device: device.to_string(),
+                kind,
+                agent,
+                editor: editor && !claimed,
+                gen,
+            },
+        );
+        self.greet(tx, key, name, false, claimed)
+    }
+
+    /// `true` when some other person already owns the workspace.
+    fn claim_editor(&mut self, name: &str, editor: bool) -> bool {
+        if !editor {
+            return false;
+        }
+        if self.editor.as_ref().is_some_and(|cur| cur != name) {
+            return true;
+        }
+        self.editor = Some(name.to_string());
+        self.editors.insert(name.to_string());
+        save_editors(&self.data, &self.editors);
+        false
+    }
+
+    fn greet(
+        &mut self,
+        tx: &Outbox,
+        key: &str,
+        person: &str,
+        announce: bool,
+        shadowed: bool,
+    ) -> Result<(String, u64), String> {
+        let gen = self.seats.get(key).map(|s| s.gen).unwrap_or(0);
+        self.deliver_ok(tx, key, person);
+        if announce {
+            let suffix = self
+                .seats
+                .get(key)
+                .map(|s| crate::device::presence_suffix(s.kind, &s.device))
+                .unwrap_or_default();
+            let text = format!("{person} 进入{suffix}");
+            let ts = now_ms();
+            self.push_room(Hist::Sys {
+                text: text.clone(),
+                ts,
+            });
+            self.fanout(&ServerMsg::Sys { text, ts }, Some(key));
+        }
         self.fanout(&self.presence(), None);
         if shadowed {
             self.send_to(
-                &name,
+                key,
                 &ServerMsg::Err {
                     message: "已有 rumi 工作空间".into(),
                 },
             );
         }
-        Ok(name)
+        Ok((key.to_string(), gen))
+    }
+
+    fn deliver_ok(&mut self, tx: &Outbox, key: &str, person: &str) {
+        let mut dm = Vec::new();
+        for (pair_key, log) in &self.dms {
+            let mut parts = pair_key.split('\0');
+            let a = parts.next().unwrap_or("");
+            let b = parts.next().unwrap_or("");
+            if a == person || b == person {
+                dm.extend(log.iter().cloned());
+            }
+        }
+        dm.sort_by_key(hist_ts);
+        let owned = if key == person {
+            self.owned_by(person)
+        } else {
+            Vec::new()
+        };
+        let _ = deliver(
+            tx,
+            &ServerMsg::Ok {
+                name: person.to_string(),
+                peers: self.peers(),
+                agents: self.agents(),
+                room: self.room.iter().cloned().collect(),
+                dm,
+                owned,
+                devices: self.device_list(),
+            },
+        );
     }
 
     /// Token already checked. Not a peer. No enter line, no presence fanout.
-    fn join_silent(&mut self, tx: &Outbox) -> Result<String, String> {
+    /// Device and kind are ignored: a dispatcher must not show up.
+    fn join_silent(&mut self, tx: &Outbox) -> Result<(String, u64), String> {
         let key = format!("~{}", nid());
         self.clients.insert(key.clone(), tx.clone());
         self.silent.insert(key.clone());
@@ -579,50 +820,138 @@ impl Inner {
                 room: self.room.iter().cloned().collect(),
                 dm: vec![],
                 owned: vec![],
+                devices: self.device_list(),
             },
         );
-        Ok(key)
+        Ok((key, 0))
     }
 
-    fn leave(&mut self, name: &str, why: Option<&str>) {
+    fn leave(&mut self, name: &str, gen: u64, why: Option<&str>) {
+        if self.seats.get(name).is_some_and(|s| s.gen != gen) {
+            return;
+        }
         self.drop_peer(name, why);
     }
 
     fn drop_peer(&mut self, name: &str, why: Option<&str>) {
+        let seat = self.seats.remove(name);
+        let person = seat
+            .as_ref()
+            .map(|s| s.person.clone())
+            .unwrap_or_else(|| name.to_string());
+        let suffix = seat
+            .as_ref()
+            .map(|s| crate::device::presence_suffix(s.kind, &s.device))
+            .unwrap_or_default();
+        let extra = seat.as_ref().is_some_and(|s| s.person != name);
         let silent = self.silent.remove(name);
         let present = self.clients.remove(name).is_some();
         if silent {
             return;
         }
-        self.agents.remove(name);
-        if self.editor.as_deref() == Some(name) {
-            self.editor = None;
+        let others = self.keys_of(&person);
+        if !extra {
+            let still_agent = others
+                .iter()
+                .any(|k| self.seats.get(k).is_some_and(|s| s.agent));
+            if !still_agent {
+                self.agents.remove(name);
+            }
+            if self.editor.as_deref() == Some(name)
+                && !others
+                    .iter()
+                    .any(|k| self.seats.get(k).is_some_and(|s| s.editor))
+            {
+                self.editor = None;
+            }
+            // 断线取消该 runner 的 Job。留着的话，重连后的新 Say 会排在幽灵 inflight 后面，永远不 launch。
+            // 另一台还在当 agent 时，只取消这只插座上的，不动它的队列。
+            if still_agent {
+                self.cancel_host(name);
+            } else {
+                self.cancel_runner(name);
+            }
+            self.drop_owned(name);
+        } else {
+            let still_agent = self.seats.get(&person).is_some_and(|s| s.agent)
+                || others
+                    .iter()
+                    .any(|k| self.seats.get(k).is_some_and(|s| s.agent));
+            if !still_agent {
+                self.agents.remove(&person);
+            }
+            if self.editor.as_deref() == Some(person.as_str())
+                && !self.seats.get(&person).is_some_and(|s| s.editor)
+                && !others
+                    .iter()
+                    .any(|k| self.seats.get(k).is_some_and(|s| s.editor))
+            {
+                self.editor = None;
+            }
+            self.cancel_host(name);
         }
-        // 断线取消该 runner 的 Job。留着的话，重连后的新 Say 会排在幽灵 inflight 后面，永远不 launch。
-        // 旧 id 的 Prog 会被忽略。客户端必须重新 Say，等新 Job。
-        self.cancel_runner(name);
-        self.drop_owned(name);
         if !present {
             return;
         }
-        if present {
-            let text = leave_text(&self.data, name, why);
-            let ts = now_ms();
-            self.push_room(Hist::Sys {
-                text: text.clone(),
-                ts,
-            });
-            self.fanout(&ServerMsg::Sys { text, ts }, None);
-            self.fanout(&self.presence(), None);
-        }
+        let shown = if suffix.is_empty() && !others.is_empty() {
+            "（未知）".to_string()
+        } else {
+            suffix
+        };
+        let text = if shown.is_empty() {
+            leave_text(&self.data, &person, why)
+        } else {
+            match why.map(str::trim).filter(|w| !w.is_empty()) {
+                Some(w) => {
+                    let path = crate::log_err(&self.data, &format!("{person} 离开: {w}"));
+                    format!("{person} 离开: {w}{shown} · {path}")
+                }
+                None => format!("{person} 离开{shown}"),
+            }
+        };
+        let ts = now_ms();
+        self.push_room(Hist::Sys {
+            text: text.clone(),
+            ts,
+        });
+        self.fanout(&ServerMsg::Sys { text, ts }, None);
+        self.fanout(&self.presence(), None);
+    }
+
+    fn is_extra(&self, key: &str) -> bool {
+        self.seats.get(key).is_some_and(|s| s.person != key)
     }
 
     fn on_client(&mut self, name: &str, msg: ClientMsg) -> String {
         if self.silent.contains(name) {
             return self.on_dispatch(name, msg);
         }
+        if self.is_extra(name) {
+            match &msg {
+                ClientMsg::Rename { .. }
+                | ClientMsg::Grant { .. }
+                | ClientMsg::Mount { .. }
+                | ClientMsg::Rumi { .. }
+                | ClientMsg::Clear { .. } => {
+                    self.send_to(
+                        name,
+                        &ServerMsg::Err {
+                            message: "这台不能改房间，用占着名字的那台".into(),
+                        },
+                    );
+                    return name.to_string();
+                }
+                _ => {}
+            }
+        }
+        let who = self.person_of(name);
         let (msg, images) = match msg {
-            ClientMsg::Ask { text, to, runner, images } => {
+            ClientMsg::Ask {
+                text,
+                to,
+                runner,
+                images,
+            } => {
                 let error = if images.is_empty() {
                     Some("没有图片".to_string())
                 } else if to.is_some() && runner.is_some() {
@@ -640,9 +969,17 @@ impl Inner {
                     text
                 };
                 let msg = if let Some(to) = to {
-                    ClientMsg::Dm { to, text, ask: true }
+                    ClientMsg::Dm {
+                        to,
+                        text,
+                        ask: true,
+                    }
                 } else {
-                    ClientMsg::Say { text, ask: true, runner }
+                    ClientMsg::Say {
+                        text,
+                        ask: true,
+                        runner,
+                    }
                 };
                 (msg, images)
             }
@@ -651,7 +988,12 @@ impl Inner {
         match msg {
             ClientMsg::Ask { .. } => unreachable!("image requests are normalized by on_client"),
             ClientMsg::Join { .. } => {}
-            ClientMsg::Assign { text, runner, from, to } => {
+            ClientMsg::Assign {
+                text,
+                runner,
+                from,
+                to,
+            } => {
                 return self.dispatch(name, text, runner, from, to);
             }
             ClientMsg::Rename { name: next } => return self.rename(name, &next),
@@ -667,9 +1009,9 @@ impl Inner {
                 let raw = runner.filter(|r| !r.is_empty());
                 let rumi_edit = ask && raw.as_deref() == Some(RUMI);
                 let runner = if rumi_edit {
-                    name.to_string()
+                    who.clone()
                 } else {
-                    raw.unwrap_or_else(|| name.to_string())
+                    raw.unwrap_or_else(|| who.clone())
                 };
                 if ask && !rumi_edit && self.runner_host(&runner).is_none() {
                     self.send_to(
@@ -686,7 +1028,7 @@ impl Inner {
                 let entry = Hist::Msg {
                     id: id.clone(),
                     scope: Scope::Room,
-                    from: name.to_string(),
+                    from: who.clone(),
                     to: None,
                     text: shown.clone(),
                     ts,
@@ -696,7 +1038,7 @@ impl Inner {
                     &ServerMsg::Msg {
                         id,
                         scope: Scope::Room,
-                        from: name.to_string(),
+                        from: who.clone(),
                         to: None,
                         text: shown,
                         ts,
@@ -704,12 +1046,12 @@ impl Inner {
                     None,
                 );
                 if rumi_edit {
-                    self.start_rumi(name, text, images);
+                    self.start_rumi(&who, text, images);
                 } else if ask {
                     self.assign(
                         &runner,
                         Scope::Room,
-                        name,
+                        &who,
                         None,
                         text,
                         AskFlags {
@@ -733,7 +1075,7 @@ impl Inner {
                     );
                     return name.to_string();
                 }
-                if to == name {
+                if to == who {
                     self.send_to(
                         name,
                         &ServerMsg::Err {
@@ -742,7 +1084,7 @@ impl Inner {
                     );
                     return name.to_string();
                 }
-                if !self.clients.contains_key(&to) {
+                if !self.live(&to) {
                     self.send_to(
                         name,
                         &ServerMsg::Err {
@@ -757,27 +1099,27 @@ impl Inner {
                 let hist = Hist::Msg {
                     id: id.clone(),
                     scope: Scope::Dm,
-                    from: name.to_string(),
+                    from: who.clone(),
                     to: Some(to.clone()),
                     text: shown.clone(),
                     ts,
                 };
-                self.push_dm(name, &to, hist);
+                self.push_dm(&who, &to, hist);
                 let msg = ServerMsg::Msg {
                     id,
                     scope: Scope::Dm,
-                    from: name.to_string(),
+                    from: who.clone(),
                     to: Some(to.clone()),
                     text: shown,
                     ts,
                 };
-                self.send_to(name, &msg);
-                self.send_to(&to, &msg);
+                self.send_person(&who, &msg);
+                self.send_person(&to, &msg);
                 if ask {
                     self.assign(
                         &to,
                         Scope::Dm,
-                        name,
+                        &who,
                         Some(to.clone()),
                         text,
                         AskFlags {
@@ -942,6 +1284,7 @@ impl Inner {
             }
         }
         self.rekey_dms(old, &new);
+        self.rekey_seat(old, &new);
         self.send_to(&new, &ServerMsg::Name { name: new.clone() });
         let text = format!("{old} 改名为 {new}");
         let ts = now_ms();
@@ -952,6 +1295,18 @@ impl Inner {
         self.fanout(&ServerMsg::Sys { text, ts }, None);
         self.fanout(&self.presence(), None);
         new
+    }
+
+    fn rekey_seat(&mut self, old: &str, new: &str) {
+        if let Some(mut seat) = self.seats.remove(old) {
+            seat.person = new.to_string();
+            self.seats.insert(new.to_string(), seat);
+        }
+        for seat in self.seats.values_mut() {
+            if seat.person == old {
+                seat.person = new.to_string();
+            }
+        }
     }
 
     fn rekey_dms(&mut self, old: &str, new: &str) {
@@ -992,13 +1347,13 @@ impl Inner {
             self.fanout(msg, None);
             return;
         }
-        self.send_to(runner, msg);
+        self.send_person(runner, msg);
         if asker != runner {
-            self.send_to(asker, msg);
+            self.send_person(asker, msg);
         }
         if let Some(to) = to {
             if to != runner && to != asker {
-                self.send_to(to, msg);
+                self.send_person(to, msg);
             }
         }
         if let Some(w) = watch {
@@ -1013,7 +1368,7 @@ impl Inner {
             self.note("rumi 的工作空间不在线");
             return;
         };
-        if !self.clients.contains_key(&editor) {
+        if !self.live(&editor) {
             self.editor = None;
             self.note("rumi 的工作空间不在线");
             return;
@@ -1213,9 +1568,7 @@ impl Inner {
             );
             return session.to_string();
         }
-        let peer = to
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let peer = to.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         if let Some(peer) = peer {
             if !self.live(&peer) {
                 self.send_to(
@@ -1238,7 +1591,7 @@ impl Inner {
             );
             let msg = ServerMsg::Sys { text: note, ts };
             self.send_to(session, &msg);
-            self.send_to(&peer, &msg);
+            self.send_person(&peer, &msg);
             self.assign(
                 &peer,
                 Scope::Dm,
@@ -1610,6 +1963,23 @@ impl Inner {
         }
     }
 
+    /// Jobs running on this socket only. Other devices of the same person keep theirs.
+    fn cancel_host(&mut self, host: &str) {
+        let mut ids: Vec<(u64, String)> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.host == host)
+            .map(|(id, job)| (job.seq, id.clone()))
+            .collect();
+        ids.sort_by_key(|(seq, _)| *seq);
+        for (_, id) in ids {
+            let Some(job) = self.jobs.remove(&id) else {
+                continue;
+            };
+            self.emit_terminal(&job, Phase::Error, "断线取消".into());
+        }
+    }
+
     /// 断线：删掉这个 runner 的 inflight 和排队，并给房间/私信一个终态。不踢别人。
     fn cancel_runner(&mut self, name: &str) {
         let mut ids: Vec<(u64, String)> = self
@@ -1944,6 +2314,35 @@ mod tests {
                     agent,
                     editor,
                     silent: false,
+                    device: String::new(),
+                    client_kind: ClientKind::Unknown,
+                },
+            )
+            .await
+            .unwrap();
+            Self { r, w }
+        }
+
+        async fn enter_device(
+            addr: SocketAddr,
+            name: &str,
+            agent: bool,
+            device: &str,
+            kind: ClientKind,
+        ) -> Self {
+            let sock = TcpStream::connect(addr).await.unwrap();
+            let _ = sock.set_nodelay(true);
+            let (r, mut w) = sock.into_split();
+            write_msg(
+                &mut w,
+                &ClientMsg::Join {
+                    name: name.into(),
+                    token: String::new(),
+                    agent,
+                    editor: false,
+                    silent: false,
+                    device: device.into(),
+                    client_kind: kind,
                 },
             )
             .await
@@ -1967,6 +2366,8 @@ mod tests {
                     agent: false,
                     editor: false,
                     silent: true,
+                    device: "Pixel".into(),
+                    client_kind: ClientKind::Phone,
                 },
             )
             .await
@@ -2337,6 +2738,8 @@ mod tests {
                 agent: false,
                 editor: false,
                 silent: false,
+                device: String::new(),
+                client_kind: ClientKind::Unknown,
             },
         )
         .await
@@ -2359,11 +2762,23 @@ mod tests {
 
         let mut ghost = Conn::ghost(hub.addr).await;
         let ok = ghost.recv().await;
-        let ServerMsg::Ok { name, peers, .. } = ok else {
+        let ServerMsg::Ok {
+            name,
+            peers,
+            devices,
+            ..
+        } = ok
+        else {
             panic!("{ok:?}");
         };
         assert!(name.starts_with('~'), "{name}");
         assert!(!peers.iter().any(|p| p == &name || p == "send"));
+        assert!(
+            !devices
+                .iter()
+                .any(|d| d.name == "send" || d.device == "Pixel"),
+            "silent join stays out of presence: {devices:?}"
+        );
 
         let mut bob = Conn::join(hub.addr, "bob").await;
         let bob_ok = bob.recv().await;
@@ -2425,6 +2840,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_person_two_devices_and_stable_reconnect() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+            .await
+            .unwrap();
+        let mut mac =
+            Conn::enter_device(hub.addr, "ada", true, "MacBook", ClientKind::Desktop).await;
+        let ok = mac.recv().await;
+        let ServerMsg::Ok { name, devices, .. } = ok else {
+            panic!("{ok:?}");
+        };
+        assert_eq!(name, "ada");
+        assert!(devices.iter().any(|d| {
+            d.name == "ada" && d.device == "MacBook" && d.kind == ClientKind::Desktop
+        }));
+
+        let mut phone =
+            Conn::enter_device(hub.addr, "ada", false, "Pixel", ClientKind::Phone).await;
+        let ok = phone.recv().await;
+        let ServerMsg::Ok {
+            name,
+            peers,
+            devices,
+            ..
+        } = ok
+        else {
+            panic!("{ok:?}");
+        };
+        assert_eq!(name, "ada");
+        assert_eq!(peers, vec!["ada".to_string()]);
+        assert!(devices.iter().any(|d| d.device == "MacBook"));
+        assert!(devices
+            .iter()
+            .any(|d| d.device == "Pixel" && d.kind == ClientKind::Phone));
+
+        phone
+            .send(&ClientMsg::Say {
+                text: "from the phone".into(),
+                ask: false,
+                runner: None,
+            })
+            .await;
+        let said = until(&mut mac, |m| matches!(m, ServerMsg::Msg { .. })).await;
+        assert!(matches!(
+            said,
+            ServerMsg::Msg { from, text, .. } if from == "ada" && text == "from the phone"
+        ));
+
+        let sock = TcpStream::connect(hub.addr).await.unwrap();
+        let (mut r, mut w) = sock.into_split();
+        write_msg(
+            &mut w,
+            &ClientMsg::Join {
+                name: "ada".into(),
+                token: String::new(),
+                agent: false,
+                editor: false,
+                silent: false,
+                device: String::new(),
+                client_kind: ClientKind::Unknown,
+            },
+        )
+        .await
+        .unwrap();
+        let denied: ServerMsg = read_msg(&mut r).await.unwrap();
+        assert!(matches!(denied, ServerMsg::Err { message } if message.contains("占用")));
+        drop(w);
+
+        let mut again =
+            Conn::enter_device(hub.addr, "ada", true, "MacBook", ClientKind::Desktop).await;
+        let ok = again.recv().await;
+        assert!(matches!(ok, ServerMsg::Ok { name, .. } if name == "ada"));
+
+        let mut peek = Conn::join(hub.addr, "peek").await;
+        let seen = peek.recv().await;
+        let ServerMsg::Ok {
+            room,
+            peers,
+            devices,
+            ..
+        } = seen
+        else {
+            panic!("{seen:?}");
+        };
+        assert_eq!(peers, vec!["ada".to_string(), "peek".to_string()]);
+        assert_eq!(devices.iter().filter(|d| d.device == "MacBook").count(), 1);
+        assert_eq!(
+            room.iter()
+                .filter(|h| matches!(h, Hist::Sys { text, .. } if text.contains("MacBook") && text.contains("进入")))
+                .count(),
+            1,
+            "stable label reconnect must not look like a new person: {room:?}"
+        );
+        assert!(room.iter().any(|h| matches!(
+            h,
+            Hist::Sys { text, .. } if text.contains("Pixel") && text.contains("进入")
+        )));
+
+        let mut ghost = Conn::ghost(hub.addr).await;
+        let _ = ghost.recv().await;
+        ghost
+            .send(&ClientMsg::Assign {
+                text: "keep the name".into(),
+                runner: Some("ada".into()),
+                from: Some("Grok Bot".into()),
+                to: None,
+            })
+            .await;
+        let job = until(&mut again, |m| matches!(m, ServerMsg::Job { .. })).await;
+        assert!(matches!(
+            job,
+            ServerMsg::Job { text, .. } if text == "keep the name"
+        ));
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn assign_posts_sys_and_job_not_a_chat_line() {
         let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
             .await
@@ -2463,7 +2994,9 @@ mod tests {
         assert!(!peers.iter().any(|p| p.starts_with('~') || p == "Grok Bot"));
         let note = dispatch_notice("Grok Bot", &long);
         assert!(note.ends_with('…'));
-        assert!(room.iter().any(|h| matches!(h, Hist::Sys { text, .. } if text == &note)));
+        assert!(room
+            .iter()
+            .any(|h| matches!(h, Hist::Sys { text, .. } if text == &note)));
         assert!(!room.iter().any(|h| matches!(h, Hist::Msg { .. })));
         assert!(!room.iter().any(|h| matches!(
             h,
@@ -3439,9 +3972,10 @@ mod tests {
                 on: true,
             })
             .await;
-        let _ = until(&mut owner, |m| {
-            matches!(m, ServerMsg::Sys { text, .. } if text.contains("挂上 coder"))
-        })
+        let _ = until(
+            &mut owner,
+            |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("挂上 coder")),
+        )
         .await;
         drop(owner);
         hub.shutdown().await;
@@ -3473,9 +4007,10 @@ mod tests {
                 on: false,
             })
             .await;
-        let _ = until(&mut bob, |m| {
-            matches!(m, ServerMsg::Sys { text, .. } if text.contains("已卸下"))
-        })
+        let _ = until(
+            &mut bob,
+            |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("已卸下")),
+        )
         .await;
         hub.shutdown().await;
 

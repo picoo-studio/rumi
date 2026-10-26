@@ -11,7 +11,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::protocol::{valid_name, ClientMsg, ServerMsg};
+use crate::protocol::{valid_name, ClientKind, ClientMsg, ServerMsg};
 use crate::wire::{read_msg, skippable_frame, write_msg};
 
 const OUT_CAP: usize = 32;
@@ -28,6 +28,11 @@ pub struct Join {
     pub editor: bool,
     /// Invisible dispatcher. Not a peer. May only assign.
     pub silent: bool,
+    /// Stable label (`MacBook`, `Pixel`). Empty if this client has none.
+    /// The hub uses it to tell a reconnect from a second device. It is not a login.
+    pub device: String,
+    /// Desktop, phone, or unknown. [`Join::chat`] is a phone.
+    pub client_kind: ClientKind,
 }
 
 impl Join {
@@ -39,10 +44,13 @@ impl Join {
             agent: false,
             editor: false,
             silent: false,
+            device: String::new(),
+            client_kind: ClientKind::Phone,
         }
     }
 
     /// Dispatcher. Does not enter the room. May only [`Client::assign`].
+    /// Device fields are ignored by the hub: a silent join is not a peer.
     pub fn silent(token: impl Into<String>) -> Self {
         Self {
             name: "send".into(),
@@ -50,6 +58,8 @@ impl Join {
             agent: false,
             editor: false,
             silent: true,
+            device: String::new(),
+            client_kind: ClientKind::Unknown,
         }
     }
 }
@@ -106,6 +116,8 @@ impl Client {
             agent: join.agent,
             editor: join.editor,
             silent: join.silent,
+            device: join.device,
+            client_kind: join.client_kind,
         })
         .await
     }
@@ -235,7 +247,7 @@ async fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Hist, Phase, Scope};
+    use crate::protocol::{ClientKind, Hist, Phase, Scope};
     use crate::wire::{read_msg, write_msg};
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
@@ -265,7 +277,9 @@ mod tests {
                     agent: false,
                     editor: false,
                     silent: false,
-                } if name == "pixel" && token == "secret"
+                    ref device,
+                    client_kind: ClientKind::Phone,
+                } if name == "pixel" && token == "secret" && device.is_empty()
             ));
             write_msg(
                 &mut write,
@@ -279,6 +293,7 @@ mod tests {
                     }],
                     dm: vec![],
                     owned: vec![],
+                    devices: vec![],
                 },
             )
             .await

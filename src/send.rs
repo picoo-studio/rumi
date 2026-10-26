@@ -344,7 +344,7 @@ mod tests {
     use std::time::Duration;
 
     use rumi_core::client::{Client, Join};
-    use rumi_core::protocol::{ClientMsg, Hist, Phase, Scope, ServerMsg};
+    use rumi_core::protocol::{ClientKind, ClientMsg, Hist, Phase, Scope, ServerMsg};
 
     use super::*;
     use crate::hub::start_hub;
@@ -618,6 +618,8 @@ mod tests {
                 agent: true,
                 editor: false,
                 silent: false,
+                device: String::new(),
+                client_kind: ClientKind::Unknown,
             })
             .await
             .unwrap();

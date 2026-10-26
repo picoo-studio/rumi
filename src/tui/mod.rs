@@ -31,7 +31,8 @@ use crate::cli::ensure_hub;
 use crate::copilot::{self, Ev, Opts};
 use crate::intent::{self, Act, Intent};
 use crate::protocol::{
-    valid_name, validate_images, ClientMsg, Hist, Image, Phase, Scope, ServerMsg, RUMI, STOPPED,
+    valid_name, validate_images, ClientKind, ClientMsg, Device, Hist, Image, Phase, Scope,
+    ServerMsg, RUMI, STOPPED,
 };
 use crate::theme::{self, Palette};
 use crate::wire::{read_msg, skippable_frame, write_msg};
@@ -137,6 +138,8 @@ enum Note {
 struct UiState {
     pub name: String,
     pub peers: Vec<String>,
+    /// Live clients behind `peers`. Empty when the hub is old and sent none.
+    pub devices: Vec<Device>,
     pub agents: Vec<String>,
     pub mounts: Vec<String>,
     pub drop_voice: Option<String>,
@@ -211,6 +214,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut ui = UiState {
         name: String::new(),
         peers: Vec::new(),
+        devices: Vec::new(),
         agents: Vec::new(),
         mounts: Vec::new(),
         drop_voice: None,
@@ -1433,7 +1437,7 @@ fn insert_mention(ui: &mut UiState, name: &str) {
             ui,
             &Hit {
                 show: format!("@{name}"),
-                hint: "",
+                hint: String::new(),
                 replace: format!("@{name} "),
                 start,
                 end,
@@ -1688,6 +1692,8 @@ async fn dial(
             agent: true,
             editor,
             silent: false,
+            device: crate::device::stable_device(data),
+            client_kind: ClientKind::Desktop,
         },
     )
     .await
@@ -2800,9 +2806,11 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             room,
             dm,
             owned,
+            devices,
         } => {
             ui.name = name;
             ui.peers = peers;
+            ui.devices = devices;
             ui.agents = agents;
             ui.mounts = owned;
             for item in room {
@@ -2817,9 +2825,14 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             }
         }
         ServerMsg::Err { message } => ui.toast = message,
-        ServerMsg::Presence { peers, agents } => {
+        ServerMsg::Presence {
+            peers,
+            agents,
+            devices,
+        } => {
             ui.peers = peers;
             ui.agents = agents;
+            ui.devices = devices;
         }
         ServerMsg::Name { name } => {
             let old = std::mem::replace(&mut ui.name, name.clone());
@@ -3124,7 +3137,7 @@ fn save_name(name: &str) {
 
 struct Hit {
     show: String,
-    hint: &'static str,
+    hint: String,
     replace: String,
     start: usize,
     end: usize,
@@ -3212,7 +3225,7 @@ fn cmd_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
     }
     hits.extend(cmds.into_iter().map(|(c, hint, takes)| Hit {
         show: format!("/{c}"),
-        hint,
+        hint: (*hint).to_string(),
         replace: if *takes {
             format!("/{c} ")
         } else {
@@ -3247,7 +3260,7 @@ fn host_hit(ui: &UiState, typed: &str, start: usize, end: usize, slash: bool) ->
         } else {
             name.to_string()
         },
-        hint: "本机",
+        hint: "本机".into(),
         replace: if slash {
             format!("/{name}")
         } else {
@@ -3271,7 +3284,7 @@ fn agent_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
         .filter(|name| name.starts_with(typed))
         .map(|name| Hit {
             show: format!("@{name}"),
-            hint: "",
+            hint: String::new(),
             replace: format!("@{name} "),
             start,
             end,
@@ -3366,7 +3379,29 @@ fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: 
 
 #[allow(dead_code)] // 在线人数还没做，先不画。
 fn online_label(ui: &UiState) -> String {
-    format!("{}人在线", ui.peers.len())
+    if ui.devices.len() > ui.peers.len() {
+        format!("{} 端在线", ui.devices.len())
+    } else {
+        format!("{}人在线", ui.peers.len())
+    }
+}
+
+fn presence_hint(ui: &UiState, name: &str) -> String {
+    let mine = name == ui.name;
+    let seats: Vec<&Device> = ui.devices.iter().filter(|d| d.name == name).collect();
+    if seats.is_empty() {
+        return if mine { "自己".into() } else { "在线".into() };
+    }
+    let body = seats
+        .iter()
+        .map(|d| crate::device::presence_label(d.kind, &d.device))
+        .collect::<Vec<_>>()
+        .join("、");
+    if mine {
+        format!("自己 · {body}")
+    } else {
+        body
+    }
 }
 
 fn peer_hits(ui: &UiState, typed: &str, start: usize, end: usize, with_at: bool) -> Vec<Hit> {
@@ -3385,12 +3420,10 @@ fn peer_hits(ui: &UiState, typed: &str, start: usize, end: usize, with_at: bool)
             } else {
                 name.to_string()
             },
-            hint: if with_at {
-                ""
-            } else if name == ui.name {
-                "自己"
+            hint: if with_at && ui.devices.is_empty() {
+                String::new()
             } else {
-                "在线"
+                presence_hint(ui, name)
             },
             replace: if with_at {
                 format!("@{name} ")
@@ -4299,6 +4332,7 @@ mod tests {
         UiState {
             name: "alice".into(),
             peers: vec!["alice".into(), "bob".into()],
+            devices: Vec::new(),
             agents: Vec::new(),
             mounts: Vec::new(),
             drop_voice: None,
@@ -4452,6 +4486,32 @@ mod tests {
         assert_eq!(saved_name().as_deref(), Some("ada"));
         let _ = std::fs::remove_dir_all(&dir);
         std::env::remove_var("RUMI_CONFIG_DIR");
+    }
+
+    #[test]
+    fn presence_hint_labels_phone_and_desktop() {
+        let mut ui = sample();
+        assert_eq!(presence_hint(&ui, "bob"), "在线");
+        ui.devices = vec![
+            Device {
+                name: "ada".into(),
+                device: "MacBook".into(),
+                kind: ClientKind::Desktop,
+            },
+            Device {
+                name: "ada".into(),
+                device: "Pixel".into(),
+                kind: ClientKind::Phone,
+            },
+        ];
+        ui.peers = vec!["ada".into()];
+        ui.name = "cara".into();
+        assert_eq!(presence_hint(&ui, "ada"), "桌面 · MacBook、手机 · Pixel");
+        assert_eq!(online_label(&ui), "2 端在线");
+        let hits = peer_hits(&ui, "", 0, 0, true);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].show, "@ada");
+        assert_eq!(hits[0].hint, "桌面 · MacBook、手机 · Pixel");
     }
 
     #[test]
