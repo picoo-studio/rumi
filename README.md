@@ -4,7 +4,7 @@ A multi-client chat room. One machine runs the hub. Desktop clients can attach a
 
 The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (hub and TUI) uses that crate.
 
-Workbench features (HTTP ingress, multi-device, job archive, multi-backend, context, permissions, custom tools) are split by file ownership. The matrix and merge order are in [docs/workbench.md](docs/workbench.md). `--http-port` defaults to `0` (off); this tree only has module stubs.
+Workbench features are split by file ownership. HTTP ingress listens when `--http-port` is greater than 0. The matrix and merge order are in [docs/workbench.md](docs/workbench.md).
 
 A frame is a 4-byte little-endian length prefix plus one JSON object tagged with `t` (`ClientMsg`, `ServerMsg`, `Hist`, `Phase`, `Scope`).
 
@@ -26,6 +26,23 @@ rumi --host 127.0.0.1 --port 8787 --token secret --edit
 ```sh
 rumi send --to mac "修一下登录"
 ```
+
+### HTTP
+
+`rumi serve --http-port 8788` listens on **127.0.0.1:8788** only. `POST /assign` opens a silent hub client and sends `Assign`, the same path as `rumi send`: one system line `从 HTTP 收到：…`, the full task on the job, and no dispatcher enter or leave.
+
+```sh
+curl -sS -H 'Authorization: Bearer secret' \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"修一下登录","runner":"mac"}' \
+  http://127.0.0.1:8788/assign
+```
+
+`X-Rumi-Token: secret` and `?token=secret` are accepted too. The token is the hub `--token`. If that token is empty, the HTTP routes do not require one.
+
+`from` defaults to `HTTP`. `runner` picks the agent. `to` is a DM peer instead of the room. `wait` defaults to false and returns **202** (`status: accepted`) with `job_id` when the runner has already reported progress. `{"wait":true}` blocks until the job is done (**200**, `status: done`), failed (**409**), or the 600s timeout (**504**). Errors are Chinese JSON (`error`).
+
+`POST /webhook` maps `text`, `message`, `content`, a JSON string, or plain text into the same dispatch. Omitted `from` is `Webhook`.
 
 ### Paste images
 
