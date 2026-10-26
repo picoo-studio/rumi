@@ -29,6 +29,10 @@ pub enum Intent {
     Edit,
     Chat,
     Unclear,
+    /// 对话里要现在挂一个 agent，名字已经说清。
+    Spawn,
+    /// 要挂 agent，但没给名字。
+    NeedName,
 }
 
 pub enum Act {
@@ -38,12 +42,17 @@ pub enum Act {
     },
     /// 不改。不要向用户解释这个判断。
     Chat,
+    /// 挂上这个名字。不是改代码。
+    Spawn { name: String, ack: String },
 }
 
 pub fn parse(text: &str) -> Intent {
     let t = text.trim();
     if t.is_empty() || refuses(t) {
         return Intent::Chat;
+    }
+    if let Some(kind) = agent_ask(t) {
+        return kind;
     }
     if edit_verb(t) || t.contains("自我完善") || t.contains("自己改") {
         return Intent::Edit;
@@ -54,6 +63,15 @@ pub fn parse(text: &str) -> Intent {
     Intent::Chat
 }
 
+/// 名字说清才返回。没名字、在说功能本身，都不是。
+pub fn spawn_name(text: &str) -> Option<String> {
+    let t = text.trim();
+    if agent_ask(t) != Some(Intent::Spawn) {
+        return None;
+    }
+    called_name(t).or_else(|| agent_ident(t))
+}
+
 pub fn needs_confirm(intent: Intent) -> bool {
     matches!(intent, Intent::Edit | Intent::Unclear)
 }
@@ -61,26 +79,57 @@ pub fn needs_confirm(intent: Intent) -> bool {
 /// Model text is untrusted. No parseable EDIT, or a reply that backs off, never edits.
 /// 不改时不向用户解释这个判断。
 pub fn decide(raw: &str, may_edit: bool, asker: &str) -> Act {
-    let Some((edit, reply)) = parse_verdict(raw) else {
+    let Some(verdict) = parse_verdict(raw) else {
         return Act::Chat;
     };
-    if !edit || reply_refuses(&reply) {
-        return chat_or_reply(asker, &reply);
+    match verdict {
+        Verdict::Agent { name, reply } => {
+            if reply_refuses(&reply) {
+                return chat_or_reply(asker, &reply);
+            }
+            let ack = if reply.is_empty() {
+                spawn_body(&name)
+            } else {
+                reply
+            };
+            Act::Spawn {
+                name,
+                ack: address(asker, &ack),
+            }
+        }
+        Verdict::Chat(reply) => chat_or_reply(asker, &reply),
+        Verdict::Edit(reply) => {
+            if reply_refuses(&reply) {
+                return chat_or_reply(asker, &reply);
+            }
+            if !may_edit {
+                return Act::Reply(address(
+                    asker,
+                    "这是改编辑器行为，你没有修改权限，我不动代码。",
+                ));
+            }
+            let ack = if reply.is_empty() {
+                "收到。这是改编辑器行为，我开始改，改完通知你。"
+            } else {
+                reply.as_str()
+            };
+            Act::Edit {
+                ack: address(asker, ack),
+            }
+        }
     }
-    if !may_edit {
-        return Act::Reply(address(
-            asker,
-            "这是改编辑器行为，你没有修改权限，我不动代码。",
-        ));
-    }
-    let ack = if reply.is_empty() {
-        "收到。这是改编辑器行为，我开始改，改完通知你。"
-    } else {
-        reply.as_str()
-    };
-    Act::Edit {
-        ack: address(asker, ack),
-    }
+}
+
+pub fn spawn_notice(asker: &str, name: &str) -> String {
+    address(asker, &spawn_body(name))
+}
+
+pub fn need_name_notice(asker: &str) -> String {
+    address(asker, "要挂 agent，说名字。")
+}
+
+fn spawn_body(name: &str) -> String {
+    format!("挂上了 {name}。断线还在。")
 }
 
 pub fn done_notice(asker: &str, summary: &str) -> String {
@@ -180,13 +229,42 @@ fn where_at(prior: &str) -> String {
     }
 }
 
-fn parse_verdict(raw: &str) -> Option<(bool, String)> {
+enum Verdict {
+    Edit(String),
+    Chat(String),
+    Agent { name: String, reply: String },
+}
+
+fn parse_verdict(raw: &str) -> Option<Verdict> {
     let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = lines.next()?;
     let mut parts = first.splitn(2, char::is_whitespace);
     let head = parts.next().unwrap_or("");
     let inline = parts.next().unwrap_or("").trim();
-    let edit = match norm(head).as_str() {
+    let kind = norm(head);
+    if kind == "agent" {
+        let name = inline.split_whitespace().next().unwrap_or("");
+        let name = name.trim_matches(|c: char| "。，,".contains(c));
+        let mut reply = inline
+            .split_whitespace()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join(" ");
+        for line in lines {
+            if !reply.is_empty() {
+                reply.push('\n');
+            }
+            reply.push_str(line);
+        }
+        if !usable_name(name) {
+            return Some(Verdict::Chat(reply));
+        }
+        return Some(Verdict::Agent {
+            name: name.to_string(),
+            reply,
+        });
+    }
+    let edit = match kind.as_str() {
         "edit" => true,
         "chat" => false,
         _ => return None,
@@ -201,7 +279,11 @@ fn parse_verdict(raw: &str) -> Option<(bool, String)> {
         }
         reply.push_str(line);
     }
-    Some((edit, reply))
+    Some(if edit {
+        Verdict::Edit(reply)
+    } else {
+        Verdict::Chat(reply)
+    })
 }
 
 fn address(asker: &str, reply: &str) -> String {
@@ -228,6 +310,80 @@ fn clip(s: &str, n: usize) -> String {
 fn norm(s: &str) -> String {
     s.trim_matches(|c: char| !c.is_ascii_alphabetic())
         .to_ascii_lowercase()
+}
+
+fn agent_ask(t: &str) -> Option<Intent> {
+    if !wants_new_agent(t) || feature_talk(t) || asking(t) {
+        return None;
+    }
+    if called_name(t).or_else(|| agent_ident(t)).is_some() {
+        Some(Intent::Spawn)
+    } else {
+        Some(Intent::NeedName)
+    }
+}
+
+fn wants_new_agent(t: &str) -> bool {
+    if !t.to_ascii_lowercase().contains("agent") {
+        return false;
+    }
+    ["创建", "建一个", "建个", "新建", "挂一个", "挂个", "加一个", "加个"]
+        .iter()
+        .any(|s| t.contains(s))
+}
+
+fn feature_talk(t: &str) -> bool {
+    [
+        "命令", "持久", "意图", "编辑器", "改进", "问题", "不能", "支持", "判断",
+    ]
+    .iter()
+    .any(|s| t.contains(s))
+}
+
+fn asking(t: &str) -> bool {
+    t.contains('？')
+        || t.contains('?')
+        || t.contains("怎么")
+        || t.contains("为什么")
+        || t.contains("如何")
+        || t.contains("是什么")
+}
+
+fn called_name(t: &str) -> Option<String> {
+    for mark in ["名字是", "名字叫", "叫"] {
+        if let Some(name) = t.split(mark).nth(1).and_then(take_called) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn take_called(s: &str) -> Option<String> {
+    let s = s.trim_start_matches(|c: char| c.is_whitespace() || "：:「\"'".contains(c));
+    let s = s.strip_prefix("一个").unwrap_or(s).trim_start();
+    let raw: String = s
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !"，。！？、,.!?:：;；的」\"'".contains(*c))
+        .collect();
+    let raw = raw.trim_matches(|c: char| "「」\"'".contains(c));
+    usable_name(raw).then(|| raw.to_string())
+}
+
+fn agent_ident(t: &str) -> Option<String> {
+    let lower = t.to_ascii_lowercase();
+    let idx = lower.find("agent")?;
+    let after = t.get(idx + "agent".len()..)?;
+    let after = after.trim_start_matches(|c: char| c.is_whitespace() || "：:".contains(c));
+    let raw: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    (raw.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && usable_name(&raw))
+        .then_some(raw)
+}
+
+fn usable_name(name: &str) -> bool {
+    crate::protocol::valid_name(name) && name != "copilot" && !name.eq_ignore_ascii_case("agent")
 }
 
 fn refuses(t: &str) -> bool {
@@ -400,6 +556,24 @@ mod tests {
         assert_eq!(parse("写一首诗"), Intent::Chat);
         assert_eq!(parse("不要改这个"), Intent::Chat);
         assert_eq!(parse(""), Intent::Chat);
+        assert_eq!(parse("帮我创建一个叫 coder 的 agent"), Intent::Spawn);
+        assert_eq!(
+            spawn_name("帮我创建一个叫 coder 的 agent").as_deref(),
+            Some("coder")
+        );
+        assert_eq!(parse("建一个 agent 叫 scribe"), Intent::Spawn);
+        assert_eq!(spawn_name("创建 agent foo").as_deref(), Some("foo"));
+        assert_eq!(parse("创建一个 agent"), Intent::NeedName);
+        assert_eq!(spawn_name("创建一个 agent"), None);
+        assert_eq!(
+            parse("我感觉目前的/agent命令，有两个问题，1 不能持久化，没有永久存在 2 要支持我跟你对话期间，可以创建agent，你应该要帮我把意图判断改进一下"),
+            Intent::Edit
+        );
+        assert_eq!(parse("怎么创建 agent"), Intent::Chat);
+        let n = spawn_notice("永杰", "coder");
+        assert!(n.contains("挂上了 coder"), "{n}");
+        assert!(n.contains("断线还在"), "{n}");
+        assert!(need_name_notice("永杰").contains("说名字"));
     }
 
     #[test]
@@ -407,7 +581,7 @@ mod tests {
         match decide("EDIT\n收到，我改光标", true, "永杰") {
             Act::Edit { ack } => assert!(ack.starts_with("永杰"), "{ack}"),
             Act::Reply(s) => panic!("{s}"),
-            Act::Chat => panic!("chat"),
+            Act::Chat | Act::Spawn { .. } => panic!("not edit"),
         }
         assert!(matches!(
             decide("EDIT\n我来改", false, "bob"),
@@ -419,13 +593,25 @@ mod tests {
         ));
         assert!(matches!(decide("EDIT\n先不改", true, "bob"), Act::Chat));
         assert!(matches!(decide("我随便说说", true, "bob"), Act::Chat));
+        match decide("AGENT coder\n挂上了", false, "bob") {
+            Act::Spawn { name, ack } => {
+                assert_eq!(name, "coder");
+                assert!(ack.starts_with("bob"), "{ack}");
+            }
+            Act::Reply(s) => panic!("{s}"),
+            Act::Edit { .. } | Act::Chat => panic!("not spawn"),
+        }
+        assert!(matches!(
+            decide("AGENT\n没名字", true, "bob"),
+            Act::Chat | Act::Reply(_)
+        ));
         match decide("CHAT\n对，一样；这次只解释，不改。", true, "bob") {
             Act::Reply(s) => {
                 assert!(s.contains("一样"), "{s}");
                 assert!(!s.contains("不改"), "{s}");
                 assert!(!s.contains("只解释"), "{s}");
             }
-            Act::Edit { .. } | Act::Chat => panic!("expected reply"),
+            Act::Edit { .. } | Act::Chat | Act::Spawn { .. } => panic!("expected reply"),
         }
     }
 

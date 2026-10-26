@@ -78,7 +78,7 @@ pub enum ClientMsg {
         on: bool,
     },
     /// This client owns a named agent. Each name is its own copilot process.
-    /// Dropped when the owner disconnects.
+    /// Kept across disconnect. Removed only by `/agent -名字`.
     Mount {
         name: String,
         on: bool,
@@ -87,6 +87,11 @@ pub enum ClientMsg {
     Rumi {
         to: String,
         text: String,
+    },
+    /// Drop the current column. `to` empty means the room; otherwise that DM.
+    Clear {
+        #[serde(default)]
+        to: Option<String>,
     },
 }
 
@@ -101,6 +106,9 @@ pub enum ServerMsg {
         agents: Vec<String>,
         room: Vec<Hist>,
         dm: Vec<Hist>,
+        /// Mounts this client owns. Restored after reconnect.
+        #[serde(default)]
+        owned: Vec<String>,
     },
     Err {
         message: String,
@@ -154,6 +162,12 @@ pub enum ServerMsg {
         phase: Phase,
         text: String,
         ts: u64,
+    },
+    /// Current column is gone. Room: `a` and `b` empty. DM: the two names.
+    Cleared {
+        scope: Scope,
+        a: String,
+        b: String,
     },
 }
 

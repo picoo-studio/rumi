@@ -60,7 +60,7 @@ struct Inner {
     token: String,
     clients: HashMap<String, Outbox>,
     agents: HashSet<String>,
-    /// Mounted agent name -> owner client. Not a peer. Dies with the owner.
+    /// Mounted agent name -> owner client. Not a peer. Kept across disconnect.
     mounts: HashMap<String, String>,
     editor: Option<String>,
     editors: HashSet<String>,
@@ -94,11 +94,12 @@ pub async fn start_hub(
     let addr = listener.local_addr()?;
     let (room, dms) = load_disk(&data);
     let editors = load_editors(&data);
+    let mounts = load_mounts(&data);
     let inner = Arc::new(Mutex::new(Inner {
         token,
         clients: HashMap::new(),
         agents: HashSet::new(),
-        mounts: HashMap::new(),
+        mounts,
         editor: None,
         editors,
         room,
@@ -492,6 +493,7 @@ impl Inner {
                 agents: self.agents(),
                 room: self.room.iter().cloned().collect(),
                 dm,
+                owned: self.owned_by(&name),
             },
         );
         let note = ServerMsg::Sys {
@@ -551,6 +553,7 @@ impl Inner {
             ClientMsg::Grant { name: who, on } => return self.grant(name, &who, on),
             ClientMsg::Mount { name: who, on } => return self.mount(name, &who, on),
             ClientMsg::Rumi { to, text } => return self.rumi_say(name, &to, &text),
+            ClientMsg::Clear { to } => return self.clear(name, to),
             ClientMsg::Say { text, ask, runner } => {
                 let text = text.trim().to_string();
                 if text.is_empty() {
@@ -792,10 +795,15 @@ impl Inner {
         if self.agents.remove(old) {
             self.agents.insert(new.clone());
         }
+        let mut moved = false;
         for owner in self.mounts.values_mut() {
             if owner == old {
                 *owner = new.clone();
+                moved = true;
             }
+        }
+        if moved {
+            save_mounts(&self.data, &self.mounts);
         }
         if self.editor.as_deref() == Some(old) {
             self.editor = Some(new.clone());
@@ -938,6 +946,7 @@ impl Inner {
                 return who.to_string();
             }
             self.mounts.remove(name);
+            save_mounts(&self.data, &self.mounts);
             self.cancel_runner(name);
             self.note(&format!("{name} 已卸下"));
             self.fanout(&self.presence(), None);
@@ -950,6 +959,9 @@ impl Inner {
                     message: "用法 /agent 名字".into(),
                 },
             );
+            return who.to_string();
+        }
+        if self.mounts.get(name).is_some_and(|owner| owner == who) {
             return who.to_string();
         }
         if name == who || self.clients.contains_key(name) || self.mounts.contains_key(name) {
@@ -971,9 +983,21 @@ impl Inner {
             return who.to_string();
         }
         self.mounts.insert(name.to_string(), who.to_string());
+        save_mounts(&self.data, &self.mounts);
         self.note(&format!("{who} 挂上 {name}"));
         self.fanout(&self.presence(), None);
         who.to_string()
+    }
+
+    fn owned_by(&self, who: &str) -> Vec<String> {
+        let mut names: Vec<_> = self
+            .mounts
+            .iter()
+            .filter(|(_, o)| o.as_str() == who)
+            .map(|(n, _)| n.clone())
+            .collect();
+        names.sort();
+        names
     }
 
     fn drop_owned(&mut self, owner: &str) {
@@ -984,7 +1008,6 @@ impl Inner {
             .map(|(n, _)| n.clone())
             .collect();
         for name in names {
-            self.mounts.remove(&name);
             self.cancel_runner(&name);
         }
     }
@@ -1227,6 +1250,65 @@ impl Inner {
         self.relay_prog(msg);
     }
 
+    /// 清空当前这列。不写终态，避免清完又留下一行。不改 log/chat。
+    fn clear(&mut self, name: &str, to: Option<String>) -> String {
+        if let Some(peer) = to {
+            let peer = peer.trim().to_string();
+            if peer.is_empty() || peer == name || !valid_name(&peer) {
+                self.send_to(
+                    name,
+                    &ServerMsg::Err {
+                        message: "用法 /clear".into(),
+                    },
+                );
+                return name.to_string();
+            }
+            self.dms.remove(&pair(name, &peer));
+            self.drop_cleared_jobs(Scope::Dm, name, &peer);
+            self.save();
+            self.fanout(
+                &ServerMsg::Cleared {
+                    scope: Scope::Dm,
+                    a: name.to_string(),
+                    b: peer,
+                },
+                None,
+            );
+            return name.to_string();
+        }
+        self.room.clear();
+        self.drop_cleared_jobs(Scope::Room, "", "");
+        self.save();
+        self.fanout(
+            &ServerMsg::Cleared {
+                scope: Scope::Room,
+                a: String::new(),
+                b: String::new(),
+            },
+            None,
+        );
+        name.to_string()
+    }
+
+    fn drop_cleared_jobs(&mut self, scope: Scope, a: &str, b: &str) {
+        let ids: Vec<(String, String)> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job_matches_clear(job, scope, a, b))
+            .map(|(id, job)| (id.clone(), job.runner.clone()))
+            .collect();
+        let mut runners = Vec::new();
+        for (id, runner) in ids {
+            self.jobs.remove(&id);
+            if !runners.contains(&runner) {
+                runners.push(runner);
+            }
+        }
+        for runner in runners {
+            self.promote(&runner);
+        }
+    }
+
     /// 断线：删掉这个 runner 的 inflight 和排队，并给房间/私信一个终态。不踢别人。
     fn cancel_runner(&mut self, name: &str) {
         let mut ids: Vec<(u64, String)> = self
@@ -1312,6 +1394,17 @@ impl Inner {
     }
 }
 
+fn job_matches_clear(job: &Job, scope: Scope, a: &str, b: &str) -> bool {
+    if job.scope != scope {
+        return false;
+    }
+    if scope == Scope::Room {
+        return true;
+    }
+    let to = job.to.as_deref().unwrap_or("");
+    (job.asker == a && to == b) || (job.asker == b && to == a)
+}
+
 fn pair(a: &str, b: &str) -> String {
     if a <= b {
         format!("{a}\0{b}")
@@ -1373,6 +1466,42 @@ fn load_editors(dir: &Path) -> HashSet<String> {
         .into_iter()
         .filter(|n| valid_name(n))
         .collect()
+}
+
+#[derive(Serialize, Deserialize)]
+struct MountRow {
+    name: String,
+    owner: String,
+}
+
+fn load_mounts(dir: &Path) -> HashMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(dir.join("agents.json")) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<Vec<MountRow>>(&text)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| valid_name(&row.name) && valid_name(&row.owner))
+        .map(|row| (row.name, row.owner))
+        .collect()
+}
+
+fn save_mounts(dir: &Path, mounts: &HashMap<String, String>) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let mut rows: Vec<MountRow> = mounts
+        .iter()
+        .map(|(name, owner)| MountRow {
+            name: name.clone(),
+            owner: owner.clone(),
+        })
+        .collect();
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    let Ok(bytes) = serde_json::to_vec(&rows) else {
+        return;
+    };
+    let _ = std::fs::write(dir.join("agents.json"), bytes);
 }
 
 fn save_editors(dir: &Path, editors: &HashSet<String>) {
@@ -2405,6 +2534,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clear_opens_a_fresh_column() {
+        let dir = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
+            .await
+            .unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let mut b = Conn::join(hub.addr, "bob").await;
+        let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        a.send(&ClientMsg::Say {
+            runner: None,
+            text: "记住".into(),
+            ask: false,
+        })
+        .await;
+        let _ = until(
+            &mut b,
+            |m| matches!(m, ServerMsg::Msg { text, .. } if text == "记住"),
+        )
+        .await;
+        a.send(&ClientMsg::Dm {
+            to: "bob".into(),
+            text: "悄悄".into(),
+            ask: false,
+        })
+        .await;
+        let _ = until(
+            &mut b,
+            |m| matches!(m, ServerMsg::Msg { text, .. } if text == "悄悄"),
+        )
+        .await;
+        a.send(&ClientMsg::Say {
+            runner: None,
+            text: "在跑".into(),
+            ask: true,
+        })
+        .await;
+        let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
+        let ServerMsg::Job { job_id, .. } = job else {
+            unreachable!()
+        };
+        a.send(&ClientMsg::Clear { to: None }).await;
+        let cleared = until(&mut b, |m| matches!(m, ServerMsg::Cleared { .. })).await;
+        assert!(matches!(
+            cleared,
+            ServerMsg::Cleared {
+                scope: Scope::Room,
+                ..
+            }
+        ));
+        a.send(&ClientMsg::Prog {
+            job_id,
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Done,
+            text: "不该留下".into(),
+        })
+        .await;
+        a.send(&ClientMsg::Say {
+            runner: None,
+            text: "新的".into(),
+            ask: true,
+        })
+        .await;
+        let next = until(
+            &mut a,
+            |m| matches!(m, ServerMsg::Job { text, .. } if text == "新的"),
+        )
+        .await;
+        let ServerMsg::Job { transcript, .. } = next else {
+            unreachable!()
+        };
+        assert!(
+            transcript
+                .iter()
+                .all(|l| l.text != "记住" && l.text != "在跑"),
+            "new column should not carry the old one: {transcript:?}"
+        );
+        a.send(&ClientMsg::Clear {
+            to: Some("bob".into()),
+        })
+        .await;
+        let dm_cleared = until(&mut b, |m| {
+            matches!(
+                m,
+                ServerMsg::Cleared {
+                    scope: Scope::Dm,
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(matches!(
+            dm_cleared,
+            ServerMsg::Cleared { ref a, ref b, .. } if a == "alice" && b == "bob"
+        ));
+        hub.shutdown().await;
+
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir).await.unwrap();
+        let mut b = Conn::join(hub.addr, "bob").await;
+        let ok = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let ServerMsg::Ok { room, dm, .. } = ok else {
+            unreachable!()
+        };
+        assert!(room.iter().all(|h| !matches!(
+            h,
+            Hist::Msg { text, .. } | Hist::Prog { text, .. } if text == "记住" || text == "不该留下" || text == "在跑"
+        )));
+        assert!(room
+            .iter()
+            .any(|h| matches!(h, Hist::Msg { text, .. } if text == "新的")));
+        assert!(dm
+            .iter()
+            .all(|h| !matches!(h, Hist::Msg { text, .. } if text == "悄悄")));
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn agent_follows_mount_and_rename() {
         let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
             .await
@@ -2503,9 +2751,77 @@ mod tests {
         assert!(matches!(done, ServerMsg::Prog { text, .. } if text == "看过了"));
         drop(owner);
         let _ = until(&mut bob, |m| {
-            matches!(m, ServerMsg::Presence { agents, .. } if !agents.iter().any(|a| a == "coder"))
+            matches!(
+                m,
+                ServerMsg::Presence { peers, agents, .. }
+                    if !peers.iter().any(|p| p == "alice") && agents.iter().any(|a| a == "coder")
+            )
         })
         .await;
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mounted_agent_persists_across_restart() {
+        let dir = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
+            .await
+            .unwrap();
+        let mut owner = Conn::enter(hub.addr, "alice", false, false).await;
+        let _ = until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        owner
+            .send(&ClientMsg::Mount {
+                name: "coder".into(),
+                on: true,
+            })
+            .await;
+        let _ = until(&mut owner, |m| {
+            matches!(m, ServerMsg::Sys { text, .. } if text.contains("挂上 coder"))
+        })
+        .await;
+        drop(owner);
+        hub.shutdown().await;
+
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
+            .await
+            .unwrap();
+        let mut bob = Conn::join(hub.addr, "bob").await;
+        let seen = until(&mut bob, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        assert!(matches!(
+            seen,
+            ServerMsg::Ok { agents, .. } if agents.iter().any(|a| a == "coder")
+        ));
+        let mut owner = Conn::enter(hub.addr, "alice", false, false).await;
+        let back = until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        assert!(matches!(
+            back,
+            ServerMsg::Ok { owned, .. } if owned == vec!["coder".to_string()]
+        ));
+        owner
+            .send(&ClientMsg::Mount {
+                name: "coder".into(),
+                on: true,
+            })
+            .await;
+        owner
+            .send(&ClientMsg::Mount {
+                name: "coder".into(),
+                on: false,
+            })
+            .await;
+        let _ = until(&mut bob, |m| {
+            matches!(m, ServerMsg::Sys { text, .. } if text.contains("已卸下"))
+        })
+        .await;
+        hub.shutdown().await;
+
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir).await.unwrap();
+        let mut bob = Conn::join(hub.addr, "bob").await;
+        let seen = until(&mut bob, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        assert!(matches!(
+            seen,
+            ServerMsg::Ok { agents, .. } if !agents.iter().any(|a| a == "coder")
+        ));
         hub.shutdown().await;
     }
 

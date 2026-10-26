@@ -32,7 +32,7 @@ pub(crate) fn steer(asker: &str, prior: &str) -> String {
 
 pub(crate) fn classify(asker: &str, text: &str) -> String {
     format!(
-        "你是 rumi。先解析下面这句话，判断是不是在要求修改 rumi 编辑器自身的行为或代码。\n闲聊、提问、解释、写别的内容，都不是。拿不准就 CHAT。\n不要调用工具，不要写代码。只输出两行：\n第一行只能是 EDIT 或 CHAT\n第二行是给 {asker} 的一句简体中文，只回应内容。\nCHAT 不要说会不会改，不要说不改、只解释、只回复、只回话、不改仓库、不动代码。判断留在第一行。\nEDIT 才在第二行说你会改。\n提出人：{asker}\n原话：{text}\n"
+        "你是 rumi。先解析下面这句话，判断是不是在要求修改 rumi 编辑器自身的行为或代码。\n闲聊、提问、解释、写别的内容，都不是。拿不准就 CHAT。\n现在就要挂一个 agent，名字已经说清，不是在改编辑器，第一行 AGENT 名字。\n没说名字就 CHAT，不要猜名字。\n在说 /agent 的行为、持久化或意图判断，是 EDIT，不是 AGENT。\n不要调用工具，不要写代码。只输出两行：\n第一行只能是 EDIT、CHAT，或 AGENT 加一个名字\n第二行是给 {asker} 的一句简体中文，只回应内容。\nCHAT 不要说会不会改，不要说不改、只解释、只回复、只回话、不改仓库、不动代码。判断留在第一行。\nEDIT 才在第二行说你会改。\nAGENT 第二行只说挂上这个名字。\n提出人：{asker}\n原话：{text}\n"
     )
 }
 

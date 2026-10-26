@@ -236,6 +236,7 @@ mod tests {
                         ts: 1,
                     }],
                     dm: vec![],
+                    owned: vec![],
                 },
             )
             .await

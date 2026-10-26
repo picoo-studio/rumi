@@ -98,6 +98,11 @@ const ROWS: &[Row] = &[
         at: "src/archive.rs",
         note: "对话追加在 log/chat，copilot 全文在 log/t/<id>。index 记上一轮。不进房间。",
     },
+    Row {
+        phrases: &["clear", "清空", "重开"],
+        at: "src/tui/mod.rs",
+        note: "/clear 清空当前房间或私信这一列，并停掉这列上的任务。hub 丢掉这段历史。重连不回来。下一句没有最近。不改 log/chat。",
+    },
 ];
 
 pub(crate) fn hint(text: &str) -> String {

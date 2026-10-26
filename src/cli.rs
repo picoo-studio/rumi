@@ -142,8 +142,8 @@ rumi — 聊天室，本机 copilot 子进程回填
 
 回车只发话，不拉 copilot。进房间就能 @。
 房间里没写 @ 的话交给 rumi。句中 @copilot 问本机，不续会话。@名字 问对方。@rumi 先认是不是改编辑器，是才改，要授权。
-/agent 名字 在这台机器挂一个独立 copilot，断线就从列表消失。/agent -名字 卸下。
-/update 编译并重启。/restart 重启。/stop 停下。
+/agent 名字 在这台机器挂一个独立 copilot，写入 agents.json，断线、重启都还在。/agent -名字 卸下。对 rumi 说「建一个叫名字的 agent」同样挂上，没名字会问。
+/update 编译并重启。/restart 重启。/stop 停下。/clear 清空当前这列，重开一列。
 / 和 @ 用 Tab 补全。自己的话在右边。
 没名字时，输入 /名称 起名，Tab 补本机名。记住之后下次直接进。/名称 可改。本机连不上 hub 时，会在后台拉起一个。
 断线原因写在 error.log，房间里留一行。对话在 log/chat，每轮 copilot 全文在 log/t/。断了会重连，未完成的任务会重新向 hub 申请。/reconnect 手动重连。/stop 才清队列。"

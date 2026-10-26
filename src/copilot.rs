@@ -1226,6 +1226,7 @@ mod tests {
         let classified = classify_prompt("ada", "在吗");
         assert!(!classified.contains("再说你会不会改"));
         assert!(classified.contains("不要说不改"));
+        assert!(classified.contains("AGENT"));
         let chat = rumi_chat_prompt("ada", "在吗", &[]);
         assert!(!chat.contains("不是在改编辑器"));
         assert!(chat.contains("不要解释自己不改"));

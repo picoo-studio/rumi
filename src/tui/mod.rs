@@ -1,6 +1,7 @@
 //! 会话事件循环：键盘、网络、任务完成都是 Note。主循环不 sync 等 Copilot。
 //! Job：普通 ask 同时一个 inflight。rumi 执行中可再接一段，池子两段；第二段判续、改、停，从第一段运行日志汇总用户看不到的进展，日志不进房间。断线把任务标成待重新指派，重连后重新 Say，等新 Job 再跑。
 //! 不要对旧 job_id 发 Prog。完成回推：Prog 发回 hub，由房间汇合。/stop 才清队列。
+//! /clear 清空当前这列。hub 丢掉这段历史，下一句没有最近。
 //! 画面在同目录的部位文件里。这里不要加绘制。
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -25,7 +26,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::cli::ensure_hub;
 use crate::copilot::{self, Ev, Opts};
-use crate::intent::{self, Act};
+use crate::intent::{self, Act, Intent};
 use crate::protocol::{valid_name, ClientMsg, Hist, Phase, Scope, ServerMsg, RUMI, STOPPED};
 use crate::theme::{self, Palette};
 use crate::wire::{read_msg, skippable_frame, write_msg};
@@ -524,6 +525,24 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         apply_server(&mut ui, ServerMsg::Err { message });
                     }
                 } else {
+                    if let ServerMsg::Cleared {
+                        scope,
+                        ref a,
+                        ref b,
+                    } = msg
+                    {
+                        drop_cleared_work(
+                            &mut inflight,
+                            &mut side,
+                            &mut queue,
+                            &mut voices,
+                            scope,
+                            a,
+                            b,
+                            &ui.name,
+                        );
+                        ui.queued = queue.len();
+                    }
                     let joined = matches!(msg, ServerMsg::Ok { .. });
                     apply_server(&mut ui, msg);
                     if joined {
@@ -533,6 +552,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                     name: name.clone(),
                                     on: true,
                                 });
+                                warm_mounted(name);
                             }
                         }
                     }
@@ -849,6 +869,24 @@ fn handle_cmd(
                 ui.stop_queued = true;
                 ui.toast = "停止".into();
             }
+            "clear" => match net_tx {
+                Some(tx) if !ui.name.is_empty() => {
+                    let to = match &ui.view {
+                        View::Room => None,
+                        View::Dm(peer) => Some(peer.clone()),
+                    };
+                    if tx.try_send(ClientMsg::Clear { to }).is_err() {
+                        ui.toast = "没发出去".into();
+                    }
+                }
+                _ => {
+                    ui.toast = if ui.name.is_empty() {
+                        "先 /名称 起名".into()
+                    } else {
+                        "还没连上".into()
+                    };
+                }
+            },
             "reconnect" => ui.want_reconnect = true,
             "grant" | "revoke" => {
                 if !valid_name(arg) {
@@ -866,7 +904,7 @@ fn handle_cmd(
                 ui.toast = if ui.name.is_empty() {
                     "/名称 起名，Tab 补本机名".into()
                 } else {
-                    "/agent 名字 挂进程  /agent -名字 卸下  /stop 停下".into()
+                    "/agent 名字 挂上，断线还在  /agent -名字 卸下  /stop 停下  /clear 清空".into()
                 };
             }
             _ => {
@@ -1238,6 +1276,86 @@ fn split_name(arg: &str) -> Option<(String, &str)> {
 fn stop_job(inflight: &mut Option<Inflight>) {
     if let Some(job) = inflight.as_ref() {
         let _ = job.cancel.send(true);
+    }
+}
+
+fn drop_cleared_work(
+    inflight: &mut Option<Inflight>,
+    side: &mut Option<Inflight>,
+    queue: &mut VecDeque<JobReq>,
+    voices: &mut HashMap<String, (u64, watch::Sender<bool>)>,
+    scope: Scope,
+    a: &str,
+    b: &str,
+    me: &str,
+) {
+    let hit = |job: &JobReq| job_in_clear(job, scope, a, b, me);
+    cancel_if(inflight, &hit);
+    cancel_if(side, &hit);
+    queue.retain(|job| !hit(job));
+    if scope == Scope::Room {
+        for (_, (_, cancel)) in voices.drain() {
+            let _ = cancel.send(true);
+        }
+    }
+}
+
+fn cancel_if(slot: &mut Option<Inflight>, hit: &impl Fn(&JobReq) -> bool) {
+    if slot.as_ref().is_some_and(|job| hit(&job.job)) {
+        if let Some(job) = slot.take() {
+            let _ = job.cancel.send(true);
+        }
+    }
+}
+
+fn job_in_clear(job: &JobReq, scope: Scope, a: &str, b: &str, me: &str) -> bool {
+    if job.scope != scope {
+        return false;
+    }
+    match scope {
+        Scope::Room => true,
+        Scope::Dm => dm_other(me, a, b)
+            .is_some_and(|other| job.to.as_deref() == Some(other.as_str()) || job.asker == other),
+    }
+}
+
+fn dm_other(me: &str, a: &str, b: &str) -> Option<String> {
+    if me == a && !b.is_empty() {
+        Some(b.to_string())
+    } else if me == b && !a.is_empty() {
+        Some(a.to_string())
+    } else {
+        None
+    }
+}
+
+fn apply_cleared(ui: &mut UiState, scope: Scope, a: &str, b: &str) {
+    let other = dm_other(&ui.name, a, b);
+    ui.bubbles
+        .retain(|bubble| !bubble_in_clear(bubble, scope, other.as_deref()));
+    if let Some(peer) = other.as_deref() {
+        ui.unread.remove(peer);
+    }
+    let viewing = match scope {
+        Scope::Room => matches!(ui.view, View::Room),
+        Scope::Dm => other
+            .as_deref()
+            .is_some_and(|peer| matches!(&ui.view, View::Dm(p) if p == peer)),
+    };
+    if viewing {
+        ui.follow = true;
+        ui.scroll = 0;
+        ui.toast = "已清空".into();
+    }
+}
+
+fn bubble_in_clear(bubble: &Bubble, scope: Scope, other: Option<&str>) -> bool {
+    match scope {
+        Scope::Room => bubble.scope == Scope::Room,
+        Scope::Dm => {
+            bubble.scope == Scope::Dm
+                && other.is_some_and(|peer| bubble.peer.as_deref() == Some(peer))
+        }
     }
 }
 
@@ -1929,6 +2047,20 @@ async fn run_rumi(
             SteerStep::Follow => {}
         }
     }
+    match intent::parse(&asked) {
+        Intent::Spawn => {
+            if let Some(name) = intent::spawn_name(&asked) {
+                hang_agent(&net, &name).await;
+                finish(&net, &job, Ok(intent::spawn_notice(&job.asker, &name))).await;
+                return;
+            }
+        }
+        Intent::NeedName => {
+            finish(&net, &job, Ok(intent::need_name_notice(&job.asker))).await;
+            return;
+        }
+        Intent::Edit | Intent::Chat | Intent::Unclear => {}
+    }
     if !intent::needs_confirm(intent::parse(&asked)) {
         chat_turn(
             &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
@@ -1978,6 +2110,10 @@ async fn run_rumi(
                 &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
             )
             .await;
+        }
+        Act::Spawn { name, ack } => {
+            hang_agent(&net, &name).await;
+            finish(&net, &job, Ok(ack)).await;
         }
         Act::Edit { ack } => {
             if net
@@ -2415,10 +2551,12 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             agents,
             room,
             dm,
+            owned,
         } => {
             ui.name = name;
             ui.peers = peers;
             ui.agents = agents;
+            ui.mounts = owned;
             for item in room {
                 if !seen_hist(ui, &item) {
                     apply_hist(ui, item);
@@ -2571,6 +2709,7 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             }
         }
         ServerMsg::Job { .. } => {}
+        ServerMsg::Cleared { scope, a, b } => apply_cleared(ui, scope, &a, &b),
     }
 }
 
@@ -2766,6 +2905,7 @@ const CMDS: &[(&str, &str, bool)] = &[
     ("update", "编译并重启", false),
     ("restart", "重启", false),
     ("stop", "停掉当前任务", false),
+    ("clear", "清空当前会话", false),
     ("grant", "授权改 rumi", true),
     ("revoke", "收回授权", true),
     ("name", "改名", true),
@@ -2909,6 +3049,28 @@ fn extra_agents(ui: &UiState) -> Vec<String> {
     names
 }
 
+fn warm_mounted(name: &str) {
+    let bin = copilot::which_bin();
+    let voice = name.to_string();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            if let Err(e) = copilot::warm_voice(&voice, bin).await {
+                crate::log_err_here(&format!("{voice} 挂进程失败: {e}"));
+            }
+        });
+    }
+}
+
+async fn hang_agent(net: &mpsc::Sender<ClientMsg>, name: &str) {
+    let _ = net
+        .send(ClientMsg::Mount {
+            name: name.to_string(),
+            on: true,
+        })
+        .await;
+    warm_mounted(name);
+}
+
 fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
     let (on, name) = if let Some(rest) = arg.strip_prefix('-') {
         (false, rest.trim())
@@ -2937,15 +3099,7 @@ fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: 
             name: name.to_string(),
             on: true,
         });
-        let bin = copilot::which_bin();
-        let voice = name.to_string();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                if let Err(e) = copilot::warm_voice(&voice, bin).await {
-                    crate::log_err_here(&format!("{voice} 挂进程失败: {e}"));
-                }
-            });
-        }
+        warm_mounted(name);
         ui.toast = format!("挂上 {name}");
     } else {
         ui.mounts.retain(|n| n != name);
@@ -3920,6 +4074,79 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(ui.want_join.is_none());
+    }
+
+    #[test]
+    fn clear_opens_a_fresh_column() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut ui = sample();
+        ui.bubbles.push(Bubble {
+            job_id: None,
+            scope: Scope::Dm,
+            peer: Some("bob".into()),
+            kind: Kind::Human,
+            from: "alice".into(),
+            text: "悄悄".into(),
+            status: String::new(),
+            phase: Phase::Done,
+            ts: 2,
+        });
+        let mut inflight = None;
+        handle_cmd(&mut ui, "/clear", Some(&tx), &mut inflight);
+        match rx.try_recv().unwrap() {
+            ClientMsg::Clear { to } => assert!(to.is_none()),
+            other => panic!("{other:?}"),
+        }
+        let (cancel, seen) = watch::channel(false);
+        let mut running = Some(Inflight {
+            cancel,
+            job: job("run"),
+            gen: 1,
+            log: Arc::new(Mutex::new(RunLog::default())),
+        });
+        let mut dm = job("dm");
+        dm.scope = Scope::Dm;
+        dm.asker = "bob".into();
+        dm.to = Some("alice".into());
+        let mut queue = VecDeque::from([dm]);
+        let mut voices = HashMap::new();
+        drop_cleared_work(
+            &mut running,
+            &mut None,
+            &mut queue,
+            &mut voices,
+            Scope::Room,
+            "",
+            "",
+            &ui.name,
+        );
+        apply_server(
+            &mut ui,
+            ServerMsg::Cleared {
+                scope: Scope::Room,
+                a: String::new(),
+                b: String::new(),
+            },
+        );
+        assert!(running.is_none());
+        assert!(*seen.borrow());
+        assert_eq!(queue.len(), 1);
+        assert!(ui.bubbles.iter().all(|b| b.scope != Scope::Room));
+        assert!(ui.bubbles.iter().any(|b| b.text == "悄悄"));
+        assert_eq!(ui.toast, "已清空");
+        let (lines, _, _, _) = transcript::lines(&ui, 40);
+        let shown: String = lines
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|span| span.content.clone()))
+            .collect();
+        assert!(shown.contains("还没有话"), "{shown}");
+
+        ui.view = View::Dm("bob".into());
+        handle_cmd(&mut ui, "/clear", Some(&tx), &mut inflight);
+        match rx.try_recv().unwrap() {
+            ClientMsg::Clear { to } => assert_eq!(to.as_deref(), Some("bob")),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
