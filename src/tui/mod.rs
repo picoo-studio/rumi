@@ -27,7 +27,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::cli::ensure_hub;
 use crate::copilot::{self, Ev, Opts};
-use crate::intent::{self, Act};
+use crate::intent::{self, Act, Intent};
 use crate::protocol::{
     valid_name, validate_images, ClientMsg, Hist, Image, Phase, Scope, ServerMsg, RUMI, STOPPED,
 };
@@ -147,6 +147,7 @@ struct UiState {
     pub follow: bool,
     pub toast: String,
     pub accept_dm: bool,
+    #[allow(dead_code)] // 只从启动参数写入，任务侧目前固定开工具
     pub allow_tools: bool,
     pub queued: usize,
     pub spin: usize,
@@ -779,9 +780,9 @@ fn submit_images(
             ui.toast = e;
             return false;
         }
-        Some(AgentRoute::Mine(_)) => (None, None),
-        Some(AgentRoute::Peer(peer, _)) => (None, Some(peer)),
-        Some(AgentRoute::Rumi(_)) => (None, Some(RUMI.into())),
+        Some(AgentRoute::Mine) => (None, None),
+        Some(AgentRoute::Peer(peer)) => (None, Some(peer)),
+        Some(AgentRoute::Rumi) => (None, Some(RUMI.into())),
         None => match &ui.view {
             View::Room => (None, Some(RUMI.into())),
             View::Dm(peer) => (Some(peer.clone()), None),
@@ -1062,9 +1063,9 @@ fn handle_cmd(
     if let Some(route) = agent_route(ui, text) {
         match route {
             AgentRoute::Bad(msg) => ui.toast = msg,
-            AgentRoute::Mine(_) => send_ask(net_tx, text, None),
-            AgentRoute::Peer(to, _) => send_ask(net_tx, text, Some(&to)),
-            AgentRoute::Rumi(_) => send_ask(net_tx, text, Some(RUMI)),
+            AgentRoute::Mine => send_ask(net_tx, text, None),
+            AgentRoute::Peer(to) => send_ask(net_tx, text, Some(&to)),
+            AgentRoute::Rumi => send_ask(net_tx, text, Some(RUMI)),
         }
         return false;
     }
@@ -1112,9 +1113,9 @@ fn set_name(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: &st
 }
 
 enum AgentRoute {
-    Mine(String),
-    Peer(String, String),
-    Rumi(String),
+    Mine,
+    Peer(String),
+    Rumi,
     Bad(String),
 }
 
@@ -1125,7 +1126,7 @@ fn agent_route(ui: &UiState, text: &str) -> Option<AgentRoute> {
         if body.is_empty() {
             return Some(AgentRoute::Bad("用法 @rumi 内容".into()));
         }
-        return Some(AgentRoute::Rumi(body));
+        return Some(AgentRoute::Rumi);
     }
     let online = hit.mine
         || ui.peers.iter().any(|p| p == &hit.token)
@@ -1139,9 +1140,9 @@ fn agent_route(ui: &UiState, text: &str) -> Option<AgentRoute> {
         return Some(AgentRoute::Bad(format!("用法 @{} 内容", hit.token)));
     }
     if hit.mine {
-        Some(AgentRoute::Mine(body))
+        Some(AgentRoute::Mine)
     } else {
-        Some(AgentRoute::Peer(hit.token, body))
+        Some(AgentRoute::Peer(hit.token))
     }
 }
 
@@ -2149,7 +2150,7 @@ async fn run_rumi(
 ) {
     let asked = prompt_text(&job.text);
     let prior = job.prior.clone();
-    let mut stopped = false;
+    let stopped = false;
     let rec = turn_rec(&job);
     if side {
         let _ = net
@@ -2618,6 +2619,7 @@ fn worth_log(line: &str) -> bool {
         || t == "正在思考中"
         || t == "正在接通中"
         || t == "正在发送中"
+        || t == "正在接收中"
     {
         return false;
     }

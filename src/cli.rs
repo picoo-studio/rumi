@@ -1,9 +1,10 @@
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use std::process::Command;
 
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -33,11 +34,16 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let data = data_dir(args.data.as_deref());
     crate::set_data(data.clone());
     if args.serve {
-        let hub = start_hub(&args.host, args.port, args.token, data).await?;
+        let hub = start_hub(&args.host, args.port, args.token, data.clone()).await?;
+        if let Err(e) = publish_hub_meta(&data) {
+            crate::log_err_here(&format!("写 hub.json 失败: {e}"));
+        }
         println!("rumi hub {}:{}", hub.addr.ip(), hub.addr.port());
         let _ = std::io::stdout().flush();
-        tokio::signal::ctrl_c().await?;
+        let stopped = wait_serve_stop().await;
         hub.shutdown().await;
+        remove_own_hub_meta(&data);
+        stopped?;
         return Ok(());
     }
     if !std::io::stdin().is_terminal() {
@@ -145,7 +151,7 @@ rumi — 聊天室，本机 copilot 子进程回填
 /agent 名字 在这台机器挂一个独立 copilot，写入 agents.json，断线、重启都还在。/agent -名字 卸下。对 rumi 说「建一个叫名字的 agent」同样挂上，没名字会问。
 /update 编译并重启。/restart 重启。/stop 停下。/clear 清空当前这列，重开一列。
 / 和 @ 用 Tab 补全。自己的话在右边。
-没名字时，输入 /名称 起名，Tab 补本机名。记住之后下次直接进。/名称 可改。本机连不上 hub 时，会在后台拉起一个。
+没名字时，输入 /名称 起名，Tab 补本机名。记住之后下次直接进。/名称 可改。本机连不上 hub 时，会在后台拉起一个。本机 hub 比当前二进制旧时，会自动重启换成新的。
 断线原因写在 error.log，房间里留一行。对话在 log/chat，每轮 copilot 全文在 log/t/。断了会重连，未完成的任务会重新向 hub 申请。/reconnect 手动重连。/stop 才清队列。"
     );
 }
@@ -169,11 +175,18 @@ pub fn data_dir(flag: Option<&str>) -> PathBuf {
 
 pub async fn ensure_hub(host: &str, port: u16, token: &str, data: &Path) -> Result<(), String> {
     if can_connect(host, port).await {
+        if is_loopback(host) {
+            replace_stale_hub(host, port, token, data).await?;
+        }
         return Ok(());
     }
     if !is_loopback(host) {
         return Err("hub 不在".into());
     }
+    start_and_wait(host, port, token, data).await
+}
+
+async fn start_and_wait(host: &str, port: u16, token: &str, data: &Path) -> Result<(), String> {
     spawn_serve(port, token, data)?;
     for _ in 0..40 {
         if can_connect(host, port).await {
@@ -182,6 +195,162 @@ pub async fn ensure_hub(host: &str, port: u16, token: &str, data: &Path) -> Resu
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     Err("hub 起不来".into())
+}
+
+const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
+
+/// mtime 毫秒 + 文件大小。同一路径上重新编译后会变。
+fn build_stamp(mtime_ms: u128, len: u64) -> String {
+    format!("{mtime_ms}+{len}")
+}
+
+fn exe_build(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let ms = modified.duration_since(UNIX_EPOCH).ok()?.as_millis();
+    Some(build_stamp(ms, meta.len()))
+}
+
+fn current_exe_path() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
+}
+
+/// 同一次安装、build 不同才算旧。缺文件或别的 exe 由调用方先排除。
+fn hub_is_old(recorded_exe: &str, recorded_build: &str, self_exe: &str, self_build: &str) -> bool {
+    !self_exe.is_empty()
+        && !self_build.is_empty()
+        && recorded_exe == self_exe
+        && recorded_build != self_build
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HubMeta {
+    pid: u32,
+    exe: String,
+    build: String,
+}
+
+fn hub_meta_path(data: &Path) -> PathBuf {
+    data.join("hub.json")
+}
+
+fn write_hub_meta(data: &Path, meta: &HubMeta) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(data);
+    let text = serde_json::to_vec(meta).map_err(|e| e.to_string())?;
+    let tmp = data.join("hub.json.tmp");
+    std::fs::write(&tmp, &text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, hub_meta_path(data)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+fn read_hub_meta(data: &Path) -> Option<HubMeta> {
+    let bytes = std::fs::read(hub_meta_path(data)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn remove_own_hub_meta(data: &Path) {
+    if read_hub_meta(data).is_some_and(|m| m.pid == std::process::id()) {
+        let _ = std::fs::remove_file(hub_meta_path(data));
+    }
+}
+
+fn publish_hub_meta(data: &Path) -> Result<(), String> {
+    let exe = current_exe_path()?;
+    let build = exe_build(&exe).ok_or_else(|| "读不到二进制".to_string())?;
+    write_hub_meta(
+        data,
+        &HubMeta {
+            pid: std::process::id(),
+            exe: exe.to_string_lossy().into_owned(),
+            build,
+        },
+    )
+}
+
+async fn replace_stale_hub(host: &str, port: u16, token: &str, data: &Path) -> Result<(), String> {
+    // 没有 hub.json 的老 hub，或 exe 不是这次的二进制，不动。
+    let Some(meta) = read_hub_meta(data) else {
+        return Ok(());
+    };
+    let Ok(exe) = current_exe_path() else {
+        return Ok(());
+    };
+    let Some(build) = exe_build(&exe) else {
+        return Ok(());
+    };
+    if !hub_is_old(&meta.exe, &meta.build, &exe.to_string_lossy(), &build) {
+        return Ok(());
+    }
+    stop_hub(meta.pid, host, port).await;
+    if can_connect(host, port).await {
+        return Err("旧 hub 停不掉".into());
+    }
+    start_and_wait(host, port, token, data).await
+}
+
+async fn stop_hub(pid: u32, host: &str, port: u16) {
+    let _ = signal_pid(pid, SIGTERM);
+    if wait_port_free(host, port, Duration::from_secs(3)).await {
+        return;
+    }
+    let _ = signal_pid(pid, SIGKILL);
+    let _ = wait_port_free(host, port, Duration::from_secs(1)).await;
+}
+
+async fn wait_port_free(host: &str, port: u16, limit: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        if !can_connect(host, port).await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn signal_pid(pid: u32, sig: i32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid <= 1 || pid as u32 == std::process::id() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: pid 已排除 0、1 和自己，只向这一个进程发信号。
+        unsafe { kill(pid, sig) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sig;
+        false
+    }
+}
+
+async fn wait_serve_stop() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            ctrl_c = tokio::signal::ctrl_c() => ctrl_c?,
+            _ = terminate.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
 }
 
 fn is_loopback(host: &str) -> bool {
@@ -230,4 +399,102 @@ fn spawn_serve(port: u16, token: &str, data: &Path) -> Result<(), String> {
     }
     cmd.spawn().map_err(|e| format!("起 hub 失败: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-hub-meta-{}-{}",
+            std::process::id(),
+            crate::protocol::nid()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn build_stamp_joins_mtime_ms_and_size() {
+        assert_eq!(build_stamp(1_700_000_000_000, 4096), "1700000000000+4096");
+        assert_eq!(build_stamp(0, 0), "0+0");
+    }
+
+    #[test]
+    fn exe_build_matches_file_metadata() {
+        let dir = scratch();
+        let path = dir.join("bin");
+        std::fs::write(&path, b"hello").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let ms = meta
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let stamp = build_stamp(ms, meta.len());
+        assert_eq!(exe_build(&path).as_deref(), Some(stamp.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_writes_this_process_and_remove_only_own_pid() {
+        let dir = scratch();
+        publish_hub_meta(&dir).unwrap();
+        let meta = read_hub_meta(&dir).unwrap();
+        let exe = current_exe_path().unwrap();
+        assert_eq!(meta.pid, std::process::id());
+        assert_eq!(meta.exe, exe.to_string_lossy());
+        assert_eq!(meta.build, exe_build(&exe).unwrap());
+        remove_own_hub_meta(&dir);
+        assert!(read_hub_meta(&dir).is_none());
+
+        write_hub_meta(
+            &dir,
+            &HubMeta {
+                pid: 1,
+                exe: meta.exe,
+                build: "1+1".into(),
+            },
+        )
+        .unwrap();
+        remove_own_hub_meta(&dir);
+        assert!(read_hub_meta(&dir).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hub_json_roundtrip_and_corrupt_is_absent() {
+        let dir = scratch();
+        let meta = HubMeta {
+            pid: 4242,
+            exe: "/tmp/rumi".into(),
+            build: build_stamp(10, 20),
+        };
+        write_hub_meta(&dir, &meta).unwrap();
+        let raw = std::fs::read_to_string(hub_meta_path(&dir)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["pid"], 4242);
+        assert_eq!(v["exe"], "/tmp/rumi");
+        assert_eq!(v["build"], "10+20");
+        assert_eq!(read_hub_meta(&dir), Some(meta));
+        std::fs::write(hub_meta_path(&dir), b"not json").unwrap();
+        assert!(read_hub_meta(&dir).is_none());
+        let _ = std::fs::remove_file(dir.join("hub.json.tmp"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hub_is_old_only_for_same_exe_and_different_build() {
+        let exe = "/tmp/rumi";
+        let old = build_stamp(1, 10);
+        let new = build_stamp(2, 11);
+        assert!(hub_is_old(exe, &old, exe, &new));
+        assert!(!hub_is_old(exe, &old, exe, &old));
+        assert!(!hub_is_old("/other/rumi", &old, exe, &new));
+        assert!(!hub_is_old("", &old, exe, &new));
+        assert!(!hub_is_old(exe, &old, "", &new));
+        assert!(!hub_is_old(exe, &old, exe, ""));
+    }
 }

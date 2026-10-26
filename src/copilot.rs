@@ -150,15 +150,18 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
     let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let data = v.get("data");
     match kind {
-        "assistant.turn_start" | "model.call_start" => {
+        "assistant.turn_start"
+        | "model.call_start"
+        | "model.turn_started"
+        | "model.model_call_started" => {
             // 清掉草稿。中途那句不进房间，终稿才进。
             acc.streamed.clear();
             if !acc.answer.is_empty() {
                 out.push(Ev::Replace(String::new()));
             }
-            // 已有关键行为就留着，不要盖回「正在思考中」。
+            // 调用刚发出，发送结束还要时间。这段留在发送，别算进思考。关键行为留着。
             if generic_status(&acc.status) {
-                push_status(acc, out, "正在思考中");
+                push_status(acc, out, "正在发送中");
             }
         }
         "assistant.intent" => {
@@ -212,12 +215,14 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             push_status(acc, out, phrase);
         }
         "permission.requested" => push_status(acc, out, "正在授权中"),
+        "assistant.message_start" => leave_send(acc, out),
         "assistant.message_delta" => {
             if let Some(d) = data
                 .and_then(|d| d.get("deltaContent"))
                 .and_then(|x| x.as_str())
             {
                 if !d.is_empty() {
+                    leave_send(acc, out);
                     acc.streamed.push_str(d);
                     out.push(Ev::Delta(d.to_string()));
                 }
@@ -225,6 +230,9 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
         }
         "assistant.message" => {
             if let Some(c) = data.and_then(|d| d.get("content")).and_then(|x| x.as_str()) {
+                if !c.is_empty() {
+                    leave_send(acc, out);
+                }
                 let tools = has_tools(data);
                 if tools {
                     // 带工具的半截只留在终稿里，不另起一条。
@@ -262,6 +270,16 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
         }
         _ => {}
     }
+}
+
+fn leave_send(acc: &mut Acc, out: &mut Vec<Ev>) {
+    if send_phase(&acc.status) {
+        push_status(acc, out, "正在接收中");
+    }
+}
+
+fn send_phase(t: &str) -> bool {
+    matches!(t.trim(), "" | "正在发送中" | "正在接通中")
 }
 
 fn push_status(acc: &mut Acc, out: &mut Vec<Ev>, status: impl AsRef<str>) {
@@ -878,7 +896,10 @@ impl Engine {
             }
             return Err(e);
         }
-        let mut acc = Acc::default();
+        let mut acc = Acc {
+            status: "正在发送中".into(),
+            ..Acc::default()
+        };
         let result = loop {
             tokio::select! {
                 biased;
@@ -1270,7 +1291,13 @@ mod tests {
         }
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "正在思考中")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "正在发送中")));
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Ev::Status(s) if s == "正在接收中")));
+        assert!(out
+            .iter()
+            .all(|e| !matches!(e, Ev::Status(s) if s == "正在思考中")));
         let deltas: String = out
             .iter()
             .filter_map(|e| match e {
@@ -1281,6 +1308,38 @@ mod tests {
         assert_eq!(deltas, "pong");
         assert!(!out.iter().any(|e| matches!(e, Ev::Replace(_))));
         assert_eq!(finish(&acc).unwrap(), "pong");
+    }
+
+    #[test]
+    fn send_end_stays_send_until_reasoning() {
+        let mut acc = Acc {
+            status: "正在发送中".into(),
+            ..Acc::default()
+        };
+        let mut out = Vec::new();
+        for line in [
+            r#"{"type":"assistant.turn_start","data":{}}"#,
+            r#"{"type":"model.call_start","data":{"model":"grok-4.7"}}"#,
+            r#"{"type":"model.model_call_started","data":{}}"#,
+        ] {
+            feed(&mut acc, line, &mut out);
+        }
+        assert!(out
+            .iter()
+            .all(|e| !matches!(e, Ev::Status(s) if s == "正在思考中" || s == "正在接收中")));
+        assert_eq!(acc.status, "正在发送中");
+        feed(
+            &mut acc,
+            r#"{"type":"assistant.reasoning_delta","data":{"deltaContent":"先看"}}"#,
+            &mut out,
+        );
+        assert_eq!(acc.status, "正在思考中");
+        feed(
+            &mut acc,
+            r#"{"type":"assistant.message_delta","data":{"deltaContent":"好"}}"#,
+            &mut out,
+        );
+        assert_eq!(acc.status, "正在思考中");
     }
 
     #[test]
