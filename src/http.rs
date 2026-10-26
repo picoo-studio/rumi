@@ -699,6 +699,7 @@ mod tests {
     use std::path::PathBuf;
 
     use rumi_core::client::Join;
+    use rumi_core::protocol::ClientKind;
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -1448,6 +1449,8 @@ mod tests {
                 agent: true,
                 editor: false,
                 silent: false,
+                device: String::new(),
+                client_kind: ClientKind::Unknown,
             })
             .await
             .unwrap();
