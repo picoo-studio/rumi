@@ -20,6 +20,8 @@ pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "
 /// 转圈上的字跟 Copilot 的实时状态走，不按分钟改写，也不在下面再贴一行。
 /// 半截和中途替换都会被终稿盖掉，先露再盖就是闪。
 /// 带时间的新段前面空一行。
+/// 系统行为单行、灰字：进入、离开、改名、挂上卸下、授权、断线。
+/// 对话里的话不灰。跟 rumi 说的、rumi 说的，都是正常正文。
 /// 名字可点。点了往输入框补 @名字，光标留在后面。
 /// 一段定稿的尾巴有 ↩。点了把这段引用进输入框，不发送。
 /// 报错还有 ⚠，点了丢给 rumi。三点菜单要点两次，这里不放。
@@ -72,7 +74,18 @@ pub(super) fn lines(
     let mut names = Vec::new();
     let shown: Vec<&Bubble> = ui.bubbles.iter().filter(|b| visible(b, ui)).collect();
     let mut i = 0;
+    let mut prev_record = false;
     while i < shown.len() {
+        if is_record(shown[i]) {
+            if !lines.is_empty() && !prev_record {
+                lines.push(Line::from(""));
+            }
+            push_record(&mut lines, ui, shown[i], cols);
+            prev_record = true;
+            i += 1;
+            continue;
+        }
+        prev_record = false;
         let mut j = i + 1;
         while j < shown.len() && same_turn(shown[j - 1], shown[j]) {
             j += 1;
@@ -113,11 +126,63 @@ pub(super) fn lines(
 }
 
 fn same_turn(a: &Bubble, b: &Bubble) -> bool {
+    if is_record(a) || is_record(b) {
+        return false;
+    }
     a.from == b.from
         && a.kind == b.kind
         && a.scope == b.scope
         && a.peer == b.peer
         && a.ts.abs_diff(b.ts) <= CLUSTER
+}
+
+/// 系统行为不进气泡。对话，包括存在 Sys 里的 rumi 回话，仍是气泡。
+fn is_record(b: &Bubble) -> bool {
+    b.kind == Kind::Sys && system_action(&b.text)
+}
+
+/// `{name} 进入` / `{name} 离开` / `{name} 离开: …`，以及改名、挂上卸下、授权、断线。
+/// 跟 rumi 对话的原话不是。
+fn system_action(text: &str) -> bool {
+    let t = text.trim();
+    if presence_tail(t) {
+        return true;
+    }
+    t.contains(" 改名为 ")
+        || t.ends_with(" 已卸下")
+        || t.contains(" 挂上 ")
+        || t.starts_with("已授权 ")
+        || t.starts_with("已收回 ")
+        || t == "rumi 的工作空间不在线"
+        || t.starts_with("连接断了")
+        || t.starts_with("断线任务")
+        || t.starts_with("已重连")
+        || t.contains("两段都在跑，这句先排队")
+}
+
+fn presence_tail(text: &str) -> bool {
+    let Some((name, tail)) = text.split_once(' ') else {
+        return false;
+    };
+    if name.is_empty() {
+        return false;
+    }
+    tail == "进入" || tail == "离开" || tail.starts_with("离开:")
+}
+
+fn push_record(lines: &mut Vec<Line<'static>>, ui: &UiState, b: &Bubble, cols: usize) {
+    let style = Style::default().fg(ui.palette.dim);
+    let indent = UnicodeWidthStr::width(PROMPT);
+    let wrap_w = cols.saturating_sub(indent).max(1);
+    let text = format!("{}  {}", b.text.trim(), hhmm(b.ts));
+    for row in wrap_spans(vec![Span::styled(text, style)], wrap_w) {
+        let mut spans = Vec::new();
+        if indent > 0 {
+            spans.push(Span::raw(" ".repeat(indent)));
+        }
+        spans.extend(row);
+        push_side(lines, spans, cols, false);
+    }
 }
 
 /// 系统消息和后来的历史插在整段执行前面。转圈留在系统消息下面，不把历史压到转圈下面。
@@ -837,6 +902,20 @@ mod tests {
     use super::{name_chips, paint_mentions, CLUSTER};
     use crate::protocol::{hhmm, Phase, Scope, RUMI};
 
+    fn presence(text: &str, ts: u64) -> Bubble {
+        Bubble {
+            job_id: None,
+            scope: Scope::Room,
+            peer: None,
+            kind: Kind::Sys,
+            from: RUMI.into(),
+            text: text.into(),
+            status: String::new(),
+            phase: Phase::Done,
+            ts,
+        }
+    }
+
     #[test]
     fn empty_stream_shows_step_not_ellipsis() {
         let backend = TestBackend::new(72, 18);
@@ -955,6 +1034,92 @@ mod tests {
         assert_eq!(x, col, "body {x}");
         let rumi = cell_at(&term, "rumi").unwrap();
         assert_eq!(fg_at(&term, rumi.0, rumi.1), Some(ui.palette.mention));
+        let body = cell_at(&term, "SYSMSG").unwrap();
+        assert_eq!(fg_at(&term, body.0, body.1), Some(ui.palette.self_corner));
+    }
+
+    #[test]
+    fn talk_with_rumi_is_normal_not_system_gray() {
+        let backend = TestBackend::new(72, 20);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        let ts = 1_700_000_000_000;
+        ui.bubbles = vec![
+            Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Human,
+                from: "alice".into(),
+                text: "HEY".into(),
+                status: String::new(),
+                phase: Phase::Done,
+                ts,
+            },
+            Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Sys,
+                from: RUMI.into(),
+                text: "alice，SAID".into(),
+                status: String::new(),
+                phase: Phase::Done,
+                ts: ts + 1_000,
+            },
+            presence("bob 进入", ts + 2_000),
+            presence("连接断了: reset", ts + 3_000),
+        ];
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let mine = cell_at(&term, "HEY").unwrap();
+        let reply = cell_at(&term, "SAID").unwrap();
+        assert_eq!(fg_at(&term, mine.0, mine.1), Some(ui.palette.self_corner));
+        assert_eq!(fg_at(&term, reply.0, reply.1), Some(ui.palette.self_corner));
+        let entered = cell_at(&term, "bob").unwrap();
+        let down = cell_at(&term, "reset").unwrap();
+        assert_eq!(fg_at(&term, entered.0, entered.1), Some(ui.palette.dim));
+        assert_eq!(fg_at(&term, down.0, down.1), Some(ui.palette.dim));
+        let text = frame_text(&term);
+        let record = text
+            .lines()
+            .find(|l| l.contains("连接断了"))
+            .unwrap_or("");
+        assert!(!record.contains("rumi"), "{record}");
+        assert!(!record.contains('╯'), "{record}");
+    }
+
+    #[test]
+    fn presence_lines_are_gray_records() {
+        let backend = TestBackend::new(72, 16);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut ui = sample();
+        let ts = 1_700_000_000_000;
+        ui.bubbles = vec![
+            presence("bob 进入", ts),
+            presence("alice 离开", ts + 60_000),
+            presence("cara 离开: reset · ~/x", ts + 120_000),
+        ];
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        let enter = line_of(&text, "bob 进入");
+        let leave = line_of(&text, "alice 离开");
+        let why = line_of(&text, "cara 离开");
+        assert_eq!(leave, enter + 1, "enter and leave each take a line\n{text}");
+        assert_eq!(why, leave + 1, "leave with a reason stays one record\n{text}");
+        let entered = cell_at(&term, "bob").unwrap();
+        let left = cell_at(&term, "alice").unwrap();
+        assert_eq!(fg_at(&term, entered.0, entered.1), Some(ui.palette.dim));
+        assert_eq!(fg_at(&term, left.0, left.1), Some(ui.palette.dim));
+        assert_eq!(cell_y(&term, &hhmm(ts)), Some(entered.1));
+        assert!(cell_x(&term, "rumi").is_none(), "{text}");
+        assert!(cell_x(&term, "╯").is_none(), "{text}");
+        assert!(cell_x(&term, "↩").is_none(), "{text}");
+    }
+
+    fn line_of(text: &str, needle: &str) -> usize {
+        text.lines()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} missing\n{text}"))
     }
 
     #[test]

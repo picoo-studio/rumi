@@ -74,6 +74,11 @@ const ROWS: &[Row] = &[
         note: "主题和色深。分割线在这。",
     },
     Row {
+        phrases: &["系统信息", "灰字", "灰色", "进入", "离开"],
+        at: "src/tui/transcript.rs",
+        note: "只有系统行为单行用灰。对话里的话，包括跟 rumi 说的，是正常正文。",
+    },
+    Row {
         phrases: &["修改权限", "编辑权限"],
         at: "src/hub.rs",
         note: "谁能让 rumi 改代码。Grant 和 editors。",

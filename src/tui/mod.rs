@@ -335,7 +335,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         recon_gen.fetch_add(1, Ordering::SeqCst);
                         ui.login = name.clone();
                         ui.busy = true;
-                        ui.toast = "连接中".into();
+                        ui.toast = format!("正在以 {name} 连接");
                         spawn_boot(
                             tx.clone(),
                             opts.host.clone(),
@@ -358,7 +358,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             ui.name.clone()
                         };
                         if who.is_empty() {
-                            ui.toast = "先 /名称 起名".into();
+                            ui.toast = "先起名，再重连".into();
                         } else {
                             recon_fails = 0;
                             recon_gen.fetch_add(1, Ordering::SeqCst);
@@ -726,7 +726,12 @@ fn input_note(
     }
 }
 
+fn reset_hint(ui: &mut UiState) {
+    ui.toast.clear();
+}
+
 fn paste_text(ui: &mut UiState, text: &str) {
+    reset_hint(ui);
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let at = byte_at(&ui.input, ui.cursor);
     ui.input.insert_str(at, &text);
@@ -826,7 +831,7 @@ fn handle_key(
                 if inflight.is_some() || ui.queued > 0 {
                     stop_job(inflight);
                     ui.stop_queued = true;
-                    ui.toast = "停止".into();
+                    ui.toast = "Ctrl-C 已停".into();
                     return false;
                 }
                 return true;
@@ -834,6 +839,7 @@ fn handle_key(
             room_key(ui, key, &mut hist.items, &mut hist.pos, net_tx, inflight)
         }
         Event::Mouse(mouse) => {
+            reset_hint(ui);
             if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
                 if !hand_error(ui, net_tx, mouse.column, mouse.row)
                     && !click_reply(ui, mouse.column, mouse.row)
@@ -862,6 +868,7 @@ fn room_key(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     inflight: &mut Option<Inflight>,
 ) -> bool {
+    reset_hint(ui);
     match key.code {
         KeyCode::Enter => {
             if !ui.images.is_empty() {
@@ -905,7 +912,11 @@ fn room_key(
         }
         KeyCode::Backspace if ui.input.is_empty() && !ui.images.is_empty() => {
             ui.images.pop();
-            ui.toast = format!("待发送图片 {} 张", ui.images.len());
+            ui.toast = if ui.images.is_empty() {
+                "图片已移除".into()
+            } else {
+                format!("还剩 {} 张图片", ui.images.len())
+            };
         }
         KeyCode::Backspace => del_before(&mut ui.input, &mut ui.cursor),
         KeyCode::Delete => del_at(&mut ui.input, &mut ui.cursor),
@@ -950,7 +961,7 @@ fn room_key(
         KeyCode::Esc => {
             stop_job(inflight);
             ui.stop_side = true;
-            ui.toast = "停止".into();
+            ui.toast = "Esc 已停".into();
         }
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             insert_at(&mut ui.input, &mut ui.cursor, c);
@@ -990,17 +1001,19 @@ fn handle_cmd(
                     ui.unread.remove(arg);
                     ui.follow = true;
                     ui.scroll = 0;
+                    ui.toast = format!("打开私信 · {arg}");
                 }
             }
             "room" => {
                 ui.view = View::Room;
                 ui.follow = true;
                 ui.scroll = 0;
+                ui.toast = "回到房间".into();
             }
             "stop" => {
                 stop_job(inflight);
                 ui.stop_queued = true;
-                ui.toast = "停止".into();
+                ui.toast = "/stop 已停".into();
             }
             "clear" => match net_tx {
                 Some(tx) if !ui.name.is_empty() => {
@@ -1009,14 +1022,14 @@ fn handle_cmd(
                         View::Dm(peer) => Some(peer.clone()),
                     };
                     if tx.try_send(ClientMsg::Clear { to }).is_err() {
-                        ui.toast = "没发出去".into();
+                        ui.toast = "清空没发出去".into();
                     }
                 }
                 _ => {
                     ui.toast = if ui.name.is_empty() {
-                        "先 /名称 起名".into()
+                        "先起名，再清空".into()
                     } else {
-                        "还没连上".into()
+                        "还没连上，清不了".into()
                     };
                 }
             },
@@ -1029,6 +1042,15 @@ fn handle_cmd(
                         name: arg.to_string(),
                         on: cmd == "grant",
                     });
+                    ui.toast = if cmd == "grant" {
+                        format!("已授权 {arg}")
+                    } else {
+                        format!("已收回 {arg}")
+                    };
+                } else if cmd == "grant" {
+                    ui.toast = "没连上，授权没发出".into();
+                } else {
+                    ui.toast = "没连上，收回没发出".into();
                 }
             }
             "name" | "名称" => set_name(ui, net_tx, arg),
@@ -1052,11 +1074,11 @@ fn handle_cmd(
     }
     if ui.name.is_empty() {
         ui.toast = if ui.busy {
-            "连接中".into()
+            "还在连接，发不出去".into()
         } else if ui.login.is_empty() {
             "先 /名称 起名".into()
         } else {
-            "还没连上".into()
+            "还没连上，发不出去".into()
         };
         return false;
     }
@@ -1100,7 +1122,7 @@ fn set_name(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: &st
         return;
     }
     if ui.busy {
-        ui.toast = "连接中".into();
+        ui.toast = "还在连接，先别改名".into();
         return;
     }
     if !ui.name.is_empty() {
@@ -1283,7 +1305,7 @@ fn hand_error(
         return false;
     };
     if net_tx.is_none() {
-        ui.toast = "还没连上".into();
+        ui.toast = "还没连上，丢不出去".into();
         return true;
     }
     send_ask(net_tx, &text, Some(RUMI));
@@ -3242,7 +3264,11 @@ fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: 
         return;
     }
     let Some(tx) = net_tx else {
-        ui.toast = "没连上".into();
+        ui.toast = if on {
+            "没连上，挂不上".into()
+        } else {
+            "没连上，卸不下".into()
+        };
         return;
     };
     if on {
@@ -4818,7 +4844,7 @@ mod tests {
             text: "这个报错帮我看一下（bob）：\nerror: boom".into(),
         }];
         hand_error(&mut ui, None, 4, 2);
-        assert_eq!(ui.toast, "还没连上");
+        assert_eq!(ui.toast, "还没连上，丢不出去");
 
         let (tx, mut rx) = mpsc::channel(1);
         hand_error(&mut ui, Some(&tx), 5, 2);
@@ -4833,6 +4859,95 @@ mod tests {
         assert_eq!(ui.toast, "已丢给 rumi");
         hand_error(&mut ui, Some(&tx), 1, 1);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn hint_is_dim_and_each_action_has_its_own_line() {
+        let mut ui = sample();
+        ui.toast = "已丢给 rumi".into();
+        let line = super::status::hint(&ui, 48);
+        assert_eq!(line.spans[0].style.fg, Some(ui.palette.dim));
+        assert_ne!(ui.palette.dim, ui.palette.gold);
+        assert!(line.spans.iter().all(|s| s.style.fg != Some(ui.palette.gold)));
+
+        press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
+        assert!(ui.toast.is_empty(), "typing clears the previous hint");
+        ui.input.clear();
+        ui.cursor = 0;
+
+        ui.view = View::Dm("bob".into());
+        let dm = hint_text(&ui);
+        assert!(dm.contains("私信 · bob"), "{dm}");
+        assert!(dm.contains("命令"), "{dm}");
+        assert!(!dm.contains("已丢给"), "{dm}");
+
+        ui.view = View::Room;
+        ui.busy = true;
+        let again = hint_text(&ui);
+        assert!(again.contains("重连中"), "{again}");
+        assert!(!again.contains("命令"), "{again}");
+
+        ui.name.clear();
+        let boot = hint_text(&ui);
+        assert!(boot.contains("连接中"), "{boot}");
+        assert!(!boot.contains("重连中"), "{boot}");
+
+        ui.busy = false;
+        ui.name = "ada".into();
+        ui.queued = 2;
+        let queued = super::status::hint(&ui, 48);
+        let queued_text = hint_text(&ui);
+        assert!(queued_text.contains("排队 2"), "{queued_text}");
+        assert!(queued.spans.iter().all(|s| s.style.fg != Some(ui.palette.gold)));
+
+        let mut inflight = None;
+        room_key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut Vec::new(),
+            &mut None,
+            None,
+            &mut inflight,
+        );
+        assert_eq!(ui.toast, "Esc 已停");
+        handle_cmd(&mut ui, "/stop", None, &mut inflight);
+        assert_eq!(ui.toast, "/stop 已停");
+        ui.queued = 1;
+        let quit = handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            &mut InputHist::default(),
+            None,
+            &mut inflight,
+        );
+        assert!(!quit);
+        assert_eq!(ui.toast, "Ctrl-C 已停");
+
+        ui.toast = "Ctrl-C 已停".into();
+        handle_key(
+            &mut ui,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut InputHist::default(),
+            None,
+            &mut inflight,
+        );
+        assert!(ui.toast.is_empty(), "scroll clears the previous hint");
+    }
+
+    fn hint_text(ui: &UiState) -> String {
+        super::status::hint(ui, 48)
+            .spans
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect()
     }
 
     #[test]

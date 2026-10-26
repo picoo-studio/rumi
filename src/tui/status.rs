@@ -22,27 +22,64 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     if !ui.toast.is_empty() {
         return Line::from(Span::styled(
             format!(" {}", fit(&ui.toast, cols.saturating_sub(1))),
-            Style::default().fg(ui.palette.gold),
+            Style::default().fg(ui.palette.dim),
         ));
     }
-    let parts: &[(&str, &str)] = if !hits(ui).is_empty() {
+    let completing = !hits(ui).is_empty();
+    let holding = !ui.images.is_empty();
+    let queued = (ui.queued > 0).then(|| format!("排队 {}", ui.queued));
+    let link = (ui.busy && !completing && !holding).then(|| {
+        if ui.name.is_empty() {
+            "连接中"
+        } else {
+            "重连中"
+        }
+    });
+    let dm = match &ui.view {
+        super::View::Dm(peer) if link.is_none() && !ui.name.is_empty() => {
+            Some(format!("私信 · {peer}"))
+        }
+        _ => None,
+    };
+    let parts: &[(&str, &str)] = if completing {
         &[("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]
+    } else if holding {
+        &[("enter", "发送图片"), ("backspace", "移除")]
     } else if ui.name.is_empty() && !ui.busy {
         &[("/名称", "起名"), ("tab", "本机名")]
+    } else if link.is_some() {
+        &[]
     } else {
         &[("/", "命令")]
     };
+    let mut labels = Vec::new();
+    if let Some(q) = queued.as_deref() {
+        labels.push(q);
+    }
+    if let Some(l) = link {
+        labels.push(l);
+    }
+    if let Some(d) = dm.as_deref() {
+        labels.push(d);
+    }
     let mut spans = vec![Span::raw(" ")];
     let mut used = 1usize;
     let mut need_dot = false;
-    if ui.queued > 0 {
-        let q = format!("排队 {}", ui.queued);
-        let w = UnicodeWidthStr::width(q.as_str());
-        if used + w + 3 < cols {
-            spans.push(Span::styled(q, Style::default().fg(ui.palette.gold)));
-            used += w;
-            need_dot = true;
+    for text in labels {
+        let w = UnicodeWidthStr::width(text);
+        let dot = if need_dot { 3 } else { 0 };
+        if used + dot + w > cols {
+            break;
         }
+        if need_dot {
+            spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
+        }
+        spans.push(Span::styled(
+            text.to_string(),
+            Style::default().fg(ui.palette.dim),
+        ));
+        used += dot + w;
+        need_dot = true;
     }
     for (key, desc) in parts {
         let piece = UnicodeWidthStr::width(*key) + 1 + UnicodeWidthStr::width(*desc);

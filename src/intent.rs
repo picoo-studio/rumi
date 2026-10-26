@@ -54,7 +54,7 @@ pub fn parse(text: &str) -> Intent {
     if let Some(kind) = agent_ask(t) {
         return kind;
     }
-    if edit_verb(t) || t.contains("自我完善") || t.contains("自己改") {
+    if edit_verb(t) || t.contains("自我完善") || t.contains("自己改") || states_want(t) {
         return Intent::Edit;
     }
     if defect(t) || maybe(t) {
@@ -373,7 +373,10 @@ fn agent_ident(t: &str) -> Option<String> {
     let lower = t.to_ascii_lowercase();
     let idx = lower.find("agent")?;
     let after = t.get(idx + "agent".len()..)?;
-    let after = after.trim_start_matches(|c: char| c.is_whitespace() || "：:".contains(c));
+    // 逗号隔开也是名字：建个agent，max-bridge
+    let after = after.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '：' | ':' | '，' | ',' | '、')
+    });
     let raw: String = after
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
@@ -394,6 +397,25 @@ fn refuses(t: &str) -> bool {
         "不要动代码",
         "先不要改",
         "先不改",
+    ]
+    .iter()
+    .any(|s| t.contains(s))
+}
+
+/// 没说改，但落点的样子已经说清。提问不算。
+fn states_want(t: &str) -> bool {
+    if asking(t) {
+        return false;
+    }
+    [
+        "感觉应该",
+        "应该要",
+        "应该用",
+        "来体现",
+        "独立起一行",
+        "各占一行",
+        "单独一行",
+        "形成记录",
     ]
     .iter()
     .any(|s| t.contains(s))
@@ -553,6 +575,11 @@ mod tests {
         assert_eq!(parse("帮我看一下代码"), Intent::Unclear);
         assert_eq!(parse("你好"), Intent::Chat);
         assert_eq!(parse("光标为什么是细的"), Intent::Chat);
+        assert_eq!(
+            parse("系统信息，感觉应该要用灰色的字来体现，而且进入、离开的这类信息，可以独立起一行，形成记录"),
+            Intent::Edit
+        );
+        assert_eq!(parse("系统信息是什么"), Intent::Chat);
         assert_eq!(parse("写一首诗"), Intent::Chat);
         assert_eq!(parse("不要改这个"), Intent::Chat);
         assert_eq!(parse(""), Intent::Chat);
@@ -565,6 +592,14 @@ mod tests {
         assert_eq!(spawn_name("创建 agent foo").as_deref(), Some("foo"));
         assert_eq!(parse("创建一个 agent"), Intent::NeedName);
         assert_eq!(spawn_name("创建一个 agent"), None);
+        assert_eq!(
+            parse("帮我建个agent，max-bridge，管理max-bridge这个项目的所有事情"),
+            Intent::Spawn
+        );
+        assert_eq!(
+            spawn_name("帮我建个agent，max-bridge，管理max-bridge这个项目的所有事情").as_deref(),
+            Some("max-bridge")
+        );
         assert_eq!(
             parse("我感觉目前的/agent命令，有两个问题，1 不能持久化，没有永久存在 2 要支持我跟你对话期间，可以创建agent，你应该要帮我把意图判断改进一下"),
             Intent::Edit
