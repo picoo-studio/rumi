@@ -167,7 +167,8 @@ fn presence_tail(text: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    tail == "进入" || tail == "离开" || tail.starts_with("离开:")
+    let verb = tail.split('（').next().unwrap_or(tail);
+    verb == "进入" || verb == "离开" || verb.starts_with("离开:")
 }
 
 fn push_record(lines: &mut Vec<Line<'static>>, ui: &UiState, b: &Bubble, cols: usize) {
@@ -899,7 +900,7 @@ mod tests {
     use super::super::paint::PROMPT;
     use super::super::tests::{cell_at, cell_x, cell_y, fg_at, first_glyph, frame_text, sample};
     use super::super::{Bubble, Kind};
-    use super::{name_chips, paint_mentions, CLUSTER};
+    use super::{name_chips, paint_mentions, presence_tail, system_action, CLUSTER};
     use crate::protocol::{hhmm, Phase, Scope, RUMI};
 
     fn presence(text: &str, ts: u64) -> Bubble {
@@ -1086,6 +1087,16 @@ mod tests {
             .unwrap_or("");
         assert!(!record.contains("rumi"), "{record}");
         assert!(!record.contains('╯'), "{record}");
+    }
+
+    #[test]
+    fn device_presence_lines_stay_records() {
+        assert!(presence_tail("bob 进入"));
+        assert!(presence_tail("ada 进入（桌面 · MacBook）"));
+        assert!(presence_tail("ada 离开（手机 · Pixel）"));
+        assert!(presence_tail("cara 离开: reset · ~/x"));
+        assert!(system_action("ada 离开（未知）"));
+        assert!(!presence_tail("hello 进入房间"));
     }
 
     #[test]

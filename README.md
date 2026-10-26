@@ -100,3 +100,9 @@ text-only message formats remain unchanged.
 A Pixel (or any Android phone) on the same LAN can join as chat-only: `agent = false`, `editor = false`. It does not run Copilot. See [mobile/android/README.md](mobile/android/README.md).
 
 The installable APK is built by the **Android APK** GitHub Actions workflow. After a green run, download it from that run’s **Artifacts** section (`rumi-apk` → `rumi.apk`). Details, including how to add `SIGNING_*` secrets, are in the Android README.
+
+## Several devices
+
+The same name can be online more than once. `Join` takes an optional `device` label (`MacBook`, `Pixel`) and `client_kind` (`desktop`, `phone`, or omitted for unknown). Presence shows those as 桌面, 手机, or 未知. The desktop client sends `desktop` and stores the label in the data directory (`device`, next to the chat log). `Join::chat` in `rumi-core` is a phone; set `device` to something stable.
+
+A reconnect with the same name and the same label replaces the old socket. The room does not get a second "进入", and dispatch still targets that name. A different label is a second live client. An empty label cannot be matched, so another join of that name is still rejected with 名字已被占用. The label is a display hint, not a login: deleting the file or changing it looks like a new device, and it does not prove who is connecting. `rumi send` ignores the fields and stays out of presence. Jobs still run on the seat that joined with `agent` (the desktop that holds the name, or another agent device of that person).

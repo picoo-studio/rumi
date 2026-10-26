@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde::{Deserialize, Serialize};
 
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -82,6 +82,27 @@ pub struct Line {
     pub text: String,
 }
 
+/// Which kind of client is joining. Old peers omit this and decode as [`ClientKind::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    Desktop,
+    Phone,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// One live client in presence. `device` is a stable label such as `MacBook` or `Pixel`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Device {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
+    #[serde(default, skip_serializing_if = "is_unknown_kind")]
+    pub kind: ClientKind,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
@@ -97,6 +118,12 @@ pub enum ClientMsg {
         /// Invisible dispatcher. Not a peer, no enter/leave. May only [`ClientMsg::Assign`].
         #[serde(default, skip_serializing_if = "is_false")]
         silent: bool,
+        /// Stable device label. Empty on old clients. Not a routing key.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        device: String,
+        /// Desktop, phone, or unknown. Omitted by old clients.
+        #[serde(default, skip_serializing_if = "is_unknown_kind")]
+        client_kind: ClientKind,
     },
     /// Start a job without a chat line. `from` is the asker label, not a peer.
     Assign {
@@ -176,6 +203,9 @@ pub enum ServerMsg {
         /// Mounts this client owns. Restored after reconnect.
         #[serde(default)]
         owned: Vec<String>,
+        /// Live clients. The same `name` may appear more than once. Old hubs omit this.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        devices: Vec<Device>,
     },
     Err {
         message: String,
@@ -184,6 +214,9 @@ pub enum ServerMsg {
         peers: Vec<String>,
         #[serde(default)]
         agents: Vec<String>,
+        /// Same order is not required. Old hubs omit this; treat every peer as unknown.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        devices: Vec<Device>,
     },
     Name {
         name: String,
@@ -302,7 +335,11 @@ pub fn received_prefix(from: &str) -> String {
 }
 
 pub fn dispatch_notice(from: &str, text: &str) -> String {
-    format!("{}{}", received_prefix(from), clip_chars(text, NOTICE_CHARS))
+    format!(
+        "{}{}",
+        received_prefix(from),
+        clip_chars(text, NOTICE_CHARS)
+    )
 }
 
 fn clip_chars(text: &str, max: usize) -> String {
@@ -316,6 +353,10 @@ fn clip_chars(text: &str, max: usize) -> String {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn is_unknown_kind(kind: &ClientKind) -> bool {
+    *kind == ClientKind::Unknown
 }
 
 /// Runner text for `/stop`. Hub treats this as cancel, not a copilot failure.
@@ -400,7 +441,9 @@ mod tests {
         validate_images(&[image.clone(), image.clone()]).unwrap();
         bytes.push(0);
         let over = Image::from_png(&bytes).unwrap();
-        assert!(validate_images(&[image, over]).unwrap_err().contains("10 MiB"));
+        assert!(validate_images(&[image, over])
+            .unwrap_err()
+            .contains("10 MiB"));
         bytes.resize(MAX_IMAGE_BYTES + 1, 0);
         assert!(Image::from_png(&bytes).is_err());
         assert!(Image::from_png(b"not an image").is_err());
@@ -442,6 +485,63 @@ mod tests {
     }
 
     #[test]
+    fn join_device_defaults_and_roundtrips() {
+        let old: ClientMsg = serde_json::from_str(
+            r#"{"t":"join","name":"ada","token":"secret","agent":false,"editor":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            ClientMsg::Join {
+                device,
+                client_kind: ClientKind::Unknown,
+                silent: false,
+                ..
+            } if device.is_empty()
+        ));
+        let odd: ClientMsg = serde_json::from_str(
+            r#"{"t":"join","name":"ada","token":"x","agent":false,"editor":false,"client_kind":"tablet","device":"Fold"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            odd,
+            ClientMsg::Join {
+                ref device,
+                client_kind: ClientKind::Unknown,
+                ..
+            } if device == "Fold"
+        ));
+        let next = ClientMsg::Join {
+            name: "ada".into(),
+            token: "secret".into(),
+            agent: true,
+            editor: false,
+            silent: false,
+            device: "MacBook".into(),
+            client_kind: ClientKind::Desktop,
+        };
+        let json = serde_json::to_string(&next).unwrap();
+        assert!(json.contains("\"device\":\"MacBook\""), "{json}");
+        assert!(json.contains("\"client_kind\":\"desktop\""), "{json}");
+        assert!(!json.contains("\"silent\""), "{json}");
+        let back: ClientMsg = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            back,
+            ClientMsg::Join {
+                ref device,
+                client_kind: ClientKind::Desktop,
+                ..
+            } if device == "MacBook"
+        ));
+        let presence: ServerMsg =
+            serde_json::from_str(r#"{"t":"presence","peers":["ada"],"agents":[]}"#).unwrap();
+        assert!(matches!(
+            presence,
+            ServerMsg::Presence { devices, .. } if devices.is_empty()
+        ));
+    }
+
+    #[test]
     fn old_join_without_silent_still_decodes() {
         let msg: ClientMsg = serde_json::from_str(
             r#"{"t":"join","name":"ada","token":"secret","agent":false,"editor":false}"#,
@@ -454,13 +554,12 @@ mod tests {
             agent: false,
             editor: false,
             silent: true,
+            device: String::new(),
+            client_kind: ClientKind::Unknown,
         };
         let json = serde_json::to_string(&ghost).unwrap();
         assert!(json.contains("\"silent\":true"), "{json}");
-        assert_eq!(
-            dispatch_notice("Grok Bot", "短"),
-            "从 Grok Bot 收到：短"
-        );
+        assert_eq!(dispatch_notice("Grok Bot", "短"), "从 Grok Bot 收到：短");
         let long = "啊".repeat(NOTICE_CHARS + 5);
         let note = dispatch_notice("Grok Bot", &long);
         assert!(note.ends_with('…'));
@@ -502,6 +601,8 @@ mod tests {
             agent: false,
             editor: false,
             silent: false,
+            device: String::new(),
+            client_kind: ClientKind::Unknown,
         };
         assert_eq!(
             serde_json::to_string(&join).unwrap(),

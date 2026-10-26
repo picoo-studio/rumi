@@ -46,6 +46,8 @@
 
 **行为：** 同一用户多设备可同时在线可辨认；断线重连不丢派发入口体验；手机/桌面标签清晰。
 
+实现在 `src/device.rs` 和 Join 的可选 `device` / `client_kind`（旧客户端省略则是未知）。桌面把标签记在数据目录的 `device` 文件里。同名同标签重连会换掉旧插座，不另写一条「进入」，派发仍打到这个名字。不同标签是第二台（例如 MacBook 与 Pixel）。空标签对不上，第二个同名连接仍是「名字已被占用」。标签只是显示，不是登录。静默派发忽略这两个字段，不进 presence。
+
 ## P0-3 `feat/job-archive` — 留档
 
 **拥有：** `src/archive.rs`、`src/ledger.rs`、`src/jobs.rs`、新 CLI 子命令（如 `rumi jobs` / `rumi log`）在 **独立** `src/jobs_cli.rs` 或 `cli.rs` 里只加分支臂

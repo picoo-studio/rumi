@@ -49,6 +49,8 @@ mod tests {
             agent: true,
             editor: true,
             silent: false,
+            device: "MacBook".into(),
+            client_kind: rumi_core::protocol::ClientKind::Desktop,
         })
         .await
         .unwrap();

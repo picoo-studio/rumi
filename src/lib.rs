@@ -1,6 +1,7 @@
 mod archive;
 mod cli;
 mod copilot;
+mod device;
 mod http;
 mod hub;
 mod intent;
