@@ -16,6 +16,7 @@ struct Args {
     serve: bool,
     host: String,
     port: u16,
+    http_port: u16,
     token: String,
     name: Option<String>,
     allow_tools: bool,
@@ -39,7 +40,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let data = data_dir(args.data.as_deref());
     crate::set_data(data.clone());
     if args.serve {
-        let hub = start_hub(&args.host, args.port, args.token, data.clone()).await?;
+        let hub = start_hub(&args.host, args.port, args.token.clone(), data.clone()).await?;
+        hub.spawn_http(args.http_port, args.token);
         if let Err(e) = publish_hub_meta(&data) {
             crate::log_err_here(&format!("写 hub.json 失败: {e}"));
         }
@@ -97,6 +99,7 @@ fn parse_args() -> Result<Args, String> {
         serve: false,
         host: "127.0.0.1".into(),
         port: 8787,
+        http_port: 0,
         token: String::new(),
         name: None,
         allow_tools: true,
@@ -114,6 +117,11 @@ fn parse_args() -> Result<Args, String> {
                 args.port = next(&mut it, "--port")?
                     .parse()
                     .map_err(|_| "端口不对".to_string())?;
+            }
+            "--http-port" => {
+                args.http_port = next(&mut it, "--http-port")?
+                    .parse()
+                    .map_err(|_| "HTTP 端口不对".to_string())?;
             }
             "--token" => args.token = next(&mut it, "--token")?,
             "--name" => args.name = Some(next(&mut it, "--name")?),
@@ -145,6 +153,7 @@ rumi — 聊天室，本机 copilot 子进程回填
   --name NAME           用这个名字。没有就进房间后 /名称 起名
   --host HOST           默认 127.0.0.1
   --port PORT           默认 8787
+  --http-port PORT      HTTP 入口，默认 0（关闭）。路由尚未实现
   --token TOKEN         共享口令
   --allow-tools         启动即可改文件、跑命令（默认就是这样）
   --edit                这台是 rumi 工作空间（默认就是）

@@ -99,6 +99,22 @@ impl Hub {
         let _ = self.shutdown.send(true);
         self.task.abort();
     }
+
+    /// `--http-port` > 0 时拉起 HTTP 占位。0 不启动。
+    /// 不绑定、不路由；实现在 `feat/http-ingress`。
+    pub(crate) fn spawn_http(&self, port: u16, token: String) {
+        if port == 0 {
+            return;
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let (dispatch_tx, rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let _rx = rx;
+            if let Err(e) = crate::http::serve(addr, token, dispatch_tx).await {
+                crate::log_err_here(&format!("http: {e}"));
+            }
+        });
+    }
 }
 
 pub async fn start_hub(
