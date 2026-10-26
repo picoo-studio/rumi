@@ -41,11 +41,15 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     crate::set_data(data.clone());
     if args.serve {
         let hub = start_hub(&args.host, args.port, args.token.clone(), data.clone()).await?;
-        hub.spawn_http(args.http_port, args.token);
+        let http_port = args.http_port;
+        hub.spawn_http(http_port, args.token);
         if let Err(e) = publish_hub_meta(&data) {
             crate::log_err_here(&format!("写 hub.json 失败: {e}"));
         }
         println!("rumi hub {}:{}", hub.addr.ip(), hub.addr.port());
+        if http_port > 0 {
+            println!("rumi http 127.0.0.1:{http_port}");
+        }
         let _ = std::io::stdout().flush();
         let stopped = wait_serve_stop().await;
         hub.shutdown().await;
@@ -153,7 +157,7 @@ rumi — 聊天室，本机 copilot 子进程回填
   --name NAME           用这个名字。没有就进房间后 /名称 起名
   --host HOST           默认 127.0.0.1
   --port PORT           默认 8787
-  --http-port PORT      HTTP 入口，默认 0（关闭）。路由尚未实现
+  --http-port PORT      本机 HTTP 派发，默认 0（关闭），只绑 127.0.0.1
   --token TOKEN         共享口令
   --allow-tools         启动即可改文件、跑命令（默认就是这样）
   --edit                这台是 rumi 工作空间（默认就是）
@@ -162,6 +166,8 @@ rumi — 聊天室，本机 copilot 子进程回填
   --data DIR            历史目录，默认 ~/.rumi，也可用 RUMI_DATA
 
 rumi send：--from SOURCE（默认 Grok Bot，只写在通知里，不进房间）、--to RUNNER（不给且只有一个在线 agent 就用它，否则列出）、--dm PEER（改发私信，不看 --to）、--no-wait（派出去就退出）、--timeout SECS（默认 600）。房间留一行「从 SOURCE 收到：…」，过长会截断，完整任务进 Job。不写进入/离开。进度打在 stdout，最后一行是结果。退出码 0 完成，1 失败，2 超时。
+
+--http-port 开启后只绑 127.0.0.1。POST /assign 的 JSON：text、from（默认 HTTP）、runner、to（私信对方）、wait（默认 false）。鉴权 Authorization: Bearer 口令，或 X-Rumi-Token，或 ?token=，口令与 --token 相同。不等待时 202，有 job id 就带上；wait 为 true 则等到完成、失败或超时（600 秒）。POST /webhook 把 text、message、content 或纯文本转成同样的派发，from 默认 Webhook。
 
 回车只发话，不拉 copilot。进房间就能 @。
 房间里没写 @ 的话交给 rumi。句中 @copilot 问本机，不续会话。@名字 问对方。@rumi 先认是不是改编辑器，是才改，要授权。

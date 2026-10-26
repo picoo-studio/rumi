@@ -23,7 +23,8 @@ crossterm = "0.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-# HTTP 脚手架不新增依赖。feat/http-ingress 再引入 axum / tower（tokio 已在）。
+# hyper-util 0.1.21 要 rustc 1.85，Cargo.lock 钉在 0.1.20。
+axum = "0.7"
 unicode-width = "0.2"
 
 [profile.release]

@@ -100,17 +100,15 @@ impl Hub {
         self.task.abort();
     }
 
-    /// `--http-port` > 0 时拉起 HTTP 占位。0 不启动。
-    /// 不绑定、不路由；实现在 `feat/http-ingress`。
+    /// `--http-port` > 0 时在 127.0.0.1 上提供派发。0 不启动。
     pub(crate) fn spawn_http(&self, port: u16, token: String) {
         if port == 0 {
             return;
         }
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let (dispatch_tx, rx) = tokio::sync::mpsc::channel(1);
+        let hub = self.addr;
         tokio::spawn(async move {
-            let _rx = rx;
-            if let Err(e) = crate::http::serve(addr, token, dispatch_tx).await {
+            if let Err(e) = crate::http::serve(addr, token, hub).await {
                 crate::log_err_here(&format!("http: {e}"));
             }
         });
