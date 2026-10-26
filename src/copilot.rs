@@ -65,37 +65,34 @@ pub fn prompt_for(
     allow_tools: bool,
     edit: bool,
 ) -> String {
-    let mut s = String::with_capacity(text.len() + 512);
-    if edit {
-        s.push_str(crate::prompt::EDIT);
-        s.push_str(&crate::intent::brief());
+    let identity = if edit {
+        let mut id = String::from(crate::prompt::EDIT);
+        id.push_str(&crate::intent::brief());
+        id
     } else if allow_tools {
-        s.push_str(crate::prompt::ROOM_TOOLS);
+        crate::prompt::ROOM_TOOLS.to_string()
     } else {
-        s.push_str(crate::prompt::ROOM_ONLY);
-    }
-    s.push_str(if scope == Scope::Room {
+        crate::prompt::ROOM_ONLY.to_string()
+    };
+    let channel = if scope == Scope::Room {
         crate::prompt::CHAN_ROOM
     } else {
         crate::prompt::CHAN_DM
-    });
-    if !transcript.is_empty() {
-        s.push_str("最近:\n");
-        for line in transcript {
-            s.push_str(&line.from);
-            s.push_str(": ");
-            s.push_str(&line.text);
-            s.push('\n');
-        }
-    }
-    if edit {
-        s.push_str(&crate::ledger::hint(text));
-    }
-    s.push_str("当前消息（来自 ");
-    s.push_str(asker);
-    s.push_str("）:\n");
-    s.push_str(text);
-    s
+    };
+    let extra = if edit {
+        crate::ledger::hint(text)
+    } else {
+        String::new()
+    };
+    let recent = recent_lines(transcript);
+    crate::prompt::assemble(&identity, channel, &recent, &extra, asker, text)
+}
+
+fn recent_lines(transcript: &[Line]) -> Vec<(&str, &str)> {
+    transcript
+        .iter()
+        .map(|line| (line.from.as_str(), line.text.as_str()))
+        .collect()
 }
 
 pub fn steer_prompt(asker: &str, text: &str, prior: &str, log: &str) -> String {
@@ -117,21 +114,8 @@ pub fn classify_prompt(asker: &str, text: &str) -> String {
 }
 
 pub fn rumi_chat_prompt(asker: &str, text: &str, transcript: &[Line]) -> String {
-    let mut s = String::from(crate::prompt::RUMI_CHAT);
-    if !transcript.is_empty() {
-        s.push_str("最近:\n");
-        for line in transcript {
-            s.push_str(&line.from);
-            s.push_str(": ");
-            s.push_str(&line.text);
-            s.push('\n');
-        }
-    }
-    s.push_str("当前消息（来自 ");
-    s.push_str(asker);
-    s.push_str("）:\n");
-    s.push_str(text);
-    s
+    let recent = recent_lines(transcript);
+    crate::prompt::assemble(crate::prompt::RUMI_CHAT, "", &recent, "", asker, text)
 }
 
 pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
@@ -1450,6 +1434,41 @@ mod tests {
         let chat = rumi_chat_prompt("ada", "在吗", &[]);
         assert!(!chat.contains("不是在改编辑器"));
         assert!(chat.contains("不要解释自己不改"));
+        assert!(room.starts_with("身份:\n"), "{room}");
+        assert!(chat.starts_with("身份:\n"), "{chat}");
+    }
+
+    #[test]
+    fn room_recent_is_labeled_and_clipped() {
+        let long = "字".repeat(400);
+        let prompt = prompt_for(
+            Scope::Room,
+            "bea",
+            "在吗",
+            &[Line {
+                from: "ada".into(),
+                text: long.clone(),
+            }],
+            false,
+            false,
+        );
+        assert!(prompt.contains("房间最近:\n"), "{prompt}");
+        assert!(prompt.contains("ada: "), "{prompt}");
+        assert!(!prompt.contains(&long), "{prompt}");
+        assert!(prompt.contains('…'), "{prompt}");
+        let room_at = prompt.find("房间最近:").expect(&prompt);
+        let ask_at = prompt.find("当前消息（来自 bea）:").expect(&prompt);
+        assert!(room_at < ask_at, "{prompt}");
+        let chat = rumi_chat_prompt(
+            "bea",
+            "在吗",
+            &[Line {
+                from: "ada".into(),
+                text: "你好".into(),
+            }],
+        );
+        assert!(chat.contains("房间最近:\nada: 你好\n"), "{chat}");
+        assert!(!chat.contains("频道:"), "{chat}");
     }
 
     #[test]

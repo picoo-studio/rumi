@@ -2468,24 +2468,13 @@ fn halt_main(cancel: Option<&watch::Sender<bool>>) {
 }
 
 fn pin_prior(prompt: String, prior: &str, stopped: bool, log: &str) -> String {
-    let log = log.trim();
-    if log.is_empty() {
-        if prior.is_empty() {
-            return prompt;
-        }
-        let head = if stopped {
-            format!("前一段已停。进度：{prior}\n按当前这句做。回复里带一句这个进度。\n")
-        } else {
-            format!("前一段还在进行，进度：{prior}\n回复里用一句话带上这个进度。不要停前一段。\n")
-        };
-        return format!("{head}{prompt}");
+    let block = crate::prompt::prior_progress(prior, stopped, log);
+    if block.is_empty() {
+        return prompt;
     }
-    let note = if stopped {
-        "前一段已停。下面是它的运行日志，用户看不到。对话列表用户看得到，不要复述，也不要只说转圈上的状态。从日志里汇总用户还不知道的关键进展，短。日志里的密钥不要写出来。按当前这句做。\n"
-    } else {
-        "前一段还在进行。下面是它的运行日志，用户看不到。对话列表用户看得到，不要复述，也不要只说转圈上的状态。从日志里汇总用户还不知道的关键进展，短。日志里的密钥不要写出来。不要停前一段。\n"
-    };
-    let block = format!("{note}日志：\n{log}\n");
+    if log.trim().is_empty() {
+        return format!("{block}{prompt}");
+    }
     insert_before_ask(prompt, &block)
 }
 

@@ -2,10 +2,13 @@
 //! 对话在 log/chat，一行一条。copilot 全文在 log/t/<id>。
 //! 派发在 log/jobs，一行一条快照。不改 log/chat，不改 hist.json。
 //! 上一轮：读 log/index 尾巴，再打开那一个文件。不扫目录。
+//!
+//! 注入提示的只有 [`prompt_note`]：自动是上一轮一行摘要；用户点了日志才附摘录。
+//! 分节和截断在 src/prompt.rs。整份 log/chat 不进提示。
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -109,46 +112,28 @@ pub fn keep(dir: &Path, item: &Hist) {
     append_chat(dir, ts, scope, from, text);
 }
 
+/// 上一轮进提示的那一段。自动只有一行摘要；点名要日志才附摘录。
+/// 没有数据目录、或没有上一轮且没点名时，返回空串。
 pub fn prompt_note(dir: Option<&Path>, ask: &str, skip: &str) -> String {
     let Some(dir) = dir else {
         return String::new();
     };
-    let chat = short(&dir.join("log/chat"));
-    let mut s = String::new();
-    if safe_id(skip) {
-        s.push_str("本轮: ");
-        s.push_str(&short(&dir.join("log/t").join(skip)));
-        s.push('\n');
-    }
-    s.push_str("对话: ");
-    s.push_str(&chat);
-    s.push('\n');
+    let asked = wants(ask);
     let prev = index_lines(dir)
         .into_iter()
         .rev()
         .filter_map(|l| parse_hit(&l))
         .find(|h| h.id != skip);
     let Some(prev) = prev else {
-        s.push_str("还没有上一轮。\n");
-        return s;
+        return crate::prompt::prior_section(None, asked, None);
     };
-    s.push_str("上一轮: ");
-    s.push_str(&short(&dir.join("log/t").join(&prev.id)));
-    s.push(' ');
-    s.push_str(&prev.line);
-    s.push('\n');
-    if !wants(ask) {
-        return s;
+    let summary = format!("{}：{}（{}）", prev.asker, prev.line, prev.id);
+    if !asked {
+        return crate::prompt::prior_section(Some(&summary), false, None);
     }
-    s.push_str("日志里的密钥不要写出来。\n");
-    if let Some(body) = read_turn(dir, &prev.id) {
-        s.push_str("上一轮全文:\n");
-        s.push_str(&body);
-        if !s.ends_with('\n') {
-            s.push('\n');
-        }
-    }
-    s
+    let body = read_turn(dir, &prev.id)
+        .map(|raw| crate::prompt::clip_ends(&raw, crate::prompt::PRIOR_BODY_CHARS));
+    crate::prompt::prior_section(Some(&summary), true, body.as_deref())
 }
 
 fn wants(ask: &str) -> bool {
@@ -377,6 +362,7 @@ fn index_mu() -> &'static Mutex<()> {
 
 struct Hit {
     id: String,
+    asker: String,
     line: String,
 }
 
@@ -384,12 +370,13 @@ fn parse_hit(raw: &str) -> Option<Hit> {
     let mut p = raw.splitn(4, ' ');
     let _ts = p.next()?;
     let id = p.next()?.to_string();
-    let _asker = p.next()?;
-    if !safe_id(&id) {
+    let asker = p.next()?.to_string();
+    if !safe_id(&id) || asker.is_empty() {
         return None;
     }
     Some(Hit {
         id,
+        asker,
         line: p.next().unwrap_or("").to_string(),
     })
 }
@@ -432,19 +419,11 @@ fn escape_into(out: &mut String, text: &str) {
     }
 }
 
-fn short(path: &Path) -> String {
-    if let Some(home) = std::env::var_os("HOME") {
-        if let Ok(rest) = path.strip_prefix(PathBuf::from(home)) {
-            return format!("~/{}", rest.display());
-        }
-    }
-    path.display().to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{now_ms, Hist, Phase, Scope};
+    use std::path::PathBuf;
 
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -465,19 +444,22 @@ mod tests {
         a.section("result", "pong");
         drop(a);
         let b = open_turn(&dir, "bb-2", "ada", "第二句").unwrap();
+        b.section("result", "ONLY-CURRENT");
         let note = prompt_note(Some(&dir), "在吗", "bb-2");
-        assert!(note.contains("aa-1"), "{note}");
-        assert!(note.contains("第一句"), "{note}");
-        assert!(note.contains("本轮:"), "{note}");
-        assert!(!note.contains("上一轮全文"), "{note}");
+        assert!(note.contains("上一轮:\n"), "{note}");
+        assert!(note.contains("ada：第一句（aa-1）"), "{note}");
+        assert!(!note.contains("上一轮摘录"), "{note}");
+        assert!(!note.contains("本轮:"), "{note}");
+        assert!(!note.contains("log/chat"), "{note}");
+        assert!(!note.contains("hello prompt"), "{note}");
+        assert!(!note.contains("ONLY-CURRENT"), "{note}");
         let asked = prompt_note(Some(&dir), "看上一轮日志", "bb-2");
-        assert!(asked.contains("上一轮全文"), "{asked}");
+        assert!(asked.contains("上一轮摘录:"), "{asked}");
         assert!(asked.contains("pong"), "{asked}");
         assert!(asked.contains("hello prompt"), "{asked}");
-        assert!(
-            !asked.contains("bb-2\n上一轮全文") && asked.contains("密钥不要写出来"),
-            "{asked}"
-        );
+        assert!(asked.contains("密钥不要写出来"), "{asked}");
+        assert!(!asked.contains("ONLY-CURRENT"), "{asked}");
+        assert!(!asked.contains("上一轮全文"), "{asked}");
         drop(b);
         assert!(open_turn(&dir, "../x", "ada", "no").is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -576,5 +558,33 @@ mod tests {
         assert!(!fresh.join("hist.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&fresh);
+    }
+
+    #[test]
+    fn asked_prior_excerpt_drops_the_middle() {
+        let dir = scratch();
+        let a = open_turn(&dir, "aa-1", "ada", "第一句").unwrap();
+        let mid = "MIDDLE-TOKEN-SHOULD-DROP";
+        let body = format!("{}{mid}{}", "H".repeat(2_000), "T".repeat(2_000));
+        a.section("result", &body);
+        drop(a);
+        let _b = open_turn(&dir, "bb-2", "bea", "第二句").unwrap();
+        let asked = prompt_note(Some(&dir), "把留档给我", "bb-2");
+        let mark = "上一轮摘录:\n";
+        let at = asked.find(mark).expect(&asked);
+        let after = &asked[at + mark.len()..];
+        let end = after.find("日志里的密钥").expect(&asked);
+        let excerpt = &after[..end];
+        assert!(
+            excerpt.chars().count() <= crate::prompt::PRIOR_BODY_CHARS + 1,
+            "{}",
+            excerpt.chars().count()
+        );
+        assert!(excerpt.contains('…'), "{excerpt}");
+        assert!(!excerpt.contains(mid), "{excerpt}");
+        assert!(excerpt.contains("aa-1") || asked.contains("aa-1"), "{asked}");
+        assert!(asked.contains("ada：第一句（aa-1）"), "{asked}");
+        assert!(!asked.contains("bea：第二句"), "{asked}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

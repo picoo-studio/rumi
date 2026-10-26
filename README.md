@@ -6,6 +6,22 @@ The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (
 
 Workbench features are split by file ownership. HTTP ingress listens when `--http-port` is greater than 0. The matrix and merge order are in [docs/workbench.md](docs/workbench.md).
 
+## Context the agent sees
+
+Each room or DM job gets a bounded pack with labeled sections, not the archive dumped in whole. Budgets live in `src/prompt.rs`.
+
+Included on every such prompt:
+
+- **身份** — role text (tools, chat-only, edit, or rumi chat). Room and DM prompts also name the channel.
+- **房间最近** — settled lines already attached to the job, at most 8, each clipped. This is the room as workbench memory. After `/clear` the hub attaches none, and this section is left out. `log/chat` is not read back to fill it.
+- **上一轮** — one line from the previous archived turn (who, and a short ask). Not the turn file, and not a path list.
+
+Included only when the user message contains 日志, 上一轮, or 留档:
+
+- **上一轮摘录** — head and tail of that previous turn, clipped, with a reminder not to write out secrets.
+
+Not pasted in: the whole of `log/chat`, older turns, and full run events. Those stay on disk under `log/`. The steer and classify prompts stay two-line judgments and do not use this pack.
+
 A frame is a 4-byte little-endian length prefix plus one JSON object tagged with `t` (`ClientMsg`, `ServerMsg`, `Hist`, `Phase`, `Scope`).
 
 ## Desktop
