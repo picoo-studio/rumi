@@ -4,7 +4,7 @@ A multi-client chat room. One machine runs the hub. Desktop clients can attach a
 
 The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (hub and TUI) uses that crate.
 
-Workbench features are split by file ownership. HTTP ingress listens when `--http-port` is greater than 0. The matrix and merge order are in [docs/workbench.md](docs/workbench.md).
+Workbench features are split by file ownership. HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow the permissions allowlist below. The matrix and merge order are in [docs/workbench.md](docs/workbench.md).
 
 ## Context the agent sees
 
@@ -136,6 +136,32 @@ Images use the existing plain TCP connection; use a trusted network.
 Upgrade the hub and executing desktop together for image support. The protocol's
 frame limit is now **16 MiB** to allow for Base64 encoding and message metadata;
 text-only message formats remain unchanged.
+
+## Tool permissions
+
+The desktop answers every Copilot tool approval (`permission.request` and `permission.requested`). There is no `--allow-all` on the Copilot process.
+
+With no `permissions.json`, rumi still approves each request once (`approve-once`), which is the previous behavior. To keep an always-on desktop from running every tool, put an allowlist in the data directory (`~/.rumi`, or `--data` / `RUMI_DATA`):
+
+```json
+{
+  "allow": ["read", "view", "grep", "shell"]
+}
+```
+
+The file is read again on each request. Delete it to go back to allow-all.
+
+Rules:
+
+- Names are case-insensitive. `*` is a wildcard (`mcp/*`, `mcp/github/*`, `*`).
+- A missing file allows every tool. `"allow": []` denies every tool.
+- A file that is empty, not JSON, or the wrong shape denies every tool until it is fixed. A typo does not fall open.
+- Matching uses the permission kind and the tool name. Kinds are `shell`, `write`, `read`, `mcp`, `url`, `memory`, `custom-tool`, and `hook`.
+- These names are the same gate: `shell` and `bash`; `write` and `edit`; `read` and `view`.
+- `shell` or `bash` allows every command. The file does not look at the command text.
+- MCP tools also match `server/tool` and `mcp/server/tool`.
+
+A denial is sent straight back to Copilot as `reject` with a Chinese reason, and the job ends with that reason instead of waiting on the approval. The room and `rumi send` show the same line, and it is appended to `error.log`. For example: `已拒绝 shell：不在 permissions.json 允许名单里`. A broken file says `permissions.json 读不了`.
 
 ## Phone
 
