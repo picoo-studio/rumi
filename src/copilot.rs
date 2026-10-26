@@ -11,7 +11,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 use unicode_width::UnicodeWidthChar;
 
-use crate::protocol::{Line, Scope, STOPPED};
+use crate::protocol::{validate_images, Image, Line, Scope, STOPPED};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ev {
@@ -38,6 +38,7 @@ pub struct Opts {
     pub bin: PathBuf,
     pub cwd: PathBuf,
     pub prompt: String,
+    pub images: Vec<Image>,
     pub kind: &'static str,
     pub rec: Option<std::sync::Arc<crate::archive::Rec>>,
 }
@@ -840,6 +841,7 @@ impl Engine {
         tx: &mpsc::Sender<Ev>,
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<String, String> {
+        validate_images(&opts.images)?;
         self.rpc.allow_tools.store(true, Ordering::SeqCst);
         let sid = session_id();
         let mut events = self.rpc.listen(&sid);
@@ -866,7 +868,7 @@ impl Engine {
             .rpc
             .call(
                 "session.send",
-                json!({"sessionId": sid, "prompt": opts.prompt}),
+                send_params(&sid, opts),
             )
             .await
         {
@@ -921,6 +923,27 @@ impl Engine {
         }
         result
     }
+}
+
+fn send_params(sid: &str, opts: &Opts) -> Value {
+    let mut params = json!({"sessionId": sid, "prompt": opts.prompt});
+    if !opts.images.is_empty() {
+        params["attachments"] = Value::Array(
+            opts.images
+                .iter()
+                .enumerate()
+                .map(|(i, image)| {
+                    json!({
+                        "type": "blob",
+                        "data": image.data,
+                        "mimeType": image.mime_type,
+                        "displayName": format!("clipboard-{}.png", i + 1),
+                    })
+                })
+                .collect(),
+        );
+    }
+    params
 }
 
 fn create_params(sid: &str, cwd: &Path, allow_tools: bool) -> Value {
@@ -1597,6 +1620,15 @@ mod tests {
 
     #[tokio::test]
     async fn mock_bin_returns_pong() {
+        mock_turn(false).await;
+    }
+
+    #[tokio::test]
+    async fn mock_bin_receives_image_blob_attachments() {
+        mock_turn(true).await;
+    }
+
+    async fn mock_turn(with_images: bool) {
         let path = std::env::temp_dir().join(format!("rumi-mock-{}.js", session_id()));
         let _stop = Stop(path.clone());
         std::fs::write(
@@ -1639,6 +1671,20 @@ function onMsg(msg) {
     sid = msg.params.sessionId;
     emit({jsonrpc:"2.0", id, result:{sessionId:sid}});
   } else if (method === "session.send") {
+    const attachments = msg.params.attachments;
+    if (msg.params.prompt === "describe") {
+      const ok = attachments?.length === 2 && attachments.every((a, i) =>
+        a.type === "blob" && a.mimeType === "image/png" &&
+        a.displayName === `clipboard-${i + 1}.png` &&
+        a.data === "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=");
+      if (!ok) {
+        emit({jsonrpc:"2.0", id, error:{code:-32602, message:"invalid image attachments"}});
+        return;
+      }
+    } else if (attachments !== undefined) {
+      emit({jsonrpc:"2.0", id, error:{code:-32602, message:"text-only turn included attachments"}});
+      return;
+    }
     emit({jsonrpc:"2.0", id, result:{messageId:"m1"}});
     emit({jsonrpc:"2.0", id:9001, method:"permission.request", params:{}});
   } else if (id !== undefined) {
@@ -1669,7 +1715,15 @@ process.stdin.on("end", () => process.exit(0));
         let opts = Opts {
             bin: path.clone(),
             cwd: std::env::temp_dir(),
-            prompt: "hi".into(),
+            prompt: if with_images { "describe" } else { "hi" }.into(),
+            images: if with_images {
+                vec![Image {
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=".into(),
+                    mime_type: "image/png".into(),
+                }; 2]
+            } else {
+                Vec::new()
+            },
             kind: "test",
             rec: None,
         };

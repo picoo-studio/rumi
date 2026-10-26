@@ -19,6 +19,37 @@ On the Mac that should run Copilot and apply edits, join with `--edit` (the defa
 rumi --host 127.0.0.1 --port 8787 --token secret --edit
 ```
 
+### Paste images
+
+Copy an image or screenshot to the system clipboard, focus the TUI input, and press
+**Ctrl+V**. Press **Enter** to send it to the model, optionally with a question.
+You can paste multiple images before sending. There is no image preview: the
+input only shows the pending image count. With an empty text input, **Backspace**
+removes the last image. Ctrl+V also pastes ordinary clipboard text.
+
+Image messages follow the usual routing: the room defaults to `@rumi`, an explicit
+`@copilot` or `@name` selects that agent, and a DM sends the images to the peer's
+model. An image without a question asks the model to describe its contents.
+The selected model must support image input.
+
+On macOS, **Cmd+V** also works when the terminal forwards the key or sends a
+bracketed paste event. An empty paste event triggers a system clipboard read,
+so a screenshot can be attached even when the terminal supplies no text.
+If your terminal sends neither a key nor a paste event for clipboard images,
+map Cmd+V to send Ctrl+V (byte `0x16`). For example, in iTerm2, add a Cmd+V key
+mapping with **Send Hex Codes** set to `0x16`.
+
+Clipboard images are encoded as PNG. Each message can contain up to **10 MiB**
+of PNG data in total; oversized images are rejected with an explicit message.
+Image data is sent as Copilot `blob` attachments only to the executing desktop,
+not broadcast to the room or saved in chat history. History contains the text and
+image count, so old images cannot be reopened or reattached from history.
+Images use the existing plain TCP connection; use a trusted network.
+
+Upgrade the hub and executing desktop together for image support. The protocol's
+frame limit is now **16 MiB** to allow for Base64 encoding and message metadata;
+text-only message formats remain unchanged.
+
 ## Phone
 
 A Pixel (or any Android phone) on the same LAN can join as chat-only: `agent = false`, `editor = false`. It does not run Copilot. See [mobile/android/README.md](mobile/android/README.md).

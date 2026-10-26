@@ -55,6 +55,27 @@ pub async fn read_msg<T: DeserializeOwned>(r: &mut (impl AsyncReadExt + Unpin)) 
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn image_frames_above_old_limit_round_trip() {
+        use crate::protocol::{ClientMsg, Image};
+
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(1024 * 1024, 0);
+        let image = Image::from_png(&bytes).unwrap();
+        let msg = ClientMsg::Ask {
+            text: "describe".into(),
+            to: None,
+            runner: None,
+            images: vec![image.clone()],
+        };
+        let frame = frame_of(&msg).unwrap();
+        assert!(frame.len() > 1024 * 1024);
+        let decoded: ClientMsg = read_msg(&mut &frame[..]).await.unwrap();
+        assert!(matches!(decoded, ClientMsg::Ask { images, .. } if images == vec![image]));
+        let err = frame_of(&"x".repeat(MAX_FRAME)).unwrap_err();
+        assert!(err.to_string().contains("frame too big"));
+    }
+
     #[test]
     fn parse_error_is_skippable_oversize_is_not() {
         let parse = io::Error::new(io::ErrorKind::InvalidData, "unknown variant `pulse`");

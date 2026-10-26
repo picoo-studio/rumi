@@ -2,9 +2,55 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-pub const MAX_FRAME: usize = 1024 * 1024;
+pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const RUMI: &str = "rumi";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Image {
+    pub data: String,
+    pub mime_type: String,
+}
+
+impl Image {
+    pub fn from_png(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err("图片总大小不能超过 10 MiB".into());
+        }
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err("图片不是 PNG 格式".into());
+        }
+        Ok(Self {
+            data: STANDARD.encode(bytes),
+            mime_type: "image/png".into(),
+        })
+    }
+}
+
+pub fn validate_images(images: &[Image]) -> Result<(), String> {
+    let mut total = 0usize;
+    for image in images {
+        if image.mime_type != "image/png" {
+            return Err("只支持 PNG 图片".into());
+        }
+        if image.data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+            return Err("图片总大小不能超过 10 MiB".into());
+        }
+        let bytes = STANDARD
+            .decode(&image.data)
+            .map_err(|_| "图片 Base64 数据无效")?;
+        total += bytes.len();
+        if total > MAX_IMAGE_BYTES {
+            return Err("图片总大小不能超过 10 MiB".into());
+        }
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err("图片不是 PNG 格式".into());
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +106,13 @@ pub enum ClientMsg {
         to: String,
         text: String,
         ask: bool,
+    },
+    /// Image-bearing model request. Image data is sent only to the runner.
+    Ask {
+        text: String,
+        to: Option<String>,
+        runner: Option<String>,
+        images: Vec<Image>,
     },
     Prog {
         job_id: String,
@@ -131,6 +184,8 @@ pub enum ServerMsg {
         asker: String,
         to: Option<String>,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
         transcript: Vec<Line>,
         /// Asker may trigger a code change, only after the text parses as an edit.
         #[serde(default)]
@@ -273,6 +328,42 @@ mod libc_tm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_total_limit_is_exact_and_invalid_data_is_rejected() {
+        let mut bytes = STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=")
+            .unwrap();
+        bytes.resize(MAX_IMAGE_BYTES / 2, 0);
+        let image = Image::from_png(&bytes).unwrap();
+        validate_images(&[image.clone(), image.clone()]).unwrap();
+        bytes.push(0);
+        let over = Image::from_png(&bytes).unwrap();
+        assert!(validate_images(&[image, over]).unwrap_err().contains("10 MiB"));
+        bytes.resize(MAX_IMAGE_BYTES + 1, 0);
+        assert!(Image::from_png(&bytes).is_err());
+        assert!(Image::from_png(b"not an image").is_err());
+        for (data, mime_type) in [
+            ("not base64", "image/png"),
+            ("aGVsbG8=", "image/png"),
+            ("aGVsbG8=", "text/plain"),
+        ] {
+            assert!(validate_images(&[Image {
+                data: data.into(),
+                mime_type: mime_type.into(),
+            }])
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn old_job_without_images_still_decodes() {
+        let msg: ServerMsg = serde_json::from_str(
+            r#"{"t":"job","job_id":"j","scope":"room","asker":"a","to":null,"text":"hi","transcript":[]}"#,
+        )
+        .unwrap();
+        assert!(matches!(msg, ServerMsg::Job { images, .. } if images.is_empty()));
+    }
 
     #[test]
     fn name_rules() {
