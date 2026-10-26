@@ -19,6 +19,12 @@ On the Mac that should run Copilot and apply edits, join with `--edit` (the defa
 rumi --host 127.0.0.1 --port 8787 --token secret --edit
 ```
 
+`rumi send` does not join the room. It posts one system line and starts a job on an online agent. The default source is `Grok Bot` (`--from`); that label is not a peer. The room shows `从 Grok Bot 收到：…` (long text is truncated; the job keeps the full task). The dispatcher never appears in presence and never writes enter/leave.
+
+```sh
+rumi send --to mac "修一下登录"
+```
+
 ### Paste images
 
 Copy an image or screenshot to the system clipboard, focus the TUI input, and press

@@ -94,6 +94,20 @@ pub enum ClientMsg {
         /// This process owns the one rumi workspace and can apply @rumi edits.
         #[serde(default)]
         editor: bool,
+        /// Invisible dispatcher. Not a peer, no enter/leave. May only [`ClientMsg::Assign`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        silent: bool,
+    },
+    /// Start a job without a chat line. `from` is the asker label, not a peer.
+    Assign {
+        text: String,
+        #[serde(default)]
+        runner: Option<String>,
+        #[serde(default)]
+        from: Option<String>,
+        /// DM peer. Empty means the room.
+        #[serde(default)]
+        to: Option<String>,
     },
     Say {
         text: String,
@@ -271,6 +285,39 @@ pub fn valid_name(name: &str) -> bool {
     name != RUMI && (1..=24).contains(&n) && !name.chars().any(|c| c.is_whitespace() || c == '/')
 }
 
+/// Label on a dispatched task. Not a peer name: spaces are allowed. `rumi` is allowed.
+pub fn valid_source(name: &str) -> bool {
+    let n = name.chars().count();
+    (1..=24).contains(&n) && !name.chars().any(|c| c == '/' || c.is_control())
+}
+
+/// Default `--from` for `rumi send`. A label, not a peer.
+pub const DEFAULT_SOURCE: &str = "Grok Bot";
+
+/// How many characters of the task appear in the room notice. The job keeps the rest.
+pub const NOTICE_CHARS: usize = 80;
+
+pub fn received_prefix(from: &str) -> String {
+    format!("从 {from} 收到：")
+}
+
+pub fn dispatch_notice(from: &str, text: &str) -> String {
+    format!("{}{}", received_prefix(from), clip_chars(text, NOTICE_CHARS))
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Runner text for `/stop`. Hub treats this as cancel, not a copilot failure.
 pub const STOPPED: &str = "已停止";
 
@@ -386,6 +433,41 @@ mod tests {
         assert!(!valid_name(""));
         assert!(!valid_name("a b"));
         assert!(!valid_name("a/b"));
+        assert!(valid_source("Grok Bot"));
+        assert!(valid_source(DEFAULT_SOURCE));
+        assert!(valid_source("rumi"));
+        assert!(!valid_source(""));
+        assert!(!valid_source("a/b"));
+        assert!(!valid_source(&"x".repeat(25)));
+    }
+
+    #[test]
+    fn old_join_without_silent_still_decodes() {
+        let msg: ClientMsg = serde_json::from_str(
+            r#"{"t":"join","name":"ada","token":"secret","agent":false,"editor":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(msg, ClientMsg::Join { silent: false, .. }));
+        let ghost = ClientMsg::Join {
+            name: "send".into(),
+            token: String::new(),
+            agent: false,
+            editor: false,
+            silent: true,
+        };
+        let json = serde_json::to_string(&ghost).unwrap();
+        assert!(json.contains("\"silent\":true"), "{json}");
+        assert_eq!(
+            dispatch_notice("Grok Bot", "短"),
+            "从 Grok Bot 收到：短"
+        );
+        let long = "啊".repeat(NOTICE_CHARS + 5);
+        let note = dispatch_notice("Grok Bot", &long);
+        assert!(note.ends_with('…'));
+        assert_eq!(
+            note.chars().count(),
+            received_prefix("Grok Bot").chars().count() + NOTICE_CHARS + 1
+        );
     }
 
     #[test]
@@ -419,6 +501,7 @@ mod tests {
             token: "secret".into(),
             agent: false,
             editor: false,
+            silent: false,
         };
         assert_eq!(
             serde_json::to_string(&join).unwrap(),

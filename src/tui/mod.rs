@@ -1687,6 +1687,7 @@ async fn dial(
             token: token.to_string(),
             agent: true,
             editor,
+            silent: false,
         },
     )
     .await

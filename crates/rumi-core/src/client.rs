@@ -26,6 +26,8 @@ pub struct Join {
     pub agent: bool,
     /// Workspace owner. Phone clients leave it false.
     pub editor: bool,
+    /// Invisible dispatcher. Not a peer. May only assign.
+    pub silent: bool,
 }
 
 impl Join {
@@ -36,6 +38,18 @@ impl Join {
             token: token.into(),
             agent: false,
             editor: false,
+            silent: false,
+        }
+    }
+
+    /// Dispatcher. Does not enter the room. May only [`Client::assign`].
+    pub fn silent(token: impl Into<String>) -> Self {
+        Self {
+            name: "send".into(),
+            token: token.into(),
+            agent: false,
+            editor: false,
+            silent: true,
         }
     }
 }
@@ -71,6 +85,13 @@ impl Client {
         Ok(client)
     }
 
+    /// Connect as an invisible dispatcher. The first [`ServerMsg`] is `Ok` or `Err`.
+    pub async fn connect_silent(host: &str, port: u16, token: &str) -> io::Result<Self> {
+        let client = Self::connect(host, port).await?;
+        client.join(Join::silent(token)).await?;
+        Ok(client)
+    }
+
     pub async fn join(&self, join: Join) -> io::Result<()> {
         let name = join.name.trim();
         if !valid_name(name) {
@@ -84,6 +105,7 @@ impl Client {
             token: join.token,
             agent: join.agent,
             editor: join.editor,
+            silent: join.silent,
         })
         .await
     }
@@ -92,6 +114,25 @@ impl Client {
     /// A phone has none: pass the desktop agent's name through [`Client::say_to`].
     pub async fn say(&self, text: impl Into<String>, ask: bool) -> io::Result<()> {
         self.say_to(text, ask, None).await
+    }
+
+    /// Dispatch a job. No chat line. `from` is the asker label. `to` set means a DM.
+    pub async fn assign(
+        &self,
+        text: impl Into<String>,
+        from: impl Into<String>,
+        runner: Option<String>,
+        to: Option<String>,
+    ) -> io::Result<()> {
+        let from = from.into();
+        let from = if from.is_empty() { None } else { Some(from) };
+        self.send(ClientMsg::Assign {
+            text: text.into(),
+            runner: runner.filter(|r| !r.is_empty()),
+            from,
+            to: to.filter(|t| !t.is_empty()),
+        })
+        .await
     }
 
     /// Room message. `runner` is whose copilot answers. Empty means the sender.
@@ -223,6 +264,7 @@ mod tests {
                     ref token,
                     agent: false,
                     editor: false,
+                    silent: false,
                 } if name == "pixel" && token == "secret"
             ));
             write_msg(
