@@ -48,6 +48,7 @@ mod tests {
             token: "secret".into(),
             agent: true,
             editor: true,
+            silent: false,
         })
         .await
         .unwrap();
