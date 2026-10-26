@@ -1,10 +1,11 @@
 //! 拼装。上对话，下底栏。改比例才动这里。
 
 use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
+use unicode_width::UnicodeWidthChar;
 
 use super::{composer, status, suggest, sync_comp, transcript, UiState};
 
@@ -19,11 +20,14 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .split(area);
     ui.view_h = chunks[0].height;
     let (lines, marks, replies, names) = transcript::lines(ui, chunks[0].width);
+    ui.transcript_origin = (chunks[0].x, chunks[0].y);
+    ui.transcript_size = (chunks[0].width, chunks[0].height);
     let height = chunks[0].height as usize;
     let max_off = lines.len().saturating_sub(height);
     if ui.follow {
         ui.scroll = 0;
     }
+
     ui.scroll = ui.scroll.min(max_off);
     let start = lines.len().saturating_sub(height + ui.scroll);
     ui.ask_marks = marks
@@ -69,8 +73,121 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         })
         .collect();
     let window: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
+    ui.selectable_lines = window
+        .iter()
+        .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
+        .collect();
+    let window = window
+        .into_iter()
+        .enumerate()
+        .map(|(line, line_content)| highlight_selection(ui, line, line_content))
+        .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(window), chunks[0]);
     frame.render_widget(Paragraph::new(foot), chunks[1]);
+}
+
+pub(super) fn in_transcript(ui: &UiState, x: u16, y: u16) -> bool {
+    let (ox, oy) = ui.transcript_origin;
+    let (width, height) = ui.transcript_size;
+    x >= ox && x < ox.saturating_add(width) && y >= oy && y < oy.saturating_add(height)
+}
+
+pub(super) fn selected_text(
+    ui: &UiState,
+    start: (u16, u16),
+    end: (u16, u16),
+) -> Option<String> {
+    if !in_transcript(ui, start.0, start.1) || !in_transcript(ui, end.0, end.1) {
+        return None;
+    }
+    let (ox, oy) = ui.transcript_origin;
+    let (width, _) = ui.transcript_size;
+    let (mut first, mut last) = (start, end);
+    if (last.1, last.0) < (first.1, first.0) {
+        std::mem::swap(&mut first, &mut last);
+    }
+    let start_line = first.1.saturating_sub(oy) as usize;
+    let end_line = last.1.saturating_sub(oy) as usize;
+    let mut result = String::new();
+    for line_index in start_line..=end_line {
+        let line = ui.selectable_lines.get(line_index)?;
+        let from = if line_index == start_line {
+            first.0.saturating_sub(ox) as usize
+        } else {
+            0
+        };
+        let to = if line_index == end_line {
+            last.0.saturating_sub(ox) as usize
+        } else {
+            width as usize
+        };
+        result.push_str(&slice_by_columns(line, from, to));
+        if line_index != end_line {
+            result.push('\n');
+        }
+    }
+    Some(result.trim_end().to_string())
+}
+
+fn slice_by_columns(text: &str, from: usize, to: usize) -> String {
+    let mut result = String::new();
+    let mut column = 0;
+    for ch in text.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+        let next = column + width;
+        if next > from && column < to {
+            result.push(ch);
+        }
+        column = next;
+        if column >= to {
+            break;
+        }
+    }
+    result
+}
+
+fn highlight_selection<'a>(ui: &UiState, line_index: usize, line: Line<'a>) -> Line<'a> {
+    let Some((start, end)) = ui.selection_anchor.zip(ui.selection_end) else {
+        return line;
+    };
+    let (ox, oy) = ui.transcript_origin;
+    let (mut first, mut last) = (start, end);
+    if (last.1, last.0) < (first.1, first.0) {
+        std::mem::swap(&mut first, &mut last);
+    }
+    let row = oy.saturating_add(line_index as u16);
+    if row < first.1 || row > last.1 {
+        return line;
+    }
+    let from = if row == first.1 {
+        first.0.saturating_sub(ox) as usize
+    } else {
+        0
+    };
+    let to = if row == last.1 {
+        last.0.saturating_sub(ox) as usize
+    } else {
+        ui.transcript_size.0 as usize
+    };
+    let mut column = 0;
+    let mut spans = Vec::new();
+    for span in line.spans {
+        for ch in span.content.chars() {
+            let width = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+            let selected = column < to && column + width > from;
+            column += width;
+            spans.push(if selected {
+                Span::styled(
+                    ch.to_string(),
+                    span.style
+                        .patch(Style::default().fg(Color::Black).bg(ui.palette.accent)),
+                )
+            } else {
+                Span::styled(ch.to_string(), span.style)
+            });
+        }
+    }
+    Line::from(spans)
 }
 
 fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {

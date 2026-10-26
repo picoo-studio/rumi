@@ -12,12 +12,14 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEventKind,
+    KeyboardEnhancementFlags, MouseButton, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
     DisableBracketedPaste, EnableBracketedPaste,
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, Clear, ClearType,
+    EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Frame;
@@ -165,6 +167,11 @@ struct UiState {
     pub want_update: bool,
     pub want_reconnect: bool,
     pub palette: Palette,
+    selectable_lines: Vec<String>,
+    transcript_origin: (u16, u16),
+    transcript_size: (u16, u16),
+    selection_anchor: Option<(u16, u16)>,
+    selection_end: Option<(u16, u16)>,
     ask_marks: Vec<AskHit>,
     reply_marks: Vec<ReplyHit>,
     name_marks: Vec<NameHit>,
@@ -233,6 +240,11 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         want_update: false,
         want_reconnect: false,
         palette: theme::load(),
+        selectable_lines: Vec::new(),
+        transcript_origin: (0, 0),
+        transcript_size: (0, 0),
+        selection_anchor: None,
+        selection_end: None,
         ask_marks: Vec::new(),
         reply_marks: Vec::new(),
         name_marks: Vec::new(),
@@ -827,6 +839,9 @@ fn handle_key(
 ) -> bool {
     match ev {
         Event::Key(key) if key.kind != KeyEventKind::Release => {
+            if is_copy_key(&key) && copy_selection(ui) {
+                return false;
+            }
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                 if inflight.is_some() || ui.queued > 0 {
                     stop_job(inflight);
@@ -839,15 +854,43 @@ fn handle_key(
             room_key(ui, key, &mut hist.items, &mut hist.pos, net_tx, inflight)
         }
         Event::Mouse(mouse) => {
-            reset_hint(ui);
-            if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
-                if !hand_error(ui, net_tx, mouse.column, mouse.row)
-                    && !click_reply(ui, mouse.column, mouse.row)
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left)
+                    if frame::in_transcript(ui, mouse.column, mouse.row) =>
                 {
-                    click_name(ui, mouse.column, mouse.row);
+                    ui.selection_anchor = Some((mouse.column, mouse.row));
+                    ui.selection_end = Some((mouse.column, mouse.row));
                 }
+                MouseEventKind::Drag(MouseButton::Left) if ui.selection_anchor.is_some() => {
+                    ui.selection_end = Some((mouse.column, mouse.row));
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    let moved = ui.selection_anchor != ui.selection_end;
+                    if !moved {
+                        ui.selection_anchor = None;
+                        ui.selection_end = None;
+                    } else if frame::in_transcript(ui, mouse.column, mouse.row)
+                        && frame::in_transcript(
+                            ui,
+                            ui.selection_anchor.unwrap().0,
+                            ui.selection_anchor.unwrap().1,
+                        )
+                    {
+                        copy_selection(ui);
+                    } else {
+                        ui.selection_anchor = None;
+                        ui.selection_end = None;
+                    }
+                    if !moved
+                        && frame::in_transcript(ui, mouse.column, mouse.row)
+                        && !hand_error(ui, net_tx, mouse.column, mouse.row)
+                        && !click_reply(ui, mouse.column, mouse.row)
+                    {
+                        click_name(ui, mouse.column, mouse.row);
+                    }
+                }
+                _ => wheel(ui, mouse.kind),
             }
-            wheel(ui, mouse.kind);
             false
         }
         Event::Resize(_, _) => false,
@@ -858,6 +901,28 @@ fn handle_key(
         }
         _ => false,
     }
+}
+
+fn is_copy_key(key: &KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && matches!(key.code, KeyCode::Char('c' | 'C'))
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+}
+
+fn copy_selection(ui: &mut UiState) -> bool {
+    let Some((start, end)) = ui.selection_anchor.zip(ui.selection_end) else {
+        return false;
+    };
+    let Some(text) = frame::selected_text(ui, start, end).filter(|text| !text.is_empty()) else {
+        return false;
+    };
+    match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+        Ok(()) => ui.toast = "已复制选中文案".into(),
+        Err(e) => ui.toast = format!("复制失败: {e}"),
+    }
+    true
 }
 
 fn room_key(
@@ -3605,8 +3670,13 @@ fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHandle<()> {
                             mouse.kind,
                             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                         );
-                        let click = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
-                        if !scroll && !click {
+                        let pointer = matches!(
+                            mouse.kind,
+                            MouseEventKind::Down(MouseButton::Left)
+                                | MouseEventKind::Drag(MouseButton::Left)
+                                | MouseEventKind::Up(MouseButton::Left)
+                        );
+                        if !scroll && !pointer {
                             continue;
                         }
                     }
@@ -3627,23 +3697,45 @@ fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHandle<()> {
 
 struct RawTerm {
     terminal: Terminal<CrosstermBackend<Stdout>>,
+    keyboard_enhancement: bool,
 }
 
 impl RawTerm {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
+        let keyboard_enhancement = supports_keyboard_enhancement().unwrap_or(false);
         // 滚轮交给会话区，终端不要把进程序前的日志翻出来。
-        execute!(
-            stdout,
-            EnterAlternateScreen,
-            Clear(ClearType::Purge),
-            EnableMouseCapture,
-            EnableBracketedPaste,
-            crossterm::cursor::Hide
-        )?;
+        if keyboard_enhancement {
+            execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                ),
+                EnterAlternateScreen,
+                Clear(ClearType::Purge),
+                EnableMouseCapture,
+                EnableBracketedPaste,
+                crossterm::cursor::Hide
+            )?;
+        } else {
+            execute!(
+                stdout,
+                EnterAlternateScreen,
+                Clear(ClearType::Purge),
+                EnableMouseCapture,
+                EnableBracketedPaste,
+                crossterm::cursor::Hide
+            )?;
+        }
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
-        Ok(Self { terminal })
+        Ok(Self {
+            terminal,
+            keyboard_enhancement,
+        })
     }
 
     fn draw(&mut self, f: impl FnOnce(&mut Frame)) -> io::Result<()> {
@@ -3655,6 +3747,9 @@ impl RawTerm {
 impl Drop for RawTerm {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
+        if self.keyboard_enhancement {
+            let _ = execute!(self.terminal.backend_mut(), PopKeyboardEnhancementFlags);
+        }
         let _ = execute!(
             self.terminal.backend_mut(),
             DisableMouseCapture,
@@ -3887,6 +3982,24 @@ mod tests {
         assert!(rx.try_recv().is_err());
         apply_paste(&mut ui, Ok(clipboard::Content::Text("文字".into())));
         assert_eq!(ui.input, "前第一行\n第二行文字后");
+    }
+
+    #[test]
+    fn copy_shortcuts_accept_terminal_key_variants() {
+        for modifiers in [KeyModifiers::SUPER, KeyModifiers::CONTROL] {
+            assert!(is_copy_key(&KeyEvent::new(
+                KeyCode::Char('c'),
+                modifiers
+            )));
+            assert!(is_copy_key(&KeyEvent::new(
+                KeyCode::Char('C'),
+                modifiers
+            )));
+        }
+        assert!(!is_copy_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE
+        )));
     }
 
     #[test]
@@ -4237,6 +4350,11 @@ mod tests {
             want_update: false,
             want_reconnect: false,
             palette: Palette::vivid(),
+            selectable_lines: Vec::new(),
+            transcript_origin: (0, 0),
+            transcript_size: (0, 0),
+            selection_anchor: None,
+            selection_end: None,
             ask_marks: Vec::new(),
             reply_marks: Vec::new(),
             name_marks: Vec::new(),
