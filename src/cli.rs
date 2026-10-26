@@ -26,6 +26,11 @@ struct Args {
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("send") {
+        let code = crate::send::entry(&raw[1..]).await;
+        std::process::exit(code);
+    }
     let args = parse_args()?;
     if args.help {
         print_help();
@@ -128,13 +133,14 @@ fn next(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, Str
     it.next().ok_or_else(|| format!("缺少 {flag}"))
 }
 
-fn print_help() {
+pub(crate) fn print_help() {
     println!(
         "\
 rumi — 聊天室，本机 copilot 子进程回填
 
   rumi                  进房间
   rumi serve            前台 hub
+  rumi send TEXT        只聊天身份派任务，等 runner 跑完
 
   --name NAME           用这个名字。没有就进房间后 /名称 起名
   --host HOST           默认 127.0.0.1
@@ -145,6 +151,8 @@ rumi — 聊天室，本机 copilot 子进程回填
   --chat                只聊天，不占 rumi 工作空间
   --no-accept-dm        不接受私信触发本机 copilot
   --data DIR            历史目录，默认 ~/.rumi，也可用 RUMI_DATA
+
+rumi send：--as NAME（默认 rumi-bot，被占用就报错，不抢）、--to RUNNER（不给且只有一个在线 agent 就用它，否则列出）、--dm PEER（改发私信，不看 --to）、--no-wait（发出去就退出）、--timeout SECS（默认 600）。进度打在 stdout，最后一行是结果。退出码 0 完成，1 失败，2 超时。任务就是普通 Say 或 Dm，进房间历史。
 
 回车只发话，不拉 copilot。进房间就能 @。
 房间里没写 @ 的话交给 rumi。句中 @copilot 问本机，不续会话。@名字 问对方。@rumi 先认是不是改编辑器，是才改，要授权。

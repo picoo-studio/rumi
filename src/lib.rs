@@ -6,6 +6,7 @@ mod intent;
 mod ledger;
 mod prompt;
 mod protocol;
+mod send;
 mod theme;
 mod tui;
 mod wire;
