@@ -104,6 +104,11 @@ const ROWS: &[Row] = &[
         note: "对话追加在 log/chat，copilot 全文在 log/t/<id>。index 记上一轮。不进房间。",
     },
     Row {
+        phrases: &["派发", "任务记录", "jobs"],
+        at: "src/jobs.rs",
+        note: "派发追加在 log/jobs。rumi jobs 列出，rumi jobs ID 看一条。不改 log/chat，不改 hist.json。",
+    },
+    Row {
         phrases: &["clear", "清空", "重开"],
         at: "src/tui/mod.rs",
         note: "/clear 清空当前房间或私信这一列，并停掉这列上的任务。hub 丢掉这段历史。重连不回来。下一句没有最近。不改 log/chat。",
@@ -179,6 +184,14 @@ mod tests {
         let h = hint("上一轮日志在哪");
         assert!(h.contains("src/archive.rs"), "{h}");
         assert!(h.contains("log/t"), "{h}");
+    }
+
+    #[test]
+    fn jobs_point_at_the_index() {
+        let h = hint("派发记录在哪");
+        assert!(h.contains("src/jobs.rs"), "{h}");
+        assert!(h.contains("log/jobs"), "{h}");
+        assert!(h.contains("rumi jobs"), "{h}");
     }
 
     #[test]

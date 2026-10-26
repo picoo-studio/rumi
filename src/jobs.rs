@@ -1,55 +1,640 @@
-//! Job 查询 API 占位。
+//! 派发留档。
 //!
-//! `feat/job-archive` 再从 hist / `log/` 建索引，并加 `rumi jobs` / `rumi log`。
-//! 这里不读盘、不改现有 chat log、不加 CLI 子命令。尚无调用方。
-#![allow(dead_code)]
+//! `hist.json` 只留最近一段房间和私信。终态 Prog 没有任务原文，还在排队的 Job 也不在里面。
+//! hub 另追加 `log/jobs`，一行一条快照。不改 `log/chat`，不重写 `hist.json`。
+//! 查询把两边合并：同一 id 按时间叠在一起，同一时间以 `log/jobs` 为准。
+//! 没有索引的旧 hist 仍能列出。
 
+use std::collections::HashMap;
 use std::path::Path;
 
-/// 按 id 或最近若干条查 Job。字段留给归档索引，当前忽略。
+use serde::Deserialize;
+
+use crate::archive::{self, JobLine};
+use crate::protocol::{Hist, Phase};
+
+/// 按 id 或最近若干条查 Job。`id` 有值时只做精确匹配，忽略 `limit`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobQuery {
     pub id: Option<String>,
     pub limit: usize,
 }
 
-/// 一条可回溯的派发记录。脚手架不填充。
+/// 一条可回溯的派发。`snippet` 是列表用的短摘要，`task` / `result` 是留档里的正文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRecord {
     pub id: String,
-    pub status: String,
-    pub text: String,
+    pub from: String,
+    pub runner: String,
+    pub phase: String,
+    pub snippet: String,
+    pub task: String,
+    pub result: String,
+    pub created_ms: u64,
+    pub updated_ms: u64,
 }
 
-/// 读 hist / 未来索引。占位实现恒为空，不打开 `data`。
-pub fn query(_data: &Path, _q: &JobQuery) -> Vec<JobRecord> {
-    Vec::new()
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Found {
+    One(JobRecord),
+    None,
+    Many(Vec<JobRecord>),
+}
+
+struct Ev {
+    ts: u64,
+    /// 同一时间：hist 先叠，索引后叠，索引赢。
+    rank: u8,
+    id: String,
+    from: String,
+    runner: String,
+    phase: String,
+    task: String,
+    result: String,
+}
+
+pub(crate) fn phase_name(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Thinking => "thinking",
+        Phase::Streaming => "streaming",
+        Phase::Replace => "replace",
+        Phase::Note => "note",
+        Phase::Pulse => "pulse",
+        Phase::Done => "done",
+        Phase::Error => "error",
+        Phase::Other => "other",
+    }
+}
+
+/// hub 写入一条快照。盘失败就当没写，不影响派发。
+pub fn persist(
+    data: &Path,
+    id: &str,
+    from: &str,
+    runner: &str,
+    phase: &str,
+    task: &str,
+    result: &str,
+    ts: u64,
+) {
+    archive::append_job(data, ts, id, from, runner, phase, task, result);
+}
+
+/// 最近的在前。目录不存在就返回空，不创建。
+pub fn query(data: &Path, q: &JobQuery) -> Vec<JobRecord> {
+    let mut rows = load_all(data);
+    if let Some(id) = q.id.as_deref() {
+        rows.retain(|row| row.id == id);
+        return rows;
+    }
+    if rows.len() > q.limit {
+        rows.truncate(q.limit);
+    }
+    rows
+}
+
+/// 精确 id，否则唯一前缀。空串没有命中。
+pub(crate) fn find(data: &Path, needle: &str) -> Found {
+    if needle.is_empty() {
+        return Found::None;
+    }
+    let rows = load_all(data);
+    if let Some(hit) = rows.iter().find(|row| row.id == needle) {
+        return Found::One(hit.clone());
+    }
+    let pref: Vec<_> = rows
+        .into_iter()
+        .filter(|row| row.id.starts_with(needle))
+        .collect();
+    match pref.len() {
+        0 => Found::None,
+        1 => Found::One(pref.into_iter().next().unwrap()),
+        _ => Found::Many(pref),
+    }
+}
+
+pub(crate) fn format_ts(ts: u64) -> String {
+    format_at(ts, true)
+}
+
+pub(crate) fn format_short(ts: u64) -> String {
+    format_at(ts, false)
+}
+
+fn load_all(data: &Path) -> Vec<JobRecord> {
+    let mut by_id: HashMap<String, Vec<Ev>> = HashMap::new();
+    for line in archive::read_job_lines(data) {
+        push_ev(&mut by_id, line_ev(line));
+    }
+    for ev in hist_events(data) {
+        push_ev(&mut by_id, ev);
+    }
+    let mut rows: Vec<JobRecord> = by_id
+        .into_iter()
+        .filter_map(|(id, mut evs)| {
+            if id.is_empty() || evs.is_empty() {
+                return None;
+            }
+            evs.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.rank.cmp(&b.rank)));
+            Some(fold(&id, &evs))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+    rows
+}
+
+fn push_ev(by_id: &mut HashMap<String, Vec<Ev>>, ev: Ev) {
+    if ev.id.is_empty() {
+        return;
+    }
+    by_id.entry(ev.id.clone()).or_default().push(ev);
+}
+
+fn line_ev(line: JobLine) -> Ev {
+    Ev {
+        ts: line.ts,
+        rank: 1,
+        id: line.id,
+        from: line.from,
+        runner: line.runner,
+        phase: line.phase,
+        task: line.task,
+        result: line.result,
+    }
+}
+
+fn fold(id: &str, evs: &[Ev]) -> JobRecord {
+    let mut from = String::new();
+    let mut runner = String::new();
+    let mut phase = String::new();
+    let mut task = String::new();
+    let mut result = String::new();
+    let mut created_ms = evs[0].ts;
+    let mut updated_ms = evs[0].ts;
+    for ev in evs {
+        if ev.ts < created_ms {
+            created_ms = ev.ts;
+        }
+        if ev.ts >= updated_ms {
+            updated_ms = ev.ts;
+        }
+        if !ev.from.is_empty() {
+            from = ev.from.clone();
+        }
+        if !ev.runner.is_empty() {
+            runner = ev.runner.clone();
+        }
+        if !ev.phase.is_empty() {
+            phase = ev.phase.clone();
+        }
+        if !ev.task.is_empty() {
+            task = ev.task.clone();
+        }
+        if !ev.result.is_empty() {
+            result = clip_chars(&ev.result, archive::JOB_TEXT_CHARS);
+        }
+    }
+    let snippet = snippet_of(&task, &result);
+    JobRecord {
+        id: id.to_string(),
+        from,
+        runner,
+        phase,
+        snippet,
+        task,
+        result,
+        created_ms,
+        updated_ms,
+    }
+}
+
+fn snippet_of(task: &str, result: &str) -> String {
+    let src = if task.trim().is_empty() { result } else { task };
+    let mut out = String::new();
+    let mut truncated = false;
+    for ch in src.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.chars().count() >= 80 {
+            truncated = true;
+            break;
+        }
+        out.push(if ch.is_whitespace() { ' ' } else { ch });
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
+fn clip_chars(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(n).collect();
+    out.push('…');
+    out
+}
+
+#[derive(Deserialize)]
+struct HistDisk {
+    #[serde(default)]
+    room: Vec<Hist>,
+    #[serde(default)]
+    dms: Vec<HistDm>,
+}
+
+#[derive(Deserialize)]
+struct HistDm {
+    #[serde(default)]
+    log: Vec<Hist>,
+}
+
+fn hist_events(dir: &Path) -> Vec<Ev> {
+    let Ok(bytes) = std::fs::read(dir.join("hist.json")) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(disk) = serde_json::from_str::<HistDisk>(&text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in &disk.room {
+        push_hist(&mut out, item);
+    }
+    for dm in &disk.dms {
+        for item in &dm.log {
+            push_hist(&mut out, item);
+        }
+    }
+    out
+}
+
+fn push_hist(out: &mut Vec<Ev>, item: &Hist) {
+    let Hist::Prog {
+        job_id,
+        asker,
+        runner,
+        phase,
+        text,
+        ts,
+        ..
+    } = item
+    else {
+        return;
+    };
+    if matches!(phase, Phase::Note | Phase::Pulse | Phase::Other) {
+        return;
+    }
+    if job_id.is_empty() {
+        return;
+    }
+    out.push(Ev {
+        ts: *ts,
+        rank: 0,
+        id: job_id.clone(),
+        from: asker.clone(),
+        runner: runner.clone(),
+        phase: phase_name(*phase).to_string(),
+        task: String::new(),
+        result: text.clone(),
+    });
+}
+
+fn format_at(ts: u64, full: bool) -> String {
+    let secs = (ts / 1000) as i64;
+    let mut tm = Tm::zero();
+    // localtime_r writes `tm` and does not keep the pointer.
+    let ptr = unsafe { localtime_r(&secs, &mut tm) };
+    if ptr.is_null() {
+        return ts.to_string();
+    }
+    if full {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    } else {
+        format!(
+            "{:02}-{:02} {:02}:{:02}",
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min
+        )
+    }
+}
+
+#[repr(C)]
+struct Tm {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    tm_year: i32,
+    tm_wday: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
+    tm_gmtoff: i64,
+    tm_zone: *const i8,
+}
+
+impl Tm {
+    fn zero() -> Self {
+        Self {
+            tm_sec: 0,
+            tm_min: 0,
+            tm_hour: 0,
+            tm_mday: 0,
+            tm_mon: 0,
+            tm_year: 0,
+            tm_wday: 0,
+            tm_yday: 0,
+            tm_isdst: 0,
+            tm_gmtoff: 0,
+            tm_zone: std::ptr::null(),
+        }
+    }
+}
+
+extern "C" {
+    fn localtime_r(clock: *const i64, result: *mut Tm) -> *mut Tm;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn scratch() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-jobs-{}-{}",
+            std::process::id(),
+            crate::protocol::nid()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn query_returns_empty_without_reading_disk() {
+    fn query_missing_dir_is_empty_and_does_not_create_it() {
+        let dir = std::path::Path::new("/no/such/rumi-data-jobs");
         let q = JobQuery {
             id: Some("job-1".into()),
             limit: 10,
         };
-        assert!(query(Path::new("/no/such/rumi-data"), &q).is_empty());
+        assert!(query(dir, &q).is_empty());
+        assert!(!dir.exists());
         assert_eq!(q.limit, 10);
         assert_eq!(q.id.as_deref(), Some("job-1"));
     }
 
     #[test]
-    fn record_keeps_id_status_and_text() {
+    fn record_keeps_dispatch_fields() {
         let row = JobRecord {
             id: "job-1".into(),
-            status: "done".into(),
-            text: "修一下登录".into(),
+            from: "Grok Bot".into(),
+            runner: "mac".into(),
+            phase: "done".into(),
+            snippet: "修一下登录".into(),
+            task: "修一下登录".into(),
+            result: "改好了".into(),
+            created_ms: 1,
+            updated_ms: 2,
         };
         assert_eq!(row.id, "job-1");
-        assert_eq!(row.status, "done");
-        assert_eq!(row.text, "修一下登录");
+        assert_eq!(row.from, "Grok Bot");
+        assert_eq!(row.runner, "mac");
+        assert_eq!(row.phase, "done");
+        assert_eq!(row.snippet, "修一下登录");
+        assert!(row.updated_ms >= row.created_ms);
+    }
+
+    #[test]
+    fn index_lists_newest_first_and_show_keeps_task() {
+        let dir = scratch();
+        std::fs::create_dir_all(dir.join("log")).unwrap();
+        let chat = b"stay\n";
+        let hist = b"{}\n";
+        std::fs::write(dir.join("log/chat"), chat).unwrap();
+        std::fs::write(dir.join("hist.json"), hist).unwrap();
+        persist(
+            &dir,
+            "aa-1",
+            "Grok Bot",
+            "mac",
+            "inflight",
+            "修一下登录",
+            "",
+            100,
+        );
+        persist(&dir, "bb-2", "Ada", "mac", "queued", "后一条", "", 200);
+        persist(
+            &dir,
+            "aa-1",
+            "Grok Bot",
+            "mac",
+            "done",
+            "修一下登录",
+            "改好了",
+            150,
+        );
+        let listed = query(
+            &dir,
+            &JobQuery {
+                id: None,
+                limit: 10,
+            },
+        );
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "bb-2");
+        assert_eq!(listed[1].id, "aa-1");
+        assert_eq!(listed[1].phase, "done");
+        assert_eq!(listed[1].snippet, "修一下登录");
+        assert_eq!(listed[1].result, "改好了");
+        assert_eq!(listed[1].created_ms, 100);
+        assert_eq!(listed[1].updated_ms, 150);
+        let one = query(
+            &dir,
+            &JobQuery {
+                id: Some("aa-1".into()),
+                limit: 0,
+            },
+        );
+        assert_eq!(one.len(), 1);
+        assert!(query(&dir, &JobQuery { id: None, limit: 0 },).is_empty());
+        assert_eq!(std::fs::read(dir.join("log/chat")).unwrap(), chat);
+        assert_eq!(std::fs::read(dir.join("hist.json")).unwrap(), hist);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hist_fallback_fills_jobs_the_index_does_not_have() {
+        let dir = scratch();
+        let disk = serde_json::json!({
+            "room": [
+                {"t": "sys", "text": "从 Ada 收到：旧的", "ts": 10},
+                {
+                    "t": "prog",
+                    "job_id": "hist-1",
+                    "scope": "room",
+                    "asker": "Ada",
+                    "runner": "mac",
+                    "to": null,
+                    "phase": "done",
+                    "text": "改好了",
+                    "ts": 50
+                },
+                {
+                    "t": "prog",
+                    "job_id": "note-1",
+                    "scope": "room",
+                    "asker": "Ada",
+                    "runner": "mac",
+                    "to": null,
+                    "phase": "note",
+                    "text": "不要这条",
+                    "ts": 40
+                }
+            ],
+            "dms": [{
+                "a": "Ada",
+                "b": "mac",
+                "log": [{
+                    "t": "prog",
+                    "job_id": "dm-1",
+                    "scope": "dm",
+                    "asker": "Ada",
+                    "runner": "mac",
+                    "to": "mac",
+                    "phase": "error",
+                    "text": "断线取消",
+                    "ts": 60
+                }]
+            }]
+        });
+        let bytes = serde_json::to_vec_pretty(&disk).unwrap();
+        std::fs::write(dir.join("hist.json"), &bytes).unwrap();
+        persist(
+            &dir,
+            "idx-1",
+            "Grok Bot",
+            "mac",
+            "inflight",
+            "索引里的任务",
+            "",
+            10,
+        );
+        let rows = query(
+            &dir,
+            &JobQuery {
+                id: None,
+                limit: 10,
+            },
+        );
+        let ids: Vec<_> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["dm-1", "hist-1", "idx-1"]);
+        let hist = rows.iter().find(|r| r.id == "hist-1").unwrap();
+        assert_eq!(hist.from, "Ada");
+        assert_eq!(hist.runner, "mac");
+        assert_eq!(hist.phase, "done");
+        assert_eq!(hist.snippet, "改好了");
+        assert_eq!(hist.created_ms, 50);
+        assert!(rows.iter().all(|r| r.id != "note-1"));
+        assert_eq!(std::fs::read(dir.join("hist.json")).unwrap(), bytes);
+        assert!(!dir.join("hist.json.bak").exists());
+        std::fs::write(dir.join("hist.json"), b"not-json").unwrap();
+        let only = query(
+            &dir,
+            &JobQuery {
+                id: Some("idx-1".into()),
+                limit: 1,
+            },
+        );
+        assert_eq!(only.len(), 1);
+        assert_eq!(std::fs::read(dir.join("hist.json")).unwrap(), b"not-json");
+        assert!(!dir.join("hist.json.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn later_hist_result_keeps_the_indexed_task() {
+        let dir = scratch();
+        persist(
+            &dir,
+            "aa-1",
+            "Grok Bot",
+            "mac",
+            "inflight",
+            "修一下登录",
+            "",
+            10,
+        );
+        let disk = serde_json::json!({
+            "room": [{
+                "t": "prog",
+                "job_id": "aa-1",
+                "scope": "room",
+                "asker": "Grok Bot",
+                "runner": "mac",
+                "to": null,
+                "phase": "done",
+                "text": "改好了",
+                "ts": 20
+            }]
+        });
+        std::fs::write(dir.join("hist.json"), serde_json::to_vec(&disk).unwrap()).unwrap();
+        let rows = query(
+            &dir,
+            &JobQuery {
+                id: Some("aa-1".into()),
+                limit: 1,
+            },
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].phase, "done");
+        assert_eq!(rows[0].task, "修一下登录");
+        assert_eq!(rows[0].snippet, "修一下登录");
+        assert_eq!(rows[0].result, "改好了");
+        assert_eq!(rows[0].created_ms, 10);
+        assert_eq!(rows[0].updated_ms, 20);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_accepts_a_unique_prefix() {
+        let dir = scratch();
+        persist(&dir, "ab-1", "A", "mac", "done", "一", "ok", 1);
+        persist(&dir, "ab-2", "A", "mac", "done", "二", "ok", 2);
+        persist(&dir, "cd-3", "A", "mac", "done", "三", "ok", 3);
+        assert!(matches!(find(&dir, "ab-1"), Found::One(row) if row.task == "一"));
+        assert!(matches!(find(&dir, "cd"), Found::One(row) if row.id == "cd-3"));
+        assert!(matches!(find(&dir, "ab"), Found::Many(rows) if rows.len() == 2));
+        assert!(matches!(find(&dir, "zz"), Found::None));
+        assert!(matches!(find(&dir, ""), Found::None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snippet_collapses_a_long_task() {
+        let dir = scratch();
+        let task = format!("修{}", "啊".repeat(90));
+        persist(&dir, "aa-1", "Grok Bot", "mac", "queued", &task, "", 1);
+        let rows = query(&dir, &JobQuery { id: None, limit: 1 });
+        assert_eq!(rows[0].snippet.chars().count(), 81);
+        assert!(rows[0].snippet.ends_with('…'));
+        assert!(rows[0].task.contains('啊'));
+        assert!(format_ts(1_700_000_000_000).contains(':'));
+        assert!(format_short(1_700_000_000_000).contains(':'));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

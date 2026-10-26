@@ -1298,6 +1298,23 @@ impl Inner {
         }
     }
 
+    /// 追加到 log/jobs。不改房间、不改 log/chat、不改 hist.json。
+    fn remember_job(&self, id: &str, phase: &str, result: &str) {
+        let Some(job) = self.jobs.get(id) else {
+            return;
+        };
+        crate::jobs::persist(
+            &self.data,
+            &job.id,
+            &job.asker,
+            &job.runner,
+            phase,
+            &job.text,
+            result,
+            now_ms(),
+        );
+    }
+
     fn note(&mut self, text: &str) {
         let ts = now_ms();
         self.push_room(Hist::Sys {
@@ -1353,6 +1370,11 @@ impl Inner {
                 watch: flags.watch,
             },
         );
+        self.remember_job(
+            &job_id,
+            if launch_now { "inflight" } else { "queued" },
+            "",
+        );
         if flags.rumi && !launch_now && self.open_slots(runner).0 >= 2 {
             self.note(&format!("{asker}，两段都在跑，这句先排队。"));
         }
@@ -1394,6 +1416,7 @@ impl Inner {
         let Some(job) = self.jobs.get(id) else {
             return;
         };
+        let queued = job.life == Life::Queued;
         let host = job_host(job).to_string();
         if !self.clients.contains_key(&host) {
             return;
@@ -1414,6 +1437,9 @@ impl Inner {
         let transcript = self.transcript(scope, &asker, &runner);
         if let Some(job) = self.jobs.get_mut(id) {
             job.life = Life::Inflight;
+        }
+        if queued {
+            self.remember_job(id, "inflight", "");
         }
         let prior = if rumi {
             self.peer_progress(id, &runner)
@@ -1466,6 +1492,16 @@ impl Inner {
     }
 
     fn emit_terminal(&mut self, job: &Job, phase: Phase, text: String) {
+        crate::jobs::persist(
+            &self.data,
+            &job.id,
+            &job.asker,
+            &job.runner,
+            crate::jobs::phase_name(phase),
+            &job.text,
+            &text,
+            now_ms(),
+        );
         let watch = job.watch.clone();
         self.publish(
             &ServerMsg::Prog {
@@ -1563,6 +1599,7 @@ impl Inner {
             .collect();
         let mut runners = Vec::new();
         for (id, runner) in ids {
+            self.remember_job(&id, "cleared", "");
             self.jobs.remove(&id);
             if !runners.contains(&runner) {
                 runners.push(runner);
@@ -2475,6 +2512,71 @@ mod tests {
             Hist::Sys { text, .. } | Hist::Msg { text, .. } if text.contains("没人") || text.contains("不许说")
         )));
         hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn assign_lands_in_the_job_archive() {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut mac = Conn::enter(hub.addr, "mac", true, false).await;
+        until(&mut mac, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut ghost = Conn::ghost(hub.addr).await;
+        until(&mut ghost, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        ghost
+            .send(&ClientMsg::Assign {
+                text: "修一下登录".into(),
+                runner: Some("mac".into()),
+                from: Some("Grok Bot".into()),
+                to: None,
+            })
+            .await;
+        let job = until(&mut mac, |m| matches!(m, ServerMsg::Job { .. })).await;
+        let ServerMsg::Job { job_id, .. } = job else {
+            unreachable!();
+        };
+        let chat_before = std::fs::read(data.join("log/chat")).unwrap();
+        assert!(std::str::from_utf8(&chat_before).unwrap().contains("修一下登录"));
+        let hist_before = std::fs::read(data.join("hist.json")).unwrap();
+        assert!(std::str::from_utf8(&hist_before).unwrap().contains("Grok Bot"));
+        mac.send(&ClientMsg::Prog {
+            job_id: job_id.clone(),
+            scope: Scope::Room,
+            asker: "Grok Bot".into(),
+            to: None,
+            phase: Phase::Done,
+            text: "改好了".into(),
+        })
+        .await;
+        let done = until(&mut ghost, |m| {
+            matches!(m, ServerMsg::Prog { phase: Phase::Done, .. })
+        })
+        .await;
+        assert!(matches!(done, ServerMsg::Prog { text, .. } if text == "改好了"));
+        let chat_after = std::fs::read_to_string(data.join("log/chat")).unwrap();
+        assert!(chat_after.contains("修一下登录"), "{chat_after}");
+        assert!(chat_after.starts_with(std::str::from_utf8(&chat_before).unwrap()));
+        let hist_after = std::fs::read_to_string(data.join("hist.json")).unwrap();
+        assert!(hist_after.contains("Grok Bot"), "{hist_after}");
+        assert!(hist_after.contains("改好了"), "{hist_after}");
+        assert!(!data.join("hist.json.bak").exists());
+        let rows = crate::jobs::query(
+            &data,
+            &crate::jobs::JobQuery {
+                id: Some(job_id),
+                limit: 10,
+            },
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].from, "Grok Bot");
+        assert_eq!(rows[0].runner, "mac");
+        assert_eq!(rows[0].phase, "done");
+        assert_eq!(rows[0].snippet, "修一下登录");
+        assert_eq!(rows[0].result, "改好了");
+        assert!(rows[0].updated_ms >= rows[0].created_ms);
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]

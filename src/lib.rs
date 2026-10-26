@@ -5,6 +5,7 @@ mod http;
 mod hub;
 mod intent;
 mod jobs;
+mod jobs_cli;
 mod ledger;
 mod perm;
 mod prompt;
