@@ -14,6 +14,7 @@ mod prompt;
 mod protocol;
 mod send;
 mod theme;
+mod tools;
 mod tui;
 mod wire;
 
