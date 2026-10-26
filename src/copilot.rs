@@ -700,13 +700,110 @@ fn pool() -> &'static Mutex<HashMap<String, Arc<Engine>>> {
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn gate() -> &'static tokio::sync::Mutex<()> {
-    static GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+fn key_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = locks.lock().unwrap();
+    map.entry(key.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 fn bin_key(bin: &Path, full: bool) -> String {
     format!("{}\0{}", bin.display(), if full { "full" } else { "chat" })
+}
+
+fn voice_name(key: &str) -> Option<String> {
+    let mut parts = key.split('\0');
+    if parts.next() != Some("voice") {
+        return None;
+    }
+    let name = parts.next()?;
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn next_epoch() -> u64 {
+    static EPOCH: AtomicU64 = AtomicU64::new(1);
+    EPOCH.fetch_add(1, Ordering::SeqCst)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoicePulse {
+    pub name: String,
+    pub ready: bool,
+    pub seq: u64,
+}
+
+fn pulse_tx() -> &'static watch::Sender<VoicePulse> {
+    static TX: OnceLock<watch::Sender<VoicePulse>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, _rx) = watch::channel(VoicePulse {
+            name: String::new(),
+            ready: false,
+            seq: 0,
+        });
+        tx
+    })
+}
+
+pub fn subscribe_voices() -> watch::Receiver<VoicePulse> {
+    pulse_tx().subscribe()
+}
+
+#[derive(Default)]
+struct VoiceMark {
+    epoch: u64,
+    ready: bool,
+    dead: bool,
+}
+
+fn voice_marks() -> &'static Mutex<HashMap<String, VoiceMark>> {
+    static MARKS: OnceLock<Mutex<HashMap<String, VoiceMark>>> = OnceLock::new();
+    MARKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn publish_voice(name: &str, ready: bool, epoch: u64) {
+    let seq = {
+        let mut map = voice_marks().lock().unwrap();
+        let slot = map.entry(name.to_string()).or_default();
+        if epoch < slot.epoch || (epoch == slot.epoch && slot.dead && ready) {
+            return;
+        }
+        if epoch > slot.epoch {
+            let was = slot.ready;
+            *slot = VoiceMark {
+                epoch,
+                ready: was,
+                dead: false,
+            };
+        }
+        if !ready {
+            slot.dead = true;
+        }
+        if slot.ready == ready {
+            return;
+        }
+        slot.ready = ready;
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    };
+    let _ = pulse_tx().send(VoicePulse {
+        name: name.to_string(),
+        ready,
+        seq,
+    });
+}
+
+/// Process is up and has not exited. False when this name has no process.
+pub fn voice_ready(name: &str) -> bool {
+    let pool = pool().lock().unwrap();
+    pool.iter().any(|(key, engine)| {
+        voice_name(key).as_deref() == Some(name) && engine.healthy()
+    })
 }
 
 async fn engine_for(bin: &Path, full: bool) -> Result<Arc<Engine>, String> {
@@ -714,19 +811,40 @@ async fn engine_for(bin: &Path, full: bool) -> Result<Arc<Engine>, String> {
 }
 
 async fn engine_for_key(key: &str, bin: &Path, full: bool) -> Result<Arc<Engine>, String> {
-    let _g = gate().lock().await;
+    let voice = voice_name(key);
+    let epoch = next_epoch();
+    let gate = key_lock(key);
+    let _g = gate.lock().await;
     if let Some(existing) = pool().lock().unwrap().get(key).cloned() {
-        if !existing.rpc.dead.load(Ordering::SeqCst) {
+        if existing.healthy() {
             return Ok(existing);
         }
         pool().lock().unwrap().remove(key);
         existing.kill();
     }
-    let engine = Engine::spawn(bin, full).await?;
+    let engine = match Engine::spawn(bin, full, voice.clone(), epoch).await {
+        Ok(engine) => engine,
+        Err(err) => {
+            if let Some(name) = &voice {
+                publish_voice(name, false, epoch);
+            }
+            return Err(err);
+        }
+    };
+    let healthy = engine.healthy();
     pool()
         .lock()
         .unwrap()
         .insert(key.to_string(), engine.clone());
+    if let Some(name) = voice {
+        if healthy {
+            publish_voice(&name, true, epoch);
+        } else {
+            pool().lock().unwrap().remove(key);
+            engine.kill();
+            return Err("copilot 已退出".into());
+        }
+    }
     Ok(engine)
 }
 
@@ -745,6 +863,9 @@ struct Engine {
     rpc: Arc<Rpc>,
     ask: tokio::sync::Mutex<()>,
     stderr: Arc<Mutex<String>>,
+    voice: Option<String>,
+    epoch: u64,
+    exited: AtomicBool,
 }
 
 struct Rpc {
@@ -769,7 +890,12 @@ impl Drop for Unlisten<'_> {
 }
 
 impl Engine {
-    async fn spawn(bin: &Path, full: bool) -> Result<Arc<Engine>, String> {
+    async fn spawn(
+        bin: &Path,
+        full: bool,
+        voice: Option<String>,
+        epoch: u64,
+    ) -> Result<Arc<Engine>, String> {
         let mut cmd = Command::new(bin);
         cmd.args(server_args(full))
             .stdin(Stdio::piped())
@@ -803,6 +929,9 @@ impl Engine {
             rpc: rpc.clone(),
             ask: tokio::sync::Mutex::new(()),
             stderr: stderr_buf,
+            voice,
+            epoch,
+            exited: AtomicBool::new(false),
         });
         let reader = rpc.clone();
         let watcher = engine.clone();
@@ -812,6 +941,19 @@ impl Engine {
                 crate::log_err_here(&format!("copilot: {err}"));
                 reader.fail_all(&e);
                 watcher.kill();
+            }
+        });
+        let monitor = engine.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if monitor.rpc.dead.load(Ordering::SeqCst) {
+                    break;
+                }
+                if monitor.exited() {
+                    monitor.kill();
+                    break;
+                }
             }
         });
         match tokio::time::timeout(
@@ -843,8 +985,40 @@ impl Engine {
         }
     }
 
+    fn note_down(&self) {
+        let Some(name) = &self.voice else {
+            return;
+        };
+        publish_voice(name, false, self.epoch);
+    }
+
+    fn healthy(&self) -> bool {
+        if self.rpc.dead.load(Ordering::SeqCst) || self.exited.load(Ordering::SeqCst) {
+            return false;
+        }
+        !self.exited()
+    }
+
+    fn exited(&self) -> bool {
+        if self.exited.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Ok(mut slot) = self.child.try_lock() else {
+            return false;
+        };
+        let gone = match slot.as_mut() {
+            Some(child) => child.try_wait().ok().flatten().is_some(),
+            None => true,
+        };
+        if gone {
+            self.exited.store(true, Ordering::SeqCst);
+        }
+        gone
+    }
+
     fn kill(&self) {
         self.rpc.fail_all("copilot 已退出");
+        self.note_down();
         kill_pid(self.pid);
         if let Ok(mut child) = self.child.lock() {
             if let Some(child) = child.as_mut() {
@@ -1804,5 +1978,152 @@ process.stdin.on("end", () => process.exit(0));
         .expect("mock 超时");
         assert!(saw.0);
         assert_eq!(saw.1, "pong");
+    }
+
+    #[test]
+    fn exit_wins_over_a_stale_ready_mark() {
+        let name = format!("mark-{}", session_id());
+        publish_voice(&name, true, 5);
+        publish_voice(&name, false, 5);
+        publish_voice(&name, true, 5);
+        let map = voice_marks().lock().unwrap();
+        let slot = map.get(&name).unwrap();
+        assert!(!slot.ready);
+        assert!(slot.dead);
+        drop(map);
+        publish_voice(&name, true, 6);
+        let map = voice_marks().lock().unwrap();
+        let slot = map.get(&name).unwrap();
+        assert!(slot.ready);
+        assert!(!slot.dead);
+        assert_eq!(slot.epoch, 6);
+    }
+
+    struct VoiceStop(String);
+
+    impl Drop for VoiceStop {
+        fn drop(&mut self) {
+            drop_voice(&self.0);
+        }
+    }
+
+    fn write_mock(body: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("rumi-voice-{}.js", session_id()));
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perm = std::fs::metadata(&path).unwrap().permissions();
+            perm.set_mode(0o755);
+            std::fs::set_permissions(&path, perm).unwrap();
+        }
+        path
+    }
+
+    fn ping_script(after: &str) -> String {
+        format!(
+            r#"#!/usr/bin/env node
+const fs = require("fs");
+let buf = Buffer.alloc(0);
+function emit(obj) {{
+  const body = Buffer.from(JSON.stringify(obj));
+  fs.writeSync(1, `Content-Length: ${{body.length}}\r\n\r\n`);
+  fs.writeSync(1, body);
+}}
+function take() {{
+  const sep = buf.indexOf("\r\n\r\n");
+  if (sep < 0) return null;
+  const head = buf.slice(0, sep).toString();
+  const m = /content-length:\s*(\d+)/i.exec(head);
+  if (!m) return null;
+  const n = Number(m[1]);
+  const start = sep + 4;
+  if (buf.length < start + n) return null;
+  const body = JSON.parse(buf.slice(start, start + n).toString());
+  buf = buf.slice(start + n);
+  return body;
+}}
+process.stdin.on("data", (c) => {{
+  buf = Buffer.concat([buf, c]);
+  for (;;) {{
+    const msg = take();
+    if (!msg) break;
+    if (msg.method === "ping") {{
+      {after}
+    }} else if (msg.id !== undefined) {{
+      emit({{jsonrpc:"2.0", id: msg.id, result:{{success:true}}}});
+    }}
+  }}
+}});
+process.stdin.on("end", () => process.exit(0));
+"#
+        )
+    }
+
+    #[tokio::test]
+    async fn named_voices_warm_without_blocking_each_other() {
+        let dir = std::env::temp_dir().join(format!("rumi-par-{}", session_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let flag_a = dir.join("a");
+        let flag_b = dir.join("b");
+        let wait = r#"
+          fs.writeFileSync(mine, "1");
+          const start = Date.now();
+          while (!fs.existsSync(peer)) {
+            if (Date.now() - start > 2000) {
+              emit({jsonrpc:"2.0", id: msg.id, error:{code:-1, message:"blocked"}});
+              return;
+            }
+          }
+          emit({jsonrpc:"2.0", id: msg.id, result:{message:"pong: rumi", protocolVersion:3}});
+        "#;
+        let script = |mine: &std::path::Path, peer: &std::path::Path| {
+            let body = wait
+                .replace("mine", &format!("{:?}", mine))
+                .replace("peer", &format!("{:?}", peer));
+            write_mock(&ping_script(&body))
+        };
+        let bin_a = script(&flag_a, &flag_b);
+        let bin_b = script(&flag_b, &flag_a);
+        let name_a = format!("par-a-{}", session_id());
+        let name_b = format!("par-b-{}", session_id());
+        let _stop_a = VoiceStop(name_a.clone());
+        let _stop_b = VoiceStop(name_b.clone());
+        let left = warm_voice(&name_a, bin_a);
+        let right = warm_voice(&name_b, bin_b);
+        let joined = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(left, right)
+        })
+        .await
+        .expect("并行挂载超时");
+        assert!(joined.0.is_ok(), "{:?}", joined.0);
+        assert!(joined.1.is_ok(), "{:?}", joined.1);
+        assert!(voice_ready(&name_a));
+        assert!(voice_ready(&name_b));
+    }
+
+    #[tokio::test]
+    async fn dead_voice_is_not_left_ready() {
+        let name = format!("dead-{}", session_id());
+        let _stop = VoiceStop(name.clone());
+        let bin = write_mock(&ping_script(
+            r#"emit({jsonrpc:"2.0", id: msg.id, result:{message:"pong: rumi", protocolVersion:3}});
+               setTimeout(() => process.exit(0), 50);"#,
+        ));
+        let mut pulses = subscribe_voices();
+        warm_voice(&name, bin).await.expect("warm");
+        assert!(voice_ready(&name));
+        let down = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                pulses.changed().await.expect("pulse");
+                let pulse = pulses.borrow().clone();
+                if pulse.name == name && !pulse.ready {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(down.is_ok(), "进程退出后应标成未就绪");
+        assert!(!voice_ready(&name));
     }
 }

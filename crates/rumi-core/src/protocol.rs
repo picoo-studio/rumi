@@ -177,6 +177,13 @@ pub enum ClientMsg {
         name: String,
         on: bool,
     },
+    /// Owner reports whether that mounted copilot process can take work.
+    /// Not written to agents.json. Cleared when the owner disconnects.
+    Ready {
+        name: String,
+        #[serde(default)]
+        on: bool,
+    },
     /// Editor speaking as rumi. `to` is the asker being answered or notified.
     Rumi {
         to: String,
@@ -189,13 +196,24 @@ pub enum ClientMsg {
     },
 }
 
+/// One named copilot in the room. `state` is `mounted`, `online`, or `ready`.
+/// `ready` and `online` can take Assign and `@name`. `mounted` is saved, owner away.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Backend {
+    pub name: String,
+    /// Client that runs this process. Same as `name` for a peer that joined as an agent.
+    #[serde(default)]
+    pub owner: String,
+    pub state: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
     Ok {
         name: String,
         peers: Vec<String>,
-        /// Peers whose mounted copilot is reachable.
+        /// Peer agents and mounted names. A mounted name stays listed when its owner is away.
         #[serde(default)]
         agents: Vec<String>,
         room: Vec<Hist>,
@@ -206,6 +224,9 @@ pub enum ServerMsg {
         /// Live clients. The same `name` may appear more than once. Old hubs omit this.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         devices: Vec<Device>,
+        /// mounted / online / ready for each named backend. Empty on older hubs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        backends: Vec<Backend>,
     },
     Err {
         message: String,
@@ -217,6 +238,9 @@ pub enum ServerMsg {
         /// Same order is not required. Old hubs omit this; treat every peer as unknown.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         devices: Vec<Device>,
+        /// Same directory as `agents`, with whether each name can take Assign / @name.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        backends: Vec<Backend>,
     },
     Name {
         name: String,

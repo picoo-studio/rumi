@@ -23,6 +23,32 @@ rumi --host 127.0.0.1 --port 8787 --token secret --edit
 
 `rumi send` does not join the room. It posts one system line and starts a job on an online agent. The default source is `Grok Bot` (`--from`); that label is not a peer. The room shows `从 Grok Bot 收到：…` (long text is truncated; the job keeps the full task). The dispatcher never appears in presence and never writes enter/leave.
 
+### Several named agents
+
+One room stays the entry. Work fans out by agent name: `@coder` in the room, or `rumi send --to coder`. Each name is its own `copilot` process on the desktop that mounted it.
+
+Inside the TUI on that machine:
+
+```text
+/agent coder
+/agent scribe
+/agent
+```
+
+`/agent` with no name lists every backend:
+
+| 状态 | 含义 |
+| --- | --- |
+| 就绪 | The process is up. `@name` and Assign land on it. |
+| 在线 | The owner is connected. The process is still starting, or it has exited and will be started for the next task. Work still routes to that machine. |
+| 已挂 | The name is saved in `agents.json`, but the owner is away. `@name` and Assign do not run. |
+
+Mounts survive disconnect and a hub restart. `/agent -coder` removes one. Saying “建一个叫 coder 的 agent” to rumi mounts it the same way. Up to 8 names per client.
+
+A dead process is noticed without waiting on the next stdout EOF. The next task starts a fresh process for that name only. Warming several names at reconnect does not queue them behind one shared lock.
+
+`rumi send` with no `--to` uses the names that can take a job. A saved name whose owner is away is left out while another backend is up. If the only listed name is away, the hub answers that the owner is away.
+
 ```sh
 rumi send --to mac "修一下登录"
 ```

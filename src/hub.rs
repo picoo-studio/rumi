@@ -93,6 +93,8 @@ struct Inner {
     agents: HashSet<String>,
     /// Mounted agent name -> owner client. Not a peer. Kept across disconnect.
     mounts: HashMap<String, String>,
+    /// Mounted names whose copilot process has answered. Not persisted.
+    ready: HashSet<String>,
     editor: Option<String>,
     editors: HashSet<String>,
     room: VecDeque<Hist>,
@@ -148,6 +150,7 @@ pub async fn start_hub(
         seat_gen: 0,
         agents: HashSet::new(),
         mounts,
+        ready: HashSet::new(),
         editor: None,
         editors,
         room,
@@ -495,6 +498,33 @@ impl Inner {
         names
     }
 
+    fn reachable_agents(&self) -> Vec<String> {
+        self.agents()
+            .into_iter()
+            .filter(|n| self.runner_host(n).is_some())
+            .collect()
+    }
+
+    /// Silent dispatch sees names that can take a job. If nobody is reachable,
+    /// the saved mounts stay so the hub can answer「已挂」instead of「没有 runner」.
+    fn dispatch_agents(&self) -> Vec<String> {
+        let live = self.reachable_agents();
+        if live.is_empty() {
+            self.agents()
+        } else {
+            live
+        }
+    }
+
+    fn backend_rows(&self) -> Vec<crate::protocol::Backend> {
+        crate::backends::classify(
+            &self.mounts,
+            &self.agents,
+            |name| self.clients.contains_key(name),
+            &self.ready,
+        )
+    }
+
     fn runner_host(&self, runner: &str) -> Option<String> {
         if self.silent.contains(runner) {
             return None;
@@ -515,6 +545,7 @@ impl Inner {
             peers: self.peers(),
             agents: self.agents(),
             devices: self.device_list(),
+            backends: self.backend_rows(),
         }
     }
 
@@ -801,6 +832,7 @@ impl Inner {
                 dm,
                 owned,
                 devices: self.device_list(),
+                backends: self.backend_rows(),
             },
         );
     }
@@ -816,11 +848,12 @@ impl Inner {
             &ServerMsg::Ok {
                 name: key.clone(),
                 peers: self.peers(),
-                agents: self.agents(),
+                agents: self.dispatch_agents(),
                 room: self.room.iter().cloned().collect(),
                 dm: vec![],
                 owned: vec![],
                 devices: self.device_list(),
+                backends: self.backend_rows(),
             },
         );
         Ok((key, 0))
@@ -999,6 +1032,7 @@ impl Inner {
             ClientMsg::Rename { name: next } => return self.rename(name, &next),
             ClientMsg::Grant { name: who, on } => return self.grant(name, &who, on),
             ClientMsg::Mount { name: who, on } => return self.mount(name, &who, on),
+            ClientMsg::Ready { name: who, on } => return self.voice_ready(name, &who, on),
             ClientMsg::Rumi { to, text } => return self.rumi_say(name, &to, &text),
             ClientMsg::Clear { to } => return self.clear(name, to),
             ClientMsg::Say { text, ask, runner } => {
@@ -1017,7 +1051,10 @@ impl Inner {
                     self.send_to(
                         name,
                         &ServerMsg::Err {
-                            message: format!("{runner} 不在线"),
+                            message: crate::backends::offline_reason(
+                                &runner,
+                                self.mounts.contains_key(&runner),
+                            ),
                         },
                     );
                     return name.to_string();
@@ -1423,6 +1460,7 @@ impl Inner {
                 return who.to_string();
             }
             self.mounts.remove(name);
+            self.ready.remove(name);
             save_mounts(&self.data, &self.mounts);
             self.cancel_runner(name);
             self.note(&format!("{name} 已卸下"));
@@ -1486,7 +1524,39 @@ impl Inner {
             .collect();
         for name in names {
             self.cancel_runner(&name);
+            self.ready.remove(&name);
         }
+    }
+
+    fn voice_ready(&mut self, who: &str, raw: &str, on: bool) -> String {
+        let name = raw.trim();
+        let Some(owner) = self.mounts.get(name).cloned() else {
+            self.send_to(
+                who,
+                &ServerMsg::Err {
+                    message: "没有这个 agent".into(),
+                },
+            );
+            return who.to_string();
+        };
+        if owner != who {
+            self.send_to(
+                who,
+                &ServerMsg::Err {
+                    message: "不是你挂的".into(),
+                },
+            );
+            return who.to_string();
+        }
+        let changed = if on {
+            self.ready.insert(name.to_string())
+        } else {
+            self.ready.remove(name)
+        };
+        if changed {
+            self.fanout(&self.presence(), None);
+        }
+        who.to_string()
     }
 
     fn grant(&mut self, who: &str, name: &str, on: bool) -> String {
@@ -1632,23 +1702,13 @@ impl Inner {
     }
 
     fn resolve_runner(&self, explicit: Option<&str>) -> Result<String, String> {
-        if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-            if self.runner_host(name).is_none() {
-                return Err(format!("{name} 不在线"));
-            }
-            return Ok(name.to_string());
-        }
         let names = self.agents();
-        match names.as_slice() {
-            [one] => {
-                if self.runner_host(one).is_none() {
-                    return Err(format!("{one} 不在线"));
-                }
-                Ok(one.clone())
-            }
-            [] => Err("没有在线 runner".into()),
-            many => Err(format!("多个 runner，用 --to 指定: {}", many.join(", "))),
-        }
+        crate::backends::choose_runner(
+            explicit,
+            &names,
+            |name| self.runner_host(name).is_some(),
+            |name| self.mounts.contains_key(name),
+        )
     }
 
     /// 追加到 log/jobs。不改房间、不改 log/chat、不改 hist.json。
@@ -2128,6 +2188,14 @@ fn job_host(job: &Job) -> &str {
     }
 }
 
+fn load_mounts(dir: &Path) -> HashMap<String, String> {
+    crate::backends::load(dir)
+}
+
+fn save_mounts(dir: &Path, mounts: &HashMap<String, String>) {
+    crate::backends::save(dir, mounts);
+}
+
 fn load_editors(dir: &Path) -> HashSet<String> {
     let Ok(text) = std::fs::read_to_string(dir.join("editors.json")) else {
         return HashSet::new();
@@ -2137,42 +2205,6 @@ fn load_editors(dir: &Path) -> HashSet<String> {
         .into_iter()
         .filter(|n| valid_name(n))
         .collect()
-}
-
-#[derive(Serialize, Deserialize)]
-struct MountRow {
-    name: String,
-    owner: String,
-}
-
-fn load_mounts(dir: &Path) -> HashMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(dir.join("agents.json")) else {
-        return HashMap::new();
-    };
-    serde_json::from_str::<Vec<MountRow>>(&text)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|row| valid_name(&row.name) && valid_name(&row.owner))
-        .map(|row| (row.name, row.owner))
-        .collect()
-}
-
-fn save_mounts(dir: &Path, mounts: &HashMap<String, String>) {
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let mut rows: Vec<MountRow> = mounts
-        .iter()
-        .map(|(name, owner)| MountRow {
-            name: name.clone(),
-            owner: owner.clone(),
-        })
-        .collect();
-    rows.sort_by(|a, b| a.name.cmp(&b.name));
-    let Ok(bytes) = serde_json::to_vec(&rows) else {
-        return;
-    };
-    let _ = std::fs::write(dir.join("agents.json"), bytes);
 }
 
 fn save_editors(dir: &Path, editors: &HashSet<String>) {
@@ -4021,6 +4053,126 @@ mod tests {
             seen,
             ServerMsg::Ok { agents, .. } if !agents.iter().any(|a| a == "coder")
         ));
+        hub.shutdown().await;
+    }
+
+    fn backend_state(msg: &ServerMsg, name: &str) -> Option<String> {
+        let rows = match msg {
+            ServerMsg::Ok { backends, .. } | ServerMsg::Presence { backends, .. } => backends,
+            _ => return None,
+        };
+        rows.iter()
+            .find(|row| row.name == name)
+            .map(|row| row.state.clone())
+    }
+
+    #[tokio::test]
+    async fn named_backends_report_ready_and_skip_away_owners() {
+        let dir = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
+            .await
+            .unwrap();
+        let mut alice = Conn::enter(hub.addr, "alice", true, false).await;
+        let mut bob = Conn::join(hub.addr, "bob").await;
+        let _ = until(&mut alice, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let _ = until(&mut bob, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        alice
+            .send(&ClientMsg::Mount {
+                name: "coder".into(),
+                on: true,
+            })
+            .await;
+        let mounted = until(&mut bob, |m| {
+            backend_state(m, "coder").as_deref() == Some("online")
+        })
+        .await;
+        assert_eq!(backend_state(&mounted, "coder").as_deref(), Some("online"));
+        assert!(matches!(
+            &mounted,
+            ServerMsg::Presence { agents, .. } if agents.iter().any(|a| a == "coder")
+        ));
+        alice
+            .send(&ClientMsg::Ready {
+                name: "coder".into(),
+                on: true,
+            })
+            .await;
+        let ready = until(&mut bob, |m| {
+            backend_state(m, "coder").as_deref() == Some("ready")
+        })
+        .await;
+        assert_eq!(backend_state(&ready, "alice").as_deref(), Some("ready"));
+
+        bob.send(&ClientMsg::Ready {
+            name: "coder".into(),
+            on: false,
+        })
+        .await;
+        let denied = until(&mut bob, |m| matches!(m, ServerMsg::Err { .. })).await;
+        assert!(matches!(denied, ServerMsg::Err { message } if message == "不是你挂的"));
+
+        let mut ghost = Conn::ghost(hub.addr).await;
+        let seen = until(&mut ghost, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let ServerMsg::Ok { agents, .. } = &seen else {
+            panic!("{seen:?}");
+        };
+        assert!(agents.iter().any(|a| a == "alice"));
+        assert!(agents.iter().any(|a| a == "coder"));
+        ghost
+            .send(&ClientMsg::Assign {
+                text: "看一下".into(),
+                runner: None,
+                from: Some("Grok Bot".into()),
+                to: None,
+            })
+            .await;
+        let err = until(&mut ghost, |m| matches!(m, ServerMsg::Err { .. })).await;
+        assert!(matches!(err, ServerMsg::Err { message } if message.contains("多个 runner")));
+
+        drop(alice);
+        let away = until(&mut bob, |m| {
+            backend_state(m, "coder").as_deref() == Some("mounted")
+        })
+        .await;
+        assert!(matches!(
+            &away,
+            ServerMsg::Presence { agents, .. } if agents.iter().any(|a| a == "coder")
+        ));
+        let mut ghost = Conn::ghost(hub.addr).await;
+        let _ = until(&mut ghost, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        ghost
+            .send(&ClientMsg::Assign {
+                text: "看一下".into(),
+                runner: Some("coder".into()),
+                from: Some("Grok Bot".into()),
+                to: None,
+            })
+            .await;
+        let err = until(&mut ghost, |m| matches!(m, ServerMsg::Err { .. })).await;
+        assert!(matches!(err, ServerMsg::Err { message } if message == "coder 已挂，主人不在"));
+        ghost
+            .send(&ClientMsg::Assign {
+                text: "看一下".into(),
+                runner: None,
+                from: Some("Grok Bot".into()),
+                to: None,
+            })
+            .await;
+        let err = until(&mut ghost, |m| matches!(m, ServerMsg::Err { .. })).await;
+        assert!(matches!(err, ServerMsg::Err { message } if message == "coder 已挂，主人不在"));
+        hub.shutdown().await;
+
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir).await.unwrap();
+        let mut bob = Conn::join(hub.addr, "bob").await;
+        let seen = until(&mut bob, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        assert_eq!(backend_state(&seen, "coder").as_deref(), Some("mounted"));
+        let mut alice = Conn::enter(hub.addr, "alice", true, false).await;
+        let back = until(&mut alice, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        assert!(matches!(
+            back,
+            ServerMsg::Ok { ref owned, .. } if owned.as_slice() == ["coder".to_string()]
+        ));
+        assert_eq!(backend_state(&back, "coder").as_deref(), Some("online"));
         hub.shutdown().await;
     }
 

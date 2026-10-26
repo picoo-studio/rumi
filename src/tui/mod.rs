@@ -31,7 +31,7 @@ use crate::cli::ensure_hub;
 use crate::copilot::{self, Ev, Opts};
 use crate::intent::{self, Act, Intent};
 use crate::protocol::{
-    valid_name, validate_images, ClientKind, ClientMsg, Device, Hist, Image, Phase, Scope,
+    valid_name, validate_images, Backend, ClientKind, ClientMsg, Device, Hist, Image, Phase, Scope,
     ServerMsg, RUMI, STOPPED,
 };
 use crate::theme::{self, Palette};
@@ -142,6 +142,7 @@ struct UiState {
     pub devices: Vec<Device>,
     pub agents: Vec<String>,
     pub mounts: Vec<String>,
+    pub backends: Vec<Backend>,
     pub drop_voice: Option<String>,
     pub view: View,
     pub bubbles: Vec<Bubble>,
@@ -217,6 +218,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         devices: Vec::new(),
         agents: Vec::new(),
         mounts: Vec::new(),
+        backends: Vec::new(),
         drop_voice: None,
         view: View::Room,
         bubbles: Vec::new(),
@@ -265,6 +267,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut side_gen = 0u64;
     let mut voices: HashMap<String, (u64, watch::Sender<bool>)> = HashMap::new();
     let mut voice_gen = 0u64;
+    let mut voice_rx = copilot::subscribe_voices();
     let bin = copilot::which_bin();
     let cwd = copilot::cwd();
     let warm_bin = bin.clone();
@@ -296,6 +299,18 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         let note = tokio::select! {
             biased;
             note = rx.recv() => note,
+            _ = voice_rx.changed() => {
+                let pulse = voice_rx.borrow().clone();
+                if !pulse.name.is_empty() {
+                    if let Some(net) = &net_tx {
+                        let _ = net.try_send(ClientMsg::Ready {
+                            name: pulse.name,
+                            on: pulse.ready,
+                        });
+                    }
+                }
+                continue;
+            }
             _ = tokio::time::sleep(Duration::from_millis(80)), if thinking => {
                 ui.spin = ui.spin.wrapping_add(1);
                 continue;
@@ -1128,7 +1143,7 @@ fn handle_cmd(
                 ui.toast = if ui.name.is_empty() {
                     "/名称 起名，Tab 补本机名".into()
                 } else {
-                    "/agent 名字 挂上，断线还在  /agent -名字 卸下  /stop 停下  /clear 清空".into()
+                    "/agent 列出  /agent 名字 挂上，断线还在  /agent -名字 卸下  /stop 停下  /clear 清空".into()
                 };
             }
             _ => {
@@ -1219,10 +1234,23 @@ fn agent_route(ui: &UiState, text: &str) -> Option<AgentRoute> {
         }
         return Some(AgentRoute::Rumi);
     }
+    let owned_here = ui.mounts.iter().any(|n| n == &hit.token);
+    let away = !owned_here
+        && ui
+            .backends
+            .iter()
+            .any(|b| b.name == hit.token && b.state == crate::backends::MOUNTED);
+    if away {
+        return Some(AgentRoute::Bad(format!("{} 已挂，主人不在", hit.token)));
+    }
     let online = hit.mine
         || ui.peers.iter().any(|p| p == &hit.token)
         || ui.agents.iter().any(|a| a == &hit.token)
-        || ui.mounts.iter().any(|a| a == &hit.token);
+        || ui.mounts.iter().any(|a| a == &hit.token)
+        || ui
+            .backends
+            .iter()
+            .any(|b| b.name == hit.token && crate::backends::accepts(&b.state));
     if !online {
         return Some(AgentRoute::Bad(format!("{} 不在线", hit.token)));
     }
@@ -1249,6 +1277,7 @@ fn find_mention(ui: &UiState, text: &str) -> Option<Mention> {
     names.extend(ui.peers.iter().cloned());
     names.extend(ui.agents.iter().cloned());
     names.extend(ui.mounts.iter().cloned());
+    names.extend(ui.backends.iter().map(|b| b.name.clone()));
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
     names.dedup();
     locate_mention(text, &names, &ui.name)
@@ -2807,12 +2836,14 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             dm,
             owned,
             devices,
+            backends,
         } => {
             ui.name = name;
             ui.peers = peers;
             ui.devices = devices;
             ui.agents = agents;
             ui.mounts = owned;
+            ui.backends = backends;
             for item in room {
                 if !seen_hist(ui, &item) {
                     apply_hist(ui, item);
@@ -2829,10 +2860,12 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             peers,
             agents,
             devices,
+            backends,
         } => {
             ui.peers = peers;
             ui.agents = agents;
             ui.devices = devices;
+            ui.backends = backends;
         }
         ServerMsg::Name { name } => {
             let old = std::mem::replace(&mut ui.name, name.clone());
@@ -3332,7 +3365,31 @@ async fn hang_agent(net: &mpsc::Sender<ClientMsg>, name: &str) {
     warm_mounted(name);
 }
 
+fn agent_list(ui: &UiState) -> String {
+    let mut rows = ui.backends.clone();
+    for name in &ui.mounts {
+        if rows.iter().any(|row| &row.name == name) {
+            continue;
+        }
+        rows.push(Backend {
+            name: name.clone(),
+            owner: ui.name.clone(),
+            state: crate::backends::ONLINE.into(),
+        });
+    }
+    for row in &mut rows {
+        if ui.mounts.iter().any(|name| name == &row.name) && copilot::voice_ready(&row.name) {
+            row.state = crate::backends::READY.into();
+        }
+    }
+    crate::backends::summary(&rows, &ui.name)
+}
+
 fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
+    if arg.trim().is_empty() {
+        ui.toast = agent_list(ui);
+        return;
+    }
     let (on, name) = if let Some(rest) = arg.strip_prefix('-') {
         (false, rest.trim())
     } else {
@@ -4335,6 +4392,7 @@ mod tests {
             devices: Vec::new(),
             agents: Vec::new(),
             mounts: Vec::new(),
+            backends: Vec::new(),
             drop_voice: None,
             view: View::Room,
             bubbles: vec![
@@ -4783,6 +4841,43 @@ mod tests {
         }
         assert!(ui.mounts.is_empty());
         assert_eq!(ui.drop_voice.as_deref(), Some("coder"));
+    }
+
+    #[test]
+    fn agent_without_a_name_lists_state_and_away_names_do_not_send() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut ui = sample();
+        ui.backends = vec![
+            Backend {
+                name: "coder".into(),
+                owner: "alice".into(),
+                state: "ready".into(),
+            },
+            Backend {
+                name: "vision".into(),
+                owner: "bob".into(),
+                state: "mounted".into(),
+            },
+        ];
+        let mut inflight = None;
+        handle_cmd(&mut ui, "/agent", Some(&tx), &mut inflight);
+        assert!(rx.try_recv().is_err());
+        assert!(ui.toast.contains("coder 就绪"), "{}", ui.toast);
+        assert!(ui.toast.contains("vision 已挂"), "{}", ui.toast);
+
+        ui.input = "@vision 写".into();
+        ui.cursor = ui.input.chars().count();
+        let mut hist = Vec::new();
+        room_key(
+            &mut ui,
+            enter(),
+            &mut hist,
+            &mut None,
+            Some(&tx),
+            &mut inflight,
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(ui.toast.contains("已挂"), "{}", ui.toast);
     }
 
     #[test]

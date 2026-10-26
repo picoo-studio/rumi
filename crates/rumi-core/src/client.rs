@@ -294,6 +294,7 @@ mod tests {
                     dm: vec![],
                     owned: vec![],
                     devices: vec![],
+                    backends: vec![],
                 },
             )
             .await
