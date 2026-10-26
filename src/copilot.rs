@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
+use unicode_width::UnicodeWidthChar;
 
 use crate::protocol::{Line, Scope, STOPPED};
 
@@ -154,18 +155,29 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             if !acc.answer.is_empty() {
                 out.push(Ev::Replace(String::new()));
             }
-            push_status(acc, out, "正在思考中");
+            // 已有关键行为就留着，不要盖回「正在思考中」。
+            if generic_status(&acc.status) {
+                push_status(acc, out, "正在思考中");
+            }
         }
         "assistant.intent" => {
             let intent = str_field(data, "intent");
-            if !intent.is_empty() {
-                let line = one_line(&intent);
+            if let Some(line) = public_act(&intent) {
                 push_status(acc, out, &line);
                 out.push(Ev::Trace(line));
             }
         }
-        "assistant.reasoning_delta" | "assistant.reasoning" => {
-            if acc.streamed.is_empty() {
+        "assistant.reasoning_delta" => {
+            if acc.streamed.is_empty() && generic_status(&acc.status) {
+                push_status(acc, out, "正在思考中");
+            }
+        }
+        "assistant.reasoning" => {
+            let content = str_field(data, "content");
+            if let Some(line) = headline(&content) {
+                push_status(acc, out, &line);
+                out.push(Ev::Trace(line));
+            } else if acc.streamed.is_empty() && generic_status(&acc.status) {
                 push_status(acc, out, "正在思考中");
             }
         }
@@ -173,18 +185,23 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             if !acc.answer.is_empty() || !acc.streamed.is_empty() {
                 out.push(Ev::Replace(String::new()));
             }
-            push_status(acc, out, tool_step(data));
+            push_status(acc, out, tool_act(data));
             out.push(Ev::Trace(tool_trace(data)));
         }
         "tool.execution_progress" => {
             let msg = str_field(data, "progressMessage");
-            if !msg.is_empty() {
-                let line = one_line(&msg);
-                push_status(acc, out, &line);
-                out.push(Ev::Trace(line));
+            if let Some(line) = public_act(&msg) {
+                if !generic_status(&line) && !generic_title(&line) {
+                    push_status(acc, out, &line);
+                    out.push(Ev::Trace(line));
+                }
             }
         }
-        "tool.execution_complete" => push_status(acc, out, "正在整理结果中"),
+        "tool.execution_complete" => {
+            if generic_status(&acc.status) {
+                push_status(acc, out, "正在整理结果中");
+            }
+        }
         "assistant.server_tool_progress" => {
             let phrase = match data.and_then(|d| d.get("status")).and_then(|x| x.as_str()) {
                 Some("searching") => "正在搜索中",
@@ -279,7 +296,7 @@ pub fn one_line(text: &str) -> String {
     out
 }
 
-/// Path or command. Prefer this over the title: the room never sees it.
+/// Path or command. Run log only. The room sees tool_act, not this.
 fn tool_trace(data: Option<&Value>) -> String {
     let step = tool_step(data);
     let target = arg_target(data);
@@ -361,6 +378,209 @@ fn step_for_tool(name: &str) -> &'static str {
         _ if n.contains("web") || n.contains("fetch") => "正在查资料中",
         _ => "正在调用工具中",
     }
+}
+
+const ACT_W: usize = 32;
+
+/// 转圈上的关键行为。命令原文留在 trace，不进房间。
+fn tool_act(data: Option<&Value>) -> String {
+    if let Some(desc) = arg_str(data, "description") {
+        if !looks_like_command(&desc) {
+            if let Some(s) = public_act(&desc) {
+                return s;
+            }
+        }
+    }
+    let target = act_target(data);
+    if !target.is_empty() && !secretish(&target) {
+        let verb = act_verb(&tool_name(data));
+        let shown = clip_width(&target, ACT_W.saturating_sub(2));
+        if !shown.is_empty() {
+            return clip_width(&format!("{verb} {shown}"), ACT_W);
+        }
+    }
+    let title = str_field(data, "toolTitle");
+    if !generic_title(&title) {
+        if let Some(s) = public_act(&title) {
+            return s;
+        }
+    }
+    tool_step(data).to_string()
+}
+
+fn tool_name(data: Option<&Value>) -> String {
+    let primary = str_field(data, "toolName");
+    if !primary.is_empty() && act_verb(&primary) != "调" {
+        return primary;
+    }
+    let mcp = str_field(data, "mcpToolName");
+    if mcp.is_empty() {
+        primary
+    } else {
+        mcp
+    }
+}
+
+fn act_verb(name: &str) -> &'static str {
+    let n = name.to_ascii_lowercase();
+    let n = n.rsplit(['/', '.']).next().unwrap_or(&n);
+    if n.contains("web") || n.contains("fetch") {
+        return "查";
+    }
+    match n {
+        "view" | "read" | "read_file" | "cat" | "open" => "读",
+        "grep" | "rg" => "搜",
+        "glob" | "find" | "list_dir" | "ls" => "找",
+        "search" => "搜",
+        "bash" | "shell" | "powershell" | "run" | "exec" => "跑",
+        "edit" | "str_replace" | "apply_patch" | "write" | "create" | "patch" => "改",
+        "task" | "agent" => "派",
+        _ if n.contains("grep") || n.contains("search") => "搜",
+        _ if n.contains("glob") || n.contains("find") => "找",
+        _ if n.contains("read") || n.contains("view") => "读",
+        _ if n.contains("bash") || n.contains("shell") || n.contains("command") => "跑",
+        _ if n.contains("edit")
+            || n.contains("write")
+            || n.contains("patch")
+            || n.contains("create") =>
+        {
+            "改"
+        }
+        _ => "调",
+    }
+}
+
+fn act_target(data: Option<&Value>) -> String {
+    for key in ["path", "file", "filePath", "pattern", "query", "url"] {
+        let Some(s) = arg_str(data, key) else {
+            continue;
+        };
+        let shown = if key == "url" {
+            s
+        } else if key == "path" || key == "file" || key == "filePath" {
+            short_path(&s)
+        } else {
+            s
+        };
+        if !shown.is_empty() {
+            return shown;
+        }
+    }
+    String::new()
+}
+
+fn arg_str(data: Option<&Value>, key: &str) -> Option<String> {
+    let args = data
+        .and_then(|d| d.get("arguments"))
+        .or_else(|| data.and_then(|d| d.get("input")))?;
+    let s = args.get(key).and_then(|v| v.as_str())?;
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn short_path(path: &str) -> String {
+    let parts: Vec<&str> = path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect();
+    match parts.as_slice() {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [.., a, b] => format!("{a}/{b}"),
+    }
+}
+
+fn headline(text: &str) -> Option<String> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    public_act(first)
+}
+
+fn public_act(text: &str) -> Option<String> {
+    let s = one_line(text);
+    if s.is_empty() || secretish(&s) {
+        return None;
+    }
+    let s = clip_width(&s, ACT_W);
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn clip_width(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w + cw > max {
+            if !out.is_empty() {
+                out.push('…');
+            }
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out
+}
+
+fn looks_like_command(s: &str) -> bool {
+    s.contains("&&") || s.contains("||") || s.contains("$(") || s.contains("${") || s.contains('|')
+}
+
+fn secretish(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    l.contains("sk-")
+        || l.contains("ghp_")
+        || l.contains("github_pat_")
+        || l.contains("xoxb-")
+        || l.contains("xoxp-")
+        || l.contains("akia")
+        || l.contains("begin rsa")
+        || l.contains("begin open")
+        || l.contains("bearer ")
+        || l.contains("api_key=")
+        || l.contains("apikey=")
+        || l.contains("token=")
+        || l.contains("password=")
+        || l.contains("secret=")
+}
+
+fn generic_status(t: &str) -> bool {
+    let t = t.trim();
+    t.is_empty()
+        || (t.starts_with("正在")
+            && t.ends_with('中')
+            && !t.contains(' ')
+            && t.chars().count() <= 12)
+}
+
+fn generic_title(title: &str) -> bool {
+    let t = title.trim().to_ascii_lowercase();
+    t.is_empty()
+        || generic_status(title)
+        || matches!(
+            t.as_str(),
+            "searching files"
+                | "finding files"
+                | "viewing file"
+                | "reading file"
+                | "running command"
+                | "executing command"
+                | "editing file"
+                | "writing file"
+                | "searching"
+                | "thinking"
+                | "processing"
+        )
 }
 
 pub fn finish(acc: &Acc) -> Result<String, String> {
@@ -1165,10 +1385,7 @@ mod tests {
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "正在读文件中")));
-        assert!(out
-            .iter()
-            .all(|e| !matches!(e, Ev::Status(s) if s.contains("auth"))));
+            .any(|e| matches!(e, Ev::Status(s) if s == "看 auth")));
         assert!(out
             .iter()
             .any(|e| matches!(e, Ev::Trace(s) if s.contains("看 auth"))));
@@ -1193,20 +1410,84 @@ mod tests {
     }
 
     #[test]
-    fn tool_path_is_trace_not_status() {
+    fn tool_act_shows_the_file_trace_keeps_the_path() {
         let mut acc = Acc::default();
         let mut out = Vec::new();
         feed(
             &mut acc,
-            r#"{"type":"tool.execution_start","data":{"toolName":"view","toolTitle":"看 auth","arguments":{"path":"src/tui/mod.rs"}}}"#,
+            r#"{"type":"tool.execution_start","data":{"toolName":"view","toolTitle":"Viewing file","arguments":{"path":"/Users/ada/rumi/src/tui/mod.rs"}}}"#,
             &mut out,
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "正在读文件中" && !s.contains("mod.rs"))));
+            .any(|e| matches!(e, Ev::Status(s) if s == "读 tui/mod.rs")));
+        assert!(out
+            .iter()
+            .all(|e| !matches!(e, Ev::Status(s) if s.contains("/Users/"))));
         assert!(out.iter().any(
-            |e| matches!(e, Ev::Trace(s) if s.contains("src/tui/mod.rs") && !s.contains("看 auth"))
+            |e| matches!(e, Ev::Trace(s) if s.contains("src/tui/mod.rs") && !s.contains("Viewing"))
         ));
+    }
+
+    #[test]
+    fn spinner_shows_the_step_not_a_generic_phrase() {
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_start","data":{"toolName":"grep","toolTitle":"Searching files","arguments":{"pattern":"正在处理中"}}}"#,
+            &mut out,
+        );
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Ev::Status(s) if s == "搜 正在处理中")));
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_complete","data":{}}"#,
+            &mut out,
+        );
+        feed(
+            &mut acc,
+            r#"{"type":"assistant.turn_start","data":{}}"#,
+            &mut out,
+        );
+        assert!(out
+            .iter()
+            .all(|e| !matches!(e, Ev::Status(s) if s == "正在整理结果中" || s == "正在思考中")));
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_start","data":{"toolName":"bash","toolTitle":"Running command","arguments":{"command":"export TOKEN=ghp_secret && ls","description":"删日志，其余挪进 Asset"}}}"#,
+            &mut out,
+        );
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Ev::Status(s) if s == "删日志，其余挪进 Asset")));
+        assert!(out.iter().all(|e| match e {
+            Ev::Status(s) => !s.contains("ghp_") && !s.contains("TOKEN"),
+            _ => true,
+        }));
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        feed(
+            &mut acc,
+            r#"{"type":"assistant.reasoning","data":{"content":"先对一下转圈上的字"}}"#,
+            &mut out,
+        );
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Ev::Status(s) if s == "先对一下转圈上的字")));
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        feed(
+            &mut acc,
+            r#"{"type":"assistant.reasoning","data":{"content":"先看输入框\n然后改"}}"#,
+            &mut out,
+        );
+        assert!(out
+            .iter()
+            .all(|e| !matches!(e, Ev::Status(s) if s.contains("输入框"))));
     }
 
     #[test]
