@@ -1178,7 +1178,21 @@ fn send_params(sid: &str, opts: &Opts) -> Value {
 }
 
 fn create_params(sid: &str, cwd: &Path, allow_tools: bool) -> Value {
-    let params = json!({
+    with_local_tools(sid, cwd, allow_tools, crate::tools::advertised())
+}
+
+#[cfg(test)]
+fn create_params_with(
+    sid: &str,
+    cwd: &Path,
+    allow_tools: bool,
+    policy: &dyn crate::perm::PermissionPolicy,
+) -> Value {
+    with_local_tools(sid, cwd, allow_tools, crate::tools::advertised_for(policy))
+}
+
+fn with_local_tools(sid: &str, cwd: &Path, allow_tools: bool, tools: Value) -> Value {
+    let mut params = json!({
         "sessionId": sid,
         "clientName": "rumi",
         "streaming": true,
@@ -1191,7 +1205,11 @@ fn create_params(sid: &str, cwd: &Path, allow_tools: bool) -> Value {
         "envValueMode": "direct",
         "infiniteSessions": {"enabled": false},
     });
+    // 只广告当前策略放行的本地工具。批准开关仍是 requestPermission。
     let _ = allow_tools;
+    if tools.as_array().is_some_and(|items| !items.is_empty()) {
+        params["tools"] = tools;
+    }
     params
 }
 
@@ -1282,6 +1300,14 @@ impl Rpc {
             "permission.request" => {
                 json!({"jsonrpc": "2.0", "id": id, "result": self.permission_decision(params, true)})
             }
+            // 协议 v2。v3 走 external_tool.requested，见 on_event。
+            "tool.call" => {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": crate::tools::tool_call_result(params),
+                })
+            }
             "hooks.invoke" | "systemMessage.transform" => {
                 json!({"jsonrpc": "2.0", "id": id, "result": Value::Null})
             }
@@ -1315,6 +1341,15 @@ impl Rpc {
                         .await;
                 });
             }
+        }
+        if ev.get("type").and_then(|t| t.as_str()) == Some("external_tool.requested") {
+            let requested = ev.clone();
+            let rpc = Arc::clone(self);
+            tokio::spawn(async move {
+                if let Some(body) = crate::tools::handle_event(&requested) {
+                    let _ = rpc.call("session.tools.handlePendingToolCall", body).await;
+                }
+            });
         }
         if let Some(tx) = self.events.lock().unwrap().get(&sid) {
             let _ = tx.send(ev);
@@ -1484,6 +1519,36 @@ pub fn session_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_create_advertises_rumi_echo() {
+        let params = create_params("sid", Path::new("/tmp"), true);
+        let names: Vec<&str> = params["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(names.contains(&"rumi.echo"), "{names:?}");
+    }
+
+    #[test]
+    fn session_create_skips_tools_the_policy_denies() {
+        let policy = crate::perm::Policy::AllowList {
+            patterns: vec!["read".into()],
+        };
+        let params = create_params_with("sid", Path::new("/tmp"), true, &policy);
+        assert!(params.get("tools").is_none(), "{params}");
+    }
+
+    #[test]
+    fn session_create_advertises_echo_named_by_the_allowlist() {
+        let policy = crate::perm::Policy::AllowList {
+            patterns: vec!["rumi.echo".into()],
+        };
+        let params = create_params_with("sid", Path::new("/tmp"), true, &policy);
+        assert_eq!(params["tools"][0]["name"], "rumi.echo");
+    }
 
     #[test]
     fn tool_prompt_does_not_split_first_line() {
