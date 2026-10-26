@@ -4,6 +4,8 @@ A multi-client chat room. One machine runs the hub. Desktop clients can attach a
 
 The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (hub and TUI) uses that crate.
 
+Workbench features (HTTP ingress, multi-device, job archive, multi-backend, context, permissions, custom tools) are split by file ownership. The matrix and merge order are in [docs/workbench.md](docs/workbench.md). `--http-port` defaults to `0` (off); this tree only has module stubs.
+
 A frame is a 4-byte little-endian length prefix plus one JSON object tagged with `t` (`ClientMsg`, `ServerMsg`, `Hist`, `Phase`, `Scope`).
 
 ## Desktop

@@ -1,9 +1,12 @@
 mod archive;
 mod cli;
 mod copilot;
+mod http;
 mod hub;
 mod intent;
+mod jobs;
 mod ledger;
+mod perm;
 mod prompt;
 mod protocol;
 mod send;

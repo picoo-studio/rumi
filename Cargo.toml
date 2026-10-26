@@ -23,6 +23,7 @@ crossterm = "0.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+# HTTP 脚手架不新增依赖。feat/http-ingress 再引入 axum / tower（tokio 已在）。
 unicode-width = "0.2"
 
 [profile.release]
