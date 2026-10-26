@@ -4,7 +4,7 @@ import java.io.IOException
 import java.io.InputStream
 
 /** Same cap as `rumi_core::protocol::MAX_FRAME`. */
-const val MAX_FRAME = 1024 * 1024
+const val MAX_FRAME = 16 * 1024 * 1024
 
 /**
  * 4-byte little-endian length prefix, then one JSON object.

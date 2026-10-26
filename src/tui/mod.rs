@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
     MouseButton, MouseEventKind,
+    DisableBracketedPaste, EnableBracketedPaste,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -26,11 +27,14 @@ use tokio::sync::{mpsc, watch};
 
 use crate::cli::ensure_hub;
 use crate::copilot::{self, Ev, Opts};
-use crate::intent::{self, Act, Intent};
-use crate::protocol::{valid_name, ClientMsg, Hist, Phase, Scope, ServerMsg, RUMI, STOPPED};
+use crate::intent::{self, Act};
+use crate::protocol::{
+    valid_name, validate_images, ClientMsg, Hist, Image, Phase, Scope, ServerMsg, RUMI, STOPPED,
+};
 use crate::theme::{self, Palette};
 use crate::wire::{read_msg, skippable_frame, write_msg};
 
+mod clipboard;
 mod composer;
 mod frame;
 mod paint;
@@ -96,6 +100,7 @@ struct JobReq {
     asker: String,
     to: Option<String>,
     text: String,
+    images: Vec<Image>,
     transcript: Vec<crate::protocol::Line>,
     edit: bool,
     rumi: bool,
@@ -109,6 +114,7 @@ struct JobReq {
 
 enum Note {
     Key(Event),
+    Clipboard(Result<clipboard::Content, String>),
     Boot(
         Result<
             (
@@ -135,6 +141,7 @@ struct UiState {
     pub view: View,
     pub bubbles: Vec<Bubble>,
     pub input: String,
+    pub images: Vec<Image>,
     pub cursor: usize,
     pub scroll: usize,
     pub follow: bool,
@@ -202,6 +209,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         view: View::Room,
         bubbles: Vec::new(),
         input: String::new(),
+        images: Vec::new(),
         cursor: 0,
         scroll: 0,
         follow: true,
@@ -419,6 +427,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     }
                 }
             }
+            Note::Clipboard(content) => apply_paste(&mut ui, content),
             Note::Srv(msg) => {
                 if let ServerMsg::Job {
                     job_id,
@@ -426,6 +435,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     asker,
                     to,
                     text,
+                    images,
                     transcript,
                     edit,
                     rumi,
@@ -439,6 +449,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         asker,
                         to,
                         text,
+                        images,
                         transcript,
                         edit,
                         rumi,
@@ -692,6 +703,115 @@ struct InputHist {
     pos: Option<usize>,
 }
 
+fn is_paste_key(key: &KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && matches!(key.code, KeyCode::Char('v' | 'V'))
+        && key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+}
+
+fn input_note(
+    ev: Event,
+    read_clipboard: impl FnOnce() -> Result<clipboard::Content, String>,
+) -> Note {
+    let clipboard_paste = match &ev {
+        Event::Key(key) => is_paste_key(key),
+        Event::Paste(text) => text.is_empty(),
+        _ => false,
+    };
+    if clipboard_paste {
+        Note::Clipboard(read_clipboard())
+    } else {
+        Note::Key(ev)
+    }
+}
+
+fn paste_text(ui: &mut UiState, text: &str) {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let at = byte_at(&ui.input, ui.cursor);
+    ui.input.insert_str(at, &text);
+    ui.cursor += text.chars().count();
+    ui.comp_key.clear();
+}
+
+fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
+    match content {
+        Ok(clipboard::Content::Text(text)) => paste_text(ui, &text),
+        Ok(clipboard::Content::Image(image)) => {
+            ui.images.push(image);
+            if let Err(e) = validate_images(&ui.images) {
+                ui.images.pop();
+                ui.toast = e;
+            } else {
+                ui.toast = format!("已粘贴图片，共 {} 张，Enter 发送", ui.images.len());
+            }
+        }
+        Err(e) => ui.toast = e,
+    }
+}
+
+fn submit_images(
+    ui: &mut UiState,
+    history: &mut Vec<String>,
+    hist_pos: &mut Option<usize>,
+    net_tx: Option<&mpsc::Sender<ClientMsg>>,
+) -> bool {
+    let Some(tx) = net_tx.filter(|_| !ui.name.is_empty()) else {
+        ui.toast = "还没连上，图片未发送".into();
+        return false;
+    };
+    let raw = ui.input.trim();
+    if raw.starts_with('/') {
+        ui.toast = "图片不能随斜杠命令发送；清空文字后按 Backspace 可移除图片".into();
+        return false;
+    }
+    let mut text = if raw.is_empty() {
+        "请识别图片内容".to_string()
+    } else {
+        raw.to_string()
+    };
+    if find_mention(ui, &text)
+        .is_some_and(|hit| mention_body(&text, hit.start, hit.end).is_empty())
+    {
+        text.push_str(" 请识别图片内容");
+    }
+    let (to, runner) = match agent_route(ui, &text) {
+        Some(AgentRoute::Bad(e)) => {
+            ui.toast = e;
+            return false;
+        }
+        Some(AgentRoute::Mine(_)) => (None, None),
+        Some(AgentRoute::Peer(peer, _)) => (None, Some(peer)),
+        Some(AgentRoute::Rumi(_)) => (None, Some(RUMI.into())),
+        None => match &ui.view {
+            View::Room => (None, Some(RUMI.into())),
+            View::Dm(peer) => (Some(peer.clone()), None),
+        },
+    };
+    let msg = ClientMsg::Ask {
+        text: text.clone(),
+        to,
+        runner,
+        images: ui.images.clone(),
+    };
+    if let Err(e) = crate::wire::frame_of(&msg) {
+        ui.toast = format!("图片消息无法发送: {e}");
+        return false;
+    }
+    if let Err(e) = tx.try_send(msg) {
+        ui.toast = format!("图片消息未发送: {e}");
+        return false;
+    }
+    history.push(text);
+    *hist_pos = None;
+    ui.input.clear();
+    ui.images.clear();
+    ui.cursor = 0;
+    ui.comp_key.clear();
+    ui.comp_i = 0;
+    ui.toast = "图片消息已发送".into();
+    false
+}
+
 fn handle_key(
     ui: &mut UiState,
     ev: Event,
@@ -724,6 +844,11 @@ fn handle_key(
             false
         }
         Event::Resize(_, _) => false,
+        Event::Paste(text) => {
+            paste_text(ui, &text);
+            hist.pos = None;
+            false
+        }
         _ => false,
     }
 }
@@ -738,6 +863,9 @@ fn room_key(
 ) -> bool {
     match key.code {
         KeyCode::Enter => {
+            if !ui.images.is_empty() {
+                return submit_images(ui, history, hist_pos, net_tx);
+            }
             sync_comp(ui);
             if let Some(hit) = pending_completion(ui) {
                 let submit_now = !hit.replace.ends_with(' ') && hits(ui).len() == 1;
@@ -773,6 +901,10 @@ fn room_key(
             if n > 0 {
                 ui.comp_i = if ui.comp_i == 0 { n - 1 } else { ui.comp_i - 1 };
             }
+        }
+        KeyCode::Backspace if ui.input.is_empty() && !ui.images.is_empty() => {
+            ui.images.pop();
+            ui.toast = format!("待发送图片 {} 张", ui.images.len());
         }
         KeyCode::Backspace => del_before(&mut ui.input, &mut ui.cursor),
         KeyCode::Delete => del_at(&mut ui.input, &mut ui.cursor),
@@ -1773,6 +1905,30 @@ fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String> {
     if job.asker != name {
         return Err("不是你发起的，需要对方重试".into());
     }
+    if !job.images.is_empty() {
+        let (to, runner) = match job.scope {
+            Scope::Room => (
+                None,
+                if job.rumi {
+                    Some(RUMI.into())
+                } else if !job.voice.is_empty() {
+                    Some(job.voice.clone())
+                } else {
+                    None
+                },
+            ),
+            Scope::Dm => (
+                Some(job.to.clone().filter(|to| !to.is_empty()).ok_or("私信对象丢了")?),
+                None,
+            ),
+        };
+        return Ok(ClientMsg::Ask {
+            text: job.text.clone(),
+            to,
+            runner,
+            images: job.images.clone(),
+        });
+    }
     match job.scope {
         Scope::Room if job.rumi => Ok(ClientMsg::Say {
             text: job.text.clone(),
@@ -2343,6 +2499,7 @@ fn packed(
         bin,
         cwd,
         prompt,
+        images: Vec::new(),
         kind,
         rec,
     }
@@ -2351,13 +2508,14 @@ fn packed(
 async fn drive(
     net: &mpsc::Sender<ClientMsg>,
     job: &JobReq,
-    opts: Opts,
+    mut opts: Opts,
     cancel: watch::Receiver<bool>,
     stream: bool,
     side: bool,
     voice: &str,
     log: Option<Arc<Mutex<RunLog>>>,
 ) -> Result<String, String> {
+    opts.images = job.images.clone();
     let (ev_tx, mut ev_rx) = mpsc::channel(32);
     let net2 = net.clone();
     let meta = job.clone();
@@ -3424,7 +3582,7 @@ fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHandle<()> {
                             continue;
                         }
                     }
-                    if tx.send(Note::Key(ev)).is_err() {
+                    if tx.send(input_note(ev, clipboard::read)).is_err() {
                         break;
                     }
                 }
@@ -3453,6 +3611,7 @@ impl RawTerm {
             EnterAlternateScreen,
             Clear(ClearType::Purge),
             EnableMouseCapture,
+            EnableBracketedPaste,
             crossterm::cursor::Hide
         )?;
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
@@ -3471,6 +3630,7 @@ impl Drop for RawTerm {
         let _ = execute!(
             self.terminal.backend_mut(),
             DisableMouseCapture,
+            DisableBracketedPaste,
             LeaveAlternateScreen,
             crossterm::cursor::Show
         );
@@ -3487,6 +3647,220 @@ mod tests {
     use tokio::sync::mpsc;
     use unicode_width::UnicodeWidthStr;
 
+    fn image() -> Image {
+        Image {
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=".into(),
+            mime_type: "image/png".into(),
+        }
+    }
+
+    #[test]
+    fn image_only_paste_and_enter_sends_multiple_images_without_preview() {
+        let mut ui = sample();
+        for _ in 0..2 {
+            apply_paste(&mut ui, Ok(clipboard::Content::Image(image())));
+        }
+        assert!(ui.input.is_empty());
+        let backend = TestBackend::new(72, 18);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        assert!(text.contains("[图片 ×2]"), "{text}");
+        assert!(!text.contains(&image().data), "{text}");
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut history = Vec::new();
+        room_key(&mut ui, enter(), &mut history, &mut None, Some(&tx), &mut None);
+        assert!(matches!(rx.try_recv().unwrap(), ClientMsg::Ask { text, images, runner, to: None }
+            if text == "请识别图片内容" && images == vec![image(), image()] && runner.as_deref() == Some(RUMI)));
+        assert!(ui.images.is_empty());
+        assert!(ui.input.is_empty());
+        assert_eq!(history, vec!["请识别图片内容"]);
+    }
+
+    #[test]
+    fn image_routes_follow_mentions_and_dm_view() {
+        for (text, dm, expected_to, expected_runner) in [
+            ("说明这张图", false, None, Some(RUMI)),
+            ("@copilot 看图", false, None, None),
+            ("@bob 看图", false, None, Some("bob")),
+            ("@vision 看图", false, None, Some("vision")),
+            ("@rumi", false, None, Some(RUMI)),
+            ("看图", true, Some("bob"), None),
+        ] {
+            let mut ui = sample();
+            ui.agents.push("vision".into());
+            if dm {
+                ui.view = View::Dm("bob".into());
+            }
+            ui.input = text.into();
+            ui.cursor = ui.input.chars().count();
+            ui.images.push(image());
+            let (tx, mut rx) = mpsc::channel(4);
+            submit_images(&mut ui, &mut Vec::new(), &mut None, Some(&tx));
+            let ClientMsg::Ask { to, runner, images, text: sent } = rx.try_recv().unwrap() else {
+                panic!("expected image request");
+            };
+            assert_eq!(to.as_deref(), expected_to, "{text}");
+            assert_eq!(runner.as_deref(), expected_runner, "{text}");
+            assert_eq!(images, vec![image()]);
+            if text == "@rumi" {
+                assert_eq!(sent, "@rumi 请识别图片内容");
+            } else {
+                assert_eq!(sent, text);
+            }
+        }
+    }
+
+    #[test]
+    fn image_send_failures_preserve_draft() {
+        for failure in ["offline", "full", "closed", "route", "command"] {
+            let mut ui = sample();
+            ui.input = match failure {
+                "route" => "@nobody 看图",
+                "command" => "/room",
+                _ => "看图",
+            }.into();
+            ui.cursor = ui.input.chars().count();
+            ui.images.push(image());
+            let original = ui.input.clone();
+            let (tx, mut rx) = mpsc::channel(1);
+            if failure == "full" {
+                tx.try_send(ClientMsg::Rename { name: "test".into() }).unwrap();
+            } else if failure == "closed" {
+                rx.close();
+            }
+            submit_images(
+                &mut ui,
+                &mut Vec::new(),
+                &mut None,
+                (failure != "offline").then_some(&tx),
+            );
+            assert_eq!(ui.input, original, "{failure}");
+            assert_eq!(ui.images, vec![image()], "{failure}");
+            assert!(!ui.toast.is_empty(), "{failure}");
+        }
+    }
+
+    #[test]
+    fn image_paste_failure_preserves_existing_images_and_empty_backspace_removes_one() {
+        let mut ui = sample();
+        ui.images.push(image());
+        apply_paste(&mut ui, Err("无法读取剪贴板".into()));
+        assert_eq!(ui.images, vec![image()]);
+        assert_eq!(ui.toast, "无法读取剪贴板");
+        apply_paste(&mut ui, Ok(clipboard::Content::Image(Image {
+            data: "bad".into(), mime_type: "image/png".into(),
+        })));
+        assert_eq!(ui.images, vec![image()]);
+        press(&mut ui, KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(ui.images.is_empty());
+    }
+
+    #[test]
+    fn image_reissue_retains_attachments_and_route() {
+        for scope in [Scope::Room, Scope::Dm] {
+            let mut req = job("看图");
+            req.scope = scope;
+            req.rumi = scope == Scope::Room;
+            req.to = (scope == Scope::Dm).then(|| "bob".into());
+            req.images.push(image());
+            let msg = reissue_msg(&req, "ada").unwrap();
+            let ClientMsg::Ask { to, runner, images, text } = msg else {
+                panic!("expected image request");
+            };
+            assert_eq!(images, vec![image()]);
+            assert_eq!(text, "看图");
+            assert_eq!(to, req.to);
+            assert_eq!(runner.as_deref(), req.rumi.then_some(RUMI));
+        }
+    }
+
+    #[test]
+    fn empty_paste_reads_clipboard_image_and_enter_sends_it() {
+        let mut ui = sample();
+        let note = input_note(Event::Paste(String::new()), || {
+            Ok(clipboard::Content::Image(image()))
+        });
+        let Note::Clipboard(content) = note else {
+            panic!("empty paste must read the system clipboard");
+        };
+        apply_paste(&mut ui, content);
+        assert_eq!(ui.images, vec![image()]);
+        assert!(ui.input.is_empty());
+
+        let backend = TestBackend::new(72, 18);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        assert!(frame_text(&term).contains("[图片 ×1]"));
+
+        let (tx, mut rx) = mpsc::channel(4);
+        handle_key(
+            &mut ui,
+            Event::Key(enter()),
+            &mut InputHist::default(),
+            Some(&tx),
+            &mut None,
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::Ask { images, .. } if images == vec![image()]
+        ));
+        assert!(ui.images.is_empty());
+    }
+
+    #[test]
+    fn empty_paste_clipboard_error_is_visible_and_preserves_draft() {
+        let mut ui = sample();
+        ui.input = "看图".into();
+        ui.cursor = 2;
+        ui.images.push(image());
+        let Note::Clipboard(content) = input_note(Event::Paste(String::new()), || {
+            Err("无法读取剪贴板".into())
+        }) else {
+            panic!("empty paste must read the system clipboard");
+        };
+        apply_paste(&mut ui, content);
+        assert_eq!(ui.toast, "无法读取剪贴板");
+        assert_eq!(ui.input, "看图");
+        assert_eq!(ui.cursor, 2);
+        assert_eq!(ui.images, vec![image()]);
+    }
+
+    #[test]
+    fn nonempty_paste_keeps_event_text_without_reading_clipboard() {
+        for text in ["普通文字", "第一行\r\n第二行", " ", "\n"] {
+            let Note::Key(ev) = input_note(Event::Paste(text.into()), || {
+                panic!("text paste must not read potentially unrelated clipboard images");
+            }) else {
+                panic!("nonempty paste must remain a text event");
+            };
+            assert_eq!(ev, Event::Paste(text.into()));
+        }
+    }
+
+    #[test]
+    fn paste_shortcuts_and_multiline_text_do_not_submit_messages() {
+        assert!(is_paste_key(&KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)));
+        assert!(is_paste_key(&KeyEvent::new(KeyCode::Char('v'), KeyModifiers::SUPER)));
+        assert!(!is_paste_key(&KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE)));
+        let mut ui = sample();
+        ui.input = "前后".into();
+        ui.cursor = 1;
+        let (tx, mut rx) = mpsc::channel(4);
+        handle_key(
+            &mut ui,
+            Event::Paste("第一行\r\n第二行".into()),
+            &mut InputHist::default(),
+            Some(&tx),
+            &mut None,
+        );
+        assert_eq!(ui.input, "前第一行\n第二行后");
+        assert_eq!(ui.cursor, "前第一行\n第二行".chars().count());
+        assert!(rx.try_recv().is_err());
+        apply_paste(&mut ui, Ok(clipboard::Content::Text("文字".into())));
+        assert_eq!(ui.input, "前第一行\n第二行文字后");
+    }
+
     #[test]
     fn drop_keeps_the_io_reason() {
         let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "unexpected eof");
@@ -3502,6 +3876,7 @@ mod tests {
             asker: "ada".into(),
             to: None,
             text: text.into(),
+            images: Vec::new(),
             transcript: Vec::new(),
             edit: false,
             rumi: false,
@@ -3811,6 +4186,7 @@ mod tests {
                 },
             ],
             input: String::new(),
+            images: Vec::new(),
             cursor: 0,
             scroll: 0,
             follow: true,

@@ -19,7 +19,8 @@ use tokio::sync::{watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::protocol::{
-    nid, now_ms, valid_name, ClientMsg, Hist, Line, Phase, Scope, ServerMsg, RUMI, STOPPED,
+    nid, now_ms, valid_name, validate_images, ClientMsg, Hist, Image, Line, Phase, Scope, ServerMsg,
+    RUMI, STOPPED,
 };
 use crate::wire::{frame_of, read_msg, skippable_frame, write_frame};
 
@@ -27,6 +28,14 @@ const HISTORY: usize = 80;
 const PROG_KEEP: usize = 4;
 const OUT_SOFT: usize = 48;
 const WRITE_TRIES: u32 = 3;
+
+fn image_caption(text: &str, images: &[Image]) -> String {
+    if images.is_empty() {
+        text.to_string()
+    } else {
+        format!("{text}\n[图片 ×{}]", images.len())
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Life {
@@ -37,6 +46,7 @@ enum Life {
 struct AskFlags {
     edit: bool,
     rumi: bool,
+    images: Vec<Image>,
 }
 
 struct Job {
@@ -48,6 +58,7 @@ struct Job {
     host: String,
     to: Option<String>,
     text: String,
+    images: Vec<Image>,
     answer: String,
     status: String,
     life: Life,
@@ -547,7 +558,35 @@ impl Inner {
     }
 
     fn on_client(&mut self, name: &str, msg: ClientMsg) -> String {
+        let (msg, images) = match msg {
+            ClientMsg::Ask { text, to, runner, images } => {
+                let error = if images.is_empty() {
+                    Some("没有图片".to_string())
+                } else if to.is_some() && runner.is_some() {
+                    Some("私信图片不能指定其他执行者".to_string())
+                } else {
+                    validate_images(&images).err()
+                };
+                if let Some(message) = error {
+                    self.send_to(name, &ServerMsg::Err { message });
+                    return name.to_string();
+                }
+                let text = if text.trim().is_empty() {
+                    "请识别图片内容".to_string()
+                } else {
+                    text
+                };
+                let msg = if let Some(to) = to {
+                    ClientMsg::Dm { to, text, ask: true }
+                } else {
+                    ClientMsg::Say { text, ask: true, runner }
+                };
+                (msg, images)
+            }
+            msg => (msg, Vec::new()),
+        };
         match msg {
+            ClientMsg::Ask { .. } => unreachable!("image requests are normalized by on_client"),
             ClientMsg::Join { .. } => {}
             ClientMsg::Rename { name: next } => return self.rename(name, &next),
             ClientMsg::Grant { name: who, on } => return self.grant(name, &who, on),
@@ -577,12 +616,13 @@ impl Inner {
                 }
                 let ts = now_ms();
                 let id = nid();
+                let shown = image_caption(&text, &images);
                 let entry = Hist::Msg {
                     id: id.clone(),
                     scope: Scope::Room,
                     from: name.to_string(),
                     to: None,
-                    text: text.clone(),
+                    text: shown.clone(),
                     ts,
                 };
                 self.push_room(entry);
@@ -592,13 +632,13 @@ impl Inner {
                         scope: Scope::Room,
                         from: name.to_string(),
                         to: None,
-                        text: text.clone(),
+                        text: shown,
                         ts,
                     },
                     None,
                 );
                 if rumi_edit {
-                    self.start_rumi(name, text);
+                    self.start_rumi(name, text, images);
                 } else if ask {
                     self.assign(
                         &runner,
@@ -609,6 +649,7 @@ impl Inner {
                         AskFlags {
                             edit: false,
                             rumi: false,
+                            images,
                         },
                     );
                 }
@@ -645,12 +686,13 @@ impl Inner {
                 }
                 let ts = now_ms();
                 let id = nid();
+                let shown = image_caption(&text, &images);
                 let hist = Hist::Msg {
                     id: id.clone(),
                     scope: Scope::Dm,
                     from: name.to_string(),
                     to: Some(to.clone()),
-                    text: text.clone(),
+                    text: shown.clone(),
                     ts,
                 };
                 self.push_dm(name, &to, hist);
@@ -659,7 +701,7 @@ impl Inner {
                     scope: Scope::Dm,
                     from: name.to_string(),
                     to: Some(to.clone()),
-                    text: text.clone(),
+                    text: shown,
                     ts,
                 };
                 self.send_to(name, &msg);
@@ -674,6 +716,7 @@ impl Inner {
                         AskFlags {
                             edit: false,
                             rumi: false,
+                            images,
                         },
                     );
                 }
@@ -888,7 +931,7 @@ impl Inner {
         }
     }
 
-    fn start_rumi(&mut self, asker: &str, text: String) {
+    fn start_rumi(&mut self, asker: &str, text: String, images: Vec<Image>) {
         let Some(editor) = self.editor.clone() else {
             self.note("rumi 的工作空间不在线");
             return;
@@ -908,6 +951,7 @@ impl Inner {
             AskFlags {
                 edit: may_edit,
                 rumi: true,
+                images,
             },
         );
     }
@@ -1083,6 +1127,7 @@ impl Inner {
                 host,
                 to,
                 text,
+                images: flags.images,
                 answer: String::new(),
                 status: String::new(),
                 life: if launch_now {
@@ -1150,6 +1195,7 @@ impl Inner {
         let asker = job.asker.clone();
         let to = job.to.clone();
         let text = job.text.clone();
+        let images = job.images.clone();
         let edit = job.edit;
         let rumi = job.rumi;
         let transcript = self.transcript(scope, &asker, &runner);
@@ -1172,6 +1218,7 @@ impl Inner {
                 asker,
                 to,
                 text,
+                images,
                 transcript,
                 edit,
                 rumi,
@@ -1678,6 +1725,115 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rumi-hist-{}-{}", std::process::id(), nid()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn image() -> Image {
+        Image {
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=".into(),
+            mime_type: "image/png".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn room_images_reach_editor_but_only_caption_is_broadcast() {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut editor = Conn::edit(hub.addr, "mac").await;
+        until(&mut editor, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut asker = Conn::join(hub.addr, "alice").await;
+        until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        asker.send(&ClientMsg::Ask {
+            text: String::new(),
+            to: None,
+            runner: Some(RUMI.into()),
+            images: vec![image(), image()],
+        }).await;
+        let job = until(&mut editor, |m| matches!(m, ServerMsg::Job { .. })).await;
+        assert!(matches!(job, ServerMsg::Job { text, images, rumi: true, .. }
+            if text == "请识别图片内容" && images == vec![image(), image()]));
+        let msg = until(&mut asker, |m| matches!(m, ServerMsg::Msg { .. })).await;
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("[图片 ×2]"), "{json}");
+        assert!(!json.contains(&image().data), "{json}");
+        let mut late = Conn::join(hub.addr, "late").await;
+        let history = until(&mut late, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let json = serde_json::to_string(&history).unwrap();
+        assert!(json.contains("[图片 ×2]"), "{json}");
+        assert!(!json.contains(&image().data), "{json}");
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dm_images_survive_hub_queue() {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut runner = Conn::edit(hub.addr, "bob").await;
+        until(&mut runner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut asker = Conn::join(hub.addr, "alice").await;
+        until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        for text in ["one", "two"] {
+            asker.send(&ClientMsg::Ask {
+                text: text.into(),
+                to: Some("bob".into()),
+                runner: None,
+                images: vec![image()],
+            }).await;
+        }
+        let job = until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await;
+        let ServerMsg::Job { job_id, images, scope, .. } = job else { unreachable!() };
+        assert_eq!(images, vec![image()]);
+        assert_eq!(scope, Scope::Dm);
+        runner.send(&ClientMsg::Prog {
+            job_id,
+            scope,
+            asker: "alice".into(),
+            to: Some("bob".into()),
+            phase: Phase::Done,
+            text: "first answer".into(),
+        }).await;
+        let next = until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await;
+        assert!(matches!(next, ServerMsg::Job { text, images, scope: Scope::Dm, .. }
+            if text == "two" && images == vec![image()]));
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mounted_agent_receives_images_and_invalid_images_report_errors() {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut owner = Conn::edit(hub.addr, "mac").await;
+        until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        owner.send(&ClientMsg::Mount { name: "vision".into(), on: true }).await;
+        until(&mut owner, |m| matches!(m, ServerMsg::Presence { agents, .. } if agents.iter().any(|n| n == "vision"))).await;
+        let mut asker = Conn::join(hub.addr, "alice").await;
+        until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        asker.send(&ClientMsg::Ask {
+            text: "bad".into(),
+            to: None,
+            runner: Some("vision".into()),
+            images: vec![Image { data: "broken".into(), mime_type: "image/png".into() }],
+        }).await;
+        let err = until(&mut asker, |m| matches!(m, ServerMsg::Err { .. })).await;
+        assert!(matches!(err, ServerMsg::Err { message } if message.contains("Base64")));
+        asker.send(&ClientMsg::Ask {
+            text: "describe".into(),
+            to: None,
+            runner: Some("vision".into()),
+            images: vec![image()],
+        }).await;
+        let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
+        assert!(matches!(job, ServerMsg::Job { voice, images, .. }
+            if voice == "vision" && images == vec![image()]));
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]

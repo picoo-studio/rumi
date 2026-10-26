@@ -10,6 +10,17 @@ use super::{selected, UiState};
 const INPUT_MAX_ROWS: usize = 6;
 
 pub(super) fn lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
+    let mut rows = input_lines(ui, cols);
+    if !ui.images.is_empty() {
+        rows.push(Line::styled(
+            format!("[图片 ×{}] Enter 发送", ui.images.len()),
+            Style::default().fg(ui.palette.dim),
+        ));
+    }
+    rows
+}
+
+fn input_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
     let prompt_w = UnicodeWidthStr::width(PROMPT).max(1);
     let room = cols.saturating_sub(prompt_w).max(1);
     let cursor_style = Style::default().bg(ui.palette.accent).fg(ui.palette.ink);
