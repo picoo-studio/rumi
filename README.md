@@ -44,6 +44,26 @@ curl -sS -H 'Authorization: Bearer secret' \
 
 `POST /webhook` maps `text`, `message`, `content`, a JSON string, or plain text into the same dispatch. Omitted `from` is `Webhook`.
 
+## Jobs
+
+`rumi jobs` lists recent dispatches from the data directory (`~/.rumi`, or `--data` / `RUMI_DATA`). `rumi jobs ID` shows one job. `rumi log` is the same command.
+
+The hub appends a snapshot to `log/jobs` when a job is queued, starts, finishes, or is cleared. `log/chat` and `hist.json` are left as they are. `hist.json` only keeps the latest room and DM lines and does not store the task text on the job, so the index is the record you query. A finished job that predates the index still shows up when `hist.json` has its progress entry.
+
+```sh
+rumi jobs
+rumi jobs --limit 5
+rumi jobs 19a3c-1
+rumi jobs --data ~/.rumi
+```
+
+Each row is the id, from, runner, phase (`queued`, `inflight`, `done`, `error`, `cleared`), a short snippet of the task, and created/updated timestamps. The id may be a unique prefix. `rumi jobs ID` also prints the stored task and result.
+
+```
+id  来源  runner  阶段  时间  摘要
+19a3c-1  Grok Bot  mac  done  10-26 15:04  修一下登录
+```
+
 ### Paste images
 
 Copy an image or screenshot to the system clipboard, focus the TUI input, and press

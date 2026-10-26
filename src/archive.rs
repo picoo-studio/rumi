@@ -1,5 +1,6 @@
 //! 留档。追加写，不重写整文件，不走 JSON。
 //! 对话在 log/chat，一行一条。copilot 全文在 log/t/<id>。
+//! 派发在 log/jobs，一行一条快照。不改 log/chat，不改 hist.json。
 //! 上一轮：读 log/index 尾巴，再打开那一个文件。不扫目录。
 
 use std::fs::{File, OpenOptions};
@@ -175,6 +176,150 @@ fn read_turn(dir: &Path, id: &str) -> Option<String> {
     s.push_str(&format!("\n…截断，全文 {len} 字节…\n"));
     s.push_str(&String::from_utf8_lossy(&tail));
     Some(s)
+}
+
+/// 任务原文最多留这么多字。再长的结果仍在 log/t 和当时的 hist 里。
+pub(crate) const JOB_TEXT_CHARS: usize = 4000;
+
+/// 追加一条派发快照到 `log/jobs`。失败就丢这一行。不创建、不改写 `log/chat` 和 `hist.json`。
+pub(crate) fn append_job(
+    dir: &Path,
+    ts: u64,
+    id: &str,
+    from: &str,
+    runner: &str,
+    phase: &str,
+    task: &str,
+    result: &str,
+) {
+    if !safe_id(id) || phase.is_empty() {
+        return;
+    }
+    let root = dir.join("log");
+    if std::fs::create_dir_all(&root).is_err() {
+        return;
+    }
+    let task = clip_store(task, JOB_TEXT_CHARS);
+    let result = clip_store(result, JOB_TEXT_CHARS);
+    let mut line = String::new();
+    line.push_str(&ts.to_string());
+    line.push('\t');
+    escape_into(&mut line, id);
+    line.push('\t');
+    escape_into(&mut line, from);
+    line.push('\t');
+    escape_into(&mut line, runner);
+    line.push('\t');
+    escape_into(&mut line, phase);
+    line.push('\t');
+    escape_into(&mut line, &task);
+    line.push('\t');
+    escape_into(&mut line, &result);
+    line.push('\n');
+    let _g = jobs_mu().lock().unwrap();
+    let _ = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("jobs"))
+        .and_then(|mut f| f.write_all(line.as_bytes()).and_then(|_| f.flush()));
+}
+
+/// 读 `log/jobs`。缺文件或坏行跳过，不改别的文件。
+pub(crate) fn read_job_lines(dir: &Path) -> Vec<JobLine> {
+    let _g = jobs_mu().lock().unwrap();
+    let Ok(bytes) = std::fs::read(dir.join("log/jobs")) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(parse_job_line)
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JobLine {
+    pub ts: u64,
+    pub id: String,
+    pub from: String,
+    pub runner: String,
+    pub phase: String,
+    pub task: String,
+    pub result: String,
+}
+
+fn jobs_mu() -> &'static Mutex<()> {
+    static M: OnceLock<Mutex<()>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(()))
+}
+
+fn parse_job_line(raw: &str) -> Option<JobLine> {
+    if raw.is_empty() {
+        return None;
+    }
+    let fields = split_escaped(raw);
+    if fields.len() != 7 {
+        return None;
+    }
+    let ts = fields[0].parse().ok()?;
+    let id = fields[1].clone();
+    if id.is_empty() {
+        return None;
+    }
+    Some(JobLine {
+        ts,
+        id,
+        from: fields[2].clone(),
+        runner: fields[3].clone(),
+        phase: fields[4].clone(),
+        task: fields[5].clone(),
+        result: fields[6].clone(),
+    })
+}
+
+fn split_escaped(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => cur.push('\\'),
+                Some('t') => cur.push('\t'),
+                Some('n') => cur.push('\n'),
+                Some('r') => cur.push('\r'),
+                Some(c) => {
+                    cur.push('\\');
+                    cur.push(c);
+                }
+                None => cur.push('\\'),
+            }
+        } else if ch == '\t' {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn clip_store(s: &str, n: usize) -> String {
+    let mut out = String::new();
+    let mut truncated = false;
+    for ch in s.chars() {
+        if ch != '\n' && ch != '\t' && ch.is_control() {
+            continue;
+        }
+        if out.chars().count() >= n {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
 }
 
 fn append_chat(dir: &Path, ts: u64, scope: &str, from: &str, text: &str) {
@@ -384,5 +529,52 @@ mod tests {
         assert!(!chat.contains("先看输入框"), "{chat}");
         assert!(chat.lines().count() == 1, "{chat}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_line_roundtrip_leaves_chat_and_hist_alone() {
+        let dir = scratch();
+        std::fs::create_dir_all(dir.join("log")).unwrap();
+        std::fs::write(dir.join("log/chat"), "keep\n").unwrap();
+        std::fs::write(dir.join("hist.json"), b"{}\n").unwrap();
+        append_job(
+            &dir,
+            10,
+            "aa-1",
+            "Grok Bot",
+            "mac",
+            "inflight",
+            "修一下\n登录\t加急",
+            "",
+        );
+        append_job(
+            &dir,
+            20,
+            "aa-1",
+            "Grok Bot",
+            "mac",
+            "done",
+            "修一下\n登录\t加急",
+            "改好了\\",
+        );
+        append_job(&dir, 30, "../x", "ada", "mac", "done", "no", "");
+        append_job(&dir, 40, "bb-2", "ada", "mac", "", "no phase", "");
+        let lines = read_job_lines(&dir);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0].phase, "inflight");
+        assert_eq!(lines[0].task, "修一下\n登录\t加急");
+        assert_eq!(lines[1].ts, 20);
+        assert_eq!(lines[1].result, "改好了\\");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("log/chat")).unwrap(),
+            "keep\n"
+        );
+        assert_eq!(std::fs::read(dir.join("hist.json")).unwrap(), b"{}\n");
+        let fresh = scratch();
+        append_job(&fresh, 1, "cc-3", "ada", "mac", "queued", "只这一条", "");
+        assert!(!fresh.join("log/chat").exists());
+        assert!(!fresh.join("hist.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&fresh);
     }
 }
