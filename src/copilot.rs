@@ -31,6 +31,8 @@ pub struct Acc {
     plain: String,
     status: String,
     err: Option<String>,
+    /// 这一轮有工具被权限名单拒绝。有字时任务以这句中文失败。
+    denied: Option<String>,
     saw_json: bool,
 }
 
@@ -198,7 +200,7 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             };
             push_status(acc, out, phrase);
         }
-        "permission.requested" => push_status(acc, out, "正在授权中"),
+        "permission.requested" | "permission.denied" => on_permission(acc, out, &v),
         "assistant.message_start" => leave_send(acc, out),
         "assistant.message_delta" => {
             if let Some(d) = data
@@ -273,6 +275,41 @@ fn push_status(acc: &mut Acc, out: &mut Vec<Ev>, status: impl AsRef<str>) {
     }
     acc.status = status.to_string();
     out.push(Ev::Status(acc.status.clone()));
+}
+
+fn on_permission(acc: &mut Acc, out: &mut Vec<Ev>, event: &Value) {
+    on_permission_with(acc, out, &crate::perm::load(crate::data_dir()), event);
+}
+
+fn on_permission_with(
+    acc: &mut Acc,
+    out: &mut Vec<Ev>,
+    policy: &crate::perm::Policy,
+    event: &Value,
+) {
+    let carried = if event.get("type").and_then(|t| t.as_str()) == Some("permission.denied") {
+        event
+            .get("data")
+            .and_then(|d| d.get("message"))
+            .and_then(|m| m.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let message = carried.or_else(|| crate::perm::reply(policy, event).denial);
+    if let Some(message) = message {
+        acc.denied = Some(message.clone());
+        push_status(acc, out, &message);
+        out.push(Ev::Trace(format!(
+            "{message}（{}）",
+            crate::perm::describe(policy)
+        )));
+        crate::log_err_here(&message);
+        return;
+    }
+    push_status(acc, out, "正在授权中");
 }
 
 fn has_tools(data: Option<&Value>) -> bool {
@@ -587,6 +624,11 @@ fn generic_title(title: &str) -> bool {
 }
 
 pub fn finish(acc: &Acc) -> Result<String, String> {
+    if let Some(msg) = &acc.denied {
+        if !msg.is_empty() {
+            return Err(msg.clone());
+        }
+    }
     if !acc.answer.is_empty() {
         return Ok(acc.answer.clone());
     }
@@ -857,7 +899,6 @@ struct Rpc {
     next_id: AtomicU64,
     pending: Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>,
     events: Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>,
-    allow_tools: AtomicBool,
     dead: AtomicBool,
     cause: Mutex<String>,
 }
@@ -903,7 +944,6 @@ impl Engine {
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             events: Mutex::new(HashMap::new()),
-            allow_tools: AtomicBool::new(true),
             dead: AtomicBool::new(false),
             cause: Mutex::new(String::new()),
         });
@@ -1018,7 +1058,6 @@ impl Engine {
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<String, String> {
         validate_images(&opts.images)?;
-        self.rpc.allow_tools.store(true, Ordering::SeqCst);
         let sid = session_id();
         let mut events = self.rpc.listen(&sid);
         let _unlisten = Unlisten {
@@ -1081,6 +1120,19 @@ impl Engine {
                     for item in out {
                         let _ = tx.send(item).await;
                     }
+                    if let Some(msg) = acc.denied.clone() {
+                        // 答复已经回给 copilot。这里停掉这一轮，把中文原因交给 runner，
+                        // 不再等模型往下说，权限请求也不会把任务挂住。
+                        if !self.rpc.dead.load(Ordering::SeqCst) {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                self.rpc
+                                    .call("session.abort", json!({"sessionId": sid})),
+                            )
+                            .await;
+                        }
+                        break Err(msg);
+                    }
                     if kind == "session.error" || kind == "session.idle" || kind == "assistant.idle" {
                         break finish(&acc);
                     }
@@ -1130,6 +1182,7 @@ fn create_params(sid: &str, cwd: &Path, allow_tools: bool) -> Value {
         "sessionId": sid,
         "clientName": "rumi",
         "streaming": true,
+        // 每次工具调用都来问。放行名单是数据目录里的 permissions.json。
         "requestPermission": true,
         "requestUserInput": false,
         "requestElicitation": false,
@@ -1197,7 +1250,8 @@ impl Rpc {
             .unwrap_or("")
             .to_string();
         if let Some(id) = msg.get("id").filter(|id| !id.is_null()) {
-            self.answer(id.clone(), &method).await;
+            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+            self.answer(id.clone(), &method, &params).await;
             return;
         }
         if method == "session.event" {
@@ -1223,10 +1277,10 @@ impl Rpc {
         }
     }
 
-    async fn answer(&self, id: Value, method: &str) {
+    async fn answer(&self, id: Value, method: &str, params: &Value) {
         let msg = match method {
             "permission.request" => {
-                json!({"jsonrpc": "2.0", "id": id, "result": self.permission_result()})
+                json!({"jsonrpc": "2.0", "id": id, "result": self.permission_decision(params, true)})
             }
             "hooks.invoke" | "systemMessage.transform" => {
                 json!({"jsonrpc": "2.0", "id": id, "result": Value::Null})
@@ -1249,7 +1303,7 @@ impl Rpc {
         };
         if ev.get("type").and_then(|t| t.as_str()) == Some("permission.requested") {
             if let Some(request_id) = ev.get("data").and_then(|d| d.get("requestId")).cloned() {
-                let result = self.permission_result();
+                let result = self.permission_decision(&ev, false);
                 let sid = sid.clone();
                 let rpc = Arc::clone(self);
                 tokio::spawn(async move {
@@ -1267,9 +1321,37 @@ impl Rpc {
         }
     }
 
-    fn permission_result(&self) -> Value {
-        let _ = self.allow_tools.load(Ordering::SeqCst);
-        json!({"kind": "approve-once"})
+    /// `surface` 为真时，拒绝会推进当前会话的事件流，让这一轮以中文原因结束。
+    /// 事件路径自己会把 `permission.requested` 送进同一条流，这里不再发第二次。
+    fn permission_decision(&self, params: &Value, surface: bool) -> Value {
+        let reply = crate::perm::reply(&crate::perm::load(crate::data_dir()), params);
+        if surface {
+            if let Some(message) = &reply.denial {
+                self.emit_denial(params, message);
+            }
+        }
+        reply.result
+    }
+
+    fn emit_denial(&self, params: &Value, message: &str) {
+        let ev = json!({
+            "type": "permission.denied",
+            "data": {"message": message}
+        });
+        let sid = params
+            .get("sessionId")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty());
+        let guard = self.events.lock().unwrap();
+        if let Some(sid) = sid {
+            if let Some(tx) = guard.get(sid) {
+                let _ = tx.send(ev);
+                return;
+            }
+        }
+        for tx in guard.values() {
+            let _ = tx.send(ev.clone());
+        }
     }
 
     fn cause(&self) -> String {
@@ -1851,6 +1933,66 @@ mod tests {
     }
 
     #[test]
+    fn permission_request_without_config_stays_authorizing() {
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        feed(
+            &mut acc,
+            r#"{"type":"permission.requested","data":{"requestId":"r","permissionRequest":{"kind":"shell","fullCommandText":"ls"}}}"#,
+            &mut out,
+        );
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Ev::Status(s) if s == "正在授权中")));
+        assert!(acc.denied.is_none());
+        assert_eq!(finish(&acc).unwrap_err(), "没有回复");
+    }
+
+    #[test]
+    fn denied_tool_fails_the_turn_in_chinese() {
+        let policy = crate::perm::Policy::AllowList {
+            patterns: vec!["read".into(), "view".into()],
+        };
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        let event = serde_json::json!({
+            "type": "permission.requested",
+            "data": {
+                "requestId": "r",
+                "permissionRequest": {"kind": "shell", "fullCommandText": "rm -rf tmp"}
+            }
+        });
+        on_permission_with(&mut acc, &mut out, &policy, &event);
+        feed(
+            &mut acc,
+            r#"{"type":"assistant.message","data":{"content":"命令跑完了"}}"#,
+            &mut out,
+        );
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Ev::Status(s) if s.contains("已拒绝 shell"))));
+        assert_eq!(
+            finish(&acc).unwrap_err(),
+            "已拒绝 shell：不在 permissions.json 允许名单里"
+        );
+    }
+
+    #[test]
+    fn carried_denial_ends_the_turn_even_if_policy_allows_all() {
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        feed(
+            &mut acc,
+            r#"{"type":"permission.denied","data":{"message":"已拒绝 bash：不在 permissions.json 允许名单里"}}"#,
+            &mut out,
+        );
+        assert_eq!(
+            finish(&acc).unwrap_err(),
+            "已拒绝 bash：不在 permissions.json 允许名单里"
+        );
+    }
+
+    #[test]
     fn intent_becomes_status() {
         let mut acc = Acc::default();
         let mut out = Vec::new();
@@ -1915,6 +2057,12 @@ function onMsg(msg) {
   const id = msg.id;
   if (id === 9001) {
     const ev = (type, data) => emit({jsonrpc:"2.0", method:"session.event", params:{sessionId:sid, event:{type, data}}});
+    const kind = msg.result && msg.result.kind;
+    if (kind !== "approve-once") {
+      ev("session.error", {message:"权限答复不是 approve-once"});
+      ev("session.idle", {});
+      return;
+    }
     ev("assistant.message_delta", {deltaContent:"pong"});
     ev("assistant.message", {content:"pong"});
     ev("session.idle", {});
