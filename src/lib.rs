@@ -56,7 +56,7 @@ pub(crate) fn log_err_here(text: &str) {
     }
 }
 
-fn short_path(path: &Path) -> String {
+pub(crate) fn short_path(path: &Path) -> String {
     if let Some(home) = std::env::var_os("HOME") {
         if let Ok(rest) = path.strip_prefix(home) {
             return format!("~/{}", rest.display());

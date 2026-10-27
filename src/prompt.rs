@@ -61,6 +61,21 @@ pub(crate) const RECENT_CHARS: usize = 180;
 /// 用户点名要日志时，上一轮摘录的字数上限，含中间的省略号。
 pub(crate) const PRIOR_BODY_CHARS: usize = 1_600;
 
+/// 角色文件正文上限，含省略号。超出只留开头。
+pub(crate) const ROLE_CHARS: usize = 8_000;
+
+/// 把角色正文接到整段提示前面。空正文不改模型看到的提示。
+/// 第二段是给留档的版本，只写路径标签，不含正文。
+pub(crate) fn with_role(prompt: &str, body: &str, path_label: &str) -> (String, String) {
+    let logged = format!("角色: {path_label}\n{prompt}");
+    let body = body.trim();
+    if body.is_empty() {
+        return (prompt.to_string(), logged);
+    }
+    let body = clip_head(body, ROLE_CHARS);
+    (format!("角色:\n{body}\n{prompt}"), logged)
+}
+
 /// 身份 + 可选频道 + 房间最近 + 额外块（账本）+ 当前消息。
 /// `recent` 按时间从旧到新，超长只留最后 [`RECENT_LINES`] 条。
 pub(crate) fn assemble(
@@ -266,6 +281,24 @@ mod tests {
         let extra_at = empty.find("账本没有命中。").expect(&empty);
         let ask_at = empty.find("当前消息（来自 bea）:").expect(&empty);
         assert!(extra_at < ask_at, "{empty}");
+    }
+
+    #[test]
+    fn role_is_prepended_and_the_log_form_omits_the_body() {
+        let secret = "SECRET_ROLE_BODY 你是餐厅助手。只在这间仓库里干活。";
+        let prompt = assemble(ROOM_TOOLS, CHAN_ROOM, &[], "", "ada", "看一下菜单");
+        let (model, logged) = with_role(&prompt, secret, "~/.rumi/agents/max-restaurant.md");
+        assert!(model.starts_with("角色:\n"), "{model}");
+        assert!(model.contains(secret), "{model}");
+        assert!(model.find("角色:").unwrap() < model.find("身份:").unwrap(), "{model}");
+        assert!(logged.starts_with("角色: ~/.rumi/agents/max-restaurant.md\n"), "{logged}");
+        assert!(logged.contains("身份:"), "{logged}");
+        assert!(!logged.contains("SECRET_ROLE_BODY"), "{logged}");
+        assert!(!logged.contains("餐厅助手"), "{logged}");
+        let (same, logged_empty) = with_role(&prompt, "  \n", "~/role.md");
+        assert_eq!(same, prompt);
+        assert!(logged_empty.starts_with("角色: ~/role.md\n"));
+        assert!(!logged_empty.contains("SECRET_ROLE_BODY"));
     }
 
     #[test]

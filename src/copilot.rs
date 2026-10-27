@@ -41,6 +41,9 @@ pub struct Opts {
     pub cwd: PathBuf,
     pub prompt: String,
     pub images: Vec<Image>,
+    /// Turn log stand-in for `prompt`. Set when the prompt carries a role file
+    /// so the archive keeps the path and not the file body.
+    pub prompt_log: Option<String>,
     pub kind: &'static str,
     pub rec: Option<std::sync::Arc<crate::archive::Rec>>,
 }
@@ -670,7 +673,7 @@ pub async fn run_side(
         return Err(STOPPED.into());
     }
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
-    let engine = engine_for_key(&side_key(&opts.bin), &opts.bin, true).await?;
+    let engine = engine_for_key(&side_key(&opts.bin), &opts.bin, true, None).await?;
     let _slot = engine.ask.lock().await;
     engine.turn(&opts, &tx, &mut cancel).await
 }
@@ -690,13 +693,19 @@ pub async fn run_voice(
         return Err(STOPPED.into());
     }
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
-    let engine = engine_for_key(&voice_key(voice, &opts.bin), &opts.bin, true).await?;
+    let engine = engine_for_key(
+        &voice_key(voice, &opts.bin, &opts.cwd),
+        &opts.bin,
+        true,
+        Some(&opts.cwd),
+    )
+    .await?;
     let _slot = engine.ask.lock().await;
     engine.turn(&opts, &tx, &mut cancel).await
 }
 
-pub async fn warm_voice(voice: &str, bin: PathBuf) -> Result<(), String> {
-    engine_for_key(&voice_key(voice, &bin), &bin, true)
+pub async fn warm_voice(voice: &str, bin: PathBuf, cwd: &Path) -> Result<(), String> {
+    engine_for_key(&voice_key(voice, &bin, cwd), &bin, true, Some(cwd))
         .await
         .map(|_| ())
 }
@@ -717,8 +726,8 @@ pub fn drop_voice(voice: &str) {
     }
 }
 
-fn voice_key(voice: &str, bin: &Path) -> String {
-    format!("voice\0{voice}\0{}", bin.display())
+fn voice_key(voice: &str, bin: &Path, cwd: &Path) -> String {
+    format!("voice\0{voice}\0{}\0{}", bin.display(), cwd.display())
 }
 
 fn pool() -> &'static Mutex<HashMap<String, Arc<Engine>>> {
@@ -833,10 +842,15 @@ pub fn voice_ready(name: &str) -> bool {
 }
 
 async fn engine_for(bin: &Path, full: bool) -> Result<Arc<Engine>, String> {
-    engine_for_key(&bin_key(bin, full), bin, full).await
+    engine_for_key(&bin_key(bin, full), bin, full, None).await
 }
 
-async fn engine_for_key(key: &str, bin: &Path, full: bool) -> Result<Arc<Engine>, String> {
+async fn engine_for_key(
+    key: &str,
+    bin: &Path,
+    full: bool,
+    cwd: Option<&Path>,
+) -> Result<Arc<Engine>, String> {
     let voice = voice_name(key);
     let epoch = next_epoch();
     let gate = key_lock(key);
@@ -848,7 +862,7 @@ async fn engine_for_key(key: &str, bin: &Path, full: bool) -> Result<Arc<Engine>
         pool().lock().unwrap().remove(key);
         existing.kill();
     }
-    let engine = match Engine::spawn(bin, full, voice.clone(), epoch).await {
+    let engine = match Engine::spawn(bin, full, voice.clone(), epoch, cwd).await {
         Ok(engine) => engine,
         Err(err) => {
             if let Some(name) = &voice {
@@ -920,6 +934,7 @@ impl Engine {
         full: bool,
         voice: Option<String>,
         epoch: u64,
+        cwd: Option<&Path>,
     ) -> Result<Arc<Engine>, String> {
         let mut cmd = Command::new(bin);
         cmd.args(server_args(full))
@@ -927,6 +942,9 @@ impl Engine {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
         #[cfg(unix)]
         {
             cmd.process_group(0);
@@ -1077,7 +1095,8 @@ impl Engine {
         }
         let _ = tx.send(Ev::Status("正在发送中".into())).await;
         if let Some(rec) = &opts.rec {
-            rec.section(&format!("prompt {}", opts.kind), &opts.prompt);
+            let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
+            rec.section(&format!("prompt {}", opts.kind), shown);
         }
         if let Err(e) = self
             .rpc
@@ -1519,6 +1538,12 @@ pub fn session_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_create_uses_the_working_directory() {
+        let params = create_params("sid", Path::new("/tmp/max-restaurant"), true);
+        assert_eq!(params["workingDirectory"], "/tmp/max-restaurant");
+    }
 
     #[test]
     fn session_create_advertises_rumi_echo() {
@@ -2192,6 +2217,7 @@ process.stdin.on("end", () => process.exit(0));
             } else {
                 Vec::new()
             },
+            prompt_log: None,
             kind: "test",
             rec: None,
         };
@@ -2321,8 +2347,8 @@ process.stdin.on("end", () => process.exit(0));
         let name_b = format!("par-b-{}", session_id());
         let _stop_a = VoiceStop(name_a.clone());
         let _stop_b = VoiceStop(name_b.clone());
-        let left = warm_voice(&name_a, bin_a);
-        let right = warm_voice(&name_b, bin_b);
+        let left = warm_voice(&name_a, bin_a, &dir);
+        let right = warm_voice(&name_b, bin_b, &dir);
         let joined = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(left, right)
         })
@@ -2343,7 +2369,9 @@ process.stdin.on("end", () => process.exit(0));
                setTimeout(() => process.exit(0), 50);"#,
         ));
         let mut pulses = subscribe_voices();
-        warm_voice(&name, bin).await.expect("warm");
+        warm_voice(&name, bin, std::env::temp_dir().as_path())
+            .await
+            .expect("warm");
         assert!(voice_ready(&name));
         let down = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -2357,5 +2385,26 @@ process.stdin.on("end", () => process.exit(0));
         .await;
         assert!(down.is_ok(), "进程退出后应标成未就绪");
         assert!(!voice_ready(&name));
+    }
+
+    #[tokio::test]
+    async fn voice_process_starts_in_its_directory() {
+        let root = std::env::temp_dir().join(format!("rumi-voice-cwd-{}", session_id()));
+        let work = root.join("max-restaurant");
+        std::fs::create_dir_all(&work).unwrap();
+        let flag = root.join("cwd.txt");
+        let after = format!(
+            "fs.writeFileSync({:?}, process.cwd());\nemit({{jsonrpc:\"2.0\", id: msg.id, result:{{message:\"pong: rumi\", protocolVersion:3}}}});",
+            &flag
+        );
+        let bin = write_mock(&ping_script(&after));
+        let name = format!("cwd-{}", session_id());
+        let _stop = VoiceStop(name.clone());
+        warm_voice(&name, bin, &work).await.expect("warm");
+        let written = std::fs::read_to_string(&flag).expect("cwd file");
+        let got = std::fs::canonicalize(written.trim()).unwrap();
+        let want = std::fs::canonicalize(&work).unwrap();
+        assert_eq!(got, want, "进程应在挂载目录里启动");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
