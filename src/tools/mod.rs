@@ -14,7 +14,8 @@ use serde_json::{json, Value};
 
 use crate::perm::PermissionPolicy;
 
-/// 一个本地工具。`name` 用 `rumi.` 前缀，避免和 Copilot 内置工具撞名。
+/// 一个本地工具。`name` 用 `rumi_` 前缀，避免和 Copilot 内置工具撞名。
+/// CLI 只接受 `^[a-zA-Z0-9_-]+$`；点号会让整次 `session.create` 失败。
 pub trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
@@ -48,11 +49,11 @@ impl Registry {
             .map(Box::as_ref)
     }
 
-    /// 当前策略放行的工具，形状与 `session.create` 的 `tools` 项一致。
+    /// 当前策略放行、且名字能过 CLI 校验的工具。形状与 `session.create` 的 `tools` 项一致。
     pub fn definitions(&self, policy: &dyn PermissionPolicy) -> Vec<Value> {
         self.tools
             .iter()
-            .filter(|tool| policy.allow(tool.name()))
+            .filter(|tool| cli_name_ok(tool.name()) && policy.allow(tool.name()))
             .map(|tool| {
                 json!({
                     "name": tool.name(),
@@ -120,6 +121,14 @@ impl ToolReply {
         }
         result
     }
+}
+
+/// Copilot CLI: `/^[a-zA-Z0-9_-]+$/`. Anything else fails the whole `session.create`.
+fn cli_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// 按策略执行一个已注册工具。未知工具和拒绝都不调用 `call`。
@@ -213,7 +222,7 @@ mod tests {
         let reply = invoke(
             &builtin(),
             &default_policy(),
-            "rumi.echo",
+            "rumi_echo",
             &json!({"text": "ping"}),
         );
         assert_eq!(reply.result_type, "success");
@@ -223,14 +232,14 @@ mod tests {
 
     #[test]
     fn echo_requires_text() {
-        let reply = invoke(&builtin(), &default_policy(), "rumi.echo", &json!({}));
+        let reply = invoke(&builtin(), &default_policy(), "rumi_echo", &json!({}));
         assert_eq!(reply.result_type, "failure");
         assert!(reply.text.contains("text"));
     }
 
     #[test]
     fn unknown_tool_is_a_failure() {
-        let reply = invoke(&Registry::new(), &default_policy(), "rumi.echo", &json!({}));
+        let reply = invoke(&Registry::new(), &default_policy(), "rumi_echo", &json!({}));
         assert_eq!(reply.result_type, "failure");
         assert!(reply.text.contains("未知工具"));
     }
@@ -238,8 +247,8 @@ mod tests {
     #[test]
     fn deny_policy_blocks_before_call() {
         let mut reg = Registry::new();
-        assert!(reg.register(Named("rumi.echo")));
-        let reply = invoke(&reg, &Deny, "rumi.echo", &json!({"text": "x"}));
+        assert!(reg.register(Named("rumi_echo")));
+        let reply = invoke(&reg, &Deny, "rumi_echo", &json!({"text": "x"}));
         assert_eq!(reply.result_type, "failure");
         assert!(reply.text.contains("未获授权"));
         assert_ne!(reply.text, "ran");
@@ -249,9 +258,9 @@ mod tests {
     #[test]
     fn duplicate_name_keeps_the_first() {
         let mut reg = Registry::new();
-        assert!(reg.register(Named("rumi.echo")));
+        assert!(reg.register(Named("rumi_echo")));
         assert!(!reg.register(super::echo::Echo));
-        let reply = invoke(&reg, &default_policy(), "rumi.echo", &json!({}));
+        let reply = invoke(&reg, &default_policy(), "rumi_echo", &json!({}));
         assert_eq!(reply.text, "ran");
     }
 
@@ -262,11 +271,23 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|tool| tool["name"] == "rumi.echo")
+            .find(|tool| tool["name"] == "rumi_echo")
             .unwrap();
-        assert!(echo["description"].as_str().unwrap().contains("rumi.echo"));
+        assert!(echo["description"].as_str().unwrap().contains("rumi_echo"));
         assert_eq!(echo["parameters"]["properties"]["text"]["type"], "string");
         assert!(echo.get("handler").is_none());
+        for tool in tools.as_array().unwrap() {
+            assert!(cli_name_ok(tool["name"].as_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn dotted_name_is_not_advertised() {
+        let mut reg = Registry::new();
+        assert!(reg.register(Named("rumi.echo")));
+        assert!(reg.definitions(&default_policy()).is_empty());
+        let reply = invoke(&reg, &default_policy(), "rumi.echo", &json!({"text": "x"}));
+        assert_eq!(reply.text, "ran");
     }
 
     #[test]
@@ -278,17 +299,17 @@ mod tests {
         let reply = invoke(
             &builtin(),
             &shell_only,
-            "rumi.echo",
+            "rumi_echo",
             &json!({"text": "x"}),
         );
         assert_eq!(reply.result_type, "failure");
         assert!(reply.text.contains("未获授权"));
 
         let named = crate::perm::Policy::AllowList {
-            patterns: vec!["rumi.*".into()],
+            patterns: vec!["rumi_*".into()],
         };
-        assert_eq!(advertised_for(&named)[0]["name"], "rumi.echo");
-        let reply = invoke(&builtin(), &named, "rumi.echo", &json!({"text": "ok"}));
+        assert_eq!(advertised_for(&named)[0]["name"], "rumi_echo");
+        let reply = invoke(&builtin(), &named, "rumi_echo", &json!({"text": "ok"}));
         assert_eq!(reply.text, "ok");
     }
 
@@ -311,7 +332,7 @@ mod tests {
             "data": {
                 "requestId": "req-1",
                 "toolCallId": "call-1",
-                "toolName": "rumi.echo",
+                "toolName": "rumi_echo",
                 "arguments": {"text": "pong"}
             }
         });
@@ -327,7 +348,7 @@ mod tests {
         assert!(handle_event(&json!({"type": "assistant.message"})).is_none());
         assert!(handle_event(&json!({
             "type": "external_tool.requested",
-            "data": {"toolName": "rumi.echo"}
+            "data": {"toolName": "rumi_echo"}
         }))
         .is_none());
     }
@@ -337,7 +358,7 @@ mod tests {
         let result = tool_call_result(&json!({
             "sessionId": "s",
             "toolCallId": "c",
-            "toolName": "rumi.echo",
+            "toolName": "rumi_echo",
             "arguments": {"text": "v2"}
         }));
         assert_eq!(result["result"]["textResultForLlm"], "v2");
@@ -346,7 +367,7 @@ mod tests {
 
     #[test]
     fn tool_call_v2_unknown_is_still_a_result() {
-        let result = tool_call_result(&json!({"toolName": "rumi.missing"}));
+        let result = tool_call_result(&json!({"toolName": "rumi_missing"}));
         assert_eq!(result["result"]["resultType"], "failure");
         assert!(result["result"]["error"]
             .as_str()

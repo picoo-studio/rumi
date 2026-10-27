@@ -1529,7 +1529,7 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert!(names.contains(&"rumi.echo"), "{names:?}");
+        assert!(names.contains(&"rumi_echo"), "{names:?}");
     }
 
     #[test]
@@ -1544,10 +1544,10 @@ mod tests {
     #[test]
     fn session_create_advertises_echo_named_by_the_allowlist() {
         let policy = crate::perm::Policy::AllowList {
-            patterns: vec!["rumi.echo".into()],
+            patterns: vec!["rumi_echo".into()],
         };
         let params = create_params_with("sid", Path::new("/tmp"), true, &policy);
-        assert_eq!(params["tools"][0]["name"], "rumi.echo");
+        assert_eq!(params["tools"][0]["name"], "rumi_echo");
     }
 
     #[test]

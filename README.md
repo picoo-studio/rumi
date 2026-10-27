@@ -28,18 +28,18 @@ A frame is a 4-byte little-endian length prefix plus one JSON object tagged with
 
 Local tools are registered in `src/tools/` and advertised on `session.create` (`tools`). The Copilot CLI stays unchanged. When it asks the client to run a tool (`external_tool.requested`, or the older `tool.call`), rumi runs the registered handler and answers with `session.tools.handlePendingToolCall` (v2: the `tool.call` result).
 
-`rumi.echo` is the demo. It takes a string argument `text` and returns that string. GitHub, Teambition, and DingTalk bridges register on this same hook later; they are not in this tree.
+`rumi_echo` is the demo. It takes a string argument `text` and returns that string. GitHub, Teambition, and DingTalk bridges register on this same hook later; they are not in this tree.
 
-Every call goes through `PermissionPolicy` (`src/perm.rs`): the data directory's `permissions.json`, the same allowlist as Copilot tool approvals. No file means allow-all. A name or wildcard in `allow` (for example `rumi.echo` or `rumi.*`) is what puts that tool on `session.create`.
+Every call goes through `PermissionPolicy` (`src/perm.rs`): the data directory's `permissions.json`, the same allowlist as Copilot tool approvals. No file means allow-all. A name or wildcard in `allow` (for example `rumi_echo` or `rumi_*`) is what puts that tool on `session.create`.
 
 ### Add a tool
 
 1. Add `src/tools/<name>.rs` with a type that implements `Tool`: `name`, `description`, a JSON Schema `parameters`, and `call`.
 2. In `src/tools/mod.rs`, add `mod <name>;` and `reg.register(...);` inside `builtin()`.
-3. Name it `rumi.<name>` so it does not collide with a Copilot built-in.
+3. Name it `rumi_<name>` so it does not collide with a Copilot built-in. Only ASCII letters, digits, `_`, and `-`; a `.` fails `session.create`.
 4. Run `cargo test --workspace`. Cover `call`, and the `external_tool.requested` path when the arguments are easy to get wrong.
 
-`call` runs on the client when the model invokes the tool. Keep it short; `rumi.echo` is the pattern (read arguments, return a string or an error). `builtin()` is the only registration list. A tool the current policy does not `allow` is omitted from `session.create` and is not executed.
+`call` runs on the client when the model invokes the tool. Keep it short; `rumi_echo` is the pattern (read arguments, return a string or an error). `builtin()` is the only registration list. A tool the current policy does not `allow` is omitted from `session.create` and is not executed.
 
 ## Desktop
 

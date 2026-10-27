@@ -1,4 +1,4 @@
-//! 示例工具 `rumi.echo`。只把 `text` 原样交回，不访问网络。
+//! 示例工具 `rumi_echo`。只把 `text` 原样交回，不访问网络。
 //! GitHub / Teambition / DingTalk 不在这个文件里实现。
 
 use serde_json::{json, Value};
@@ -9,11 +9,11 @@ pub struct Echo;
 
 impl Tool for Echo {
     fn name(&self) -> &'static str {
-        "rumi.echo"
+        "rumi_echo"
     }
 
     fn description(&self) -> &'static str {
-        "Echo a string. Demo local tool (rumi.echo); does not call an external service."
+        "Echo a string. Demo local tool (rumi_echo); does not call an external service."
     }
 
     fn parameters(&self) -> Value {
@@ -32,7 +32,7 @@ impl Tool for Echo {
     fn call(&self, args: &Value) -> Result<Value, String> {
         match args.get("text").and_then(Value::as_str) {
             Some(text) => Ok(Value::String(text.to_string())),
-            None => Err("rumi.echo 需要字符串参数 text".into()),
+            None => Err("rumi_echo 需要字符串参数 text".into()),
         }
     }
 }
