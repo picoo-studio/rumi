@@ -22,6 +22,8 @@ Included only when the user message contains 日志, 上一轮, or 留档:
 
 Not pasted in: the whole of `log/chat`, older turns, and full run events. Those stay on disk under `log/`. The steer and classify prompts stay two-line judgments and do not use this pack.
 
+A mounted agent with `--context` also gets that file as a **角色** section in front of its own prompts. The room, `/agent` listing, and the turn log record the path (or “有上下文”), not the file body.
+
 A frame is a 4-byte little-endian length prefix plus one JSON object tagged with `t` (`ClientMsg`, `ServerMsg`, `Hist`, `Phase`, `Scope`).
 
 ## Custom tools
@@ -65,8 +67,13 @@ Inside the TUI on that machine:
 ```text
 /agent coder
 /agent scribe
+/agent max-restaurant --cwd ~/Documents/GitHub/max-restaurant --context ~/.rumi/agents/max-restaurant.md
 /agent
 ```
+
+`--cwd` and `--context` are optional. `~` expands to the home directory. The directory must exist and be a folder; the context path must be an existing file. Both are stored on the mount in `agents.json` and survive disconnect and a hub restart. An old row with only `name` and `owner` (such as `max-bridge`) keeps working. Omitting the flags on a later `/agent name` does not clear a saved place.
+
+The copilot process for that name starts in `--cwd` (session `workingDirectory` is the same path). The context file is prepended to that agent's prompts only. `/agent` with no name lists the directory and whether a context file is set. The file body is not written into the room.
 
 `/agent` with no name lists every backend:
 

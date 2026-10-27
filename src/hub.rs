@@ -91,8 +91,8 @@ struct Inner {
     seats: HashMap<String, Seat>,
     seat_gen: u64,
     agents: HashSet<String>,
-    /// Mounted agent name -> owner client. Not a peer. Kept across disconnect.
-    mounts: HashMap<String, String>,
+    /// Mounted agent name -> owner and optional place. Not a peer. Kept across disconnect.
+    mounts: HashMap<String, crate::backends::Mount>,
     /// Mounted names whose copilot process has answered. Not persisted.
     ready: HashSet<String>,
     editor: Option<String>,
@@ -534,11 +534,14 @@ impl Inner {
         if self.silent.contains(runner) {
             return None;
         }
-        if let Some(owner) = self.mounts.get(runner) {
+        if let Some(mount) = self.mounts.get(runner) {
             if crate::backends::duty(&self.data, runner).is_none() {
                 return None;
             }
-            return self.clients.contains_key(owner).then(|| owner.clone());
+            return self
+                .clients
+                .contains_key(&mount.owner)
+                .then(|| mount.owner.clone());
         }
         if let Some(key) = self.agent_socket(runner) {
             return Some(key);
@@ -1039,7 +1042,12 @@ impl Inner {
             }
             ClientMsg::Rename { name: next } => return self.rename(name, &next),
             ClientMsg::Grant { name: who, on } => return self.grant(name, &who, on),
-            ClientMsg::Mount { name: who, on } => return self.mount(name, &who, on),
+            ClientMsg::Mount {
+                name: who,
+                on,
+                cwd,
+                context,
+            } => return self.mount(name, &who, on, cwd, context),
             ClientMsg::Ready { name: who, on } => return self.voice_ready(name, &who, on),
             ClientMsg::Rumi { to, text } => return self.rumi_say(name, &to, &text),
             ClientMsg::Clear { to } => return self.clear(name, to),
@@ -1292,9 +1300,9 @@ impl Inner {
             self.agents.insert(new.clone());
         }
         let mut moved = false;
-        for owner in self.mounts.values_mut() {
-            if owner == old {
-                *owner = new.clone();
+        for mount in self.mounts.values_mut() {
+            if mount.owner == old {
+                mount.owner = new.clone();
                 moved = true;
             }
         }
@@ -1449,13 +1457,20 @@ impl Inner {
         who.to_string()
     }
 
-    fn mount(&mut self, who: &str, raw: &str, on: bool) -> String {
+    fn mount(
+        &mut self,
+        who: &str,
+        raw: &str,
+        on: bool,
+        cwd: Option<String>,
+        context: Option<String>,
+    ) -> String {
         let name = raw.trim();
         if !on {
-            let Some(owner) = self.mounts.get(name).cloned() else {
+            let Some(mount) = self.mounts.get(name).cloned() else {
                 return who.to_string();
             };
-            if owner != who {
+            if mount.owner != who {
                 self.send_to(
                     who,
                     &ServerMsg::Err {
@@ -1476,13 +1491,23 @@ impl Inner {
             self.send_to(
                 who,
                 &ServerMsg::Err {
-                    message: "用法 /agent 名字".into(),
+                    message: crate::backends::AGENT_USAGE.into(),
                 },
             );
             return who.to_string();
         }
-        if self.mounts.get(name).is_some_and(|owner| owner == who) {
-            return who.to_string();
+        if let Some(mut mount) = self.mounts.get(name).cloned() {
+            if mount.owner == who {
+                if !crate::backends::merge_place(&mut mount, cwd, context) {
+                    return who.to_string();
+                }
+                let note = crate::backends::mounted_note(who, name, &mount, false);
+                self.mounts.insert(name.to_string(), mount);
+                save_mounts(&self.data, &self.mounts);
+                self.note(&note);
+                self.fanout(&self.presence(), None);
+                return who.to_string();
+            }
         }
         if name == who || self.clients.contains_key(name) || self.mounts.contains_key(name) {
             self.send_to(
@@ -1493,7 +1518,7 @@ impl Inner {
             );
             return who.to_string();
         }
-        if self.mounts.values().filter(|o| o.as_str() == who).count() >= 8 {
+        if self.mounts.values().filter(|m| m.owner == who).count() >= 8 {
             self.send_to(
                 who,
                 &ServerMsg::Err {
@@ -1502,9 +1527,15 @@ impl Inner {
             );
             return who.to_string();
         }
-        self.mounts.insert(name.to_string(), who.to_string());
+        let mount = crate::backends::Mount {
+            owner: who.to_string(),
+            cwd: cwd.unwrap_or_default(),
+            context: context.unwrap_or_default(),
+        };
+        let note = crate::backends::mounted_note(who, name, &mount, true);
+        self.mounts.insert(name.to_string(), mount);
         save_mounts(&self.data, &self.mounts);
-        self.note(&format!("{who} 挂上 {name}"));
+        self.note(&note);
         self.fanout(&self.presence(), None);
         who.to_string()
     }
@@ -1517,7 +1548,7 @@ impl Inner {
         let mut names: Vec<_> = self
             .mounts
             .iter()
-            .filter(|(n, o)| o.as_str() == who && crate::backends::duty(&self.data, n).is_some())
+            .filter(|(n, m)| m.owner == who && crate::backends::duty(&self.data, n).is_some())
             .map(|(n, _)| n.clone())
             .collect();
         names.sort();
@@ -1528,7 +1559,7 @@ impl Inner {
         let names: Vec<String> = self
             .mounts
             .iter()
-            .filter(|(_, o)| o.as_str() == owner)
+            .filter(|(_, m)| m.owner == owner)
             .map(|(n, _)| n.clone())
             .collect();
         for name in names {
@@ -1539,7 +1570,7 @@ impl Inner {
 
     fn voice_ready(&mut self, who: &str, raw: &str, on: bool) -> String {
         let name = raw.trim();
-        let Some(owner) = self.mounts.get(name).cloned() else {
+        let Some(mount) = self.mounts.get(name).cloned() else {
             self.send_to(
                 who,
                 &ServerMsg::Err {
@@ -1548,7 +1579,7 @@ impl Inner {
             );
             return who.to_string();
         };
-        if owner != who {
+        if mount.owner != who {
             self.send_to(
                 who,
                 &ServerMsg::Err {
@@ -2199,11 +2230,11 @@ fn job_host(job: &Job) -> &str {
     }
 }
 
-fn load_mounts(dir: &Path) -> HashMap<String, String> {
+fn load_mounts(dir: &Path) -> HashMap<String, crate::backends::Mount> {
     crate::backends::load(dir)
 }
 
-fn save_mounts(dir: &Path, mounts: &HashMap<String, String>) {
+fn save_mounts(dir: &Path, mounts: &HashMap<String, crate::backends::Mount>) {
     crate::backends::save(dir, mounts);
 }
 
@@ -2558,6 +2589,8 @@ mod tests {
             .send(&ClientMsg::Mount {
                 name: "vision".into(),
                 on: true,
+                cwd: None,
+                context: None,
             })
             .await;
         until(&mut owner, |m| matches!(m, ServerMsg::Presence { agents, .. } if agents.iter().any(|n| n == "vision"))).await;
@@ -3983,12 +4016,16 @@ mod tests {
             .send(&ClientMsg::Mount {
                 name: "coder".into(),
                 on: true,
+                cwd: None,
+                context: None,
             })
             .await;
         owner
             .send(&ClientMsg::Mount {
                 name: "scribe".into(),
                 on: true,
+                cwd: None,
+                context: None,
             })
             .await;
         let _ = until(&mut bob, |m| {
@@ -4069,6 +4106,8 @@ mod tests {
             .send(&ClientMsg::Mount {
                 name: "coder".into(),
                 on: true,
+                cwd: None,
+                context: None,
             })
             .await;
         let _ = until(
@@ -4098,12 +4137,16 @@ mod tests {
             .send(&ClientMsg::Mount {
                 name: "coder".into(),
                 on: true,
+                cwd: None,
+                context: None,
             })
             .await;
         owner
             .send(&ClientMsg::Mount {
                 name: "coder".into(),
                 on: false,
+                cwd: None,
+                context: None,
             })
             .await;
         let _ = until(
@@ -4138,6 +4181,8 @@ mod tests {
             .send(&ClientMsg::Mount {
                 name: "coder".into(),
                 on: true,
+                cwd: None,
+                context: None,
             })
             .await;
         let _ = until(
@@ -4209,6 +4254,8 @@ mod tests {
             .send(&ClientMsg::Mount {
                 name: "coder".into(),
                 on: true,
+                cwd: None,
+                context: None,
             })
             .await;
         let mounted = until(&mut bob, |m| {
@@ -4302,6 +4349,123 @@ mod tests {
             ServerMsg::Ok { ref owned, .. } if owned.as_slice() == ["coder".to_string()]
         ));
         assert_eq!(backend_state(&back, "coder").as_deref(), Some("online"));
+        hub.shutdown().await;
+    }
+
+    fn place_of(msg: &ServerMsg, name: &str) -> Option<(String, String)> {
+        let rows = match msg {
+            ServerMsg::Ok { backends, .. } | ServerMsg::Presence { backends, .. } => backends,
+            _ => return None,
+        };
+        rows.iter().find(|row| row.name == name).map(|row| {
+            (row.cwd.clone(), row.context.clone())
+        })
+    }
+
+    #[tokio::test]
+    async fn mounted_place_survives_restart_and_stays_out_of_the_room() {
+        let dir = scratch();
+        let work = dir.join("max-restaurant");
+        let role = dir.join("role.md");
+        std::fs::create_dir_all(&work).unwrap();
+        let secret = "SECRET_ROLE_BODY 餐厅角色正文";
+        std::fs::write(&role, secret).unwrap();
+        std::fs::write(
+            dir.join("agents.json"),
+            r#"[{"name":"max-bridge","owner":"alice"}]"#,
+        )
+        .unwrap();
+        write_duty(&dir, "max-bridge", "桥");
+        let cwd = std::fs::canonicalize(&work).unwrap().display().to_string();
+        let context = std::fs::canonicalize(&role).unwrap().display().to_string();
+
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
+            .await
+            .unwrap();
+        let mut alice = Conn::enter(hub.addr, "alice", false, false).await;
+        let seen = until(&mut alice, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        assert!(matches!(
+            &seen,
+            ServerMsg::Ok { owned, .. } if owned.as_slice() == ["max-bridge".to_string()]
+        ));
+        assert_eq!(
+            place_of(&seen, "max-bridge"),
+            Some((String::new(), String::new()))
+        );
+        alice
+            .send(&ClientMsg::Mount {
+                name: "max-restaurant".into(),
+                on: true,
+                cwd: Some(cwd.clone()),
+                context: Some(context.clone()),
+            })
+            .await;
+        let note = until(&mut alice, |m| {
+            matches!(m, ServerMsg::Sys { text, .. } if text.contains("挂上 max-restaurant"))
+        })
+        .await;
+        let ServerMsg::Sys { text, .. } = &note else {
+            panic!("{note:?}");
+        };
+        assert!(text.contains(&crate::short_path(std::path::Path::new(&cwd))), "{text}");
+        assert!(text.contains("上下文"), "{text}");
+        assert!(!text.contains(secret), "{text}");
+        drop(alice);
+        hub.shutdown().await;
+
+        let saved = std::fs::read_to_string(dir.join("agents.json")).unwrap();
+        assert!(saved.contains("max-bridge"), "{saved}");
+        assert!(saved.contains("max-restaurant"), "{saved}");
+        assert!(saved.contains(&cwd), "{saved}");
+        assert!(saved.contains(&context), "{saved}");
+        assert!(!saved.contains(secret), "{saved}");
+
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
+            .await
+            .unwrap();
+        let mut alice = Conn::enter(hub.addr, "alice", false, false).await;
+        let back = until(&mut alice, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        assert!(matches!(
+            &back,
+            ServerMsg::Ok { owned, .. } if owned.iter().any(|n| n == "max-bridge")
+                && owned.iter().any(|n| n == "max-restaurant")
+        ));
+        assert_eq!(
+            place_of(&back, "max-restaurant"),
+            Some((cwd.clone(), context.clone()))
+        );
+        assert_eq!(
+            place_of(&back, "max-bridge"),
+            Some((String::new(), String::new()))
+        );
+        if let ServerMsg::Ok { room, .. } = &back {
+            assert!(room.iter().all(|item| match item {
+                Hist::Sys { text, .. } | Hist::Msg { text, .. } => !text.contains(secret),
+                Hist::Prog { text, .. } => !text.contains(secret),
+            }));
+        }
+        alice
+            .send(&ClientMsg::Mount {
+                name: "max-restaurant".into(),
+                on: true,
+                cwd: None,
+                context: None,
+            })
+            .await;
+        alice
+            .send(&ClientMsg::Ready {
+                name: "max-restaurant".into(),
+                on: true,
+            })
+            .await;
+        let _ = until(&mut alice, |m| {
+            backend_state(m, "max-restaurant").as_deref() == Some("ready")
+        })
+        .await;
+        let still = std::fs::read_to_string(dir.join("agents.json")).unwrap();
+        assert!(still.contains(&cwd), "{still}");
+        assert!(still.contains(&context), "{still}");
+        assert!(!still.contains(secret), "{still}");
         hub.shutdown().await;
     }
 
