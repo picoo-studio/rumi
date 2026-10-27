@@ -75,7 +75,12 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     let window: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
     ui.selectable_lines = window
         .iter()
-        .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        })
         .collect();
     let window = window
         .into_iter()
@@ -92,11 +97,7 @@ pub(super) fn in_transcript(ui: &UiState, x: u16, y: u16) -> bool {
     x >= ox && x < ox.saturating_add(width) && y >= oy && y < oy.saturating_add(height)
 }
 
-pub(super) fn selected_text(
-    ui: &UiState,
-    start: (u16, u16),
-    end: (u16, u16),
-) -> Option<String> {
+pub(super) fn selected_text(ui: &UiState, start: (u16, u16), end: (u16, u16)) -> Option<String> {
     if !in_transcript(ui, start.0, start.1) || !in_transcript(ui, end.0, end.1) {
         return None;
     }

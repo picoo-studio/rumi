@@ -213,12 +213,13 @@ pub enum ServerMsg {
     Ok {
         name: String,
         peers: Vec<String>,
-        /// Peer agents and mounted names. A mounted name stays listed when its owner is away.
+        /// Peer agents and counted mounts. A mount counts only with `agents/{name}.md`.
+        /// A counted name stays listed when its owner is away.
         #[serde(default)]
         agents: Vec<String>,
         room: Vec<Hist>,
         dm: Vec<Hist>,
-        /// Mounts this client owns. Restored after reconnect.
+        /// Counted mounts this client owns. Restored after reconnect.
         #[serde(default)]
         owned: Vec<String>,
         /// Live clients. The same `name` may appear more than once. Old hubs omit this.
@@ -278,6 +279,9 @@ pub enum ServerMsg {
         /// Where the other rumi turn is, if this job is the second slot.
         #[serde(default)]
         prior: String,
+        /// Duty from `agents/{voice}.md`. Empty when this voice has no paired file.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        duty: String,
     },
     Prog {
         job_id: String,

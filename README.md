@@ -76,7 +76,7 @@ Inside the TUI on that machine:
 | 在线 | The owner is connected. The process is still starting, or it has exited and will be started for the next task. Work still routes to that machine. |
 | 已挂 | The name is saved in `agents.json`, but the owner is away. `@name` and Assign do not run. |
 
-Mounts survive disconnect and a hub restart. `/agent -coder` removes one. Saying “建一个叫 coder 的 agent” to rumi mounts it the same way. Up to 8 names per client.
+Mounts survive disconnect and a hub restart. A name counts only when `agents.json` has that `{name, owner}` row and `agents/{name}.md` has a body. The markdown is the duty and is sent with the job. Missing either side is not that agent; the json row is still the mount. `/agent -coder` removes one. Saying “建一个叫 coder 的 agent” to rumi mounts it the same way. Up to 8 names per client.
 
 A dead process is noticed without waiting on the next stdout EOF. The next task starts a fresh process for that name only. Warming several names at reconnect does not queue them behind one shared lock.
 

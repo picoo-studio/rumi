@@ -1081,10 +1081,7 @@ mod tests {
         assert_eq!(fg_at(&term, entered.0, entered.1), Some(ui.palette.dim));
         assert_eq!(fg_at(&term, down.0, down.1), Some(ui.palette.dim));
         let text = frame_text(&term);
-        let record = text
-            .lines()
-            .find(|l| l.contains("连接断了"))
-            .unwrap_or("");
+        let record = text.lines().find(|l| l.contains("连接断了")).unwrap_or("");
         assert!(!record.contains("rumi"), "{record}");
         assert!(!record.contains('╯'), "{record}");
     }
@@ -1116,7 +1113,11 @@ mod tests {
         let leave = line_of(&text, "alice 离开");
         let why = line_of(&text, "cara 离开");
         assert_eq!(leave, enter + 1, "enter and leave each take a line\n{text}");
-        assert_eq!(why, leave + 1, "leave with a reason stays one record\n{text}");
+        assert_eq!(
+            why,
+            leave + 1,
+            "leave with a reason stays one record\n{text}"
+        );
         let entered = cell_at(&term, "bob").unwrap();
         let left = cell_at(&term, "alice").unwrap();
         assert_eq!(fg_at(&term, entered.0, entered.1), Some(ui.palette.dim));

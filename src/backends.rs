@@ -4,6 +4,10 @@
 //! hub restart. Process liveness is not stored: the owner reports it with
 //! `ClientMsg::Ready`, and it drops when that client leaves.
 //!
+//! A name counts as an agent only when that row and `agents/{name}.md` both
+//! exist. The markdown body is the duty. Missing either side is not that agent.
+//! The json row stays; this does not change what the mount table stores.
+//!
 //! `mounted` — saved, owner away. Assign / @name will not run.
 //! `online` — owner is here, process not confirmed yet (or it has exited).
 //! Work still routes to that machine; the process is started on demand.
@@ -79,6 +83,29 @@ pub fn save(dir: &Path, mounts: &HashMap<String, String>) {
 
 fn keep_name(name: &str) -> bool {
     valid_name(name) && name != "copilot" && name != RUMI
+}
+
+/// Body of `agents/{name}.md`. Empty, missing, or an unnamed file is not a duty.
+pub fn duty(dir: &Path, name: &str) -> Option<String> {
+    if !keep_name(name) {
+        return None;
+    }
+    let text = std::fs::read_to_string(dir.join("agents").join(format!("{name}.md"))).ok()?;
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// Mount rows that also have a duty file. An md with no json row is not here.
+pub fn paired(dir: &Path, mounts: &HashMap<String, String>) -> HashMap<String, String> {
+    mounts
+        .iter()
+        .filter(|(name, _)| duty(dir, name).is_some())
+        .map(|(name, owner)| (name.clone(), owner.clone()))
+        .collect()
 }
 
 /// `peer_agents` are clients that joined with a copilot. `online` is "this
@@ -232,6 +259,18 @@ mod tests {
         let mounts = load(&dir);
         assert_eq!(mounts.get("coder").map(String::as_str), Some("alice"));
         assert_eq!(mounts.len(), 1);
+        assert!(paired(&dir, &mounts).is_empty());
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+        std::fs::write(dir.join("agents").join("coder.md"), "  修代码\n").unwrap();
+        std::fs::write(dir.join("agents").join("stray.md"), "没在清单里\n").unwrap();
+        std::fs::write(dir.join("agents").join("scribe.md"), "   \n").unwrap();
+        let live = paired(&dir, &mounts);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live.get("coder").map(String::as_str), Some("alice"));
+        assert_eq!(duty(&dir, "coder").as_deref(), Some("修代码"));
+        assert!(duty(&dir, "stray").is_some());
+        assert!(duty(&dir, "scribe").is_none());
+        assert!(!live.contains_key("stray"));
     }
 
     #[test]
@@ -312,13 +351,8 @@ mod tests {
             choose_runner(None, &[], |_| false, |_| false).unwrap_err(),
             "没有在线 runner"
         );
-        let err = choose_runner(
-            None,
-            &["ada".into(), "lee".into()],
-            |_| true,
-            |_| false,
-        )
-        .unwrap_err();
+        let err =
+            choose_runner(None, &["ada".into(), "lee".into()], |_| true, |_| false).unwrap_err();
         assert_eq!(err, "多个 runner，用 --to 指定: ada, lee");
     }
 

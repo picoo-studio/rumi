@@ -46,7 +46,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     } else if holding {
         &[("enter", "发送图片"), ("backspace", "移除")]
     } else if ui.name.is_empty() && !ui.busy {
-        &[("/名称", "起名"), ("tab", "本机名")]
+        &[("/name", "起名"), ("tab", "本机名")]
     } else if link.is_some() {
         &[]
     } else {

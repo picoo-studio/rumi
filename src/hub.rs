@@ -492,7 +492,12 @@ impl Inner {
             .filter(|n| self.live(n))
             .cloned()
             .collect();
-        names.extend(self.mounts.keys().cloned());
+        names.extend(
+            self.mounts
+                .keys()
+                .filter(|n| crate::backends::duty(&self.data, n).is_some())
+                .cloned(),
+        );
         names.sort();
         names.dedup();
         names
@@ -518,7 +523,7 @@ impl Inner {
 
     fn backend_rows(&self) -> Vec<crate::protocol::Backend> {
         crate::backends::classify(
-            &self.mounts,
+            &crate::backends::paired(&self.data, &self.mounts),
             &self.agents,
             |name| self.clients.contains_key(name),
             &self.ready,
@@ -530,6 +535,9 @@ impl Inner {
             return None;
         }
         if let Some(owner) = self.mounts.get(runner) {
+            if crate::backends::duty(&self.data, runner).is_none() {
+                return None;
+            }
             return self.clients.contains_key(owner).then(|| owner.clone());
         }
         if let Some(key) = self.agent_socket(runner) {
@@ -1051,10 +1059,7 @@ impl Inner {
                     self.send_to(
                         name,
                         &ServerMsg::Err {
-                            message: crate::backends::offline_reason(
-                                &runner,
-                                self.mounts.contains_key(&runner),
-                            ),
+                            message: crate::backends::offline_reason(&runner, self.counts(&runner)),
                         },
                     );
                     return name.to_string();
@@ -1504,11 +1509,15 @@ impl Inner {
         who.to_string()
     }
 
+    fn counts(&self, name: &str) -> bool {
+        self.mounts.contains_key(name) && crate::backends::duty(&self.data, name).is_some()
+    }
+
     fn owned_by(&self, who: &str) -> Vec<String> {
         let mut names: Vec<_> = self
             .mounts
             .iter()
-            .filter(|(_, o)| o.as_str() == who)
+            .filter(|(n, o)| o.as_str() == who && crate::backends::duty(&self.data, n).is_some())
             .map(|(n, _)| n.clone())
             .collect();
         names.sort();
@@ -1707,7 +1716,7 @@ impl Inner {
             explicit,
             &names,
             |name| self.runner_host(name).is_some(),
-            |name| self.mounts.contains_key(name),
+            |name| self.counts(name),
         )
     }
 
@@ -1783,11 +1792,7 @@ impl Inner {
                 watch: flags.watch,
             },
         );
-        self.remember_job(
-            &job_id,
-            if launch_now { "inflight" } else { "queued" },
-            "",
-        );
+        self.remember_job(&job_id, if launch_now { "inflight" } else { "queued" }, "");
         if flags.rumi && !launch_now && self.open_slots(runner).0 >= 2 {
             self.note(&format!("{asker}，两段都在跑，这句先排队。"));
         }
@@ -1859,6 +1864,11 @@ impl Inner {
         } else {
             String::new()
         };
+        let duty = if voice.is_empty() {
+            String::new()
+        } else {
+            crate::backends::duty(&self.data, &voice).unwrap_or_default()
+        };
         if !prior.is_empty() {
             self.note(&format!("{asker}，前一段走到：{prior}。"));
         }
@@ -1876,6 +1886,7 @@ impl Inner {
                 rumi,
                 voice,
                 prior,
+                duty,
             },
         );
     }
@@ -2428,6 +2439,12 @@ mod tests {
         panic!("missing expected frame");
     }
 
+    fn write_duty(dir: &Path, name: &str, body: &str) {
+        let agents = dir.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join(format!("{name}.md")), body).unwrap();
+    }
+
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rumi-hist-{}-{}", std::process::id(), nid()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2451,15 +2468,19 @@ mod tests {
         until(&mut editor, |m| matches!(m, ServerMsg::Ok { .. })).await;
         let mut asker = Conn::join(hub.addr, "alice").await;
         until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
-        asker.send(&ClientMsg::Ask {
-            text: String::new(),
-            to: None,
-            runner: Some(RUMI.into()),
-            images: vec![image(), image()],
-        }).await;
+        asker
+            .send(&ClientMsg::Ask {
+                text: String::new(),
+                to: None,
+                runner: Some(RUMI.into()),
+                images: vec![image(), image()],
+            })
+            .await;
         let job = until(&mut editor, |m| matches!(m, ServerMsg::Job { .. })).await;
-        assert!(matches!(job, ServerMsg::Job { text, images, rumi: true, .. }
-            if text == "请识别图片内容" && images == vec![image(), image()]));
+        assert!(
+            matches!(job, ServerMsg::Job { text, images, rumi: true, .. }
+            if text == "请识别图片内容" && images == vec![image(), image()])
+        );
         let msg = until(&mut asker, |m| matches!(m, ServerMsg::Msg { .. })).await;
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("[图片 ×2]"), "{json}");
@@ -2484,28 +2505,42 @@ mod tests {
         let mut asker = Conn::join(hub.addr, "alice").await;
         until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
         for text in ["one", "two"] {
-            asker.send(&ClientMsg::Ask {
-                text: text.into(),
-                to: Some("bob".into()),
-                runner: None,
-                images: vec![image()],
-            }).await;
+            asker
+                .send(&ClientMsg::Ask {
+                    text: text.into(),
+                    to: Some("bob".into()),
+                    runner: None,
+                    images: vec![image()],
+                })
+                .await;
         }
         let job = until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await;
-        let ServerMsg::Job { job_id, images, scope, .. } = job else { unreachable!() };
+        let ServerMsg::Job {
+            job_id,
+            images,
+            scope,
+            ..
+        } = job
+        else {
+            unreachable!()
+        };
         assert_eq!(images, vec![image()]);
         assert_eq!(scope, Scope::Dm);
-        runner.send(&ClientMsg::Prog {
-            job_id,
-            scope,
-            asker: "alice".into(),
-            to: Some("bob".into()),
-            phase: Phase::Done,
-            text: "first answer".into(),
-        }).await;
+        runner
+            .send(&ClientMsg::Prog {
+                job_id,
+                scope,
+                asker: "alice".into(),
+                to: Some("bob".into()),
+                phase: Phase::Done,
+                text: "first answer".into(),
+            })
+            .await;
         let next = until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await;
-        assert!(matches!(next, ServerMsg::Job { text, images, scope: Scope::Dm, .. }
-            if text == "two" && images == vec![image()]));
+        assert!(
+            matches!(next, ServerMsg::Job { text, images, scope: Scope::Dm, .. }
+            if text == "two" && images == vec![image()])
+        );
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
     }
@@ -2513,29 +2548,42 @@ mod tests {
     #[tokio::test]
     async fn mounted_agent_receives_images_and_invalid_images_report_errors() {
         let data = scratch();
+        write_duty(&data, "vision", "看图");
         let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
             .await
             .unwrap();
         let mut owner = Conn::edit(hub.addr, "mac").await;
         until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
-        owner.send(&ClientMsg::Mount { name: "vision".into(), on: true }).await;
+        owner
+            .send(&ClientMsg::Mount {
+                name: "vision".into(),
+                on: true,
+            })
+            .await;
         until(&mut owner, |m| matches!(m, ServerMsg::Presence { agents, .. } if agents.iter().any(|n| n == "vision"))).await;
         let mut asker = Conn::join(hub.addr, "alice").await;
         until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
-        asker.send(&ClientMsg::Ask {
-            text: "bad".into(),
-            to: None,
-            runner: Some("vision".into()),
-            images: vec![Image { data: "broken".into(), mime_type: "image/png".into() }],
-        }).await;
+        asker
+            .send(&ClientMsg::Ask {
+                text: "bad".into(),
+                to: None,
+                runner: Some("vision".into()),
+                images: vec![Image {
+                    data: "broken".into(),
+                    mime_type: "image/png".into(),
+                }],
+            })
+            .await;
         let err = until(&mut asker, |m| matches!(m, ServerMsg::Err { .. })).await;
         assert!(matches!(err, ServerMsg::Err { message } if message.contains("Base64")));
-        asker.send(&ClientMsg::Ask {
-            text: "describe".into(),
-            to: None,
-            runner: Some("vision".into()),
-            images: vec![image()],
-        }).await;
+        asker
+            .send(&ClientMsg::Ask {
+                text: "describe".into(),
+                to: None,
+                runner: Some("vision".into()),
+                images: vec![image()],
+            })
+            .await;
         let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
         assert!(matches!(job, ServerMsg::Job { voice, images, .. }
             if voice == "vision" && images == vec![image()]));
@@ -3102,9 +3150,13 @@ mod tests {
             unreachable!();
         };
         let chat_before = std::fs::read(data.join("log/chat")).unwrap();
-        assert!(std::str::from_utf8(&chat_before).unwrap().contains("修一下登录"));
+        assert!(std::str::from_utf8(&chat_before)
+            .unwrap()
+            .contains("修一下登录"));
         let hist_before = std::fs::read(data.join("hist.json")).unwrap();
-        assert!(std::str::from_utf8(&hist_before).unwrap().contains("Grok Bot"));
+        assert!(std::str::from_utf8(&hist_before)
+            .unwrap()
+            .contains("Grok Bot"));
         mac.send(&ClientMsg::Prog {
             job_id: job_id.clone(),
             scope: Scope::Room,
@@ -3115,7 +3167,13 @@ mod tests {
         })
         .await;
         let done = until(&mut ghost, |m| {
-            matches!(m, ServerMsg::Prog { phase: Phase::Done, .. })
+            matches!(
+                m,
+                ServerMsg::Prog {
+                    phase: Phase::Done,
+                    ..
+                }
+            )
         })
         .await;
         assert!(matches!(done, ServerMsg::Prog { text, .. } if text == "改好了"));
@@ -3913,9 +3971,10 @@ mod tests {
 
     #[tokio::test]
     async fn mounted_agent_runs_on_owner() {
-        let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
-            .await
-            .unwrap();
+        let dir = scratch();
+        write_duty(&dir, "coder", "看代码");
+        write_duty(&dir, "scribe", "记一下");
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir).await.unwrap();
         let mut owner = Conn::enter(hub.addr, "alice", true, false).await;
         let _ = until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
         let mut bob = Conn::join(hub.addr, "bob").await;
@@ -3958,10 +4017,17 @@ mod tests {
             |m| matches!(m, ServerMsg::Job { voice, .. } if voice == "scribe"),
         )
         .await;
-        let ServerMsg::Job { job_id, asker, .. } = first else {
+        let ServerMsg::Job {
+            job_id,
+            asker,
+            duty,
+            ..
+        } = first
+        else {
             panic!("coder job");
         };
         assert_eq!(asker, "bob");
+        assert_eq!(duty, "看代码");
         let _ = second;
         owner
             .send(&ClientMsg::Prog {
@@ -3993,6 +4059,7 @@ mod tests {
     #[tokio::test]
     async fn mounted_agent_persists_across_restart() {
         let dir = scratch();
+        write_duty(&dir, "coder", "修代码");
         let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
             .await
             .unwrap();
@@ -4056,6 +4123,67 @@ mod tests {
         hub.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn agent_counts_only_when_json_and_md_match() {
+        let dir = scratch();
+        write_duty(&dir, "stray", "没在清单里");
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
+            .await
+            .unwrap();
+        let mut owner = Conn::enter(hub.addr, "alice", false, false).await;
+        let _ = until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut bob = Conn::join(hub.addr, "bob").await;
+        let _ = until(&mut bob, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        owner
+            .send(&ClientMsg::Mount {
+                name: "coder".into(),
+                on: true,
+            })
+            .await;
+        let _ = until(
+            &mut bob,
+            |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("挂上 coder")),
+        )
+        .await;
+        let seen = until(&mut bob, |m| matches!(m, ServerMsg::Presence { .. })).await;
+        assert!(matches!(
+            seen,
+            ServerMsg::Presence { agents, .. }
+                if !agents.iter().any(|a| a == "coder" || a == "stray")
+        ));
+        let saved = std::fs::read_to_string(dir.join("agents.json")).unwrap();
+        assert!(saved.contains("coder"), "{saved}");
+        hub.shutdown().await;
+
+        write_duty(&dir, "coder", "修代码");
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
+            .await
+            .unwrap();
+        let mut owner = Conn::enter(hub.addr, "alice", false, false).await;
+        let back = until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        assert!(matches!(
+            back,
+            ServerMsg::Ok { agents, owned, .. }
+                if agents.iter().any(|a| a == "coder") && owned == vec!["coder".to_string()]
+        ));
+        let mut bob = Conn::join(hub.addr, "bob").await;
+        let _ = until(&mut bob, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        bob.send(&ClientMsg::Say {
+            text: "@coder 看一下".into(),
+            ask: true,
+            runner: Some("coder".into()),
+        })
+        .await;
+        let job = until(
+            &mut owner,
+            |m| matches!(m, ServerMsg::Job { voice, .. } if voice == "coder"),
+        )
+        .await;
+        assert!(matches!(job, ServerMsg::Job { duty, .. } if duty == "修代码"));
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn backend_state(msg: &ServerMsg, name: &str) -> Option<String> {
         let rows = match msg {
             ServerMsg::Ok { backends, .. } | ServerMsg::Presence { backends, .. } => backends,
@@ -4069,6 +4197,7 @@ mod tests {
     #[tokio::test]
     async fn named_backends_report_ready_and_skip_away_owners() {
         let dir = scratch();
+        write_duty(&dir, "coder", "看代码");
         let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
             .await
             .unwrap();

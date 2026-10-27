@@ -159,7 +159,7 @@ rumi — 聊天室，本机 copilot 子进程回填
   rumi send TEXT        系统通知派任务，等 runner 跑完
   rumi jobs             最近派发。rumi jobs ID 看一条。rumi log 相同
 
-  --name NAME           用这个名字。没有就进房间后 /名称 起名
+  --name NAME           用这个名字。没有就进房间后 /name 起名
   --host HOST           默认 127.0.0.1
   --port PORT           默认 8787
   --http-port PORT      本机 HTTP 派发，默认 0（关闭），只绑 127.0.0.1
@@ -177,10 +177,10 @@ rumi jobs：列出数据目录里的派发，默认最近 20 条。rumi jobs ID 
 
 回车只发话，不拉 copilot。进房间就能 @。
 房间里没写 @ 的话交给 rumi。句中 @copilot 问本机，不续会话。@名字 问对方。@rumi 先认是不是改编辑器，是才改，要授权。
-/agent 列出挂载。/agent 名字 在这台机器挂一个独立 copilot，写入 agents.json，断线、重启都还在。/agent -名字 卸下。就绪是进程已起来，在线是主人在、进程还在拉起，已挂是主人不在。对 rumi 说「建一个叫名字的 agent」同样挂上，没名字会问。
+/agent 列出挂载。/agent 名字 在这台机器挂一个独立 copilot，写入 agents.json，断线、重启都还在。agents/名字.md 有正文才算这个 agent，正文是职责，缺一边不算。/agent -名字 卸下。就绪是进程已起来，在线是主人在、进程还在拉起，已挂是主人不在。对 rumi 说「建一个叫名字的 agent」同样挂上，没名字会问。
 /update 编译并重启。/restart 重启。/stop 停下。/clear 清空当前这列，重开一列。
 / 和 @ 用 Tab 补全。自己的话在右边。
-没名字时，输入 /名称 起名，Tab 补本机名。记住之后下次直接进。/名称 可改。本机连不上 hub 时，会在后台拉起一个。本机 hub 比当前二进制旧时，会自动重启换成新的。
+没名字时，输入 /name 起名，Tab 补本机名。记住之后下次直接进。/name 可改。本机连不上 hub 时，会在后台拉起一个。本机 hub 比当前二进制旧时，会自动重启换成新的。
 断线原因写在 error.log，房间里留一行。对话在 log/chat，每轮 copilot 全文在 log/t/。断了会重连，未完成的任务会重新向 hub 申请。/reconnect 手动重连。/stop 才清队列。"
     );
 }

@@ -26,7 +26,7 @@ fn input_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
     let cursor_style = Style::default().bg(ui.palette.accent).fg(ui.palette.ink);
     if ui.input.is_empty() {
         let hold = if ui.name.is_empty() && !ui.busy {
-            "/名称"
+            "/name"
         } else {
             "说点什么"
         };
@@ -219,7 +219,7 @@ mod tests {
         ui.bubbles.clear();
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
-        assert!(text.contains("/名称"), "{text}");
+        assert!(text.contains("/name"), "{text}");
         assert!(text.contains("起名"), "{text}");
     }
 }

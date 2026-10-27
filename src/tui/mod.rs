@@ -11,10 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-    KeyboardEnhancementFlags, MouseButton, MouseEventKind, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
-    DisableBracketedPaste, EnableBracketedPaste,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -113,6 +112,8 @@ struct JobReq {
     voice: String,
     /// Where the other rumi turn is, if this is the second slot.
     prior: String,
+    /// Body of `agents/{voice}.md`. Empty when this voice has no paired file.
+    duty: String,
 }
 
 enum Note {
@@ -473,6 +474,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     rumi,
                     voice,
                     prior,
+                    duty,
                 } = msg
                 {
                     let req = JobReq {
@@ -488,6 +490,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         reissue: false,
                         voice,
                         prior,
+                        duty,
                     };
                     let voiced = !req.voice.is_empty() && req.voice != ui.name;
                     if voiced {
@@ -738,7 +741,9 @@ struct InputHist {
 fn is_paste_key(key: &KeyEvent) -> bool {
     key.kind != KeyEventKind::Release
         && matches!(key.code, KeyCode::Char('v' | 'V'))
-        && key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
 }
 
 fn input_note(
@@ -806,8 +811,7 @@ fn submit_images(
     } else {
         raw.to_string()
     };
-    if find_mention(ui, &text)
-        .is_some_and(|hit| mention_body(&text, hit.start, hit.end).is_empty())
+    if find_mention(ui, &text).is_some_and(|hit| mention_body(&text, hit.start, hit.end).is_empty())
     {
         text.push_str(" 请识别图片内容");
     }
@@ -1073,27 +1077,6 @@ fn handle_cmd(
                 ui.want_restart = true;
                 return true;
             }
-            "msg" => match split_name(arg) {
-                Some((name, body)) if !body.is_empty() => send_dm(net_tx, &name, body, false),
-                _ => ui.toast = "用法 /msg 名字 内容".into(),
-            },
-            "open" => {
-                if arg.is_empty() || !valid_name(arg) {
-                    ui.toast = "用法 /open 名字".into();
-                } else {
-                    ui.view = View::Dm(arg.to_string());
-                    ui.unread.remove(arg);
-                    ui.follow = true;
-                    ui.scroll = 0;
-                    ui.toast = format!("打开私信 · {arg}");
-                }
-            }
-            "room" => {
-                ui.view = View::Room;
-                ui.follow = true;
-                ui.scroll = 0;
-                ui.toast = "回到房间".into();
-            }
             "stop" => {
                 stop_job(inflight);
                 ui.stop_queued = true;
@@ -1118,30 +1101,11 @@ fn handle_cmd(
                 }
             },
             "reconnect" => ui.want_reconnect = true,
-            "grant" | "revoke" => {
-                if !valid_name(arg) {
-                    ui.toast = format!("用法 /{cmd} 名字");
-                } else if let Some(tx) = net_tx {
-                    let _ = tx.try_send(ClientMsg::Grant {
-                        name: arg.to_string(),
-                        on: cmd == "grant",
-                    });
-                    ui.toast = if cmd == "grant" {
-                        format!("已授权 {arg}")
-                    } else {
-                        format!("已收回 {arg}")
-                    };
-                } else if cmd == "grant" {
-                    ui.toast = "没连上，授权没发出".into();
-                } else {
-                    ui.toast = "没连上，收回没发出".into();
-                }
-            }
             "name" | "名称" => set_name(ui, net_tx, arg),
             "agent" => mount_agent(ui, net_tx, arg),
             "help" => {
                 ui.toast = if ui.name.is_empty() {
-                    "/名称 起名，Tab 补本机名".into()
+                    "/name 起名，Tab 补本机名".into()
                 } else {
                     "/agent 列出  /agent 名字 挂上，断线还在  /agent -名字 卸下  /stop 停下  /clear 清空".into()
                 };
@@ -1160,7 +1124,7 @@ fn handle_cmd(
         ui.toast = if ui.busy {
             "还在连接，发不出去".into()
         } else if ui.login.is_empty() {
-            "先 /名称 起名".into()
+            "先 /name 起名".into()
         } else {
             "还没连上，发不出去".into()
         };
@@ -1188,7 +1152,7 @@ fn set_name(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: &st
     let raw = arg.trim();
     let name = if raw.is_empty() {
         if !ui.name.is_empty() {
-            ui.toast = "用法 /名称 名字".into();
+            ui.toast = "用法 /name 名字".into();
             return;
         }
         ui.host_name.clone()
@@ -1503,27 +1467,6 @@ fn send_ask(net_tx: Option<&mpsc::Sender<ClientMsg>>, text: &str, runner: Option
         ask: true,
         runner: runner.map(str::to_string),
     });
-}
-
-fn send_dm(net_tx: Option<&mpsc::Sender<ClientMsg>>, to: &str, text: &str, ask: bool) {
-    let Some(tx) = net_tx else {
-        return;
-    };
-    let _ = tx.try_send(ClientMsg::Dm {
-        to: to.into(),
-        text: text.into(),
-        ask,
-    });
-}
-
-fn split_name(arg: &str) -> Option<(String, &str)> {
-    let arg = arg.trim();
-    let (name, rest) = arg.split_once(char::is_whitespace)?;
-    if valid_name(name) {
-        Some((name.to_string(), rest.trim()))
-    } else {
-        None
-    }
 }
 
 fn stop_job(inflight: &mut Option<Inflight>) {
@@ -2042,7 +1985,12 @@ fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String> {
                 },
             ),
             Scope::Dm => (
-                Some(job.to.clone().filter(|to| !to.is_empty()).ok_or("私信对象丢了")?),
+                Some(
+                    job.to
+                        .clone()
+                        .filter(|to| !to.is_empty())
+                        .ok_or("私信对象丢了")?,
+                ),
                 None,
             ),
         };
@@ -2243,7 +2191,7 @@ async fn run_plain(
         false,
     );
     if !job.voice.is_empty() {
-        prompt.insert_str(0, &format!("你的名字是 {}。用这个身份回话。\n", job.voice));
+        prompt.insert_str(0, &crate::prompt::voice_lead(&job.voice, &job.duty));
     }
     let opts = packed(bin, cwd, with_log(prompt, &job), "plain", rec);
     finish(
@@ -3189,14 +3137,8 @@ const CMDS: &[(&str, &str, bool)] = &[
     ("restart", "重启", false),
     ("stop", "停掉当前任务", false),
     ("clear", "清空当前会话", false),
-    ("grant", "授权改 rumi", true),
-    ("revoke", "收回授权", true),
-    ("name", "改名", true),
-    ("名称", "起名", true),
+    ("name", "命名", true),
     ("agent", "挂一个 agent", true),
-    ("msg", "私信", true),
-    ("open", "打开私信", true),
-    ("room", "回房间", false),
     ("help", "帮助", false),
     ("quit", "退出", false),
 ];
@@ -3243,7 +3185,7 @@ fn cmd_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
         .filter(|(c, _, _)| c.starts_with(typed))
         .collect();
     if ui.name.is_empty() {
-        cmds.sort_by_key(|(c, _, _)| (*c != "名称", *c));
+        cmds.sort_by_key(|(c, _, _)| (*c != "name", *c));
     }
     hits.extend(cmds.into_iter().map(|(c, hint, takes)| Hit {
         show: format!("/{c}"),
@@ -3314,25 +3256,28 @@ fn agent_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
         .collect()
 }
 
+fn local_agent(name: &str) -> bool {
+    match crate::data_dir() {
+        Some(dir) => crate::backends::duty(dir, name).is_some(),
+        None => true,
+    }
+}
+
 fn extra_agents(ui: &UiState) -> Vec<String> {
-    let mut names: Vec<String> = ui
-        .agents
-        .iter()
-        .chain(ui.mounts.iter())
-        .filter(|n| {
-            n.as_str() != ui.name
-                && n.as_str() != "copilot"
-                && n.as_str() != RUMI
-                && !ui.peers.iter().any(|p| p == *n)
-        })
-        .cloned()
-        .collect();
+    let mut names: Vec<String> = ui.agents.clone();
+    names.extend(ui.mounts.iter().filter(|n| local_agent(n)).cloned());
+    names.retain(|n| {
+        n != &ui.name && n != "copilot" && n != RUMI && !ui.peers.iter().any(|p| p == n)
+    });
     names.sort();
     names.dedup();
     names
 }
 
 fn warm_mounted(name: &str) {
+    if !local_agent(name) {
+        return;
+    }
     let bin = copilot::which_bin();
     let voice = name.to_string();
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -3357,7 +3302,7 @@ async fn hang_agent(net: &mpsc::Sender<ClientMsg>, name: &str) {
 fn agent_list(ui: &UiState) -> String {
     let mut rows = ui.backends.clone();
     for name in &ui.mounts {
-        if rows.iter().any(|row| &row.name == name) {
+        if rows.iter().any(|row| &row.name == name) || !local_agent(name) {
             continue;
         }
         rows.push(Backend {
@@ -3372,6 +3317,15 @@ fn agent_list(ui: &UiState) -> String {
         }
     }
     crate::backends::summary(&rows, &ui.name)
+}
+
+fn mount_toast(name: &str) -> String {
+    match crate::data_dir() {
+        Some(dir) if crate::backends::duty(dir, name).is_none() => {
+            format!("挂上 {name}，还没有 agents/{name}.md")
+        }
+        _ => format!("挂上 {name}"),
+    }
 }
 
 fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
@@ -3411,7 +3365,7 @@ fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: 
             on: true,
         });
         warm_mounted(name);
-        ui.toast = format!("挂上 {name}");
+        ui.toast = mount_toast(name);
     } else {
         ui.mounts.retain(|n| n != name);
         ui.drop_voice = Some(name.to_string());
@@ -3436,7 +3390,11 @@ fn presence_hint(ui: &UiState, name: &str) -> String {
     let mine = name == ui.name;
     let seats: Vec<&Device> = ui.devices.iter().filter(|d| d.name == name).collect();
     if seats.is_empty() {
-        return if mine { "自己".into() } else { "在线".into() };
+        return if mine {
+            "自己".into()
+        } else {
+            "在线".into()
+        };
     }
     let body = seats
         .iter()
@@ -3642,10 +3600,7 @@ fn name_cmd_before(chars: &[char], word_start: usize) -> bool {
 }
 
 fn is_name_cmd(word: &str) -> bool {
-    matches!(
-        word,
-        "/msg" | "/open" | "/grant" | "/revoke" | "/name" | "/名称"
-    )
+    matches!(word, "/name" | "/名称")
 }
 
 fn insert_at(s: &mut String, cursor: &mut usize, ch: char) {
@@ -3872,9 +3827,18 @@ mod tests {
         assert!(!text.contains(&image().data), "{text}");
         let (tx, mut rx) = mpsc::channel(4);
         let mut history = Vec::new();
-        room_key(&mut ui, enter(), &mut history, &mut None, Some(&tx), &mut None);
-        assert!(matches!(rx.try_recv().unwrap(), ClientMsg::Ask { text, images, runner, to: None }
-            if text == "请识别图片内容" && images == vec![image(), image()] && runner.as_deref() == Some(RUMI)));
+        room_key(
+            &mut ui,
+            enter(),
+            &mut history,
+            &mut None,
+            Some(&tx),
+            &mut None,
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::Ask { text, images, runner, to: None }
+            if text == "请识别图片内容" && images == vec![image(), image()] && runner.as_deref() == Some(RUMI))
+        );
         assert!(ui.images.is_empty());
         assert!(ui.input.is_empty());
         assert_eq!(history, vec!["请识别图片内容"]);
@@ -3900,7 +3864,13 @@ mod tests {
             ui.images.push(image());
             let (tx, mut rx) = mpsc::channel(4);
             submit_images(&mut ui, &mut Vec::new(), &mut None, Some(&tx));
-            let ClientMsg::Ask { to, runner, images, text: sent } = rx.try_recv().unwrap() else {
+            let ClientMsg::Ask {
+                to,
+                runner,
+                images,
+                text: sent,
+            } = rx.try_recv().unwrap()
+            else {
                 panic!("expected image request");
             };
             assert_eq!(to.as_deref(), expected_to, "{text}");
@@ -3920,15 +3890,19 @@ mod tests {
             let mut ui = sample();
             ui.input = match failure {
                 "route" => "@nobody 看图",
-                "command" => "/room",
+                "command" => "/help",
                 _ => "看图",
-            }.into();
+            }
+            .into();
             ui.cursor = ui.input.chars().count();
             ui.images.push(image());
             let original = ui.input.clone();
             let (tx, mut rx) = mpsc::channel(1);
             if failure == "full" {
-                tx.try_send(ClientMsg::Rename { name: "test".into() }).unwrap();
+                tx.try_send(ClientMsg::Rename {
+                    name: "test".into(),
+                })
+                .unwrap();
             } else if failure == "closed" {
                 rx.close();
             }
@@ -3951,11 +3925,18 @@ mod tests {
         apply_paste(&mut ui, Err("无法读取剪贴板".into()));
         assert_eq!(ui.images, vec![image()]);
         assert_eq!(ui.toast, "无法读取剪贴板");
-        apply_paste(&mut ui, Ok(clipboard::Content::Image(Image {
-            data: "bad".into(), mime_type: "image/png".into(),
-        })));
+        apply_paste(
+            &mut ui,
+            Ok(clipboard::Content::Image(Image {
+                data: "bad".into(),
+                mime_type: "image/png".into(),
+            })),
+        );
         assert_eq!(ui.images, vec![image()]);
-        press(&mut ui, KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        );
         assert!(ui.images.is_empty());
     }
 
@@ -3968,7 +3949,13 @@ mod tests {
             req.to = (scope == Scope::Dm).then(|| "bob".into());
             req.images.push(image());
             let msg = reissue_msg(&req, "ada").unwrap();
-            let ClientMsg::Ask { to, runner, images, text } = msg else {
+            let ClientMsg::Ask {
+                to,
+                runner,
+                images,
+                text,
+            } = msg
+            else {
                 panic!("expected image request");
             };
             assert_eq!(images, vec![image()]);
@@ -4017,9 +4004,9 @@ mod tests {
         ui.input = "看图".into();
         ui.cursor = 2;
         ui.images.push(image());
-        let Note::Clipboard(content) = input_note(Event::Paste(String::new()), || {
-            Err("无法读取剪贴板".into())
-        }) else {
+        let Note::Clipboard(content) =
+            input_note(Event::Paste(String::new()), || Err("无法读取剪贴板".into()))
+        else {
             panic!("empty paste must read the system clipboard");
         };
         apply_paste(&mut ui, content);
@@ -4043,9 +4030,18 @@ mod tests {
 
     #[test]
     fn paste_shortcuts_and_multiline_text_do_not_submit_messages() {
-        assert!(is_paste_key(&KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)));
-        assert!(is_paste_key(&KeyEvent::new(KeyCode::Char('v'), KeyModifiers::SUPER)));
-        assert!(!is_paste_key(&KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE)));
+        assert!(is_paste_key(&KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(is_paste_key(&KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::SUPER
+        )));
+        assert!(!is_paste_key(&KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::NONE
+        )));
         let mut ui = sample();
         ui.input = "前后".into();
         ui.cursor = 1;
@@ -4067,14 +4063,8 @@ mod tests {
     #[test]
     fn copy_shortcuts_accept_terminal_key_variants() {
         for modifiers in [KeyModifiers::SUPER, KeyModifiers::CONTROL] {
-            assert!(is_copy_key(&KeyEvent::new(
-                KeyCode::Char('c'),
-                modifiers
-            )));
-            assert!(is_copy_key(&KeyEvent::new(
-                KeyCode::Char('C'),
-                modifiers
-            )));
+            assert!(is_copy_key(&KeyEvent::new(KeyCode::Char('c'), modifiers)));
+            assert!(is_copy_key(&KeyEvent::new(KeyCode::Char('C'), modifiers)));
         }
         assert!(!is_copy_key(&KeyEvent::new(
             KeyCode::Char('c'),
@@ -4104,6 +4094,7 @@ mod tests {
             reissue: false,
             voice: String::new(),
             prior: String::new(),
+            duty: String::new(),
         }
     }
 
@@ -4635,15 +4626,10 @@ mod tests {
         press(&mut ui, tab());
         assert_eq!(ui.input, "@bob ");
 
-        ui.input = "/msg ".into();
-        ui.cursor = 5;
+        ui.input = "/name ".into();
+        ui.cursor = 6;
         press(&mut ui, tab());
-        assert!(ui.input.starts_with("/msg "), "{}", ui.input);
-        assert!(
-            ui.input.contains("alice") || ui.input.contains("bob"),
-            "{}",
-            ui.input
-        );
+        assert_eq!(ui.input, "/name mbp ");
     }
 
     #[test]
@@ -4656,8 +4642,8 @@ mod tests {
         assert!(shows.iter().any(|s| s == "@bob"), "{shows:?}");
         assert!(shows.iter().any(|s| s == "@copilot"), "{shows:?}");
 
-        ui.input = "/msg ".into();
-        ui.cursor = 5;
+        ui.input = "/name ".into();
+        ui.cursor = 6;
         let shows: Vec<_> = hits(&ui).into_iter().map(|h| h.show).collect();
         assert!(shows.iter().any(|s| s == "alice"), "{shows:?}");
     }
@@ -4680,30 +4666,123 @@ mod tests {
         ui.want_join = None;
         ui.name.clear();
         let mut inflight = None;
-        handle_cmd(&mut ui, "/名称", None, &mut inflight);
+        handle_cmd(&mut ui, "/name", None, &mut inflight);
         assert_eq!(ui.want_join.as_deref(), Some("mbp"));
 
         ui.want_join = None;
-        handle_cmd(&mut ui, "/名称 永杰", None, &mut inflight);
+        handle_cmd(&mut ui, "/name 永杰", None, &mut inflight);
         assert_eq!(ui.want_join.as_deref(), Some("永杰"));
 
         ui.want_join = None;
-        ui.input = "/名称 ".into();
+        ui.input = "/name ".into();
         ui.cursor = ui.input.chars().count();
         press(&mut ui, tab());
-        assert_eq!(ui.input, "/名称 mbp ");
+        assert_eq!(ui.input, "/name mbp ");
 
         handle_cmd(&mut ui, "你好", None, &mut inflight);
-        assert_eq!(ui.toast, "先 /名称 起名");
+        assert_eq!(ui.toast, "先 /name 起名");
 
         let (tx, mut rx) = mpsc::channel(1);
         ui.name = "alice".into();
-        handle_cmd(&mut ui, "/名称 ada", Some(&tx), &mut inflight);
+        handle_cmd(&mut ui, "/name ada", Some(&tx), &mut inflight);
         match rx.try_recv().unwrap() {
             ClientMsg::Rename { name } => assert_eq!(name, "ada"),
             other => panic!("{other:?}"),
         }
         assert!(ui.want_join.is_none());
+    }
+
+    #[test]
+    fn rename_and_naming_are_one_command() {
+        let mut ui = sample();
+        ui.input = "/".into();
+        ui.cursor = 1;
+        let shows: Vec<_> = hits(&ui).into_iter().map(|h| (h.show, h.hint)).collect();
+        assert!(
+            shows.iter().any(|(s, h)| s == "/name" && h == "命名"),
+            "{shows:?}"
+        );
+        assert!(!shows.iter().any(|(s, _)| s == "/名称"), "{shows:?}");
+
+        ui.name.clear();
+        ui.input = "/".into();
+        ui.cursor = 1;
+        let shows: Vec<_> = hits(&ui).into_iter().map(|h| h.show).collect();
+        assert!(shows.iter().any(|s| s == "/name"), "{shows:?}");
+        assert!(!shows.iter().any(|s| s == "/名称"), "{shows:?}");
+
+        let (tx, mut rx) = mpsc::channel(1);
+        ui.name = "alice".into();
+        let mut inflight = None;
+        handle_cmd(&mut ui, "/名称 ada", Some(&tx), &mut inflight);
+        match rx.try_recv().unwrap() {
+            ClientMsg::Rename { name } => assert_eq!(name, "ada"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn room_command_is_gone() {
+        let mut ui = sample();
+        ui.input = "/".into();
+        ui.cursor = 1;
+        let shows: Vec<_> = hits(&ui).into_iter().map(|h| h.show).collect();
+        assert!(!shows.iter().any(|s| s == "/room"), "{shows:?}");
+
+        ui.view = View::Dm("bob".into());
+        let mut inflight = None;
+        handle_cmd(&mut ui, "/room", None, &mut inflight);
+        assert!(matches!(ui.view, View::Dm(_)));
+        assert_eq!(ui.toast, "未知命令 /room");
+    }
+
+    #[test]
+    fn grant_and_revoke_commands_are_gone() {
+        let mut ui = sample();
+        ui.input = "/".into();
+        ui.cursor = 1;
+        let shows: Vec<_> = hits(&ui).into_iter().map(|h| h.show).collect();
+        assert!(
+            !shows.iter().any(|s| s == "/grant" || s == "/revoke"),
+            "{shows:?}"
+        );
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut inflight = None;
+        handle_cmd(&mut ui, "/grant bob", Some(&tx), &mut inflight);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ui.toast, "未知命令 /grant");
+        handle_cmd(&mut ui, "/revoke bob", Some(&tx), &mut inflight);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ui.toast, "未知命令 /revoke");
+    }
+
+    #[test]
+    fn msg_and_open_commands_are_gone() {
+        let mut ui = sample();
+        ui.input = "/".into();
+        ui.cursor = 1;
+        let shows: Vec<_> = hits(&ui).into_iter().map(|h| h.show).collect();
+        assert!(
+            !shows.iter().any(|s| s == "/msg" || s == "/open"),
+            "{shows:?}"
+        );
+
+        ui.input = "/msg ".into();
+        ui.cursor = 5;
+        let name_shows: Vec<_> = hits(&ui).into_iter().map(|h| h.show).collect();
+        assert!(name_shows.is_empty(), "{name_shows:?}");
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut inflight = None;
+        handle_cmd(&mut ui, "/msg bob 看一下", Some(&tx), &mut inflight);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ui.toast, "未知命令 /msg");
+        assert!(matches!(ui.view, View::Room));
+        handle_cmd(&mut ui, "/open bob", Some(&tx), &mut inflight);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ui.toast, "未知命令 /open");
+        assert!(matches!(ui.view, View::Room));
     }
 
     #[test]
@@ -5014,26 +5093,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-
-        ui.view = View::Dm("bob".into());
-        ui.input = "/msg bob 看一下".into();
-        ui.cursor = ui.input.chars().count();
-        room_key(
-            &mut ui,
-            enter(),
-            &mut hist,
-            &mut pos,
-            Some(&tx),
-            &mut inflight,
-        );
-        match rx.try_recv().unwrap() {
-            ClientMsg::Dm { to, text, ask } => {
-                assert_eq!(to, "bob");
-                assert_eq!(text, "看一下");
-                assert!(!ask);
-            }
-            other => panic!("{other:?}"),
-        }
     }
 
     pub(super) fn cell_at(term: &Terminal<TestBackend>, needle: &str) -> Option<(u16, u16)> {
@@ -5131,7 +5190,10 @@ mod tests {
         let line = super::status::hint(&ui, 48);
         assert_eq!(line.spans[0].style.fg, Some(ui.palette.dim));
         assert_ne!(ui.palette.dim, ui.palette.gold);
-        assert!(line.spans.iter().all(|s| s.style.fg != Some(ui.palette.gold)));
+        assert!(line
+            .spans
+            .iter()
+            .all(|s| s.style.fg != Some(ui.palette.gold)));
 
         press(
             &mut ui,
@@ -5164,7 +5226,10 @@ mod tests {
         let queued = super::status::hint(&ui, 48);
         let queued_text = hint_text(&ui);
         assert!(queued_text.contains("排队 2"), "{queued_text}");
-        assert!(queued.spans.iter().all(|s| s.style.fg != Some(ui.palette.gold)));
+        assert!(queued
+            .spans
+            .iter()
+            .all(|s| s.style.fg != Some(ui.palette.gold)));
 
         let mut inflight = None;
         room_key(
