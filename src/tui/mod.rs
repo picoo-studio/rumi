@@ -88,6 +88,12 @@ struct Bubble {
     ts: u64,
 }
 
+#[derive(Clone, Default)]
+struct Place {
+    cwd: String,
+    context: String,
+}
+
 struct Inflight {
     cancel: watch::Sender<bool>,
     job: JobReq,
@@ -143,7 +149,11 @@ struct UiState {
     pub agents: Vec<String>,
     pub mounts: Vec<String>,
     pub backends: Vec<Backend>,
+    /// Working directory and context path for mounts this client owns.
+    places: HashMap<String, Place>,
     pub drop_voice: Option<String>,
+    /// After `drop_voice`, start this mount again in its saved directory.
+    rewarm: Option<String>,
     pub view: View,
     pub bubbles: Vec<Bubble>,
     pub input: String,
@@ -219,7 +229,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         agents: Vec::new(),
         mounts: Vec::new(),
         backends: Vec::new(),
+        places: HashMap::new(),
         drop_voice: None,
+        rewarm: None,
         view: View::Room,
         bubbles: Vec::new(),
         input: String::new(),
@@ -333,6 +345,11 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         let _ = cancel.send(true);
                     }
                     copilot::drop_voice(&name);
+                    if ui.rewarm.as_deref() == Some(name.as_str()) {
+                        ui.rewarm = None;
+                        let dir = voice_dir(&ui, &name, &cwd);
+                        warm_mounted(&name, &dir);
+                    }
                 }
                 if ui.stop_side {
                     if let Some(job) = side.take() {
@@ -495,7 +512,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             voice_gen = voice_gen.wrapping_add(1);
                             let gen = voice_gen;
                             let name = req.voice.clone();
-                            let cancel = start_voice(req, net, tx.clone(), &bin, &cwd, true, gen);
+                            let dir = voice_dir(&ui, &req.voice, &cwd);
+                            let role = voice_context(&ui, &req.voice);
+                            let cancel =
+                                start_voice(req, net, tx.clone(), &bin, &dir, role, true, gen);
                             voices.insert(name, (gen, cancel));
                         }
                     } else if req.scope == Scope::Dm && !ui.accept_dm {
@@ -594,8 +614,11 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 let _ = net.try_send(ClientMsg::Mount {
                                     name: name.clone(),
                                     on: true,
+                                    cwd: None,
+                                    context: None,
                                 });
-                                warm_mounted(name);
+                                let dir = voice_dir(&ui, name, &cwd);
+                                warm_mounted(name, &dir);
                             }
                         }
                     }
@@ -1143,7 +1166,7 @@ fn handle_cmd(
                 ui.toast = if ui.name.is_empty() {
                     "/名称 起名，Tab 补本机名".into()
                 } else {
-                    "/agent 列出  /agent 名字 挂上，断线还在  /agent -名字 卸下  /stop 停下  /clear 清空".into()
+                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /stop 停下  /clear 清空".into()
                 };
             }
             _ => {
@@ -2163,7 +2186,7 @@ fn start_job(
         if job.rumi {
             run_rumi(job, net, bin, cwd, cancel_rx, false, None, write).await;
         } else {
-            run_plain(job, net, bin, cwd, allow_tools, cancel_rx).await;
+            run_plain(job, net, bin, cwd, allow_tools, cancel_rx, None).await;
         }
         let _ = notes.send(Note::JobIdle(gen));
     });
@@ -2208,6 +2231,7 @@ fn start_voice(
     notes: mpsc::UnboundedSender<Note>,
     bin: &std::path::Path,
     cwd: &std::path::Path,
+    context: Option<String>,
     allow_tools: bool,
     gen: u64,
 ) -> watch::Sender<bool> {
@@ -2216,7 +2240,7 @@ fn start_voice(
     let cwd = cwd.to_path_buf();
     let voice = job.voice.clone();
     tokio::spawn(async move {
-        run_plain(job, net, bin, cwd, allow_tools, cancel_rx).await;
+        run_plain(job, net, bin, cwd, allow_tools, cancel_rx, context).await;
         let _ = notes.send(Note::VoiceIdle(voice, gen));
     });
     cancel
@@ -2229,6 +2253,7 @@ async fn run_plain(
     cwd: std::path::PathBuf,
     allow_tools: bool,
     cancel: watch::Receiver<bool>,
+    context: Option<String>,
 ) {
     let _ = net
         .send(prog(&job, Phase::Thinking, "正在接通中".into()))
@@ -2245,7 +2270,28 @@ async fn run_plain(
     if !job.voice.is_empty() {
         prompt.insert_str(0, &format!("你的名字是 {}。用这个身份回话。\n", job.voice));
     }
-    let opts = packed(bin, cwd, with_log(prompt, &job), "plain", rec);
+    let mut prompt_log = None;
+    if let Some(path) = context.as_deref().filter(|p| !p.is_empty()) {
+        match crate::backends::read_context(path) {
+            Ok(body) => {
+                let (model, logged) = crate::prompt::with_role(
+                    &prompt,
+                    &body,
+                    &crate::short_path(std::path::Path::new(path)),
+                );
+                prompt = model;
+                prompt_log = Some(logged);
+            }
+            Err(e) => {
+                finish(&net, &job, Err(e)).await;
+                return;
+            }
+        }
+    }
+    let mut opts = packed(bin, cwd, with_log(prompt, &job), "plain", rec);
+    if let Some(logged) = prompt_log {
+        opts.prompt_log = Some(with_log(logged, &job));
+    }
     finish(
         &net,
         &job,
@@ -2612,6 +2658,7 @@ fn packed(
         bin,
         cwd,
         prompt,
+        prompt_log: None,
         images: Vec::new(),
         kind,
         rec,
@@ -2833,6 +2880,7 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ui.agents = agents;
             ui.mounts = owned;
             ui.backends = backends;
+            sync_places(ui);
             for item in room {
                 if !seen_hist(ui, &item) {
                     apply_hist(ui, item);
@@ -2855,6 +2903,7 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ui.agents = agents;
             ui.devices = devices;
             ui.backends = backends;
+            sync_places(ui);
         }
         ServerMsg::Name { name } => {
             let old = std::mem::replace(&mut ui.name, name.clone());
@@ -3332,12 +3381,13 @@ fn extra_agents(ui: &UiState) -> Vec<String> {
     names
 }
 
-fn warm_mounted(name: &str) {
+fn warm_mounted(name: &str, cwd: &std::path::Path) {
     let bin = copilot::which_bin();
     let voice = name.to_string();
+    let cwd = cwd.to_path_buf();
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
-            if let Err(e) = copilot::warm_voice(&voice, bin).await {
+            if let Err(e) = copilot::warm_voice(&voice, bin, &cwd).await {
                 crate::log_err_here(&format!("{voice} 挂进程失败: {e}"));
             }
         });
@@ -3349,9 +3399,48 @@ async fn hang_agent(net: &mpsc::Sender<ClientMsg>, name: &str) {
         .send(ClientMsg::Mount {
             name: name.to_string(),
             on: true,
+            cwd: None,
+            context: None,
         })
         .await;
-    warm_mounted(name);
+    warm_mounted(name, &copilot::cwd());
+}
+
+fn voice_dir(ui: &UiState, name: &str, fallback: &std::path::Path) -> std::path::PathBuf {
+    ui.places
+        .get(name)
+        .map(|p| p.cwd.as_str())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
+fn voice_context(ui: &UiState, name: &str) -> Option<String> {
+    ui.places.get(name).and_then(|p| {
+        if p.context.is_empty() {
+            None
+        } else {
+            Some(p.context.clone())
+        }
+    })
+}
+
+fn sync_places(ui: &mut UiState) {
+    for row in &ui.backends {
+        let slot = ui.places.entry(row.name.clone()).or_default();
+        slot.cwd = row.cwd.clone();
+        slot.context = row.context.clone();
+    }
+}
+
+fn remember_place(ui: &mut UiState, name: &str, cwd: Option<&str>, context: Option<&str>) {
+    let slot = ui.places.entry(name.to_string()).or_default();
+    if let Some(cwd) = cwd {
+        slot.cwd = cwd.to_string();
+    }
+    if let Some(context) = context {
+        slot.context = context.to_string();
+    }
 }
 
 fn agent_list(ui: &UiState) -> String {
@@ -3360,13 +3449,24 @@ fn agent_list(ui: &UiState) -> String {
         if rows.iter().any(|row| &row.name == name) {
             continue;
         }
+        let place = ui.places.get(name);
         rows.push(Backend {
             name: name.clone(),
             owner: ui.name.clone(),
             state: crate::backends::ONLINE.into(),
+            cwd: place.map(|p| p.cwd.clone()).unwrap_or_default(),
+            context: place.map(|p| p.context.clone()).unwrap_or_default(),
         });
     }
     for row in &mut rows {
+        if let Some(place) = ui.places.get(&row.name) {
+            if !place.cwd.is_empty() {
+                row.cwd = place.cwd.clone();
+            }
+            if !place.context.is_empty() {
+                row.context = place.context.clone();
+            }
+        }
         if ui.mounts.iter().any(|name| name == &row.name) && copilot::voice_ready(&row.name) {
             row.state = crate::backends::READY.into();
         }
@@ -3375,51 +3475,92 @@ fn agent_list(ui: &UiState) -> String {
 }
 
 fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
-    if arg.trim().is_empty() {
-        ui.toast = agent_list(ui);
-        return;
-    }
-    let (on, name) = if let Some(rest) = arg.strip_prefix('-') {
-        (false, rest.trim())
-    } else {
-        (true, arg)
-    };
-    if name == "copilot" || name == RUMI || !valid_name(name) {
-        ui.toast = "用法 /agent 名字，卸下用 /agent -名字".into();
-        return;
-    }
-    let Some(tx) = net_tx else {
-        ui.toast = if on {
-            "没连上，挂不上".into()
-        } else {
-            "没连上，卸不下".into()
-        };
-        return;
-    };
-    if on {
-        if ui.mounts.iter().any(|n| n == name) {
-            ui.toast = format!("{name} 已经挂着");
+    let cmd = match crate::backends::parse_agent(arg) {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            ui.toast = e;
             return;
         }
-        if ui.mounts.len() >= 8 {
-            ui.toast = "最多 8 个".into();
-            return;
+    };
+    match cmd {
+        crate::backends::AgentCmd::List => {
+            ui.toast = agent_list(ui);
         }
-        ui.mounts.push(name.to_string());
-        let _ = tx.try_send(ClientMsg::Mount {
-            name: name.to_string(),
-            on: true,
-        });
-        warm_mounted(name);
-        ui.toast = format!("挂上 {name}");
+        crate::backends::AgentCmd::Unmount { name } => {
+            let Some(tx) = net_tx else {
+                ui.toast = "没连上，卸不下".into();
+                return;
+            };
+            ui.mounts.retain(|n| n != &name);
+            ui.places.remove(&name);
+            if ui.rewarm.as_deref() == Some(name.as_str()) {
+                ui.rewarm = None;
+            }
+            ui.drop_voice = Some(name.clone());
+            let _ = tx.try_send(ClientMsg::Mount {
+                name: name.clone(),
+                on: false,
+                cwd: None,
+                context: None,
+            });
+            ui.toast = format!("卸下 {name}");
+        }
+        crate::backends::AgentCmd::Mount { name, cwd, context } => {
+            let (cwd, context) =
+                match crate::backends::check_paths(cwd.as_deref(), context.as_deref()) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        ui.toast = e;
+                        return;
+                    }
+                };
+            let Some(tx) = net_tx else {
+                ui.toast = "没连上，挂不上".into();
+                return;
+            };
+            let fresh = !ui.mounts.iter().any(|n| n == &name);
+            if fresh {
+                if ui.mounts.len() >= 8 {
+                    ui.toast = "最多 8 个".into();
+                    return;
+                }
+                ui.mounts.push(name.clone());
+            } else if cwd.is_none() && context.is_none() {
+                ui.toast = format!("{name} 已经挂着");
+                return;
+            }
+            remember_place(ui, &name, cwd.as_deref(), context.as_deref());
+            let _ = tx.try_send(ClientMsg::Mount {
+                name: name.clone(),
+                on: true,
+                cwd: cwd.clone(),
+                context: context.clone(),
+            });
+            if fresh {
+                let dir = voice_dir(ui, &name, &copilot::cwd());
+                warm_mounted(&name, &dir);
+            } else if cwd.is_some() {
+                ui.drop_voice = Some(name.clone());
+                ui.rewarm = Some(name.clone());
+            }
+            let place = ui.places.get(&name).cloned().unwrap_or_default();
+            ui.toast = mount_toast(&name, &place, fresh);
+        }
+    }
+}
+
+fn mount_toast(name: &str, place: &Place, fresh: bool) -> String {
+    let mount = crate::backends::Mount {
+        owner: String::new(),
+        cwd: place.cwd.clone(),
+        context: place.context.clone(),
+    };
+    let note = crate::backends::mounted_note("", name, &mount, fresh);
+    let text = note.trim();
+    if fresh {
+        text.trim_start().to_string()
     } else {
-        ui.mounts.retain(|n| n != name);
-        ui.drop_voice = Some(name.to_string());
-        let _ = tx.try_send(ClientMsg::Mount {
-            name: name.to_string(),
-            on: false,
-        });
-        ui.toast = format!("卸下 {name}");
+        text.replacen("更新", "已更新", 1)
     }
 }
 
@@ -4382,7 +4523,9 @@ mod tests {
             agents: Vec::new(),
             mounts: Vec::new(),
             backends: Vec::new(),
+            places: HashMap::new(),
             drop_voice: None,
+            rewarm: None,
             view: View::Room,
             bubbles: vec![
                 Bubble {
@@ -4786,9 +4929,16 @@ mod tests {
         let mut inflight = None;
         handle_cmd(&mut ui, "/agent coder", Some(&tx), &mut inflight);
         match rx.try_recv().unwrap() {
-            ClientMsg::Mount { name, on } => {
+            ClientMsg::Mount {
+                name,
+                on,
+                cwd,
+                context,
+            } => {
                 assert_eq!(name, "coder");
                 assert!(on);
+                assert!(cwd.is_none());
+                assert!(context.is_none());
             }
             other => panic!("{other:?}"),
         }
@@ -4822,7 +4972,7 @@ mod tests {
 
         handle_cmd(&mut ui, "/agent -coder", Some(&tx), &mut inflight);
         match rx.try_recv().unwrap() {
-            ClientMsg::Mount { name, on } => {
+            ClientMsg::Mount { name, on, .. } => {
                 assert_eq!(name, "coder");
                 assert!(!on);
             }
@@ -4841,11 +4991,15 @@ mod tests {
                 name: "coder".into(),
                 owner: "alice".into(),
                 state: "ready".into(),
+                cwd: String::new(),
+                context: String::new(),
             },
             Backend {
                 name: "vision".into(),
                 owner: "bob".into(),
                 state: "mounted".into(),
+                cwd: String::new(),
+                context: String::new(),
             },
         ];
         let mut inflight = None;
@@ -4867,6 +5021,76 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
         assert!(ui.toast.contains("已挂"), "{}", ui.toast);
+    }
+
+    #[test]
+    fn agent_command_checks_paths_and_lists_without_the_role_body() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut ui = sample();
+        let mut inflight = None;
+        let root = std::env::temp_dir().join(format!(
+            "rumi-ui-agent-{}-{}",
+            std::process::id(),
+            crate::protocol::nid()
+        ));
+        let work = root.join("repo");
+        let role = root.join("role.md");
+        std::fs::create_dir_all(&work).unwrap();
+        let secret = "SECRET_ROLE_BODY 不要出现在房间里";
+        std::fs::write(&role, secret).unwrap();
+        let arg = format!(
+            "max-restaurant --cwd {} --context {}",
+            work.display(),
+            role.display()
+        );
+        handle_cmd(&mut ui, &format!("/agent {arg}"), Some(&tx), &mut inflight);
+        match rx.try_recv().unwrap() {
+            ClientMsg::Mount {
+                name,
+                on,
+                cwd,
+                context,
+            } => {
+                assert_eq!(name, "max-restaurant");
+                assert!(on);
+                assert_eq!(
+                    cwd.as_deref(),
+                    Some(std::fs::canonicalize(&work).unwrap().to_str().unwrap())
+                );
+                assert_eq!(
+                    context.as_deref(),
+                    Some(std::fs::canonicalize(&role).unwrap().to_str().unwrap())
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(ui.toast.contains("挂上 max-restaurant"), "{}", ui.toast);
+        assert!(ui.toast.contains("上下文"), "{}", ui.toast);
+        assert!(!ui.toast.contains(secret), "{}", ui.toast);
+
+        handle_cmd(
+            &mut ui,
+            "/agent max-restaurant --cwd /no/such/rumi-dir",
+            Some(&tx),
+            &mut inflight,
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(ui.toast.contains("工作目录不存在"), "{}", ui.toast);
+        assert!(!ui.toast.contains(secret));
+
+        handle_cmd(
+            &mut ui,
+            &format!("/agent max-restaurant --context {}", work.display()),
+            Some(&tx),
+            &mut inflight,
+        );
+        assert!(ui.toast.contains("上下文不是文件"), "{}", ui.toast);
+
+        handle_cmd(&mut ui, "/agent", Some(&tx), &mut inflight);
+        assert!(ui.toast.contains("有上下文"), "{}", ui.toast);
+        assert!(ui.toast.contains("repo") || ui.toast.contains(&work.display().to_string()), "{}", ui.toast);
+        assert!(!ui.toast.contains(secret), "{}", ui.toast);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

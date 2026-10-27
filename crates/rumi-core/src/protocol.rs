@@ -173,9 +173,16 @@ pub enum ClientMsg {
     },
     /// This client owns a named agent. Each name is its own copilot process.
     /// Kept across disconnect. Removed only by `/agent -名字`.
+    /// `cwd` and `context` are optional paths on the owner machine. Omit them
+    /// to leave a saved place unchanged. The context value is a file path,
+    /// never the file body.
     Mount {
         name: String,
         on: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
     },
     /// Owner reports whether that mounted copilot process can take work.
     /// Not written to agents.json. Cleared when the owner disconnects.
@@ -205,6 +212,12 @@ pub struct Backend {
     #[serde(default)]
     pub owner: String,
     pub state: String,
+    /// Working directory on the owner machine. Empty means the owner's current directory.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cwd: String,
+    /// Path of the role file. Empty means none. The file body is not on the wire.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub context: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
