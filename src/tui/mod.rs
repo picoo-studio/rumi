@@ -4995,8 +4995,18 @@ mod tests {
         }
     }
 
+    /// The data dir is process-wide; give the name a duty so tests do not depend on order.
+    fn give_duty(name: &str) {
+        if let Some(dir) = crate::data_dir() {
+            let agents = dir.join("agents");
+            std::fs::create_dir_all(&agents).unwrap();
+            std::fs::write(agents.join(format!("{name}.md")), "测试职责").unwrap();
+        }
+    }
+
     #[test]
     fn agent_command_mounts_and_at_routes() {
+        give_duty("coder");
         let (tx, mut rx) = mpsc::channel(4);
         let mut ui = sample();
         let mut inflight = None;
@@ -5098,6 +5108,7 @@ mod tests {
 
     #[test]
     fn agent_command_checks_paths_and_lists_without_the_role_body() {
+        give_duty("max-restaurant");
         let (tx, mut rx) = mpsc::channel(4);
         let mut ui = sample();
         let mut inflight = None;

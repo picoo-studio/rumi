@@ -4376,6 +4376,7 @@ mod tests {
         )
         .unwrap();
         write_duty(&dir, "max-bridge", "桥");
+        write_duty(&dir, "max-restaurant", "餐厅");
         let cwd = std::fs::canonicalize(&work).unwrap().display().to_string();
         let context = std::fs::canonicalize(&role).unwrap().display().to_string();
 
