@@ -176,8 +176,8 @@ rumi jobs：列出数据目录里的派发，默认最近 20 条。rumi jobs ID 
 
 --http-port 开启后只绑 127.0.0.1。POST /assign 的 JSON：text、from（默认 HTTP）、runner、to（私信对方）、wait（默认 false）。鉴权 Authorization: Bearer 口令，或 X-Rumi-Token，或 ?token=，口令与 --token 相同。不等待时 202，有 job id 就带上；wait 为 true 则等到完成、失败或超时（600 秒）。POST /webhook 把 text、message、content 或纯文本转成同样的派发，from 默认 Webhook。
 
-回车只发话，不拉 copilot。进房间就能 @。
-房间里没写 @ 的话交给 rumi。句中 @copilot 问本机，不续会话。@名字 问对方。@rumi 先认是不是改编辑器，是才改，要授权。
+回车发送给 rumi-bot。进房间就能 @。
+房间里没写 @ 的话交给 rumi-bot。@rumi、@copilot 是 @rumi-bot 的兼容别名，同一执行池，不再先分类或限制只能改编辑器。工具仍按修改授权和 permissions.json 放行。@名字 问对方。
 /agent 列出挂载。/agent 名字 在这台机器挂一个独立 copilot，写入 agents.json，断线、重启都还在。agents/名字.md 有正文才算这个 agent，正文是职责，缺一边不算。/agent 名字 --cwd 目录 --context 文件 给它单独的工作目录和角色文件（都要存在，~ 会展开）。角色正文不进房间，列表只显示目录和有没有上下文。/agent -名字 卸下。就绪是进程已起来，在线是主人在、进程还在拉起，已挂是主人不在。对 rumi 说「建一个叫名字的 agent」同样挂上，没名字会问。
 /update 编译并重启。/restart 重启。/stop 停下。/clear 清空当前这列，重开一列。
 / 和 @ 用 Tab 补全。自己的话在右边。

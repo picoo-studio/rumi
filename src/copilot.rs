@@ -125,25 +125,6 @@ pub fn steer_prompt(
     Ok(s)
 }
 
-pub fn classify_prompt(agent: &str, asker: &str, text: &str) -> Result<String, String> {
-    Ok(crate::prompt::section_from(agent, "CONTEXT")?
-        + &crate::prompt::classify(agent, asker, text)?)
-}
-
-pub fn rumi_chat_prompt(
-    agent: &str,
-    asker: &str,
-    text: &str,
-    transcript: &[Line],
-) -> Result<String, String> {
-    let recent = recent_lines(transcript);
-    let identity = crate::prompt::section_from(agent, "RUMI_CHAT")?
-        + &crate::prompt::section_from(agent, "CONTEXT")?;
-    Ok(crate::prompt::assemble(
-        &identity, "", &recent, "", asker, text,
-    ))
-}
-
 pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
     let line = line.trim();
     if line.is_empty() {
@@ -1607,10 +1588,6 @@ custom-intent
 custom-tools
 ## ROOM_ONLY
 custom-only
-## RUMI_CHAT
-custom-chat
-## CLASSIFY
-custom-classify {asker} {text}
 ## STEER
 custom-steer {asker} {prior}
 ## CONTEXT
@@ -1626,16 +1603,10 @@ custom-context
             assert!(prompt.contains("custom-context"), "{prompt}");
             assert!(!prompt.contains("你是 rumi"), "{prompt}");
         }
-        let chat = rumi_chat_prompt(body, "ada", "ask", &[]).unwrap();
-        assert!(chat.contains("custom-chat\ncustom-context"), "{chat}");
-        let classify = classify_prompt(body, "ada", "ask").unwrap();
-        assert!(classify.contains("custom-classify ada ask"), "{classify}");
         let steer = steer_prompt(body, "ada", "ask", "progress", "log").unwrap();
         assert!(steer.contains("custom-steer ada progress"), "{steer}");
         assert!(steer.contains("log"), "{steer}");
         assert!(prompt_for("", Scope::Room, "ada", "ask", &[], true, true).is_err());
-        assert!(rumi_chat_prompt("", "ada", "ask", &[]).is_err());
-        assert!(classify_prompt("", "ada", "ask").is_err());
         assert!(steer_prompt("", "ada", "ask", "", "").is_err());
     }
 
@@ -1659,24 +1630,6 @@ custom-context
         assert!(!chat.contains("然后再调工具"));
         assert!(!chat.contains("账本"));
         assert!(!chat.contains("触发："));
-        assert!(!rumi_chat_prompt(agent, "ada", "在吗", &[])
-            .unwrap()
-            .contains("账本"));
-        assert!(!classify_prompt(agent, "ada", "在吗")
-            .unwrap()
-            .contains("账本"));
-        assert!(!classify_prompt(agent, "ada", "在吗")
-            .unwrap()
-            .contains("触发："));
-        let classified = classify_prompt(agent, "ada", "在吗").unwrap();
-        assert!(!classified.contains("再说你会不会改"));
-        assert!(classified.contains("不要说不改"));
-        assert!(classified.contains("不要只回复记下"));
-        assert!(classified.contains("落点点名了"));
-        assert!(classified.contains("AGENT"));
-        let chat = rumi_chat_prompt(agent, "ada", "在吗", &[]).unwrap();
-        assert!(!chat.contains("不是在改编辑器"));
-        assert!(chat.contains("不要解释自己不改"));
         assert!(room.starts_with("身份:\n"), "{room}");
         assert!(chat.starts_with("身份:\n"), "{chat}");
     }
@@ -1704,18 +1657,21 @@ custom-context
         let room_at = prompt.find("房间最近:").expect(&prompt);
         let ask_at = prompt.find("当前消息（来自 bea）:").expect(&prompt);
         assert!(room_at < ask_at, "{prompt}");
-        let chat = rumi_chat_prompt(
+        let chat = prompt_for(
             crate::prompt::DEFAULT_AGENT,
+            Scope::Room,
             "bea",
             "在吗",
             &[Line {
                 from: "ada".into(),
                 text: "你好".into(),
             }],
+            false,
+            false,
         )
         .unwrap();
         assert!(chat.contains("房间最近:\nada: 你好\n"), "{chat}");
-        assert!(!chat.contains("频道:"), "{chat}");
+        assert!(chat.contains("频道: 房间"), "{chat}");
     }
 
     #[test]

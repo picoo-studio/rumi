@@ -49,6 +49,7 @@ struct AskFlags {
     images: Vec<Image>,
     /// Silent dispatcher that should also receive DM progress.
     watch: Option<String>,
+    relay_path: Vec<String>,
 }
 
 struct Job {
@@ -69,6 +70,7 @@ struct Job {
     rumi: bool,
     /// Silent session to also receive this job's DM progress. Not a peer.
     watch: Option<String>,
+    relay_path: Vec<String>,
 }
 
 /// One live socket. The map key is the person's name for the seat that holds it,
@@ -1076,7 +1078,7 @@ impl Inner {
                     return name.to_string();
                 }
                 let raw = runner.filter(|r| !r.is_empty());
-                let rumi_edit = ask && raw.as_deref() == Some(RUMI);
+                let rumi_edit = ask && raw.as_deref().is_some_and(crate::protocol::is_rumi);
                 let runner = if rumi_edit {
                     who.clone()
                 } else {
@@ -1128,6 +1130,7 @@ impl Inner {
                             rumi: false,
                             images,
                             watch: None,
+                            relay_path: Vec::new(),
                         },
                     );
                 }
@@ -1196,6 +1199,7 @@ impl Inner {
                             rumi: false,
                             images,
                             watch: None,
+                            relay_path: Vec::new(),
                         },
                     );
                 }
@@ -1265,7 +1269,10 @@ impl Inner {
                         } else {
                             text
                         };
-                        self.emit_terminal(&stored, phase, text);
+                        self.emit_terminal(&stored, phase, text.clone());
+                        if phase == Phase::Done && stored.scope == Scope::Room {
+                            self.relay_answer(&stored, &text);
+                        }
                         // 还有一段 rumi 在跑时，不要把排队的也清掉。/stop 会把两段都停掉，最后一段再清。
                         if stop && self.open_slots(&runner).0 == 0 {
                             self.drop_queued(&runner);
@@ -1454,6 +1461,7 @@ impl Inner {
                 rumi: true,
                 images,
                 watch: None,
+                relay_path: Vec::new(),
             },
         );
     }
@@ -1485,7 +1493,7 @@ impl Inner {
         context: Option<String>,
     ) -> String {
         let name = raw.trim();
-        if name == RUMI {
+        if crate::protocol::is_rumi(name) {
             self.send_to(
                 who,
                 &ServerMsg::Err {
@@ -1747,6 +1755,7 @@ impl Inner {
                     rumi: false,
                     images: vec![],
                     watch: Some(session.to_string()),
+                    relay_path: Vec::new(),
                 },
             );
             return session.to_string();
@@ -1770,12 +1779,21 @@ impl Inner {
                 rumi: false,
                 images: vec![],
                 watch: Some(session.to_string()),
+                relay_path: Vec::new(),
             },
         );
         session.to_string()
     }
 
     fn resolve_runner(&self, explicit: Option<&str>) -> Result<String, String> {
+        let explicit = explicit.map(|name| {
+            let name = name.trim();
+            if crate::protocol::is_rumi(name) {
+                RUMI
+            } else {
+                name
+            }
+        });
         let names = self.dispatch_agents();
         crate::backends::choose_runner(
             explicit,
@@ -1827,7 +1845,7 @@ impl Inner {
         mut flags: AskFlags,
     ) {
         let editor;
-        let runner = if runner == RUMI {
+        let runner = if crate::protocol::is_rumi(runner) {
             let Some(name) = self.runner_host(RUMI) else {
                 self.send_to(
                     asker,
@@ -1872,6 +1890,7 @@ impl Inner {
                 edit: flags.edit,
                 rumi: flags.rumi,
                 watch: flags.watch,
+                relay_path: flags.relay_path,
             },
         );
         self.remember_job(&job_id, if launch_now { "inflight" } else { "queued" }, "");
@@ -2023,6 +2042,63 @@ impl Inner {
                 ts: now_ms(),
             },
             watch.as_deref(),
+        );
+    }
+
+    fn relay_answer(&mut self, job: &Job, text: &str) {
+        let Some(address) = text.trim_start().strip_prefix('@') else {
+            return;
+        };
+        let mut names = self.agents();
+        names.extend(["rumi".to_string(), "copilot".to_string()]);
+        names.extend(self.mounts.keys().cloned());
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        names.dedup();
+        let separator = |c: char| c.is_whitespace() || "，。！？、,.!?:：;；".contains(c);
+        let Some((target, body)) = names.iter().find_map(|name| {
+            let rest = address.strip_prefix(name.as_str())?;
+            if !rest.is_empty() && !rest.starts_with(separator) {
+                return None;
+            }
+            let target = if crate::protocol::is_rumi(name) {
+                RUMI
+            } else {
+                name
+            };
+            Some((target.to_string(), rest.trim_start_matches(separator)))
+        }) else {
+            return;
+        };
+        let sender = shown_runner(job);
+        if body.is_empty() || target == sender {
+            return;
+        }
+        if job.relay_path.contains(&target) {
+            self.note(&format!("{sender} → {target} 未派发：同一链路不重复调用 agent。"));
+            return;
+        }
+        if self.runner_host(&target).is_none() {
+            self.note(&format!(
+                "{sender} → {target} 未派发：{}",
+                crate::backends::offline_reason(&target, self.counts(&target))
+            ));
+            return;
+        }
+        let mut relay_path = job.relay_path.clone();
+        relay_path.push(sender.clone());
+        self.assign(
+            &target,
+            Scope::Room,
+            &sender,
+            None,
+            body.to_string(),
+            AskFlags {
+                edit: false,
+                rumi: false,
+                images: Vec::new(),
+                watch: None,
+                relay_path,
+            },
         );
     }
 
@@ -2749,6 +2825,199 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn room_agent_relay_reaches_target_and_publishes_reply_without_looping() {
+        for streamed in [false, true] {
+            let data = scratch();
+            write_duty(&data, "max-aide", "回复已收到");
+            let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+                .await
+                .unwrap();
+            let mut owner = Conn::edit(hub.addr, "mac").await;
+            until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+            owner
+                .send(&ClientMsg::Mount {
+                    name: "max-aide".into(),
+                    on: true,
+                    cwd: None,
+                    context: None,
+                })
+                .await;
+            until(&mut owner, |m| matches!(m, ServerMsg::Presence { agents, .. }
+                if agents.iter().any(|name| name == "max-aide"))).await;
+            let mut asker = Conn::join(hub.addr, "alice").await;
+            until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
+            asker
+                .send(&ClientMsg::Say {
+                    text: "测试消息链路".into(),
+                    ask: true,
+                    runner: Some(RUMI.into()),
+                })
+                .await;
+            let ServerMsg::Job { job_id, .. } =
+                until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await
+            else {
+                unreachable!()
+            };
+            let message = " @max-aide，链路测试：收到请回复「已收到」。";
+            if streamed {
+                owner
+                    .send(&ClientMsg::Prog {
+                        job_id: job_id.clone(),
+                        scope: Scope::Room,
+                        asker: "alice".into(),
+                        to: None,
+                        phase: Phase::Replace,
+                        text: message.into(),
+                    })
+                    .await;
+                assert!(!saw_job(&mut owner).await);
+            }
+            owner
+                .send(&ClientMsg::Prog {
+                    job_id,
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    to: None,
+                    phase: Phase::Done,
+                    text: if streamed { "" } else { message }.into(),
+                })
+                .await;
+            let ServerMsg::Job {
+                job_id,
+                asker: source,
+                voice,
+                text,
+                edit,
+                rumi,
+                transcript,
+                ..
+            } = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await
+            else {
+                unreachable!()
+            };
+            assert_eq!(source, RUMI);
+            assert_eq!(voice, "max-aide");
+            assert_eq!(text, "链路测试：收到请回复「已收到」。");
+            assert!(!edit && !rumi);
+            assert!(transcript.iter().any(|line| line.text == message));
+            owner
+                .send(&ClientMsg::Prog {
+                    job_id,
+                    scope: Scope::Room,
+                    asker: source,
+                    to: None,
+                    phase: Phase::Done,
+                    text: "@rumi，已收到".into(),
+                })
+                .await;
+            until(&mut asker, |m| matches!(m, ServerMsg::Prog {
+                runner, phase: Phase::Done, text, ..
+            } if runner == "max-aide" && text == "@rumi，已收到")).await;
+            until(&mut asker, |m| matches!(m, ServerMsg::Sys { text, .. }
+                if text.contains("同一链路不重复调用"))).await;
+            assert!(!saw_job(&mut owner).await);
+            hub.shutdown().await;
+            std::fs::remove_dir_all(data).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn room_agent_relay_ignores_non_addresses_errors_and_dms() {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut runner = Conn::edit(hub.addr, "bob").await;
+        until(&mut runner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut asker = Conn::join(hub.addr, "alice").await;
+        until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        for (scope, phase, answer) in [
+            (Scope::Room, Phase::Done, "示例 @rumi 内容"),
+            (Scope::Room, Phase::Done, "@rumi-extra 内容"),
+            (Scope::Room, Phase::Done, "@rumi，"),
+            (Scope::Room, Phase::Done, "@bob 自己"),
+            (Scope::Room, Phase::Error, "@rumi 错误"),
+            (Scope::Dm, Phase::Done, "@rumi 私信"),
+        ] {
+            asker
+                .send(&if scope == Scope::Room {
+                    ClientMsg::Say {
+                        text: "test".into(),
+                        ask: true,
+                        runner: Some("bob".into()),
+                    }
+                } else {
+                    ClientMsg::Dm {
+                        to: "bob".into(),
+                        text: "test".into(),
+                        ask: true,
+                    }
+                })
+                .await;
+            let ServerMsg::Job { job_id, to, .. } =
+                until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
+            else {
+                unreachable!()
+            };
+            runner
+                .send(&ClientMsg::Prog {
+                    job_id: job_id.clone(),
+                    scope,
+                    asker: "alice".into(),
+                    to,
+                    phase,
+                    text: answer.into(),
+                })
+                .await;
+            until(&mut asker, |m| matches!(m, ServerMsg::Prog { job_id: id, phase: p, .. }
+                if id == &job_id && *p == phase)).await;
+            assert!(!saw_job(&mut runner).await, "{answer}");
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn room_agent_relay_reports_unavailable_target() {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut runner = Conn::edit(hub.addr, "bob").await;
+        until(&mut runner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut asker = Conn::join(hub.addr, "alice").await;
+        until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        asker
+            .send(&ClientMsg::Say {
+                text: "test".into(),
+                ask: true,
+                runner: Some("bob".into()),
+            })
+            .await;
+        let ServerMsg::Job { job_id, .. } =
+            until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        std::fs::remove_file(data.join("agents/rumi.md")).unwrap();
+        runner
+            .send(&ClientMsg::Prog {
+                job_id,
+                scope: Scope::Room,
+                asker: "alice".into(),
+                to: None,
+                phase: Phase::Done,
+                text: "@rumi 请处理".into(),
+            })
+            .await;
+        until(&mut asker, |m| matches!(m, ServerMsg::Sys { text, .. }
+            if text.starts_with(&format!("bob → {RUMI} 未派发：")))).await;
+        assert!(!saw_job(&mut runner).await);
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn room_at_runs_on_named_peer() {
         let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
             .await
@@ -2804,7 +3073,8 @@ mod tests {
         assert!(matches!(rejected, ServerMsg::Err { message } if message.contains("自动挂载")));
         assert_eq!(crate::backends::load(&data)[RUMI].owner, "owner");
 
-        let updated = crate::prompt::DEFAULT_AGENT.replace("简体中文，短。", "CUSTOM_CHAT");
+        let updated =
+            crate::prompt::DEFAULT_AGENT.replace("代表本机用简体中文回复", "CUSTOM_TOOLS");
         std::fs::write(data.join("agents/rumi.md"), &updated).unwrap();
         let mut dispatcher = Conn::ghost(hub.addr).await;
         let ok = until(&mut dispatcher, |m| matches!(m, ServerMsg::Ok { .. })).await;
@@ -2824,6 +3094,73 @@ mod tests {
         );
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bot_aliases_share_the_workspace_and_publish_one_answer() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+            .await
+            .unwrap();
+        let mut owner = Conn::edit(hub.addr, "owner").await;
+        until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut dispatch = Conn::ghost(hub.addr).await;
+        until(&mut dispatch, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        for alias in [RUMI, "rumi", "copilot"] {
+            for external in [false, true] {
+                if external {
+                    dispatch
+                        .send(&ClientMsg::Assign {
+                            text: "查日志".into(),
+                            runner: Some(alias.into()),
+                            from: Some("external".into()),
+                            to: None,
+                        })
+                        .await;
+                } else {
+                    owner
+                        .send(&ClientMsg::Say {
+                            text: "查日志".into(),
+                            ask: true,
+                            runner: Some(alias.into()),
+                        })
+                        .await;
+                }
+                let ServerMsg::Job {
+                    job_id,
+                    asker,
+                    rumi,
+                    edit,
+                    voice,
+                    ..
+                } = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await
+                else {
+                    unreachable!()
+                };
+                assert!(rumi, "{alias}");
+                assert_eq!(edit, !external, "{alias}");
+                assert!(voice.is_empty(), "{alias}");
+                owner
+                    .send(&ClientMsg::Prog {
+                        job_id: job_id.clone(),
+                        scope: Scope::Room,
+                        asker,
+                        to: None,
+                        phase: Phase::Done,
+                        text: "查完了".into(),
+                    })
+                    .await;
+                until(&mut owner, |m| {
+                    matches!(m, ServerMsg::Prog {
+                    job_id: id, runner, phase: Phase::Done, text, ..
+                } if id == &job_id && runner == RUMI && text == "查完了")
+                })
+                .await;
+                assert!(timeout(Duration::from_millis(100), owner.recv())
+                    .await
+                    .is_err());
+            }
+        }
+        hub.shutdown().await;
     }
 
     #[tokio::test]

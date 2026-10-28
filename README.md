@@ -10,21 +10,31 @@ Workbench features are split by file ownership. HTTP ingress listens when `--htt
 
 Each room or DM job gets a bounded pack with labeled sections, not the archive dumped in whole. Budgets live in `src/prompt.rs`.
 
-rumi is an automatically mounted agent owned by the active editing workspace.
+`rumi-bot` unifies the former `@rumi` and `@copilot` entry points and is
+automatically mounted on the active editing workspace. Both old names remain
+routing aliases; completion and the mount table use `rumi-bot`. Bare room
+messages use it too. All three names share the same two-turn execution pool.
+Authorized jobs use the normal tool-enabled Copilot prompt directly: no
+EDIT/CHAT classifier, editor-only scope, or separate text-only chat mode.
+Editing grants and `permissions.json` still apply. A completed answer is
+published once, without a second copy as a system notice.
+
 Its description is `agents/rumi.md` in the data directory (`~/.rumi` by default).
 The repository's [agents/rumi.md](agents/rumi.md) seeds that file on first start;
 existing descriptions are never overwritten. Edit the data-directory file to
-change the next job without rebuilding. Its `EDIT`, `INTENT`, `ROOM_TOOLS`,
-`ROOM_ONLY`, `RUMI_CHAT`, `STEER`, `CLASSIFY`, and `CONTEXT` sections hold the
+change the next job without rebuilding. Its `ROOM_TOOLS`,
+`ROOM_ONLY`, `STEER`, and `CONTEXT` sections hold the
 behavior prompts; code only selects modes and assembles context. Templates use
-`{asker}`, `{text}`, and `{prior}` where applicable. Missing or empty required
+`{asker}` and `{prior}` where applicable. Missing or empty required
 sections fail the job explicitly. A legacy nonempty `intent.txt` is migrated
 into `INTENT` when the description is first created; later changes belong in
-`agents/rumi.md`, not `intent.txt`.
+`agents/rumi.md`, not `intent.txt`. The filename is retained for compatibility.
+`ROOM_TOOLS`, `ROOM_ONLY`, `STEER`, and `CONTEXT` drive `rumi-bot`; old
+`RUMI_CHAT` and `CLASSIFY` sections in existing files are ignored.
 
 Included on every such prompt:
 
-- **身份** — role text (tools, chat-only, edit, or rumi chat). Room and DM prompts also name the channel.
+- **身份** — role text (tools or chat-only). Room and DM prompts also name the channel.
 - **房间最近** — settled lines already attached to the job, at most 8, each clipped. This is the room as workbench memory. After `/clear` the hub attaches none, and this section is left out. `log/chat` is not read back to fill it.
 - **上一轮** — one line from the previous archived turn (who, and a short ask). Not the turn file, and not a path list.
 
@@ -32,7 +42,7 @@ Included only when the user message contains 日志, 上一轮, or 留档:
 
 - **上一轮摘录** — head and tail of that previous turn, clipped, with a reminder not to write out secrets.
 
-Not pasted in: the whole of `log/chat`, older turns, and full run events. Those stay on disk under `log/`. The steer and classify prompts stay two-line judgments and do not use this pack.
+Not pasted in: the whole of `log/chat`, older turns, and full run events. Those stay on disk under `log/`. The steer prompt stays a two-line judgment and does not use this pack.
 
 A mounted agent with `--context` also gets that file as a **角色** section in front of its own prompts. The room, `/agent` listing, and the turn log record the path (or “有上下文”), not the file body.
 
@@ -74,6 +84,13 @@ rumi --host 127.0.0.1 --port 8787 --token secret --edit
 
 One room stays the entry. Work fans out by agent name: `@coder` in the room, or `rumi send --to coder`. Each name is its own `copilot` process on the desktop that mounted it.
 
+An agent's completed room reply beginning with `@name` also sends the remaining
+text as a job to that agent. The original reply stays in the room; the new job
+uses the speaking agent's name as its source. Only the leading address routes:
+mentions inside prose, streaming updates, errors, and DMs do not. Relays do not
+grant editing permission. An unavailable mounted target or a repeated agent in the same
+relay chain produces a room notice instead of silently dropping work or looping.
+
 Inside the TUI on that machine:
 
 ```text
@@ -97,11 +114,12 @@ The copilot process for that name starts in `--cwd` (session `workingDirectory` 
 
 Mounts survive disconnect and a hub restart. A name counts only when `agents.json` has that `{name, owner}` row and `agents/{name}.md` has a body. The markdown is the duty and is sent with the job. Missing either side is not that agent; the json row is still the mount. `/agent -coder` removes one. Saying “建一个叫 coder 的 agent” to rumi mounts it the same way. Up to 8 names per client.
 
-rumi also has a mount row and description and appears in `/agent`. Its mount
+rumi-bot also has a mount row and description and appears in `/agent`. Its mount
 follows the editing workspace automatically; it cannot be manually mounted or
 removed and does not consume one of the eight custom-agent slots. It keeps the
 workspace's existing two-turn execution pool and editing
-permissions. `rumi send --to rumi` uses that same pool, not a separate plain-chat
+permissions. Existing `rumi` mount rows migrate to `rumi-bot`.
+`rumi send --to rumi-bot` (also `--to rumi` or `--to copilot`) uses that same pool, not a separate plain-chat
 backend. The hub sends its description with each rumi job, so remote execution
 uses the hub's current description too. The automatic alias is not an extra
 choice for untargeted dispatch when other runners are available.
@@ -159,8 +177,8 @@ You can paste multiple images before sending. There is no image preview: the
 input only shows the pending image count. With an empty text input, **Backspace**
 removes the last image. Ctrl+V also pastes ordinary clipboard text.
 
-Image messages follow the usual routing: the room defaults to `@rumi`, an explicit
-`@copilot` or `@name` selects that agent, and a DM sends the images to the peer's
+Image messages follow the usual routing: the room defaults to `@rumi-bot`;
+`@rumi` and `@copilot` are aliases, `@name` selects another agent, and a DM sends the images to the peer's
 model. An image without a question asks the model to describe its contents.
 The selected model must support image input.
 

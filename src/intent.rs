@@ -15,17 +15,6 @@ pub enum Intent {
     NeedName,
 }
 
-pub enum Act {
-    Reply(String),
-    Edit {
-        ack: String,
-    },
-    /// 不改。不要向用户解释这个判断。
-    Chat,
-    /// 挂上这个名字。不是改代码。
-    Spawn { name: String, ack: String },
-}
-
 pub fn parse(text: &str) -> Intent {
     let t = text.trim();
     if t.is_empty() || refuses(t) {
@@ -52,54 +41,6 @@ pub fn spawn_name(text: &str) -> Option<String> {
     called_name(t).or_else(|| agent_ident(t))
 }
 
-pub fn needs_confirm(intent: Intent) -> bool {
-    matches!(intent, Intent::Edit | Intent::Unclear)
-}
-
-/// Model text is untrusted. No parseable EDIT, or a reply that backs off, never edits.
-/// 不改时不向用户解释这个判断。
-pub fn decide(raw: &str, may_edit: bool, asker: &str) -> Act {
-    let Some(verdict) = parse_verdict(raw) else {
-        return Act::Chat;
-    };
-    match verdict {
-        Verdict::Agent { name, reply } => {
-            if reply_refuses(&reply) {
-                return chat_or_reply(asker, &reply);
-            }
-            let ack = if reply.is_empty() {
-                spawn_body(&name)
-            } else {
-                reply
-            };
-            Act::Spawn {
-                name,
-                ack: address(asker, &ack),
-            }
-        }
-        Verdict::Chat(reply) => chat_or_reply(asker, &reply),
-        Verdict::Edit(reply) => {
-            if reply_refuses(&reply) {
-                return chat_or_reply(asker, &reply);
-            }
-            if !may_edit {
-                return Act::Reply(address(
-                    asker,
-                    "这是改编辑器行为，你没有修改权限，我不动代码。",
-                ));
-            }
-            let ack = if reply.is_empty() {
-                "收到。这是改编辑器行为，我开始改，改完通知你。"
-            } else {
-                reply.as_str()
-            };
-            Act::Edit {
-                ack: address(asker, ack),
-            }
-        }
-    }
-}
-
 pub fn spawn_notice(asker: &str, name: &str) -> String {
     address(asker, &spawn_body(name))
 }
@@ -110,18 +51,6 @@ pub fn need_name_notice(asker: &str) -> String {
 
 fn spawn_body(name: &str) -> String {
     format!("挂上了 {name}。断线还在。")
-}
-
-pub fn done_notice(asker: &str, summary: &str) -> String {
-    let body = summary.trim();
-    if body.is_empty() {
-        return address(asker, "这轮没有返回说明，无法确认是否完成。");
-    }
-    address(asker, body)
-}
-
-pub fn fail_notice(asker: &str, err: &str) -> String {
-    address(asker, &format!("这轮没改成。{}", clip(err.trim(), 48)))
 }
 
 /// Second line while another rumi turn is still running.
@@ -180,16 +109,6 @@ pub fn halt_notice(asker: &str, prior: &str) -> String {
     address(asker, &format!("停了。前一段走到：{}。", where_at(prior)))
 }
 
-pub fn alter_ack(asker: &str, prior: &str) -> String {
-    address(
-        asker,
-        &format!(
-            "前一段走到：{}。这句是改，前一段停，按这句来。",
-            where_at(prior)
-        ),
-    )
-}
-
 pub fn hold_notice(asker: &str, prior: &str) -> String {
     address(
         asker,
@@ -207,63 +126,6 @@ fn where_at(prior: &str) -> String {
     } else {
         clip(prior, 32)
     }
-}
-
-enum Verdict {
-    Edit(String),
-    Chat(String),
-    Agent { name: String, reply: String },
-}
-
-fn parse_verdict(raw: &str) -> Option<Verdict> {
-    let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
-    let first = lines.next()?;
-    let mut parts = first.splitn(2, char::is_whitespace);
-    let head = parts.next().unwrap_or("");
-    let inline = parts.next().unwrap_or("").trim();
-    let kind = norm(head);
-    if kind == "agent" {
-        let name = inline.split_whitespace().next().unwrap_or("");
-        let name = name.trim_matches(|c: char| "。，,".contains(c));
-        let mut reply = inline
-            .split_whitespace()
-            .skip(1)
-            .collect::<Vec<_>>()
-            .join(" ");
-        for line in lines {
-            if !reply.is_empty() {
-                reply.push('\n');
-            }
-            reply.push_str(line);
-        }
-        if !usable_name(name) {
-            return Some(Verdict::Chat(reply));
-        }
-        return Some(Verdict::Agent {
-            name: name.to_string(),
-            reply,
-        });
-    }
-    let edit = match kind.as_str() {
-        "edit" => true,
-        "chat" => false,
-        _ => return None,
-    };
-    let mut reply = String::new();
-    if !inline.is_empty() {
-        reply.push_str(inline);
-    }
-    for line in lines {
-        if !reply.is_empty() {
-            reply.push('\n');
-        }
-        reply.push_str(line);
-    }
-    Some(if edit {
-        Verdict::Edit(reply)
-    } else {
-        Verdict::Chat(reply)
-    })
 }
 
 fn address(asker: &str, reply: &str) -> String {
@@ -285,11 +147,6 @@ fn clip(s: &str, n: usize) -> String {
         out.push(ch);
     }
     out
-}
-
-fn norm(s: &str) -> String {
-    s.trim_matches(|c: char| !c.is_ascii_alphabetic())
-        .to_ascii_lowercase()
 }
 
 fn agent_ask(t: &str) -> Option<Intent> {
@@ -496,52 +353,6 @@ fn follow_line(t: &str) -> bool {
         .any(|s| t.contains(s))
 }
 
-fn reply_refuses(reply: &str) -> bool {
-    ["不改", "不会改", "不能改", "先不改", "不动代码", "先不动"]
-        .iter()
-        .any(|s| reply.contains(s))
-}
-
-fn narrates_no_edit(reply: &str) -> bool {
-    [
-        "只解释",
-        "只回复",
-        "只回话",
-        "不改仓库",
-        "不是改编辑器",
-        "没解析成",
-    ]
-    .iter()
-    .any(|s| reply.contains(s))
-}
-
-/// 丢掉「这次不改」这类说明。剩下的才是回应。
-fn keep_answer(reply: &str) -> String {
-    let mut out = String::new();
-    for clause in
-        reply.split_inclusive(|c| matches!(c, '。' | '！' | '？' | '；' | '\n' | '!' | '?' | ';'))
-    {
-        let t = clause.trim();
-        if t.is_empty() || reply_refuses(t) || narrates_no_edit(t) {
-            continue;
-        }
-        out.push_str(t);
-    }
-    out.trim()
-        .trim_end_matches(['；', ';', '，', ','])
-        .trim()
-        .to_string()
-}
-
-fn chat_or_reply(asker: &str, reply: &str) -> Act {
-    let kept = keep_answer(reply);
-    if kept.is_empty() {
-        Act::Chat
-    } else {
-        Act::Reply(address(asker, &kept))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,45 +403,6 @@ mod tests {
     }
 
     #[test]
-    fn decide_edits_only_on_confirmed_grant() {
-        match decide("EDIT\n收到，我改光标", true, "奇犽") {
-            Act::Edit { ack } => assert!(ack.starts_with("奇犽"), "{ack}"),
-            Act::Reply(s) => panic!("{s}"),
-            Act::Chat | Act::Spawn { .. } => panic!("not edit"),
-        }
-        assert!(matches!(
-            decide("EDIT\n我来改", false, "bob"),
-            Act::Reply(s) if s.contains("没有修改权限")
-        ));
-        assert!(matches!(
-            decide("CHAT\n这句只是问问", true, "bob"),
-            Act::Reply(_)
-        ));
-        assert!(matches!(decide("EDIT\n先不改", true, "bob"), Act::Chat));
-        assert!(matches!(decide("我随便说说", true, "bob"), Act::Chat));
-        match decide("AGENT coder\n挂上了", false, "bob") {
-            Act::Spawn { name, ack } => {
-                assert_eq!(name, "coder");
-                assert!(ack.starts_with("bob"), "{ack}");
-            }
-            Act::Reply(s) => panic!("{s}"),
-            Act::Edit { .. } | Act::Chat => panic!("not spawn"),
-        }
-        assert!(matches!(
-            decide("AGENT\n没名字", true, "bob"),
-            Act::Chat | Act::Reply(_)
-        ));
-        match decide("CHAT\n对，一样；这次只解释，不改。", true, "bob") {
-            Act::Reply(s) => {
-                assert!(s.contains("一样"), "{s}");
-                assert!(!s.contains("不改"), "{s}");
-                assert!(!s.contains("只解释"), "{s}");
-            }
-            Act::Edit { .. } | Act::Chat | Act::Spawn { .. } => panic!("expected reply"),
-        }
-    }
-
-    #[test]
     fn second_line_is_follow_alter_or_halt() {
         assert_eq!(steer_local("停"), Some(Steer::Halt));
         assert_eq!(steer_local("别做了"), Some(Steer::Halt));
@@ -654,31 +426,4 @@ mod tests {
         assert!(brief("").is_err());
     }
 
-    #[test]
-    fn notice_names_the_asker() {
-        let n = done_notice("奇犽", "光标已改成块状\n其余没动");
-        assert_eq!(n, "奇犽，光标已改成块状\n其余没动");
-        assert!(!n.contains('…'), "{n}");
-        let long = "字".repeat(80);
-        let wide = done_notice("奇犽", &long);
-        assert!(wide.contains(&long), "{wide}");
-        assert!(!wide.contains('…'), "{wide}");
-    }
-
-    #[test]
-    fn notice_preserves_questions_and_incomplete_work() {
-        for body in [
-            "待办要立即执行吗？还没开工。",
-            "已决定沿用现有派发方式，尚未修改。",
-            "修改已完成，验证失败。",
-        ] {
-            assert_eq!(done_notice("奇犽", body), format!("奇犽，{body}"));
-        }
-        assert_eq!(
-            done_notice("奇犽", "  \n"),
-            "奇犽，这轮没有返回说明，无法确认是否完成。"
-        );
-        assert_eq!(done_notice("奇犽", "奇犽，还需确认。"), "奇犽，还需确认。");
-        assert_eq!(done_notice("", "  尚未完成。  "), "尚未完成。");
-    }
 }

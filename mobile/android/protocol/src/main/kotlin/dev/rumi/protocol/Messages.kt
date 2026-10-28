@@ -26,11 +26,11 @@ val RumiJson = Json {
     namingStrategy = JsonNamingStrategy.SnakeCase
 }
 
-const val RUMI = "rumi"
+const val RUMI = "rumi-bot"
 
-/** Hub rule: 1–24 Unicode scalars, no whitespace, no `/`, not [RUMI]. */
+/** Hub rule: 1–24 Unicode scalars, no whitespace, no `/`, no bot name or alias. */
 fun validName(name: String): Boolean {
-    if (name == RUMI) return false
+    if (name == RUMI || name == "rumi" || name == "copilot") return false
     var count = 0
     var i = 0
     while (i < name.length) {

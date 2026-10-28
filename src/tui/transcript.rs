@@ -226,7 +226,7 @@ fn push_bubble(
     };
     let color = speaker_color(&ui.palette);
     let own = head.from == ui.name;
-    let name = if head.from == RUMI {
+    let name = if crate::protocol::is_rumi(&head.from) {
         RUMI.to_string()
     } else if head.kind == Kind::Copilot && own {
         "copilot".into()
@@ -690,7 +690,7 @@ fn reply_quote(group: &[&Bubble]) -> Option<String> {
 }
 
 fn quote_name(b: &Bubble) -> String {
-    if b.kind == Kind::Sys || b.from == RUMI {
+    if b.kind == Kind::Sys || crate::protocol::is_rumi(&b.from) {
         return RUMI.to_string();
     }
     if b.kind == Kind::Copilot {
@@ -836,6 +836,7 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
     }
     let mut names = Vec::with_capacity(ui.peers.len() + 3);
     names.push("copilot".to_string());
+    names.push("rumi".to_string());
     names.push(RUMI.to_string());
     if !ui.name.is_empty() {
         names.push(ui.name.clone());
@@ -856,7 +857,7 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
     if token.is_empty() || token.contains('/') || token.contains('@') {
         return None;
     }
-    if token != RUMI && token != "copilot" && !valid_name(token) {
+    if !crate::protocol::is_rumi(token) && !valid_name(token) {
         return None;
     }
     Some((at + 1 + token.len(), speaker_color(&ui.palette)))

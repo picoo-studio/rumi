@@ -25,7 +25,7 @@ Find the Mac's LAN address (`ipconfig getifaddr en0`, often `192.168.x.x`). In t
 1. Host: that address
 2. Port: `8787`
 3. Token: `secret` (empty if you omitted `--token`)
-4. Name: 1–24 characters, no spaces or `/`, not `rumi`
+4. Name: 1–24 characters, no spaces or `/`; `rumi-bot`, `rumi`, and `copilot` are reserved
 
 Open the app, Connect, type, Send. Your name shows up in the desktop room. Presence lists peers; names with a copilot can be picked when Ask is on.
 

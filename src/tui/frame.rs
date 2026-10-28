@@ -271,7 +271,7 @@ mod tests {
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
         let menu = cell_x(&term, "@bob").unwrap();
-        let agent = cell_x(&term, "@copilot").unwrap();
+        let agent = cell_x(&term, "@rumi-bot").unwrap();
         let typed = cell_x(&term, "❯").unwrap();
         let at = UnicodeWidthStr::width(PROMPT) as u16;
         assert_eq!(typed, 0, "prompt {typed}\n{text}");

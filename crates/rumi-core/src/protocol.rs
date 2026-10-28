@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-pub const RUMI: &str = "rumi";
+pub const RUMI: &str = "rumi-bot";
+
+pub fn is_rumi(name: &str) -> bool {
+    matches!(name, RUMI | "rumi" | "copilot")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Image {
@@ -356,7 +360,7 @@ pub fn nid() -> String {
 
 pub fn valid_name(name: &str) -> bool {
     let n = name.chars().count();
-    name != RUMI && (1..=24).contains(&n) && !name.chars().any(|c| c.is_whitespace() || c == '/')
+    !is_rumi(name) && (1..=24).contains(&n) && !name.chars().any(|c| c.is_whitespace() || c == '/')
 }
 
 /// Label on a dispatched task. Not a peer name: spaces are allowed. `rumi` is allowed.

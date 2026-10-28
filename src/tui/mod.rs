@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::cli::ensure_hub;
 use crate::copilot::{self, Ev, Opts};
-use crate::intent::{self, Act, Intent};
+use crate::intent::{self, Intent};
 use crate::protocol::{
     valid_name, validate_images, Backend, ClientKind, ClientMsg, Device, Hist, Image, Phase, Scope,
     ServerMsg, RUMI, STOPPED,
@@ -1217,10 +1217,10 @@ enum AgentRoute {
 
 fn agent_route(ui: &UiState, text: &str) -> Option<AgentRoute> {
     let hit = find_mention(ui, text)?;
-    if hit.token == RUMI {
+    if crate::protocol::is_rumi(&hit.token) {
         let body = mention_body(text, hit.start, hit.end);
         if body.is_empty() {
-            return Some(AgentRoute::Bad("用法 @rumi 内容".into()));
+            return Some(AgentRoute::Bad(format!("用法 @{RUMI} 内容")));
         }
         return Some(AgentRoute::Rumi);
     }
@@ -1263,7 +1263,12 @@ struct Mention {
 }
 
 fn find_mention(ui: &UiState, text: &str) -> Option<Mention> {
-    let mut names = vec!["copilot".to_string(), RUMI.to_string(), ui.name.clone()];
+    let mut names = vec![
+        "copilot".to_string(),
+        "rumi".to_string(),
+        RUMI.to_string(),
+        ui.name.clone(),
+    ];
     names.extend(ui.peers.iter().cloned());
     names.extend(ui.agents.iter().cloned());
     names.extend(ui.mounts.iter().cloned());
@@ -1313,7 +1318,7 @@ fn locate_mention(text: &str, names: &[String], me: &str) -> Option<Mention> {
 
 /// 对话记录留原话。问模型时才拿掉 @，免得把路由记号当问题。
 fn prompt_text(text: &str) -> String {
-    let names = vec!["copilot".to_string(), RUMI.to_string()];
+    let names = vec![RUMI.to_string(), "copilot".to_string(), "rumi".to_string()];
     match locate_mention(text, &names, "") {
         Some(hit) => mention_body(text, hit.start, hit.end),
         None => text.to_string(),
@@ -2295,7 +2300,7 @@ async fn run_rumi(
     };
     let asked = prompt_text(&job.text);
     let prior = job.prior.clone();
-    let stopped = false;
+    let mut stopped = false;
     let rec = turn_rec(&job);
     if side {
         let _ = net
@@ -2330,22 +2335,7 @@ async fn run_rumi(
             }
             SteerStep::Alter => {
                 halt_main(main_cancel.as_ref());
-                if net
-                    .send(ClientMsg::Rumi {
-                        to: job.asker.clone(),
-                        text: intent::alter_ack(&job.asker, &prior),
-                    })
-                    .await
-                    .is_err()
-                {
-                    finish(&net, &job, Err("回复没发出去".into())).await;
-                    return;
-                }
-                edit_turn(
-                    &agent, &job, &net, bin, cwd, cancel, true, &asked, &prior, true, &log, rec,
-                )
-                .await;
-                return;
+                stopped = true;
             }
             SteerStep::Follow => {}
         }
@@ -2364,80 +2354,10 @@ async fn run_rumi(
         }
         Intent::Edit | Intent::Chat | Intent::Unclear => {}
     }
-    if !intent::needs_confirm(intent::parse(&asked)) {
-        chat_turn(
-            &agent, &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
-        )
-        .await;
-        return;
-    }
-    let _ = net
-        .send(prog(&job, Phase::Thinking, "正在判断中".into()))
-        .await;
-    let classify = match copilot::classify_prompt(&agent, &job.asker, &asked) {
-        Ok(prompt) => prompt,
-        Err(e) => {
-            finish(&net, &job, Err(e)).await;
-            return;
-        }
-    };
-    let raw = match drive(
-        &net,
-        &job,
-        packed(
-            bin.clone(),
-            cwd.clone(),
-            with_log(
-                pin_prior(classify, &prior, stopped, &run_seen(side, &log)),
-                &job,
-            ),
-            "classify",
-            rec.clone(),
-        ),
-        cancel.clone(),
-        false,
-        side,
-        "",
-        write_log(side, &log),
+    bot_turn(
+        &agent, &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
     )
-    .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            finish(&net, &job, Err(e)).await;
-            return;
-        }
-    };
-    match intent::decide(&raw, job.edit, &job.asker) {
-        Act::Reply(text) => finish(&net, &job, Ok(text)).await,
-        Act::Chat => {
-            chat_turn(
-                &agent, &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
-            )
-            .await;
-        }
-        Act::Spawn { name, ack } => {
-            hang_agent(&net, &name).await;
-            finish(&net, &job, Ok(ack)).await;
-        }
-        Act::Edit { ack } => {
-            if net
-                .send(ClientMsg::Rumi {
-                    to: job.asker.clone(),
-                    text: ack,
-                })
-                .await
-                .is_err()
-            {
-                finish(&net, &job, Err("回复没发出去".into())).await;
-                return;
-            }
-            edit_turn(
-                &agent, &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
-            )
-            .await;
-        }
-    }
+    .await;
 }
 
 async fn judge_steer(
@@ -2516,7 +2436,7 @@ fn insert_before_ask(prompt: String, block: &str) -> String {
     format!("{block}{prompt}")
 }
 
-async fn chat_turn(
+async fn bot_turn(
     agent: &str,
     job: &JobReq,
     net: &mpsc::Sender<ClientMsg>,
@@ -2533,7 +2453,7 @@ async fn chat_turn(
     let _ = net
         .send(prog(job, Phase::Thinking, "正在接通中".into()))
         .await;
-    let prompt = match copilot::rumi_chat_prompt(agent, &job.asker, asked, &job.transcript) {
+    let prompt = match bot_prompt(agent, job, asked) {
         Ok(prompt) => prompt,
         Err(e) => {
             finish(net, job, Err(e)).await;
@@ -2544,7 +2464,7 @@ async fn chat_turn(
         bin,
         cwd,
         with_log(pin_prior(prompt, prior, stopped, &run_seen(side, log)), job),
-        "chat",
+        "bot",
         rec,
     );
     finish(
@@ -2555,69 +2475,17 @@ async fn chat_turn(
     .await;
 }
 
-async fn edit_turn(
-    agent: &str,
-    job: &JobReq,
-    net: &mpsc::Sender<ClientMsg>,
-    bin: std::path::PathBuf,
-    cwd: std::path::PathBuf,
-    cancel: watch::Receiver<bool>,
-    side: bool,
-    asked: &str,
-    prior: &str,
-    stopped: bool,
-    log: &Arc<Mutex<RunLog>>,
-    rec: Option<Arc<crate::archive::Rec>>,
-) {
-    let _ = net
-        .send(prog(job, Phase::Thinking, "正在改编辑器中".into()))
-        .await;
-    let prompt = match copilot::prompt_for(
+fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<String, String> {
+    let prompt = copilot::prompt_for(
         agent,
         job.scope,
         &job.asker,
         asked,
         &job.transcript,
-        true,
-        true,
-    ) {
-        Ok(prompt) => prompt,
-        Err(e) => {
-            finish(net, job, Err(e)).await;
-            return;
-        }
-    };
-    let edited = drive(
-        net,
-        job,
-        packed(
-            bin,
-            cwd,
-            with_log(pin_prior(prompt, prior, stopped, &run_seen(side, log)), job),
-            "edit",
-            rec,
-        ),
-        cancel,
-        true,
-        side,
-        "",
-        write_log(side, log),
-    )
-    .await;
-    let notice = match &edited {
-        Ok(summary) => Some(intent::done_notice(&job.asker, summary)),
-        Err(e) if e.as_str() != STOPPED => Some(intent::fail_notice(&job.asker, e)),
-        Err(_) => None,
-    };
-    finish(net, job, edited).await;
-    if let Some(text) = notice {
-        let _ = net
-            .send(ClientMsg::Rumi {
-                to: job.asker.clone(),
-                text,
-            })
-            .await;
-    }
+        job.edit,
+        false,
+    )?;
+    Ok(crate::prompt::voice_lead(RUMI, "") + &prompt)
 }
 
 fn turn_rec(job: &JobReq) -> Option<Arc<crate::archive::Rec>> {
@@ -3163,7 +3031,7 @@ fn sanitize_name(raw: &str) -> String {
     if valid_name(&s) {
         s
     } else {
-        "rumi".into()
+        "local".into()
     }
 }
 
@@ -3329,7 +3197,7 @@ fn naming_arg(input: &str) -> bool {
 }
 
 fn agent_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
-    let mut names = vec!["copilot".to_string(), RUMI.to_string()];
+    let mut names = vec![RUMI.to_string()];
     names.extend(extra_agents(ui));
     names
         .into_iter()
@@ -3355,7 +3223,7 @@ fn extra_agents(ui: &UiState) -> Vec<String> {
     let mut names: Vec<String> = ui.agents.clone();
     names.extend(ui.mounts.iter().filter(|n| local_agent(n)).cloned());
     names.retain(|n| {
-        n != &ui.name && n != "copilot" && n != RUMI && !ui.peers.iter().any(|p| p == n)
+        n != &ui.name && !crate::protocol::is_rumi(n) && !ui.peers.iter().any(|p| p == n)
     });
     names.sort();
     names.dedup();
@@ -3628,7 +3496,9 @@ fn already_complete(slot: &Slot, found: &[Hit]) -> bool {
         Slot::Cmd { typed, .. } => {
             CMDS.iter().any(|(c, _, _)| *c == typed) || found[0].show == format!("/{typed}")
         }
-        Slot::At { typed, .. } => found[0].show.trim_start_matches('@') == typed,
+        Slot::At { typed, .. } => {
+            crate::protocol::is_rumi(typed) || found[0].show.trim_start_matches('@') == typed
+        }
         Slot::Name { typed, .. } => found[0].show == *typed,
     }
 }
@@ -4028,7 +3898,8 @@ mod tests {
     fn image_routes_follow_mentions_and_dm_view() {
         for (text, dm, expected_to, expected_runner) in [
             ("说明这张图", false, None, Some(RUMI)),
-            ("@copilot 看图", false, None, None),
+            ("@copilot 看图", false, None, Some(RUMI)),
+            ("@rumi-bot 看图", false, None, Some(RUMI)),
             ("@bob 看图", false, None, Some("bob")),
             ("@vision 看图", false, None, Some("vision")),
             ("@rumi", false, None, Some(RUMI)),
@@ -4276,6 +4147,33 @@ mod tests {
             prior: String::new(),
             duty: String::new(),
         }
+    }
+
+    #[test]
+    fn bot_uses_tools_without_editor_classification_and_keeps_grants() {
+        let mut req = job("查日志，修另一个项目");
+        req.rumi = true;
+        req.edit = true;
+        let prompt = bot_prompt(crate::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
+        assert!(prompt.starts_with("你的名字是 rumi-bot。"), "{prompt}");
+        assert!(prompt.contains("可以读改文件、跑命令、用工具"), "{prompt}");
+        assert!(
+            !prompt.contains("只改当前工作空间里 rumi 编辑器自身"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("只回复文字"), "{prompt}");
+        assert!(!prompt.contains("第一行只能是"), "{prompt}");
+        assert!(bot_prompt(
+            "## ROOM_TOOLS\nTOOLS\n## CONTEXT\nCONTEXT\n",
+            &req,
+            &req.text,
+        )
+        .is_ok());
+
+        req.edit = false;
+        let prompt = bot_prompt(crate::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
+        assert!(prompt.contains("不要调用工具，不要改文件"), "{prompt}");
+        assert!(!prompt.contains("可以读改文件"), "{prompt}");
     }
 
     #[test]
@@ -4697,7 +4595,7 @@ mod tests {
     fn name_roundtrip_and_sanitize() {
         assert_eq!(sanitize_name("奇犽的 Mac"), "奇犽的Mac");
         assert_eq!(sanitize_name("a/b"), "ab");
-        assert_eq!(sanitize_name("   "), "rumi");
+        assert_eq!(sanitize_name("   "), "local");
         let dir = std::env::temp_dir().join(format!("rumi-name-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::env::set_var("RUMI_CONFIG_DIR", &dir);
@@ -4821,7 +4719,11 @@ mod tests {
         let shows: Vec<_> = hits(&ui).into_iter().map(|h| h.show).collect();
         assert!(!shows.iter().any(|s| s == "@alice"), "{shows:?}");
         assert!(shows.iter().any(|s| s == "@bob"), "{shows:?}");
-        assert!(shows.iter().any(|s| s == "@copilot"), "{shows:?}");
+        assert!(shows.iter().any(|s| s == "@rumi-bot"), "{shows:?}");
+        assert!(
+            !shows.iter().any(|s| s == "@copilot" || s == "@rumi"),
+            "{shows:?}"
+        );
 
         ui.input = "/name ".into();
         ui.cursor = 6;
@@ -5225,10 +5127,10 @@ mod tests {
     fn at_agent_completes_and_asks() {
         let (tx, mut rx) = mpsc::channel(4);
         let mut ui = sample();
-        ui.input = "@c".into();
+        ui.input = "@r".into();
         ui.cursor = 2;
         press(&mut ui, tab());
-        assert_eq!(ui.input, "@copilot ");
+        assert_eq!(ui.input, "@rumi-bot ");
 
         ui.input = "@copilot 看一下".into();
         ui.cursor = ui.input.chars().count();
@@ -5248,7 +5150,7 @@ mod tests {
                 assert_eq!(text, "@copilot 看一下");
                 assert_eq!(prompt_text(&text), "看一下");
                 assert!(ask);
-                assert!(runner.is_none());
+                assert_eq!(runner.as_deref(), Some(RUMI));
             }
             other => panic!("{other:?}"),
         }
@@ -5288,12 +5190,13 @@ mod tests {
         assert!(ui.toast.contains("不在线"), "{}", ui.toast);
 
         for (input, text, runner) in [
-            ("看一下 @copilot", "看一下", None),
-            ("帮我 @copilot 看一下", "帮我 看一下", None),
-            ("看一下@copilot", "看一下", None),
-            ("帮我@copilot看一下", "帮我 看一下", None),
+            ("看一下 @copilot", "看一下", Some(RUMI)),
+            ("帮我 @copilot 看一下", "帮我 看一下", Some(RUMI)),
+            ("看一下@copilot", "看一下", Some(RUMI)),
+            ("帮我@copilot看一下", "帮我 看一下", Some(RUMI)),
             ("看 @bob", "看", Some("bob")),
-            ("看一下 @rumi", "看一下", Some("rumi")),
+            ("看一下 @rumi", "看一下", Some(RUMI)),
+            ("看一下 @rumi-bot", "看一下", Some(RUMI)),
         ] {
             ui.peers = vec!["alice".into(), "bob".into()];
             ui.input = input.into();

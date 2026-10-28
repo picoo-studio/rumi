@@ -13,7 +13,7 @@
 //! - 上一轮摘录：`log/t/<id>` 的头尾，合计不超过 [`PRIOR_BODY_CHARS`] 字，并提醒不要写出密钥。
 //!
 //! 不带：整份 `log/chat`、更早的轮次、运行事件全文。那些留在盘上，要看再开口。
-//! `steer` / `classify` 仍是两行判断，不走这个包。
+//! `steer` 仍是两行判断，不走这个包。
 
 pub(crate) const DEFAULT_AGENT: &str = include_str!("../agents/rumi.md");
 
@@ -90,13 +90,6 @@ pub(crate) fn steer(agent: &str, asker: &str, prior: &str) -> Result<String, Str
     Ok(render(
         &section_from(agent, "STEER")?,
         &[("asker", asker), ("prior", prior)],
-    ))
-}
-
-pub(crate) fn classify(agent: &str, asker: &str, text: &str) -> Result<String, String> {
-    Ok(render(
-        &section_from(agent, "CLASSIFY")?,
-        &[("asker", asker), ("text", text)],
     ))
 }
 
@@ -306,17 +299,15 @@ mod tests {
             "INTENT",
             "ROOM_TOOLS",
             "ROOM_ONLY",
-            "RUMI_CHAT",
             "STEER",
-            "CLASSIFY",
             "CONTEXT",
         ] {
             assert!(!section_from(DEFAULT_AGENT, section).unwrap().is_empty());
         }
-        std::fs::write(&path, "## RUMI_CHAT\ncustom\n").unwrap();
+        std::fs::write(&path, "## ROOM_TOOLS\ncustom\n").unwrap();
         init_agent(&dir).unwrap();
         let body = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(section_from(&body, "RUMI_CHAT").unwrap(), "custom\n");
+        assert_eq!(section_from(&body, "ROOM_TOOLS").unwrap(), "custom\n");
         assert!(section_from(&body, "EDIT").unwrap_err().contains("EDIT"));
         assert!(section_from("## EDIT\n \n## CONTEXT\ncontext", "EDIT").is_err());
         std::fs::remove_dir_all(dir).unwrap();
@@ -324,11 +315,7 @@ mod tests {
 
     #[test]
     fn template_values_are_not_expanded_again() {
-        let body = "## CLASSIFY\n{asker}: {text}\n## STEER\n{asker}: {prior}\n";
-        assert_eq!(
-            classify(body, "{text}", "{asker}").unwrap(),
-            "{text}: {asker}\n"
-        );
+        let body = "## STEER\n{asker}: {prior}\n";
         assert_eq!(
             steer(body, "{prior}", "{asker}").unwrap(),
             "{prior}: {asker}\n"
