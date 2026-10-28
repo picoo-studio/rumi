@@ -1,5 +1,5 @@
 //! 留档。追加写，不重写整文件，不走 JSON。
-//! 对话在 log/chat，一行一条。copilot 全文在 log/t/<id>。
+//! 对话在 log/chat，一行一条。copilot 全文在 log/t/<毫秒时间戳>-<id>。
 //! 派发在 log/jobs，一行一条快照。不改 log/chat，不改 hist.json。
 //! 上一轮：读 log/index 尾巴，再打开那一个文件。不扫目录。
 //!
@@ -7,7 +7,7 @@
 //! 分节和截断在 src/prompt.rs。整份 log/chat 不进提示。
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -61,7 +61,29 @@ pub fn open_turn(dir: &Path, id: &str, asker: &str, text: &str) -> Option<Arc<Re
     let root = dir.join("log");
     let tdir = root.join("t");
     std::fs::create_dir_all(&tdir).ok()?;
-    let path = tdir.join(id);
+    let _g = index_mu().lock().unwrap();
+    let mut ts = crate::protocol::now_ms();
+    match File::open(root.join("index")) {
+        Ok(file) => {
+            for line in BufReader::new(file).lines() {
+                let line = line.ok()?;
+                if let Some(hit) = parse_hit(&line) {
+                    if hit.id == id {
+                        ts = hit.ts;
+                        break;
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let legacy = tdir.join(id);
+    let path = if legacy.try_exists().ok()? {
+        legacy
+    } else {
+        tdir.join(turn_name(ts, id))
+    };
     let file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -75,10 +97,7 @@ pub fn open_turn(dir: &Path, id: &str, asker: &str, text: &str) -> Option<Arc<Re
         let _ = w.write_all(header.as_bytes());
         let _ = w.flush();
     }
-    let _ = append_index(
-        dir,
-        &format!("{} {id} {asker} {line}\n", crate::protocol::now_ms()),
-    );
+    let _ = append_index(dir, &format!("{ts} {id} {asker} {line}\n"));
     Some(Arc::new(Rec {
         file: Mutex::new(w),
         headed: AtomicBool::new(false),
@@ -131,7 +150,7 @@ pub fn prompt_note(dir: Option<&Path>, ask: &str, skip: &str) -> String {
     if !asked {
         return crate::prompt::prior_section(Some(&summary), false, None);
     }
-    let body = read_turn(dir, &prev.id)
+    let body = read_turn(dir, prev.ts, &prev.id)
         .map(|raw| crate::prompt::clip_ends(&raw, crate::prompt::PRIOR_BODY_CHARS));
     crate::prompt::prior_section(Some(&summary), true, body.as_deref())
 }
@@ -140,11 +159,20 @@ fn wants(ask: &str) -> bool {
     ask.contains("日志") || ask.contains("上一轮") || ask.contains("留档")
 }
 
-fn read_turn(dir: &Path, id: &str) -> Option<String> {
+fn turn_name(ts: u64, id: &str) -> String {
+    format!("{ts:020}-{id}")
+}
+
+fn read_turn(dir: &Path, ts: u64, id: &str) -> Option<String> {
     if !safe_id(id) {
         return None;
     }
-    let mut f = File::open(dir.join("log/t").join(id)).ok()?;
+    let tdir = dir.join("log/t");
+    let mut f = match File::open(tdir.join(turn_name(ts, id))) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => File::open(tdir.join(id)).ok()?,
+        Err(_) => return None,
+    };
     let len = f.metadata().ok()?.len() as usize;
     if len <= CAP {
         let mut s = String::new();
@@ -323,7 +351,6 @@ fn append_chat(dir: &Path, ts: u64, scope: &str, from: &str, text: &str) {
 }
 
 fn append_index(dir: &Path, line: &str) -> std::io::Result<()> {
-    let _g = index_mu().lock().unwrap();
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
@@ -361,6 +388,7 @@ fn index_mu() -> &'static Mutex<()> {
 }
 
 struct Hit {
+    ts: u64,
     id: String,
     asker: String,
     line: String,
@@ -368,13 +396,14 @@ struct Hit {
 
 fn parse_hit(raw: &str) -> Option<Hit> {
     let mut p = raw.splitn(4, ' ');
-    let _ts = p.next()?;
+    let ts = p.next()?.parse().ok()?;
     let id = p.next()?.to_string();
     let asker = p.next()?.to_string();
     if !safe_id(&id) || asker.is_empty() {
         return None;
     }
     Some(Hit {
+        ts,
         id,
         asker,
         line: p.next().unwrap_or("").to_string(),
@@ -462,6 +491,77 @@ mod tests {
         drop(b);
         assert!(open_turn(&dir, "../x", "ada", "no").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_names_sort_by_time_and_distinguish_jobs() {
+        let mut names = [
+            turn_name(10, "aa-1"),
+            turn_name(9, "zz-1"),
+            turn_name(10, "bb-2"),
+        ];
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "00000000000000000009-zz-1",
+                "00000000000000000010-aa-1",
+                "00000000000000000010-bb-2",
+            ]
+        );
+        let dir = scratch();
+        let before = now_ms();
+        let rec = open_turn(&dir, "aa-1", "ada", "first").unwrap();
+        rec.section("result", "first result");
+        drop(rec);
+        let files: Vec<_> = std::fs::read_dir(dir.join("log/t"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let hit = parse_hit(&index_lines(&dir)[0]).unwrap();
+        assert!((before..=now_ms()).contains(&hit.ts));
+        assert_eq!(files[0], turn_name(hit.ts, "aa-1"));
+
+        // A retry must find its original file even beyond the prompt's index tail.
+        let mut index = OpenOptions::new()
+            .append(true)
+            .open(dir.join("log/index"))
+            .unwrap();
+        for n in 0..200 {
+            writeln!(index, "{} bb-{n} bea {}", hit.ts + 1, "x".repeat(80)).unwrap();
+        }
+        drop(index);
+        let rec = open_turn(&dir, "aa-1", "ada", "retry").unwrap();
+        rec.section("result", "second result");
+        drop(rec);
+        assert_eq!(std::fs::read_dir(dir.join("log/t")).unwrap().count(), 1);
+        let body = read_turn(&dir, hit.ts, "aa-1").unwrap();
+        assert!(body.contains("first result"), "{body}");
+        assert!(body.contains("second result"), "{body}");
+        assert_eq!(body.matches("first\n").count(), 1, "{body}");
+        let latest = index_lines(&dir);
+        assert_eq!(parse_hit(latest.last().unwrap()).unwrap().ts, hit.ts);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_turns_remain_readable_and_appendable() {
+        let dir = scratch();
+        std::fs::create_dir_all(dir.join("log/t")).unwrap();
+        std::fs::write(dir.join("log/t/aa-1"), "old result\n").unwrap();
+        std::fs::write(dir.join("log/index"), "10 aa-1 ada old ask\n").unwrap();
+        let note = prompt_note(Some(&dir), "上一轮日志", "bb-2");
+        assert!(note.contains("old result"), "{note}");
+        let rec = open_turn(&dir, "aa-1", "ada", "retry").unwrap();
+        rec.section("result", "new result");
+        drop(rec);
+        let body = std::fs::read_to_string(dir.join("log/t/aa-1")).unwrap();
+        assert!(body.contains("old result"), "{body}");
+        assert!(body.contains("new result"), "{body}");
+        assert_eq!(std::fs::read_dir(dir.join("log/t")).unwrap().count(), 1);
+        assert!(read_turn(&dir, 10, "../outside").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

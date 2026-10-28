@@ -101,7 +101,7 @@ const ROWS: &[Row] = &[
     Row {
         phrases: &["日志", "留档", "上一轮"],
         at: "src/archive.rs",
-        note: "对话追加在 log/chat，copilot 全文在 log/t/<id>。index 记上一轮。不进房间。",
+        note: "对话追加在 log/chat，copilot 全文在 log/t/<毫秒时间戳>-<id>。index 记上一轮。不进房间。",
     },
     Row {
         phrases: &["派发", "任务记录", "jobs"],

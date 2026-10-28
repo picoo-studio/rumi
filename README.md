@@ -44,6 +44,11 @@ Included only when the user message contains 日志, 上一轮, or 留档:
 
 Not pasted in: the whole of `log/chat`, older turns, and full run events. Those stay on disk under `log/`. The steer prompt stays a two-line judgment and does not use this pack.
 
+Turn files use `log/t/<20-digit Unix milliseconds>-<job-id>`, so filename
+sorting follows time and simultaneous jobs do not collide. Reopening a job
+appends to its original file. Existing ID-only files remain readable and are
+not renamed; `log/chat`, `log/index`, and `log/jobs` keep their names.
+
 A mounted agent with `--context` also gets that file as a **角色** section in front of its own prompts. The room, `/agent` listing, and the turn log record the path (or “有上下文”), not the file body.
 
 A frame is a 4-byte little-endian length prefix plus one JSON object tagged with `t` (`ClientMsg`, `ServerMsg`, `Hist`, `Phase`, `Scope`).
