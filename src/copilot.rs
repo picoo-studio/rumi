@@ -63,22 +63,24 @@ pub fn server_args(full: bool) -> Vec<String> {
 }
 
 pub fn prompt_for(
+    agent: &str,
     scope: Scope,
     asker: &str,
     text: &str,
     transcript: &[Line],
     allow_tools: bool,
     edit: bool,
-) -> String {
+) -> Result<String, String> {
     let identity = if edit {
-        let mut id = String::from(crate::prompt::EDIT);
-        id.push_str(&crate::intent::brief());
+        let mut id = crate::prompt::section_from(agent, "EDIT")?;
+        id.push_str(&crate::intent::brief(agent)?);
         id
     } else if allow_tools {
-        crate::prompt::ROOM_TOOLS.to_string()
+        crate::prompt::section_from(agent, "ROOM_TOOLS")?
     } else {
-        crate::prompt::ROOM_ONLY.to_string()
+        crate::prompt::section_from(agent, "ROOM_ONLY")?
     };
+    let identity = identity + &crate::prompt::section_from(agent, "CONTEXT")?;
     let channel = if scope == Scope::Room {
         crate::prompt::CHAN_ROOM
     } else {
@@ -90,7 +92,9 @@ pub fn prompt_for(
         String::new()
     };
     let recent = recent_lines(transcript);
-    crate::prompt::assemble(&identity, channel, &recent, &extra, asker, text)
+    Ok(crate::prompt::assemble(
+        &identity, channel, &recent, &extra, asker, text,
+    ))
 }
 
 fn recent_lines(transcript: &[Line]) -> Vec<(&str, &str)> {
@@ -100,27 +104,44 @@ fn recent_lines(transcript: &[Line]) -> Vec<(&str, &str)> {
         .collect()
 }
 
-pub fn steer_prompt(asker: &str, text: &str, prior: &str, log: &str) -> String {
-    let mut s = crate::prompt::steer(asker, prior);
+pub fn steer_prompt(
+    agent: &str,
+    asker: &str,
+    text: &str,
+    prior: &str,
+    log: &str,
+) -> Result<String, String> {
+    let mut s = crate::prompt::steer(agent, asker, prior)?;
+    s.push_str(&crate::prompt::section_from(agent, "CONTEXT")?);
     let log = log.trim();
     if !log.is_empty() {
-        s.push_str("前一段运行日志（用户看不到，只用于判断，不要输出）：\n");
+        s.push_str("前一段运行日志：\n");
         s.push_str(log);
         s.push('\n');
     }
     s.push_str("原话：");
     s.push_str(text);
     s.push('\n');
-    s
+    Ok(s)
 }
 
-pub fn classify_prompt(asker: &str, text: &str) -> String {
-    crate::prompt::classify(asker, text)
+pub fn classify_prompt(agent: &str, asker: &str, text: &str) -> Result<String, String> {
+    Ok(crate::prompt::section_from(agent, "CONTEXT")?
+        + &crate::prompt::classify(agent, asker, text)?)
 }
 
-pub fn rumi_chat_prompt(asker: &str, text: &str, transcript: &[Line]) -> String {
+pub fn rumi_chat_prompt(
+    agent: &str,
+    asker: &str,
+    text: &str,
+    transcript: &[Line],
+) -> Result<String, String> {
     let recent = recent_lines(transcript);
-    crate::prompt::assemble(crate::prompt::RUMI_CHAT, "", &recent, "", asker, text)
+    let identity = crate::prompt::section_from(agent, "RUMI_CHAT")?
+        + &crate::prompt::section_from(agent, "CONTEXT")?;
+    Ok(crate::prompt::assemble(
+        &identity, "", &recent, "", asker, text,
+    ))
 }
 
 pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
@@ -1576,34 +1597,84 @@ mod tests {
     }
 
     #[test]
+    fn every_prompt_uses_the_supplied_agent_description() {
+        let body = "\
+## EDIT
+custom-edit
+## INTENT
+custom-intent
+## ROOM_TOOLS
+custom-tools
+## ROOM_ONLY
+custom-only
+## RUMI_CHAT
+custom-chat
+## CLASSIFY
+custom-classify {asker} {text}
+## STEER
+custom-steer {asker} {prior}
+## CONTEXT
+custom-context
+";
+        for (tools, edit, marker) in [
+            (true, true, "custom-edit\ncustom-intent"),
+            (true, false, "custom-tools"),
+            (false, false, "custom-only"),
+        ] {
+            let prompt = prompt_for(body, Scope::Room, "ada", "ask", &[], tools, edit).unwrap();
+            assert!(prompt.contains(marker), "{prompt}");
+            assert!(prompt.contains("custom-context"), "{prompt}");
+            assert!(!prompt.contains("你是 rumi"), "{prompt}");
+        }
+        let chat = rumi_chat_prompt(body, "ada", "ask", &[]).unwrap();
+        assert!(chat.contains("custom-chat\ncustom-context"), "{chat}");
+        let classify = classify_prompt(body, "ada", "ask").unwrap();
+        assert!(classify.contains("custom-classify ada ask"), "{classify}");
+        let steer = steer_prompt(body, "ada", "ask", "progress", "log").unwrap();
+        assert!(steer.contains("custom-steer ada progress"), "{steer}");
+        assert!(steer.contains("log"), "{steer}");
+        assert!(prompt_for("", Scope::Room, "ada", "ask", &[], true, true).is_err());
+        assert!(rumi_chat_prompt("", "ada", "ask", &[]).is_err());
+        assert!(classify_prompt("", "ada", "ask").is_err());
+        assert!(steer_prompt("", "ada", "ask", "", "").is_err());
+    }
+
+    #[test]
     fn tool_prompt_does_not_split_first_line() {
-        let room = prompt_for(Scope::Room, "ada", "改输入框", &[], true, false);
+        let agent = crate::prompt::DEFAULT_AGENT;
+        let room = prompt_for(agent, Scope::Room, "ada", "改输入框", &[], true, false).unwrap();
         assert!(room.contains("不要先另发一句开场"), "{room}");
         assert!(!room.contains("第一句要短"), "{room}");
         assert!(!room.contains("然后再调工具"), "{room}");
-        let edit = prompt_for(Scope::Room, "ada", "改输入框", &[], true, true);
+        let edit = prompt_for(agent, Scope::Room, "ada", "改输入框", &[], true, true).unwrap();
         assert!(edit.contains("已经收到回复"));
         assert!(edit.contains("不要先另发一句开场"), "{edit}");
         assert!(edit.contains("触发："), "{edit}");
         assert!(!edit.contains("然后再调工具"), "{edit}");
         assert!(edit.contains("src/tui/composer.rs"), "{edit}");
-        let missed = prompt_for(Scope::Room, "ada", "写一首诗", &[], true, true);
+        let missed = prompt_for(agent, Scope::Room, "ada", "写一首诗", &[], true, true).unwrap();
         assert!(missed.contains("没有命中"), "{missed}");
-        let chat = prompt_for(Scope::Dm, "ada", "在吗", &[], false, false);
+        let chat = prompt_for(agent, Scope::Dm, "ada", "在吗", &[], false, false).unwrap();
         assert!(!room.contains("触发："), "{room}");
         assert!(!chat.contains("然后再调工具"));
         assert!(!chat.contains("账本"));
         assert!(!chat.contains("触发："));
-        assert!(!rumi_chat_prompt("ada", "在吗", &[]).contains("账本"));
-        assert!(!classify_prompt("ada", "在吗").contains("账本"));
-        assert!(!classify_prompt("ada", "在吗").contains("触发："));
-        let classified = classify_prompt("ada", "在吗");
+        assert!(!rumi_chat_prompt(agent, "ada", "在吗", &[])
+            .unwrap()
+            .contains("账本"));
+        assert!(!classify_prompt(agent, "ada", "在吗")
+            .unwrap()
+            .contains("账本"));
+        assert!(!classify_prompt(agent, "ada", "在吗")
+            .unwrap()
+            .contains("触发："));
+        let classified = classify_prompt(agent, "ada", "在吗").unwrap();
         assert!(!classified.contains("再说你会不会改"));
         assert!(classified.contains("不要说不改"));
         assert!(classified.contains("不要只回复记下"));
         assert!(classified.contains("落点点名了"));
         assert!(classified.contains("AGENT"));
-        let chat = rumi_chat_prompt("ada", "在吗", &[]);
+        let chat = rumi_chat_prompt(agent, "ada", "在吗", &[]).unwrap();
         assert!(!chat.contains("不是在改编辑器"));
         assert!(chat.contains("不要解释自己不改"));
         assert!(room.starts_with("身份:\n"), "{room}");
@@ -1614,6 +1685,7 @@ mod tests {
     fn room_recent_is_labeled_and_clipped() {
         let long = "字".repeat(400);
         let prompt = prompt_for(
+            crate::prompt::DEFAULT_AGENT,
             Scope::Room,
             "bea",
             "在吗",
@@ -1623,7 +1695,8 @@ mod tests {
             }],
             false,
             false,
-        );
+        )
+        .unwrap();
         assert!(prompt.contains("房间最近:\n"), "{prompt}");
         assert!(prompt.contains("ada: "), "{prompt}");
         assert!(!prompt.contains(&long), "{prompt}");
@@ -1632,13 +1705,15 @@ mod tests {
         let ask_at = prompt.find("当前消息（来自 bea）:").expect(&prompt);
         assert!(room_at < ask_at, "{prompt}");
         let chat = rumi_chat_prompt(
+            crate::prompt::DEFAULT_AGENT,
             "bea",
             "在吗",
             &[Line {
                 from: "ada".into(),
                 text: "你好".into(),
             }],
-        );
+        )
+        .unwrap();
         assert!(chat.contains("房间最近:\nada: 你好\n"), "{chat}");
         assert!(!chat.contains("频道:"), "{chat}");
     }

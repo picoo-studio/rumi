@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{valid_name, Backend, RUMI};
+use crate::protocol::{valid_name, Backend};
 
 pub const MOUNTED: &str = "mounted";
 pub const ONLINE: &str = "online";
@@ -170,14 +170,14 @@ pub fn parse_agent(arg: &str) -> Result<AgentCmd, String> {
     }
     let head = &tokens[0];
     if let Some(name) = head.strip_prefix('-') {
-        if name.is_empty() || tokens.len() != 1 || !keep_name(name) {
+        if name.is_empty() || tokens.len() != 1 || !keep_name(name) || name == "rumi" {
             return Err("用法 /agent -名字".into());
         }
         return Ok(AgentCmd::Unmount {
             name: name.to_string(),
         });
     }
-    if !keep_name(head) {
+    if !keep_name(head) || head == "rumi" {
         return Err(AGENT_USAGE.into());
     }
     let mut cwd = None;
@@ -287,7 +287,7 @@ pub fn read_context(path: &str) -> Result<String, String> {
 }
 
 fn keep_name(name: &str) -> bool {
-    valid_name(name) && name != "copilot" && name != RUMI
+    name == "rumi" || (valid_name(name) && name != "copilot")
 }
 
 /// Body of `agents/{name}.md`. Empty, missing, or an unnamed file is not a duty.
@@ -508,7 +508,8 @@ mod tests {
         assert_eq!(mounts.get("coder").map(|m| m.owner.as_str()), Some("alice"));
         assert!(mounts["coder"].cwd.is_empty());
         assert!(mounts["coder"].context.is_empty());
-        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts["rumi"].owner, "alice");
         assert!(paired(&dir, &mounts).is_empty());
         std::fs::create_dir_all(dir.join("agents")).unwrap();
         std::fs::write(dir.join("agents").join("coder.md"), "  修代码\n").unwrap();

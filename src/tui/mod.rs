@@ -614,6 +614,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     if joined {
                         if let Some(net) = &net_tx {
                             for name in &ui.mounts {
+                                if name == RUMI {
+                                    continue;
+                                }
                                 let _ = net.try_send(ClientMsg::Mount {
                                     name: name.clone(),
                                     on: true,
@@ -2207,14 +2210,28 @@ async fn run_plain(
         .send(prog(&job, Phase::Thinking, "正在接通中".into()))
         .await;
     let rec = turn_rec(&job);
-    let mut prompt = copilot::prompt_for(
+    let agent = match crate::prompt::read_agent() {
+        Ok(agent) => agent,
+        Err(e) => {
+            finish(&net, &job, Err(e)).await;
+            return;
+        }
+    };
+    let mut prompt = match copilot::prompt_for(
+        &agent,
         job.scope,
         &job.asker,
         &prompt_text(&job.text),
         &job.transcript,
         allow_tools,
         false,
-    );
+    ) {
+        Ok(prompt) => prompt,
+        Err(e) => {
+            finish(&net, &job, Err(e)).await;
+            return;
+        }
+    };
     if !job.voice.is_empty() {
         prompt.insert_str(0, &crate::prompt::voice_lead(&job.voice, &job.duty));
     }
@@ -2265,6 +2282,17 @@ async fn run_rumi(
     main_cancel: Option<watch::Sender<bool>>,
     log: Arc<Mutex<RunLog>>,
 ) {
+    let agent = if job.duty.trim().is_empty() {
+        match crate::prompt::read_agent() {
+            Ok(agent) => agent,
+            Err(e) => {
+                finish(&net, &job, Err(e)).await;
+                return;
+            }
+        }
+    } else {
+        job.duty.clone()
+    };
     let asked = prompt_text(&job.text);
     let prior = job.prior.clone();
     let stopped = false;
@@ -2274,6 +2302,7 @@ async fn run_rumi(
             .send(prog(&job, Phase::Thinking, "正在判断这句".into()))
             .await;
         match judge_steer(
+            &agent,
             &job,
             &net,
             &bin,
@@ -2313,7 +2342,7 @@ async fn run_rumi(
                     return;
                 }
                 edit_turn(
-                    &job, &net, bin, cwd, cancel, true, &asked, &prior, true, &log, rec,
+                    &agent, &job, &net, bin, cwd, cancel, true, &asked, &prior, true, &log, rec,
                 )
                 .await;
                 return;
@@ -2337,7 +2366,7 @@ async fn run_rumi(
     }
     if !intent::needs_confirm(intent::parse(&asked)) {
         chat_turn(
-            &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
+            &agent, &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
         )
         .await;
         return;
@@ -2345,6 +2374,13 @@ async fn run_rumi(
     let _ = net
         .send(prog(&job, Phase::Thinking, "正在判断中".into()))
         .await;
+    let classify = match copilot::classify_prompt(&agent, &job.asker, &asked) {
+        Ok(prompt) => prompt,
+        Err(e) => {
+            finish(&net, &job, Err(e)).await;
+            return;
+        }
+    };
     let raw = match drive(
         &net,
         &job,
@@ -2352,12 +2388,7 @@ async fn run_rumi(
             bin.clone(),
             cwd.clone(),
             with_log(
-                pin_prior(
-                    copilot::classify_prompt(&job.asker, &asked),
-                    &prior,
-                    stopped,
-                    &run_seen(side, &log),
-                ),
+                pin_prior(classify, &prior, stopped, &run_seen(side, &log)),
                 &job,
             ),
             "classify",
@@ -2381,7 +2412,7 @@ async fn run_rumi(
         Act::Reply(text) => finish(&net, &job, Ok(text)).await,
         Act::Chat => {
             chat_turn(
-                &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
+                &agent, &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
             )
             .await;
         }
@@ -2402,7 +2433,7 @@ async fn run_rumi(
                 return;
             }
             edit_turn(
-                &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
+                &agent, &job, &net, bin, cwd, cancel, side, &asked, &prior, stopped, &log, rec,
             )
             .await;
         }
@@ -2410,6 +2441,7 @@ async fn run_rumi(
 }
 
 async fn judge_steer(
+    agent: &str,
     job: &JobReq,
     net: &mpsc::Sender<ClientMsg>,
     bin: &std::path::Path,
@@ -2427,16 +2459,15 @@ async fn judge_steer(
             intent::Steer::Follow => SteerStep::Follow,
         };
     }
+    let prompt = match copilot::steer_prompt(agent, &job.asker, asked, prior, &run_seen(true, log))
+    {
+        Ok(prompt) => prompt,
+        Err(e) => return SteerStep::Died(e),
+    };
     match drive(
         net,
         job,
-        packed(
-            bin.to_path_buf(),
-            cwd.to_path_buf(),
-            copilot::steer_prompt(&job.asker, asked, prior, &run_seen(true, log)),
-            "steer",
-            rec,
-        ),
+        packed(bin.to_path_buf(), cwd.to_path_buf(), prompt, "steer", rec),
         cancel.clone(),
         false,
         true,
@@ -2486,6 +2517,7 @@ fn insert_before_ask(prompt: String, block: &str) -> String {
 }
 
 async fn chat_turn(
+    agent: &str,
     job: &JobReq,
     net: &mpsc::Sender<ClientMsg>,
     bin: std::path::PathBuf,
@@ -2501,18 +2533,17 @@ async fn chat_turn(
     let _ = net
         .send(prog(job, Phase::Thinking, "正在接通中".into()))
         .await;
+    let prompt = match copilot::rumi_chat_prompt(agent, &job.asker, asked, &job.transcript) {
+        Ok(prompt) => prompt,
+        Err(e) => {
+            finish(net, job, Err(e)).await;
+            return;
+        }
+    };
     let opts = packed(
         bin,
         cwd,
-        with_log(
-            pin_prior(
-                copilot::rumi_chat_prompt(&job.asker, asked, &job.transcript),
-                prior,
-                stopped,
-                &run_seen(side, log),
-            ),
-            job,
-        ),
+        with_log(pin_prior(prompt, prior, stopped, &run_seen(side, log)), job),
         "chat",
         rec,
     );
@@ -2525,6 +2556,7 @@ async fn chat_turn(
 }
 
 async fn edit_turn(
+    agent: &str,
     job: &JobReq,
     net: &mpsc::Sender<ClientMsg>,
     bin: std::path::PathBuf,
@@ -2540,21 +2572,28 @@ async fn edit_turn(
     let _ = net
         .send(prog(job, Phase::Thinking, "正在改编辑器中".into()))
         .await;
+    let prompt = match copilot::prompt_for(
+        agent,
+        job.scope,
+        &job.asker,
+        asked,
+        &job.transcript,
+        true,
+        true,
+    ) {
+        Ok(prompt) => prompt,
+        Err(e) => {
+            finish(net, job, Err(e)).await;
+            return;
+        }
+    };
     let edited = drive(
         net,
         job,
         packed(
             bin,
             cwd,
-            with_log(
-                pin_prior(
-                    copilot::prompt_for(job.scope, &job.asker, asked, &job.transcript, true, true),
-                    prior,
-                    stopped,
-                    &run_seen(side, log),
-                ),
-                job,
-            ),
+            with_log(pin_prior(prompt, prior, stopped, &run_seen(side, log)), job),
             "edit",
             rec,
         ),
@@ -3324,7 +3363,7 @@ fn extra_agents(ui: &UiState) -> Vec<String> {
 }
 
 fn warm_mounted(name: &str, cwd: &std::path::Path) {
-    if !local_agent(name) {
+    if name == RUMI || !local_agent(name) {
         return;
     }
     let bin = copilot::which_bin();
@@ -3465,7 +3504,13 @@ fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: 
             };
             let fresh = !ui.mounts.iter().any(|n| n == &name);
             if fresh {
-                if ui.mounts.len() >= 8 {
+                if ui
+                    .mounts
+                    .iter()
+                    .filter(|name| name.as_str() != RUMI)
+                    .count()
+                    >= 8
+                {
                     ui.toast = "最多 8 个".into();
                     return;
                 }
@@ -4304,11 +4349,10 @@ mod tests {
         let recent_at = out.find("最近:").expect(&out);
         let ask_at = out.find("当前消息").expect(&out);
         assert!(recent_at < log_at && log_at < ask_at, "{out}");
-        assert!(out.contains("不要复述"), "{out}");
         assert!(out.contains("src/tui/mod.rs"), "{out}");
         assert!(!out.contains("回复里用一句话带上这个进度"), "{out}");
         let bare = pin_prior("正文".into(), "刚开始", false, "");
-        assert!(bare.contains("回复里用一句话带上这个进度"), "{bare}");
+        assert!(bare.contains("进度：刚开始"), "{bare}");
         assert!(!bare.contains("运行日志"), "{bare}");
     }
 

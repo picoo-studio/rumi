@@ -96,7 +96,7 @@ const ROWS: &[Row] = &[
     Row {
         phrases: &["意图", "触发", "反例"],
         at: "src/intent.rs",
-        note: "意图拆解。文案在 src/prompt.rs。intent.txt 非空则覆盖，下一轮生效。",
+        note: "意图拆解。文案在 agents/rumi.md 的 INTENT 节。旧 intent.txt 在首次生成描述时迁入。",
     },
     Row {
         phrases: &["日志", "留档", "上一轮"],
@@ -121,7 +121,7 @@ pub(crate) fn hint(text: &str) -> String {
     for row in ROWS {
         if row.phrases.iter().any(|p| contains(text, &lower, p)) {
             if out.is_empty() {
-                out.push_str("账本先读这些，不够再搜：\n");
+                out.push_str("账本:\n");
             }
             out.push_str("- ");
             out.push_str(row.at);
@@ -131,7 +131,7 @@ pub(crate) fn hint(text: &str) -> String {
         }
     }
     if out.is_empty() {
-        "账本没有命中。先搜，不要假装知道在哪。\n".into()
+        "账本没有命中。\n".into()
     } else {
         out
     }

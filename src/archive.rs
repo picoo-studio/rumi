@@ -457,7 +457,6 @@ mod tests {
         assert!(asked.contains("上一轮摘录:"), "{asked}");
         assert!(asked.contains("pong"), "{asked}");
         assert!(asked.contains("hello prompt"), "{asked}");
-        assert!(asked.contains("密钥不要写出来"), "{asked}");
         assert!(!asked.contains("ONLY-CURRENT"), "{asked}");
         assert!(!asked.contains("上一轮全文"), "{asked}");
         drop(b);
@@ -573,8 +572,7 @@ mod tests {
         let mark = "上一轮摘录:\n";
         let at = asked.find(mark).expect(&asked);
         let after = &asked[at + mark.len()..];
-        let end = after.find("日志里的密钥").expect(&asked);
-        let excerpt = &after[..end];
+        let excerpt = after;
         assert!(
             excerpt.chars().count() <= crate::prompt::PRIOR_BODY_CHARS + 1,
             "{}",

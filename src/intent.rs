@@ -1,26 +1,6 @@
-/// 改编辑器前的拆解。文案在 src/prompt.rs。数据目录 intent.txt 非空则覆盖，下一轮生效。
-pub(crate) const BUILTIN: &str = crate::prompt::INTENT;
-
-pub(crate) fn brief() -> String {
-    brief_from(crate::data_dir())
-}
-
-pub(crate) fn brief_from(dir: Option<&std::path::Path>) -> String {
-    dir.and_then(read_override)
-        .unwrap_or_else(|| BUILTIN.to_string())
-}
-
-fn read_override(dir: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join("intent.txt")).ok()?;
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let mut out = text.to_string();
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    Some(out)
+/// 改编辑器前的拆解。文案在 agents/rumi.md。
+pub(crate) fn brief(agent: &str) -> Result<String, String> {
+    crate::prompt::section_from(agent, "INTENT")
 }
 
 /// Whether an @rumi line is asking to change the editor, before any tool runs.
@@ -666,20 +646,12 @@ mod tests {
     }
 
     #[test]
-    fn brief_uses_file_when_present() {
-        let dir = std::env::temp_dir().join(format!("rumi-intent-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(brief_from(None).contains("触发："));
-        assert!(brief_from(Some(&dir)).contains("触发："));
-        std::fs::write(dir.join("intent.txt"), "只认这一句").unwrap();
-        let got = brief_from(Some(&dir));
-        assert!(got.contains("只认这一句"), "{got}");
-        assert!(!got.contains("触发："), "{got}");
-        assert!(got.ends_with('\n'));
-        std::fs::write(dir.join("intent.txt"), " \n").unwrap();
-        assert!(brief_from(Some(&dir)).contains("触发："));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn brief_uses_the_agent_description() {
+        assert!(brief(crate::prompt::DEFAULT_AGENT)
+            .unwrap()
+            .contains("触发："));
+        assert_eq!(brief("## INTENT\n只认这一句\n").unwrap(), "只认这一句\n");
+        assert!(brief("").is_err());
     }
 
     #[test]

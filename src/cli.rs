@@ -43,6 +43,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let data = data_dir(args.data.as_deref());
     crate::set_data(data.clone());
+    crate::prompt::init_agent(&data)?;
     if args.serve {
         let hub = start_hub(&args.host, args.port, args.token.clone(), data.clone()).await?;
         let http_port = args.http_port;

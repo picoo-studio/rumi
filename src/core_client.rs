@@ -55,7 +55,8 @@ mod tests {
         .await
         .unwrap();
         let ok = until(&mut mac, |m| matches!(m, ServerMsg::Ok { .. })).await;
-        assert!(matches!(ok, ServerMsg::Ok { agents, .. } if agents == vec!["mac".to_string()]));
+        assert!(matches!(ok, ServerMsg::Ok { agents, .. }
+            if agents == vec!["mac".to_string(), "rumi".to_string()]));
 
         let mut pixel = Client::connect_chat("127.0.0.1", port, "pixel", "secret")
             .await

@@ -10,6 +10,18 @@ Workbench features are split by file ownership. HTTP ingress listens when `--htt
 
 Each room or DM job gets a bounded pack with labeled sections, not the archive dumped in whole. Budgets live in `src/prompt.rs`.
 
+rumi is an automatically mounted agent owned by the active editing workspace.
+Its description is `agents/rumi.md` in the data directory (`~/.rumi` by default).
+The repository's [agents/rumi.md](agents/rumi.md) seeds that file on first start;
+existing descriptions are never overwritten. Edit the data-directory file to
+change the next job without rebuilding. Its `EDIT`, `INTENT`, `ROOM_TOOLS`,
+`ROOM_ONLY`, `RUMI_CHAT`, `STEER`, `CLASSIFY`, and `CONTEXT` sections hold the
+behavior prompts; code only selects modes and assembles context. Templates use
+`{asker}`, `{text}`, and `{prior}` where applicable. Missing or empty required
+sections fail the job explicitly. A legacy nonempty `intent.txt` is migrated
+into `INTENT` when the description is first created; later changes belong in
+`agents/rumi.md`, not `intent.txt`.
+
 Included on every such prompt:
 
 - **身份** — role text (tools, chat-only, edit, or rumi chat). Room and DM prompts also name the channel.
@@ -84,6 +96,15 @@ The copilot process for that name starts in `--cwd` (session `workingDirectory` 
 | 已挂 | The name is saved in `agents.json`, but the owner is away. `@name` and Assign do not run. |
 
 Mounts survive disconnect and a hub restart. A name counts only when `agents.json` has that `{name, owner}` row and `agents/{name}.md` has a body. The markdown is the duty and is sent with the job. Missing either side is not that agent; the json row is still the mount. `/agent -coder` removes one. Saying “建一个叫 coder 的 agent” to rumi mounts it the same way. Up to 8 names per client.
+
+rumi also has a mount row and description and appears in `/agent`. Its mount
+follows the editing workspace automatically; it cannot be manually mounted or
+removed and does not consume one of the eight custom-agent slots. It keeps the
+workspace's existing two-turn execution pool and editing
+permissions. `rumi send --to rumi` uses that same pool, not a separate plain-chat
+backend. The hub sends its description with each rumi job, so remote execution
+uses the hub's current description too. The automatic alias is not an extra
+choice for untargeted dispatch when other runners are available.
 
 A dead process is noticed without waiting on the next stdout EOF. The next task starts a fresh process for that name only. Warming several names at reconnect does not queue them behind one shared lock.
 

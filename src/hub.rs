@@ -137,6 +137,7 @@ pub async fn start_hub(
     token: String,
     data: PathBuf,
 ) -> std::io::Result<Hub> {
+    crate::prompt::init_agent(&data)?;
     let listener = TcpListener::bind((host, port)).await?;
     let addr = listener.local_addr()?;
     let (room, dms) = load_disk(&data);
@@ -514,11 +515,11 @@ impl Inner {
     /// the saved mounts stay so the hub can answer「已挂」instead of「没有 runner」.
     fn dispatch_agents(&self) -> Vec<String> {
         let live = self.reachable_agents();
-        if live.is_empty() {
-            self.agents()
-        } else {
-            live
+        let mut names = if live.is_empty() { self.agents() } else { live };
+        if names.len() > 1 {
+            names.retain(|name| name != RUMI);
         }
+        names
     }
 
     fn backend_rows(&self) -> Vec<crate::protocol::Backend> {
@@ -533,6 +534,16 @@ impl Inner {
     fn runner_host(&self, runner: &str) -> Option<String> {
         if self.silent.contains(runner) {
             return None;
+        }
+        if runner == RUMI {
+            return self
+                .editor
+                .as_ref()
+                .filter(|name| {
+                    self.clients.contains_key(*name)
+                        && crate::backends::duty(&self.data, RUMI).is_some()
+                })
+                .cloned();
         }
         if let Some(mount) = self.mounts.get(runner) {
             if crate::backends::duty(&self.data, runner).is_none() {
@@ -776,6 +787,14 @@ impl Inner {
             return true;
         }
         self.editor = Some(name.to_string());
+        self.mounts.insert(
+            RUMI.to_string(),
+            crate::backends::Mount {
+                owner: name.to_string(),
+                ..Default::default()
+            },
+        );
+        save_mounts(&self.data, &self.mounts);
         self.editors.insert(name.to_string());
         save_editors(&self.data, &self.editors);
         false
@@ -1425,7 +1444,7 @@ impl Inner {
         }
         let may_edit = self.editors.contains(asker);
         self.assign(
-            &editor,
+            RUMI,
             Scope::Room,
             asker,
             None,
@@ -1466,6 +1485,15 @@ impl Inner {
         context: Option<String>,
     ) -> String {
         let name = raw.trim();
+        if name == RUMI {
+            self.send_to(
+                who,
+                &ServerMsg::Err {
+                    message: "rumi 随工作空间自动挂载".into(),
+                },
+            );
+            return who.to_string();
+        }
         if !on {
             let Some(mount) = self.mounts.get(name).cloned() else {
                 return who.to_string();
@@ -1487,7 +1515,7 @@ impl Inner {
             self.fanout(&self.presence(), None);
             return who.to_string();
         }
-        if name == "copilot" || name == RUMI || !valid_name(name) {
+        if name == "copilot" || !valid_name(name) {
             self.send_to(
                 who,
                 &ServerMsg::Err {
@@ -1518,7 +1546,13 @@ impl Inner {
             );
             return who.to_string();
         }
-        if self.mounts.values().filter(|m| m.owner == who).count() >= 8 {
+        if self
+            .mounts
+            .iter()
+            .filter(|(name, m)| name.as_str() != RUMI && m.owner == who)
+            .count()
+            >= 8
+        {
             self.send_to(
                 who,
                 &ServerMsg::Err {
@@ -1742,7 +1776,7 @@ impl Inner {
     }
 
     fn resolve_runner(&self, explicit: Option<&str>) -> Result<String, String> {
-        let names = self.agents();
+        let names = self.dispatch_agents();
         crate::backends::choose_runner(
             explicit,
             &names,
@@ -1790,8 +1824,25 @@ impl Inner {
         asker: &str,
         to: Option<String>,
         text: String,
-        flags: AskFlags,
+        mut flags: AskFlags,
     ) {
+        let editor;
+        let runner = if runner == RUMI {
+            let Some(name) = self.runner_host(RUMI) else {
+                self.send_to(
+                    asker,
+                    &ServerMsg::Err {
+                        message: "rumi 的工作空间或 agent 描述不在线".into(),
+                    },
+                );
+                return;
+            };
+            editor = name;
+            flags.rumi = true;
+            &editor
+        } else {
+            runner
+        };
         let Some(host) = self.runner_host(runner) else {
             return;
         };
@@ -1871,7 +1922,7 @@ impl Inner {
             return;
         }
         let runner = job.runner.clone();
-        let voice = if host == runner {
+        let voice = if host == runner || job.rumi {
             String::new()
         } else {
             runner.clone()
@@ -1895,7 +1946,9 @@ impl Inner {
         } else {
             String::new()
         };
-        let duty = if voice.is_empty() {
+        let duty = if rumi {
+            crate::backends::duty(&self.data, RUMI).unwrap_or_default()
+        } else if voice.is_empty() {
             String::new()
         } else {
             crate::backends::duty(&self.data, &voice).unwrap_or_default()
@@ -2724,6 +2777,53 @@ mod tests {
         let late = timeout(Duration::from_millis(200), a.recv()).await;
         assert!(late.is_err() || !matches!(late.unwrap(), ServerMsg::Job { .. }));
         hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rumi_mount_and_dispatch_use_the_current_description() {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut owner = Conn::edit(hub.addr, "owner").await;
+        let ok = until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        assert!(matches!(ok, ServerMsg::Ok { backends, owned, .. }
+            if owned.contains(&RUMI.to_string())
+                && backends.iter().any(|b| b.name == RUMI && b.owner == "owner")));
+        assert_eq!(crate::backends::load(&data)[RUMI].owner, "owner");
+
+        owner
+            .send(&ClientMsg::Mount {
+                name: RUMI.into(),
+                on: false,
+                cwd: None,
+                context: None,
+            })
+            .await;
+        let rejected = until(&mut owner, |m| matches!(m, ServerMsg::Err { .. })).await;
+        assert!(matches!(rejected, ServerMsg::Err { message } if message.contains("自动挂载")));
+        assert_eq!(crate::backends::load(&data)[RUMI].owner, "owner");
+
+        let updated = crate::prompt::DEFAULT_AGENT.replace("简体中文，短。", "CUSTOM_CHAT");
+        std::fs::write(data.join("agents/rumi.md"), &updated).unwrap();
+        let mut dispatcher = Conn::ghost(hub.addr).await;
+        let ok = until(&mut dispatcher, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        assert!(matches!(ok, ServerMsg::Ok { agents, .. } if agents == vec!["owner"]));
+        dispatcher
+            .send(&ClientMsg::Assign {
+                text: "hello".into(),
+                runner: Some(RUMI.into()),
+                from: Some("external".into()),
+                to: None,
+            })
+            .await;
+        let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
+        assert!(
+            matches!(job, ServerMsg::Job { rumi: true, edit: false, voice, duty, .. }
+            if voice.is_empty() && duty == updated.trim())
+        );
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]
