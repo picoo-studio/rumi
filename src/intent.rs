@@ -135,9 +135,9 @@ fn spawn_body(name: &str) -> String {
 pub fn done_notice(asker: &str, summary: &str) -> String {
     let body = summary.trim();
     if body.is_empty() {
-        return address(asker, "改完了");
+        return address(asker, "这轮没有返回说明，无法确认是否完成。");
     }
-    address(asker, &format!("改完了。{body}"))
+    address(asker, body)
 }
 
 pub fn fail_notice(asker: &str, err: &str) -> String {
@@ -605,16 +605,16 @@ mod tests {
             Intent::Edit
         );
         assert_eq!(parse("怎么创建 agent"), Intent::Chat);
-        let n = spawn_notice("永杰", "coder");
+        let n = spawn_notice("奇犽", "coder");
         assert!(n.contains("挂上了 coder"), "{n}");
         assert!(n.contains("断线还在"), "{n}");
-        assert!(need_name_notice("永杰").contains("说名字"));
+        assert!(need_name_notice("奇犽").contains("说名字"));
     }
 
     #[test]
     fn decide_edits_only_on_confirmed_grant() {
-        match decide("EDIT\n收到，我改光标", true, "永杰") {
-            Act::Edit { ack } => assert!(ack.starts_with("永杰"), "{ack}"),
+        match decide("EDIT\n收到，我改光标", true, "奇犽") {
+            Act::Edit { ack } => assert!(ack.starts_with("奇犽"), "{ack}"),
             Act::Reply(s) => panic!("{s}"),
             Act::Chat | Act::Spawn { .. } => panic!("not edit"),
         }
@@ -660,7 +660,7 @@ mod tests {
         assert_eq!(parse_steer("ALTER\n按这句改"), Steer::Alter);
         assert_eq!(parse_steer("HALT"), Steer::Halt);
         assert_eq!(parse_steer("随便说说"), Steer::Follow);
-        let n = halt_notice("永杰", "正在改编辑器中");
+        let n = halt_notice("奇犽", "正在改编辑器中");
         assert!(n.contains("停了"), "{n}");
         assert!(n.contains("正在改编辑器中"), "{n}");
     }
@@ -684,14 +684,29 @@ mod tests {
 
     #[test]
     fn notice_names_the_asker() {
-        let n = done_notice("永杰", "光标已改成块状\n其余没动");
-        assert!(n.starts_with("永杰，改完了。"), "{n}");
-        assert!(n.contains("光标已改成块状"), "{n}");
-        assert!(n.contains("其余没动"), "{n}");
+        let n = done_notice("奇犽", "光标已改成块状\n其余没动");
+        assert_eq!(n, "奇犽，光标已改成块状\n其余没动");
         assert!(!n.contains('…'), "{n}");
         let long = "字".repeat(80);
-        let wide = done_notice("永杰", &long);
+        let wide = done_notice("奇犽", &long);
         assert!(wide.contains(&long), "{wide}");
         assert!(!wide.contains('…'), "{wide}");
+    }
+
+    #[test]
+    fn notice_preserves_questions_and_incomplete_work() {
+        for body in [
+            "待办要立即执行吗？还没开工。",
+            "已决定沿用现有派发方式，尚未修改。",
+            "修改已完成，验证失败。",
+        ] {
+            assert_eq!(done_notice("奇犽", body), format!("奇犽，{body}"));
+        }
+        assert_eq!(
+            done_notice("奇犽", "  \n"),
+            "奇犽，这轮没有返回说明，无法确认是否完成。"
+        );
+        assert_eq!(done_notice("奇犽", "奇犽，还需确认。"), "奇犽，还需确认。");
+        assert_eq!(done_notice("", "  尚未完成。  "), "尚未完成。");
     }
 }

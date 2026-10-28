@@ -512,7 +512,7 @@ mod tests {
 
     #[test]
     fn name_rules() {
-        assert!(valid_name("永杰"));
+        assert!(valid_name("奇犽"));
         assert!(valid_name("a"));
         assert!(!valid_name(""));
         assert!(!valid_name("a b"));

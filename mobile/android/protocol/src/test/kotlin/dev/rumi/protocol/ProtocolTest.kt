@@ -12,7 +12,7 @@ import kotlin.test.assertTrue
 class ProtocolTest {
     @Test
     fun nameRules() {
-        assertTrue(validName("永杰"))
+        assertTrue(validName("奇犽"))
         assertTrue(validName("a"))
         assertTrue(!validName(""))
         assertTrue(!validName("a b"))

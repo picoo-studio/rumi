@@ -4651,7 +4651,7 @@ mod tests {
 
     #[test]
     fn name_roundtrip_and_sanitize() {
-        assert_eq!(sanitize_name("永杰的 Mac"), "永杰的Mac");
+        assert_eq!(sanitize_name("奇犽的 Mac"), "奇犽的Mac");
         assert_eq!(sanitize_name("a/b"), "ab");
         assert_eq!(sanitize_name("   "), "rumi");
         let dir = std::env::temp_dir().join(format!("rumi-name-{}", std::process::id()));
@@ -4807,8 +4807,8 @@ mod tests {
         assert_eq!(ui.want_join.as_deref(), Some("mbp"));
 
         ui.want_join = None;
-        handle_cmd(&mut ui, "/name 永杰", None, &mut inflight);
-        assert_eq!(ui.want_join.as_deref(), Some("永杰"));
+        handle_cmd(&mut ui, "/name 奇犽", None, &mut inflight);
+        assert_eq!(ui.want_join.as_deref(), Some("奇犽"));
 
         ui.want_join = None;
         ui.input = "/name ".into();
