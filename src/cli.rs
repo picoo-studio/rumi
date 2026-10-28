@@ -48,7 +48,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let hub = start_hub(&args.host, args.port, args.token.clone(), data.clone()).await?;
         let http_port = args.http_port;
         hub.spawn_http(http_port, args.token);
-        if let Err(e) = publish_hub_meta(&data) {
+        if let Err(e) = publish_hub_meta(
+            &data,
+            HubLaunch {
+                host: args.host.clone(),
+                port: hub.addr.port(),
+                http_port,
+            },
+        ) {
             crate::log_err_here(&format!("写 hub.json 失败: {e}"));
         }
         println!("rumi hub {}:{}", hub.addr.ip(), hub.addr.port());
@@ -179,7 +186,7 @@ rumi jobs：列出数据目录里的派发，默认最近 20 条。rumi jobs ID 
 回车发送给 rumi-bot。进房间就能 @。
 房间里没写 @ 的话交给 rumi-bot。@rumi、@copilot 是 @rumi-bot 的兼容别名，同一执行池，不再先分类或限制只能改编辑器。工具仍按修改授权和 permissions.json 放行。@名字 问对方。
 /agent 列出挂载。/agent 名字 在这台机器挂一个独立 copilot，写入 agents.json，断线、重启都还在。agents/名字.md 有正文才算这个 agent，正文是职责，缺一边不算。/agent 名字 --cwd 目录 --context 文件 给它单独的工作目录和角色文件（都要存在，~ 会展开）。角色正文不进房间，列表只显示目录和有没有上下文。/agent -名字 卸下。就绪是进程已起来，在线是主人在、进程还在拉起，已挂是主人不在。对 rumi 说「建一个叫名字的 agent」同样挂上，没名字会问。
-/update 编译并重启。/restart 重启。/stop 停下。/clear 清空当前这列，重开一列。
+/update 编译并重启。/restart 只重启 TUI。/reload 重启本机 hub 和当前 TUI，不编译；其他客户端会断线重连，执行中的任务会中断。/stop 停下。/clear 清空当前这列，重开一列。
 / 和 @ 用 Tab 补全。自己的话在右边。
 没名字时，输入 /name 起名，Tab 补本机名。记住之后下次直接进。/name 可改。本机连不上 hub 时，会在后台拉起一个。本机 hub 比当前二进制旧时，会自动重启换成新的。
 断线原因写在 error.log，房间里留一行。对话在 log/chat，每轮 copilot 全文在 log/t/。断了会重连，未完成的任务会重新向 hub 申请。/reconnect 手动重连。/stop 才清队列。"
@@ -213,13 +220,31 @@ pub async fn ensure_hub(host: &str, port: u16, token: &str, data: &Path) -> Resu
     if !is_loopback(host) {
         return Err("hub 不在".into());
     }
-    start_and_wait(host, port, token, data).await
+    let launch = HubLaunch {
+        host: host.into(),
+        port,
+        http_port: 0,
+    };
+    start_and_wait(host, token, data, &launch).await
 }
 
-async fn start_and_wait(host: &str, port: u16, token: &str, data: &Path) -> Result<(), String> {
-    spawn_serve(port, token, data)?;
+async fn start_and_wait(
+    host: &str,
+    token: &str,
+    data: &Path,
+    launch: &HubLaunch,
+) -> Result<(), String> {
+    let mut child = spawn_serve(token, data, launch)?;
     for _ in 0..40 {
-        if can_connect(host, port).await {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("检查 hub 失败: {e}"))?
+        {
+            return Err(format!("hub 启动失败: {status}"));
+        }
+        if read_hub_meta(data).is_some_and(|meta| meta.pid == child.id())
+            && can_connect(host, launch.port).await
+        {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -260,6 +285,15 @@ struct HubMeta {
     pid: u32,
     exe: String,
     build: String,
+    #[serde(default)]
+    launch: Option<HubLaunch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HubLaunch {
+    host: String,
+    port: u16,
+    http_port: u16,
 }
 
 fn hub_meta_path(data: &Path) -> PathBuf {
@@ -288,7 +322,7 @@ fn remove_own_hub_meta(data: &Path) {
     }
 }
 
-fn publish_hub_meta(data: &Path) -> Result<(), String> {
+fn publish_hub_meta(data: &Path, launch: HubLaunch) -> Result<(), String> {
     let exe = current_exe_path()?;
     let build = exe_build(&exe).ok_or_else(|| "读不到二进制".to_string())?;
     write_hub_meta(
@@ -297,6 +331,7 @@ fn publish_hub_meta(data: &Path) -> Result<(), String> {
             pid: std::process::id(),
             exe: exe.to_string_lossy().into_owned(),
             build,
+            launch: Some(launch),
         },
     )
 }
@@ -319,7 +354,39 @@ async fn replace_stale_hub(host: &str, port: u16, token: &str, data: &Path) -> R
     if can_connect(host, port).await {
         return Err("旧 hub 停不掉".into());
     }
-    start_and_wait(host, port, token, data).await
+    let launch = meta.launch.unwrap_or_else(|| HubLaunch {
+        host: host.into(),
+        port,
+        http_port: 0,
+    });
+    start_and_wait(host, token, data, &launch).await
+}
+
+pub(crate) async fn reload_hub(
+    host: &str,
+    port: u16,
+    token: &str,
+    data: &Path,
+) -> Result<(), String> {
+    if !is_loopback(host) {
+        return Err("/reload 只支持本机 hub".into());
+    }
+    let meta = read_hub_meta(data).ok_or("读不到 hub.json，无法确认本机 hub")?;
+    let exe = current_exe_path()?;
+    if meta.exe != exe.to_string_lossy() {
+        return Err("hub 不是当前安装的二进制，未重启".into());
+    }
+    let launch = meta
+        .launch
+        .ok_or("hub 缺少启动配置，先用新版重启 hub 一次")?;
+    if launch.port != port {
+        return Err("hub.json 端口与当前连接不符，未重启".into());
+    }
+    stop_hub(meta.pid, host, port).await;
+    if can_connect(host, port).await {
+        return Err("hub 停不掉，未重启 TUI".into());
+    }
+    start_and_wait(host, token, data, &launch).await
 }
 
 async fn stop_hub(pid: u32, host: &str, port: u16) {
@@ -395,14 +462,20 @@ async fn can_connect(host: &str, port: u16) -> bool {
         .is_some()
 }
 
-fn spawn_serve(port: u16, token: &str, data: &Path) -> Result<(), String> {
+fn spawn_serve(
+    token: &str,
+    data: &Path,
+    launch: &HubLaunch,
+) -> Result<std::process::Child, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
     cmd.arg("serve")
         .arg("--port")
-        .arg(port.to_string())
+        .arg(launch.port.to_string())
         .arg("--host")
-        .arg("127.0.0.1")
+        .arg(&launch.host)
+        .arg("--http-port")
+        .arg(launch.http_port.to_string())
         .arg("--data")
         .arg(data);
     if !token.is_empty() {
@@ -427,8 +500,7 @@ fn spawn_serve(port: u16, token: &str, data: &Path) -> Result<(), String> {
             });
         }
     }
-    cmd.spawn().map_err(|e| format!("起 hub 失败: {e}"))?;
-    Ok(())
+    cmd.spawn().map_err(|e| format!("起 hub 失败: {e}"))
 }
 
 #[cfg(test)]
@@ -471,12 +543,28 @@ mod tests {
     #[test]
     fn publish_writes_this_process_and_remove_only_own_pid() {
         let dir = scratch();
-        publish_hub_meta(&dir).unwrap();
+        publish_hub_meta(
+            &dir,
+            HubLaunch {
+                host: "127.0.0.1".into(),
+                port: 8787,
+                http_port: 8788,
+            },
+        )
+        .unwrap();
         let meta = read_hub_meta(&dir).unwrap();
         let exe = current_exe_path().unwrap();
         assert_eq!(meta.pid, std::process::id());
         assert_eq!(meta.exe, exe.to_string_lossy());
         assert_eq!(meta.build, exe_build(&exe).unwrap());
+        assert_eq!(
+            meta.launch,
+            Some(HubLaunch {
+                host: "127.0.0.1".into(),
+                port: 8787,
+                http_port: 8788,
+            })
+        );
         remove_own_hub_meta(&dir);
         assert!(read_hub_meta(&dir).is_none());
 
@@ -486,6 +574,7 @@ mod tests {
                 pid: 1,
                 exe: meta.exe,
                 build: "1+1".into(),
+                launch: None,
             },
         )
         .unwrap();
@@ -501,6 +590,7 @@ mod tests {
             pid: 4242,
             exe: "/tmp/rumi".into(),
             build: build_stamp(10, 20),
+            launch: None,
         };
         write_hub_meta(&dir, &meta).unwrap();
         let raw = std::fs::read_to_string(hub_meta_path(&dir)).unwrap();
@@ -526,5 +616,53 @@ mod tests {
         assert!(!hub_is_old("", &old, exe, &new));
         assert!(!hub_is_old(exe, &old, "", &new));
         assert!(!hub_is_old(exe, &old, exe, ""));
+    }
+
+    #[test]
+    fn reload_reads_legacy_hub_meta_without_launch() {
+        let meta: HubMeta =
+            serde_json::from_str(r#"{"pid":4242,"exe":"/tmp/rumi","build":"1+1"}"#).unwrap();
+        assert_eq!(meta.launch, None);
+    }
+
+    #[tokio::test]
+    async fn reload_rejects_remote_or_unidentified_hubs() {
+        let dir = scratch();
+        assert!(reload_hub("example.invalid", 8787, "", &dir)
+            .await
+            .unwrap_err()
+            .contains("只支持本机"));
+        assert!(reload_hub("127.0.0.1", 8787, "", &dir)
+            .await
+            .unwrap_err()
+            .contains("读不到 hub.json"));
+        let mut meta = HubMeta {
+            pid: std::process::id(),
+            exe: "/other/rumi".into(),
+            build: "1+1".into(),
+            launch: None,
+        };
+        write_hub_meta(&dir, &meta).unwrap();
+        assert!(reload_hub("127.0.0.1", 8787, "", &dir)
+            .await
+            .unwrap_err()
+            .contains("不是当前安装"));
+        meta.exe = current_exe_path().unwrap().to_string_lossy().into_owned();
+        write_hub_meta(&dir, &meta).unwrap();
+        assert!(reload_hub("127.0.0.1", 8787, "", &dir)
+            .await
+            .unwrap_err()
+            .contains("缺少启动配置"));
+        meta.launch = Some(HubLaunch {
+            host: "0.0.0.0".into(),
+            port: 8788,
+            http_port: 8789,
+        });
+        write_hub_meta(&dir, &meta).unwrap();
+        assert!(reload_hub("127.0.0.1", 8787, "", &dir)
+            .await
+            .unwrap_err()
+            .contains("端口与当前连接不符"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

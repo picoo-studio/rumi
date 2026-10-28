@@ -179,6 +179,7 @@ struct UiState {
     pub stop_queued: bool,
     pub stop_side: bool,
     pub want_restart: bool,
+    pub want_reload: bool,
     pub want_update: bool,
     pub want_reconnect: bool,
     pub palette: Palette,
@@ -256,6 +257,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         stop_queued: false,
         stop_side: false,
         want_restart: false,
+        want_reload: false,
         want_update: false,
         want_reconnect: false,
         palette: theme::load(),
@@ -335,6 +337,23 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             Note::Key(ev) => {
                 if handle_key(&mut ui, ev, &mut input_hist, net_tx.as_ref(), &mut inflight) {
                     break;
+                }
+                if ui.want_reload {
+                    ui.want_reload = false;
+                    ui.toast = "重启 hub 和 TUI".into();
+                    term.draw(|f| draw(f, &mut ui))?;
+                    match crate::cli::reload_hub(&opts.host, opts.port, &opts.token, &opts.data)
+                        .await
+                    {
+                        Ok(()) => {
+                            ui.want_restart = true;
+                            break;
+                        }
+                        Err(e) => {
+                            crate::log_err(&opts.data, &format!("/reload: {e}"));
+                            ui.toast = e;
+                        }
+                    }
                 }
                 if ui.want_update {
                     ui.want_update = false;
@@ -1103,6 +1122,7 @@ fn handle_cmd(
                 ui.want_restart = true;
                 return true;
             }
+            "reload" => ui.want_reload = true,
             "stop" => {
                 stop_job(inflight);
                 ui.stop_queued = true;
@@ -1133,7 +1153,7 @@ fn handle_cmd(
                 ui.toast = if ui.name.is_empty() {
                     "/name 起名，Tab 补本机名".into()
                 } else {
-                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /stop 停下  /clear 清空".into()
+                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /reload 重启 hub 和 TUI  /stop 停下  /clear 清空".into()
                 };
             }
             _ => {
@@ -3091,6 +3111,7 @@ enum Slot {
 const CMDS: &[(&str, &str, bool)] = &[
     ("update", "编译并重启", false),
     ("restart", "重启", false),
+    ("reload", "重启本机 hub 和 TUI", false),
     ("stop", "停掉当前任务", false),
     ("clear", "清空当前会话", false),
     ("name", "命名", true),
@@ -4499,6 +4520,7 @@ mod tests {
             stop_queued: false,
             stop_side: false,
             want_restart: false,
+            want_reload: false,
             want_update: false,
             want_reconnect: false,
             palette: Palette::vivid(),
@@ -4709,6 +4731,24 @@ mod tests {
         ui.cursor = 6;
         press(&mut ui, tab());
         assert_eq!(ui.input, "/name mbp ");
+    }
+
+    #[test]
+    fn reload_completes_and_requests_hub_restart_without_sending_chat() {
+        let mut ui = sample();
+        ui.input = "/rel".into();
+        ui.cursor = 4;
+        press(&mut ui, tab());
+        assert_eq!(ui.input, "/reload");
+        let (tx, mut rx) = mpsc::channel(2);
+        assert!(!handle_cmd(&mut ui, "/reload", Some(&tx), &mut None));
+        assert!(ui.want_reload);
+        assert!(!ui.want_restart);
+        assert!(rx.try_recv().is_err());
+
+        assert!(handle_cmd(&mut ui, "/restart", Some(&tx), &mut None));
+        assert!(ui.want_restart);
+        assert!(CMDS.iter().any(|(name, _, _)| *name == "reload"));
     }
 
     #[test]
