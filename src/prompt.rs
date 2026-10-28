@@ -75,7 +75,9 @@ pub(crate) const CHAN_ROOM: &str = "频道: 房间\n";
 
 /// Name plus the duty body. Empty duty keeps the name line only.
 pub(crate) fn voice_lead(name: &str, duty: &str) -> String {
-    let mut s = format!("你的名字是 {name}。用这个身份回话。\n");
+    let mut s = format!(
+        "你的名字是 {name}。用这个身份回话。界面已显示发送者，回复正文不要加名字前缀或署名。\n"
+    );
     let duty = duty.trim();
     if !duty.is_empty() {
         s.push_str("职责：\n");
@@ -346,11 +348,11 @@ mod tests {
     fn voice_lead_names_and_uses_duty() {
         assert_eq!(
             voice_lead("coder", "  "),
-            "你的名字是 coder。用这个身份回话。\n"
+            "你的名字是 coder。用这个身份回话。界面已显示发送者，回复正文不要加名字前缀或署名。\n"
         );
         assert_eq!(
             voice_lead("coder", "修代码"),
-            "你的名字是 coder。用这个身份回话。\n职责：\n修代码\n"
+            "你的名字是 coder。用这个身份回话。界面已显示发送者，回复正文不要加名字前缀或署名。\n职责：\n修代码\n"
         );
     }
 

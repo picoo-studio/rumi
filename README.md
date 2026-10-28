@@ -18,6 +18,8 @@ Authorized jobs use the normal tool-enabled Copilot prompt directly: no
 EDIT/CHAT classifier, editor-only scope, or separate text-only chat mode.
 Editing grants and `permissions.json` still apply. A completed answer is
 published once, without a second copy as a system notice.
+Identity prompts tell agents not to prefix or sign replies with their names;
+the interface already displays the sender.
 
 Its description is `agents/rumi.md` in the data directory (`~/.rumi` by default).
 The repository's [agents/rumi.md](agents/rumi.md) seeds that file on first start;

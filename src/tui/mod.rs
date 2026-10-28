@@ -4177,6 +4177,7 @@ mod tests {
         req.edit = true;
         let prompt = bot_prompt(crate::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
         assert!(prompt.starts_with("你的名字是 rumi-bot。"), "{prompt}");
+        assert!(prompt.contains("回复正文不要加名字前缀或署名"), "{prompt}");
         assert!(prompt.contains("可以读改文件、跑命令、用工具"), "{prompt}");
         assert!(
             !prompt.contains("只改当前工作空间里 rumi 编辑器自身"),
