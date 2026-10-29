@@ -80,7 +80,9 @@ pub fn prompt_for(
     } else {
         crate::prompt::section_from(agent, "ROOM_ONLY")?
     };
-    let identity = identity + &crate::prompt::section_from(agent, "CONTEXT")?;
+    let identity = identity
+        + &crate::prompt::section_from(agent, "CONTEXT")?
+        + &crate::prompt::loop_contract(agent);
     let channel = if scope == Scope::Room {
         crate::prompt::CHAN_ROOM
     } else {
@@ -1632,6 +1634,8 @@ custom-context
         assert!(!chat.contains("触发："));
         assert!(room.starts_with("身份:\n"), "{room}");
         assert!(chat.starts_with("身份:\n"), "{chat}");
+        assert!(room.contains("RUMI_LOOP"), "{room}");
+        assert!(edit.contains("RUMI_LOOP"), "{edit}");
     }
 
     #[test]

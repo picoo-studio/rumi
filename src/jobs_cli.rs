@@ -154,6 +154,12 @@ pub(crate) fn render_show(row: &JobRecord) -> String {
     if !row.result.is_empty() && row.result != summary {
         field(&mut out, "结果", &row.result);
     }
+    if !row.parent.is_empty() {
+        field(&mut out, "上游", &row.parent);
+    }
+    if row.iter > 0 {
+        field(&mut out, "迭代", &row.iter.to_string());
+    }
     field(&mut out, "开始", &jobs::format_ts(row.created_ms));
     field(&mut out, "更新", &jobs::format_ts(row.updated_ms));
     out
@@ -186,8 +192,9 @@ rumi jobs — 查出派发过的任务
   rumi log                  和 rumi jobs 一样
 
 一行是 id、来源、runner、阶段、时间、摘要。
-阶段有 queued、inflight、done、error、cleared。
+阶段有 queued、inflight、done、error、cleared，闭环还有 continue、handoff、accepted、blocked。
 记录在数据目录的 log/jobs，追加写。不改 log/chat，不改 hist.json。
+continue 是同一条链的下一棒，handoff 是交给另一个 agent。accepted 是验收，blocked 是卡住等人。
 旧的 hist.json 里如果还有终态，没有索引的那些也能列出来。"
     );
 }
@@ -257,6 +264,8 @@ mod tests {
             result: "改好了".into(),
             created_ms: 1_700_000_000_000,
             updated_ms: 1_700_000_000_500,
+            parent: "aa-0".into(),
+            iter: 2,
         });
         assert!(shown.contains("来源  Grok Bot"), "{shown}");
         assert!(shown.contains("runner  mac"), "{shown}");
@@ -265,6 +274,8 @@ mod tests {
         assert!(shown.contains("结果  改好了"), "{shown}");
         assert!(shown.contains("开始  "), "{shown}");
         assert!(shown.contains("更新  "), "{shown}");
+        assert!(shown.contains("上游  aa-0"), "{shown}");
+        assert!(shown.contains("迭代  2"), "{shown}");
         assert_eq!(
             std::fs::read_to_string(dir.join("log/chat")).unwrap(),
             "stay\n"

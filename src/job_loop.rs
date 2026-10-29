@@ -1,0 +1,347 @@
+//! 任务闭环。copilot 一轮结束只是材料，不是验收。
+//!
+//! hub 在终态之后读结果里的最后一条机器决定，再追加到原来的 `log/jobs`。
+//! 不另开账本，也不靠房间外面的人重发。
+//!
+//! 契约（框架提示，不写进某个 agent 的职责文件）：
+//!
+//! ```text
+//! RUMI_LOOP {"decision":"continue|handoff|done|blocked","task":"...","to":"...","reason":"..."}
+//! ```
+//!
+//! - `done` 验收，任务结束。
+//! - `continue` 同一条链再开一个 Job，迭代加一。
+//! - `handoff` 把 `task` 交给 `to`，房间留「从 X 收到：…」。
+//! - `blocked` 停下，把卡点告诉人。
+//!
+//! 开了闭环却没有这一行时：失败，或正文像没做完，就继续；否则当作验收。
+//! 没开闭环又没有这一行，保持原来的 done / error。
+//! 停（`已停止`）和断线取消不进这里。继续到 `max` 次仍要继续，就改成卡住。
+
+use serde::Deserialize;
+use serde_json::Value;
+
+pub(crate) const MARK: &str = "RUMI_LOOP";
+pub(crate) const DEFAULT_MAX: u32 = 4;
+pub(crate) const MAX_CAP: u32 = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Input<'a> {
+    pub failed: bool,
+    pub text: &'a str,
+    pub loop_on: bool,
+    pub iter: u32,
+    pub max: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// 没有闭环。阶段停在 done / error。
+    Pass,
+    Accept,
+    Continue {
+        task: String,
+    },
+    Handoff {
+        to: String,
+        task: String,
+    },
+    Blocked {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Decision {
+    Continue { task: String },
+    Handoff { to: String, task: String },
+    Done,
+    Blocked { reason: String },
+}
+
+pub(crate) fn clamp_max(n: u32) -> u32 {
+    n.clamp(1, MAX_CAP)
+}
+
+pub(crate) fn has_marker(text: &str) -> bool {
+    text.contains(MARK)
+}
+
+pub(crate) fn review(input: &Input<'_>) -> Verdict {
+    let max = clamp_max(input.max);
+    match marked(input.text) {
+        Err(reason) => Verdict::Blocked { reason },
+        Ok(Some(decision)) => apply(decision, input.iter, max),
+        Ok(None) if !input.loop_on => Verdict::Pass,
+        Ok(None) if input.failed || looks_incomplete(input.text) => apply(
+            Decision::Continue {
+                task: String::new(),
+            },
+            input.iter,
+            max,
+        ),
+        Ok(None) => Verdict::Accept,
+    }
+}
+
+/// 房间里给人看的正文。机器决定那一行拿掉。没有决定时原文不动。
+pub(crate) fn public_text(text: &str) -> String {
+    if !text.contains(MARK) {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for line in text.lines() {
+        let Some(at) = line.find(MARK) else {
+            push_line(&mut out, line);
+            continue;
+        };
+        let head = line[..at].trim_end();
+        if !head.is_empty() {
+            push_line(&mut out, head);
+        }
+    }
+    out.trim().to_string()
+}
+
+/// 下一棒看到的任务。原任务还在，上一轮结果只留头。
+pub(crate) fn continuation_task(origin: &str, step: &str, previous: &str, iter: u32) -> String {
+    let origin = crate::prompt::clip_head(origin.trim(), 800);
+    let step = crate::prompt::clip_head(step.trim(), 400);
+    let prev = crate::prompt::clip_head(&public_text(previous), 1_200);
+    format!(
+        "原任务：\n{origin}\n\n闭环继续（第 {iter} 次）。验收标准仍是原任务。\n下一步：{step}\n上一轮结果：\n{prev}"
+    )
+}
+
+fn push_line(out: &mut String, line: &str) {
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(line);
+}
+
+fn apply(decision: Decision, iter: u32, max: u32) -> Verdict {
+    match decision {
+        Decision::Continue { task } if iter >= max => Verdict::Blocked {
+            reason: cap_reason(max, &task),
+        },
+        Decision::Continue { task } => Verdict::Continue {
+            task: fallback(task, "按原任务把没做完的做完。"),
+        },
+        Decision::Handoff { to, task } => Verdict::Handoff {
+            to,
+            task: fallback(task, "接手上一棒。"),
+        },
+        Decision::Done => Verdict::Accept,
+        Decision::Blocked { reason } => Verdict::Blocked {
+            reason: fallback(reason, "需要人处理"),
+        },
+    }
+}
+
+fn fallback(text: String, default: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        default.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+fn cap_reason(max: u32, task: &str) -> String {
+    let task = task.trim();
+    if task.is_empty() {
+        format!("已到迭代上限（{max}），不再自动继续。")
+    } else {
+        format!("已到迭代上限（{max}），不再自动继续。还想做：{task}")
+    }
+}
+
+fn looks_incomplete(text: &str) -> bool {
+    const CUES: &[&str] = &[
+        "未完成",
+        "未验收",
+        "没有做完",
+        "还没做完",
+        "待继续",
+        "INCOMPLETE",
+    ];
+    let upper = text.to_uppercase();
+    CUES.iter()
+        .any(|cue| text.contains(cue) || upper.contains(&cue.to_uppercase()))
+}
+
+fn marked(text: &str) -> Result<Option<Decision>, String> {
+    let Some(at) = text.rfind(MARK) else {
+        return Ok(None);
+    };
+    let rest = text[at + MARK.len()..].trim_start();
+    let rest = rest.trim_start_matches([':', ' ']);
+    if !rest.starts_with('{') {
+        return Err("闭环决定解析不了".into());
+    }
+    let mut de = serde_json::Deserializer::from_str(rest);
+    let value = Value::deserialize(&mut de).map_err(|_| "闭环决定解析不了".to_string())?;
+    let decision = value
+        .get("decision")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let task = field(&value, "task");
+    let to = field(&value, "to");
+    let reason = field(&value, "reason");
+    match decision {
+        "continue" => Ok(Some(Decision::Continue { task })),
+        "handoff" if to.is_empty() => Err("交接没有目标".into()),
+        "handoff" => Ok(Some(Decision::Handoff { to, task })),
+        "done" => Ok(Some(Decision::Done)),
+        "blocked" => Ok(Some(Decision::Blocked { reason })),
+        _ => Err("闭环决定不认识".into()),
+    }
+}
+
+fn field(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(text: &str, loop_on: bool, iter: u32, max: u32, failed: bool) -> Input<'_> {
+        Input {
+            failed,
+            text,
+            loop_on,
+            iter,
+            max,
+        }
+    }
+
+    #[test]
+    fn marker_continue_handoff_and_cap() {
+        let go = r#"先改了一半。
+RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试"}"#;
+        assert_eq!(
+            review(&input(go, false, 1, 4, false)),
+            Verdict::Continue {
+                task: "补上验收".into()
+            }
+        );
+        assert!(public_text(go).contains("先改了一半"));
+        assert!(!public_text(go).contains(MARK));
+        assert_eq!(public_text(" @保持空格"), " @保持空格");
+
+        let hand = r#"RUMI_LOOP {"decision":"handoff","to":"scribe","task":"把结论写进房间"}"#;
+        assert_eq!(
+            review(&input(hand, true, 4, 4, false)),
+            Verdict::Handoff {
+                to: "scribe".into(),
+                task: "把结论写进房间".into()
+            }
+        );
+
+        let again = r#"RUMI_LOOP {"decision":"continue","task":"再试一次"}"#;
+        assert_eq!(
+            review(&input(again, true, 4, 4, false)),
+            Verdict::Blocked {
+                reason: "已到迭代上限（4），不再自动继续。还想做：再试一次".into()
+            }
+        );
+        assert!(matches!(
+            review(&input(
+                r#"RUMI_LOOP {"decision":"continue"}"#,
+                true,
+                2,
+                2,
+                true
+            )),
+            Verdict::Blocked { reason } if reason.contains("已到迭代上限")
+        ));
+    }
+
+    #[test]
+    fn done_blocked_and_unmarked_cases() {
+        assert_eq!(
+            review(&input(
+                "改好了\nRUMI_LOOP {\"decision\":\"done\"}",
+                true,
+                1,
+                4,
+                false
+            )),
+            Verdict::Accept
+        );
+        assert_eq!(
+            review(&input(
+                "未完成，但是\nRUMI_LOOP {\"decision\":\"done\",\"reason\":\"其实好了\"}",
+                true,
+                1,
+                4,
+                true
+            )),
+            Verdict::Accept
+        );
+        assert_eq!(
+            review(&input(
+                r#"RUMI_LOOP {"decision":"blocked","reason":"缺生产库权限"}"#,
+                false,
+                1,
+                4,
+                false
+            )),
+            Verdict::Blocked {
+                reason: "缺生产库权限".into()
+            }
+        );
+        assert_eq!(review(&input("改好了", true, 1, 4, false)), Verdict::Accept);
+        assert_eq!(review(&input("改好了", false, 1, 4, false)), Verdict::Pass);
+        assert!(matches!(
+            review(&input("编译失败", true, 1, 4, true)),
+            Verdict::Continue { .. }
+        ));
+        assert_eq!(review(&input("编译失败", false, 1, 4, true)), Verdict::Pass);
+        assert!(matches!(
+            review(&input("登录还没做完", true, 1, 4, false)),
+            Verdict::Continue { .. }
+        ));
+        assert_eq!(
+            review(&input("RUMI_LOOP 不是 json", true, 1, 4, false)),
+            Verdict::Blocked {
+                reason: "闭环决定解析不了".into()
+            }
+        );
+        assert_eq!(
+            review(&input(
+                r#"RUMI_LOOP {"decision":"handoff","task":"写一下"}"#,
+                true,
+                1,
+                4,
+                false
+            )),
+            Verdict::Blocked {
+                reason: "交接没有目标".into()
+            }
+        );
+    }
+
+    #[test]
+    fn continuation_keeps_the_original_task() {
+        let text = continuation_task(
+            "修登录",
+            "补测试",
+            "改了一半\nRUMI_LOOP {\"decision\":\"continue\"}",
+            2,
+        );
+        assert!(text.contains("原任务：\n修登录"), "{text}");
+        assert!(text.contains("第 2 次"), "{text}");
+        assert!(text.contains("补测试"), "{text}");
+        assert!(text.contains("改了一半"), "{text}");
+        assert!(!text.contains(MARK), "{text}");
+    }
+}

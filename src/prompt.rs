@@ -14,6 +14,9 @@
 //!
 //! 不带：整份 `log/chat`、更早的轮次、运行事件全文。那些留在盘上，要看再开口。
 //! `steer` 仍是两行判断，不走这个包。
+//!
+//! 闭环契约在 `LOOP`。职责文件只写这个 agent 干什么；每一轮怎么收尾由框架加在身份后面。
+//! 数据目录里的旧描述没有这一节时，用内置的同一段。
 
 pub(crate) const DEFAULT_AGENT: &str = include_str!("../agents/rumi.md");
 
@@ -72,6 +75,17 @@ pub(crate) fn read_agent() -> Result<String, String> {
 }
 
 pub(crate) const CHAN_ROOM: &str = "频道: 房间\n";
+
+/// 旧的 `agents/rumi.md` 没有 `LOOP` 时用这一段。和仓库里的默认描述是同一份契约。
+pub(crate) const LOOP_FALLBACK: &str = "\
+先计划，再做，再按成功标准验收。最后一行必须是闭环决定，且这一行以 RUMI_LOOP 开头：\n\
+RUMI_LOOP {\"decision\":\"continue|handoff|done|blocked\",\"task\":\"\",\"to\":\"\",\"reason\":\"\"}\n\
+decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。\n";
+
+/// 框架级闭环契约。某个 agent 的职责正文不代替这一段。
+pub(crate) fn loop_contract(agent: &str) -> String {
+    section_from(agent, "LOOP").unwrap_or_else(|_| LOOP_FALLBACK.to_string())
+}
 
 /// Name plus the duty body. Empty duty keeps the name line only.
 pub(crate) fn voice_lead(name: &str, duty: &str) -> String {
@@ -303,6 +317,7 @@ mod tests {
             "ROOM_ONLY",
             "STEER",
             "CONTEXT",
+            "LOOP",
         ] {
             assert!(!section_from(DEFAULT_AGENT, section).unwrap().is_empty());
         }
@@ -412,8 +427,14 @@ mod tests {
         let (model, logged) = with_role(&prompt, secret, "~/.rumi/agents/max-restaurant.md");
         assert!(model.starts_with("角色:\n"), "{model}");
         assert!(model.contains(secret), "{model}");
-        assert!(model.find("角色:").unwrap() < model.find("身份:").unwrap(), "{model}");
-        assert!(logged.starts_with("角色: ~/.rumi/agents/max-restaurant.md\n"), "{logged}");
+        assert!(
+            model.find("角色:").unwrap() < model.find("身份:").unwrap(),
+            "{model}"
+        );
+        assert!(
+            logged.starts_with("角色: ~/.rumi/agents/max-restaurant.md\n"),
+            "{logged}"
+        );
         assert!(logged.contains("身份:"), "{logged}");
         assert!(!logged.contains("SECRET_ROLE_BODY"), "{logged}");
         assert!(!logged.contains("餐厅助手"), "{logged}");
@@ -484,5 +505,17 @@ mod tests {
         assert!(with.contains("src/tui/mod.rs"), "{with}");
         assert!(!with.contains("回复里用一句话带上这个进度"), "{with}");
         assert!(prior_progress("", false, "  ").is_empty());
+    }
+
+    #[test]
+    fn loop_contract_is_framework_text_and_falls_back() {
+        let seeded = loop_contract(DEFAULT_AGENT);
+        assert!(seeded.contains("RUMI_LOOP"), "{seeded}");
+        assert!(seeded.contains("handoff"), "{seeded}");
+        assert!(!seeded.contains("你是 rumi"), "{seeded}");
+        let old = "## ROOM_TOOLS\n只干活\n## CONTEXT\n别泄密\n";
+        let fallback = loop_contract(old);
+        assert!(fallback.contains("RUMI_LOOP"), "{fallback}");
+        assert!(fallback.contains("blocked"), "{fallback}");
     }
 }
