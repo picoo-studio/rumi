@@ -75,6 +75,14 @@ pub enum Phase {
     Pulse,
     Done,
     Error,
+    /// 闭环验收。只给等待的派发方，不进房间正文。
+    Accepted,
+    /// 闭环停下，等人。
+    Blocked,
+    /// 交给另一个 agent。本任务结束。
+    Handoff,
+    /// 同一条链的下一棒。`text` 是新 job id。只给等待的派发方。
+    Continue,
     /// 这版不认识的阶段。忽略，不断线。
     #[serde(other)]
     Other,
@@ -139,6 +147,13 @@ pub enum ClientMsg {
         /// DM peer. Empty means the room.
         #[serde(default)]
         to: Option<String>,
+        /// `Some(true)` 开闭环：失败或没做完会再派，直到验收、交接或卡住。
+        /// 省略表示这一次派发不开，房间里 @ 出来的任务另算。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loop_on: Option<bool>,
+        /// 一条链最多几轮。省略用 hub 的默认。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loop_max: Option<u32>,
     },
     Say {
         text: String,

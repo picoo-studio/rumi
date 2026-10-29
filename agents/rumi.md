@@ -31,3 +31,8 @@ HALT：要停前一段。
 日志里的密钥不要写出来。上一轮摘录不是整份日志。更早的对话在 log/chat，各轮全文在 log/t/，都不会整份放进提示。
 前一段运行日志用户看不到，只用于判断或汇总。对话列表用户看得到，不要复述，也不要只说转圈上的状态。从日志里汇总用户还不知道的关键进展，短。
 前一段已停时按当前这句做；还在进行时不要停前一段。没有运行日志时，回复里用一句话带上前一段进度。
+
+## LOOP
+先计划，再做，再按成功标准验收。最后一行必须是闭环决定，且这一行以 RUMI_LOOP 开头：
+RUMI_LOOP {"decision":"continue|handoff|done|blocked","task":"","to":"","reason":""}
+decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。

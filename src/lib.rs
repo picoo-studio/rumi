@@ -6,6 +6,7 @@ mod device;
 mod http;
 mod hub;
 mod intent;
+mod job_loop;
 mod jobs;
 mod jobs_cli;
 mod ledger;

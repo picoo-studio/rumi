@@ -2851,7 +2851,16 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }),
             };
             let _ = to;
-            if matches!(phase, Phase::Other | Phase::Note | Phase::Pulse) {
+            if matches!(
+                phase,
+                Phase::Other
+                    | Phase::Note
+                    | Phase::Pulse
+                    | Phase::Accepted
+                    | Phase::Blocked
+                    | Phase::Handoff
+                    | Phase::Continue
+            ) {
                 return;
             }
             note_unread(ui, scope, peer.as_deref());
@@ -2886,7 +2895,13 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                         b.text = text;
                         b.status.clear();
                     }
-                    Phase::Note | Phase::Pulse | Phase::Other => {}
+                    Phase::Note
+                    | Phase::Pulse
+                    | Phase::Other
+                    | Phase::Accepted
+                    | Phase::Blocked
+                    | Phase::Handoff
+                    | Phase::Continue => {}
                 }
             } else {
                 let bubble = Bubble {

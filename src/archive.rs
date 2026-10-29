@@ -167,6 +167,7 @@ fn read_turn(dir: &Path, id: &str) -> Option<String> {
 pub(crate) const JOB_TEXT_CHARS: usize = 4000;
 
 /// 追加一条派发快照到 `log/jobs`。失败就丢这一行。不创建、不改写 `log/chat` 和 `hist.json`。
+/// `parent` 空且 `iter` 为 0 时仍是原来的 7 列。有上游或迭代时在行尾再加两列。
 pub(crate) fn append_job(
     dir: &Path,
     ts: u64,
@@ -176,6 +177,8 @@ pub(crate) fn append_job(
     phase: &str,
     task: &str,
     result: &str,
+    parent: &str,
+    iter: u32,
 ) {
     if !safe_id(id) || phase.is_empty() {
         return;
@@ -200,6 +203,12 @@ pub(crate) fn append_job(
     escape_into(&mut line, &task);
     line.push('\t');
     escape_into(&mut line, &result);
+    if !parent.is_empty() || iter > 0 {
+        line.push('\t');
+        escape_into(&mut line, parent);
+        line.push('\t');
+        line.push_str(&iter.to_string());
+    }
     line.push('\n');
     let _g = jobs_mu().lock().unwrap();
     let _ = OpenOptions::new()
@@ -230,6 +239,8 @@ pub(crate) struct JobLine {
     pub phase: String,
     pub task: String,
     pub result: String,
+    pub parent: String,
+    pub iter: u32,
 }
 
 fn jobs_mu() -> &'static Mutex<()> {
@@ -242,7 +253,7 @@ fn parse_job_line(raw: &str) -> Option<JobLine> {
         return None;
     }
     let fields = split_escaped(raw);
-    if fields.len() != 7 {
+    if fields.len() != 7 && fields.len() < 9 {
         return None;
     }
     let ts = fields[0].parse().ok()?;
@@ -258,6 +269,8 @@ fn parse_job_line(raw: &str) -> Option<JobLine> {
         phase: fields[4].clone(),
         task: fields[5].clone(),
         result: fields[6].clone(),
+        parent: fields.get(7).cloned().unwrap_or_default(),
+        iter: fields.get(8).and_then(|s| s.parse().ok()).unwrap_or(0),
     })
 }
 
@@ -527,6 +540,8 @@ mod tests {
             "inflight",
             "修一下\n登录\t加急",
             "",
+            "",
+            0,
         );
         append_job(
             &dir,
@@ -537,9 +552,11 @@ mod tests {
             "done",
             "修一下\n登录\t加急",
             "改好了\\",
+            "",
+            0,
         );
-        append_job(&dir, 30, "../x", "ada", "mac", "done", "no", "");
-        append_job(&dir, 40, "bb-2", "ada", "mac", "", "no phase", "");
+        append_job(&dir, 30, "../x", "ada", "mac", "done", "no", "", "", 0);
+        append_job(&dir, 40, "bb-2", "ada", "mac", "", "no phase", "", "", 0);
         let lines = read_job_lines(&dir);
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert_eq!(lines[0].phase, "inflight");
@@ -552,7 +569,22 @@ mod tests {
         );
         assert_eq!(std::fs::read(dir.join("hist.json")).unwrap(), b"{}\n");
         let fresh = scratch();
-        append_job(&fresh, 1, "cc-3", "ada", "mac", "queued", "只这一条", "");
+        append_job(
+            &fresh,
+            1,
+            "cc-3",
+            "ada",
+            "mac",
+            "queued",
+            "只这一条",
+            "",
+            "aa-1",
+            2,
+        );
+        let chained = read_job_lines(&fresh);
+        assert_eq!(chained.len(), 1, "{chained:?}");
+        assert_eq!(chained[0].parent, "aa-1");
+        assert_eq!(chained[0].iter, 2);
         assert!(!fresh.join("log/chat").exists());
         assert!(!fresh.join("hist.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -580,7 +612,10 @@ mod tests {
         );
         assert!(excerpt.contains('…'), "{excerpt}");
         assert!(!excerpt.contains(mid), "{excerpt}");
-        assert!(excerpt.contains("aa-1") || asked.contains("aa-1"), "{asked}");
+        assert!(
+            excerpt.contains("aa-1") || asked.contains("aa-1"),
+            "{asked}"
+        );
         assert!(asked.contains("ada：第一句（aa-1）"), "{asked}");
         assert!(!asked.contains("bea：第二句"), "{asked}");
         let _ = std::fs::remove_dir_all(&dir);

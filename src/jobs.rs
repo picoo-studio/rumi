@@ -32,6 +32,10 @@ pub struct JobRecord {
     pub result: String,
     pub created_ms: u64,
     pub updated_ms: u64,
+    /// 上一棒的 job id。空表示这条自己开头。
+    pub parent: String,
+    /// 这条链上的第几轮。0 是旧记录，没有这一栏。
+    pub iter: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +55,8 @@ struct Ev {
     phase: String,
     task: String,
     result: String,
+    parent: String,
+    iter: u32,
 }
 
 pub(crate) fn phase_name(phase: Phase) -> &'static str {
@@ -62,6 +68,10 @@ pub(crate) fn phase_name(phase: Phase) -> &'static str {
         Phase::Pulse => "pulse",
         Phase::Done => "done",
         Phase::Error => "error",
+        Phase::Accepted => "accepted",
+        Phase::Blocked => "blocked",
+        Phase::Handoff => "handoff",
+        Phase::Continue => "continue",
         Phase::Other => "other",
     }
 }
@@ -77,7 +87,25 @@ pub fn persist(
     result: &str,
     ts: u64,
 ) {
-    archive::append_job(data, ts, id, from, runner, phase, task, result);
+    persist_meta(data, id, from, runner, phase, task, result, ts, "", 0);
+}
+
+/// 同上，多记上游和迭代。`parent` 空且 `iter` 为 0 时行格式和以前一样。
+pub fn persist_meta(
+    data: &Path,
+    id: &str,
+    from: &str,
+    runner: &str,
+    phase: &str,
+    task: &str,
+    result: &str,
+    ts: u64,
+    parent: &str,
+    iter: u32,
+) {
+    archive::append_job(
+        data, ts, id, from, runner, phase, task, result, parent, iter,
+    );
 }
 
 /// 最近的在前。目录不存在就返回空，不创建。
@@ -160,6 +188,8 @@ fn line_ev(line: JobLine) -> Ev {
         phase: line.phase,
         task: line.task,
         result: line.result,
+        parent: line.parent,
+        iter: line.iter,
     }
 }
 
@@ -169,6 +199,8 @@ fn fold(id: &str, evs: &[Ev]) -> JobRecord {
     let mut phase = String::new();
     let mut task = String::new();
     let mut result = String::new();
+    let mut parent = String::new();
+    let mut iter = 0u32;
     let mut created_ms = evs[0].ts;
     let mut updated_ms = evs[0].ts;
     for ev in evs {
@@ -193,6 +225,12 @@ fn fold(id: &str, evs: &[Ev]) -> JobRecord {
         if !ev.result.is_empty() {
             result = clip_chars(&ev.result, archive::JOB_TEXT_CHARS);
         }
+        if !ev.parent.is_empty() {
+            parent = ev.parent.clone();
+        }
+        if ev.iter > 0 {
+            iter = ev.iter;
+        }
     }
     let snippet = snippet_of(&task, &result);
     JobRecord {
@@ -205,6 +243,8 @@ fn fold(id: &str, evs: &[Ev]) -> JobRecord {
         result,
         created_ms,
         updated_ms,
+        parent,
+        iter,
     }
 }
 
@@ -302,6 +342,8 @@ fn push_hist(out: &mut Vec<Ev>, item: &Hist) {
         phase: phase_name(*phase).to_string(),
         task: String::new(),
         result: text.clone(),
+        parent: String::new(),
+        iter: 0,
     });
 }
 
@@ -410,6 +452,8 @@ mod tests {
             result: "改好了".into(),
             created_ms: 1,
             updated_ms: 2,
+            parent: String::new(),
+            iter: 0,
         };
         assert_eq!(row.id, "job-1");
         assert_eq!(row.from, "Grok Bot");

@@ -136,6 +136,19 @@ impl Client {
         runner: Option<String>,
         to: Option<String>,
     ) -> io::Result<()> {
+        self.assign_with(text, from, runner, to, None, None).await
+    }
+
+    /// [`Client::assign`] plus the closed loop. `loop_on` omitted leaves the hub default.
+    pub async fn assign_with(
+        &self,
+        text: impl Into<String>,
+        from: impl Into<String>,
+        runner: Option<String>,
+        to: Option<String>,
+        loop_on: Option<bool>,
+        loop_max: Option<u32>,
+    ) -> io::Result<()> {
         let from = from.into();
         let from = if from.is_empty() { None } else { Some(from) };
         self.send(ClientMsg::Assign {
@@ -143,6 +156,8 @@ impl Client {
             runner: runner.filter(|r| !r.is_empty()),
             from,
             to: to.filter(|t| !t.is_empty()),
+            loop_on,
+            loop_max,
         })
         .await
     }

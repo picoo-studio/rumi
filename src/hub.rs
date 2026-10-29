@@ -2,6 +2,7 @@
 //! Job：单 runner 同时一个 inflight，其余排队。rumi 执行中可再接一段，池子两段。断线取消该 runner 的 Job。
 //! 客户端重连后重新 Say，等新 Job 再跑。旧 id 的 Prog 无效。
 //! 完成回推：Done / Error 经 Outbox 进房间或私信。Thinking 只是转圈上的实时状态。
+//! 终态之后看闭环（`job_loop`）：验收、再开一棒、交给别的 agent，或卡住等人。还是这一份 `log/jobs`。
 //! Note / Pulse 不进房间，也不进历史。Streaming / Replace 不扇出。终稿前不画正文。
 //! 慢客户端：WouldBlock / TimedOut / Interrupted 有限重试；BrokenPipe / ConnectionReset 才断。
 //! 坏帧丢掉，不断线。未知阶段也一样。
@@ -50,6 +51,30 @@ struct AskFlags {
     /// Silent dispatcher that should also receive DM progress.
     watch: Option<String>,
     relay_path: Vec<String>,
+    /// 失败或没做完就再派。房间任务默认开。`rumi send` 用派发字段决定。
+    loop_on: bool,
+    loop_max: u32,
+    parent: String,
+    iter: u32,
+    /// 设了的话，启动前先告诉这个上游的等待方：下一棒的 id。
+    continue_of: Option<String>,
+}
+
+impl AskFlags {
+    fn task(watch: Option<String>) -> Self {
+        Self {
+            edit: false,
+            rumi: false,
+            images: Vec::new(),
+            watch,
+            relay_path: Vec::new(),
+            loop_on: true,
+            loop_max: crate::job_loop::DEFAULT_MAX,
+            parent: String::new(),
+            iter: 1,
+            continue_of: None,
+        }
+    }
 }
 
 struct Job {
@@ -71,6 +96,10 @@ struct Job {
     /// Silent session to also receive this job's DM progress. Not a peer.
     watch: Option<String>,
     relay_path: Vec<String>,
+    loop_on: bool,
+    loop_max: u32,
+    parent: String,
+    iter: u32,
 }
 
 /// One live socket. The map key is the person's name for the seat that holds it,
@@ -1058,8 +1087,10 @@ impl Inner {
                 runner,
                 from,
                 to,
+                loop_on,
+                loop_max,
             } => {
-                return self.dispatch(name, text, runner, from, to);
+                return self.dispatch(name, text, runner, from, to, loop_on, loop_max);
             }
             ClientMsg::Rename { name: next } => return self.rename(name, &next),
             ClientMsg::Grant { name: who, on } => return self.grant(name, &who, on),
@@ -1119,20 +1150,9 @@ impl Inner {
                 if rumi_edit {
                     self.start_rumi(&who, text, images);
                 } else if ask {
-                    self.assign(
-                        &runner,
-                        Scope::Room,
-                        &who,
-                        None,
-                        text,
-                        AskFlags {
-                            edit: false,
-                            rumi: false,
-                            images,
-                            watch: None,
-                            relay_path: Vec::new(),
-                        },
-                    );
+                    let mut flags = AskFlags::task(None);
+                    flags.images = images;
+                    self.assign(&runner, Scope::Room, &who, None, text, flags);
                 }
             }
             ClientMsg::Dm { to, text, ask } => {
@@ -1188,20 +1208,9 @@ impl Inner {
                 self.send_person(&who, &msg);
                 self.send_person(&to, &msg);
                 if ask {
-                    self.assign(
-                        &to,
-                        Scope::Dm,
-                        &who,
-                        Some(to.clone()),
-                        text,
-                        AskFlags {
-                            edit: false,
-                            rumi: false,
-                            images,
-                            watch: None,
-                            relay_path: Vec::new(),
-                        },
-                    );
+                    let mut flags = AskFlags::task(None);
+                    flags.images = images;
+                    self.assign(&to, Scope::Dm, &who, Some(to.clone()), text, flags);
                 }
             }
             ClientMsg::Prog {
@@ -1257,27 +1266,13 @@ impl Inner {
                         };
                         self.relay_prog(&msg, watch.as_deref());
                     }
-                    Phase::Other => {}
+                    Phase::Other
+                    | Phase::Accepted
+                    | Phase::Blocked
+                    | Phase::Handoff
+                    | Phase::Continue => {}
                     Phase::Done | Phase::Error => {
-                        let Some(stored) = self.jobs.remove(&job_id) else {
-                            return name.to_string();
-                        };
-                        let runner = stored.runner.clone();
-                        let stop = phase == Phase::Error && text == STOPPED;
-                        let text = if phase == Phase::Done && text.is_empty() {
-                            stored.answer.clone()
-                        } else {
-                            text
-                        };
-                        self.emit_terminal(&stored, phase, text.clone());
-                        if phase == Phase::Done && stored.scope == Scope::Room {
-                            self.relay_answer(&stored, &text);
-                        }
-                        // 还有一段 rumi 在跑时，不要把排队的也清掉。/stop 会把两段都停掉，最后一段再清。
-                        if stop && self.open_slots(&runner).0 == 0 {
-                            self.drop_queued(&runner);
-                        }
-                        self.promote(&runner);
+                        self.finish_inflight(name, &job_id, phase, text);
                     }
                 }
             }
@@ -1450,20 +1445,11 @@ impl Inner {
             return;
         }
         let may_edit = self.editors.contains(asker);
-        self.assign(
-            RUMI,
-            Scope::Room,
-            asker,
-            None,
-            text,
-            AskFlags {
-                edit: may_edit,
-                rumi: true,
-                images,
-                watch: None,
-                relay_path: Vec::new(),
-            },
-        );
+        let mut flags = AskFlags::task(None);
+        flags.edit = may_edit;
+        flags.rumi = true;
+        flags.images = images;
+        self.assign(RUMI, Scope::Room, asker, None, text, flags);
     }
 
     fn rumi_say(&mut self, who: &str, to: &str, text: &str) -> String {
@@ -1678,7 +1664,9 @@ impl Inner {
                 runner,
                 from,
                 to,
-            } => self.dispatch(name, text, runner, from, to),
+                loop_on,
+                loop_max,
+            } => self.dispatch(name, text, runner, from, to, loop_on, loop_max),
             _ => {
                 self.send_to(
                     name,
@@ -1698,6 +1686,8 @@ impl Inner {
         runner: Option<String>,
         from: Option<String>,
         to: Option<String>,
+        loop_on: Option<bool>,
+        loop_max: Option<u32>,
     ) -> String {
         let text = text.trim().to_string();
         if text.is_empty() {
@@ -1744,20 +1734,12 @@ impl Inner {
             let msg = ServerMsg::Sys { text: note, ts };
             self.send_to(session, &msg);
             self.send_person(&peer, &msg);
-            self.assign(
-                &peer,
-                Scope::Dm,
-                &from,
-                Some(peer.clone()),
-                text,
-                AskFlags {
-                    edit: false,
-                    rumi: false,
-                    images: vec![],
-                    watch: Some(session.to_string()),
-                    relay_path: Vec::new(),
-                },
-            );
+            let mut flags = AskFlags::task(Some(session.to_string()));
+            flags.loop_on = loop_on.unwrap_or(false);
+            if let Some(max) = loop_max {
+                flags.loop_max = crate::job_loop::clamp_max(max);
+            }
+            self.assign(&peer, Scope::Dm, &from, Some(peer.clone()), text, flags);
             return session.to_string();
         }
         let runner = match self.resolve_runner(runner.as_deref()) {
@@ -1768,20 +1750,12 @@ impl Inner {
             }
         };
         self.note(&dispatch_notice(&from, &text));
-        self.assign(
-            &runner,
-            Scope::Room,
-            &from,
-            None,
-            text,
-            AskFlags {
-                edit: false,
-                rumi: false,
-                images: vec![],
-                watch: Some(session.to_string()),
-                relay_path: Vec::new(),
-            },
-        );
+        let mut flags = AskFlags::task(Some(session.to_string()));
+        flags.loop_on = loop_on.unwrap_or(false);
+        if let Some(max) = loop_max {
+            flags.loop_max = crate::job_loop::clamp_max(max);
+        }
+        self.assign(&runner, Scope::Room, &from, None, text, flags);
         session.to_string()
     }
 
@@ -1808,7 +1782,11 @@ impl Inner {
         let Some(job) = self.jobs.get(id) else {
             return;
         };
-        crate::jobs::persist(
+        self.archive(job, phase, result);
+    }
+
+    fn archive(&self, job: &Job, phase: &str, result: &str) {
+        crate::jobs::persist_meta(
             &self.data,
             &job.id,
             &job.asker,
@@ -1817,6 +1795,8 @@ impl Inner {
             &job.text,
             result,
             now_ms(),
+            &job.parent,
+            job.iter,
         );
     }
 
@@ -1868,6 +1848,9 @@ impl Inner {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         let job_id = nid();
+        let continue_parent = flags.continue_of.clone();
+        let continue_watch = flags.watch.clone();
+        let rumi_flag = flags.rumi;
         self.jobs.insert(
             job_id.clone(),
             Job {
@@ -1891,10 +1874,40 @@ impl Inner {
                 rumi: flags.rumi,
                 watch: flags.watch,
                 relay_path: flags.relay_path,
+                loop_on: flags.loop_on,
+                loop_max: crate::job_loop::clamp_max(flags.loop_max),
+                parent: flags.parent,
+                iter: flags.iter.max(1),
             },
         );
         self.remember_job(&job_id, if launch_now { "inflight" } else { "queued" }, "");
-        if flags.rumi && !launch_now && self.open_slots(runner).0 >= 2 {
+        if let Some(parent) = continue_parent {
+            if let Some(watch) = continue_watch {
+                let (scope, asker, runner_name, to) = {
+                    let job = self.jobs.get(&job_id).unwrap();
+                    (
+                        job.scope,
+                        job.asker.clone(),
+                        shown_runner(job),
+                        job.to.clone(),
+                    )
+                };
+                self.send_to(
+                    &watch,
+                    &ServerMsg::Prog {
+                        job_id: parent,
+                        scope,
+                        asker,
+                        runner: runner_name,
+                        to,
+                        phase: Phase::Continue,
+                        text: job_id.clone(),
+                        ts: now_ms(),
+                    },
+                );
+            }
+        }
+        if rumi_flag && !launch_now && self.open_slots(runner).0 >= 2 {
             self.note(&format!("{asker}，两段都在跑，这句先排队。"));
         }
         if launch_now {
@@ -2019,16 +2032,7 @@ impl Inner {
     }
 
     fn emit_terminal(&mut self, job: &Job, phase: Phase, text: String) {
-        crate::jobs::persist(
-            &self.data,
-            &job.id,
-            &job.asker,
-            &job.runner,
-            crate::jobs::phase_name(phase),
-            &job.text,
-            &text,
-            now_ms(),
-        );
+        self.archive(job, crate::jobs::phase_name(phase), &text);
         let watch = job.watch.clone();
         self.publish(
             &ServerMsg::Prog {
@@ -2042,6 +2046,163 @@ impl Inner {
                 ts: now_ms(),
             },
             watch.as_deref(),
+        );
+    }
+
+    /// `/stop` 和普通终态分开。停不进闭环。
+    fn finish_inflight(&mut self, host: &str, job_id: &str, phase: Phase, mut text: String) {
+        let Some(job) = self.jobs.get(job_id) else {
+            return;
+        };
+        if job_host(job) != host || job.life != Life::Inflight {
+            return;
+        }
+        if phase == Phase::Done && text.is_empty() {
+            text = job.answer.clone();
+        }
+        let stop = phase == Phase::Error && text == STOPPED;
+        let Some(job) = self.jobs.remove(job_id) else {
+            return;
+        };
+        let runner = job.runner.clone();
+        if stop {
+            self.emit_terminal(&job, phase, text);
+            // 还有一段 rumi 在跑时，不要把排队的也清掉。/stop 会把两段都停掉，最后一段再清。
+            if self.open_slots(&runner).0 == 0 {
+                self.drop_queued(&runner);
+            }
+            self.promote(&runner);
+            return;
+        }
+        self.settle(job, phase, text);
+    }
+
+    fn settle(&mut self, job: Job, phase: Phase, full: String) {
+        let marked = crate::job_loop::has_marker(&full);
+        let verdict = crate::job_loop::review(&crate::job_loop::Input {
+            failed: phase == Phase::Error,
+            text: &full,
+            loop_on: job.loop_on,
+            iter: job.iter,
+            max: job.loop_max,
+        });
+        let runner = job.runner.clone();
+        match verdict {
+            crate::job_loop::Verdict::Pass => {
+                let shown = room_line(&full, "已完成");
+                self.emit_terminal(&job, phase, shown);
+                if phase == Phase::Done && job.scope == Scope::Room {
+                    self.relay_answer(&job, &full);
+                }
+            }
+            crate::job_loop::Verdict::Accept => {
+                let shown = room_line(&full, "已验收");
+                self.emit_terminal(&job, phase, shown.clone());
+                if job.loop_on {
+                    self.archive(&job, "accepted", "");
+                    self.tell(&job, Phase::Accepted, &shown);
+                }
+                if !marked && phase == Phase::Done && job.scope == Scope::Room {
+                    self.relay_answer(&job, &full);
+                }
+            }
+            crate::job_loop::Verdict::Continue { task } => {
+                let shown = room_line(&full, &task);
+                self.emit_terminal(&job, phase, shown);
+                self.spawn_continue(&job, &task, &full);
+            }
+            crate::job_loop::Verdict::Handoff { to, task } => {
+                let shown = room_line(&full, &task);
+                self.emit_terminal(&job, phase, shown);
+                self.handoff(&job, &to, &task);
+            }
+            crate::job_loop::Verdict::Blocked { reason } => {
+                let shown = room_line(&full, &reason);
+                self.emit_terminal(&job, phase, shown);
+                self.mark_blocked(&job, &reason);
+            }
+        }
+        self.promote(&runner);
+    }
+
+    fn spawn_continue(&mut self, job: &Job, task: &str, full: &str) {
+        if self.runner_host(&job.runner).is_none() {
+            self.mark_blocked(job, "执行者不在，没法继续");
+            return;
+        }
+        self.archive(job, "continue", "");
+        let next =
+            crate::job_loop::continuation_task(&job.text, task, full, job.iter.saturating_add(1));
+        let mut flags = AskFlags::task(job.watch.clone());
+        flags.edit = job.edit;
+        flags.rumi = job.rumi;
+        flags.relay_path = job.relay_path.clone();
+        flags.loop_on = job.loop_on;
+        flags.loop_max = job.loop_max;
+        flags.parent = job.id.clone();
+        flags.iter = job.iter.saturating_add(1);
+        flags.continue_of = Some(job.id.clone());
+        self.assign(
+            &job.runner,
+            job.scope,
+            &job.asker,
+            job.to.clone(),
+            next,
+            flags,
+        );
+    }
+
+    fn handoff(&mut self, job: &Job, to: &str, task: &str) {
+        let Some(target) = canon_agent(to) else {
+            self.mark_blocked(job, "交接目标无效");
+            return;
+        };
+        let sender = shown_runner(job);
+        if target == sender || job.relay_path.iter().any(|name| name == &target) {
+            self.mark_blocked(job, "同一链路不重复调用 agent");
+            return;
+        }
+        if self.runner_host(&target).is_none() {
+            let why = crate::backends::offline_reason(&target, self.counts(&target));
+            self.mark_blocked(job, &why);
+            return;
+        }
+        self.archive(job, "handoff", &format!("{target} {task}"));
+        self.tell(job, Phase::Handoff, &format!("交给 {target}"));
+        let mut path = job.relay_path.clone();
+        path.push(sender.clone());
+        self.note(&dispatch_notice(&sender, task));
+        let mut flags = AskFlags::task(None);
+        flags.relay_path = path;
+        flags.parent = job.id.clone();
+        flags.loop_on = true;
+        flags.loop_max = job.loop_max;
+        self.assign(&target, Scope::Room, &sender, None, task.to_string(), flags);
+    }
+
+    fn mark_blocked(&mut self, job: &Job, reason: &str) {
+        self.archive(job, "blocked", reason);
+        self.note(&format!("{} 卡住了：{reason}", shown_runner(job)));
+        self.tell(job, Phase::Blocked, reason);
+    }
+
+    /// 只打给静默派发方。房间正文仍是 Done / Error 那一行。
+    fn tell(&mut self, job: &Job, phase: Phase, text: &str) {
+        let Some(watch) = job.watch.as_deref() else {
+            return;
+        };
+        self.send_to(
+            watch,
+            &ServerMsg::Prog {
+                job_id: job.id.clone(),
+                scope: job.scope,
+                asker: job.asker.clone(),
+                runner: shown_runner(job),
+                to: job.to.clone(),
+                phase,
+                text: text.to_string(),
+                ts: now_ms(),
+            },
         );
     }
 
@@ -2074,7 +2235,9 @@ impl Inner {
             return;
         }
         if job.relay_path.contains(&target) {
-            self.note(&format!("{sender} → {target} 未派发：同一链路不重复调用 agent。"));
+            self.note(&format!(
+                "{sender} → {target} 未派发：同一链路不重复调用 agent。"
+            ));
             return;
         }
         if self.runner_host(&target).is_none() {
@@ -2086,20 +2249,12 @@ impl Inner {
         }
         let mut relay_path = job.relay_path.clone();
         relay_path.push(sender.clone());
-        self.assign(
-            &target,
-            Scope::Room,
-            &sender,
-            None,
-            body.to_string(),
-            AskFlags {
-                edit: false,
-                rumi: false,
-                images: Vec::new(),
-                watch: None,
-                relay_path,
-            },
-        );
+        let mut flags = AskFlags::task(None);
+        flags.relay_path = relay_path;
+        flags.parent = job.id.clone();
+        flags.loop_on = job.loop_on;
+        flags.loop_max = job.loop_max;
+        self.assign(&target, Scope::Room, &sender, None, body.to_string(), flags);
     }
 
     fn publish(&mut self, msg: &ServerMsg, watch: Option<&str>) {
@@ -2341,6 +2496,26 @@ fn clip_chars(s: &str, n: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+fn room_line(full: &str, fallback: &str) -> String {
+    let public = crate::job_loop::public_text(full);
+    if public.is_empty() {
+        fallback.to_string()
+    } else {
+        public
+    }
+}
+
+fn canon_agent(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if crate::protocol::is_rumi(name) {
+        return Some(RUMI.to_string());
+    }
+    valid_name(name).then(|| name.to_string())
 }
 
 fn shown_runner(job: &Job) -> String {
@@ -2842,8 +3017,11 @@ mod tests {
                     context: None,
                 })
                 .await;
-            until(&mut owner, |m| matches!(m, ServerMsg::Presence { agents, .. }
-                if agents.iter().any(|name| name == "max-aide"))).await;
+            until(&mut owner, |m| {
+                matches!(m, ServerMsg::Presence { agents, .. }
+                if agents.iter().any(|name| name == "max-aide"))
+            })
+            .await;
             let mut asker = Conn::join(hub.addr, "alice").await;
             until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
             asker
@@ -2910,15 +3088,194 @@ mod tests {
                     text: "@rumi，已收到".into(),
                 })
                 .await;
-            until(&mut asker, |m| matches!(m, ServerMsg::Prog {
+            until(&mut asker, |m| {
+                matches!(m, ServerMsg::Prog {
                 runner, phase: Phase::Done, text, ..
-            } if runner == "max-aide" && text == "@rumi，已收到")).await;
-            until(&mut asker, |m| matches!(m, ServerMsg::Sys { text, .. }
-                if text.contains("同一链路不重复调用"))).await;
+            } if runner == "max-aide" && text == "@rumi，已收到")
+            })
+            .await;
+            until(&mut asker, |m| {
+                matches!(m, ServerMsg::Sys { text, .. }
+                if text.contains("同一链路不重复调用"))
+            })
+            .await;
             assert!(!saw_job(&mut owner).await);
             hub.shutdown().await;
             std::fs::remove_dir_all(data).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn loop_continues_hands_off_and_stops_at_the_cap() {
+        let data = scratch();
+        write_duty(&data, "coder", "改代码");
+        write_duty(&data, "scribe", "记一下");
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut owner = Conn::enter(hub.addr, "alice", true, false).await;
+        until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        for name in ["coder", "scribe"] {
+            owner
+                .send(&ClientMsg::Mount {
+                    name: name.into(),
+                    on: true,
+                    cwd: None,
+                    context: None,
+                })
+                .await;
+        }
+        until(&mut owner, |m| {
+            matches!(m, ServerMsg::Presence { agents, .. } if agents.iter().any(|a| a == "scribe"))
+        })
+        .await;
+        let mut ghost = Conn::ghost(hub.addr).await;
+        until(&mut ghost, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        ghost
+            .send(&ClientMsg::Assign {
+                text: "修登录".into(),
+                runner: Some("coder".into()),
+                from: Some("Grok Bot".into()),
+                to: None,
+                loop_on: Some(true),
+                loop_max: Some(2),
+            })
+            .await;
+        let ServerMsg::Job {
+            job_id: first,
+            voice,
+            text,
+            ..
+        } = until(
+            &mut owner,
+            |m| matches!(m, ServerMsg::Job { voice, .. } if voice == "coder"),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(voice, "coder");
+        assert_eq!(text, "修登录");
+        owner
+            .send(&ClientMsg::Prog {
+                job_id: first.clone(),
+                scope: Scope::Room,
+                asker: "Grok Bot".into(),
+                to: None,
+                phase: Phase::Done,
+                text: "还差测试\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"补测试\"}".into(),
+            })
+            .await;
+        let ServerMsg::Job {
+            job_id: second,
+            voice,
+            text,
+            ..
+        } = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(voice, "coder");
+        assert_ne!(second, first);
+        assert!(text.contains("闭环继续"), "{text}");
+        assert!(text.contains("第 2 次"), "{text}");
+        assert!(text.contains("补测试"), "{text}");
+        owner
+            .send(&ClientMsg::Prog {
+                job_id: second.clone(),
+                scope: Scope::Room,
+                asker: "Grok Bot".into(),
+                to: None,
+                phase: Phase::Done,
+                text:
+                    "RUMI_LOOP {\"decision\":\"handoff\",\"to\":\"scribe\",\"task\":\"把结论记下\"}"
+                        .into(),
+            })
+            .await;
+        until(
+            &mut owner,
+            |m| matches!(m, ServerMsg::Sys { text, .. } if text.starts_with("从 coder 收到：")),
+        )
+        .await;
+        let ServerMsg::Job {
+            job_id: scribe,
+            voice,
+            text,
+            asker,
+            ..
+        } = until(
+            &mut owner,
+            |m| matches!(m, ServerMsg::Job { voice, .. } if voice == "scribe"),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(asker, "coder");
+        assert_eq!(text, "把结论记下");
+        owner
+            .send(&ClientMsg::Prog {
+                job_id: scribe.clone(),
+                scope: Scope::Room,
+                asker: "coder".into(),
+                to: None,
+                phase: Phase::Done,
+                text: "RUMI_LOOP {\"decision\":\"continue\",\"task\":\"再写一句\"}".into(),
+            })
+            .await;
+        let ServerMsg::Job {
+            job_id: scribe2,
+            voice,
+            text,
+            ..
+        } = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(voice, "scribe");
+        assert_ne!(scribe2, scribe);
+        assert!(text.contains("第 2 次"), "{text}");
+        owner
+            .send(&ClientMsg::Prog {
+                job_id: scribe2.clone(),
+                scope: Scope::Room,
+                asker: "coder".into(),
+                to: None,
+                phase: Phase::Done,
+                text: "RUMI_LOOP {\"decision\":\"continue\",\"task\":\"还要\"}".into(),
+            })
+            .await;
+        until(&mut owner, |m| {
+            matches!(m, ServerMsg::Sys { text, .. } if text.contains("卡住了") && text.contains("迭代上限"))
+        })
+        .await;
+        assert!(!saw_job(&mut owner).await);
+        let rows = crate::jobs::query(
+            &data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: 20,
+            },
+        );
+        let by_id = |id: &str| rows.iter().find(|row| row.id == id).unwrap().clone();
+        let parent = by_id(&first);
+        assert_eq!(parent.phase, "continue");
+        assert_eq!(parent.task, "修登录");
+        let mid = by_id(&second);
+        assert_eq!(mid.phase, "handoff");
+        assert_eq!(mid.parent, first);
+        assert_eq!(mid.iter, 2);
+        let child = by_id(&scribe);
+        assert_eq!(child.parent, second);
+        assert_eq!(child.phase, "continue");
+        assert_eq!(child.from, "coder");
+        assert_eq!(child.runner, "scribe");
+        let last = by_id(&scribe2);
+        assert_eq!(last.phase, "blocked");
+        assert_eq!(last.iter, 2);
+        assert!(last.result.contains("迭代上限"), "{}", last.result);
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]
@@ -2964,14 +3321,54 @@ mod tests {
                     job_id: job_id.clone(),
                     scope,
                     asker: "alice".into(),
-                    to,
+                    to: to.clone(),
                     phase,
                     text: answer.into(),
                 })
                 .await;
-            until(&mut asker, |m| matches!(m, ServerMsg::Prog { job_id: id, phase: p, .. }
-                if id == &job_id && *p == phase)).await;
-            assert!(!saw_job(&mut runner).await, "{answer}");
+            until(&mut asker, |m| {
+                matches!(m, ServerMsg::Prog { job_id: id, phase: p, .. }
+                if id == &job_id && *p == phase)
+            })
+            .await;
+            if phase == Phase::Error {
+                // 失败会再开一棒，但不会把正文里的 @ 当成交接。
+                let ServerMsg::Job {
+                    job_id: again,
+                    text,
+                    voice,
+                    ..
+                } = until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
+                else {
+                    unreachable!()
+                };
+                assert_ne!(again, job_id);
+                assert!(text.contains("闭环继续"), "{text}");
+                assert!(voice.is_empty(), "{voice}");
+                runner
+                    .send(&ClientMsg::Prog {
+                        job_id: again,
+                        scope,
+                        asker: "alice".into(),
+                        to,
+                        phase: Phase::Done,
+                        text: r#"RUMI_LOOP {"decision":"done"}"#.into(),
+                    })
+                    .await;
+                until(&mut asker, |m| {
+                    matches!(
+                        m,
+                        ServerMsg::Prog {
+                            phase: Phase::Done,
+                            ..
+                        }
+                    )
+                })
+                .await;
+                assert!(!saw_job(&mut runner).await, "{answer}");
+            } else {
+                assert!(!saw_job(&mut runner).await, "{answer}");
+            }
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -3010,8 +3407,11 @@ mod tests {
                 text: "@rumi 请处理".into(),
             })
             .await;
-        until(&mut asker, |m| matches!(m, ServerMsg::Sys { text, .. }
-            if text.starts_with(&format!("bob → {RUMI} 未派发：")))).await;
+        until(&mut asker, |m| {
+            matches!(m, ServerMsg::Sys { text, .. }
+            if text.starts_with(&format!("bob → {RUMI} 未派发：")))
+        })
+        .await;
         assert!(!saw_job(&mut runner).await);
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -3085,6 +3485,8 @@ mod tests {
                 runner: Some(RUMI.into()),
                 from: Some("external".into()),
                 to: None,
+                loop_on: None,
+                loop_max: None,
             })
             .await;
         let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -3114,6 +3516,8 @@ mod tests {
                             runner: Some(alias.into()),
                             from: Some("external".into()),
                             to: None,
+                            loop_on: None,
+                            loop_max: None,
                         })
                         .await;
                 } else {
@@ -3495,6 +3899,8 @@ mod tests {
                 runner: Some("ada".into()),
                 from: Some("Grok Bot".into()),
                 to: None,
+                loop_on: None,
+                loop_max: None,
             })
             .await;
         let job = until(&mut again, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -3527,6 +3933,8 @@ mod tests {
                 runner: Some("mac".into()),
                 from: Some("Grok Bot".into()),
                 to: None,
+                loop_on: None,
+                loop_max: None,
             })
             .await;
         let job = until(&mut mac, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -3570,6 +3978,8 @@ mod tests {
                 runner: Some("ghost".into()),
                 from: Some("Grok Bot".into()),
                 to: None,
+                loop_on: None,
+                loop_max: None,
             })
             .await;
         let err = ghost.recv().await;
@@ -3613,6 +4023,8 @@ mod tests {
                 runner: Some("mac".into()),
                 from: Some("Grok Bot".into()),
                 to: None,
+                loop_on: None,
+                loop_max: None,
             })
             .await;
         let job = until(&mut mac, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -4737,6 +5149,8 @@ mod tests {
                 runner: None,
                 from: Some("Grok Bot".into()),
                 to: None,
+                loop_on: None,
+                loop_max: None,
             })
             .await;
         let err = until(&mut ghost, |m| matches!(m, ServerMsg::Err { .. })).await;
@@ -4759,6 +5173,8 @@ mod tests {
                 runner: Some("coder".into()),
                 from: Some("Grok Bot".into()),
                 to: None,
+                loop_on: None,
+                loop_max: None,
             })
             .await;
         let err = until(&mut ghost, |m| matches!(m, ServerMsg::Err { .. })).await;
@@ -4769,6 +5185,8 @@ mod tests {
                 runner: None,
                 from: Some("Grok Bot".into()),
                 to: None,
+                loop_on: None,
+                loop_max: None,
             })
             .await;
         let err = until(&mut ghost, |m| matches!(m, ServerMsg::Err { .. })).await;

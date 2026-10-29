@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use rumi_core::client::Client;
 
-use crate::protocol::{received_prefix, valid_name, valid_source, Phase, Scope, ServerMsg, DEFAULT_SOURCE};
+use crate::protocol::{
+    received_prefix, valid_name, valid_source, Phase, Scope, ServerMsg, DEFAULT_SOURCE,
+};
 
 const LOGIN_WAIT: Duration = Duration::from_secs(10);
 
@@ -38,6 +40,9 @@ struct SendOpts {
     data: Option<String>,
     no_wait: bool,
     timeout: Duration,
+    /// 默认开。失败或没做完会再派，直到验收、交接或卡住。
+    loop_on: bool,
+    loop_max: u32,
     text: String,
 }
 
@@ -72,6 +77,8 @@ where
     let mut data = None;
     let mut no_wait = false;
     let mut timeout = Duration::from_secs(600);
+    let mut loop_on = true;
+    let mut loop_max = crate::job_loop::DEFAULT_MAX;
     let mut help = false;
     let mut text = Vec::new();
 
@@ -92,6 +99,17 @@ where
             "--token" => token = next_flag(&mut it, "--token")?,
             "--data" => data = Some(next_flag(&mut it, "--data")?),
             "--no-wait" => no_wait = true,
+            "--loop" => loop_on = true,
+            "--no-loop" => loop_on = false,
+            "--loop-max" => {
+                let n: u32 = next_flag(&mut it, "--loop-max")?
+                    .parse()
+                    .map_err(|_| "次数不对".to_string())?;
+                if n == 0 || n > crate::job_loop::MAX_CAP {
+                    return Err(format!("次数要在 1 到 {} 之间", crate::job_loop::MAX_CAP));
+                }
+                loop_max = n;
+            }
             "--timeout" => {
                 let secs: u64 = next_flag(&mut it, "--timeout")?
                     .parse()
@@ -133,6 +151,8 @@ where
         data,
         no_wait,
         timeout,
+        loop_on,
+        loop_max,
         text,
     }))
 }
@@ -172,6 +192,8 @@ struct Watch {
     dm: Option<String>,
     job_id: Option<String>,
     acked: bool,
+    /// 开了就等到验收、交接或卡住。中途的 done / error 只是一轮。
+    looping: bool,
 }
 
 enum Step {
@@ -218,14 +240,32 @@ fn watch_msg(watch: &mut Watch, msg: &ServerMsg) -> Step {
                 return Step::Quiet;
             }
             match phase {
+                Phase::Done if watch.looping => Step::Line(text.clone()),
                 Phase::Done => Step::Done(text.clone()),
+                Phase::Error if watch.looping && !hard_stop(text) => Step::Line(text.clone()),
                 Phase::Error => Step::Failed(text.clone()),
+                Phase::Accepted => Step::Done(String::new()),
+                Phase::Blocked => Step::Failed(text.clone()),
+                Phase::Handoff => Step::Done(text.clone()),
+                Phase::Continue if watch.looping => {
+                    let next = text.trim();
+                    if !next.is_empty() {
+                        watch.job_id = Some(next.to_string());
+                        Step::Line(format!("继续 {next}"))
+                    } else {
+                        Step::Quiet
+                    }
+                }
                 _ if text.is_empty() => Step::Quiet,
                 _ => Step::Line(format!("{runner}: {text}")),
             }
         }
         _ => Step::Quiet,
     }
+}
+
+fn hard_stop(text: &str) -> bool {
+    text == crate::protocol::STOPPED || text == "断线取消"
 }
 
 fn same_column(watch: &Watch, scope: Scope, to: &Option<String>) -> bool {
@@ -262,7 +302,14 @@ async fn execute(opts: SendOpts) -> i32 {
         }
     };
     if let Err(e) = client
-        .assign(&text, &opts.from, Some(runner.clone()), opts.dm.clone())
+        .assign_with(
+            &text,
+            &opts.from,
+            Some(runner.clone()),
+            opts.dm.clone(),
+            Some(opts.loop_on),
+            Some(opts.loop_max),
+        )
         .await
     {
         return fail(e);
@@ -274,6 +321,7 @@ async fn execute(opts: SendOpts) -> i32 {
         dm: opts.dm,
         job_id: None,
         acked: false,
+        looping: opts.loop_on,
     };
     let deadline = Instant::now() + opts.timeout;
     loop {
@@ -373,6 +421,8 @@ mod tests {
         assert!(opts.token.is_empty());
         assert!(opts.data.is_none());
         assert!(!opts.no_wait);
+        assert!(opts.loop_on);
+        assert_eq!(opts.loop_max, crate::job_loop::DEFAULT_MAX);
         assert_eq!(opts.timeout, Duration::from_secs(600));
 
         let opts = parse(&[
@@ -402,6 +452,7 @@ mod tests {
         assert_eq!(opts.token, "s");
         assert_eq!(opts.data.as_deref(), Some("/tmp/rumi"));
         assert!(opts.no_wait);
+        assert!(opts.loop_on);
         assert_eq!(opts.timeout, Duration::from_secs(3));
         assert_eq!(opts.text, "hello world");
 
@@ -445,6 +496,10 @@ mod tests {
             .unwrap_err()
             .contains("未知参数"));
         assert_eq!(parse(&["--timeout", "0", "hi"]).timeout, Duration::ZERO);
+        assert!(!parse(&["--no-loop", "hi"]).loop_on);
+        assert_eq!(parse(&["--loop-max", "2", "hi"]).loop_max, 2);
+        assert!(parse_send_args(args(&["--loop-max", "0", "hi"])).is_err());
+        assert!(parse_send_args(args(&["--loop-max", "99", "hi"])).is_err());
     }
 
     #[test]
@@ -483,6 +538,7 @@ mod tests {
             dm: dm.map(str::to_string),
             job_id: None,
             acked: false,
+            looping: false,
         }
     }
 
@@ -556,6 +612,45 @@ mod tests {
     }
 
     #[test]
+    fn loop_waits_for_accept_and_follows_continue() {
+        let mut w = watch(None);
+        w.looping = true;
+        watch_msg(&mut w, &room_sys("从 Grok Bot 收到：ping"));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "Grok Bot", Phase::Done, "还没好")),
+            Step::Line(text) if text == "还没好"
+        ));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "Grok Bot", Phase::Continue, "j2")),
+            Step::Line(text) if text == "继续 j2"
+        ));
+        assert_eq!(w.job_id.as_deref(), Some("j2"));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "Grok Bot", Phase::Done, "旧的")),
+            Step::Quiet
+        ));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j2", "Grok Bot", Phase::Accepted, "好了")),
+            Step::Done(text) if text.is_empty()
+        ));
+
+        let mut w = watch(None);
+        w.looping = true;
+        watch_msg(&mut w, &room_sys("从 Grok Bot 收到：ping"));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "Grok Bot", Phase::Blocked, "缺权限")),
+            Step::Failed(text) if text == "缺权限"
+        ));
+        let mut w = watch(None);
+        w.looping = true;
+        watch_msg(&mut w, &room_sys("从 Grok Bot 收到：ping"));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "Grok Bot", Phase::Handoff, "交给 scribe")),
+            Step::Done(text) if text == "交给 scribe"
+        ));
+    }
+
+    #[test]
     fn watch_dm_ignores_room_traffic() {
         let mut w = watch(Some("mac"));
         assert!(matches!(
@@ -596,6 +691,8 @@ mod tests {
             data: Some(data.display().to_string()),
             no_wait: false,
             timeout: Duration::from_secs(5),
+            loop_on: true,
+            loop_max: crate::job_loop::DEFAULT_MAX,
             text: text.into(),
         }
     }
@@ -799,9 +896,9 @@ mod tests {
             panic!("{ok:?}");
         };
         assert!(peers.iter().any(|p| p == "mac"));
-        assert!(!peers.iter().any(|p| {
-            p == "Grok Bot" || p == "send" || p == "rumi-bot" || p.starts_with('~')
-        }));
+        assert!(!peers
+            .iter()
+            .any(|p| { p == "Grok Bot" || p == "send" || p == "rumi-bot" || p.starts_with('~') }));
         assert!(room.iter().any(|h| matches!(
             h,
             Hist::Sys { text, .. } if text == "从 Grok Bot 收到：通知"
@@ -907,7 +1004,10 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        let ServerMsg::Ok { dm, room, peers, .. } = ok else {
+        let ServerMsg::Ok {
+            dm, room, peers, ..
+        } = ok
+        else {
             panic!("{ok:?}");
         };
         assert!(!peers.iter().any(|p| p == "Grok Bot" || p == "rumi-bot"));

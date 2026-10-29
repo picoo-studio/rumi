@@ -88,6 +88,8 @@ completion and `/help`.
 
 `rumi send` does not join the room. It posts one system line and starts a job on an online agent. The default source is `Grok Bot` (`--from`); that label is not a peer. The room shows `从 Grok Bot 收到：…` (long text is truncated; the job keeps the full task). The dispatcher never appears in presence and never writes enter/leave.
 
+By default the dispatch stays in a closed loop (`--no-loop` turns it off, `--loop-max N` caps the chain, default 4). After each Copilot turn the hub reads a `RUMI_LOOP` decision and either continues the same chain, hands the task to another mounted agent, accepts it, or stops with a blocker. `rumi send` waits for accept, handoff, or blocked instead of the first `done`.
+
 ### Several named agents
 
 One room stays the entry. Work fans out by agent name: `@coder` in the room, or `rumi send --to coder`. Each name is its own `copilot` process on the desktop that mounted it.
@@ -153,7 +155,7 @@ curl -sS -H 'Authorization: Bearer secret' \
 
 `X-Rumi-Token: secret` and `?token=secret` are accepted too. The token is the hub `--token`. If that token is empty, the HTTP routes do not require one.
 
-`from` defaults to `HTTP`. `runner` picks the agent. `to` is a DM peer instead of the room. `wait` defaults to false and returns **202** (`status: accepted`) with `job_id` when the runner has already reported progress. `{"wait":true}` blocks until the job is done (**200**, `status: done`), failed (**409**), or the 600s timeout (**504**). Errors are Chinese JSON (`error`).
+`from` defaults to `HTTP`. `runner` picks the agent. `to` is a DM peer instead of the room. `wait` defaults to false and returns **202** (`status: accepted`) with `job_id` when the runner has already reported progress. `{"wait":true}` blocks until the job is done (**200**, `status: done`), failed (**409**), or the 600s timeout (**504**). `{"loop":true}` keeps waiting through continue turns until the chain is accepted, handed off, or blocked. Errors are Chinese JSON (`error`).
 
 `POST /webhook` maps `text`, `message`, `content`, a JSON string, or plain text into the same dispatch. Omitted `from` is `Webhook`.
 
@@ -170,7 +172,15 @@ rumi jobs 19a3c-1
 rumi jobs --data ~/.rumi
 ```
 
-Each row is the id, from, runner, phase (`queued`, `inflight`, `done`, `error`, `cleared`), a short snippet of the task, and created/updated timestamps. The id may be a unique prefix. `rumi jobs ID` also prints the stored task and result.
+Each row is the id, from, runner, phase (`queued`, `inflight`, `done`, `error`, `cleared`, and for the loop `continue`, `handoff`, `accepted`, `blocked`), a short snippet of the task, and created/updated timestamps. The id may be a unique prefix. `rumi jobs ID` also prints the stored task and result, plus the parent id and iteration when the job is part of a chain.
+
+A finished Copilot turn is not acceptance. The built-in prompt asks for one machine-readable line:
+
+```text
+RUMI_LOOP {"decision":"continue|handoff|done|blocked","task":"...","to":"...","reason":"..."}
+```
+
+The hub appends the next stage to `log/jobs`. `continue` opens another job on the same chain. `handoff` opens a job on another mounted agent and posts `从 X 收到：…`. `accepted` closes the chain. `blocked` stops and tells the room why. With the loop enabled, a failure or an answer that still looks unfinished continues until the cap, then blocks. Room `@` jobs use the same review. HTTP assign stays one shot unless the body sets `"loop": true` or the answer itself carries a decision. `rumi send` enables the loop unless `--no-loop` is set.
 
 ```
 id  来源  runner  阶段  时间  摘要
