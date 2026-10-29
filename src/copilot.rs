@@ -22,6 +22,8 @@ pub enum Ev {
     Replace(String),
     /// 已确认还会继续工作的公开说明；不是草稿、推理或工具日志。
     Milestone(String),
+    /// 固定词表的公开工具状态；不携带参数、输出或推理。
+    Activity(String),
     /// Hidden run log. Never a chat line, never sent to the room.
     Trace(String),
 }
@@ -37,6 +39,17 @@ pub struct Acc {
     /// 这一轮有工具被权限名单拒绝。有字时任务以这句中文失败。
     denied: Option<String>,
     saw_json: bool,
+    tools: HashMap<String, ToolRun>,
+    saw_tools: bool,
+    changes: Vec<String>,
+    checks: Vec<String>,
+}
+
+#[derive(Debug)]
+struct ToolRun {
+    label: &'static str,
+    path: Option<String>,
+    check: Option<&'static str>,
 }
 
 pub struct Opts {
@@ -174,11 +187,7 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             }
         }
         "assistant.reasoning" => {
-            let content = str_field(data, "content");
-            if let Some(line) = headline(&content) {
-                push_status(acc, out, &line);
-                out.push(Ev::Trace(line));
-            } else if acc.streamed.is_empty() && generic_status(&acc.status) {
+            if acc.streamed.is_empty() && generic_status(&acc.status) {
                 push_status(acc, out, "正在思考中");
             }
         }
@@ -187,19 +196,52 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             if !acc.answer.is_empty() || !acc.streamed.is_empty() {
                 out.push(Ev::Replace(String::new()));
             }
-            push_status(acc, out, tool_act(data));
+            push_status(acc, out, tool_step(data));
             out.push(Ev::Trace(tool_trace(data)));
-        }
-        "tool.execution_progress" => {
-            let msg = str_field(data, "progressMessage");
-            if let Some(line) = public_act(&msg) {
-                if !generic_status(&line) && !generic_title(&line) {
-                    push_status(acc, out, &line);
-                    out.push(Ev::Trace(line));
-                }
+            let run = tool_run(data);
+            out.push(Ev::Activity(format!("{}中", run.label)));
+            acc.saw_tools = true;
+            let id = str_field(data, "toolCallId");
+            if !id.is_empty() {
+                acc.tools.insert(id, run);
             }
         }
+        "tool.execution_progress" => {
+            // progressMessage 可以是命令输出，不公开其正文。
+        }
         "tool.execution_complete" => {
+            if let Some(run) = acc.tools.remove(&str_field(data, "toolCallId")) {
+                let success = data.and_then(|d| d.get("success")).and_then(Value::as_bool);
+                let state = match success {
+                    Some(true) => "完成",
+                    Some(false) => "失败",
+                    None => "结束（结果未报告）",
+                };
+                out.push(Ev::Activity(format!("{}{state}", run.label)));
+                if success == Some(true) {
+                    if let Some(path) = run.path {
+                        if !acc.changes.contains(&path) && acc.changes.len() < 6 {
+                            acc.changes.push(path);
+                        }
+                    }
+                }
+                if let Some(check) = run.check {
+                    let exit = data
+                        .and_then(|d| d.get("shellExecution"))
+                        .and_then(|s| s.get("exitCode"))
+                        .and_then(Value::as_i64);
+                    let result = match (success, exit) {
+                        (Some(true), Some(0)) => "退出 0",
+                        (Some(false), _) => "失败",
+                        (_, Some(code)) if code != 0 => "失败",
+                        _ => "结果未确认",
+                    };
+                    let line = format!("{check}：{result}");
+                    if !acc.checks.contains(&line) && acc.checks.len() < 6 {
+                        acc.checks.push(line);
+                    }
+                }
+            }
             if generic_status(&acc.status) {
                 push_status(acc, out, "正在整理结果中");
             }
@@ -277,9 +319,92 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
 fn flush_note(acc: &mut Acc, out: &mut Vec<Ev>) {
     if let Some(text) = acc.pending_note.take() {
         let text = one_line(&crate::job_loop::public_text(&text));
-        if !text.is_empty() {
+        if !text.is_empty() && !secretish(&text) {
             out.push(Ev::Milestone(text));
         }
+    }
+}
+
+fn tool_run(data: Option<&Value>) -> ToolRun {
+    let name = tool_name(data).to_ascii_lowercase();
+    let name = name.rsplit(['/', '.']).next().unwrap_or(&name);
+    let command = arg_str(data, "command").unwrap_or_default();
+    let check = if matches!(name, "bash" | "shell" | "powershell") {
+        if ["cargo check", "cargo test"]
+            .iter()
+            .any(|c| command.trim() == *c || command.trim().starts_with(&format!("{c} ")))
+        {
+            Some("Cargo 检查/测试命令")
+        } else if command.trim().starts_with("node --check ") {
+            Some("Node 语法检查命令")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let label = match name {
+        "sql" if arg_str(data, "query").is_some_and(|s| s.contains("todos")) => "待办同步",
+        "sql" => "数据操作",
+        "task" | "agent" => "子代理派发",
+        "read_agent" | "list_agents" => "子代理状态核对",
+        "write_agent" => "子代理协调",
+        _ if check.is_some() => "检查/测试",
+        _ => match tool_step(data) {
+            "正在读文件中" => "读取文件",
+            "正在搜索中" => "检索",
+            "正在改文件中" => "修改文件",
+            "正在跑命令中" => "执行命令",
+            "正在查资料中" => "查询资料",
+            _ => "工具执行",
+        },
+    };
+    let path = if tool_step(data) == "正在改文件中" {
+        ["path", "file", "filePath"]
+            .iter()
+            .find_map(|key| arg_str(data, key))
+            .filter(|s| safe_report_path(s))
+    } else {
+        None
+    };
+    ToolRun { label, path, check }
+}
+
+fn safe_report_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 96
+        && !Path::new(path).is_absolute()
+        && !path.split('/').any(|p| p == ".." || p.starts_with('.'))
+        && path
+            .chars()
+            .all(|c| c.is_alphanumeric() || "/._-".contains(c))
+        && !secretish(path)
+}
+
+fn with_changes(acc: &Acc, text: String) -> String {
+    if !acc.saw_tools {
+        return text;
+    }
+    let paths = if acc.changes.is_empty() {
+        "未记录成功文件写入".into()
+    } else {
+        acc.changes.join("、")
+    };
+    let checks = if acc.checks.is_empty() {
+        "未记录检查/测试命令".into()
+    } else {
+        acc.checks.join("、")
+    };
+    let summary = format!("Changes：{paths}；验证：{checks}");
+    // 闭环控制行必须仍是最后一行。
+    if let Some(i) = text
+        .rfind("\nRUMI_LOOP ")
+        .map(|i| i + 1)
+        .or_else(|| text.starts_with("RUMI_LOOP ").then_some(0))
+    {
+        format!("{}\n{summary}\n{}", text[..i].trim_end(), &text[i..])
+    } else {
+        format!("{}\n{summary}", text.trim_end())
     }
 }
 
@@ -361,7 +486,7 @@ pub fn one_line(text: &str) -> String {
     out
 }
 
-/// Path or command. Run log only. The room sees tool_act, not this.
+/// Path or command. Run log only; public tool status uses a fixed vocabulary.
 fn tool_trace(data: Option<&Value>) -> String {
     let step = tool_step(data);
     let target = arg_target(data);
@@ -447,35 +572,9 @@ fn step_for_tool(name: &str) -> &'static str {
 
 const ACT_W: usize = 32;
 
-/// 转圈上的关键行为。命令原文留在 trace，不进房间。
-fn tool_act(data: Option<&Value>) -> String {
-    if let Some(desc) = arg_str(data, "description") {
-        if !looks_like_command(&desc) {
-            if let Some(s) = public_act(&desc) {
-                return s;
-            }
-        }
-    }
-    let target = act_target(data);
-    if !target.is_empty() && !secretish(&target) {
-        let verb = act_verb(&tool_name(data));
-        let shown = clip_width(&target, ACT_W.saturating_sub(2));
-        if !shown.is_empty() {
-            return clip_width(&format!("{verb} {shown}"), ACT_W);
-        }
-    }
-    let title = str_field(data, "toolTitle");
-    if !generic_title(&title) {
-        if let Some(s) = public_act(&title) {
-            return s;
-        }
-    }
-    tool_step(data).to_string()
-}
-
 fn tool_name(data: Option<&Value>) -> String {
     let primary = str_field(data, "toolName");
-    if !primary.is_empty() && act_verb(&primary) != "调" {
+    if step_for_tool(&primary) != "正在调用工具中" {
         return primary;
     }
     let mcp = str_field(data, "mcpToolName");
@@ -484,54 +583,6 @@ fn tool_name(data: Option<&Value>) -> String {
     } else {
         mcp
     }
-}
-
-fn act_verb(name: &str) -> &'static str {
-    let n = name.to_ascii_lowercase();
-    let n = n.rsplit(['/', '.']).next().unwrap_or(&n);
-    if n.contains("web") || n.contains("fetch") {
-        return "查";
-    }
-    match n {
-        "view" | "read" | "read_file" | "cat" | "open" => "读",
-        "grep" | "rg" => "搜",
-        "glob" | "find" | "list_dir" | "ls" => "找",
-        "search" => "搜",
-        "bash" | "shell" | "powershell" | "run" | "exec" => "跑",
-        "edit" | "str_replace" | "apply_patch" | "write" | "create" | "patch" => "改",
-        "task" | "agent" => "派",
-        _ if n.contains("grep") || n.contains("search") => "搜",
-        _ if n.contains("glob") || n.contains("find") => "找",
-        _ if n.contains("read") || n.contains("view") => "读",
-        _ if n.contains("bash") || n.contains("shell") || n.contains("command") => "跑",
-        _ if n.contains("edit")
-            || n.contains("write")
-            || n.contains("patch")
-            || n.contains("create") =>
-        {
-            "改"
-        }
-        _ => "调",
-    }
-}
-
-fn act_target(data: Option<&Value>) -> String {
-    for key in ["path", "file", "filePath", "pattern", "query", "url"] {
-        let Some(s) = arg_str(data, key) else {
-            continue;
-        };
-        let shown = if key == "url" {
-            s
-        } else if key == "path" || key == "file" || key == "filePath" {
-            short_path(&s)
-        } else {
-            s
-        };
-        if !shown.is_empty() {
-            return shown;
-        }
-    }
-    String::new()
 }
 
 fn arg_str(data: Option<&Value>, key: &str) -> Option<String> {
@@ -544,27 +595,6 @@ fn arg_str(data: Option<&Value>, key: &str) -> Option<String> {
     } else {
         Some(s.to_string())
     }
-}
-
-fn short_path(path: &str) -> String {
-    let parts: Vec<&str> = path
-        .split(['/', '\\'])
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-        .collect();
-    match parts.as_slice() {
-        [] => String::new(),
-        [one] => (*one).to_string(),
-        [.., a, b] => format!("{a}/{b}"),
-    }
-}
-
-fn headline(text: &str) -> Option<String> {
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let first = lines.next()?;
-    if lines.next().is_some() {
-        return None;
-    }
-    public_act(first)
 }
 
 fn public_act(text: &str) -> Option<String> {
@@ -597,10 +627,6 @@ fn clip_width(s: &str, max: usize) -> String {
     out
 }
 
-fn looks_like_command(s: &str) -> bool {
-    s.contains("&&") || s.contains("||") || s.contains("$(") || s.contains("${") || s.contains('|')
-}
-
 fn secretish(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
     l.contains("sk-")
@@ -626,26 +652,6 @@ fn generic_status(t: &str) -> bool {
             && t.ends_with('中')
             && !t.contains(' ')
             && t.chars().count() <= 12)
-}
-
-fn generic_title(title: &str) -> bool {
-    let t = title.trim().to_ascii_lowercase();
-    t.is_empty()
-        || generic_status(title)
-        || matches!(
-            t.as_str(),
-            "searching files"
-                | "finding files"
-                | "viewing file"
-                | "reading file"
-                | "running command"
-                | "executing command"
-                | "editing file"
-                | "writing file"
-                | "searching"
-                | "thinking"
-                | "processing"
-        )
 }
 
 pub fn finish(acc: &Acc) -> Result<String, String> {
@@ -858,9 +864,8 @@ fn publish_voice(name: &str, ready: bool, epoch: u64) {
 /// Process is up and has not exited. False when this name has no process.
 pub fn voice_ready(name: &str) -> bool {
     let pool = pool().lock().unwrap();
-    pool.iter().any(|(key, engine)| {
-        voice_name(key).as_deref() == Some(name) && engine.healthy()
-    })
+    pool.iter()
+        .any(|(key, engine)| voice_name(key).as_deref() == Some(name) && engine.healthy())
 }
 
 async fn engine_for(bin: &Path, full: bool) -> Result<Arc<Engine>, String> {
@@ -1120,14 +1125,7 @@ impl Engine {
             let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
             rec.section(&format!("prompt {}", opts.kind), shown);
         }
-        if let Err(e) = self
-            .rpc
-            .call(
-                "session.send",
-                send_params(&sid, opts),
-            )
-            .await
-        {
+        if let Err(e) = self.rpc.call("session.send", send_params(&sid, opts)).await {
             let e = self.annotate(e);
             if let Some(rec) = &opts.rec {
                 rec.section("error", &e);
@@ -1180,6 +1178,13 @@ impl Engine {
                 }
             }
         };
+        let result = result.map(|s| with_changes(&acc, s)).map_err(|s| {
+            if s == STOPPED {
+                s
+            } else {
+                with_changes(&acc, s)
+            }
+        });
         if let Some(rec) = &opts.rec {
             match &result {
                 Ok(s) => rec.section("result", s),
@@ -1882,7 +1887,7 @@ custom-context
     }
 
     #[test]
-    fn tool_title_is_status() {
+    fn tool_title_stays_in_trace_not_public_status() {
         let mut acc = Acc::default();
         let mut out = Vec::new();
         feed(
@@ -1892,7 +1897,7 @@ custom-context
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "看 auth")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "正在读文件中")));
         assert!(out
             .iter()
             .any(|e| matches!(e, Ev::Trace(s) if s.contains("看 auth"))));
@@ -1917,7 +1922,7 @@ custom-context
     }
 
     #[test]
-    fn tool_act_shows_the_file_trace_keeps_the_path() {
+    fn tool_status_hides_arguments_trace_keeps_the_path() {
         let mut acc = Acc::default();
         let mut out = Vec::new();
         feed(
@@ -1927,7 +1932,7 @@ custom-context
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "读 tui/mod.rs")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "正在读文件中")));
         assert!(out
             .iter()
             .all(|e| !matches!(e, Ev::Status(s) if s.contains("/Users/"))));
@@ -1937,7 +1942,7 @@ custom-context
     }
 
     #[test]
-    fn spinner_shows_the_step_not_a_generic_phrase() {
+    fn spinner_shows_safe_tool_category_and_never_reasoning() {
         let mut acc = Acc::default();
         let mut out = Vec::new();
         feed(
@@ -1947,7 +1952,7 @@ custom-context
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "搜 正在处理中")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "正在搜索中")));
         feed(
             &mut acc,
             r#"{"type":"tool.execution_complete","data":{}}"#,
@@ -1958,9 +1963,9 @@ custom-context
             r#"{"type":"assistant.turn_start","data":{}}"#,
             &mut out,
         );
-        assert!(out
-            .iter()
-            .all(|e| !matches!(e, Ev::Status(s) if s == "正在整理结果中" || s == "正在思考中")));
+        assert!(out.iter().all(|e| !matches!(
+            e, Ev::Status(s) if s.contains("正在处理中")
+        )));
         let mut acc = Acc::default();
         let mut out = Vec::new();
         feed(
@@ -1970,7 +1975,7 @@ custom-context
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "删日志，其余挪进 Asset")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "正在跑命令中")));
         assert!(out.iter().all(|e| match e {
             Ev::Status(s) => !s.contains("ghp_") && !s.contains("TOKEN"),
             _ => true,
@@ -1984,7 +1989,7 @@ custom-context
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "先对一下转圈上的字")));
+            .all(|e| !matches!(e, Ev::Status(s) | Ev::Trace(s) if s.contains("先对一下"))));
         let mut acc = Acc::default();
         let mut out = Vec::new();
         feed(
@@ -2014,6 +2019,7 @@ custom-context
                 !s.contains("先看输入框")
             }
             Ev::Milestone(s) => s == "先看输入框",
+            Ev::Activity(_) => true,
         }));
         assert_eq!(
             out.iter().filter(|e| matches!(e, Ev::Milestone(_))).count(),
@@ -2123,7 +2129,7 @@ custom-context
         );
         assert!(out.iter().all(|e| match e {
             Ev::Delta(s) | Ev::Replace(s) | Ev::Trace(s) => !s.contains("输入框还是单行"),
-            Ev::Status(_) | Ev::Milestone(_) => true,
+            Ev::Status(_) | Ev::Milestone(_) | Ev::Activity(_) => true,
         }));
         assert_eq!(finish(&acc).unwrap(), "改好了");
     }
@@ -2455,11 +2461,10 @@ process.stdin.on("end", () => process.exit(0));
         let _stop_b = VoiceStop(name_b.clone());
         let left = warm_voice(&name_a, bin_a, &dir);
         let right = warm_voice(&name_b, bin_b, &dir);
-        let joined = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(left, right)
-        })
-        .await
-        .expect("并行挂载超时");
+        let joined =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(left, right) })
+                .await
+                .expect("并行挂载超时");
         assert!(joined.0.is_ok(), "{:?}", joined.0);
         assert!(joined.1.is_ok(), "{:?}", joined.1);
         assert!(voice_ready(&name_a));
@@ -2512,5 +2517,68 @@ process.stdin.on("end", () => process.exit(0));
         let want = std::fs::canonicalize(&work).unwrap();
         assert_eq!(got, want, "进程应在挂载目录里启动");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn public_tool_reports_use_correlated_results_not_parameters_or_output() {
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        for line in [
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"bad","toolName":"edit","arguments":{"path":"src/failed.rs","description":"PRIVATE"}}}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"bad","success":false,"result":{"content":"PRIVATE"}}}"#,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"good","toolName":"create","arguments":{"path":"src/good.rs"}}}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"unrelated","success":true}}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"good","success":true}}"#,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"test","toolName":"bash","arguments":{"command":"cargo test --lib -- --skip existing_failure","description":"PRIVATE"}}}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"test","success":true,"shellExecution":{"exitCode":0},"result":{"content":"PRIVATE"}}}"#,
+            r#"{"type":"tool.execution_progress","data":{"progressMessage":"PRIVATE"}}"#,
+            r#"{"type":"assistant.reasoning","data":{"content":"PRIVATE"}}"#,
+        ] {
+            feed(&mut acc, line, &mut out);
+        }
+        assert_eq!(acc.changes, ["src/good.rs"]);
+        assert_eq!(acc.checks, ["Cargo 检查/测试命令：退出 0"]);
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Ev::Activity(s) if s == "修改文件失败")));
+        assert!(out.iter().all(|e| match e {
+            Ev::Activity(s) | Ev::Status(s) => !s.contains("PRIVATE"),
+            _ => true,
+        }));
+        let answer = with_changes(
+            &acc,
+            "仍有基线问题\nRUMI_LOOP {\"decision\":\"blocked\"}".into(),
+        );
+        assert_eq!(
+            answer.lines().last().unwrap(),
+            "RUMI_LOOP {\"decision\":\"blocked\"}"
+        );
+        assert!(answer.contains("Changes：src/good.rs；验证：Cargo 检查/测试命令：退出 0"));
+        assert!(!answer.contains("failed.rs"));
+    }
+
+    #[test]
+    fn changes_do_not_claim_unknown_tool_results_or_unknown_validation() {
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        for line in [
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"write","toolName":"create","arguments":{"path":".env"}}}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"write","success":true}}"#,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"test","toolName":"bash","arguments":{"command":"echo cargo test"}}}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"test","success":true,"shellExecution":{"exitCode":0}}}"#,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"check","toolName":"bash","arguments":{"command":"cargo check"}}}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"check","success":true}}"#,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"pending","toolName":"edit","arguments":{"path":"src/pending.rs"}}}"#,
+        ] {
+            feed(&mut acc, line, &mut out);
+        }
+        assert!(acc.changes.is_empty());
+        assert_eq!(acc.checks, ["Cargo 检查/测试命令：结果未确认"]);
+        assert!(with_changes(&acc, "未验收".into()).contains("未记录成功文件写入"));
+        for name in ["task", "read_agent", "write_agent", "sql"] {
+            let run = tool_run(Some(&json!({"toolName":name})));
+            assert!(run.path.is_none());
+            assert!(run.check.is_none());
+        }
     }
 }

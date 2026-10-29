@@ -20,7 +20,7 @@ pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "
 /// 转圈上的字跟 Copilot 的实时状态走，不按分钟改写，也不在下面再贴一行。
 /// 半截和中途替换都会被终稿盖掉，先露再盖就是闪。
 /// 带时间的新段前面空一行。
-/// 系统行为单行、灰字：进入、离开、改名、挂上卸下、授权、断线。
+/// 系统行为单行、灰字：进入、离开、改名、挂上卸下、授权、断线、收到消息。
 /// 对话里的话不灰。跟 rumi 说的、rumi 说的，都是正常正文。
 /// 名字可点。点了往输入框补 @名字，光标留在后面。
 /// 一段定稿的尾巴有 ↩。点了把这段引用进输入框，不发送。
@@ -141,11 +141,17 @@ fn is_record(b: &Bubble) -> bool {
     b.kind == Kind::Sys && system_action(&b.text)
 }
 
-/// `{name} 进入` / `{name} 离开` / `{name} 离开: …`，以及改名、挂上卸下、授权、断线。
+/// `{name} 进入` / `{name} 离开` / `{name} 离开: …`，以及改名、挂上卸下、授权、断线、收到消息。
 /// 跟 rumi 对话的原话不是。
 fn system_action(text: &str) -> bool {
     let t = text.trim();
     if presence_tail(t) {
+        return true;
+    }
+    if t.strip_prefix("从 ")
+        .and_then(|s| s.split_once(" 收到："))
+        .is_some_and(|(source, _)| crate::protocol::valid_source(source))
+    {
         return true;
     }
     t.contains(" 改名为 ")
@@ -900,9 +906,9 @@ mod tests {
     use super::super::frame::draw;
     use super::super::paint::PROMPT;
     use super::super::tests::{cell_at, cell_x, cell_y, fg_at, first_glyph, frame_text, sample};
-    use super::super::{Bubble, Kind};
+    use super::super::{apply_hist, apply_server, Bubble, Kind};
     use super::{name_chips, paint_mentions, presence_tail, system_action, CLUSTER};
-    use crate::protocol::{hhmm, Phase, Scope, RUMI};
+    use crate::protocol::{dispatch_notice, hhmm, Hist, Phase, Scope, ServerMsg, RUMI};
 
     fn presence(text: &str, ts: u64) -> Bubble {
         Bubble {
@@ -1127,6 +1133,63 @@ mod tests {
         assert!(cell_x(&term, "rumi").is_none(), "{text}");
         assert!(cell_x(&term, "╯").is_none(), "{text}");
         assert!(cell_x(&term, "↩").is_none(), "{text}");
+    }
+
+    #[test]
+    fn received_notices_are_gray_records_live_and_replayed() {
+        let ts = 1_700_000_000_000;
+        for replay in [false, true] {
+            let mut ui = sample();
+            ui.bubbles = vec![presence("bob 进入", ts)];
+            for (i, source) in ["Grok Bot", "max-aide", "永杰"].iter().enumerate() {
+                let text = dispatch_notice(source, "检查完成");
+                let ts = ts + (i as u64 + 1) * 1_000;
+                if replay {
+                    apply_hist(&mut ui, Hist::Sys { text, ts });
+                } else {
+                    apply_server(&mut ui, ServerMsg::Sys { text, ts });
+                }
+            }
+            let (lines, asks, replies, names) = super::lines(&ui, 72);
+            assert_eq!(lines.len(), 4);
+            assert!(asks.is_empty());
+            assert!(replies.is_empty());
+            assert!(names.is_empty());
+            let backend = TestBackend::new(72, 16);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| draw(f, &mut ui)).unwrap();
+            let text = frame_text(&term);
+            for (i, source) in ["Grok Bot", "max-aide", "永杰"].iter().enumerate() {
+                let notice = format!("从 {source} 收到：检查完成");
+                let y = line_of(&text, &notice) as u16;
+                let x = first_glyph(&term, y).unwrap();
+                assert_eq!(fg_at(&term, x, y), Some(ui.palette.dim));
+                assert_eq!(line_of(&text, &notice), line_of(&text, "bob 进入") + i + 1);
+                assert!(text
+                    .lines()
+                    .nth(y as usize)
+                    .unwrap()
+                    .contains(&hhmm(ts + (i as u64 + 1) * 1_000)));
+            }
+            assert!(cell_x(&term, "rumi").is_none(), "{text}");
+            assert!(cell_x(&term, "╯").is_none(), "{text}");
+            assert!(cell_x(&term, "↩").is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn received_notice_matching_keeps_chat_as_dialogue() {
+        let text = dispatch_notice("Grok Bot", "检查完成");
+        assert!(system_action(&text));
+        assert!(!system_action("从  收到：检查完成"));
+        assert!(!system_action("我从 Grok Bot 收到：检查完成"));
+        assert!(!system_action("从 Grok Bot 收到消息"));
+        let mut bubble = presence(&text, 1_700_000_000_000);
+        assert!(super::is_record(&bubble));
+        for kind in [Kind::Human, Kind::Copilot] {
+            bubble.kind = kind;
+            assert!(!super::is_record(&bubble));
+        }
     }
 
     fn line_of(text: &str, needle: &str) -> usize {

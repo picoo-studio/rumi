@@ -24,28 +24,46 @@ the interface already displays the sender.
 ### 任务报告
 
 房间任务实际开始时立即显示 `从 X 收到：开始处理：…`（排队时不假报开工）。
-长任务的阶段结果、关键决策或卡点通过已有 `Prog::Note` 转成同风格的房间系统行；
-只有模型已完成的公开说明且后续确实继续调用工具时才候选上报，
-不公开推理、工具参数或命令日志。前 10 秒不发中途报告，之后最多每 20 秒一条，
-重复说明忽略；没有真实进展就不发，不做定时心跳。短任务只有开场和最终结果。
-终态仍发送完整回答一次，不截断、不另复制系统通知；闭环验收、继续、交接和卡点沿用原有 Job。
+`从 X 收到：…` 通知与进出房间一样显示为灰字系统行，不带发送者名字、气泡或引用按钮；实时消息与历史回放一致。
+所有房间 Job 默认报告，`@`、`rumi send`、HTTP（含闭环）共用同一通道。
+长任务的工具阶段、待办同步、子代理派发/状态核对，以及公开阶段结论、决策、卡点，
+通过已有 `Prog::Note` 转成同风格的房间系统行。工具只使用中文固定词表，
+不回显描述、参数、输出或隐藏推理（转圈也不显示推理正文）。
+前 3 秒不发中途报告，之后最多每 2 秒一条；真实事件有界缓冲、整轮去重，
+已结束的工具不再补发旧的「执行中」。没有真实事件就不发，不做定时心跳；
+任务结束即丢弃未发的过程，不拖延终态。短任务只有开场和最终结果。
+终态仍发送完整回答一次，工具任务附 `Changes：路径；验证：结果` 一行；
+只有关联 `toolCallId` 且明确成功的文件工具写入才计入路径，
+检查/测试命令必须有退出码才能确认结果，退出 0 不等于「全部测试通过」。
+摘要最多列 6 个安全相对路径和 6 项验证结果。Shell/补丁间接写入、绝对路径、
+未识别的检查命令不自动推断，完整路径与验收由模型在终稿如实补充；
+未观测到时明确写「未记录」，不冒充无改动或已验证。
+闭环控制行保持在最后，验收、继续、交接和卡点沿用原有 Job。
 报告留在现有 `hist.json` / `log/chat`，不新建聊天记录，也不产生进房/离房。
 私信保持原有进度与终态路径，不向房间泄露任务。
 框架会给旧数据目录的描述补充同一报告契约，无须覆盖现有角色文件。
 
-验证：`cargo test --workspace milestone` 覆盖真实事件到房间及重连历史、
-完整终稿、短任务静默和中途去重节流；普通工具、推理与草稿不会成为里程碑。
+协议依据：本机 Copilot CLI **1.0.105**（2026-10-29）实际 `-p --output-format json`：
+`tool.execution_start` 提供 `toolCallId/toolName/arguments`，
+`tool.execution_complete` 提供同一 ID、`success`，shell 另有 `shellExecution.exitCode`；
+待办 SQL 也是这一组工具事件，不是假定存在 `todo.*`。
+子代理沿用 `task/read_agent/write_agent` 的工具操作，不把派发成功冒充代理完成；
+代理内的实际状态与阶段结论由模型的公开说明报告。未核实的专用事件一律不解析。
+`assistant.message` 公开说明仍需后续工具确认会继续工作；草稿、推理、shell 输出不进入过程系统行。
 
 完整长任务链路（需 Node.js，无付费模型、不影响当前服务）：
 
 ```sh
-cargo test --lib tui::reporting_tests::long_task_reports_opening_real_prog_and_full_result_over_tcp -- --exact
+cargo test --lib tui::reporting_tests
+cargo test --lib copilot::tests
+cargo test --workspace milestone
 ```
 
-此测试启动独立临时端口的 hub 和本地假 Copilot 进程，实际经过 headless RPC、
-`drive`、`ClientMsg::Prog` 和 TCP 房间：先看到开场，再等待 11 秒读取本地输入，
-确认 `Note` 里程碑在工作未结束时可见，最后才允许假进程结束并校验完整多行终态。
-延迟只模拟测试耗时；生产报告仍由真实事件触发，不使用定时里程碑。
+这些集成测试启动独立端口的 hub 和项目内假 Copilot 进程，实际经过 headless RPC、
+`drive`、`ClientMsg::Prog`、TCP 房间；同一长任务覆盖 @ 路由、真实 send 入口和 HTTP loop。
+假进程读取输入、写入 `result.js`、实际运行 `node --check`；
+收到多条过程后才放行终态，校验完整多行结果、真实 Changes、节流及重复过滤。
+另覆盖短闲聊、快速工具任务和长私信不外泄。测试文件在项目内自动清理，不影响当前服务。
 
 Its description is `agents/rumi.md` in the data directory (`~/.rumi` by default).
 The repository's [agents/rumi.md](agents/rumi.md) seeds that file on first start;

@@ -2558,7 +2558,25 @@ async fn drive(
         let mut draft = String::new();
         let started = std::time::Instant::now();
         let mut last_note = (Duration::ZERO, String::new());
-        while let Some(ev) = ev_rx.recv().await {
+        let mut seen = HashSet::new();
+        let mut pending: VecDeque<String> = VecDeque::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            let ev = tokio::select! {
+                ev = ev_rx.recv() => {
+                    let Some(ev) = ev else { break };
+                    ev
+                }
+                _ = tick.tick(), if stream && meta.scope == Scope::Room && !pending.is_empty() => {
+                    let text = pending.front().unwrap();
+                    if take_milestone(&mut last_note, started.elapsed(), text) {
+                        let text = pending.pop_front().unwrap();
+                        seen.insert(text.clone());
+                        let _ = net2.send(prog(&meta, Phase::Note, text)).await;
+                    }
+                    continue;
+                }
+            };
             if let Some(log) = &log {
                 let mut guard = log.lock().unwrap();
                 match &ev {
@@ -2581,13 +2599,25 @@ async fn drive(
             if !stream {
                 continue;
             }
+            if let Ev::Activity(text) = &ev {
+                if let Some(label) = text
+                    .strip_suffix("完成")
+                    .or_else(|| text.strip_suffix("失败"))
+                {
+                    let running = format!("{label}中");
+                    pending.retain(|s| s != &running);
+                }
+            }
             let (phase, text) = match ev {
                 Ev::Status(text) => (Phase::Thinking, text),
-                Ev::Milestone(text)
-                    if meta.scope == Scope::Room
-                        && take_milestone(&mut last_note, started.elapsed(), &text) =>
-                {
-                    (Phase::Note, text)
+                Ev::Milestone(text) | Ev::Activity(text) if meta.scope == Scope::Room => {
+                    if !text.is_empty() && !seen.contains(&text) && !pending.contains(&text) {
+                        if pending.len() == 8 {
+                            pending.pop_front();
+                        }
+                        pending.push_back(text);
+                    }
+                    continue;
                 }
                 _ => continue,
             };
@@ -2611,8 +2641,8 @@ async fn drive(
 fn take_milestone(last: &mut (Duration, String), elapsed: Duration, text: &str) -> bool {
     if text.is_empty()
         || text == last.1
-        || elapsed < Duration::from_secs(10)
-        || (!last.1.is_empty() && elapsed.saturating_sub(last.0) < Duration::from_secs(20))
+        || elapsed < Duration::from_secs(3)
+        || (!last.1.is_empty() && elapsed.saturating_sub(last.0) < Duration::from_secs(2))
     {
         return false;
     }
@@ -3933,7 +3963,7 @@ mod tests {
         ));
         assert!(!take_milestone(
             &mut last,
-            Duration::from_secs(20),
+            Duration::from_secs(13),
             "修改已完成"
         ));
         assert!(take_milestone(
@@ -5227,7 +5257,11 @@ mod tests {
 
         handle_cmd(&mut ui, "/agent", Some(&tx), &mut inflight);
         assert!(ui.toast.contains("有上下文"), "{}", ui.toast);
-        assert!(ui.toast.contains("repo") || ui.toast.contains(&work.display().to_string()), "{}", ui.toast);
+        assert!(
+            ui.toast.contains("repo") || ui.toast.contains(&work.display().to_string()),
+            "{}",
+            ui.toast
+        );
         assert!(!ui.toast.contains(secret), "{}", ui.toast);
         let _ = std::fs::remove_dir_all(&root);
     }
