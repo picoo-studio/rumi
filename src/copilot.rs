@@ -1630,6 +1630,7 @@ custom-context
                 prompt.contains(crate::prompt::PROGRESS_CONTRACT),
                 "{prompt}"
             );
+            assert!(prompt.contains(crate::prompt::BLOCKER_CONTRACT), "{prompt}");
             assert!(!prompt.contains("你是 rumi"), "{prompt}");
         }
         let steer = steer_prompt(body, "ada", "ask", "progress", "log").unwrap();
@@ -1663,6 +1664,19 @@ custom-context
         assert!(chat.starts_with("身份:\n"), "{chat}");
         assert!(room.contains("RUMI_LOOP"), "{room}");
         assert!(edit.contains("RUMI_LOOP"), "{edit}");
+    }
+
+    #[test]
+    fn mounted_voice_and_dm_receive_blocker_choices_with_existing_descriptions() {
+        let agent = crate::prompt::DEFAULT_AGENT;
+        for scope in [Scope::Room, Scope::Dm] {
+            let prompt = prompt_for(agent, scope, "ada", "继续验收", &[], true, false).unwrap();
+            let prompt = crate::prompt::voice_lead("max-aide", "验证预览流程") + &prompt;
+            assert!(prompt.contains(crate::prompt::BLOCKER_CONTRACT));
+            assert!(prompt.contains("已有授权且范围内的修复"));
+            assert!(prompt.contains("已挂载 agent 交接直接推进"));
+            assert!(prompt.contains("每项说清谁做什么"));
+        }
     }
 
     #[test]

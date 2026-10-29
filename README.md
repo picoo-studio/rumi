@@ -65,6 +65,17 @@ cargo test --workspace milestone
 收到多条过程后才放行终态，校验完整多行结果、真实 Changes、节流及重复过滤。
 另覆盖短闲聊、快速工具任务和长私信不外泄。测试文件在项目内自动清理，不影响当前服务。
 
+### 卡点选择
+
+技术障碍先排查并尝试替代路径；已有授权且范围内的修复、已挂载 agent 交接不重复询问。
+确需人决定时，先说明具体卡点与取舍，再依据已有信息给出 2–3 个编号方案，
+标明推荐及依据，每项包含执行者、动作、代价或风险和验收方式；仅有一条可行路径时不凑数。
+用户可回复编号或填写其他方案。编号上下文不明确时先回查记录，不猜测、不把推荐当授权，
+收到选择后仍须完成原任务验收。缺必要信息则问具体缺项，不编造候选方案。
+这是参考 Copilot CLI 选择式问询的**聊天交互**，尚未接入原生 `ask_user` 或方向键选择菜单。
+契约由框架给所有 agent 的房间、私信任务补充，已有自定义 `LOOP` 和旧角色文件同样生效，
+不覆盖职责文件；代码更新需运行实例重载后生效。
+
 Its description is `agents/rumi.md` in the data directory (`~/.rumi` by default).
 The repository's [agents/rumi.md](agents/rumi.md) seeds that file on first start;
 existing descriptions are never overwritten. Edit the data-directory file to
