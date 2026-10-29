@@ -2558,7 +2558,7 @@ async fn drive(
         let mut draft = String::new();
         let started = std::time::Instant::now();
         let mut last_note = (Duration::ZERO, String::new());
-        let mut seen = HashSet::new();
+        let mut seen = HashMap::new();
         let mut pending: VecDeque<String> = VecDeque::new();
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
@@ -2571,7 +2571,7 @@ async fn drive(
                     let text = pending.front().unwrap();
                     if take_milestone(&mut last_note, started.elapsed(), text) {
                         let text = pending.pop_front().unwrap();
-                        seen.insert(text.clone());
+                        seen.insert(text.clone(), started.elapsed());
                         let _ = net2.send(prog(&meta, Phase::Note, text)).await;
                     }
                     continue;
@@ -2608,15 +2608,11 @@ async fn drive(
                     pending.retain(|s| s != &running);
                 }
             }
+            let repeat = matches!(&ev, Ev::Activity(_));
             let (phase, text) = match ev {
                 Ev::Status(text) => (Phase::Thinking, text),
                 Ev::Milestone(text) | Ev::Activity(text) if meta.scope == Scope::Room => {
-                    if !text.is_empty() && !seen.contains(&text) && !pending.contains(&text) {
-                        if pending.len() == 8 {
-                            pending.pop_front();
-                        }
-                        pending.push_back(text);
-                    }
+                    queue_report(&seen, &mut pending, started.elapsed(), text, repeat);
                     continue;
                 }
                 _ => continue,
@@ -2638,9 +2634,30 @@ async fn drive(
     res
 }
 
+fn queue_report(
+    seen: &HashMap<String, Duration>,
+    pending: &mut VecDeque<String>,
+    elapsed: Duration,
+    text: String,
+    repeat: bool,
+) {
+    if text.is_empty()
+        || pending.contains(&text)
+        || seen
+            .get(&text)
+            .is_some_and(|last| !repeat || elapsed.saturating_sub(*last) < Duration::from_secs(60))
+    {
+        return;
+    }
+    if pending.len() == 8 {
+        pending.pop_front();
+    }
+    pending.push_back(text);
+}
+
 fn take_milestone(last: &mut (Duration, String), elapsed: Duration, text: &str) -> bool {
     if text.is_empty()
-        || text == last.1
+        || (text == last.1 && elapsed.saturating_sub(last.0) < Duration::from_secs(60))
         || elapsed < Duration::from_secs(3)
         || (!last.1.is_empty() && elapsed.saturating_sub(last.0) < Duration::from_secs(2))
     {

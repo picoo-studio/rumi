@@ -96,10 +96,13 @@ pub fn prompt_for(
     } else {
         crate::prompt::section_from(agent, "ROOM_ONLY")?
     };
-    let identity = identity
+    let mut identity = identity
         + &crate::prompt::section_from(agent, "CONTEXT")?
         + &crate::prompt::loop_contract(agent)
         + crate::prompt::PROGRESS_CONTRACT;
+    if allow_tools || edit {
+        identity.push_str(crate::prompt::EXECUTION_CONTRACT);
+    }
     let channel = if scope == Scope::Room {
         crate::prompt::CHAN_ROOM
     } else {
@@ -349,6 +352,17 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
         "task" | "agent" => "子代理派发",
         "read_agent" | "list_agents" => "子代理状态核对",
         "write_agent" => "子代理协调",
+        _ if name.contains("network") => "网络取证",
+        _ if name.contains("computer-use") => "界面检查",
+        _ if name.contains("browser")
+            || name.contains("playwright")
+            || (matches!(name, "bash" | "shell")
+                && command.contains("osascript")
+                && command.contains("Google Chrome")
+                && command.contains("javascript")) =>
+        {
+            "浏览器检查"
+        }
         _ if check.is_some() => "检查/测试",
         _ => match tool_step(data) {
             "正在读文件中" => "读取文件",
@@ -1631,6 +1645,11 @@ custom-context
                 "{prompt}"
             );
             assert!(prompt.contains(crate::prompt::BLOCKER_CONTRACT), "{prompt}");
+            assert_eq!(
+                prompt.contains(crate::prompt::EXECUTION_CONTRACT),
+                tools || edit,
+                "{prompt}"
+            );
             assert!(!prompt.contains("你是 rumi"), "{prompt}");
         }
         let steer = steer_prompt(body, "ada", "ask", "progress", "log").unwrap();
@@ -1676,6 +1695,7 @@ custom-context
             assert!(prompt.contains("已有授权且范围内的修复"));
             assert!(prompt.contains("已挂载 agent 交接直接推进"));
             assert!(prompt.contains("每项说清谁做什么"));
+            assert!(prompt.contains(crate::prompt::EXECUTION_CONTRACT));
         }
     }
 
@@ -2531,6 +2551,45 @@ process.stdin.on("end", () => process.exit(0));
         let want = std::fs::canonicalize(&work).unwrap();
         assert_eq!(got, want, "进程应在挂载目录里启动");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn browser_and_network_reports_use_safe_categories() {
+        for (name, label) in [
+            ("browser_click", "浏览器检查"),
+            ("browser_network_requests", "网络取证"),
+            ("mcp__computer-use__get_window_state", "界面检查"),
+        ] {
+            let mut acc = Acc::default();
+            let mut events = Vec::new();
+            feed(
+                &mut acc,
+                &json!({
+                    "type": "tool.execution_start",
+                    "data": {
+                        "toolCallId": "capture",
+                        "toolName": name,
+                        "arguments": {"url": "PRIVATE", "description": "PRIVATE"},
+                        "toolTitle": "PRIVATE"
+                    }
+                })
+                .to_string(),
+                &mut events,
+            );
+            feed(
+                &mut acc,
+                r#"{"type":"tool.execution_complete","data":{"toolCallId":"capture","success":false,"result":{"content":"PRIVATE"}}}"#,
+                &mut events,
+            );
+            let reports: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Ev::Activity(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reports, [format!("{label}中"), format!("{label}失败")]);
+        }
     }
 
     #[test]

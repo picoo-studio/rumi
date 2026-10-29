@@ -2,6 +2,51 @@ use super::*;
 use rumi_core::client::{Client, Join};
 use std::path::PathBuf;
 
+#[test]
+fn repeated_browser_activity_reports_resume_without_repeating_milestones() {
+    let mut acc = copilot::Acc::default();
+    let mut seen = HashMap::new();
+    let mut pending = VecDeque::new();
+    let mut last_note = (Duration::ZERO, String::new());
+    for (seconds, expected) in [(5, true), (40, false), (65, true)] {
+        let mut events = Vec::new();
+        copilot::feed(
+            &mut acc,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"probe","toolName":"bash","arguments":{"command":"osascript Google Chrome javascript PRIVATE","description":"PRIVATE"}}}"#,
+            &mut events,
+        );
+        copilot::feed(
+            &mut acc,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"probe","success":true,"result":{"content":"PRIVATE"}}}"#,
+            &mut events,
+        );
+        let elapsed = Duration::from_secs(seconds);
+        for event in events {
+            if let Ev::Activity(text) = event {
+                assert!(!text.contains("PRIVATE"));
+                if text == "浏览器检查完成" {
+                    queue_report(&seen, &mut pending, elapsed, text, true);
+                }
+            }
+        }
+        assert_eq!(!pending.is_empty(), expected);
+        if let Some(text) = pending.pop_front() {
+            assert!(take_milestone(&mut last_note, elapsed, &text));
+            seen.insert(text, elapsed);
+        }
+    }
+    let conclusion = "监听未截获请求，改用网络监听".to_string();
+    seen.insert(conclusion.clone(), Duration::from_secs(5));
+    queue_report(
+        &seen,
+        &mut pending,
+        Duration::from_secs(100),
+        conclusion,
+        false,
+    );
+    assert!(pending.is_empty(), "业务结论仍应整轮去重");
+}
+
 struct Fixture {
     dir: PathBuf,
     voice: String,
