@@ -67,6 +67,28 @@ pub(crate) fn has_marker(text: &str) -> bool {
     text.contains(MARK)
 }
 
+pub(crate) fn is_task(text: &str) -> bool {
+    marked_value(text)
+        .ok()
+        .flatten()
+        .is_some_and(|value| field(&value, "kind") == "task")
+}
+
+pub(crate) fn resume_task(job: &crate::jobs::JobRecord, update: &str) -> String {
+    format!(
+        "未完成 task（{}）：\n{}\n\n上次结果或卡点：\n{}\n\n来自 {} 的新消息：\n{}\n\n\
+         优先重评这项未完成任务。新消息是条件更新，不代表已经验收。\
+         先确认它是否补齐卡点；条件具备就继续执行并按原任务验收，\
+         仍缺条件或新消息与任务无关则保持 blocked，不盲目重跑，不把新消息的答复当作原任务验收。\
+         用户明确停止或改方向时遵从当前消息。原验收标准不能被摘要或本次答复替代。",
+        job.id,
+        crate::prompt::clip_head(&job.task, 6_000),
+        crate::prompt::clip_head(&job.result, 1_200),
+        job.from,
+        update,
+    )
+}
+
 pub(crate) fn review(input: &Input<'_>) -> Verdict {
     let max = clamp_max(input.max);
     match marked(input.text) {
@@ -171,7 +193,7 @@ fn looks_incomplete(text: &str) -> bool {
         .any(|cue| text.contains(cue) || upper.contains(&cue.to_uppercase()))
 }
 
-fn marked(text: &str) -> Result<Option<Decision>, String> {
+fn marked_value(text: &str) -> Result<Option<Value>, String> {
     let Some(at) = text.rfind(MARK) else {
         return Ok(None);
     };
@@ -182,6 +204,13 @@ fn marked(text: &str) -> Result<Option<Decision>, String> {
     }
     let mut de = serde_json::Deserializer::from_str(rest);
     let value = Value::deserialize(&mut de).map_err(|_| "闭环决定解析不了".to_string())?;
+    Ok(Some(value))
+}
+
+fn marked(text: &str) -> Result<Option<Decision>, String> {
+    let Some(value) = marked_value(text)? else {
+        return Ok(None);
+    };
     let decision = value
         .get("decision")
         .and_then(|v| v.as_str())
@@ -221,6 +250,21 @@ mod tests {
             iter,
             max,
         }
+    }
+
+    #[test]
+    fn task_kind_is_explicit_and_does_not_confuse_task_text_with_the_kind() {
+        assert!(is_task(
+            "结果\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}"
+        ));
+        assert!(!is_task(
+            "RUMI_LOOP {\"decision\":\"continue\",\"task\":\"task\"}"
+        ));
+        assert!(!is_task(
+            "RUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}\n\
+             RUMI_LOOP {\"decision\":\"done\"}"
+        ));
+        assert!(!is_task("RUMI_LOOP invalid"));
     }
 
     #[test]

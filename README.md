@@ -234,7 +234,7 @@ rumi jobs 19a3c-1
 rumi jobs --data ~/.rumi
 ```
 
-Each row is the id, from, runner, phase (`queued`, `inflight`, `done`, `error`, `cleared`, and for the loop `continue`, `handoff`, `accepted`, `blocked`), a short snippet of the task, and created/updated timestamps. The id may be a unique prefix. `rumi jobs ID` also prints the stored task and result, plus the parent id and iteration when the job is part of a chain.
+Each row is the id, from, runner, kind, phase (`queued`, `inflight`, `done`, `error`, `cleared`, and for the loop `continue`, `handoff`, `accepted`, `blocked`), a short snippet of the task, and created/updated timestamps. The id may be a unique prefix. `rumi jobs ID` also prints the stored task and result, plus the parent id and iteration when the job is part of a chain.
 
 A finished Copilot turn is not acceptance. The built-in prompt asks for one machine-readable line:
 
@@ -244,9 +244,31 @@ RUMI_LOOP {"decision":"continue|handoff|done|blocked","task":"...","to":"...","r
 
 The hub appends the next stage to `log/jobs`. `continue` opens another job on the same chain. `handoff` opens a job on another mounted agent and posts `从 X 收到：…`. `accepted` closes the chain. `blocked` stops and tells the room why. With the loop enabled, a failure or an answer that still looks unfinished continues until the cap, then blocks. Room `@` jobs use the same review. HTTP assign stays one shot unless the body sets `"loop": true` or the answer itself carries a decision. `rumi send` enables the loop unless `--no-loop` is set.
 
+Jobs also show a `task` kind for work that needs delivery and acceptance.
+An agent can mark it with `"kind":"task"` in its `RUMI_LOOP` object;
+continue, handoff, and blocked decisions mark it automatically. Ordinary
+accepted questions are not added to the pending task list.
+
+A new room message re-evaluates the sender's unfinished room tasks, newest
+first and at most one per runner. An addressed message to that runner includes
+the pending task, its blocker, and the full new message; an unaddressed message
+wakes the task's online runner without requiring another “continue”. The agent
+must check whether the new information actually resolves the blocker before
+executing, and must accept against the original task, not just answer the update.
+Re-evaluation starts a fresh bounded loop linked to the old job. Active jobs,
+ancestors with a successor, accepted/cleared/stopped jobs, DMs, other senders'
+tasks, and legacy records without a known room scope are not auto-resumed.
+There is no timer retry while conditions remain unchanged. Named-agent handoffs
+retain the original sender for this lookup. Job metadata remains in `log/jobs`
+and survives a hub restart; offline runners wait for a later room message.
+Loop-enabled CLI/HTTP room dispatches use the same pending-task lookup;
+one-shot dispatches and DMs retain their existing behavior.
+Clearing the room also marks its pending tasks as cleared, so later messages
+cannot silently restore a cleared conversation. Private task records are unchanged.
+
 ```
-id  来源  runner  阶段  时间  摘要
-19a3c-1  Grok Bot  mac  done  10-26 15:04  修一下登录
+id  来源  runner  类型  阶段  时间  摘要
+19a3c-1  Grok Bot  mac  task  accepted  10-26 15:04  修一下登录
 ```
 
 ### Paste images

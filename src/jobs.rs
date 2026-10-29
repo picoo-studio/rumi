@@ -5,7 +5,7 @@
 //! 查询把两边合并：同一 id 按时间叠在一起，同一时间以 `log/jobs` 为准。
 //! 没有索引的旧 hist 仍能列出。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -36,6 +36,8 @@ pub struct JobRecord {
     pub parent: String,
     /// 这条链上的第几轮。0 是旧记录，没有这一栏。
     pub iter: u32,
+    pub kind: String,
+    pub scope: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +59,8 @@ struct Ev {
     result: String,
     parent: String,
     iter: u32,
+    kind: String,
+    scope: String,
 }
 
 pub(crate) fn phase_name(phase: Phase) -> &'static str {
@@ -77,6 +81,7 @@ pub(crate) fn phase_name(phase: Phase) -> &'static str {
 }
 
 /// hub 写入一条快照。盘失败就当没写，不影响派发。
+#[cfg(test)]
 pub fn persist(
     data: &Path,
     id: &str,
@@ -87,10 +92,12 @@ pub fn persist(
     result: &str,
     ts: u64,
 ) {
-    persist_meta(data, id, from, runner, phase, task, result, ts, "", 0);
+    persist_meta(
+        data, id, from, runner, phase, task, result, ts, "", 0, "", "",
+    );
 }
 
-/// 同上，多记上游和迭代。`parent` 空且 `iter` 为 0 时行格式和以前一样。
+/// 多记上游、迭代、类型和频道。新增元数据为空时保留旧行格式。
 pub fn persist_meta(
     data: &Path,
     id: &str,
@@ -102,9 +109,11 @@ pub fn persist_meta(
     ts: u64,
     parent: &str,
     iter: u32,
+    kind: &str,
+    scope: &str,
 ) {
-    archive::append_job(
-        data, ts, id, from, runner, phase, task, result, parent, iter,
+    archive::append_job_context(
+        data, ts, id, from, runner, phase, task, result, parent, iter, kind, scope,
     );
 }
 
@@ -119,6 +128,50 @@ pub fn query(data: &Path, q: &JobQuery) -> Vec<JobRecord> {
         rows.truncate(q.limit);
     }
     rows
+}
+
+/// Only unfinished leaves with a known room scope may wake a room agent.
+pub(crate) fn pending_tasks(data: &Path, asker: Option<&str>) -> Vec<JobRecord> {
+    let rows = load_all(data);
+    let parents: HashSet<_> = rows.iter().map(|row| row.parent.as_str()).collect();
+    let by_id: HashMap<_, _> = rows.iter().map(|row| (row.id.as_str(), row)).collect();
+    rows.iter()
+        .filter_map(|row| {
+            if row.scope != "room"
+                || row.kind != "task"
+                || !matches!(row.phase.as_str(), "blocked" | "error" | "done")
+                || matches!(row.result.as_str(), "已停止" | "断线取消")
+                || row.task.is_empty()
+                || parents.contains(row.id.as_str())
+            {
+                return None;
+            }
+            let mut root = row;
+            let mut left = rows.len();
+            while let Some(parent) = by_id.get(root.parent.as_str()) {
+                if left == 0 || parent.scope != "room" {
+                    return None;
+                }
+                left -= 1;
+                root = parent;
+            }
+            if asker.is_some_and(|asker| root.from != asker) {
+                return None;
+            }
+            let mut pending = row.clone();
+            pending.from = root.from.clone();
+            if root.id != row.id {
+                pending.task = format!(
+                    "原任务及验收标准（{}）：\n{}\n\n未完成步骤（{}）：\n{}",
+                    root.id,
+                    root.task,
+                    row.id,
+                    crate::prompt::clip_head(&row.task, 1_200),
+                );
+            }
+            Some(pending)
+        })
+        .collect()
 }
 
 /// 精确 id，否则唯一前缀。空串没有命中。
@@ -190,6 +243,8 @@ fn line_ev(line: JobLine) -> Ev {
         result: line.result,
         parent: line.parent,
         iter: line.iter,
+        kind: line.kind,
+        scope: line.scope,
     }
 }
 
@@ -201,6 +256,8 @@ fn fold(id: &str, evs: &[Ev]) -> JobRecord {
     let mut result = String::new();
     let mut parent = String::new();
     let mut iter = 0u32;
+    let mut kind = String::new();
+    let mut scope = String::new();
     let mut created_ms = evs[0].ts;
     let mut updated_ms = evs[0].ts;
     for ev in evs {
@@ -231,6 +288,15 @@ fn fold(id: &str, evs: &[Ev]) -> JobRecord {
         if ev.iter > 0 {
             iter = ev.iter;
         }
+        if !ev.kind.is_empty() {
+            kind = ev.kind.clone();
+        }
+        if !ev.scope.is_empty() {
+            scope = ev.scope.clone();
+        }
+    }
+    if kind.is_empty() && matches!(phase.as_str(), "blocked" | "continue" | "handoff") {
+        kind = "task".into();
     }
     let snippet = snippet_of(&task, &result);
     JobRecord {
@@ -245,6 +311,8 @@ fn fold(id: &str, evs: &[Ev]) -> JobRecord {
         updated_ms,
         parent,
         iter,
+        kind,
+        scope,
     }
 }
 
@@ -322,6 +390,7 @@ fn push_hist(out: &mut Vec<Ev>, item: &Hist) {
         phase,
         text,
         ts,
+        scope,
         ..
     } = item
     else {
@@ -344,6 +413,12 @@ fn push_hist(out: &mut Vec<Ev>, item: &Hist) {
         result: text.clone(),
         parent: String::new(),
         iter: 0,
+        kind: String::new(),
+        scope: match scope {
+            crate::protocol::Scope::Room => "room",
+            crate::protocol::Scope::Dm => "dm",
+        }
+        .into(),
     });
 }
 
@@ -428,6 +503,77 @@ mod tests {
     }
 
     #[test]
+    fn pending_tasks_keep_only_unfinished_room_leaves_for_the_original_sender() {
+        let dir = scratch();
+        let put = |id, from, phase, parent, kind, scope| {
+            archive::append_job_context(
+                &dir,
+                1,
+                id,
+                from,
+                "coder",
+                phase,
+                "original acceptance",
+                "missing address",
+                parent,
+                1,
+                kind,
+                scope,
+            );
+        };
+        put("pending", "alice", "blocked", "", "task", "room");
+        put("private", "alice", "blocked", "", "task", "dm");
+        put("unknown", "alice", "blocked", "", "task", "");
+        put("other", "bob", "blocked", "", "task", "room");
+        put("chat", "alice", "done", "", "", "room");
+        put("accepted", "alice", "accepted", "", "task", "room");
+        put("cleared", "alice", "cleared", "", "task", "room");
+        put("active", "alice", "inflight", "", "task", "room");
+        put("queued", "alice", "queued", "", "task", "room");
+        put("old", "alice", "blocked", "", "task", "room");
+        put("successor", "alice", "accepted", "old", "task", "room");
+        put("handoff", "alice", "handoff", "", "task", "room");
+        archive::append_job_context(
+            &dir,
+            2,
+            "leaf",
+            "coder",
+            "coder",
+            "blocked",
+            "specific handed-off step",
+            "latest blocker",
+            "handoff",
+            1,
+            "task",
+            "room",
+        );
+        put("legacy", "alice", "blocked", "", "", "room");
+        archive::append_job_context(
+            &dir,
+            2,
+            "stopped",
+            "alice",
+            "coder",
+            "error",
+            "stop task",
+            "已停止",
+            "",
+            1,
+            "task",
+            "room",
+        );
+        let rows = pending_tasks(&dir, Some("alice"));
+        let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["leaf", "legacy", "pending"]);
+        assert_eq!(rows[0].from, "alice");
+        assert!(rows[0].task.contains("原任务及验收标准（handoff）"));
+        assert!(rows[0].task.contains("original acceptance"));
+        assert!(rows[0].task.contains("specific handed-off step"));
+        assert!(pending_tasks(&dir, Some("stranger")).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn query_missing_dir_is_empty_and_does_not_create_it() {
         let dir = std::path::Path::new("/no/such/rumi-data-jobs");
         let q = JobQuery {
@@ -454,6 +600,8 @@ mod tests {
             updated_ms: 2,
             parent: String::new(),
             iter: 0,
+            kind: String::new(),
+            scope: String::new(),
         };
         assert_eq!(row.id, "job-1");
         assert_eq!(row.from, "Grok Bot");

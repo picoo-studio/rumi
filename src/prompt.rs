@@ -89,10 +89,16 @@ pub(crate) const BLOCKER_CONTRACT: &str = "\
 卡点决策：先区分技术障碍与必须由人决定的取舍。技术障碍先查证、尝试可用替代路径；已有授权且范围内的修复或已挂载 agent 交接直接推进，不重复索要授权，也不把代理结束当验收。确需永杰选择时，不只报“卡住了”或“需要授权”：依据当前任务、设计、已验证结果和已挂载 agent，推断 2–3 个真正可执行、互有区别的候选方案；事实与待验证假设分开，不虚构权限、工具或执行者。先用一句话说明已做什么、具体卡点及需要决定的取舍，再用 1. 2. 3. 编号列出方案，标出一个“推荐”并简述依据；每项说清谁做什么、关键代价或风险、怎样验收。只有一条可行路径时如实给出，不为凑数编方案；缺必要信息时直接问具体缺项。最后给“回复编号，或直接填写其他方案”；有多个待决问题时逐个问，不把所有决策堆给人。当前使用聊天编号选择，不声称已有方向键菜单、弹窗或 ask_user 接口。\n\
 收到选择后先核对对应的原问题及选项；上下文被截断或存在多个待决问题时，回查已有任务记录，仍不能唯一确定才问，不猜编号含义。只按选定范围继续，其他输入按新方案处理；推荐项不是默认授权，未收到选择不得擅自执行需人决定的操作，不因等待选择停止无依赖的工作。选择本身不是验收：仍按原成功标准验证，未验收不得 done；等待人决定时用 blocked，reason 写具体问题和推荐方案，不只写“需授权”。\n";
 
+pub(crate) const TASK_CONTRACT: &str = "\
+jobs 跟进：需要交付和验收的工作，在 RUMI_LOOP 对象加 \"kind\":\"task\"；普通问答不标 task。\
+未完成 task 优先于新开同类工作；收到新地址、信息或决策时先重新核对卡点，条件补齐就继续，不等用户重复说“继续”。\
+重评仍受原授权和验收标准约束；条件没有补齐则保持 blocked，不能因一轮结束就算完成。\n";
+
 /// 框架级闭环契约。某个 agent 的职责正文不代替这一段。
 pub(crate) fn loop_contract(agent: &str) -> String {
     let mut contract = section_from(agent, "LOOP").unwrap_or_else(|_| LOOP_FALLBACK.to_string());
     contract.push_str(BLOCKER_CONTRACT);
+    contract.push_str(TASK_CONTRACT);
     contract
 }
 
@@ -537,6 +543,7 @@ mod tests {
         ] {
             let contract = loop_contract(agent);
             assert_eq!(contract.matches(BLOCKER_CONTRACT).count(), 1);
+            assert_eq!(contract.matches(TASK_CONTRACT).count(), 1);
             assert!(contract.contains("2–3 个真正可执行"));
             assert!(contract.contains("推荐项不是默认授权"));
             assert!(contract.contains("只有一条可行路径"));

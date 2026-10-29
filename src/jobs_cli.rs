@@ -121,13 +121,15 @@ fn show(data: &std::path::Path, id: &str) -> i32 {
 }
 
 pub(crate) fn render_list(rows: &[JobRecord]) -> String {
-    let mut out = String::from("id  来源  runner  阶段  时间  摘要\n");
+    let mut out = String::from("id  来源  runner  类型  阶段  时间  摘要\n");
     for row in rows {
         out.push_str(&row.id);
         out.push_str("  ");
         out.push_str(show_field(&row.from));
         out.push_str("  ");
         out.push_str(show_field(&row.runner));
+        out.push_str("  ");
+        out.push_str(show_field(&row.kind));
         out.push_str("  ");
         out.push_str(show_field(&row.phase));
         out.push_str("  ");
@@ -144,6 +146,7 @@ pub(crate) fn render_show(row: &JobRecord) -> String {
     field(&mut out, "id", &row.id);
     field(&mut out, "来源", &row.from);
     field(&mut out, "runner", &row.runner);
+    field(&mut out, "类型", show_field(&row.kind));
     field(&mut out, "阶段", &row.phase);
     let summary = if row.task.is_empty() {
         row.snippet.as_str()
@@ -191,7 +194,8 @@ rumi jobs — 查出派发过的任务
   rumi jobs --data DIR      数据目录，默认 ~/.rumi，也可用 RUMI_DATA
   rumi log                  和 rumi jobs 一样
 
-一行是 id、来源、runner、阶段、时间、摘要。
+一行是 id、来源、runner、类型、阶段、时间、摘要。
+task 是需要继续跟进的任务；房间有新消息时优先重评该发送者的未完成 task。
 阶段有 queued、inflight、done、error、cleared，闭环还有 continue、handoff、accepted、blocked。
 记录在数据目录的 log/jobs，追加写。不改 log/chat，不改 hist.json。
 continue 是同一条链的下一棒，handoff 是交给另一个 agent。accepted 是验收，blocked 是卡住等人。
@@ -266,9 +270,12 @@ mod tests {
             updated_ms: 1_700_000_000_500,
             parent: "aa-0".into(),
             iter: 2,
+            kind: "task".into(),
+            scope: "room".into(),
         });
         assert!(shown.contains("来源  Grok Bot"), "{shown}");
         assert!(shown.contains("runner  mac"), "{shown}");
+        assert!(shown.contains("类型  task"), "{shown}");
         assert!(shown.contains("阶段  done"), "{shown}");
         assert!(shown.contains("摘要  修一下登录"), "{shown}");
         assert!(shown.contains("结果  改好了"), "{shown}");

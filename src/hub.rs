@@ -58,6 +58,7 @@ struct AskFlags {
     iter: u32,
     /// 设了的话，启动前先告诉这个上游的等待方：下一棒的 id。
     continue_of: Option<String>,
+    task: bool,
 }
 
 impl AskFlags {
@@ -73,6 +74,7 @@ impl AskFlags {
             parent: String::new(),
             iter: 1,
             continue_of: None,
+            task: false,
         }
     }
 }
@@ -100,6 +102,7 @@ struct Job {
     loop_max: u32,
     parent: String,
     iter: u32,
+    task: bool,
 }
 
 /// One live socket. The map key is the person's name for the seat that holds it,
@@ -1147,11 +1150,14 @@ impl Inner {
                     },
                     None,
                 );
+                let addressed = ask.then_some(if rumi_edit { RUMI } else { runner.as_str() });
+                self.wake_tasks(&who, &text, addressed);
                 if rumi_edit {
                     self.start_rumi(&who, text, images);
                 } else if ask {
                     let mut flags = AskFlags::task(None);
                     flags.images = images;
+                    let text = self.resume_context(&who, &runner, text, &mut flags);
                     self.assign(&runner, Scope::Room, &who, None, text, flags);
                 }
             }
@@ -1458,6 +1464,7 @@ impl Inner {
         flags.edit = may_edit;
         flags.rumi = true;
         flags.images = images;
+        let text = self.resume_context(asker, RUMI, text, &mut flags);
         self.assign(RUMI, Scope::Room, asker, None, text, flags);
     }
 
@@ -1764,6 +1771,11 @@ impl Inner {
         if let Some(max) = loop_max {
             flags.loop_max = crate::job_loop::clamp_max(max);
         }
+        let text = if flags.loop_on {
+            self.resume_context(&from, &runner, text, &mut flags)
+        } else {
+            text
+        };
         self.assign(&runner, Scope::Room, &from, None, text, flags);
         session.to_string()
     }
@@ -1799,14 +1811,58 @@ impl Inner {
             &self.data,
             &job.id,
             &job.asker,
-            &job.runner,
+            &shown_runner(job),
             phase,
             &job.text,
             result,
             now_ms(),
             &job.parent,
             job.iter,
+            if job.task { "task" } else { "" },
+            if job.scope == Scope::Room {
+                "room"
+            } else {
+                "dm"
+            },
         );
+    }
+
+    fn resume_context(
+        &self,
+        asker: &str,
+        runner: &str,
+        text: String,
+        flags: &mut AskFlags,
+    ) -> String {
+        let Some(pending) = crate::jobs::pending_tasks(&self.data, Some(asker))
+            .into_iter()
+            .find(|row| row.runner == runner)
+        else {
+            return text;
+        };
+        flags.parent = pending.id.clone();
+        flags.task = true;
+        crate::job_loop::resume_task(&pending, &text)
+    }
+
+    fn wake_tasks(&mut self, asker: &str, update: &str, addressed: Option<&str>) {
+        let mut runners = HashSet::new();
+        for pending in crate::jobs::pending_tasks(&self.data, Some(asker)) {
+            if addressed == Some(pending.runner.as_str())
+                || !runners.insert(pending.runner.clone())
+                || self.runner_host(&pending.runner).is_none()
+            {
+                continue;
+            }
+            let mut flags = AskFlags::task(None);
+            flags.parent = pending.id.clone();
+            flags.task = true;
+            if crate::protocol::is_rumi(&pending.runner) {
+                flags.edit = self.editors.contains(asker);
+            }
+            let text = crate::job_loop::resume_task(&pending, update);
+            self.assign(&pending.runner, Scope::Room, asker, None, text, flags);
+        }
     }
 
     fn note(&mut self, text: &str) {
@@ -1887,6 +1943,7 @@ impl Inner {
                 loop_max: crate::job_loop::clamp_max(flags.loop_max),
                 parent: flags.parent,
                 iter: flags.iter.max(1),
+                task: flags.task,
             },
         );
         self.remember_job(&job_id, if launch_now { "inflight" } else { "queued" }, "");
@@ -2093,7 +2150,7 @@ impl Inner {
         self.settle(job, phase, text);
     }
 
-    fn settle(&mut self, job: Job, phase: Phase, full: String) {
+    fn settle(&mut self, mut job: Job, phase: Phase, full: String) {
         let marked = crate::job_loop::has_marker(&full);
         let verdict = crate::job_loop::review(&crate::job_loop::Input {
             failed: phase == Phase::Error,
@@ -2103,6 +2160,13 @@ impl Inner {
             max: job.loop_max,
         });
         let runner = job.runner.clone();
+        job.task |= crate::job_loop::is_task(&full)
+            || matches!(
+                verdict,
+                crate::job_loop::Verdict::Continue { .. }
+                    | crate::job_loop::Verdict::Handoff { .. }
+                    | crate::job_loop::Verdict::Blocked { .. }
+            );
         match verdict {
             crate::job_loop::Verdict::Pass => {
                 let shown = room_line(&full, "已完成");
@@ -2114,7 +2178,7 @@ impl Inner {
             crate::job_loop::Verdict::Accept => {
                 let shown = room_line(&full, "已验收");
                 self.emit_terminal(&job, phase, shown.clone());
-                if job.loop_on {
+                if job.loop_on || job.task {
                     self.archive(&job, "accepted", "");
                     self.tell(&job, Phase::Accepted, &shown);
                 }
@@ -2157,6 +2221,7 @@ impl Inner {
         flags.loop_max = job.loop_max;
         flags.parent = job.id.clone();
         flags.iter = job.iter.saturating_add(1);
+        flags.task = job.task;
         flags.continue_of = Some(job.id.clone());
         self.assign(
             &job.runner,
@@ -2193,6 +2258,7 @@ impl Inner {
         flags.parent = job.id.clone();
         flags.loop_on = true;
         flags.loop_max = job.loop_max;
+        flags.task = job.task;
         self.assign(&target, Scope::Room, &sender, None, task.to_string(), flags);
     }
 
@@ -2270,6 +2336,7 @@ impl Inner {
         flags.parent = job.id.clone();
         flags.loop_on = job.loop_on;
         flags.loop_max = job.loop_max;
+        flags.task = job.task;
         self.assign(&target, Scope::Room, &sender, None, body.to_string(), flags);
     }
 
@@ -2346,6 +2413,24 @@ impl Inner {
     }
 
     fn drop_cleared_jobs(&mut self, scope: Scope, a: &str, b: &str) {
+        if scope == Scope::Room {
+            for pending in crate::jobs::pending_tasks(&self.data, None) {
+                crate::jobs::persist_meta(
+                    &self.data,
+                    &pending.id,
+                    "",
+                    "",
+                    "cleared",
+                    "",
+                    "",
+                    now_ms(),
+                    "",
+                    0,
+                    "",
+                    "",
+                );
+            }
+        }
         let ids: Vec<(String, String)> = self
             .jobs
             .iter()
@@ -2940,6 +3025,377 @@ mod tests {
         let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
         assert!(matches!(job, ServerMsg::Job { voice, images, .. }
             if voice == "vision" && images == vec![image()]));
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_task_wakes_on_new_room_information_and_stops_after_acceptance() {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut runner = Conn::edit(hub.addr, "coder").await;
+        until(&mut runner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut asker = Conn::join(hub.addr, "alice").await;
+        until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        asker
+            .send(&ClientMsg::Say {
+                text: "完成 TV 配置并验收".into(),
+                ask: true,
+                runner: Some("coder".into()),
+            })
+            .await;
+        let ServerMsg::Job { job_id: first, .. } =
+            until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        runner
+            .send(&ClientMsg::Prog {
+                job_id: first.clone(),
+                scope: Scope::Room,
+                asker: "alice".into(),
+                to: None,
+                phase: Phase::Done,
+                text: "缺预览入口\nRUMI_LOOP {\"decision\":\"blocked\",\"reason\":\"缺预览入口\"}"
+                    .into(),
+            })
+            .await;
+        until(
+            &mut asker,
+            |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("卡住了")),
+        )
+        .await;
+        assert!(!saw_job(&mut runner).await);
+        assert_eq!(crate::jobs::pending_tasks(&data, Some("alice")).len(), 1);
+        let url = "https://example.test/preview?workspace=tv";
+        asker
+            .send(&ClientMsg::Say {
+                text: url.into(),
+                ask: false,
+                runner: None,
+            })
+            .await;
+        let ServerMsg::Job {
+            job_id: resumed,
+            text,
+            ..
+        } = until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        assert!(text.contains("完成 TV 配置并验收"), "{text}");
+        assert!(text.contains("缺预览入口"), "{text}");
+        assert!(text.contains(url), "{text}");
+        assert!(text.contains("条件具备就继续执行"), "{text}");
+        assert!(crate::jobs::pending_tasks(&data, Some("alice")).is_empty());
+        let rows = crate::jobs::query(
+            &data,
+            &crate::jobs::JobQuery {
+                id: Some(resumed.clone()),
+                limit: 1,
+            },
+        );
+        assert_eq!(rows[0].parent, first);
+        assert_eq!(rows[0].kind, "task");
+        assert_eq!(rows[0].iter, 1);
+        runner
+            .send(&ClientMsg::Prog {
+                job_id: resumed,
+                scope: Scope::Room,
+                asker: "alice".into(),
+                to: None,
+                phase: Phase::Done,
+                text: "TV 验收通过\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}".into(),
+            })
+            .await;
+        until(&mut asker, |m| {
+            matches!(
+                m,
+                ServerMsg::Prog {
+                    phase: Phase::Done,
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(crate::jobs::pending_tasks(&data, Some("alice")).is_empty());
+        asker
+            .send(&ClientMsg::Say {
+                text: "还有新消息".into(),
+                ask: false,
+                runner: None,
+            })
+            .await;
+        assert!(!saw_job(&mut runner).await);
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn addressed_update_resumes_persisted_task_without_duplicating_active_work() {
+        let data = scratch();
+        crate::archive::append_job_context(
+            &data,
+            1,
+            "prior",
+            "alice",
+            "coder",
+            "blocked",
+            "original acceptance",
+            "missing address",
+            "",
+            4,
+            "task",
+            "room",
+        );
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut runner = Conn::edit(hub.addr, "coder").await;
+        until(&mut runner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut asker = Conn::join(hub.addr, "alice").await;
+        until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        asker
+            .send(&ClientMsg::Say {
+                text: "new address".into(),
+                ask: true,
+                runner: Some("coder".into()),
+            })
+            .await;
+        let ServerMsg::Job { text, .. } =
+            until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        assert!(text.contains("original acceptance"), "{text}");
+        assert!(text.contains("missing address"), "{text}");
+        assert!(text.contains("new address"), "{text}");
+        asker
+            .send(&ClientMsg::Say {
+                text: "another update".into(),
+                ask: false,
+                runner: None,
+            })
+            .await;
+        assert!(!saw_job(&mut runner).await);
+        let rows = crate::jobs::query(
+            &data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: 10,
+            },
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].parent, "prior");
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_wakeup_uses_newest_room_task_and_ignores_other_senders_and_dms() {
+        let data = scratch();
+        for (ts, id, scope) in [
+            (1, "older", "room"),
+            (2, "newest-room", "room"),
+            (3, "private", "dm"),
+        ] {
+            crate::archive::append_job_context(
+                &data,
+                ts,
+                id,
+                "alice",
+                "coder",
+                "blocked",
+                id,
+                "missing address",
+                "",
+                1,
+                "task",
+                scope,
+            );
+        }
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut runner = Conn::edit(hub.addr, "coder").await;
+        until(&mut runner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut alice = Conn::join(hub.addr, "alice").await;
+        until(&mut alice, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut bob = Conn::join(hub.addr, "bob").await;
+        until(&mut bob, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        bob.send(&ClientMsg::Say {
+            text: "someone else's update".into(),
+            ask: false,
+            runner: None,
+        })
+        .await;
+        assert!(!saw_job(&mut runner).await);
+        alice
+            .send(&ClientMsg::Dm {
+                to: "coder".into(),
+                text: "private update".into(),
+                ask: false,
+            })
+            .await;
+        assert!(!saw_job(&mut runner).await);
+        alice
+            .send(&ClientMsg::Say {
+                text: "new address".into(),
+                ask: false,
+                runner: None,
+            })
+            .await;
+        let ServerMsg::Job { job_id, text, .. } =
+            until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        assert!(text.contains("newest-room"), "{text}");
+        assert!(!text.contains("older"), "{text}");
+        assert!(!text.contains("private update"), "{text}");
+        assert!(text.contains("new address"), "{text}");
+        assert!(!saw_job(&mut runner).await);
+        let rows = crate::jobs::query(
+            &data,
+            &crate::jobs::JobQuery {
+                id: Some(job_id),
+                limit: 1,
+            },
+        );
+        assert_eq!(rows[0].parent, "newest-room");
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_resumes_pending_tasks_only_when_the_loop_is_enabled() {
+        let data = scratch();
+        crate::archive::append_job_context(
+            &data,
+            1,
+            "prior",
+            "alice",
+            "coder",
+            "blocked",
+            "original acceptance",
+            "missing address",
+            "",
+            4,
+            "task",
+            "room",
+        );
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut runner = Conn::edit(hub.addr, "coder").await;
+        until(&mut runner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut ghost = Conn::ghost(hub.addr).await;
+        until(&mut ghost, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        for loop_on in [false, true] {
+            ghost
+                .send(&ClientMsg::Assign {
+                    text: "new address".into(),
+                    runner: Some("coder".into()),
+                    from: Some("alice".into()),
+                    to: None,
+                    loop_on: Some(loop_on),
+                    loop_max: None,
+                })
+                .await;
+            let ServerMsg::Job { job_id, text, .. } =
+                until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
+            else {
+                unreachable!()
+            };
+            if loop_on {
+                assert!(text.contains("original acceptance"), "{text}");
+                assert!(text.contains("missing address"), "{text}");
+                assert!(text.contains("new address"), "{text}");
+            } else {
+                assert_eq!(text, "new address");
+            }
+            runner
+                .send(&ClientMsg::Prog {
+                    job_id,
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    to: None,
+                    phase: Phase::Done,
+                    text: if loop_on {
+                        "RUMI_LOOP {\"decision\":\"done\"}".into()
+                    } else {
+                        "plain reply".into()
+                    },
+                })
+                .await;
+            until(&mut ghost, |m| {
+                matches!(
+                    m,
+                    ServerMsg::Prog {
+                        phase: Phase::Done,
+                        ..
+                    }
+                )
+            })
+            .await;
+        }
+        assert!(crate::jobs::pending_tasks(&data, Some("alice")).is_empty());
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn clear_prevents_old_room_tasks_from_waking_without_touching_private_tasks() {
+        let data = scratch();
+        for (id, scope) in [("room-task", "room"), ("private-task", "dm")] {
+            crate::archive::append_job_context(
+                &data,
+                1,
+                id,
+                "alice",
+                "coder",
+                "blocked",
+                "original acceptance",
+                "missing address",
+                "",
+                4,
+                "task",
+                scope,
+            );
+        }
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut runner = Conn::edit(hub.addr, "coder").await;
+        until(&mut runner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut asker = Conn::join(hub.addr, "alice").await;
+        until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        asker.send(&ClientMsg::Clear { to: None }).await;
+        until(&mut asker, |m| matches!(m, ServerMsg::Cleared { .. })).await;
+        asker
+            .send(&ClientMsg::Say {
+                text: "new address".into(),
+                ask: false,
+                runner: None,
+            })
+            .await;
+        assert!(!saw_job(&mut runner).await);
+        let rows = crate::jobs::query(
+            &data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: 10,
+            },
+        );
+        let room = rows.iter().find(|row| row.id == "room-task").unwrap();
+        assert_eq!(room.phase, "cleared");
+        assert_eq!(room.from, "alice");
+        assert_eq!(room.runner, "coder");
+        assert_eq!(room.task, "original acceptance");
+        let private = rows.iter().find(|row| row.id == "private-task").unwrap();
+        assert_eq!(private.phase, "blocked");
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
     }

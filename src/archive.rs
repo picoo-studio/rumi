@@ -196,6 +196,7 @@ pub(crate) const JOB_TEXT_CHARS: usize = 4000;
 
 /// 追加一条派发快照到 `log/jobs`。失败就丢这一行。不创建、不改写 `log/chat` 和 `hist.json`。
 /// `parent` 空且 `iter` 为 0 时仍是原来的 7 列。有上游或迭代时在行尾再加两列。
+#[cfg(test)]
 pub(crate) fn append_job(
     dir: &Path,
     ts: u64,
@@ -207,6 +208,26 @@ pub(crate) fn append_job(
     result: &str,
     parent: &str,
     iter: u32,
+) {
+    append_job_context(
+        dir, ts, id, from, runner, phase, task, result, parent, iter, "", "",
+    );
+}
+
+/// Kind and channel are optional trailing columns; old seven/nine-column rows still load.
+pub(crate) fn append_job_context(
+    dir: &Path,
+    ts: u64,
+    id: &str,
+    from: &str,
+    runner: &str,
+    phase: &str,
+    task: &str,
+    result: &str,
+    parent: &str,
+    iter: u32,
+    kind: &str,
+    scope: &str,
 ) {
     if !safe_id(id) || phase.is_empty() {
         return;
@@ -231,11 +252,17 @@ pub(crate) fn append_job(
     escape_into(&mut line, &task);
     line.push('\t');
     escape_into(&mut line, &result);
-    if !parent.is_empty() || iter > 0 {
+    if !parent.is_empty() || iter > 0 || !kind.is_empty() || !scope.is_empty() {
         line.push('\t');
         escape_into(&mut line, parent);
         line.push('\t');
         line.push_str(&iter.to_string());
+    }
+    if !kind.is_empty() || !scope.is_empty() {
+        line.push('\t');
+        escape_into(&mut line, kind);
+        line.push('\t');
+        escape_into(&mut line, scope);
     }
     line.push('\n');
     let _g = jobs_mu().lock().unwrap();
@@ -269,6 +296,8 @@ pub(crate) struct JobLine {
     pub result: String,
     pub parent: String,
     pub iter: u32,
+    pub kind: String,
+    pub scope: String,
 }
 
 fn jobs_mu() -> &'static Mutex<()> {
@@ -299,6 +328,8 @@ fn parse_job_line(raw: &str) -> Option<JobLine> {
         result: fields[6].clone(),
         parent: fields.get(7).cloned().unwrap_or_default(),
         iter: fields.get(8).and_then(|s| s.parse().ok()).unwrap_or(0),
+        kind: fields.get(9).cloned().unwrap_or_default(),
+        scope: fields.get(10).cloned().unwrap_or_default(),
     })
 }
 
