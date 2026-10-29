@@ -69,7 +69,8 @@ pub enum Phase {
     Thinking,
     Streaming,
     Replace,
-    /// Legacy. The hub does not store or fan this out. Not a chat line.
+    /// Runner milestone. The hub publishes room notes as existing Sys lines,
+    /// not raw Note frames; DM notes stay private and are ignored.
     Note,
     /// Legacy. The hub does not fan this out. Not a minute beat and not a chat line.
     Pulse,

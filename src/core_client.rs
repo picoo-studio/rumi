@@ -107,6 +107,12 @@ mod tests {
         assert!(!edit);
         assert!(!rumi);
         assert_eq!(scope, Scope::Room);
+        let opening = until(&mut pixel, |m| {
+            matches!(m, ServerMsg::Sys { text, .. }
+            if text == "从 mac 收到：开始处理：ping")
+        })
+        .await;
+        assert!(matches!(opening, ServerMsg::Sys { .. }));
 
         mac.send(ClientMsg::Prog {
             job_id: job_id.clone(),
@@ -155,10 +161,16 @@ mod tests {
             thinking,
             ServerMsg::Prog { runner, text, .. } if runner == "mac" && text == "正在想"
         ));
+        let milestone = until(&mut pixel, |m| {
+            matches!(m, ServerMsg::Sys { text, .. }
+            if text == "从 mac 收到：先看了一眼")
+        })
+        .await;
+        assert!(matches!(milestone, ServerMsg::Sys { .. }));
         let stray = tokio::time::timeout(Duration::from_millis(200), pixel.recv()).await;
         assert!(
             stray.is_err(),
-            "note and pulse must not reach a chat client: {stray:?}"
+            "pulse must not reach a chat client: {stray:?}"
         );
         mac.send(ClientMsg::Prog {
             job_id,

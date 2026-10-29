@@ -2556,6 +2556,8 @@ async fn drive(
     let meta = job.clone();
     let forward = async move {
         let mut draft = String::new();
+        let started = std::time::Instant::now();
+        let mut last_note = (Duration::ZERO, String::new());
         while let Some(ev) = ev_rx.recv().await {
             if let Some(log) = &log {
                 let mut guard = log.lock().unwrap();
@@ -2579,12 +2581,17 @@ async fn drive(
             if !stream {
                 continue;
             }
-            // 终稿前不画正文。Delta / Replace 只留在本机，不进房间。
-            // 中途状态只更新转圈，不另发一条。
-            let Ev::Status(text) = ev else {
-                continue;
+            let (phase, text) = match ev {
+                Ev::Status(text) => (Phase::Thinking, text),
+                Ev::Milestone(text)
+                    if meta.scope == Scope::Room
+                        && take_milestone(&mut last_note, started.elapsed(), &text) =>
+                {
+                    (Phase::Note, text)
+                }
+                _ => continue,
             };
-            let _ = net2.send(prog(&meta, Phase::Thinking, text)).await;
+            let _ = net2.send(prog(&meta, phase, text)).await;
         }
     };
     let voice = voice.to_string();
@@ -2599,6 +2606,18 @@ async fn drive(
     };
     let (res, _) = tokio::join!(work, forward);
     res
+}
+
+fn take_milestone(last: &mut (Duration, String), elapsed: Duration, text: &str) -> bool {
+    if text.is_empty()
+        || text == last.1
+        || elapsed < Duration::from_secs(10)
+        || (!last.1.is_empty() && elapsed.saturating_sub(last.0) < Duration::from_secs(20))
+    {
+        return false;
+    }
+    *last = (elapsed, text.to_string());
+    true
 }
 
 /// 第一段的运行日志。用户看不到。第二段问询从这里汇总，不从对话列表打住。
@@ -3883,6 +3902,9 @@ impl Drop for RawTerm {
 }
 
 #[cfg(test)]
+mod reporting_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -3890,6 +3912,37 @@ mod tests {
     use ratatui::style::Color;
     use tokio::sync::mpsc;
     use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn milestones_skip_short_tasks_and_coalesce_real_updates() {
+        let mut last = (Duration::ZERO, String::new());
+        assert!(!take_milestone(
+            &mut last,
+            Duration::from_secs(2),
+            "开始检查"
+        ));
+        assert!(take_milestone(
+            &mut last,
+            Duration::from_secs(12),
+            "已定位原因"
+        ));
+        assert!(!take_milestone(
+            &mut last,
+            Duration::from_secs(40),
+            "已定位原因"
+        ));
+        assert!(!take_milestone(
+            &mut last,
+            Duration::from_secs(20),
+            "修改已完成"
+        ));
+        assert!(take_milestone(
+            &mut last,
+            Duration::from_secs(40),
+            "验证通过"
+        ));
+        assert!(!take_milestone(&mut last, Duration::from_secs(70), ""));
+    }
 
     fn image() -> Image {
         Image {

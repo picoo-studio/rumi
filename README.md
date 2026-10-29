@@ -21,6 +21,32 @@ published once, without a second copy as a system notice.
 Identity prompts tell agents not to prefix or sign replies with their names;
 the interface already displays the sender.
 
+### 任务报告
+
+房间任务实际开始时立即显示 `从 X 收到：开始处理：…`（排队时不假报开工）。
+长任务的阶段结果、关键决策或卡点通过已有 `Prog::Note` 转成同风格的房间系统行；
+只有模型已完成的公开说明且后续确实继续调用工具时才候选上报，
+不公开推理、工具参数或命令日志。前 10 秒不发中途报告，之后最多每 20 秒一条，
+重复说明忽略；没有真实进展就不发，不做定时心跳。短任务只有开场和最终结果。
+终态仍发送完整回答一次，不截断、不另复制系统通知；闭环验收、继续、交接和卡点沿用原有 Job。
+报告留在现有 `hist.json` / `log/chat`，不新建聊天记录，也不产生进房/离房。
+私信保持原有进度与终态路径，不向房间泄露任务。
+框架会给旧数据目录的描述补充同一报告契约，无须覆盖现有角色文件。
+
+验证：`cargo test --workspace milestone` 覆盖真实事件到房间及重连历史、
+完整终稿、短任务静默和中途去重节流；普通工具、推理与草稿不会成为里程碑。
+
+完整长任务链路（需 Node.js，无付费模型、不影响当前服务）：
+
+```sh
+cargo test --lib tui::reporting_tests::long_task_reports_opening_real_prog_and_full_result_over_tcp -- --exact
+```
+
+此测试启动独立临时端口的 hub 和本地假 Copilot 进程，实际经过 headless RPC、
+`drive`、`ClientMsg::Prog` 和 TCP 房间：先看到开场，再等待 11 秒读取本地输入，
+确认 `Note` 里程碑在工作未结束时可见，最后才允许假进程结束并校验完整多行终态。
+延迟只模拟测试耗时；生产报告仍由真实事件触发，不使用定时里程碑。
+
 Its description is `agents/rumi.md` in the data directory (`~/.rumi` by default).
 The repository's [agents/rumi.md](agents/rumi.md) seeds that file on first start;
 existing descriptions are never overwritten. Edit the data-directory file to

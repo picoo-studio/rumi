@@ -1231,8 +1231,17 @@ impl Inner {
                     return name.to_string();
                 }
                 match phase {
-                    // 中途一句和分钟点都不进房间，也不改实时状态。实时状态只跟 Thinking。
-                    Phase::Note | Phase::Pulse => {}
+                    Phase::Note => {
+                        if job.scope == Scope::Room {
+                            let text =
+                                crate::copilot::one_line(&crate::job_loop::public_text(&text));
+                            if !text.is_empty() {
+                                let runner = shown_runner(job);
+                                self.note(&dispatch_notice(&runner, &text));
+                            }
+                        }
+                    }
+                    Phase::Pulse => {}
                     Phase::Streaming | Phase::Replace => {
                         // 不扇出。仍记下全文，空 Done 和前一段进度还能用。
                         if let Some(job) = self.jobs.get_mut(&job_id) {
@@ -1987,6 +1996,13 @@ impl Inner {
         };
         if !prior.is_empty() {
             self.note(&format!("{asker}，前一段走到：{prior}。"));
+        }
+        if scope == Scope::Room {
+            let runner = shown_runner(self.jobs.get(id).unwrap());
+            self.note(&dispatch_notice(
+                &runner,
+                &format!("开始处理：{}", crate::copilot::one_line(&text)),
+            ));
         }
         self.send_to(
             &host,
@@ -4166,6 +4182,11 @@ mod tests {
             unreachable!()
         };
         let _ = until(&mut b, |m| matches!(m, ServerMsg::Msg { .. })).await;
+        let _ = until(&mut b, |m| {
+            matches!(m, ServerMsg::Sys { text, .. }
+            if text == "从 alice 收到：开始处理：hi")
+        })
+        .await;
         a.send(&ClientMsg::Prog {
             job_id: job_id.clone(),
             scope: Scope::Room,
@@ -4210,7 +4231,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn note_and_pulse_stay_out_of_the_room() {
+    async fn opening_milestone_and_result_reach_room_and_history_without_pulses() {
         let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
             .await
             .unwrap();
@@ -4228,6 +4249,12 @@ mod tests {
         let ServerMsg::Job { job_id, .. } = job else {
             unreachable!()
         };
+        let opening = until(&mut b, |m| {
+            matches!(m, ServerMsg::Sys { text, .. }
+            if text == "从 alice 收到：开始处理：hi")
+        })
+        .await;
+        assert!(matches!(opening, ServerMsg::Sys { .. }));
         a.send(&ClientMsg::Prog {
             job_id: job_id.clone(),
             scope: Scope::Room,
@@ -4248,15 +4275,33 @@ mod tests {
         })
         .await;
         assert!(matches!(thinking, ServerMsg::Prog { text, .. } if text == "正在读文件中"));
-        a.send(&ClientMsg::Prog {
-            job_id: job_id.clone(),
-            scope: Scope::Room,
-            asker: "alice".into(),
-            to: None,
-            phase: Phase::Note,
-            text: "先看输入框".into(),
+        let mut acc = crate::copilot::Acc::default();
+        let mut events = Vec::new();
+        for line in [
+            r#"{"type":"assistant.message","data":{"content":"已定位输入框问题，保留现有协议"}}"#,
+            r#"{"type":"tool.execution_start","data":{"toolName":"edit"}}"#,
+        ] {
+            crate::copilot::feed(&mut acc, line, &mut events);
+        }
+        for event in events {
+            if let crate::copilot::Ev::Milestone(text) = event {
+                a.send(&ClientMsg::Prog {
+                    job_id: job_id.clone(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    to: None,
+                    phase: Phase::Note,
+                    text,
+                })
+                .await;
+            }
+        }
+        let milestone = until(&mut b, |m| {
+            matches!(m, ServerMsg::Sys { text, .. }
+            if text == "从 alice 收到：已定位输入框问题，保留现有协议")
         })
         .await;
+        assert!(matches!(milestone, ServerMsg::Sys { .. }));
         a.send(&ClientMsg::Prog {
             job_id: job_id.clone(),
             scope: Scope::Room,
@@ -4267,25 +4312,28 @@ mod tests {
         })
         .await;
         let stray = timeout(Duration::from_millis(200), b.recv()).await;
-        assert!(
-            stray.is_err(),
-            "mid-flight note/pulse must not fan out: {stray:?}"
-        );
+        assert!(stray.is_err(), "pulse must not fan out: {stray:?}");
+        let final_text = format!("改好了\n验证通过\n{}", "完整验收结果".repeat(100));
         a.send(&ClientMsg::Prog {
             job_id,
             scope: Scope::Room,
             asker: "alice".into(),
             to: None,
             phase: Phase::Done,
-            text: "改好了".into(),
+            text: final_text.clone(),
         })
         .await;
-        let done = until(
-            &mut b,
-            |m| matches!(m, ServerMsg::Prog { phase: Phase::Done, text, .. } if text == "改好了"),
-        )
+        let done = until(&mut b, |m| {
+            matches!(
+                m,
+                ServerMsg::Prog {
+                    phase: Phase::Done,
+                    ..
+                }
+            )
+        })
         .await;
-        assert!(matches!(done, ServerMsg::Prog { text, .. } if text == "改好了"));
+        assert!(matches!(done, ServerMsg::Prog { text, .. } if text == final_text));
         let mut c = Conn::join(hub.addr, "cara").await;
         let ok = until(&mut c, |m| matches!(m, ServerMsg::Ok { .. })).await;
         let ServerMsg::Ok { room, .. } = ok else {
@@ -4297,9 +4345,64 @@ mod tests {
             }
             Hist::Msg { text, .. } | Hist::Sys { text, .. } => text != "先看输入框",
         }));
-        assert!(room
-            .iter()
-            .any(|h| matches!(h, Hist::Prog { phase: Phase::Done, text, .. } if text == "改好了")));
+        assert!(room.iter().any(
+            |h| matches!(h, Hist::Prog { phase: Phase::Done, text, .. } if text == &final_text)
+        ));
+        for expected in [
+            "从 alice 收到：开始处理：hi",
+            "从 alice 收到：已定位输入框问题，保留现有协议",
+        ] {
+            assert!(room
+                .iter()
+                .any(|h| matches!(h, Hist::Sys { text, .. } if text == expected)));
+        }
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn private_milestone_never_becomes_a_room_notice() {
+        let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+            .await
+            .unwrap();
+        let mut a = Conn::join(hub.addr, "alice").await;
+        let mut b = Conn::join(hub.addr, "bob").await;
+        let mut c = Conn::join(hub.addr, "cara").await;
+        let _ = until(&mut c, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let _ = until(&mut c, |m| matches!(m, ServerMsg::Presence { .. })).await;
+        a.send(&ClientMsg::Dm {
+            to: "bob".into(),
+            text: "私密任务".into(),
+            ask: true,
+        })
+        .await;
+        let ServerMsg::Job { job_id, .. } =
+            until(&mut b, |m| matches!(m, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        for (phase, text) in [(Phase::Note, "私密进展"), (Phase::Done, "私密结果")] {
+            b.send(&ClientMsg::Prog {
+                job_id: job_id.clone(),
+                // 以 Job 上的频道为准，不能借进度更改频道。
+                scope: Scope::Room,
+                asker: "cara".into(),
+                to: None,
+                phase,
+                text: text.into(),
+            })
+            .await;
+        }
+        let _ = until(&mut a, |m| {
+            matches!(
+                m,
+                ServerMsg::Prog {
+                    phase: Phase::Done,
+                    ..
+                }
+            )
+        })
+        .await;
+        assert!(timeout(Duration::from_millis(200), c.recv()).await.is_err());
         hub.shutdown().await;
     }
 

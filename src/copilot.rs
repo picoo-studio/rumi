@@ -20,6 +20,8 @@ pub enum Ev {
     Status(String),
     Delta(String),
     Replace(String),
+    /// 已确认还会继续工作的公开说明；不是草稿、推理或工具日志。
+    Milestone(String),
     /// Hidden run log. Never a chat line, never sent to the room.
     Trace(String),
 }
@@ -30,6 +32,7 @@ pub struct Acc {
     answer: String,
     plain: String,
     status: String,
+    pending_note: Option<String>,
     err: Option<String>,
     /// 这一轮有工具被权限名单拒绝。有字时任务以这句中文失败。
     denied: Option<String>,
@@ -82,7 +85,8 @@ pub fn prompt_for(
     };
     let identity = identity
         + &crate::prompt::section_from(agent, "CONTEXT")?
-        + &crate::prompt::loop_contract(agent);
+        + &crate::prompt::loop_contract(agent)
+        + crate::prompt::PROGRESS_CONTRACT;
     let channel = if scope == Scope::Room {
         crate::prompt::CHAN_ROOM
     } else {
@@ -147,7 +151,7 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
         | "model.call_start"
         | "model.turn_started"
         | "model.model_call_started" => {
-            // 清掉草稿。中途那句不进房间，终稿才进。
+            // 清掉草稿；公开里程碑等后续工具事件确认。
             acc.streamed.clear();
             if !acc.answer.is_empty() {
                 out.push(Ev::Replace(String::new()));
@@ -179,6 +183,7 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             }
         }
         "tool.execution_start" => {
+            flush_note(acc, out);
             if !acc.answer.is_empty() || !acc.streamed.is_empty() {
                 out.push(Ev::Replace(String::new()));
             }
@@ -227,8 +232,12 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                     leave_send(acc, out);
                 }
                 let tools = has_tools(data);
+                if !c.trim().is_empty() {
+                    acc.pending_note = Some(c.to_string());
+                }
                 if tools {
-                    // 带工具的半截只留在终稿里，不另起一条。
+                    flush_note(acc, out);
+                    // 带工具的正文不作为终稿流式扇出。
                     if !c.is_empty() {
                         acc.answer = c.to_string();
                         out.push(Ev::Replace(String::new()));
@@ -262,6 +271,15 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             }
         }
         _ => {}
+    }
+}
+
+fn flush_note(acc: &mut Acc, out: &mut Vec<Ev>) {
+    if let Some(text) = acc.pending_note.take() {
+        let text = one_line(&crate::job_loop::public_text(&text));
+        if !text.is_empty() {
+            out.push(Ev::Milestone(text));
+        }
     }
 }
 
@@ -1603,6 +1621,10 @@ custom-context
             let prompt = prompt_for(body, Scope::Room, "ada", "ask", &[], tools, edit).unwrap();
             assert!(prompt.contains(marker), "{prompt}");
             assert!(prompt.contains("custom-context"), "{prompt}");
+            assert!(
+                prompt.contains(crate::prompt::PROGRESS_CONTRACT),
+                "{prompt}"
+            );
             assert!(!prompt.contains("你是 rumi"), "{prompt}");
         }
         let steer = steer_prompt(body, "ada", "ask", "progress", "log").unwrap();
@@ -1616,7 +1638,7 @@ custom-context
     fn tool_prompt_does_not_split_first_line() {
         let agent = crate::prompt::DEFAULT_AGENT;
         let room = prompt_for(agent, Scope::Room, "ada", "改输入框", &[], true, false).unwrap();
-        assert!(room.contains("不要先另发一句开场"), "{room}");
+        assert!(room.contains("开场确认由框架发送"), "{room}");
         assert!(!room.contains("第一句要短"), "{room}");
         assert!(!room.contains("然后再调工具"), "{room}");
         let edit = prompt_for(agent, Scope::Room, "ada", "改输入框", &[], true, true).unwrap();
@@ -1976,7 +1998,7 @@ custom-context
     }
 
     #[test]
-    fn summary_with_tools_stays_in_the_answer() {
+    fn summary_with_tools_is_a_milestone_not_a_draft() {
         let mut acc = Acc::default();
         let mut out = Vec::new();
         feed(
@@ -1991,7 +2013,21 @@ custom-context
             Ev::Status(s) | Ev::Delta(s) | Ev::Replace(s) | Ev::Trace(s) => {
                 !s.contains("先看输入框")
             }
+            Ev::Milestone(s) => s == "先看输入框",
         }));
+        assert_eq!(
+            out.iter().filter(|e| matches!(e, Ev::Milestone(_))).count(),
+            1
+        );
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_start","data":{"toolName":"view"}}"#,
+            &mut out,
+        );
+        assert_eq!(
+            out.iter().filter(|e| matches!(e, Ev::Milestone(_))).count(),
+            1
+        );
         assert!(acc.streamed.is_empty());
         assert_eq!(finish(&acc).unwrap(), "先看输入框\n然后改");
     }
@@ -2010,10 +2046,42 @@ custom-context
         assert!(out
             .iter()
             .all(|e| !matches!(e, Ev::Status(s) if s.contains("改好了"))));
+        assert!(!out.iter().any(|e| matches!(e, Ev::Milestone(_))));
     }
 
     #[test]
-    fn next_tool_does_not_echo_the_previous_line() {
+    fn milestones_require_public_speech_and_continued_work() {
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        for line in [
+            r#"{"type":"assistant.reasoning","data":{"content":"内部推理"}}"#,
+            r#"{"type":"tool.execution_start","data":{"toolName":"bash","arguments":{"command":"secret"}}}"#,
+            r#"{"type":"tool.execution_progress","data":{"progressMessage":"命令输出"}}"#,
+            r#"{"type":"tool.execution_complete","data":{}}"#,
+            r#"{"type":"assistant.message_delta","data":{"deltaContent":"尚未定稿"}}"#,
+        ] {
+            feed(&mut acc, line, &mut out);
+        }
+        assert!(!out.iter().any(|e| matches!(e, Ev::Milestone(_))));
+        for line in [
+            r#"{"type":"assistant.message","data":{"content":"已确认原因，沿用原协议\nRUMI_LOOP {\"decision\":\"continue\"}"}}"#,
+            r#"{"type":"assistant.message","data":{"content":"","toolRequests":[{"name":"edit"}]}}"#,
+            r#"{"type":"tool.execution_start","data":{"toolName":"edit"}}"#,
+        ] {
+            feed(&mut acc, line, &mut out);
+        }
+        let notes: Vec<_> = out
+            .iter()
+            .filter_map(|e| match e {
+                Ev::Milestone(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes, ["已确认原因，沿用原协议"]);
+    }
+
+    #[test]
+    fn next_tool_confirms_the_previous_message_as_a_milestone() {
         let mut acc = Acc::default();
         let mut out = Vec::new();
         feed(
@@ -2032,6 +2100,9 @@ custom-context
         assert!(out
             .iter()
             .all(|e| !matches!(e, Ev::Status(s) if s.contains("查完了"))));
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Ev::Milestone(s) if s == "查完了")));
         assert_eq!(finish(&acc).unwrap(), "查完了");
     }
 
@@ -2052,7 +2123,7 @@ custom-context
         );
         assert!(out.iter().all(|e| match e {
             Ev::Delta(s) | Ev::Replace(s) | Ev::Trace(s) => !s.contains("输入框还是单行"),
-            Ev::Status(_) => true,
+            Ev::Status(_) | Ev::Milestone(_) => true,
         }));
         assert_eq!(finish(&acc).unwrap(), "改好了");
     }

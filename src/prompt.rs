@@ -76,6 +76,9 @@ pub(crate) fn read_agent() -> Result<String, String> {
 
 pub(crate) const CHAN_ROOM: &str = "频道: 房间\n";
 
+pub(crate) const PROGRESS_CONTRACT: &str = "\
+开场确认由框架发送，不要重复开场。长任务在得到有意义的阶段结果、作出关键决策或遇到卡点时，用简体中文给房间一句短说明，再继续工作。不要逐步念工具或命令，不要定时报数，不要输出推理或密钥；短任务只给最终结果。结束时给出完整、可供人接手的结果，包含实际改动、验证结果和未完成或需要人的事项，不能只说已完成。\n";
+
 /// 旧的 `agents/rumi.md` 没有 `LOOP` 时用这一段。和仓库里的默认描述是同一份契约。
 pub(crate) const LOOP_FALLBACK: &str = "\
 先计划，再做，再按成功标准验收。最后一行必须是闭环决定，且这一行以 RUMI_LOOP 开头：\n\
