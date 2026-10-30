@@ -49,6 +49,12 @@ pub(super) struct NameMark {
     pub name: String,
 }
 
+pub(super) struct ActiveMark {
+    pub line: usize,
+    pub name: String,
+    pub text: String,
+}
+
 struct NameChip {
     name: String,
     at: usize,
@@ -66,12 +72,14 @@ pub(super) fn lines(
     Vec<AskMark>,
     Vec<ReplyMark>,
     Vec<NameMark>,
+    Vec<ActiveMark>,
 ) {
     let cols = width as usize;
     let mut lines = Vec::new();
     let mut marks = Vec::new();
     let mut replies = Vec::new();
     let mut names = Vec::new();
+    let mut active = Vec::new();
     let shown: Vec<&Bubble> = ui.bubbles.iter().filter(|b| visible(b, ui)).collect();
     let mut i = 0;
     let mut prev_record = false;
@@ -99,17 +107,37 @@ pub(super) fn lines(
         if !lines.is_empty() {
             lines.push(Line::from(""));
         }
+        let head_line = lines.len();
+        let group = &shown[i..j];
         push_bubble(
             &mut lines,
             &mut marks,
             &mut replies,
             &mut names,
             ui,
-            &shown[i..j],
+            group,
             cols,
             cap,
             mine,
         );
+        if let Some(b) = group
+            .iter()
+            .rev()
+            .find(|b| matches!(b.phase, Phase::Thinking | Phase::Streaming))
+        {
+            let parked = group
+                .iter()
+                .any(|b| speech_settled(b.phase) && !b.text.trim().is_empty());
+            active.push(ActiveMark {
+                line: if parked && !mine {
+                    lines.len().saturating_sub(1)
+                } else {
+                    head_line
+                },
+                name: b.from.clone(),
+                text: format!("{}  {}", b.from, working_line(ui, &b.status)),
+            });
+        }
         i = j;
     }
     if lines.is_empty() {
@@ -122,7 +150,7 @@ pub(super) fn lines(
             Style::default().fg(ui.palette.dim),
         )));
     }
-    (lines, marks, replies, names)
+    (lines, marks, replies, names, active)
 }
 
 fn same_turn(a: &Bubble, b: &Bubble) -> bool {
@@ -983,7 +1011,7 @@ mod tests {
         let mut live = ui.bubbles[1].clone();
         live.status = format!("当前：{}\n接下来：不展开", "核对响应".repeat(30));
         ui.bubbles = vec![live];
-        let (rows, _, _, _) = super::lines(&ui, 48);
+        let (rows, _, _, _, _) = super::lines(&ui, 48);
         assert_eq!(rows.len(), 1);
         let text: String = rows[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("bob · copilot"), "{text}");
@@ -1186,7 +1214,7 @@ mod tests {
                     apply_server(&mut ui, ServerMsg::Sys { text, ts });
                 }
             }
-            let (lines, asks, replies, names) = super::lines(&ui, 72);
+            let (lines, asks, replies, names, _) = super::lines(&ui, 72);
             assert_eq!(lines.len(), 4);
             assert!(asks.is_empty());
             assert!(replies.is_empty());

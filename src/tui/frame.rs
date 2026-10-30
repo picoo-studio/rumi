@@ -1,12 +1,13 @@
 //! 拼装。上对话，下底栏。改比例才动这里。
 
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
+use super::paint::fit;
 use super::{composer, status, suggest, sync_comp, transcript, UiState};
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
@@ -18,18 +19,57 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(foot_h)])
         .split(area);
-    ui.view_h = chunks[0].height;
-    let (lines, marks, replies, names) = transcript::lines(ui, chunks[0].width);
-    ui.transcript_origin = (chunks[0].x, chunks[0].y);
-    ui.transcript_size = (chunks[0].width, chunks[0].height);
-    let height = chunks[0].height as usize;
-    let max_off = lines.len().saturating_sub(height);
+    let (lines, marks, replies, names, active) = transcript::lines(ui, chunks[0].width);
     if ui.follow {
         ui.scroll = 0;
     }
-
-    ui.scroll = ui.scroll.min(max_off);
-    let start = lines.len().saturating_sub(height + ui.scroll);
+    let mut height = chunks[0].height as usize;
+    let mut pinned;
+    let mut start;
+    let mut hidden_count;
+    loop {
+        let scroll = ui.scroll.min(lines.len().saturating_sub(height));
+        start = lines.len().saturating_sub(height + scroll);
+        let mut hidden = Vec::new();
+        for mark in active.iter().rev() {
+            if (mark.line < start || mark.line >= start + height)
+                && !hidden
+                    .iter()
+                    .any(|m: &&transcript::ActiveMark| m.name == mark.name)
+            {
+                hidden.push(mark);
+            }
+        }
+        hidden.reverse();
+        hidden_count = hidden.len();
+        pinned = active_lines(ui, &hidden, chunks[0].width);
+        pinned.truncate(chunks[0].height.saturating_sub(1) as usize);
+        let next_height = chunks[0].height as usize - pinned.len();
+        if next_height == height {
+            ui.scroll = scroll;
+            break;
+        }
+        height = next_height;
+    }
+    if pinned.is_empty() {
+        ui.active_expanded = false;
+    }
+    let transcript_area = Rect {
+        height: height as u16,
+        ..chunks[0]
+    };
+    let pinned_area = Rect {
+        y: chunks[0].y + height as u16,
+        height: pinned.len() as u16,
+        ..chunks[0]
+    };
+    ui.active_toggle = (!pinned.is_empty() && hidden_count > 1).then_some(Rect {
+        height: 1,
+        ..pinned_area
+    });
+    ui.view_h = transcript_area.height;
+    ui.transcript_origin = (transcript_area.x, transcript_area.y);
+    ui.transcript_size = (transcript_area.width, transcript_area.height);
     ui.ask_marks = marks
         .into_iter()
         .filter_map(|m| {
@@ -87,8 +127,54 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .enumerate()
         .map(|(line, line_content)| highlight_selection(ui, line, line_content))
         .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(window), chunks[0]);
+    frame.render_widget(Paragraph::new(window), transcript_area);
+    frame.render_widget(Paragraph::new(pinned), pinned_area);
     frame.render_widget(Paragraph::new(foot), chunks[1]);
+}
+
+fn active_lines(
+    ui: &UiState,
+    hidden: &[&transcript::ActiveMark],
+    width: u16,
+) -> Vec<Line<'static>> {
+    let style = Style::default().fg(ui.palette.mist);
+    let row = |text: &str| Line::from(Span::styled(fit(text, width as usize), style));
+    match hidden {
+        [] => Vec::new(),
+        [mark] => vec![row(&mark.text)],
+        _ => {
+            let mut rows = vec![row(&format!(
+                "{} {} 人处理中 · {}",
+                if ui.active_expanded { "▼" } else { "▶" },
+                hidden.len(),
+                if ui.active_expanded {
+                    "收起".to_string()
+                } else {
+                    hidden
+                        .iter()
+                        .map(|m| m.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、")
+                }
+            ))];
+            if ui.active_expanded {
+                rows.extend(hidden.iter().map(|m| row(&m.text)));
+            }
+            rows
+        }
+    }
+}
+
+pub(super) fn click_active(ui: &mut UiState, x: u16, y: u16) -> bool {
+    if ui
+        .active_toggle
+        .is_some_and(|area| area.contains((x, y).into()))
+    {
+        ui.active_expanded = !ui.active_expanded;
+        true
+    } else {
+        false
+    }
 }
 
 pub(super) fn in_transcript(ui: &UiState, x: u16, y: u16) -> bool {
@@ -210,6 +296,7 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
 
 #[cfg(test)]
 mod tests {
+    use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use unicode_width::UnicodeWidthStr;
@@ -217,9 +304,121 @@ mod tests {
     use super::super::paint::PROMPT;
     use super::super::tests::{cell_x, cell_y, frame_text, sample};
     use super::super::transcript::SPIN;
-    use super::super::{Bubble, Kind};
+    use super::super::{handle_key, Bubble, InputHist, Kind, View};
     use super::draw;
     use crate::protocol::{hhmm, Phase, Scope};
+
+    fn add_history(ui: &mut super::UiState) {
+        let mut bubble = ui.bubbles[0].clone();
+        bubble.text = "历史消息\n".repeat(30);
+        ui.bubbles.push(bubble);
+    }
+
+    #[test]
+    fn offscreen_activity_pins_above_input_and_clears_when_done() {
+        let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
+        let mut ui = sample();
+        add_history(&mut ui);
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        assert!(text.contains("正在思考中"), "{text}");
+        let y = cell_y(&term, "bob").unwrap();
+        assert_eq!(y, ui.transcript_origin.1 + ui.transcript_size.1, "{text}");
+        assert!(y < cell_y(&term, "❯").unwrap(), "{text}");
+        assert!(ui.active_toggle.is_none());
+
+        ui.bubbles[1].phase = Phase::Done;
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        assert!(!frame_text(&term).contains("正在思考中"));
+    }
+
+    #[test]
+    fn multiple_offscreen_people_expand_and_collapse_on_click() {
+        let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
+        let mut ui = sample();
+        let mut other = ui.bubbles[1].clone();
+        other.from = "carol".into();
+        other.job_id = Some("other".into());
+        other.phase = Phase::Streaming;
+        other.status = "正在验证".into();
+        ui.bubbles.push(other);
+        add_history(&mut ui);
+        let mut hist = InputHist {
+            items: Vec::new(),
+            pos: None,
+        };
+        for expanded in [true, false] {
+            term.clear().unwrap();
+            term.draw(|f| draw(f, &mut ui)).unwrap();
+            let toggle = ui.active_toggle.unwrap();
+            assert!(!super::in_transcript(&ui, toggle.x, toggle.y));
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                handle_key(
+                    &mut ui,
+                    Event::Mouse(MouseEvent {
+                        kind,
+                        column: toggle.x,
+                        row: toggle.y,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    &mut hist,
+                    None,
+                    &mut None,
+                );
+            }
+            assert_eq!(ui.active_expanded, expanded);
+            term.clear().unwrap();
+            term.draw(|f| draw(f, &mut ui)).unwrap();
+            let text = frame_text(&term);
+            assert!(text.contains("2 人处理中"), "{text}");
+            assert_eq!(text.contains("正在验证"), expanded, "{text}");
+            assert_eq!(text.contains("正在思考中"), expanded, "{text}");
+            assert!(ui.input.is_empty());
+        }
+    }
+
+    #[test]
+    fn scrolling_back_pins_activity_below_view_and_respects_current_column() {
+        let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
+        let mut ui = sample();
+        let active = ui.bubbles.pop().unwrap();
+        add_history(&mut ui);
+        ui.bubbles.push(active);
+        ui.follow = false;
+        ui.scroll = 20;
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        assert_eq!(
+            cell_y(&term, "bob"),
+            Some(ui.transcript_origin.1 + ui.transcript_size.1)
+        );
+        ui.follow = true;
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        assert!(cell_y(&term, "bob").unwrap() < ui.transcript_size.1);
+        ui.view = View::Dm("bob".into());
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        assert!(!frame_text(&term).contains("正在思考中"));
+    }
+
+    #[test]
+    fn pinned_activity_deduplicates_people_and_handles_small_windows() {
+        let mut term = Terminal::new(TestBackend::new(20, 8)).unwrap();
+        let mut ui = sample();
+        let mut other = ui.bubbles[1].clone();
+        other.job_id = Some("second".into());
+        ui.bubbles.push(other);
+        add_history(&mut ui);
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        assert!(frame_text(&term).contains("正在思考中"));
+        assert!(ui.active_toggle.is_none());
+        for height in 0..8 {
+            term.resize(ratatui::layout::Rect::new(0, 0, 8, height))
+                .unwrap();
+            term.draw(|f| draw(f, &mut ui)).unwrap();
+        }
+    }
 
     #[test]
     fn room_frame_shows_thinking() {

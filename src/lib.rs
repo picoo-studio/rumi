@@ -1,6 +1,7 @@
 mod archive;
 mod backends;
 mod cli;
+mod compact;
 mod copilot;
 mod device;
 mod http;

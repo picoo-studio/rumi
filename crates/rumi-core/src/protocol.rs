@@ -220,6 +220,17 @@ pub enum ClientMsg {
         #[serde(default)]
         to: Option<String>,
     },
+    /// Compress only the model context of the current column.
+    Compact {
+        #[serde(default)]
+        to: Option<String>,
+    },
+    CompactResult {
+        id: String,
+        summary: String,
+        #[serde(default)]
+        error: String,
+    },
 }
 
 /// One named copilot in the room. `state` is `mounted`, `online`, or `ready`.
@@ -305,6 +316,9 @@ pub enum ServerMsg {
         /// This job speaks as rumi, not as the workspace owner.
         #[serde(default)]
         rumi: bool,
+        /// A task result for rumi to review, not a new human follow-up.
+        #[serde(default, skip_serializing_if = "is_false")]
+        review: bool,
         /// Voice to answer as. Empty means the receiving client.
         #[serde(default)]
         voice: String,
@@ -330,6 +344,14 @@ pub enum ServerMsg {
         scope: Scope,
         a: String,
         b: String,
+    },
+    /// Private request to the initiating desktop, never a room message.
+    Compact {
+        id: String,
+        prompt: String,
+    },
+    Compacted {
+        chars: usize,
     },
 }
 

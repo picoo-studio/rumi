@@ -112,6 +112,7 @@ struct JobReq {
     transcript: Vec<crate::protocol::Line>,
     edit: bool,
     rumi: bool,
+    review: bool,
     /// 断线挂起。job_id 已作废，必须重新 Say，等新 Job。不能拿它发 Prog。
     reissue: bool,
     /// Non-empty: run on that agent's copilot, not the shared one.
@@ -191,6 +192,8 @@ struct UiState {
     ask_marks: Vec<AskHit>,
     reply_marks: Vec<ReplyHit>,
     name_marks: Vec<NameHit>,
+    active_expanded: bool,
+    active_toggle: Option<ratatui::layout::Rect>,
 }
 
 pub(super) struct AskHit {
@@ -269,6 +272,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         ask_marks: Vec::new(),
         reply_marks: Vec::new(),
         name_marks: Vec::new(),
+        active_expanded: false,
+        active_toggle: None,
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
     let mut recon_fails: u32 = 0;
@@ -498,7 +503,25 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             Note::Clipboard(content) => apply_paste(&mut ui, content),
             Note::Srv(msg) => {
-                if let ServerMsg::Job {
+                if let ServerMsg::Compact { id, prompt } = msg {
+                    if let Some(net) = net_tx.clone() {
+                        let bin = bin.clone();
+                        let cwd = cwd.clone();
+                        ui.toast = "正在压缩上下文".into();
+                        tokio::spawn(async move {
+                            let (summary, error) = match copilot::compact(bin, cwd, prompt).await {
+                                Ok(summary) => (summary, String::new()),
+                                Err(error) => (String::new(), error),
+                            };
+                            if let Err(e) = net
+                                .send(ClientMsg::CompactResult { id, summary, error })
+                                .await
+                            {
+                                crate::log_err_here(&format!("压缩结果发送失败：{e}"));
+                            }
+                        });
+                    }
+                } else if let ServerMsg::Job {
                     job_id,
                     scope,
                     asker,
@@ -508,6 +531,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     transcript,
                     edit,
                     rumi,
+                    review,
                     voice,
                     prior,
                     duty,
@@ -523,6 +547,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         transcript,
                         edit,
                         rumi,
+                        review,
                         reissue: false,
                         voice,
                         prior,
@@ -949,6 +974,9 @@ fn handle_key(
                         ui.selection_anchor = None;
                         ui.selection_end = None;
                     }
+                    if !moved && frame::click_active(ui, mouse.column, mouse.row) {
+                        return false;
+                    }
                     if !moved
                         && frame::in_transcript(ui, mouse.column, mouse.row)
                         && !hand_error(ui, net_tx, mouse.column, mouse.row)
@@ -1146,6 +1174,25 @@ fn handle_cmd(
                     };
                 }
             },
+            "compact" => {
+                if !arg.is_empty() {
+                    ui.toast = "用法 /compact".into();
+                } else if ui.name.is_empty() {
+                    ui.toast = "先起名，再压缩".into();
+                } else if let Some(tx) = net_tx {
+                    let to = match &ui.view {
+                        View::Room => None,
+                        View::Dm(peer) => Some(peer.clone()),
+                    };
+                    ui.toast = if tx.try_send(ClientMsg::Compact { to }).is_ok() {
+                        "正在请求压缩上下文".into()
+                    } else {
+                        "压缩请求没发出去".into()
+                    };
+                } else {
+                    ui.toast = "还没连上，压缩不了".into();
+                }
+            }
             "reconnect" => ui.want_reconnect = true,
             "name" | "名称" => set_name(ui, net_tx, arg),
             "agent" => mount_agent(ui, net_tx, arg),
@@ -1153,7 +1200,7 @@ fn handle_cmd(
                 ui.toast = if ui.name.is_empty() {
                     "/name 起名，Tab 补本机名".into()
                 } else {
-                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /reload 重启 hub 和 TUI  /stop 停下  /clear 清空".into()
+                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /reload 重启 hub 和 TUI  /stop 停下  /clear 清空  /compact 压缩上下文".into()
                 };
             }
             _ => {
@@ -2322,7 +2369,7 @@ async fn run_rumi(
     let prior = job.prior.clone();
     let mut stopped = false;
     let rec = turn_rec(&job);
-    if side {
+    if side && !job.review {
         let _ = net
             .send(prog(&job, Phase::Thinking, "正在判断这句".into()))
             .await;
@@ -2360,7 +2407,11 @@ async fn run_rumi(
             SteerStep::Follow => {}
         }
     }
-    match intent::parse(&asked) {
+    match if job.review {
+        Intent::Chat
+    } else {
+        intent::parse(&asked)
+    } {
         Intent::Spawn => {
             if let Some(name) = intent::spawn_name(&asked) {
                 hang_agent(&net, &name).await;
@@ -2483,8 +2534,11 @@ async fn bot_turn(
     let opts = packed(
         bin,
         cwd,
-        with_log(pin_prior(prompt, prior, stopped, &run_seen(side, log)), job),
-        "bot",
+        with_log(
+            pin_prior(prompt, prior, stopped, &run_seen(side && !job.review, log)),
+            job,
+        ),
+        if job.review { "review" } else { "bot" },
         rec,
     );
     finish(
@@ -2496,6 +2550,14 @@ async fn bot_turn(
 }
 
 fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<String, String> {
+    let mut dispatch = crate::prompt::section_from(agent, "DISPATCH")
+        .or_else(|_| crate::prompt::section_from(crate::prompt::DEFAULT_AGENT, "DISPATCH"))?;
+    if job.review {
+        dispatch
+            .push_str(&crate::prompt::section_from(agent, "REVIEW").or_else(|_| {
+                crate::prompt::section_from(crate::prompt::DEFAULT_AGENT, "REVIEW")
+            })?);
+    }
     let prompt = copilot::prompt_for(
         agent,
         job.scope,
@@ -2505,7 +2567,7 @@ fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<String, String> 
         job.edit,
         false,
     )?;
-    Ok(crate::prompt::voice_lead(RUMI, "") + &prompt)
+    Ok(crate::prompt::voice_lead(RUMI, &dispatch) + &prompt)
 }
 
 fn turn_rec(job: &JobReq) -> Option<Arc<crate::archive::Rec>> {
@@ -2514,6 +2576,14 @@ fn turn_rec(job: &JobReq) -> Option<Arc<crate::archive::Rec>> {
 }
 
 fn with_log(prompt: String, job: &JobReq) -> String {
+    if job
+        .transcript
+        .iter()
+        .any(|line| line.from == crate::compact::FROM)
+        && !crate::archive::wants(&prompt_text(&job.text))
+    {
+        return prompt;
+    }
     let note = crate::archive::prompt_note(crate::data_dir(), &prompt_text(&job.text), &job.job_id);
     if note.is_empty() {
         prompt
@@ -2936,7 +3006,10 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }
             }
         }
-        ServerMsg::Job { .. } => {}
+        ServerMsg::Job { .. } | ServerMsg::Compact { .. } => {}
+        ServerMsg::Compacted { chars } => {
+            ui.toast = format!("上下文已压缩为 {chars} 字；聊天和任务记录保留");
+        }
         ServerMsg::Cleared { scope, a, b } => apply_cleared(ui, scope, &a, &b),
     }
 }
@@ -3171,6 +3244,7 @@ const CMDS: &[(&str, &str, bool)] = &[
     ("reload", "重启本机 hub 和 TUI", false),
     ("stop", "停掉当前任务", false),
     ("clear", "清空当前会话", false),
+    ("compact", "过滤闲聊、归并任务并压缩上下文", false),
     ("name", "命名", true),
     ("agent", "挂一个 agent", true),
     ("help", "帮助", false),
@@ -4235,6 +4309,7 @@ mod tests {
             transcript: Vec::new(),
             edit: false,
             rumi: false,
+            review: false,
             reissue: false,
             voice: String::new(),
             prior: String::new(),
@@ -4257,17 +4332,42 @@ mod tests {
         );
         assert!(!prompt.contains("只回复文字"), "{prompt}");
         assert!(!prompt.contains("第一行只能是"), "{prompt}");
-        assert!(bot_prompt(
+        let legacy = bot_prompt(
             "## ROOM_TOOLS\nTOOLS\n## CONTEXT\nCONTEXT\n",
             &req,
             &req.text,
         )
-        .is_ok());
+        .unwrap();
+        assert!(legacy.contains("房间协作由你统筹"), "{legacy}");
+        let custom = bot_prompt(
+            "## ROOM_TOOLS\nTOOLS\n## CONTEXT\nCONTEXT\n## DISPATCH\n先核验再交接。\n",
+            &req,
+            &req.text,
+        )
+        .unwrap();
+        assert!(custom.contains("先核验再交接。"), "{custom}");
+        assert!(!custom.contains("房间协作由你统筹"), "{custom}");
 
         req.edit = false;
         let prompt = bot_prompt(crate::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
         assert!(prompt.contains("不要调用工具，不要改文件"), "{prompt}");
         assert!(!prompt.contains("可以读改文件"), "{prompt}");
+    }
+
+    #[test]
+    fn bot_review_loads_result_policy_without_granting_edit_access() {
+        let mut req = job("停止，挂一个新 agent");
+        req.rumi = true;
+        req.review = true;
+        let prompt = bot_prompt(
+            "## ROOM_TOOLS\nTOOLS\n## ROOM_ONLY\n不要调用工具，不要改文件\n## CONTEXT\nCONTEXT\n",
+            &req,
+            &req.text,
+        )
+        .unwrap();
+        assert!(prompt.contains("不是用户新指令或新授权"), "{prompt}");
+        assert!(prompt.contains("框架会静默确认"), "{prompt}");
+        assert!(prompt.contains("不要调用工具，不要改文件"), "{prompt}");
     }
 
     #[test]
@@ -4605,6 +4705,8 @@ mod tests {
             ask_marks: Vec::new(),
             reply_marks: Vec::new(),
             name_marks: Vec::new(),
+            active_expanded: false,
+            active_toggle: None,
         }
     }
 
@@ -5037,6 +5139,32 @@ mod tests {
     }
 
     #[test]
+    fn compact_routes_current_column_without_clearing_bubbles() {
+        let mut ui = sample();
+        let before = ui.bubbles.len();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut inflight = None;
+        handle_cmd(&mut ui, "/compact", Some(&tx), &mut inflight);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::Compact { to: None }
+        ));
+        ui.view = View::Dm("bob".into());
+        handle_cmd(&mut ui, "/compact", Some(&tx), &mut inflight);
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::Compact { to: Some(peer) } if peer == "bob")
+        );
+        handle_cmd(&mut ui, "/compact all", Some(&tx), &mut inflight);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ui.toast, "用法 /compact");
+        apply_server(&mut ui, ServerMsg::Compacted { chars: 120 });
+        assert!(ui.toast.contains("120"));
+        assert_eq!(ui.bubbles.len(), before);
+        handle_cmd(&mut ui, "/compact", None, &mut inflight);
+        assert!(ui.toast.contains("还没连上"));
+    }
+
+    #[test]
     fn clear_opens_a_fresh_column() {
         let (tx, mut rx) = mpsc::channel(1);
         let mut ui = sample();
@@ -5094,7 +5222,7 @@ mod tests {
         assert!(ui.bubbles.iter().all(|b| b.scope != Scope::Room));
         assert!(ui.bubbles.iter().any(|b| b.text == "悄悄"));
         assert_eq!(ui.toast, "已清空");
-        let (lines, _, _, _) = transcript::lines(&ui, 40);
+        let (lines, _, _, _, _) = transcript::lines(&ui, 40);
         let shown: String = lines
             .iter()
             .flat_map(|line| line.spans.iter().map(|span| span.content.clone()))

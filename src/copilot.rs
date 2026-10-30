@@ -43,6 +43,7 @@ pub struct Acc {
     saw_tools: bool,
     changes: Vec<String>,
     checks: Vec<String>,
+    report_root: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -220,10 +221,15 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
         "tool.execution_complete" => {
             if let Some(run) = acc.tools.remove(&str_field(data, "toolCallId")) {
                 let success = data.and_then(|d| d.get("success")).and_then(Value::as_bool);
-                let state = match success {
-                    Some(true) => "完成",
-                    Some(false) => "失败",
-                    None => "结束（结果未报告）",
+                let exit = data
+                    .and_then(|d| d.get("shellExecution"))
+                    .and_then(|s| s.get("exitCode"))
+                    .and_then(Value::as_i64);
+                let state = match (success, exit) {
+                    (_, Some(code)) if code != 0 => "失败",
+                    (Some(true), _) => "完成",
+                    (Some(false), _) => "失败",
+                    (None, _) => "结束（结果未报告）",
                 };
                 out.push(Ev::Activity(format!("{}{state}", run.label)));
                 if acc.tools.is_empty() {
@@ -235,17 +241,26 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                     push_status(acc, out, format!("{}{state}{suffix}", run.label));
                 }
                 if success == Some(true) {
-                    if let Some(path) = run.path {
+                    let mut paths: Vec<_> = run.path.into_iter().collect();
+                    if let Some(edits) = data
+                        .and_then(|d| d.get("fileEdits"))
+                        .and_then(Value::as_array)
+                    {
+                        paths.extend(
+                            edits
+                                .iter()
+                                .filter_map(|edit| edit.get("path").and_then(Value::as_str))
+                                .filter_map(|path| report_path(acc.report_root.as_deref(), path))
+                                .take(6),
+                        );
+                    }
+                    for path in paths {
                         if !acc.changes.contains(&path) && acc.changes.len() < 6 {
                             acc.changes.push(path);
                         }
                     }
                 }
                 if let Some(check) = run.check {
-                    let exit = data
-                        .and_then(|d| d.get("shellExecution"))
-                        .and_then(|s| s.get("exitCode"))
-                        .and_then(Value::as_i64);
                     let result = match (success, exit) {
                         (Some(true), Some(0)) => "退出 0",
                         (Some(false), _) => "失败",
@@ -355,16 +370,7 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
     let name = name.rsplit(['/', '.']).next().unwrap_or(&name);
     let command = arg_str(data, "command").unwrap_or_default();
     let check = if matches!(name, "bash" | "shell" | "powershell") {
-        if ["cargo check", "cargo test"]
-            .iter()
-            .any(|c| command.trim() == *c || command.trim().starts_with(&format!("{c} ")))
-        {
-            Some("Cargo 检查/测试命令")
-        } else if command.trim().starts_with("node --check ") {
-            Some("Node 语法检查命令")
-        } else {
-            None
-        }
+        check_command(&command)
     } else {
         None
     };
@@ -409,6 +415,44 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
         keyword,
         path,
         check,
+    }
+}
+
+fn check_command(command: &str) -> Option<&'static str> {
+    let mut command = command.trim();
+    if let Some((directory, rest)) = command.strip_prefix("cd ").and_then(|s| s.split_once("&&")) {
+        let directory = directory.trim();
+        if !directory.is_empty()
+            && directory
+                .chars()
+                .all(|c| c.is_alphanumeric() || "/._-~".contains(c))
+        {
+            command = rest.trim_start();
+        }
+    }
+    let starts = |prefix: &str| {
+        command == prefix
+            || command
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with("&&"))
+    };
+    if ["cargo check", "cargo test"].iter().any(|c| starts(c)) {
+        Some("Cargo 检查/测试命令")
+    } else if starts("node --check") {
+        Some("Node 语法检查命令")
+    } else if [
+        "npm test",
+        "npm run test",
+        "npm run typecheck",
+        "npm run lint",
+        "npm run check",
+    ]
+    .iter()
+    .any(|c| starts(c))
+    {
+        Some("npm 检查/测试命令")
+    } else {
+        None
     }
 }
 
@@ -473,15 +517,33 @@ fn safe_report_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 96
         && !Path::new(path).is_absolute()
-        && !path.split('/').any(|p| p == ".." || p.starts_with('.'))
+        && !path
+            .split('/')
+            .any(|p| p == ".." || (p.starts_with('.') && p != ".github"))
         && path
             .chars()
             .all(|c| c.is_alphanumeric() || "/._-".contains(c))
         && !secretish(path)
 }
 
-fn with_changes(acc: &Acc, text: String) -> String {
-    if !acc.saw_tools {
+fn report_path(root: Option<&Path>, path: &str) -> Option<String> {
+    let path = Path::new(path);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(root?).ok()?
+    } else {
+        path
+    };
+    let relative = relative.to_str()?;
+    safe_report_path(relative).then(|| relative.to_string())
+}
+
+fn with_changes(acc: &Acc, text: String, review: bool) -> String {
+    if !acc.saw_tools
+        || (review
+            && crate::job_loop::public_text(&text).trim().is_empty()
+            && acc.changes.is_empty()
+            && acc.checks.is_empty())
+    {
         return text;
     }
     let paths = if acc.changes.is_empty() {
@@ -803,6 +865,31 @@ pub async fn run_side(
     let engine = engine_for_key(&side_key(&opts.bin), &opts.bin, true, None).await?;
     let _slot = engine.ask.lock().await;
     engine.turn(&opts, &tx, &mut cancel).await
+}
+
+pub(crate) async fn compact(bin: PathBuf, cwd: PathBuf, prompt: String) -> Result<String, String> {
+    let opts = Opts {
+        bin,
+        cwd,
+        prompt,
+        images: Vec::new(),
+        prompt_log: None,
+        kind: "compact",
+        rec: None,
+    };
+    let (tx, mut rx) = mpsc::channel(32);
+    let (_cancel, mut cancelled) = watch::channel(false);
+    let run = async {
+        let key = format!("compact\0{}", opts.bin.display());
+        let engine = engine_for_key(&key, &opts.bin, false, None).await?;
+        let _slot = engine.ask.lock().await;
+        engine.turn(&opts, &tx, &mut cancelled).await
+    };
+    let drain = async { while rx.recv().await.is_some() {} };
+    tokio::select! {
+        result = run => result,
+        _ = drain => Err("压缩事件流中断".into()),
+    }
 }
 
 fn side_key(bin: &Path) -> String {
@@ -1209,7 +1296,10 @@ impl Engine {
             sid: sid.clone(),
         };
         self.rpc
-            .call("session.create", create_params(&sid, &opts.cwd, true))
+            .call(
+                "session.create",
+                create_params(&sid, &opts.cwd, opts.kind != "compact"),
+            )
             .await
             .map_err(|e| self.annotate(e))?;
         if *cancel.borrow() {
@@ -1233,6 +1323,7 @@ impl Engine {
         }
         let mut acc = Acc {
             status: "正在发送中".into(),
+            report_root: Some(opts.cwd.clone()),
             ..Acc::default()
         };
         let result = loop {
@@ -1277,13 +1368,15 @@ impl Engine {
                 }
             }
         };
-        let result = result.map(|s| with_changes(&acc, s)).map_err(|s| {
-            if s == STOPPED {
-                s
-            } else {
-                with_changes(&acc, s)
-            }
-        });
+        let result = result
+            .map(|s| with_changes(&acc, s, opts.kind == "review"))
+            .map_err(|s| {
+                if s == STOPPED {
+                    s
+                } else {
+                    with_changes(&acc, s, false)
+                }
+            });
         if let Some(rec) = &opts.rec {
             match &result {
                 Ok(s) => rec.section("result", s),
@@ -1351,8 +1444,9 @@ fn with_local_tools(sid: &str, cwd: &Path, allow_tools: bool, tools: Value) -> V
         "infiniteSessions": {"enabled": false},
     });
     // 只广告当前策略放行的本地工具。批准开关仍是 requestPermission。
-    let _ = allow_tools;
-    if tools.as_array().is_some_and(|items| !items.is_empty()) {
+    if !allow_tools {
+        params["availableTools"] = json!([]);
+    } else if tools.as_array().is_some_and(|items| !items.is_empty()) {
         params["tools"] = tools;
     }
     params
@@ -2338,15 +2432,20 @@ custom-context
 
     #[tokio::test]
     async fn mock_bin_returns_pong() {
-        mock_turn(false).await;
+        mock_turn(false, false).await;
     }
 
     #[tokio::test]
     async fn mock_bin_receives_image_blob_attachments() {
-        mock_turn(true).await;
+        mock_turn(true, false).await;
     }
 
-    async fn mock_turn(with_images: bool) {
+    #[tokio::test]
+    async fn compact_model_turn_disables_tools_and_keeps_unbounded_plain_text() {
+        mock_turn(false, true).await;
+    }
+
+    async fn mock_turn(with_images: bool, compact_mode: bool) {
         let path = std::env::temp_dir().join(format!("rumi-mock-{}.js", session_id()));
         let _stop = Stop(path.clone());
         std::fs::write(
@@ -2355,6 +2454,7 @@ custom-context
 const fs = require("fs");
 let buf = Buffer.alloc(0);
 let sid = null;
+let readOnly = false;
 function emit(obj) {
   const body = Buffer.from(JSON.stringify(obj));
   fs.writeSync(1, `Content-Length: ${body.length}\r\n\r\n`);
@@ -2393,8 +2493,21 @@ function onMsg(msg) {
     emit({jsonrpc:"2.0", id, result:{message:"pong: rumi", protocolVersion:3}});
   } else if (method === "session.create") {
     sid = msg.params.sessionId;
+    readOnly = Array.isArray(msg.params.availableTools) &&
+      msg.params.availableTools.length === 0 && msg.params.tools === undefined;
     emit({jsonrpc:"2.0", id, result:{sessionId:sid}});
   } else if (method === "session.send") {
+    if (msg.params.prompt.startsWith("你是上下文压缩器")) {
+      if (!readOnly) {
+        emit({jsonrpc:"2.0", id, error:{code:-1, message:"compact tools were not disabled"}});
+        return;
+      }
+      const ev = (type, data) => emit({jsonrpc:"2.0", method:"session.event", params:{sessionId:sid, event:{type, data}}});
+      emit({jsonrpc:"2.0", id, result:{messageId:"compact"}});
+      ev("assistant.message", {content:"已验证；".repeat(700) + "登录修复：待复现；验收登录测试"});
+      ev("session.idle", {});
+      return;
+    }
     const attachments = msg.params.attachments;
     if (msg.params.prompt === "describe") {
       const ok = attachments?.length === 2 && attachments.every((a, i) =>
@@ -2433,6 +2546,39 @@ process.stdin.on("end", () => process.exit(0));
             let mut perm = std::fs::metadata(&path).unwrap().permissions();
             perm.set_mode(0o755);
             std::fs::set_permissions(&path, perm).unwrap();
+        }
+        if compact_mode {
+            let prompt = crate::compact::prompt(
+                "",
+                &[
+                    Line {
+                        from: "alice".into(),
+                        text: "你好".into(),
+                    },
+                    Line {
+                        from: "alice".into(),
+                        text: "修复登录；验收登录测试".into(),
+                    },
+                    Line {
+                        from: "alice".into(),
+                        text: "修复登录；仍待复现".into(),
+                    },
+                ],
+                &json!([]),
+            )
+            .unwrap();
+            let summary = tokio::time::timeout(
+                Duration::from_secs(8),
+                compact(path.clone(), std::env::temp_dir(), prompt),
+            )
+            .await
+            .expect("compact mock 超时")
+            .unwrap();
+            assert_eq!(
+                summary,
+                format!("{}登录修复：待复现；验收登录测试", "已验证；".repeat(700))
+            );
+            return;
         }
         let (tx, mut rx) = mpsc::channel(8);
         let (_ctx, crx) = watch::channel(false);
@@ -2750,6 +2896,7 @@ process.stdin.on("end", () => process.exit(0));
         let answer = with_changes(
             &acc,
             "仍有基线问题\nRUMI_LOOP {\"decision\":\"blocked\"}".into(),
+            false,
         );
         assert_eq!(
             answer.lines().last().unwrap(),
@@ -2776,11 +2923,75 @@ process.stdin.on("end", () => process.exit(0));
         }
         assert!(acc.changes.is_empty());
         assert_eq!(acc.checks, ["Cargo 检查/测试命令：结果未确认"]);
-        assert!(with_changes(&acc, "未验收".into()).contains("未记录成功文件写入"));
+        assert!(with_changes(&acc, "未验收".into(), false).contains("未记录成功文件写入"));
         for name in ["task", "read_agent", "write_agent", "sql"] {
             let run = tool_run(Some(&json!({"toolName":name})));
             assert!(run.path.is_none());
             assert!(run.check.is_none());
         }
+    }
+
+    #[test]
+    fn reflection_npm_checks_report_failed_and_successful_shell_results() {
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        for line in [
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"root","toolName":"bash","arguments":{"command":"npm test && npm run typecheck"}}}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"root","success":true,"shellExecution":{"exitCode":1}}}"#,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"submodule","toolName":"bash","arguments":{"command":"cd examples/max-tech-design && npm test && npm run typecheck"}}}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"submodule","success":true,"shellExecution":{"exitCode":0},"result":{"content":"PRIVATE"}}}"#,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"echo","toolName":"bash","arguments":{"command":"echo 'npm test'"}}}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"echo","success":true,"shellExecution":{"exitCode":0}}}"#,
+        ] {
+            feed(&mut acc, line, &mut out);
+        }
+        assert_eq!(
+            acc.checks,
+            ["npm 检查/测试命令：失败", "npm 检查/测试命令：退出 0"]
+        );
+        assert!(out
+            .iter()
+            .any(|event| matches!(event, Ev::Activity(text) if text == "检查/测试失败")));
+        assert!(!with_changes(&acc, "已复核".into(), false).contains("PRIVATE"));
+    }
+
+    #[test]
+    fn reflection_patch_reports_use_correlated_relative_file_edits() {
+        let mut acc = Acc {
+            report_root: Some(PathBuf::from("/workspace/rumi")),
+            ..Acc::default()
+        };
+        let mut out = Vec::new();
+        for line in [
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"patch","toolName":"apply_patch","arguments":"*** Begin Patch\nPRIVATE\n*** End Patch"}}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"unrelated","success":true,"fileEdits":[{"kind":"edit","path":"src/unrelated.rs"}]}}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"patch","success":true,"fileEdits":[{"kind":"edit","path":"/workspace/rumi/src/good.rs"},{"kind":"edit","path":"src/good.rs"},{"kind":"edit","path":"/workspace/rumi/.github/skills/review/SKILL.md"},{"kind":"edit","path":"/workspace/rumi/.env"},{"kind":"edit","path":"/private/outside.rs"}],"result":{"content":"PRIVATE"}}}"#,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"failed","toolName":"apply_patch","arguments":"PRIVATE"}}"#,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"failed","success":false,"fileEdits":[{"kind":"edit","path":"src/failed.rs"}]}}"#,
+        ] {
+            feed(&mut acc, line, &mut out);
+        }
+        assert_eq!(
+            acc.changes,
+            ["src/good.rs", ".github/skills/review/SKILL.md"]
+        );
+        let answer = with_changes(&acc, "已复核".into(), false);
+        assert!(!answer.contains("PRIVATE"));
+        assert!(!answer.contains(".env"));
+        assert!(!answer.contains("/private"));
+    }
+
+    #[test]
+    fn read_only_review_stays_silent_but_real_changes_and_answers_are_reported() {
+        let mut acc = Acc {
+            saw_tools: true,
+            ..Acc::default()
+        };
+        let silent = "RUMI_LOOP {\"decision\":\"done\"}";
+        assert_eq!(with_changes(&acc, silent.into(), true), silent);
+        assert!(with_changes(&acc, silent.into(), false).contains("Changes"));
+        assert!(with_changes(&acc, format!("new evidence\n{silent}"), true).contains("Changes"));
+        acc.changes.push("src/result.rs".into());
+        assert!(with_changes(&acc, silent.into(), true).contains("src/result.rs"));
     }
 }

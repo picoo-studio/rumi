@@ -36,8 +36,10 @@ the interface already displays the sender.
 终态仍发送完整回答一次，工具任务附 `Changes：路径；验证：结果` 一行；
 只有关联 `toolCallId` 且明确成功的文件工具写入才计入路径，
 检查/测试命令必须有退出码才能确认结果，退出 0 不等于「全部测试通过」。
-摘要最多列 6 个安全相对路径和 6 项验证结果。Shell/补丁间接写入、绝对路径、
-未识别的检查命令不自动推断，完整路径与验收由模型在终稿如实补充；
+摘要最多列 6 个安全相对路径和 6 项验证结果。补丁完成事件提供的 `fileEdits` 也计入；
+工作目录内的绝对路径转为相对路径，目录外路径及敏感路径不展示，允许 `.github/` 技能路径。
+识别 Cargo 检查/测试、Node 语法检查和 npm 检查/测试命令，支持简单的 `cd 目录 &&` 前缀。
+未提供结构化路径的 Shell 间接写入、未识别的检查命令不自动推断，验收由模型在终稿如实补充；
 未观测到时明确写「未记录」，不冒充无改动或已验证。
 闭环控制行保持在最后，验收、继续、交接和卡点沿用原有 Job。
 仅终稿和来源通知留在现有 `hist.json` / `log/chat`；过程仍留在运行留档中，不进入聊天历史。
@@ -89,12 +91,32 @@ into `INTENT` when the description is first created; later changes belong in
 `agents/rumi.md`, not `intent.txt`. The filename is retained for compatibility.
 `ROOM_TOOLS`, `ROOM_ONLY`, `STEER`, and `CONTEXT` drive `rumi-bot`; old
 `RUMI_CHAT` and `CLASSIFY` sections in existing files are ignored.
+`DISPATCH` holds rumi-bot's collaboration policy: decide whether to answer or
+explicitly hand off, avoid duplicate full answers, and keep responding to follow-up
+questions. Older descriptions without this section use the built-in policy;
+custom descriptions are not overwritten. The Rust hub routes explicit requests
+and handoffs; it does not wake multiple agents to compete on a new message.
 
 Included on every such prompt:
 
 - **身份** — role text (tools or chat-only). Room and DM prompts also name the channel.
 - **房间最近** — settled lines already attached to the job, at most 8, each clipped. This is the room as workbench memory. After `/clear` the hub attaches none, and this section is left out. `log/chat` is not read back to fill it.
 - **上一轮** — one line from the previous archived turn (who, and a short ask). Not the turn file, and not a path list.
+
+`/compact` compresses the current room or DM context using the initiating desktop's
+model, without tools. It drops irrelevant small talk, normalizes and groups tasks
+with matching goals, scope, and acceptance criteria, then produces a summary
+without a fixed length limit, compression deadline, or strict JSON requirement.
+The summary is injected without clipping. Pending work, distinct states,
+constraints, decisions, and verification evidence take priority. Grouping changes only the summary, not
+the actual task records. Chat display and archives remain unchanged.
+
+The summary replaces covered history in subsequent prompts, alongside up to eight
+new settled lines. Automatic previous-turn summaries are suppressed; explicitly
+requesting logs still works. Summaries persist in `hist.json`, separately for the
+room and each DM. New messages during compression remain outside the snapshot;
+failed compression leaves the old context intact. `/clear` also drops that
+column's summary and invalidates pending compression.
 
 Included only when the user message contains 日志, 上一轮, or 留档:
 
@@ -245,24 +267,42 @@ RUMI_LOOP {"decision":"continue|handoff|done|blocked","task":"...","to":"...","r
 
 The hub appends the next stage to `log/jobs`. `continue` opens another job on the same chain. `handoff` opens a job on another mounted agent and posts `从 X 收到：…`. `accepted` closes the chain. `blocked` stops and tells the room why. With the loop enabled, a failure or an answer that still looks unfinished continues until the cap, then blocks. Room `@` jobs use the same review. HTTP assign stays one shot unless the body sets `"loop": true` or the answer itself carries a decision. `rumi send` enables the loop unless `--no-loop` is set.
 
+Automatic continuations keep the original goal separately from the current step,
+including across handoffs, instead of nesting earlier continuation prompts.
+A `continue` decision may include
+`"checkpoint":{"verified":["..."],"pending":["..."],"evidence":["..."]}`.
+The next turn receives these bounded progress sections (up to six entries of
+240 characters each) and the next step; agents without a checkpoint retain the
+bounded previous-result excerpt. Checkpoints do not grant authorization or
+replace acceptance against the original goal.
+
 Jobs also show a `task` kind for work that needs delivery and acceptance.
 An agent can mark it with `"kind":"task"` in its `RUMI_LOOP` object;
 continue, handoff, and blocked decisions mark it automatically. Ordinary
 accepted questions are not added to the pending task list.
 
-A new room message re-evaluates the sender's unfinished room tasks, newest
-first and at most one per runner. An addressed message to that runner includes
-the pending task, its blocker, and the full new message; an unaddressed message
-wakes the task's online runner without requiring another “continue”. The agent
-must check whether the new information actually resolves the blocker before
-executing, and must accept against the original task, not just answer the update.
-Re-evaluation starts a fresh bounded loop linked to the old job. Active jobs,
-ancestors with a successor, accepted/cleared/stopped jobs, DMs, other senders'
-tasks, and legacy records without a known room scope are not auto-resumed.
-There is no timer retry while conditions remain unchanged. Named-agent handoffs
-retain the original sender for this lookup. Job metadata remains in `log/jobs`
-and survives a hub restart; offline runners wait for a later room message.
-Loop-enabled CLI/HTTP room dispatches use the same pending-task lookup;
+Bare desktop room input goes to rumi-bot; `@agent` goes directly to that agent.
+Both receive the original sender's room task state and available agents. The model
+links a follow-up by adding an exact `"task_id":"..."` to its `RUMI_LOOP` object;
+the hub validates ownership and scope instead of picking the newest task.
+Ambiguous updates require clarification. Other agents are not automatically awakened.
+For blocked tasks, the stored result keeps both the latest blocker and the preceding
+answer, including numbered choices, within the existing result budget. A short
+blocked snapshot no longer replaces those choices; older append-only records also
+benefit when read, without rewriting the archive.
+Status-only questions about an already queued or running worker finish as ordinary
+answers, without linking or accepting that task. The worker keeps running and its
+result returns as an event; observers should not spend continuation rounds polling it.
+
+An agent's task result returns to rumi-bot as a targeted, persisted event. Rumi's
+`DISPATCH` and `REVIEW` policies decide whether to continue, hand off, clarify, or
+accept against the original goal. It can dispatch the same agent again on a new
+round. Results are data, not new user instructions or authorization. A review
+with only a `done` decision is silent, avoiding a second copy of the agent's answer.
+Ordinary questions and DMs do not trigger result reviews.
+Pending events survive disconnection and hub restart, resume when rumi is online,
+and are removed by room `/clear`; completed reviews are not replayed.
+Loop-enabled CLI/HTTP dispatches retain their existing unfinished-task lookup;
 one-shot dispatches and DMs retain their existing behavior.
 Clearing the room also marks its pending tasks as cleared, so later messages
 cannot silently restore a cleared conversation. Private task records are unchanged.

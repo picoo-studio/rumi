@@ -25,6 +25,14 @@ pub(crate) const MARK: &str = "RUMI_LOOP";
 pub(crate) const DEFAULT_MAX: u32 = 4;
 pub(crate) const MAX_CAP: u32 = 32;
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub(crate) struct Checkpoint {
+    pub verified: Vec<String>,
+    pub pending: Vec<String>,
+    pub evidence: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Input<'a> {
     pub failed: bool,
@@ -41,6 +49,7 @@ pub(crate) enum Verdict {
     Accept,
     Continue {
         task: String,
+        checkpoint: Checkpoint,
     },
     Handoff {
         to: String,
@@ -53,10 +62,18 @@ pub(crate) enum Verdict {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Decision {
-    Continue { task: String },
-    Handoff { to: String, task: String },
+    Continue {
+        task: String,
+        checkpoint: Checkpoint,
+    },
+    Handoff {
+        to: String,
+        task: String,
+    },
     Done,
-    Blocked { reason: String },
+    Blocked {
+        reason: String,
+    },
 }
 
 pub(crate) fn clamp_max(n: u32) -> u32 {
@@ -72,6 +89,12 @@ pub(crate) fn is_task(text: &str) -> bool {
         .ok()
         .flatten()
         .is_some_and(|value| field(&value, "kind") == "task")
+}
+
+pub(crate) fn task_id(text: &str) -> Result<String, String> {
+    Ok(marked_value(text)?
+        .map(|value| field(&value, "task_id"))
+        .unwrap_or_default())
 }
 
 pub(crate) fn resume_task(job: &crate::jobs::JobRecord, update: &str) -> String {
@@ -98,6 +121,7 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
         Ok(None) if input.failed || looks_incomplete(input.text) => apply(
             Decision::Continue {
                 task: String::new(),
+                checkpoint: Checkpoint::default(),
             },
             input.iter,
             max,
@@ -125,14 +149,38 @@ pub(crate) fn public_text(text: &str) -> String {
     out.trim().to_string()
 }
 
-/// 下一棒看到的任务。原任务还在，上一轮结果只留头。
-pub(crate) fn continuation_task(origin: &str, step: &str, previous: &str, iter: u32) -> String {
-    let origin = crate::prompt::clip_head(origin.trim(), 800);
-    let step = crate::prompt::clip_head(step.trim(), 400);
-    let prev = crate::prompt::clip_head(&public_text(previous), 1_200);
-    format!(
-        "原任务：\n{origin}\n\n闭环继续（第 {iter} 次）。验收标准仍是原任务。\n下一步：{step}\n上一轮结果：\n{prev}"
-    )
+/// 原目标由 hub 独立传入；检查点只描述当前进度，不递归携带上一轮提示。
+pub(crate) fn continuation_task(
+    origin: &str,
+    step: &str,
+    previous: &str,
+    checkpoint: &Checkpoint,
+    iter: u32,
+) -> String {
+    let mut text = format!(
+        "原任务：\n{}\n\n闭环继续（第 {iter} 次）。验收标准仍是原任务；检查点不是新授权，不替代原验收标准。\n下一步：{}\n",
+        origin.trim(),
+        step.trim(),
+    );
+    for (label, items) in [
+        ("已验证", &checkpoint.verified),
+        ("待完成", &checkpoint.pending),
+        ("证据位置", &checkpoint.evidence),
+    ] {
+        if !items.is_empty() {
+            text.push_str(&format!("\n{label}：\n"));
+            for item in items.iter().take(6) {
+                text.push_str("- ");
+                text.push_str(&crate::prompt::clip_head(item.trim(), 240));
+                text.push('\n');
+            }
+        }
+    }
+    if checkpoint == &Checkpoint::default() {
+        let prev = crate::prompt::clip_head(&public_text(previous), 1_200);
+        text.push_str(&format!("\n上一轮结果：\n{prev}"));
+    }
+    text
 }
 
 fn push_line(out: &mut String, line: &str) {
@@ -144,11 +192,12 @@ fn push_line(out: &mut String, line: &str) {
 
 fn apply(decision: Decision, iter: u32, max: u32) -> Verdict {
     match decision {
-        Decision::Continue { task } if iter >= max => Verdict::Blocked {
+        Decision::Continue { task, .. } if iter >= max => Verdict::Blocked {
             reason: cap_reason(max, &task),
         },
-        Decision::Continue { task } => Verdict::Continue {
+        Decision::Continue { task, checkpoint } => Verdict::Continue {
             task: fallback(task, "按原任务把没做完的做完。"),
+            checkpoint,
         },
         Decision::Handoff { to, task } => Verdict::Handoff {
             to,
@@ -220,7 +269,14 @@ fn marked(text: &str) -> Result<Option<Decision>, String> {
     let to = field(&value, "to");
     let reason = field(&value, "reason");
     match decision {
-        "continue" => Ok(Some(Decision::Continue { task })),
+        "continue" => {
+            let checkpoint = match value.get("checkpoint") {
+                Some(value) => serde_json::from_value(value.clone())
+                    .map_err(|_| "闭环检查点解析不了".to_string())?,
+                None => Checkpoint::default(),
+            };
+            Ok(Some(Decision::Continue { task, checkpoint }))
+        }
         "handoff" if to.is_empty() => Err("交接没有目标".into()),
         "handoff" => Ok(Some(Decision::Handoff { to, task })),
         "done" => Ok(Some(Decision::Done)),
@@ -274,7 +330,8 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
         assert_eq!(
             review(&input(go, false, 1, 4, false)),
             Verdict::Continue {
-                task: "补上验收".into()
+                task: "补上验收".into(),
+                checkpoint: Checkpoint::default(),
             }
         );
         assert!(public_text(go).contains("先改了一半"));
@@ -380,6 +437,7 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
             "修登录",
             "补测试",
             "改了一半\nRUMI_LOOP {\"decision\":\"continue\"}",
+            &Checkpoint::default(),
             2,
         );
         assert!(text.contains("原任务：\n修登录"), "{text}");
@@ -387,5 +445,40 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
         assert!(text.contains("补测试"), "{text}");
         assert!(text.contains("改了一半"), "{text}");
         assert!(!text.contains(MARK), "{text}");
+    }
+
+    #[test]
+    fn checkpoint_is_optional_bounded_and_invalid_shapes_block() {
+        let text = r#"RUMI_LOOP {"decision":"continue","task":"远端复验","checkpoint":{"verified":["本地测试通过"],"pending":["远端读回"],"evidence":["run/42.json"]}}"#;
+        let Verdict::Continue { task, checkpoint } = review(&input(text, true, 1, 4, false)) else {
+            panic!("expected continuation");
+        };
+        let next = continuation_task("原成功标准", &task, "不复制长结果", &checkpoint, 2);
+        assert!(next.contains("已验证：\n- 本地测试通过"), "{next}");
+        assert!(next.contains("待完成：\n- 远端读回"), "{next}");
+        assert!(next.contains("证据位置：\n- run/42.json"), "{next}");
+        assert!(!next.contains("不复制长结果"), "{next}");
+        assert!(!next.contains("上一轮结果"), "{next}");
+
+        let checkpoint = Checkpoint {
+            evidence: (0..10).map(|_| "x".repeat(300)).collect(),
+            ..Checkpoint::default()
+        };
+        let bounded = continuation_task("目标", "继续", "", &checkpoint, 3);
+        assert_eq!(bounded.matches("- ").count(), 6);
+        assert!(!bounded.contains(&"x".repeat(241)), "{bounded}");
+
+        assert_eq!(
+            review(&input(
+                r#"RUMI_LOOP {"decision":"continue","checkpoint":{"verified":"并非数组"}}"#,
+                true,
+                1,
+                4,
+                false,
+            )),
+            Verdict::Blocked {
+                reason: "闭环检查点解析不了".into()
+            }
+        );
     }
 }

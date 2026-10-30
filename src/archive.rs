@@ -155,7 +155,7 @@ pub fn prompt_note(dir: Option<&Path>, ask: &str, skip: &str) -> String {
     crate::prompt::prior_section(Some(&summary), true, body.as_deref())
 }
 
-fn wants(ask: &str) -> bool {
+pub(crate) fn wants(ask: &str) -> bool {
     ask.contains("日志") || ask.contains("上一轮") || ask.contains("留档")
 }
 

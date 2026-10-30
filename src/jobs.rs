@@ -130,6 +130,50 @@ pub fn query(data: &Path, q: &JobQuery) -> Vec<JobRecord> {
     rows
 }
 
+pub(crate) fn root<'a>(rows: &'a [JobRecord], id: &str) -> Option<&'a JobRecord> {
+    let mut row = rows.iter().find(|row| row.id == id)?;
+    let mut seen = HashSet::new();
+    while !row.parent.is_empty() {
+        if !seen.insert(row.id.as_str()) {
+            return None;
+        }
+        let parent = rows.iter().find(|parent| parent.id == row.parent)?;
+        if parent.scope != row.scope {
+            return None;
+        }
+        row = parent;
+    }
+    Some(row)
+}
+
+pub(crate) fn room_tasks(rows: &[JobRecord], asker: &str) -> Vec<serde_json::Value> {
+    let parents: HashSet<_> = rows.iter().map(|row| row.parent.as_str()).collect();
+    rows.iter()
+        .filter_map(|row| {
+            if row.scope != "room"
+                || !matches!(row.kind.as_str(), "task" | "review")
+                || !matches!(
+                    row.phase.as_str(),
+                    "queued" | "inflight" | "blocked" | "error" | "done"
+                )
+                || matches!(row.result.as_str(), "已停止" | "断线取消")
+                || parents.contains(row.id.as_str())
+            {
+                return None;
+            }
+            let origin = root(rows, &row.id)?;
+            if origin.from != asker {
+                return None;
+            }
+            Some(serde_json::json!({
+                "id": row.id, "root": origin.id, "from": origin.from,
+                "runner": row.runner, "status": row.phase, "goal": origin.task,
+                "task": row.task, "result": row.result,
+            }))
+        })
+        .collect()
+}
+
 /// Only unfinished leaves with a known room scope may wake a room agent.
 pub(crate) fn pending_tasks(data: &Path, asker: Option<&str>) -> Vec<JobRecord> {
     let rows = load_all(data);
@@ -138,7 +182,7 @@ pub(crate) fn pending_tasks(data: &Path, asker: Option<&str>) -> Vec<JobRecord> 
     rows.iter()
         .filter_map(|row| {
             if row.scope != "room"
-                || row.kind != "task"
+                || !matches!(row.kind.as_str(), "task" | "review")
                 || !matches!(row.phase.as_str(), "blocked" | "error" | "done")
                 || matches!(row.result.as_str(), "已停止" | "断线取消")
                 || row.task.is_empty()
@@ -254,6 +298,7 @@ fn fold(id: &str, evs: &[Ev]) -> JobRecord {
     let mut phase = String::new();
     let mut task = String::new();
     let mut result = String::new();
+    let mut answer = String::new();
     let mut parent = String::new();
     let mut iter = 0u32;
     let mut kind = String::new();
@@ -281,6 +326,9 @@ fn fold(id: &str, evs: &[Ev]) -> JobRecord {
         }
         if !ev.result.is_empty() {
             result = clip_chars(&ev.result, archive::JOB_TEXT_CHARS);
+            if ev.phase != "blocked" {
+                answer = result.clone();
+            }
         }
         if !ev.parent.is_empty() {
             parent = ev.parent.clone();
@@ -297,6 +345,16 @@ fn fold(id: &str, evs: &[Ev]) -> JobRecord {
     }
     if kind.is_empty() && matches!(phase.as_str(), "blocked" | "continue" | "handoff") {
         kind = "task".into();
+    }
+    if phase == "blocked" && !answer.is_empty() && answer != result {
+        if answer.contains(&result) {
+            result = answer;
+        } else {
+            let reason =
+                crate::prompt::clip_head(&format!("卡点：{result}\n\n"), archive::JOB_TEXT_CHARS);
+            let budget = archive::JOB_TEXT_CHARS.saturating_sub(reason.chars().count());
+            result = reason + &crate::prompt::clip_ends(&answer, budget);
+        }
     }
     let snippet = snippet_of(&task, &result);
     JobRecord {
@@ -571,6 +629,83 @@ mod tests {
         assert!(rows[0].task.contains("specific handed-off step"));
         assert!(pending_tasks(&dir, Some("stranger")).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn blocked_snapshot_preserves_numbered_choices_in_task_state() {
+        let choices = "静态验收失败，尚未授权修改。\n\
+            1. 先修技能重生成设计，不改业务代码。\n\
+            2. 设计与业务代码一起补齐。";
+        for answer in [
+            choices.to_string(),
+            format!(
+                "{}\n{choices}",
+                "证".repeat(archive::JOB_TEXT_CHARS - choices.chars().count() - 1)
+            ),
+        ] {
+            let dir = scratch();
+            for (ts, phase, result) in [
+                (1, "done", answer.as_str()),
+                (2, "blocked", "需要选择修复范围，推荐方案1"),
+            ] {
+                archive::append_job_context(
+                    &dir,
+                    ts,
+                    "decision",
+                    "alice",
+                    "coder",
+                    phase,
+                    "按原范围验收",
+                    result,
+                    "",
+                    1,
+                    "task",
+                    "room",
+                );
+            }
+            let rows = query(
+                &dir,
+                &JobQuery {
+                    id: Some("decision".into()),
+                    limit: 1,
+                },
+            );
+            assert_eq!(rows[0].phase, "blocked");
+            assert!(rows[0].result.contains(choices), "{}", rows[0].result);
+            assert!(rows[0].result.contains("需要选择修复范围，推荐方案1"));
+            assert!(rows[0].result.chars().count() <= archive::JOB_TEXT_CHARS);
+            let pending = pending_tasks(&dir, Some("alice"));
+            assert_eq!(pending[0].result, rows[0].result);
+            assert_eq!(room_tasks(&rows, "alice")[0]["result"], rows[0].result);
+
+            archive::append_job_context(
+                &dir,
+                3,
+                "decision",
+                "alice",
+                "coder",
+                "error",
+                "",
+                "已停止",
+                "",
+                1,
+                "task",
+                "room",
+            );
+            assert!(pending_tasks(&dir, Some("alice")).is_empty());
+            assert_eq!(
+                query(
+                    &dir,
+                    &JobQuery {
+                        id: Some("decision".into()),
+                        limit: 1,
+                    },
+                )[0]
+                .result,
+                "已停止"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
