@@ -69,8 +69,7 @@ pub enum Phase {
     Thinking,
     Streaming,
     Replace,
-    /// Runner milestone. The hub publishes room notes as existing Sys lines,
-    /// not raw Note frames; DM notes stay private and are ignored.
+    /// Runner progress and plan. Updates the live task, never a chat/history line.
     Note,
     /// Legacy. The hub does not fan this out. Not a minute beat and not a chat line.
     Pulse,
@@ -334,7 +333,7 @@ pub enum ServerMsg {
     },
 }
 
-/// History entries. Finished answers and progress notes are both stored as Prog.
+/// History entries. Finished answers use Prog; live Note/Pulse are not persisted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Hist {

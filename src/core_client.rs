@@ -108,11 +108,11 @@ mod tests {
         assert!(!rumi);
         assert_eq!(scope, Scope::Room);
         let opening = until(&mut pixel, |m| {
-            matches!(m, ServerMsg::Sys { text, .. }
-            if text == "从 mac 收到：开始处理：ping")
+            matches!(m, ServerMsg::Prog { phase: Phase::Thinking, text, .. }
+            if text.contains("准备处理 ping"))
         })
         .await;
-        assert!(matches!(opening, ServerMsg::Sys { .. }));
+        assert!(matches!(opening, ServerMsg::Prog { .. }));
 
         mac.send(ClientMsg::Prog {
             job_id: job_id.clone(),
@@ -162,11 +162,11 @@ mod tests {
             ServerMsg::Prog { runner, text, .. } if runner == "mac" && text == "正在想"
         ));
         let milestone = until(&mut pixel, |m| {
-            matches!(m, ServerMsg::Sys { text, .. }
-            if text == "从 mac 收到：先看了一眼")
+            matches!(m, ServerMsg::Prog { phase: Phase::Note, text, .. }
+            if text == "先看了一眼")
         })
         .await;
-        assert!(matches!(milestone, ServerMsg::Sys { .. }));
+        assert!(matches!(milestone, ServerMsg::Prog { .. }));
         let stray = tokio::time::timeout(Duration::from_millis(200), pixel.recv()).await;
         assert!(
             stray.is_err(),

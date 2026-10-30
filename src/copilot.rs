@@ -48,6 +48,7 @@ pub struct Acc {
 #[derive(Debug)]
 struct ToolRun {
     label: &'static str,
+    keyword: Option<String>,
     path: Option<String>,
     check: Option<&'static str>,
 }
@@ -199,9 +200,13 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             if !acc.answer.is_empty() || !acc.streamed.is_empty() {
                 out.push(Ev::Replace(String::new()));
             }
-            push_status(acc, out, tool_step(data));
-            out.push(Ev::Trace(tool_trace(data)));
             let run = tool_run(data);
+            let status = match &run.keyword {
+                Some(keyword) => format!("{} · {keyword}", run.label),
+                None => tool_step(data).to_string(),
+            };
+            push_status(acc, out, status);
+            out.push(Ev::Trace(tool_trace(data)));
             out.push(Ev::Activity(format!("{}中", run.label)));
             acc.saw_tools = true;
             let id = str_field(data, "toolCallId");
@@ -221,6 +226,14 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                     None => "结束（结果未报告）",
                 };
                 out.push(Ev::Activity(format!("{}{state}", run.label)));
+                if acc.tools.is_empty() {
+                    let suffix = run
+                        .keyword
+                        .as_ref()
+                        .map(|keyword| format!(" · {keyword}"))
+                        .unwrap_or_default();
+                    push_status(acc, out, format!("{}{state}{suffix}", run.label));
+                }
                 if success == Some(true) {
                     if let Some(path) = run.path {
                         if !acc.changes.contains(&path) && acc.changes.len() < 6 {
@@ -321,7 +334,16 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
 
 fn flush_note(acc: &mut Acc, out: &mut Vec<Ev>) {
     if let Some(text) = acc.pending_note.take() {
-        let text = one_line(&crate::job_loop::public_text(&text));
+        let text = crate::job_loop::public_text(&text)
+            .lines()
+            .map(one_line)
+            .filter(|line| !line.is_empty())
+            .enumerate()
+            .filter(|(index, line)| *index == 0 || line.starts_with("接下来："))
+            .map(|(_, line)| line)
+            .take(4)
+            .collect::<Vec<_>>()
+            .join("\n");
         if !text.is_empty() && !secretish(&text) {
             out.push(Ev::Milestone(text));
         }
@@ -381,7 +403,70 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
     } else {
         None
     };
-    ToolRun { label, path, check }
+    let keyword = tool_keyword(data, name, &command);
+    ToolRun {
+        label,
+        keyword,
+        path,
+        check,
+    }
+}
+
+fn tool_keyword(data: Option<&Value>, name: &str, command: &str) -> Option<String> {
+    for key in ["path", "file", "filePath"] {
+        if let Some(path) = arg_str(data, key) {
+            return Path::new(&path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| safe_report_path(s))
+                .map(str::to_string);
+        }
+    }
+    for key in ["pattern", "glob"] {
+        if let Some(pattern) = arg_str(data, key) {
+            return safe_keyword(&pattern);
+        }
+    }
+    if matches!(name, "bash" | "shell" | "powershell") {
+        let mut words = command.split_whitespace();
+        let executable = words.next().unwrap_or("");
+        let sub = words.next().unwrap_or("");
+        if matches!(
+            executable,
+            "cargo" | "npm" | "pnpm" | "yarn" | "git" | "node"
+        ) && matches!(
+            sub,
+            "test"
+                | "check"
+                | "build"
+                | "fmt"
+                | "run"
+                | "lint"
+                | "typecheck"
+                | "status"
+                | "diff"
+                | "log"
+                | "--check"
+                | "--test"
+        ) {
+            return Some(format!("{executable} {sub}"));
+        }
+        return (executable == "osascript" && command.contains("Google Chrome"))
+            .then(|| "Chrome".to_string());
+    }
+    name.contains(['_', '-'])
+        .then(|| name.rsplit('-').next().unwrap_or(name))
+        .and_then(safe_keyword)
+}
+
+fn safe_keyword(text: &str) -> Option<String> {
+    (!text.is_empty()
+        && text.chars().count() <= 48
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._-/*|".contains(c))
+        && !secretish(text))
+    .then(|| text.to_string())
 }
 
 fn safe_report_path(path: &str) -> bool {
@@ -500,7 +585,7 @@ pub fn one_line(text: &str) -> String {
     out
 }
 
-/// Path or command. Run log only; public tool status uses a fixed vocabulary.
+/// Path or command. Run log only; public status exposes sanitized keywords.
 fn tool_trace(data: Option<&Value>) -> String {
     let step = tool_step(data);
     let target = arg_target(data);
@@ -1663,7 +1748,7 @@ custom-context
     fn tool_prompt_does_not_split_first_line() {
         let agent = crate::prompt::DEFAULT_AGENT;
         let room = prompt_for(agent, Scope::Room, "ada", "改输入框", &[], true, false).unwrap();
-        assert!(room.contains("开场确认由框架发送"), "{room}");
+        assert!(room.contains("开场和工具状态由框架显示"), "{room}");
         assert!(!room.contains("第一句要短"), "{room}");
         assert!(!room.contains("然后再调工具"), "{room}");
         let edit = prompt_for(agent, Scope::Room, "ada", "改输入框", &[], true, true).unwrap();
@@ -1966,7 +2051,7 @@ custom-context
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "正在读文件中")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "读取文件 · mod.rs")));
         assert!(out
             .iter()
             .all(|e| !matches!(e, Ev::Status(s) if s.contains("/Users/"))));
@@ -1986,7 +2071,7 @@ custom-context
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "正在搜索中")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "检索 · 正在处理中")));
         feed(
             &mut acc,
             r#"{"type":"tool.execution_complete","data":{}}"#,
@@ -1998,7 +2083,7 @@ custom-context
             &mut out,
         );
         assert!(out.iter().all(|e| !matches!(
-            e, Ev::Status(s) if s.contains("正在处理中")
+            e, Ev::Status(s) if s.contains("Searching files")
         )));
         let mut acc = Acc::default();
         let mut out = Vec::new();
@@ -2551,6 +2636,50 @@ process.stdin.on("end", () => process.exit(0));
         let want = std::fs::canonicalize(&work).unwrap();
         assert_eq!(got, want, "进程应在挂载目录里启动");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tool_keywords_show_targets_without_echoing_commands_or_secrets() {
+        for (name, arguments, expected) in [
+            ("rg", json!({"pattern": "templates"}), "检索 · templates"),
+            (
+                "bash",
+                json!({"command": "cargo test --token ghp_PRIVATE && echo PRIVATE"}),
+                "检查/测试 · cargo test",
+            ),
+            (
+                "view",
+                json!({"path": "/Users/PRIVATE/.env"}),
+                "正在读文件中",
+            ),
+            ("rg", json!({"pattern": "token=PRIVATE"}), "正在搜索中"),
+            (
+                "max-bridge-get_aide_session",
+                json!({"session_id": "PRIVATE"}),
+                "工具执行 · get_aide_session",
+            ),
+        ] {
+            let mut acc = Acc::default();
+            let mut events = Vec::new();
+            feed(
+                &mut acc,
+                &json!({
+                    "type": "tool.execution_start",
+                    "data": {"toolName": name, "arguments": arguments}
+                })
+                .to_string(),
+                &mut events,
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, Ev::Status(s) if s == expected)),
+                "{events:?}"
+            );
+            assert!(events
+                .iter()
+                .all(|e| !matches!(e, Ev::Status(s) if s.contains("PRIVATE"))));
+        }
     }
 
     #[test]

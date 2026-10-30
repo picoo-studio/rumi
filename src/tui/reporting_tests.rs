@@ -3,48 +3,22 @@ use rumi_core::client::{Client, Join};
 use std::path::PathBuf;
 
 #[test]
-fn repeated_browser_activity_reports_resume_without_repeating_milestones() {
-    let mut acc = copilot::Acc::default();
-    let mut seen = HashMap::new();
-    let mut pending = VecDeque::new();
-    let mut last_note = (Duration::ZERO, String::new());
-    for (seconds, expected) in [(5, true), (40, false), (65, true)] {
-        let mut events = Vec::new();
-        copilot::feed(
-            &mut acc,
-            r#"{"type":"tool.execution_start","data":{"toolCallId":"probe","toolName":"bash","arguments":{"command":"osascript Google Chrome javascript PRIVATE","description":"PRIVATE"}}}"#,
-            &mut events,
-        );
-        copilot::feed(
-            &mut acc,
-            r#"{"type":"tool.execution_complete","data":{"toolCallId":"probe","success":true,"result":{"content":"PRIVATE"}}}"#,
-            &mut events,
-        );
-        let elapsed = Duration::from_secs(seconds);
-        for event in events {
-            if let Ev::Activity(text) = event {
-                assert!(!text.contains("PRIVATE"));
-                if text == "浏览器检查完成" {
-                    queue_report(&seen, &mut pending, elapsed, text, true);
-                }
-            }
-        }
-        assert_eq!(!pending.is_empty(), expected);
-        if let Some(text) = pending.pop_front() {
-            assert!(take_milestone(&mut last_note, elapsed, &text));
-            seen.insert(text, elapsed);
-        }
-    }
-    let conclusion = "监听未截获请求，改用网络监听".to_string();
-    seen.insert(conclusion.clone(), Duration::from_secs(5));
-    queue_report(
-        &seen,
-        &mut pending,
-        Duration::from_secs(100),
-        conclusion,
-        false,
+fn tool_status_keeps_the_plan_and_a_new_plan_replaces_it() {
+    let single = work_status("", "接下来：核对 templates");
+    assert!(work_status(&single, "读取文件 · prompt.rs").contains("接下来：核对 templates"));
+    let plan = work_status(
+        "",
+        "当前：监听 TV 列表请求\n接下来：核对 templates\n接下来：复验列表",
     );
-    assert!(pending.is_empty(), "业务结论仍应整轮去重");
+    let status = work_status(&plan, "读取文件 · prompt.rs");
+    assert_eq!(
+        status,
+        "当前：读取文件 · prompt.rs\n接下来：核对 templates\n接下来：复验列表"
+    );
+    assert_eq!(
+        work_status(&status, "当前：已拿到响应\n接下来：复验列表"),
+        "当前：已拿到响应\n接下来：复验列表"
+    );
 }
 
 struct Fixture {
@@ -151,7 +125,7 @@ function onMsg(msg) {
     const text = fs.readFileSync("input.txt", "utf8");
     if (text !== "本地测试输入") throw Error("本地输入不符");
     event("tool.execution_complete", {toolCallId:"read", success:true});
-    event("assistant.message", {content:"已核对本地输入，沿用现有通道"});
+    event("assistant.message", {content:"当前：已核对本地输入\n接下来：写入结果\n接下来：语法检查"});
     event("tool.execution_start", {toolCallId:"todo", toolName:"sql", arguments:{query:"UPDATE todos SET status = 'done'"}});
     event("tool.execution_complete", {toolCallId:"todo", success:true});
     event("tool.execution_start", {toolCallId:"edit", toolName:"create", arguments:{path:"result.js"}});
@@ -161,7 +135,7 @@ function onMsg(msg) {
     const checked = require("child_process").spawnSync(process.execPath, ["--check", "result.js"]);
     event("tool.execution_complete", {toolCallId:"check", success:checked.status === 0, shellExecution:{exitCode:checked.status}, result:{content:"PRIVATE_OUTPUT"}});
     // 重复的公开结论、工具状态与原始日志不得刷屏。
-    event("assistant.message", {content:"已核对本地输入，沿用现有通道"});
+    event("assistant.message", {content:"当前：语法检查通过\n接下来：整理验收结果"});
     event("tool.execution_start", {toolCallId:"repeat", toolName:"view"});
     event("tool.execution_complete", {toolCallId:"repeat", success:true});
     fs.writeFileSync("ready", "");
@@ -335,9 +309,10 @@ process.stdin.on("end", () => process.exit(0));
     };
     while entry != "private" {
         match recv(&mut room).await {
-            ServerMsg::Sys { text, .. } if text.starts_with("从 mac 收到：开始处理：") => {
-                break
-            }
+            ServerMsg::Prog {
+                phase: Phase::Thinking,
+                ..
+            } => break,
             ServerMsg::Prog {
                 phase: Phase::Done | Phase::Error,
                 ..
@@ -370,16 +345,21 @@ process.stdin.on("end", () => process.exit(0));
         finish(&net, &job, result).await;
     });
     let mut notes = Vec::new();
-    let mut at = Vec::new();
-    let started = Instant::now();
     while !short && entry != "private" {
         match recv(&mut room).await {
-            ServerMsg::Sys { text, .. } if text.starts_with("从 mac 收到：") => {
-                notes.push(text.clone());
-                at.push(started.elapsed());
-                if text == "从 mac 收到：检查/测试完成" {
+            ServerMsg::Prog {
+                phase: Phase::Note,
+                text,
+                ..
+            } => {
+                let ready = text.contains("接下来：整理验收结果");
+                notes.push(text);
+                if ready {
                     break;
                 }
+            }
+            ServerMsg::Sys { text, .. } if text.starts_with("从 mac 收到：") => {
+                panic!("过程不应进入会话：{text}")
             }
             ServerMsg::Prog {
                 phase: Phase::Done | Phase::Error,
@@ -399,19 +379,9 @@ process.stdin.on("end", () => process.exit(0));
             .await
             .expect("私信任务未推进");
         } else {
-            assert!(notes.len() >= 5, "{notes:?}");
-            assert!(notes.contains(&"从 mac 收到：已核对本地输入，沿用现有通道".into()));
-            assert!(notes.contains(&"从 mac 收到：待办同步完成".into()));
-            assert!(notes.contains(&"从 mac 收到：修改文件完成".into()));
-            assert_eq!(
-                notes.iter().collect::<HashSet<_>>().len(),
-                notes.len(),
-                "重复报告"
-            );
             assert!(
-                at.windows(2)
-                    .all(|p| p[1] - p[0] >= Duration::from_millis(1750)),
-                "{at:?}"
+                notes.iter().any(|text| text.contains("接下来：语法检查")),
+                "{notes:?}"
             );
         }
         std::fs::write(fixture.dir.join("finish"), "").unwrap();
@@ -454,7 +424,7 @@ process.stdin.on("end", () => process.exit(0));
         dispatch.await.unwrap();
     }
     let sent = sent.lock().unwrap();
-    if short || entry == "private" {
+    if entry == "short" {
         assert!(sent.iter().all(|m| !matches!(
             m,
             ClientMsg::Prog {
@@ -501,11 +471,11 @@ process.stdin.on("end", () => process.exit(0));
                 break room;
             }
         };
-        assert!(history.iter().any(|h| matches!(h,
+        assert!(!history.iter().any(|h| matches!(h,
             Hist::Sys { text, .. } if text.starts_with("从 mac 收到：开始处理：")
         )));
         for note in notes {
-            assert!(history
+            assert!(!history
                 .iter()
                 .any(|h| matches!(h, Hist::Sys { text, .. } if text == &note)));
         }

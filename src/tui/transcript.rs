@@ -17,7 +17,7 @@ pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "
 /// 连发用连接线接上，不用拐角分隔。一段只在尾行留一个右拐角。
 /// 没出话时不画正文，也不画拐角。进度跟人名同一行，这一行不出钟点。
 /// 有话之后，进度落到最新一条下面，钟点跟在文案后面。没定稿仍不画拐角。
-/// 转圈上的字跟 Copilot 的实时状态走，不按分钟改写，也不在下面再贴一行。
+/// 转圈同一行只显示当前动作，不展示后续计划，不写进会话正文。
 /// 半截和中途替换都会被终稿盖掉，先露再盖就是闪。
 /// 带时间的新段前面空一行。
 /// 系统行为单行、灰字：进入、离开、改名、挂上卸下、授权、断线、收到消息。
@@ -131,6 +131,7 @@ fn same_turn(a: &Bubble, b: &Bubble) -> bool {
     }
     a.from == b.from
         && a.kind == b.kind
+        && (a.kind != Kind::Copilot || a.job_id == b.job_id)
         && a.scope == b.scope
         && a.peer == b.peer
         && a.ts.abs_diff(b.ts) <= CLUSTER
@@ -253,8 +254,11 @@ fn push_bubble(
     let parked = open && spoken.is_some();
     let spoken_ts = spoken.map(|b| b.ts).unwrap_or(head.ts);
     let live = if open {
-        let status = open_b.map(|b| b.status.as_str()).unwrap_or("");
-        working_line(ui, status)
+        fit(
+            &working_line(ui, open_b.map(|b| b.status.as_str()).unwrap_or("")),
+            cap.saturating_sub(UnicodeWidthStr::width(name.as_str()) + 2)
+                .max(1),
+        )
     } else {
         String::new()
     };
@@ -870,7 +874,13 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
 }
 
 fn working_line(ui: &UiState, status: &str) -> String {
-    let text = status.trim();
+    let text = status
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("接下来："))
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches("当前：");
     let text = if text.is_empty() {
         "正在思考中"
     } else {
@@ -957,6 +967,32 @@ mod tests {
         assert!(head.contains("正在读文件中"), "{head}\n{text}");
         assert!(!text.contains("分钟"), "{text}");
         assert!(!head.contains(&hhmm(now)), "{head}");
+    }
+
+    #[test]
+    fn next_step_only_status_is_not_shown_as_current_work() {
+        let ui = sample();
+        let text = super::working_line(&ui, "接下来：复验列表");
+        assert!(text.contains("正在思考中"), "{text}");
+        assert!(!text.contains("复验列表"), "{text}");
+    }
+
+    #[test]
+    fn long_current_action_is_truncated_on_the_name_line() {
+        let mut ui = sample();
+        let mut live = ui.bubbles[1].clone();
+        live.status = format!("当前：{}\n接下来：不展开", "核对响应".repeat(30));
+        ui.bubbles = vec![live];
+        let (rows, _, _, _) = super::lines(&ui, 48);
+        assert_eq!(rows.len(), 1);
+        let text: String = rows[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("bob · copilot"), "{text}");
+        assert!(text.contains("核对响应"), "{text}");
+        assert!(text.contains('…'), "{text}");
+        assert!(
+            !text.contains("接下来：") && !text.contains("不展开"),
+            "{text}"
+        );
     }
 
     #[test]

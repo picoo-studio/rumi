@@ -1279,7 +1279,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_false_without_progress_returns_202_quickly() {
+    async fn wait_false_without_runner_progress_returns_job_id_quickly() {
         let run = boot("secret").await;
         let mac = join_agent(run.hub_addr, "secret", "mac").await;
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1297,7 +1297,7 @@ mod tests {
         )
         .await;
         assert_eq!(code, 202, "{resp}");
-        assert!(api(&resp).get("job_id").is_none(), "{resp}");
+        assert!(api(&resp)["job_id"].is_string(), "{resp}");
         assert!(started.elapsed() < Duration::from_secs(3), "等太久");
         drop(release_tx);
         run.shutdown().await;

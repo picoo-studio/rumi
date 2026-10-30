@@ -2556,27 +2556,7 @@ async fn drive(
     let meta = job.clone();
     let forward = async move {
         let mut draft = String::new();
-        let started = std::time::Instant::now();
-        let mut last_note = (Duration::ZERO, String::new());
-        let mut seen = HashMap::new();
-        let mut pending: VecDeque<String> = VecDeque::new();
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
-        loop {
-            let ev = tokio::select! {
-                ev = ev_rx.recv() => {
-                    let Some(ev) = ev else { break };
-                    ev
-                }
-                _ = tick.tick(), if stream && meta.scope == Scope::Room && !pending.is_empty() => {
-                    let text = pending.front().unwrap();
-                    if take_milestone(&mut last_note, started.elapsed(), text) {
-                        let text = pending.pop_front().unwrap();
-                        seen.insert(text.clone(), started.elapsed());
-                        let _ = net2.send(prog(&meta, Phase::Note, text)).await;
-                    }
-                    continue;
-                }
-            };
+        while let Some(ev) = ev_rx.recv().await {
             if let Some(log) = &log {
                 let mut guard = log.lock().unwrap();
                 match &ev {
@@ -2599,22 +2579,9 @@ async fn drive(
             if !stream {
                 continue;
             }
-            if let Ev::Activity(text) = &ev {
-                if let Some(label) = text
-                    .strip_suffix("完成")
-                    .or_else(|| text.strip_suffix("失败"))
-                {
-                    let running = format!("{label}中");
-                    pending.retain(|s| s != &running);
-                }
-            }
-            let repeat = matches!(&ev, Ev::Activity(_));
             let (phase, text) = match ev {
                 Ev::Status(text) => (Phase::Thinking, text),
-                Ev::Milestone(text) | Ev::Activity(text) if meta.scope == Scope::Room => {
-                    queue_report(&seen, &mut pending, started.elapsed(), text, repeat);
-                    continue;
-                }
+                Ev::Milestone(text) => (Phase::Note, text),
                 _ => continue,
             };
             let _ = net2.send(prog(&meta, phase, text)).await;
@@ -2632,39 +2599,6 @@ async fn drive(
     };
     let (res, _) = tokio::join!(work, forward);
     res
-}
-
-fn queue_report(
-    seen: &HashMap<String, Duration>,
-    pending: &mut VecDeque<String>,
-    elapsed: Duration,
-    text: String,
-    repeat: bool,
-) {
-    if text.is_empty()
-        || pending.contains(&text)
-        || seen
-            .get(&text)
-            .is_some_and(|last| !repeat || elapsed.saturating_sub(*last) < Duration::from_secs(60))
-    {
-        return;
-    }
-    if pending.len() == 8 {
-        pending.pop_front();
-    }
-    pending.push_back(text);
-}
-
-fn take_milestone(last: &mut (Duration, String), elapsed: Duration, text: &str) -> bool {
-    if text.is_empty()
-        || (text == last.1 && elapsed.saturating_sub(last.0) < Duration::from_secs(60))
-        || elapsed < Duration::from_secs(3)
-        || (!last.1.is_empty() && elapsed.saturating_sub(last.0) < Duration::from_secs(2))
-    {
-        return false;
-    }
-    *last = (elapsed, text.to_string());
-    true
 }
 
 /// 第一段的运行日志。用户看不到。第二段问询从这里汇总，不从对话列表打住。
@@ -2920,7 +2854,6 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             if matches!(
                 phase,
                 Phase::Other
-                    | Phase::Note
                     | Phase::Pulse
                     | Phase::Accepted
                     | Phase::Blocked
@@ -2937,9 +2870,11 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 .find(|b| b.job_id.as_deref() == Some(job_id.as_str()))
             {
                 match phase {
-                    Phase::Thinking => {
+                    Phase::Thinking | Phase::Note
+                        if matches!(b.phase, Phase::Thinking | Phase::Streaming) =>
+                    {
                         b.phase = Phase::Thinking;
-                        b.status = text;
+                        b.status = work_status(&b.status, &text);
                     }
                     Phase::Streaming => {
                         b.phase = Phase::Streaming;
@@ -2961,7 +2896,8 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                         b.text = text;
                         b.status.clear();
                     }
-                    Phase::Note
+                    Phase::Thinking
+                    | Phase::Note
                     | Phase::Pulse
                     | Phase::Other
                     | Phase::Accepted
@@ -2976,17 +2912,21 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                     peer,
                     kind: Kind::Copilot,
                     from: runner,
-                    text: if phase == Phase::Thinking {
+                    text: if matches!(phase, Phase::Thinking | Phase::Note) {
                         String::new()
                     } else {
                         text.clone()
                     },
-                    status: if phase == Phase::Thinking {
-                        text
+                    status: if matches!(phase, Phase::Thinking | Phase::Note) {
+                        work_status("", &text)
                     } else {
                         String::new()
                     },
-                    phase,
+                    phase: if phase == Phase::Note {
+                        Phase::Thinking
+                    } else {
+                        phase
+                    },
                     ts,
                 };
                 if phase == Phase::Done {
@@ -2999,6 +2939,42 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         ServerMsg::Job { .. } => {}
         ServerMsg::Cleared { scope, a, b } => apply_cleared(ui, scope, &a, &b),
     }
+}
+
+fn work_status(previous: &str, text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return previous.to_string();
+    }
+    let mut lines = text.lines().map(str::trim).filter(|s| !s.is_empty());
+    let current = lines.next().unwrap_or("");
+    let current = if current.starts_with("接下来：") {
+        previous.lines().next().unwrap_or("准备执行")
+    } else {
+        current
+    };
+    let current = current.strip_prefix("当前：").unwrap_or(current);
+    let mut result = format!("当前：{}", crate::prompt::clip_head(current, 96));
+    let next: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|s| s.starts_with("接下来："))
+        .collect();
+    let next = if next.is_empty() {
+        previous
+            .lines()
+            .filter(|s| s.starts_with("接下来："))
+            .collect::<Vec<_>>()
+    } else {
+        next
+    };
+    for step in next.into_iter().take(3) {
+        if !step.trim_start_matches("接下来：").trim().is_empty() {
+            result.push('\n');
+            result.push_str(&crate::prompt::clip_head(step, 96));
+        }
+    }
+    result
 }
 
 fn park_above_live(ui: &mut UiState, bubble: Bubble) {
@@ -3961,34 +3937,15 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     #[test]
-    fn milestones_skip_short_tasks_and_coalesce_real_updates() {
-        let mut last = (Duration::ZERO, String::new());
-        assert!(!take_milestone(
-            &mut last,
-            Duration::from_secs(2),
-            "开始检查"
-        ));
-        assert!(take_milestone(
-            &mut last,
-            Duration::from_secs(12),
-            "已定位原因"
-        ));
-        assert!(!take_milestone(
-            &mut last,
-            Duration::from_secs(40),
-            "已定位原因"
-        ));
-        assert!(!take_milestone(
-            &mut last,
-            Duration::from_secs(13),
-            "修改已完成"
-        ));
-        assert!(take_milestone(
-            &mut last,
-            Duration::from_secs(40),
-            "验证通过"
-        ));
-        assert!(!take_milestone(&mut last, Duration::from_secs(70), ""));
+    fn work_status_limits_the_plan_and_can_clear_it() {
+        let plan = work_status(
+            "",
+            "当前：监听\n接下来：甲\n接下来：乙\n接下来：丙\n接下来：丁",
+        );
+        assert_eq!(plan.lines().count(), 4);
+        assert!(!plan.contains('丁'));
+        assert_eq!(work_status(&plan, "当前：完成\n接下来："), "当前：完成");
+        assert_eq!(work_status(&plan, ""), plan);
     }
 
     fn image() -> Image {
@@ -4777,7 +4734,7 @@ mod tests {
             apply_server(
                 &mut ui,
                 ServerMsg::Prog {
-                    job_id: "note1".into(),
+                    job_id: "j".into(),
                     scope: Scope::Room,
                     asker: "alice".into(),
                     runner: "bob".into(),
@@ -4791,6 +4748,61 @@ mod tests {
         assert_eq!(ui.bubbles.len(), before);
         assert!(ui.bubbles.iter().all(|b| b.text != "先看输入框"));
         assert!(ui.bubbles.iter().any(|b| b.phase == Phase::Thinking));
+    }
+
+    #[test]
+    fn task_plan_stays_in_working_area_and_summaries_stay_separate() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        let update = |id: &str, phase, text: &str| ServerMsg::Prog {
+            job_id: id.into(),
+            scope: Scope::Room,
+            asker: "ada".into(),
+            runner: "bob".into(),
+            to: None,
+            phase,
+            text: text.into(),
+            ts: 1_700_000_000_000,
+        };
+        apply_server(&mut ui, update("first", Phase::Thinking, "准备处理"));
+        apply_server(
+            &mut ui,
+            update(
+                "first",
+                Phase::Note,
+                "当前：监听请求\n接下来：核对 templates\n接下来：复验列表",
+            ),
+        );
+        apply_server(
+            &mut ui,
+            update("first", Phase::Thinking, "检索 · templates"),
+        );
+        let mut term = Terminal::new(TestBackend::new(72, 20)).unwrap();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        assert!(text.contains("检索 · templates"), "{text}");
+        assert!(!text.contains("当前："), "{text}");
+        assert!(!text.contains("复验列表"), "{text}");
+        let progress = text
+            .lines()
+            .find(|line| line.contains("检索 · templates"))
+            .unwrap();
+        assert!(progress.contains("bob · copilot"), "{text}");
+        assert!(!text.contains("接下来："), "{text}");
+        assert_eq!(ui.bubbles.len(), 1);
+        assert!(ui.bubbles[0].text.is_empty());
+        assert!(ui.reply_marks.is_empty(), "过程不能引用成会话");
+        apply_server(&mut ui, update("first", Phase::Done, "第一份总结"));
+        apply_server(&mut ui, update("first", Phase::Note, "过期进度"));
+        assert_eq!(ui.bubbles[0].text, "第一份总结");
+        assert!(ui.bubbles[0].status.is_empty());
+        apply_server(&mut ui, update("second", Phase::Done, "第二份总结"));
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        assert_eq!(text.matches("bob · copilot").count(), 2, "{text}");
+        assert!(!text.contains("接下来："), "{text}");
+        assert!(!text.contains("收到："), "{text}");
+        assert_eq!(ui.reply_marks.len(), 2, "每个任务总结单独引用");
     }
 
     #[test]
