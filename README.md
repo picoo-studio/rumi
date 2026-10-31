@@ -4,7 +4,10 @@ A multi-client chat room. One machine runs the hub. Desktop clients can attach a
 
 The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (hub and TUI) uses that crate.
 
-Workbench features are split by file ownership. HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow the permissions allowlist below. The matrix and merge order are in [docs/workbench.md](docs/workbench.md).
+HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow the permissions allowlist below.
+### Local-first workflow (design in progress on `local`)
+
+This workflow is **not implemented**; there is no supported `/workflow` command yet. **Human review is only two files:** [requirements (G1)](docs/local-first-workflow-requirements.md) and [plan (G2)](docs/local-first-workflow-plan.md). Former spec/baseline content lives as appendices inside those two files—see [docs/README.md](docs/README.md). The optional [`scripts/prepare-local-model.sh`](scripts/prepare-local-model.sh) is manual environment preparation for Ollama/local-intent experiments, not part of workflow execution and not authorized by the current plan.
 
 ## Context the agent sees
 
