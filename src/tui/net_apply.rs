@@ -1,0 +1,517 @@
+//! net apply responsibility extracted from the event loop.
+
+use super::*;
+
+pub(super) fn apply_cleared(ui: &mut UiState, scope: Scope, a: &str, b: &str) {
+    let other = dm_other(&ui.name, a, b);
+    ui.bubbles
+        .retain(|bubble| !bubble_in_clear(bubble, scope, other.as_deref()));
+    if let Some(peer) = other.as_deref() {
+        ui.unread.remove(peer);
+    }
+    let viewing = match scope {
+        Scope::Room => matches!(ui.view, View::Room),
+        Scope::Dm => other
+            .as_deref()
+            .is_some_and(|peer| matches!(&ui.view, View::Dm(p) if p == peer)),
+    };
+    if viewing {
+        ui.follow = true;
+        ui.scroll = 0;
+        ui.toast = "已清空".into();
+    }
+}
+
+pub(super) fn bubble_in_clear(bubble: &Bubble, scope: Scope, other: Option<&str>) -> bool {
+    match scope {
+        Scope::Room => bubble.scope == Scope::Room,
+        Scope::Dm => {
+            bubble.scope == Scope::Dm
+                && other.is_some_and(|peer| bubble.peer.as_deref() == Some(peer))
+        }
+    }
+}
+
+pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
+    match item {
+        Hist::Msg { id, .. } => ui.bubbles.iter().any(|b| b.job_id.as_deref() == Some(id)),
+        Hist::Sys { text, ts } => ui
+            .bubbles
+            .iter()
+            .any(|b| b.kind == Kind::Sys && b.ts == *ts && b.text == *text),
+        Hist::Prog {
+            job_id,
+            phase,
+            text,
+            ts,
+            ..
+        } => ui.bubbles.iter().any(|b| {
+            b.job_id.as_deref() == Some(job_id.as_str())
+                && b.phase == *phase
+                && b.ts == *ts
+                && b.text == *text
+        }),
+    }
+}
+
+pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
+    match msg {
+        ServerMsg::Tasks { tasks: records } => {
+            ui.tasks.sync(records);
+        }
+        ServerMsg::Plan {
+            job_id,
+            scope,
+            asker,
+            runner,
+            to,
+            items,
+        } => {
+            let peer = dm_peer(&ui.name, scope, &asker, to.as_deref());
+            ui.tasks.plan(job_id, scope, peer, runner, items);
+        }
+        ServerMsg::Cancel { .. } => {}
+        ServerMsg::Ok {
+            name,
+            peers,
+            agents,
+            room,
+            dm,
+            owned,
+            devices,
+            backends,
+        } => {
+            ui.name = name;
+            ui.peers = peers;
+            ui.devices = devices;
+            ui.agents = agents;
+            ui.mounts = owned;
+            ui.backends = backends;
+            sync_places(ui);
+            for item in room {
+                if !seen_hist(ui, &item) {
+                    apply_hist(ui, item);
+                }
+            }
+            for item in dm {
+                if !seen_hist(ui, &item) {
+                    apply_hist(ui, item);
+                }
+            }
+        }
+        ServerMsg::Err { message } => ui.toast = message,
+        ServerMsg::Presence {
+            peers,
+            agents,
+            devices,
+            backends,
+        } => {
+            ui.peers = peers;
+            ui.agents = agents;
+            ui.devices = devices;
+            ui.backends = backends;
+            sync_places(ui);
+        }
+        ServerMsg::Name { name } => {
+            let old = std::mem::replace(&mut ui.name, name.clone());
+            if !old.is_empty() {
+                for b in &mut ui.bubbles {
+                    if b.from == old {
+                        b.from = name.clone();
+                    }
+                }
+            }
+            ui.login = name.clone();
+            save_name(&name);
+            ui.toast = format!("已改名为 {name}");
+        }
+        ServerMsg::Sys { text, ts } => park_above_live(
+            ui,
+            Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Sys,
+                from: RUMI.into(),
+                text,
+                status: String::new(),
+                phase: Phase::Done,
+                ts,
+            },
+        ),
+        ServerMsg::Msg {
+            id,
+            scope,
+            from,
+            to,
+            text,
+            ts,
+        } => {
+            let peer = dm_peer(&ui.name, scope, &from, to.as_deref());
+            note_unread(ui, scope, peer.as_deref());
+            park_above_live(
+                ui,
+                Bubble {
+                    job_id: Some(id),
+                    scope,
+                    peer,
+                    kind: Kind::Human,
+                    from,
+                    text,
+                    status: String::new(),
+                    phase: Phase::Done,
+                    ts,
+                },
+            );
+        }
+        ServerMsg::Prog {
+            job_id,
+            scope,
+            asker,
+            runner,
+            to,
+            phase,
+            text,
+            ts,
+        } => {
+            let peer = match scope {
+                Scope::Room => None,
+                Scope::Dm => Some(if ui.name == runner {
+                    asker.clone()
+                } else {
+                    runner.clone()
+                }),
+            };
+            let _ = to;
+            if matches!(
+                phase,
+                Phase::Other
+                    | Phase::Pulse
+                    | Phase::Accepted
+                    | Phase::Blocked
+                    | Phase::Handoff
+                    | Phase::Continue
+            ) {
+                return;
+            }
+            note_unread(ui, scope, peer.as_deref());
+            if let Some(b) = ui
+                .bubbles
+                .iter_mut()
+                .rev()
+                .find(|b| b.job_id.as_deref() == Some(job_id.as_str()))
+            {
+                match phase {
+                    Phase::Thinking | Phase::Note
+                        if matches!(b.phase, Phase::Thinking | Phase::Streaming) =>
+                    {
+                        b.phase = Phase::Thinking;
+                        b.status = work_status(&b.status, &text);
+                    }
+                    Phase::Streaming => {
+                        b.phase = Phase::Streaming;
+                        b.text.push_str(&text);
+                    }
+                    Phase::Replace => {
+                        b.phase = Phase::Streaming;
+                        b.text = text;
+                    }
+                    Phase::Done => {
+                        b.phase = Phase::Done;
+                        if !text.is_empty() {
+                            b.text = text;
+                        }
+                        b.status.clear();
+                    }
+                    Phase::Error => {
+                        b.phase = Phase::Error;
+                        b.text = text;
+                        b.status.clear();
+                    }
+                    Phase::Thinking
+                    | Phase::Note
+                    | Phase::Pulse
+                    | Phase::Other
+                    | Phase::Accepted
+                    | Phase::Blocked
+                    | Phase::Handoff
+                    | Phase::Continue => {}
+                }
+            } else {
+                let bubble = Bubble {
+                    job_id: Some(job_id),
+                    scope,
+                    peer,
+                    kind: Kind::Copilot,
+                    from: runner,
+                    text: if matches!(phase, Phase::Thinking | Phase::Note) {
+                        String::new()
+                    } else {
+                        text.clone()
+                    },
+                    status: if matches!(phase, Phase::Thinking | Phase::Note) {
+                        work_status("", &text)
+                    } else {
+                        String::new()
+                    },
+                    phase: if phase == Phase::Note {
+                        Phase::Thinking
+                    } else {
+                        phase
+                    },
+                    ts,
+                };
+                if phase == Phase::Done {
+                    place_bubble(ui, bubble);
+                } else {
+                    ui.bubbles.push(bubble);
+                }
+            }
+        }
+        ServerMsg::Job { .. } | ServerMsg::Compact { .. } => {}
+        ServerMsg::Compacted { chars } => {
+            ui.toast = format!("上下文已压缩为 {chars} 字；聊天和任务记录保留");
+        }
+        ServerMsg::Cleared { scope, a, b } => apply_cleared(ui, scope, &a, &b),
+    }
+}
+
+pub(super) fn work_status(previous: &str, text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return previous.to_string();
+    }
+    let mut lines = text.lines().map(str::trim).filter(|s| !s.is_empty());
+    let current = lines.next().unwrap_or("");
+    let current = if current.starts_with("接下来：") {
+        previous.lines().next().unwrap_or("准备执行")
+    } else {
+        current
+    };
+    let current = current.strip_prefix("当前：").unwrap_or(current);
+    let mut result = format!("当前：{}", crate::prompt::clip_head(current, 96));
+    let next: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|s| s.starts_with("接下来："))
+        .collect();
+    let next = if next.is_empty() {
+        previous
+            .lines()
+            .filter(|s| s.starts_with("接下来："))
+            .collect::<Vec<_>>()
+    } else {
+        next
+    };
+    for step in next.into_iter().take(3) {
+        if !step.trim_start_matches("接下来：").trim().is_empty() {
+            result.push('\n');
+            result.push_str(&crate::prompt::clip_head(step, 96));
+        }
+    }
+    result
+}
+
+pub(super) fn park_above_live(ui: &mut UiState, bubble: Bubble) {
+    if let Some(i) = transcript::insert_at_before_live(&ui.bubbles, bubble.scope) {
+        ui.bubbles.insert(i, bubble);
+    } else {
+        ui.bubbles.push(bubble);
+    }
+}
+
+pub(super) fn place_bubble(ui: &mut UiState, bubble: Bubble) {
+    let live = ui.bubbles.iter().rposition(|b| {
+        b.kind == Kind::Copilot
+            && b.scope == bubble.scope
+            && b.from == bubble.from
+            && matches!(b.phase, Phase::Thinking | Phase::Streaming)
+    });
+    if let Some(i) = live {
+        ui.bubbles.insert(i, bubble);
+    } else {
+        ui.bubbles.push(bubble);
+    }
+}
+
+pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
+    match item {
+        Hist::Sys { text, ts } => apply_server(ui, ServerMsg::Sys { text, ts }),
+        Hist::Msg {
+            id,
+            scope,
+            from,
+            to,
+            text,
+            ts,
+        } => apply_server(
+            ui,
+            ServerMsg::Msg {
+                id,
+                scope,
+                from,
+                to,
+                text,
+                ts,
+            },
+        ),
+        Hist::Prog {
+            job_id,
+            scope,
+            asker,
+            runner,
+            to,
+            phase,
+            text,
+            ts,
+        } => apply_server(
+            ui,
+            ServerMsg::Prog {
+                job_id,
+                scope,
+                asker,
+                runner,
+                to,
+                phase,
+                text,
+                ts,
+            },
+        ),
+    }
+}
+
+pub(super) fn dm_peer(me: &str, scope: Scope, from: &str, to: Option<&str>) -> Option<String> {
+    if scope != Scope::Dm {
+        return None;
+    }
+    Some(if from == me {
+        to.unwrap_or("").to_string()
+    } else {
+        from.to_string()
+    })
+}
+
+pub(super) fn note_unread(ui: &mut UiState, scope: Scope, peer: Option<&str>) {
+    if scope != Scope::Dm {
+        return;
+    }
+    let Some(peer) = peer else { return };
+    if peer.is_empty() {
+        return;
+    }
+    let viewing = matches!(&ui.view, View::Dm(p) if p == peer);
+    if !viewing {
+        ui.unread.insert(peer.to_string());
+        ui.toast = format!("私信 · {peer}");
+    }
+}
+
+pub(super) fn visible(b: &Bubble, ui: &UiState) -> bool {
+    match &ui.view {
+        View::Room => b.scope == Scope::Room,
+        View::Dm(peer) => b.scope == Scope::Dm && b.peer.as_deref() == Some(peer.as_str()),
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    use crate::tui::tests::*;
+
+    #[test]
+    fn work_status_limits_the_plan_and_can_clear_it() {
+        let plan = work_status(
+            "",
+            "当前：监听\n接下来：甲\n接下来：乙\n接下来：丙\n接下来：丁",
+        );
+        assert_eq!(plan.lines().count(), 4);
+        assert!(!plan.contains('丁'));
+        assert_eq!(work_status(&plan, "当前：完成\n接下来："), "当前：完成");
+        assert_eq!(work_status(&plan, ""), plan);
+    }
+
+    #[test]
+    fn replay_keeps_the_error_bubble() {
+        let mut ui = sample();
+        ui.bubbles.push(Bubble {
+            job_id: None,
+            scope: Scope::Room,
+            peer: None,
+            kind: Kind::Sys,
+            from: RUMI.into(),
+            text: "连接断了: reset · ~/x".into(),
+            status: String::new(),
+            phase: Phase::Done,
+            ts: 9,
+        });
+        let seen = Hist::Sys {
+            text: "bob 进入".into(),
+            ts: 1,
+        };
+        assert!(!seen_hist(&ui, &seen));
+        apply_hist(&mut ui, seen.clone());
+        assert!(seen_hist(&ui, &seen));
+        assert!(ui.bubbles.iter().any(|b| b.text.starts_with("连接断了")));
+    }
+
+    #[test]
+    fn note_and_pulse_do_not_become_chat_rows() {
+        let mut ui = sample();
+        let before = ui.bubbles.len();
+        for phase in [Phase::Note, Phase::Pulse] {
+            apply_server(
+                &mut ui,
+                ServerMsg::Prog {
+                    job_id: "j".into(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    runner: "bob".into(),
+                    to: None,
+                    phase,
+                    text: "先看输入框".into(),
+                    ts: 2,
+                },
+            );
+        }
+        assert_eq!(ui.bubbles.len(), before);
+        assert!(ui.bubbles.iter().all(|b| b.text != "先看输入框"));
+        assert!(ui.bubbles.iter().any(|b| b.phase == Phase::Thinking));
+    }
+
+    #[test]
+    fn live_stays_under_system_message() {
+        let mut ui = sample();
+        apply_server(
+            &mut ui,
+            ServerMsg::Sys {
+                text: "收到".into(),
+                ts: 3,
+            },
+        );
+        apply_server(
+            &mut ui,
+            ServerMsg::Msg {
+                id: "later".into(),
+                scope: Scope::Room,
+                from: "carol".into(),
+                to: None,
+                text: "后来的话".into(),
+                ts: 4,
+            },
+        );
+        let sys = ui.bubbles.iter().position(|b| b.text == "收到").unwrap();
+        let msg = ui
+            .bubbles
+            .iter()
+            .position(|b| b.text == "后来的话")
+            .unwrap();
+        let spin = ui
+            .bubbles
+            .iter()
+            .position(|b| b.phase == Phase::Thinking)
+            .unwrap();
+        assert!(sys < spin, "system message should sit above the spinner");
+        assert!(msg < spin, "history should not land under the spinner");
+        assert!(sys < msg);
+    }
+}

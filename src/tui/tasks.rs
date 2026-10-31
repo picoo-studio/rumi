@@ -8,10 +8,12 @@ use tokio::sync::mpsc;
 
 use crate::protocol::{ClientMsg, Scope, Task, TaskAction, Todo, TodoStatus, RUMI};
 
+use super::workflow_ui::{self, TaskSubview};
 use super::{paint, UiState, View};
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) workflow: workflow_ui::WorkflowView,
     records: Vec<Task>,
     plans: Vec<Plan>,
     pub page: Page,
@@ -186,6 +188,11 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
     );
     ui.tasks.page_area = areas[1];
     if ui.tasks.page == Page::Tasks {
+        let area = workflow_ui::tabs(frame, ui, areas[1]);
+        if ui.tasks.workflow.subview == TaskSubview::LocalWorkflows {
+            workflow_ui::draw(frame, ui, area);
+            return None;
+        }
         let records: Vec<_> = ui
             .tasks
             .records
@@ -193,7 +200,7 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
             .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
             .cloned()
             .collect();
-        draw_tasks(frame, ui, areas[1], &records);
+        draw_tasks(frame, ui, area, &records);
         return None;
     }
     let plan = ui
@@ -539,6 +546,9 @@ pub(super) fn click(
             return true;
         }
     }
+    if ui.tasks.page == Page::Tasks && workflow_ui::click(ui, x, y) {
+        return true;
+    }
     let action = ui
         .tasks
         .hits
@@ -588,6 +598,16 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
     if !ui.tasks.page_area.contains((x, y).into()) {
         return true;
     }
+    if ui.tasks.workflow.subview == TaskSubview::LocalWorkflows {
+        workflow_ui::scroll(
+            &mut ui.tasks.workflow,
+            x,
+            y,
+            kind == MouseEventKind::ScrollUp,
+            3,
+        );
+        return true;
+    }
     if ui.tasks.agent_bar.contains((x, y).into()) {
         let selected = ui
             .tasks
@@ -624,6 +644,16 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
 }
 
 pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
+    if ui.tasks.workflow.subview == TaskSubview::LocalWorkflows {
+        workflow_ui::scroll(
+            &mut ui.tasks.workflow,
+            0,
+            0,
+            back,
+            ui.view_h.max(1) as usize,
+        );
+        return;
+    }
     let amount = (ui.tasks.list.height as usize).max(1);
     ui.tasks.offset = if back {
         ui.tasks.offset.saturating_sub(amount)
@@ -1084,11 +1114,11 @@ mod tests {
         terminal
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
-        let panel = ui.tasks.page_area;
+        let panel = ui.tasks.list;
         assert!(wheel(
             &mut ui,
             panel.x + 1,
-            panel.y + 2,
+            panel.y + 1,
             MouseEventKind::ScrollDown
         ));
         assert_eq!(ui.tasks.offset, 3);
@@ -1100,5 +1130,182 @@ mod tests {
         assert!(
             matches!(rx.try_recv().unwrap(), ClientMsg::Talk { runner, text, to: None } if runner == "worker" && text == "discuss")
         );
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use crate::tui::tests::*;
+    use crate::tui::*;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn task_plan_stays_in_working_area_and_summaries_stay_separate() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        let update = |id: &str, phase, text: &str| ServerMsg::Prog {
+            job_id: id.into(),
+            scope: Scope::Room,
+            asker: "ada".into(),
+            runner: "bob".into(),
+            to: None,
+            phase,
+            text: text.into(),
+            ts: 1_700_000_000_000,
+        };
+        apply_server(&mut ui, update("first", Phase::Thinking, "准备处理"));
+        apply_server(
+            &mut ui,
+            update(
+                "first",
+                Phase::Note,
+                "当前：监听请求\n接下来：核对 templates\n接下来：复验列表",
+            ),
+        );
+        apply_server(
+            &mut ui,
+            update("first", Phase::Thinking, "检索 · templates"),
+        );
+        let mut term = Terminal::new(TestBackend::new(72, 20)).unwrap();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        assert!(text.contains("检索 · templates"), "{text}");
+        assert!(!text.contains("当前："), "{text}");
+        assert!(!text.contains("复验列表"), "{text}");
+        let progress = text
+            .lines()
+            .find(|line| line.contains("检索 · templates"))
+            .unwrap();
+        assert!(progress.contains("bob · copilot"), "{text}");
+        assert!(!text.contains("接下来："), "{text}");
+        assert_eq!(ui.bubbles.len(), 1);
+        assert!(ui.bubbles[0].text.is_empty());
+        assert!(ui.reply_marks.is_empty(), "过程不能引用成会话");
+        apply_server(&mut ui, update("first", Phase::Done, "第一份总结"));
+        apply_server(&mut ui, update("first", Phase::Note, "过期进度"));
+        assert_eq!(ui.bubbles[0].text, "第一份总结");
+        assert!(ui.bubbles[0].status.is_empty());
+        apply_server(&mut ui, update("second", Phase::Done, "第二份总结"));
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        assert_eq!(text.matches("bob · copilot").count(), 2, "{text}");
+        assert!(!text.contains("接下来："), "{text}");
+        assert!(!text.contains("收到："), "{text}");
+        assert_eq!(ui.reply_marks.len(), 2, "每个任务总结单独引用");
+    }
+
+    #[test]
+    fn task_tabs_keyboard_preserves_draft_chat_scroll_and_running_work() {
+        let mut ui = sample();
+        let template = ui.bubbles[0].clone();
+        for i in 0..50 {
+            let mut bubble = template.clone();
+            bubble.text = format!("history-{i}");
+            ui.bubbles.push(bubble);
+        }
+        ui.input = "draft".into();
+        ui.cursor = 5;
+        ui.follow = false;
+        ui.scroll = 12;
+        let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        let scroll = ui.scroll;
+        let bubbles = ui.bubbles.len();
+        let (cancel, cancelled) = watch::channel(false);
+        let mut active = Some(Inflight {
+            cancel,
+            job: job("running"),
+            gen: 1,
+            log: Arc::new(Mutex::new(RunLog::default())),
+        });
+        let (tx, mut rx) = mpsc::channel(2);
+        room_key(
+            &mut ui,
+            tab(),
+            &mut Vec::new(),
+            &mut None,
+            Some(&tx),
+            &mut active,
+        );
+        assert!(ui.tasks.page == tasks::Page::Tasks);
+        assert_eq!(ui.input, "draft");
+        assert_eq!(ui.cursor, 5);
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        assert!(!frame_text(&terminal).contains("history-"));
+        assert_eq!(ui.scroll, scroll);
+        assert!(ui.ask_marks.is_empty() && ui.reply_marks.is_empty() && ui.name_marks.is_empty());
+        press(
+            &mut ui,
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        );
+        assert_eq!(ui.scroll, scroll);
+        press(&mut ui, complete());
+        assert_eq!(ui.input, "draft");
+        assert!(ui.tasks.page == tasks::Page::Tasks);
+        press(
+            &mut ui,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        );
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        assert!(ui.tasks.page == tasks::Page::Current);
+        assert!(frame_text(&terminal).contains("history-"));
+        assert_eq!(ui.scroll, scroll);
+        assert_eq!(ui.input, "draft");
+        assert!(!ui.follow);
+        assert_eq!(ui.bubbles.len(), bubbles);
+        assert!(active.is_some() && !*cancelled.borrow());
+        assert!(rx.try_recv().is_err());
+        ui.input = "/up".into();
+        ui.cursor = 3;
+        press(&mut ui, complete());
+        assert_eq!(ui.input, "/update");
+        ui.input = "@b".into();
+        ui.cursor = 2;
+        press(&mut ui, KeyEvent::new(KeyCode::Null, KeyModifiers::CONTROL));
+        assert_eq!(ui.input, "@bob ");
+    }
+
+    #[test]
+    fn tasks_page_does_not_edit_paste_or_submit_hidden_draft() {
+        let mut ui = sample();
+        ui.input = "/clear".into();
+        ui.cursor = 3;
+        tasks::set_page(&mut ui, tasks::Page::Tasks);
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut history = InputHist {
+            items: vec!["old draft".into()],
+            pos: Some(0),
+        };
+        for event in [
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+            Event::Key(enter()),
+            Event::Key(complete()),
+            Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+            Event::Paste("hidden paste".into()),
+        ] {
+            assert!(!handle_key(
+                &mut ui,
+                event,
+                &mut history,
+                Some(&tx),
+                &mut None
+            ));
+        }
+        apply_paste(&mut ui, Ok(clipboard::Content::Text("clipboard".into())));
+        apply_paste(&mut ui, Ok(clipboard::Content::Image(image())));
+        assert_eq!(ui.input, "/clear");
+        assert_eq!(ui.cursor, 3);
+        assert!(ui.images.is_empty());
+        assert_eq!(history.items, ["old draft"]);
+        assert_eq!(history.pos, Some(0));
+        assert!(rx.try_recv().is_err());
+        ui.input = "/cl".into();
+        press(&mut ui, tab());
+        assert!(ui.tasks.page == tasks::Page::Current);
+        assert_eq!(ui.input, "/cl");
+        press(&mut ui, tab());
+        assert_eq!(ui.input, "/clear");
     }
 }

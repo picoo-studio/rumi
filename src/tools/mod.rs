@@ -10,6 +10,7 @@
 
 mod echo;
 pub(crate) mod plan;
+pub(crate) mod workflow;
 
 use serde_json::{json, Value};
 

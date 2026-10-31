@@ -12,6 +12,8 @@ mod jobs;
 mod jobs_cli;
 mod ledger;
 mod local_intent;
+pub(crate) mod local_model;
+pub(crate) mod offline;
 mod perm;
 mod prompt;
 mod protocol;
@@ -20,6 +22,7 @@ mod theme;
 mod tools;
 mod tui;
 mod wire;
+pub(crate) mod workflow;
 
 #[cfg(test)]
 mod core_client;

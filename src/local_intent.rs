@@ -1,9 +1,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::OnceLock;
 use std::time::Duration;
 
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -100,20 +98,6 @@ impl Config {
         }
         Ok(Some(config))
     }
-}
-
-fn client() -> Result<&'static Client, String> {
-    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|error| format!("本地意图客户端创建失败：{error}"))
-        })
-        .as_ref()
-        .map_err(Clone::clone)
 }
 
 pub(crate) async fn classify(dir: Option<&Path>, text: &str) -> Result<Option<Label>, String> {
@@ -227,10 +211,15 @@ async fn completion(
     messages: serde_json::Value,
     format: serde_json::Value,
 ) -> Result<String, String> {
-    let mut response = client()?
-        .post(format!("http://{}/api/chat", config.address))
-        .timeout(Duration::from_millis(config.timeout_ms))
-        .json(&json!({
+    let adapter = crate::local_model::LocalModelAdapter::new(crate::local_model::ModelConfig {
+        address: config.address,
+        model: config.model.clone(),
+        timeout: Duration::from_millis(config.timeout_ms),
+        max_response_bytes: MAX_RESPONSE,
+    })
+    .map_err(|error| format!("本地意图客户端创建失败：{error:?}"))?;
+    adapter
+        .chat_content(json!({
             "model": config.model,
             "messages": messages,
             "stream":false,
@@ -239,38 +228,12 @@ async fn completion(
             "format": format,
             "options":{"temperature":0, "num_predict":32, "num_ctx":4096}
         }))
-        .send()
         .await
-        .map_err(|error| format!("本地意图请求失败：{error}"))?;
-    if !response.status().is_success() {
-        return Err(format!("本地意图 HTTP {}", response.status()));
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| format!("本地意图响应读取失败：{error}"))?
-    {
-        if body.len() + chunk.len() > MAX_RESPONSE {
-            return Err("本地意图响应超过 8 KiB".into());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    #[derive(Deserialize)]
-    struct Message {
-        content: String,
-    }
-    #[derive(Deserialize)]
-    struct Response {
-        message: Message,
-        done: bool,
-    }
-    let response: Response =
-        serde_json::from_slice(&body).map_err(|_| "本地意图响应不是有效的完整 JSON".to_string())?;
-    if !response.done {
-        return Err("本地意图响应尚未完成".into());
-    }
-    Ok(response.message.content)
+        .map_err(|error| match error {
+            crate::workflow::ModelError::HttpStatus(status) => format!("本地意图 HTTP {status}"),
+            crate::workflow::ModelError::ResponseTooLarge => "本地意图响应超过 8 KiB".into(),
+            other => format!("本地意图请求失败：{other:?}"),
+        })
 }
 
 #[cfg(test)]

@@ -1,0 +1,1190 @@
+//! Hub jobs responsibility.
+
+use super::*;
+
+impl Inner {
+    pub(super) fn relay_prog(&mut self, msg: &ServerMsg, watch: Option<&str>) {
+        if matches!(msg, ServerMsg::Prog { job_id, .. }
+            if self.jobs.get(job_id).is_some_and(|job| !job.review_of.is_empty()))
+        {
+            return;
+        }
+        let ServerMsg::Prog {
+            scope,
+            asker,
+            runner,
+            to,
+            ..
+        } = msg
+        else {
+            return;
+        };
+        if *scope == Scope::Room {
+            self.fanout(msg, None);
+            return;
+        }
+        self.send_person(runner, msg);
+        if asker != runner {
+            self.send_person(asker, msg);
+        }
+        if let Some(to) = to {
+            if to != runner && to != asker {
+                self.send_person(to, msg);
+            }
+        }
+        if let Some(w) = watch {
+            if w != runner && w != asker && to.as_deref() != Some(w) {
+                self.send_to(w, msg);
+            }
+        }
+    }
+
+    /// 追加到 log/jobs。不改房间、不改 log/chat、不改 hist.json。
+    pub(super) fn remember_job(&self, id: &str, phase: &str, result: &str) {
+        let Some(job) = self.jobs.get(id) else {
+            return;
+        };
+        self.archive(job, phase, result);
+    }
+
+    pub(super) fn archive(&self, job: &Job, phase: &str, result: &str) {
+        crate::jobs::persist_meta(
+            &self.data,
+            &job.id,
+            &job.asker,
+            &shown_runner(job),
+            phase,
+            &job.text,
+            result,
+            now_ms(),
+            &job.parent,
+            job.iter,
+            if job.managed {
+                "managed_task"
+            } else if !job.review_of.is_empty() {
+                "review"
+            } else if job.task {
+                "task"
+            } else {
+                ""
+            },
+            if job.scope == Scope::Room {
+                "room"
+            } else {
+                "dm"
+            },
+        );
+        if job.task || job.managed || !job.review_of.is_empty() {
+            self.publish_tasks();
+        }
+    }
+
+    pub(super) fn send_tasks(&self, name: &str) {
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        if let Some(tx) = self.clients.get(name) {
+            let mut tasks = crate::jobs::task_list(&rows, &self.person_of(name));
+            for task in &mut tasks {
+                task.todos = crate::jobs::load_plan(&self.data, &task.job_id);
+                if matches!(task.status.as_str(), "queued" | "inflight")
+                    && !self.jobs.contains_key(&task.job_id)
+                {
+                    task.status = "error".into();
+                    task.result = "执行已失联；请先检查已有工作，再手动继续。".into();
+                }
+            }
+            let _ = deliver(tx, &ServerMsg::Tasks { tasks });
+        }
+    }
+
+    pub(super) fn publish_tasks(&self) {
+        for name in &self.task_subscribers {
+            if self.clients.contains_key(name) {
+                self.send_tasks(name);
+            }
+        }
+    }
+
+    pub(super) fn relay_plan(&mut self, job_id: &str, items: Vec<crate::protocol::Todo>) {
+        let Some(job) = self.jobs.get(job_id) else {
+            return;
+        };
+        let (scope, asker, to) = (job.scope, job.asker.clone(), job.to.clone());
+        let event = ServerMsg::Plan {
+            job_id: job_id.into(),
+            scope,
+            asker: asker.clone(),
+            runner: shown_runner(job),
+            to: to.clone(),
+            items,
+        };
+        if scope == Scope::Room {
+            self.fanout(&event, None);
+        } else {
+            self.send_person(&asker, &event);
+            if let Some(to) = to {
+                self.send_person(&to, &event);
+            }
+        }
+    }
+
+    pub(super) fn start_independent(
+        &mut self,
+        name: &str,
+        who: &str,
+        text: String,
+        runner: String,
+        to: Option<String>,
+        chat: bool,
+    ) {
+        let text = text.trim().to_string();
+        let runner = runner.trim();
+        let error = if text.is_empty() {
+            Some("任务或对话不能为空")
+        } else if to.as_ref().is_some_and(|to| to != runner || to == who) {
+            Some("私信只能交给当前对方")
+        } else if self.runner_host(runner).is_none() {
+            Some("执行者不在线")
+        } else {
+            None
+        };
+        if let Some(message) = error {
+            self.send_to(
+                name,
+                &ServerMsg::Err {
+                    message: message.into(),
+                },
+            );
+            return;
+        }
+        let mut flags = AskFlags::task(None);
+        flags.task = !chat;
+        flags.managed = !chat;
+        flags.chat = chat;
+        flags.loop_on = !chat;
+        flags.edit = crate::protocol::is_rumi(runner) && self.editors.contains(who) && !chat;
+        let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
+        let line = ServerMsg::Msg {
+            id: nid(),
+            scope,
+            from: who.into(),
+            to: to.clone(),
+            text: format!("@{runner} {text}"),
+            ts: now_ms(),
+        };
+        if let ServerMsg::Msg {
+            id,
+            scope,
+            from,
+            to,
+            text,
+            ts,
+        } = &line
+        {
+            let hist = Hist::Msg {
+                id: id.clone(),
+                scope: *scope,
+                from: from.clone(),
+                to: to.clone(),
+                text: text.clone(),
+                ts: *ts,
+            };
+            if *scope == Scope::Room {
+                self.push_room(hist);
+                self.fanout(&line, None);
+            } else if let Some(peer) = to {
+                self.push_dm(who, peer, hist);
+                self.send_person(who, &line);
+                self.send_person(peer, &line);
+            }
+        }
+        self.assign(runner, scope, who, to, text, flags);
+    }
+
+    pub(super) fn control_task(
+        &mut self,
+        who: &str,
+        id: &str,
+        action: crate::protocol::TaskAction,
+    ) -> Result<(), String> {
+        use crate::protocol::TaskAction;
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let tasks = crate::jobs::task_list(&rows, who);
+        let task = tasks
+            .iter()
+            .find(|task| task.id == id)
+            .ok_or("任务不存在或不可见")?;
+        if task.from != who {
+            return Err("只能管理自己发起的任务".into());
+        }
+        match action {
+            TaskAction::Stop => {
+                let job = self
+                    .jobs
+                    .get_mut(&task.job_id)
+                    .ok_or("任务已停止或已结束")?;
+                if job.life == Life::Inflight {
+                    job.isolated_stop = true;
+                    let host = job_host(job).to_string();
+                    let job_id = job.id.clone();
+                    self.send_to(&host, &ServerMsg::Cancel { job_id });
+                } else {
+                    let job = self.jobs.remove(&task.job_id).unwrap();
+                    self.emit_terminal(&job, Phase::Error, STOPPED.into());
+                    self.promote(&job.runner);
+                }
+            }
+            TaskAction::Resume => {
+                if self
+                    .jobs
+                    .values()
+                    .any(|job| job.id == task.job_id || job.parent == task.job_id)
+                {
+                    return Err("任务已经在执行或排队".into());
+                }
+                if !matches!(
+                    task.status.as_str(),
+                    "blocked" | "error" | "done" | "inflight" | "queued"
+                ) {
+                    return Err("只能继续未验收的已停止任务".into());
+                }
+                let origin = crate::jobs::root(&rows, &task.job_id).ok_or("任务链不完整")?;
+                let mut flags = AskFlags::task(None);
+                flags.task = true;
+                flags.managed = true;
+                flags.parent = task.job_id.clone();
+                flags.iter = rows
+                    .iter()
+                    .find(|row| row.id == task.job_id)
+                    .map_or(1, |row| row.iter.saturating_add(1));
+                flags.goal = Some(origin.task.clone());
+                flags.edit = crate::protocol::is_rumi(&task.runner) && self.editors.contains(who);
+                let text = format!(
+                    "继续这项任务，先检查已完成的工作，不要盲目重复操作。\n目标：{}\n上次结果：{}",
+                    origin.task, task.result
+                );
+                if self
+                    .assign(
+                        &task.runner,
+                        task.scope,
+                        who,
+                        task.peer.clone(),
+                        text,
+                        flags,
+                    )
+                    .is_none()
+                {
+                    return Err("执行者不在线，任务未恢复".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn resume_context(
+        &self,
+        asker: &str,
+        runner: &str,
+        text: String,
+        flags: &mut AskFlags,
+    ) -> String {
+        let Some(pending) = crate::jobs::pending_tasks(&self.data, Some(asker))
+            .into_iter()
+            .find(|row| row.runner == runner)
+        else {
+            return text;
+        };
+        flags.parent = pending.id.clone();
+        flags.task = true;
+        flags.managed = pending.kind == "managed_task";
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        if let Some(origin) = crate::jobs::root(&rows, &pending.id) {
+            flags.goal = Some(format!(
+                "{}\n\n来自 {asker} 的条件更新（不替代原验收标准）：\n{text}",
+                origin.task,
+            ));
+        }
+        crate::job_loop::resume_task(&pending, &text)
+    }
+
+    pub(super) fn link_task(&self, job: &mut Job, id: &str) -> Result<(), String> {
+        if job.scope != Scope::Room {
+            return Err("私信不能关联房间任务".into());
+        }
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let owner = crate::jobs::root(&rows, &job.id).ok_or("当前任务链无法读取")?;
+        let target = rows
+            .iter()
+            .find(|row| row.id == id)
+            .ok_or("关联任务不存在")?;
+        let origin = crate::jobs::root(&rows, id).ok_or("关联任务链无效")?;
+        if target.scope != "room"
+            || origin.from != owner.from
+            || !matches!(target.kind.as_str(), "task" | "review" | "managed_task")
+            || matches!(target.phase.as_str(), "cleared")
+            || matches!(target.result.as_str(), STOPPED | "断线取消")
+        {
+            return Err("不能关联其他提出人、私信或已清空/停止的任务".into());
+        }
+        let mut cursor = target;
+        loop {
+            if cursor.phase == "cleared" {
+                return Err("不能关联已清空的任务链".into());
+            }
+            if cursor.id == job.id {
+                return Err("任务关联不能形成环".into());
+            }
+            if cursor.parent.is_empty() {
+                break;
+            }
+            cursor = rows
+                .iter()
+                .find(|row| row.id == cursor.parent)
+                .ok_or("关联任务链无效")?;
+        }
+        job.parent = id.to_string();
+        job.task = true;
+        job.managed |= origin.kind == "managed_task" || target.kind == "managed_task";
+        if owner.id != origin.id {
+            job.goal = format!(
+                "{}\n\n本次请求（不替代原验收标准）：\n{}",
+                origin.task, job.goal,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn queue_review(&mut self, job: &Job, phase: Phase, result: &str) {
+        if job.scope != Scope::Room || job.rumi || !job.task || self.reviews.contains_key(&job.id) {
+            return;
+        }
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let Some(origin) = crate::jobs::root(&rows, &job.id) else {
+            self.review_error(&job.asker, "找不到原任务，结果未自动回传");
+            return;
+        };
+        let asker = origin.from.clone();
+        self.reviews.insert(
+            job.id.clone(),
+            ReviewEvent {
+                asker: asker.clone(),
+                runner: shown_runner(job),
+                goal: job.goal.clone(),
+                result: result.to_string(),
+                phase: crate::jobs::phase_name(phase).into(),
+                review_id: String::new(),
+            },
+        );
+        if let Err(error) = self.try_save() {
+            self.review_error(&asker, &format!("回传事件保存失败：{error}"));
+            return;
+        }
+        self.deliver_reviews();
+    }
+
+    pub(super) fn review_error(&mut self, asker: &str, message: &str) {
+        crate::log_err(&self.data, message);
+        self.send_person(
+            asker,
+            &ServerMsg::Err {
+                message: message.to_string(),
+            },
+        );
+    }
+
+    pub(super) fn ack_review(&mut self, job: &Job) {
+        if !self
+            .reviews
+            .get(&job.review_of)
+            .is_some_and(|event| event.review_id == job.id)
+        {
+            return;
+        }
+        let event = self.reviews.remove(&job.review_of).unwrap();
+        if let Err(error) = self.try_save() {
+            let asker = event.asker.clone();
+            self.reviews.insert(job.review_of.clone(), event);
+            self.review_error(&asker, &format!("回传确认保存失败：{error}"));
+        }
+    }
+
+    pub(super) fn deliver_reviews(&mut self) {
+        if self.reviews.is_empty() || self.runner_host(RUMI).is_none() {
+            return;
+        }
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        for (source, event) in self.reviews.clone() {
+            if self.jobs.contains_key(&event.review_id) {
+                continue;
+            }
+            if rows.iter().any(|row| {
+                row.id == event.review_id
+                    && (matches!(row.phase.as_str(), "accepted" | "blocked" | "cleared")
+                        || (row.phase == "handoff"
+                            && rows.iter().any(|child| child.parent == row.id))
+                        || row.result == STOPPED)
+            }) {
+                self.reviews.remove(&source);
+                self.save();
+                continue;
+            }
+            if !event.review_id.is_empty() {
+                crate::jobs::persist_meta(
+                    &self.data,
+                    &event.review_id,
+                    "",
+                    "",
+                    "error",
+                    "",
+                    "断线取消",
+                    now_ms(),
+                    "",
+                    0,
+                    "",
+                    "",
+                );
+            }
+            let text = serde_json::json!({
+                "event": "task_result", "source_id": source, "from": event.asker,
+                "runner": event.runner, "goal": event.goal, "status": event.phase,
+                "result": event.result,
+            })
+            .to_string();
+            let mut flags = AskFlags::task(None);
+            flags.parent = source.clone();
+            flags.task = true;
+            flags.managed = crate::jobs::query(
+                &self.data,
+                &crate::jobs::JobQuery {
+                    id: Some(source.clone()),
+                    limit: 1,
+                },
+            )
+            .iter()
+            .any(|row| row.kind == "managed_task");
+            flags.edit = self.editors.contains(&event.asker);
+            flags.review_of = source;
+            flags.goal = Some(event.goal);
+            self.assign(RUMI, Scope::Room, &event.asker, None, text, flags);
+        }
+    }
+
+    pub(super) fn note(&mut self, text: &str) {
+        let ts = now_ms();
+        self.push_room(Hist::Sys {
+            text: text.to_string(),
+            ts,
+        });
+        self.fanout(
+            &ServerMsg::Sys {
+                text: text.to_string(),
+                ts,
+            },
+            None,
+        );
+    }
+
+    pub(super) fn assign(
+        &mut self,
+        runner: &str,
+        scope: Scope,
+        asker: &str,
+        to: Option<String>,
+        text: String,
+        mut flags: AskFlags,
+    ) -> Option<String> {
+        let editor;
+        let runner = if crate::protocol::is_rumi(runner) {
+            let Some(name) = self.runner_host(RUMI) else {
+                self.send_to(
+                    asker,
+                    &ServerMsg::Err {
+                        message: "rumi 的工作空间或 agent 描述不在线".into(),
+                    },
+                );
+                return None;
+            };
+            editor = name;
+            flags.rumi = true;
+            &editor
+        } else {
+            runner
+        };
+        let Some(host) = self.runner_host(runner) else {
+            return None;
+        };
+        let launch_now = if flags.chat {
+            !self
+                .jobs
+                .values()
+                .any(|job| job.runner == runner && job.chat && job.life == Life::Inflight)
+        } else if flags.managed {
+            self.open_slots(runner) == (0, 0)
+        } else {
+            self.can_launch(runner, flags.rumi)
+        };
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        let job_id = nid();
+        let continue_parent = flags.continue_of.clone();
+        let continue_watch = flags.watch.clone();
+        let rumi_flag = flags.rumi;
+        let review_of = flags.review_of.clone();
+        self.jobs.insert(
+            job_id.clone(),
+            Job {
+                id: job_id.clone(),
+                scope,
+                asker: asker.to_string(),
+                runner: runner.to_string(),
+                host,
+                to,
+                goal: flags.goal.unwrap_or_else(|| text.clone()),
+                text,
+                images: flags.images,
+                answer: String::new(),
+                status: String::new(),
+                life: if launch_now {
+                    Life::Inflight
+                } else {
+                    Life::Queued
+                },
+                seq,
+                edit: flags.edit,
+                rumi: flags.rumi,
+                watch: flags.watch,
+                relay_path: flags.relay_path,
+                loop_on: flags.loop_on,
+                loop_max: crate::job_loop::clamp_max(flags.loop_max),
+                parent: flags.parent,
+                iter: flags.iter.max(1),
+                task: flags.task,
+                review_of: flags.review_of,
+                chat: flags.chat,
+                isolated_stop: false,
+                managed: flags.managed,
+            },
+        );
+        if let Some(event) = self.reviews.get_mut(&review_of) {
+            let previous = event.review_id.clone();
+            event.review_id = job_id.clone();
+            if let Err(error) = self.try_save() {
+                self.jobs.remove(&job_id);
+                self.reviews.get_mut(&review_of).unwrap().review_id = previous;
+                self.review_error(asker, &format!("回传投递保存失败：{error}"));
+                return None;
+            }
+        }
+        self.remember_job(&job_id, if launch_now { "inflight" } else { "queued" }, "");
+        if let Some(parent) = continue_parent {
+            if let Some(watch) = continue_watch {
+                let (scope, asker, runner_name, to) = {
+                    let job = self.jobs.get(&job_id).unwrap();
+                    (
+                        job.scope,
+                        job.asker.clone(),
+                        shown_runner(job),
+                        job.to.clone(),
+                    )
+                };
+                self.send_to(
+                    &watch,
+                    &ServerMsg::Prog {
+                        job_id: parent,
+                        scope,
+                        asker,
+                        runner: runner_name,
+                        to,
+                        phase: Phase::Continue,
+                        text: job_id.clone(),
+                        ts: now_ms(),
+                    },
+                );
+            }
+        }
+        if rumi_flag && !launch_now && self.open_slots(runner).0 >= 2 {
+            self.note(&format!("{asker}，两段都在跑，这句先排队。"));
+        }
+        if launch_now {
+            self.launch(&job_id);
+        }
+        Some(job_id)
+    }
+
+    /// rumi inflight, other inflight.
+
+    pub(super) fn open_slots(&self, runner: &str) -> (usize, usize) {
+        let mut rumi = 0;
+        let mut other = 0;
+        for job in self.jobs.values() {
+            if job.runner != runner || job.life != Life::Inflight || job.chat {
+                continue;
+            }
+            if job.rumi {
+                rumi += 1;
+            } else {
+                other += 1;
+            }
+        }
+        (rumi, other)
+    }
+
+    pub(super) fn can_launch(&self, runner: &str, rumi: bool) -> bool {
+        if self.runner_host(runner).is_none() {
+            return false;
+        }
+        let (rumi_n, other_n) = self.open_slots(runner);
+        if rumi {
+            other_n == 0 && rumi_n < 2
+        } else {
+            rumi_n + other_n == 0
+        }
+    }
+
+    pub(super) fn launch(&mut self, id: &str) {
+        let Some(job) = self.jobs.get(id) else {
+            return;
+        };
+        let queued = job.life == Life::Queued;
+        let host = job_host(job).to_string();
+        if !self.clients.contains_key(&host) {
+            return;
+        }
+        let runner = job.runner.clone();
+        let voice = if job.chat {
+            shown_runner(job)
+        } else if host == runner || job.rumi {
+            String::new()
+        } else {
+            runner.clone()
+        };
+        let scope = job.scope;
+        let asker = job.asker.clone();
+        let to = job.to.clone();
+        let text = job.text.clone();
+        let images = job.images.clone();
+        let edit = job.edit;
+        let rumi = job.rumi;
+        let review = !job.review_of.is_empty();
+        let chat = job.chat;
+        let task = job.managed;
+        let mut transcript = self.transcript(scope, &asker, &runner);
+        if scope == Scope::Room {
+            let rows = crate::jobs::query(
+                &self.data,
+                &crate::jobs::JobQuery {
+                    id: None,
+                    limit: usize::MAX,
+                },
+            );
+            let owner = crate::jobs::root(&rows, id)
+                .map(|row| row.from.as_str())
+                .unwrap_or(&asker);
+            let agents: Vec<_> = self
+                .backend_rows()
+                .into_iter()
+                .map(|backend| {
+                    let duty = if backend.name == RUMI {
+                        None
+                    } else {
+                        crate::backends::duty(&self.data, &backend.name)
+                            .map(|body| crate::prompt::clip_head(&body, 600))
+                    };
+                    serde_json::json!({"name": backend.name, "state": backend.state, "duty": duty})
+                })
+                .collect();
+            let mut tasks = crate::jobs::room_tasks(&rows, owner, Some(&job.parent));
+            tasks.retain(|task| task["id"] != id);
+            transcript.push(Line {
+                from: crate::prompt::TASK_FROM.into(),
+                text: serde_json::json!({
+                    "request_id": id, "from": owner,
+                    "related_task": job.parent, "goal": job.goal,
+                    "tasks": tasks, "agents": agents,
+                })
+                .to_string(),
+            });
+        }
+        if let Some(job) = self.jobs.get_mut(id) {
+            job.life = Life::Inflight;
+        }
+        if queued {
+            self.remember_job(id, "inflight", "");
+        }
+        let prior = if rumi && !review && !task && !chat {
+            self.peer_progress(id, &runner)
+        } else {
+            String::new()
+        };
+        let duty = if rumi {
+            crate::backends::duty(&self.data, RUMI).unwrap_or_default()
+        } else if voice.is_empty() {
+            String::new()
+        } else {
+            crate::backends::duty(&self.data, &voice).unwrap_or_default()
+        };
+        if !prior.is_empty() {
+            self.note(&format!("{asker}，前一段走到：{prior}。"));
+        }
+        let job = self.jobs.get(id).unwrap();
+        let opening = ServerMsg::Prog {
+            job_id: id.to_string(),
+            scope,
+            asker: asker.clone(),
+            runner: shown_runner(job),
+            to: to.clone(),
+            phase: Phase::Thinking,
+            text: format!("当前：准备处理 {}", crate::copilot::one_line(&text)),
+            ts: now_ms(),
+        };
+        let watch = job.watch.clone();
+        self.relay_prog(&opening, watch.as_deref());
+        self.send_to(
+            &host,
+            &ServerMsg::Job {
+                job_id: id.to_string(),
+                scope,
+                asker,
+                to,
+                text,
+                images,
+                transcript,
+                edit,
+                rumi,
+                review,
+                voice,
+                prior,
+                duty,
+                chat,
+                task,
+            },
+        );
+    }
+
+    pub(super) fn peer_progress(&self, id: &str, runner: &str) -> String {
+        self.jobs
+            .values()
+            .filter(|j| j.id != id && j.runner == runner && j.rumi && j.life == Life::Inflight)
+            .min_by_key(|j| j.seq)
+            .map(progress_line)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn promote(&mut self, runner: &str) {
+        let chat = self
+            .jobs
+            .values()
+            .filter(|job| job.runner == runner && job.chat && job.life == Life::Queued)
+            .min_by_key(|job| job.seq)
+            .map(|job| job.id.clone());
+        if !self
+            .jobs
+            .values()
+            .any(|job| job.runner == runner && job.chat && job.life == Life::Inflight)
+        {
+            if let Some(id) = chat {
+                self.launch(&id);
+            }
+        }
+        let next = self
+            .jobs
+            .iter()
+            .filter(|(_, j)| j.runner == runner && !j.chat && j.life == Life::Queued)
+            .min_by_key(|(_, j)| j.seq)
+            .map(|(id, j)| (id.clone(), j.rumi, j.managed));
+        let Some((id, rumi, task)) = next else {
+            return;
+        };
+        if if task {
+            self.open_slots(runner) == (0, 0)
+        } else {
+            self.can_launch(runner, rumi)
+        } {
+            self.launch(&id);
+        }
+    }
+
+    pub(super) fn emit_terminal(&mut self, job: &Job, phase: Phase, text: String) {
+        self.archive(job, crate::jobs::phase_name(phase), &text);
+        if !job.review_of.is_empty() && text.is_empty() {
+            return;
+        }
+        let watch = job.watch.clone();
+        self.publish(
+            &ServerMsg::Prog {
+                job_id: job.id.clone(),
+                scope: job.scope,
+                asker: job.asker.clone(),
+                runner: shown_runner(job),
+                to: job.to.clone(),
+                phase,
+                text,
+                ts: now_ms(),
+            },
+            watch.as_deref(),
+        );
+    }
+
+    /// `/stop` 和普通终态分开。停不进闭环。
+
+    pub(super) fn finish_inflight(
+        &mut self,
+        host: &str,
+        job_id: &str,
+        phase: Phase,
+        mut text: String,
+    ) {
+        let Some(job) = self.jobs.get(job_id) else {
+            return;
+        };
+        if job_host(job) != host || job.life != Life::Inflight {
+            return;
+        }
+        if phase == Phase::Done && text.is_empty() {
+            text = job.answer.clone();
+        }
+        let stop = phase == Phase::Error && text == STOPPED;
+        let Some(job) = self.jobs.remove(job_id) else {
+            return;
+        };
+        let runner = job.runner.clone();
+        if stop && !job.chat {
+            self.emit_terminal(&job, phase, text);
+            self.ack_review(&job);
+            // 还有一段 rumi 在跑时，不要把排队的也清掉。/stop 会把两段都停掉，最后一段再清。
+            if !job.isolated_stop && self.open_slots(&runner).0 == 0 {
+                self.drop_queued(&runner);
+            }
+            self.promote(&runner);
+            return;
+        }
+        self.settle(job, phase, text);
+    }
+
+    pub(super) fn settle(&mut self, mut job: Job, phase: Phase, full: String) {
+        if job.chat {
+            self.emit_terminal(&job, phase, crate::job_loop::public_text(&full));
+            self.promote(&job.runner);
+            return;
+        }
+        if phase == Phase::Error && full.starts_with(crate::copilot::STARTUP_FAILED) {
+            self.emit_terminal(&job, phase, full.clone());
+            self.queue_review(&job, phase, &full);
+            self.ack_review(&job);
+            self.promote(&job.runner);
+            return;
+        }
+        let mut relation_error = None;
+        if let Ok(id) = crate::job_loop::task_id(&full) {
+            if !id.is_empty() && id != job.parent {
+                if let Err(error) = self.link_task(&mut job, &id) {
+                    relation_error = Some(error);
+                }
+            }
+        }
+        let marked = crate::job_loop::has_marker(&full);
+        let verdict = relation_error
+            .map(|reason| crate::job_loop::Verdict::Blocked { reason })
+            .unwrap_or_else(|| {
+                crate::job_loop::review(&crate::job_loop::Input {
+                    failed: phase == Phase::Error,
+                    text: &full,
+                    loop_on: job.loop_on,
+                    iter: job.iter,
+                    max: job.loop_max,
+                })
+            });
+        let runner = job.runner.clone();
+        job.task |= crate::job_loop::is_task(&full)
+            || matches!(
+                verdict,
+                crate::job_loop::Verdict::Continue { .. }
+                    | crate::job_loop::Verdict::Handoff { .. }
+                    | crate::job_loop::Verdict::Blocked { .. }
+            );
+        match verdict {
+            crate::job_loop::Verdict::Pass => {
+                let shown = terminal_line(&job, &full, "已完成");
+                self.emit_terminal(&job, phase, shown);
+                let relayed = phase == Phase::Done
+                    && job.scope == Scope::Room
+                    && self.relay_answer(&job, &full);
+                if !relayed {
+                    self.queue_review(&job, phase, &full);
+                }
+                self.ack_review(&job);
+            }
+            crate::job_loop::Verdict::Accept => {
+                let shown = terminal_line(&job, &full, "已验收");
+                self.emit_terminal(&job, phase, shown.clone());
+                if job.loop_on || job.task {
+                    self.archive(&job, "accepted", "");
+                    self.tell(&job, Phase::Accepted, &shown);
+                }
+                let relayed = !marked
+                    && phase == Phase::Done
+                    && job.scope == Scope::Room
+                    && self.relay_answer(&job, &full);
+                if !relayed {
+                    self.queue_review(&job, phase, &full);
+                }
+                self.ack_review(&job);
+            }
+            crate::job_loop::Verdict::Continue { task, checkpoint } => {
+                let shown = room_line(&full, &task);
+                self.emit_terminal(&job, phase, shown);
+                self.spawn_continue(&job, &task, &full, &checkpoint);
+            }
+            crate::job_loop::Verdict::Handoff { to, task } => {
+                let shown = room_line(&full, &task);
+                self.emit_terminal(&job, phase, shown);
+                self.handoff(&job, &to, &task, &full);
+                self.ack_review(&job);
+            }
+            crate::job_loop::Verdict::Blocked { reason } => {
+                let shown = room_line(&full, &reason);
+                self.emit_terminal(&job, phase, shown);
+                self.mark_blocked(&job, &reason);
+                self.queue_review(&job, Phase::Blocked, &full);
+                self.ack_review(&job);
+            }
+        }
+        self.promote(&runner);
+    }
+
+    pub(super) fn spawn_continue(
+        &mut self,
+        job: &Job,
+        task: &str,
+        full: &str,
+        checkpoint: &crate::job_loop::Checkpoint,
+    ) {
+        if self.runner_host(&job.runner).is_none() {
+            self.mark_blocked(job, "执行者不在，没法继续");
+            self.queue_review(job, Phase::Blocked, "执行者不在，没法继续");
+            self.ack_review(job);
+            return;
+        }
+        self.archive(job, "continue", "");
+        let next = crate::job_loop::continuation_task(
+            &job.goal,
+            task,
+            full,
+            checkpoint,
+            job.iter.saturating_add(1),
+        );
+        let mut flags = AskFlags::task(job.watch.clone());
+        flags.edit = job.edit;
+        flags.rumi = job.rumi;
+        flags.relay_path = job.relay_path.clone();
+        flags.loop_on = job.loop_on;
+        flags.loop_max = job.loop_max;
+        flags.parent = job.id.clone();
+        flags.iter = job.iter.saturating_add(1);
+        flags.task = job.task;
+        flags.managed = job.managed;
+        flags.review_of = job.review_of.clone();
+        flags.continue_of = Some(job.id.clone());
+        flags.goal = Some(job.goal.clone());
+        self.assign(
+            &job.runner,
+            job.scope,
+            &job.asker,
+            job.to.clone(),
+            next,
+            flags,
+        );
+    }
+
+    pub(super) fn handoff(&mut self, job: &Job, to: &str, task: &str, full: &str) {
+        let Some(target) = canon_agent(to) else {
+            self.mark_blocked(job, "交接目标无效");
+            self.queue_review(job, Phase::Blocked, "交接目标无效");
+            return;
+        };
+        let sender = shown_runner(job);
+        if target == RUMI && !job.rumi && job.scope == Scope::Room {
+            self.archive(job, "handoff", task);
+            self.queue_review(job, Phase::Handoff, full);
+            return;
+        }
+        if target == sender || job.relay_path.iter().any(|name| name == &target) {
+            self.mark_blocked(job, "同一链路不重复调用 agent");
+            self.queue_review(job, Phase::Blocked, "同一链路不重复调用 agent");
+            return;
+        }
+        if self.runner_host(&target).is_none() {
+            let why = crate::backends::offline_reason(&target, self.counts(&target));
+            self.mark_blocked(job, &why);
+            self.queue_review(job, Phase::Blocked, &why);
+            return;
+        }
+        self.archive(job, "handoff", &format!("{target} {task}"));
+        self.tell(job, Phase::Handoff, &format!("交给 {target}"));
+        let mut path = job.relay_path.clone();
+        path.push(sender.clone());
+        self.note(&dispatch_notice(&sender, task));
+        let mut flags = AskFlags::task(None);
+        flags.relay_path = path;
+        flags.parent = job.id.clone();
+        flags.loop_on = true;
+        flags.loop_max = job.loop_max;
+        flags.task = job.task;
+        flags.managed = job.managed;
+        flags.goal = Some(job.goal.clone());
+        self.assign(&target, Scope::Room, &sender, None, task.to_string(), flags);
+    }
+
+    pub(super) fn mark_blocked(&mut self, job: &Job, reason: &str) {
+        self.archive(job, "blocked", reason);
+        self.note(&format!("{} 卡住了：{reason}", shown_runner(job)));
+        self.tell(job, Phase::Blocked, reason);
+    }
+
+    /// 只打给静默派发方。房间正文仍是 Done / Error 那一行。
+
+    pub(super) fn tell(&mut self, job: &Job, phase: Phase, text: &str) {
+        let Some(watch) = job.watch.as_deref() else {
+            return;
+        };
+        self.send_to(
+            watch,
+            &ServerMsg::Prog {
+                job_id: job.id.clone(),
+                scope: job.scope,
+                asker: job.asker.clone(),
+                runner: shown_runner(job),
+                to: job.to.clone(),
+                phase,
+                text: text.to_string(),
+                ts: now_ms(),
+            },
+        );
+    }
+
+    pub(super) fn relay_answer(&mut self, job: &Job, text: &str) -> bool {
+        let Some(address) = text.trim_start().strip_prefix('@') else {
+            return false;
+        };
+        let mut names = self.agents();
+        names.extend(["rumi".to_string(), "copilot".to_string()]);
+        names.extend(self.mounts.keys().cloned());
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        names.dedup();
+        let separator = |c: char| c.is_whitespace() || "，。！？、,.!?:：;；".contains(c);
+        let Some((target, body)) = names.iter().find_map(|name| {
+            let rest = address.strip_prefix(name.as_str())?;
+            if !rest.is_empty() && !rest.starts_with(separator) {
+                return None;
+            }
+            let target = if crate::protocol::is_rumi(name) {
+                RUMI
+            } else {
+                name
+            };
+            Some((target.to_string(), rest.trim_start_matches(separator)))
+        }) else {
+            return false;
+        };
+        let sender = shown_runner(job);
+        if body.is_empty() || target == sender {
+            return false;
+        }
+        if target == RUMI && !job.rumi && job.task {
+            self.queue_review(job, Phase::Done, text);
+            return true;
+        }
+        if job.relay_path.contains(&target) {
+            self.note(&format!(
+                "{sender} → {target} 未派发：同一链路不重复调用 agent。"
+            ));
+            return false;
+        }
+        if self.runner_host(&target).is_none() {
+            self.note(&format!(
+                "{sender} → {target} 未派发：{}",
+                crate::backends::offline_reason(&target, self.counts(&target))
+            ));
+            return false;
+        }
+        let mut relay_path = job.relay_path.clone();
+        relay_path.push(sender.clone());
+        let mut flags = AskFlags::task(None);
+        flags.relay_path = relay_path;
+        flags.parent = job.id.clone();
+        flags.loop_on = job.loop_on;
+        flags.loop_max = job.loop_max;
+        flags.task = job.task;
+        flags.managed = job.managed;
+        self.note(&dispatch_notice(&sender, body));
+        self.assign(&target, Scope::Room, &sender, None, body.to_string(), flags)
+            .is_some()
+    }
+
+    pub(super) fn publish(&mut self, msg: &ServerMsg, watch: Option<&str>) {
+        let ServerMsg::Prog {
+            job_id,
+            scope,
+            asker,
+            runner,
+            to,
+            phase,
+            text,
+            ts,
+        } = msg
+        else {
+            return;
+        };
+        let hist = Hist::Prog {
+            job_id: job_id.clone(),
+            scope: *scope,
+            asker: asker.clone(),
+            runner: runner.clone(),
+            to: to.clone(),
+            phase: *phase,
+            text: text.clone(),
+            ts: *ts,
+        };
+        if *scope == Scope::Room {
+            self.push_room(hist);
+        } else if let Some(other) = to.as_deref().or(Some(asker.as_str())) {
+            self.push_dm(asker, other, hist);
+        }
+        self.relay_prog(msg, watch);
+    }
+}

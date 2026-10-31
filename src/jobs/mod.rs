@@ -5,6 +5,14 @@
 //! 查询把两边合并：同一 id 按时间叠在一起，同一时间以 `log/jobs` 为准。
 //! 没有索引的旧 hist 仍能列出。
 
+mod persist;
+mod plan;
+
+#[cfg(test)]
+pub use persist::persist;
+pub use persist::persist_meta;
+pub(crate) use plan::{load_plan, save_plan};
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -78,43 +86,6 @@ pub(crate) fn phase_name(phase: Phase) -> &'static str {
         Phase::Continue => "continue",
         Phase::Other => "other",
     }
-}
-
-/// hub 写入一条快照。盘失败就当没写，不影响派发。
-#[cfg(test)]
-pub fn persist(
-    data: &Path,
-    id: &str,
-    from: &str,
-    runner: &str,
-    phase: &str,
-    task: &str,
-    result: &str,
-    ts: u64,
-) {
-    persist_meta(
-        data, id, from, runner, phase, task, result, ts, "", 0, "", "",
-    );
-}
-
-/// 多记上游、迭代、类型和频道。新增元数据为空时保留旧行格式。
-pub fn persist_meta(
-    data: &Path,
-    id: &str,
-    from: &str,
-    runner: &str,
-    phase: &str,
-    task: &str,
-    result: &str,
-    ts: u64,
-    parent: &str,
-    iter: u32,
-    kind: &str,
-    scope: &str,
-) {
-    archive::append_job_context(
-        data, ts, id, from, runner, phase, task, result, parent, iter, kind, scope,
-    );
 }
 
 /// 最近的在前。目录不存在就返回空，不创建。
@@ -211,35 +182,6 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
             .then_with(|| a.id.cmp(&b.id))
     });
     tasks
-}
-
-pub(crate) fn save_plan(
-    data: &Path,
-    job_id: &str,
-    items: &[crate::protocol::Todo],
-) -> std::io::Result<()> {
-    let dir = data.join("log/plan");
-    std::fs::create_dir_all(&dir)?;
-    let bytes = serde_json::to_vec(items).map_err(std::io::Error::other)?;
-    let tmp = dir.join(format!("{job_id}.tmp"));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(tmp, dir.join(format!("{job_id}.json")))
-}
-
-pub(crate) fn load_plan(data: &Path, job_id: &str) -> Vec<crate::protocol::Todo> {
-    let path = data.join("log/plan").join(format!("{job_id}.json"));
-    let result = match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(error) => Err(error),
-    };
-    match result {
-        Ok(items) => items,
-        Err(error) => {
-            crate::log_err(data, &format!("任务计划读取失败 {job_id}: {error}"));
-            Vec::new()
-        }
-    }
 }
 
 pub(crate) fn room_tasks(

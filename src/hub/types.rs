@@ -1,0 +1,120 @@
+//! Hub-owned data types shared across responsibility modules.
+
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Life {
+    Queued,
+    Inflight,
+}
+
+pub(super) struct AskFlags {
+    pub(super) edit: bool,
+    pub(super) rumi: bool,
+    pub(super) images: Vec<Image>,
+    /// Silent dispatcher that should also receive DM progress.
+    pub(super) watch: Option<String>,
+    pub(super) relay_path: Vec<String>,
+    /// 失败或没做完就再派。房间任务默认开。`rumi send` 用派发字段决定。
+    pub(super) loop_on: bool,
+    pub(super) loop_max: u32,
+    pub(super) parent: String,
+    pub(super) iter: u32,
+    /// 设了的话，启动前先告诉这个上游的等待方：下一棒的 id。
+    pub(super) continue_of: Option<String>,
+    pub(super) task: bool,
+    pub(super) review_of: String,
+    pub(super) goal: Option<String>,
+    pub(super) chat: bool,
+    pub(super) managed: bool,
+}
+
+impl AskFlags {
+    pub(super) fn task(watch: Option<String>) -> Self {
+        Self {
+            edit: false,
+            rumi: false,
+            images: Vec::new(),
+            watch,
+            relay_path: Vec::new(),
+            loop_on: true,
+            loop_max: crate::job_loop::DEFAULT_MAX,
+            parent: String::new(),
+            iter: 1,
+            continue_of: None,
+            task: false,
+            review_of: String::new(),
+            goal: None,
+            chat: false,
+            managed: false,
+        }
+    }
+}
+
+pub(super) struct Job {
+    pub(super) id: String,
+    pub(super) scope: Scope,
+    pub(super) asker: String,
+    pub(super) runner: String,
+    /// Client that actually runs the job. Empty means runner is that client.
+    pub(super) host: String,
+    pub(super) to: Option<String>,
+    pub(super) text: String,
+    pub(super) goal: String,
+    pub(super) images: Vec<Image>,
+    pub(super) answer: String,
+    pub(super) status: String,
+    pub(super) life: Life,
+    pub(super) seq: u64,
+    pub(super) edit: bool,
+    pub(super) rumi: bool,
+    /// Silent session to also receive this job's DM progress. Not a peer.
+    pub(super) watch: Option<String>,
+    pub(super) relay_path: Vec<String>,
+    pub(super) loop_on: bool,
+    pub(super) loop_max: u32,
+    pub(super) parent: String,
+    pub(super) iter: u32,
+    pub(super) task: bool,
+    pub(super) review_of: String,
+    pub(super) chat: bool,
+    pub(super) isolated_stop: bool,
+    pub(super) managed: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct ReviewEvent {
+    pub(super) asker: String,
+    pub(super) runner: String,
+    pub(super) goal: String,
+    pub(super) result: String,
+    pub(super) phase: String,
+    #[serde(default)]
+    pub(super) review_id: String,
+}
+
+/// One live socket. The map key is the person's name for the seat that holds it,
+/// or `/{name}/{device}` for another device of that person.
+pub(super) struct Seat {
+    pub(super) person: String,
+    pub(super) device: String,
+    pub(super) kind: ClientKind,
+    pub(super) agent: bool,
+    pub(super) editor: bool,
+    pub(super) gen: u64,
+}
+
+pub(super) struct CompactPending {
+    pub(super) owner: String,
+    pub(super) key: String,
+    pub(super) covered: HashSet<String>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct AgentRouteRequest {
+    pub(super) data: PathBuf,
+    pub(super) text: String,
+    pub(super) agents: Vec<crate::local_intent::Agent>,
+    pub(super) hosts: Vec<String>,
+    pub(super) epoch: u64,
+}

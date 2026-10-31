@@ -1,0 +1,261 @@
+//! 会话事件循环：读帧、改房间、回推，不等人把 Copilot 跑完。
+//! Job：单 runner 同时一个 inflight，其余排队。rumi 执行中可再接一段，池子两段。断线取消该 runner 的 Job。
+//! 客户端重连后重新 Say，等新 Job 再跑。旧 id 的 Prog 无效。
+//! 完成回推：Done / Error 经 Outbox 进房间或私信。Thinking 只是转圈上的实时状态。
+//! 终态之后看闭环（`job_loop`）：验收、再开一棒、交给别的 agent，或卡住等人。还是这一份 `log/jobs`。
+//! Note / Pulse 不进房间，也不进历史。Streaming / Replace 不扇出。终稿前不画正文。
+//! 慢客户端：WouldBlock / TimedOut / Interrupted 有限重试；BrokenPipe / ConnectionReset 才断。
+//! 坏帧丢掉，不断线。未知阶段也一样。
+//! 队列满只丢旧进度，Sys / Msg / 终态必留，不因此踢人。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Mutex, Notify};
+use tokio::task::JoinHandle;
+
+use crate::protocol::{
+    dispatch_notice, nid, now_ms, valid_name, valid_source, validate_images, ClientKind, ClientMsg,
+    Device, Hist, Image, Line, Phase, Scope, ServerMsg, RUMI, STOPPED,
+};
+use crate::wire::{frame_of, read_msg, skippable_frame, write_frame};
+
+const HISTORY: usize = 80;
+const PROG_KEEP: usize = 4;
+const OUT_SOFT: usize = 48;
+const WRITE_TRIES: u32 = 3;
+
+pub(super) struct Inner {
+    token: String,
+    clients: HashMap<String, Outbox>,
+    /// Session keys that must not appear in peers or enter/leave.
+    silent: HashSet<String>,
+    /// Present for every non-silent socket, keyed like `clients`.
+    seats: HashMap<String, Seat>,
+    seat_gen: u64,
+    agents: HashSet<String>,
+    /// Mounted agent name -> owner and optional place. Not a peer. Kept across disconnect.
+    mounts: HashMap<String, crate::backends::Mount>,
+    /// Mounted names whose copilot process has answered. Not persisted.
+    ready: HashSet<String>,
+    editor: Option<String>,
+    editors: HashSet<String>,
+    room: VecDeque<Hist>,
+    dms: HashMap<String, VecDeque<Hist>>,
+    contexts: HashMap<String, crate::compact::Context>,
+    compacting: HashMap<String, CompactPending>,
+    reviews: HashMap<String, ReviewEvent>,
+    jobs: HashMap<String, Job>,
+    task_subscribers: HashSet<String>,
+    data: PathBuf,
+    seq: u64,
+    route_epoch: u64,
+}
+
+pub struct Hub {
+    pub addr: SocketAddr,
+    shutdown: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl Hub {
+    pub async fn shutdown(self) {
+        let _ = self.shutdown.send(true);
+        self.task.abort();
+    }
+
+    /// `--http-port` > 0 时在 127.0.0.1 上提供派发。0 不启动。
+    pub(crate) fn spawn_http(&self, port: u16, token: String) {
+        if port == 0 {
+            return;
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let hub = self.addr;
+        tokio::spawn(async move {
+            if let Err(e) = crate::http::serve(addr, token, hub).await {
+                crate::log_err_here(&format!("http: {e}"));
+            }
+        });
+    }
+}
+
+pub async fn start_hub(
+    host: &str,
+    port: u16,
+    token: String,
+    data: PathBuf,
+) -> std::io::Result<Hub> {
+    crate::prompt::init_agent(&data)?;
+    let listener = TcpListener::bind((host, port)).await?;
+    let addr = listener.local_addr()?;
+    let (room, dms, contexts, reviews) = load_disk(&data);
+    let editors = load_editors(&data);
+    let mounts = load_mounts(&data);
+    let inner = Arc::new(Mutex::new(Inner {
+        token,
+        clients: HashMap::new(),
+        silent: HashSet::new(),
+        seats: HashMap::new(),
+        seat_gen: 0,
+        agents: HashSet::new(),
+        mounts,
+        ready: HashSet::new(),
+        editor: None,
+        editors,
+        room,
+        dms,
+        contexts,
+        compacting: HashMap::new(),
+        reviews,
+        jobs: HashMap::new(),
+        task_subscribers: HashSet::new(),
+        data,
+        seq: 1,
+        route_epoch: 0,
+    }));
+    let (shutdown, mut flag) = watch::channel(false);
+    let hub = inner.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = flag.changed() => {
+                    if *flag.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((sock, _)) = accepted else { break };
+                    let hub = hub.clone();
+                    tokio::spawn(handle(sock, hub));
+                }
+            }
+        }
+    });
+    Ok(Hub {
+        addr,
+        shutdown,
+        task,
+    })
+}
+
+async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
+    let _ = sock.set_nodelay(true);
+    let (mut read, mut write) = sock.into_split();
+    let out = Outbox::new();
+    let writer = out.clone();
+    let (dead_tx, mut dead_rx) = watch::channel(String::new());
+    tokio::spawn(async move {
+        if let Err(why) = writer.drain(&mut write).await {
+            let _ = dead_tx.send(why);
+        }
+    });
+
+    let mut seat: Option<(String, u64)> = None;
+    let mut drop_why: Option<String> = None;
+    loop {
+        tokio::select! {
+            biased;
+            msg = read_msg::<ClientMsg>(&mut read) => {
+                match msg {
+                    Ok(mut m) => {
+                        let mut h = hub.lock().await;
+                        if seat.is_none() {
+                            match h.join(&out, m) {
+                                Ok(joined) => {
+                                    seat = Some(joined);
+                                    h.deliver_reviews();
+                                }
+                                Err(message) => {
+                                    let _ = deliver(&out, &ServerMsg::Err { message });
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        let (who, gen) = seat.clone().unwrap_or_default();
+                        if let Some(request) = h.agent_route_request(&who, &m) {
+                            drop(h);
+                            let result = crate::local_intent::route(
+                                &request.data, &request.text, &request.agents,
+                            ).await;
+                            h = hub.lock().await;
+                            if h.route_epoch != request.epoch
+                                || !h.seats.get(&who).is_some_and(|seat| seat.gen == gen)
+                            {
+                                continue;
+                            }
+                            match result {
+                                Ok(Some(crate::local_intent::Destination::Agent(target))) => {
+                                    if h.agent_route_request(&who, &m).as_ref() == Some(&request) {
+                                        if let ClientMsg::Say { runner, .. } = &mut m {
+                                            *runner = Some(target);
+                                        }
+                                    } else {
+                                        crate::log_err(&h.data, "本地 agent 候选或任务状态已变化，交回 rumi");
+                                    }
+                                }
+                                Err(error) => {
+                                    crate::log_err(&h.data, &format!("本地 agent 分派回退 rumi：{error}"));
+                                }
+                                Ok(_) => {}
+                            }
+                        }
+                        let next = h.on_client(&who, m);
+                        h.deliver_reviews();
+                        seat = Some((next, gen));
+                    }
+                    Err(e) => {
+                        if skippable_frame(&e) {
+                            crate::log_err_here(&format!("坏帧，丢掉: {e}"));
+                            continue;
+                        }
+                        if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                            drop_why = Some(e.to_string());
+                        }
+                        break;
+                    }
+                }
+            }
+            changed = dead_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let why = dead_rx.borrow().clone();
+                if !why.is_empty() {
+                    drop_why = Some(why);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some((name, gen)) = seat {
+        hub.lock().await.leave(&name, gen, drop_why.as_deref());
+    }
+    out.close();
+}
+
+mod clear;
+mod dispatch;
+mod history;
+mod jobs;
+mod join;
+mod mount;
+mod outbox;
+mod presence;
+mod types;
+mod util;
+
+#[cfg(test)]
+mod tests;
+
+use history::*;
+use mount::*;
+use outbox::*;
+use types::*;
+use util::*;

@@ -1,0 +1,234 @@
+//! Shared fixtures for responsibility-owned TUI tests.
+use super::*;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::style::Color;
+use unicode_width::UnicodeWidthStr;
+
+pub(super) fn image() -> Image {
+    Image {
+        data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=".into(),
+        mime_type: "image/png".into(),
+    }
+}
+
+pub(super) fn job(text: &str) -> JobReq {
+    JobReq {
+        job_id: text.into(),
+        scope: Scope::Room,
+        asker: "ada".into(),
+        to: None,
+        text: text.into(),
+        images: Vec::new(),
+        transcript: Vec::new(),
+        edit: false,
+        rumi: false,
+        review: false,
+        reissue: false,
+        voice: String::new(),
+        prior: String::new(),
+        duty: String::new(),
+        chat: false,
+        task: false,
+    }
+}
+
+pub(super) fn sample() -> UiState {
+    UiState {
+        name: "alice".into(),
+        peers: vec!["alice".into(), "bob".into()],
+        devices: Vec::new(),
+        agents: Vec::new(),
+        mounts: Vec::new(),
+        backends: Vec::new(),
+        places: HashMap::new(),
+        drop_voice: None,
+        rewarm: None,
+        view: View::Room,
+        bubbles: vec![
+            Bubble {
+                job_id: None,
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Human,
+                from: "bob".into(),
+                text: "登录态用什么存".into(),
+                status: String::new(),
+                phase: Phase::Done,
+                ts: 1_700_000_000_000,
+            },
+            Bubble {
+                job_id: Some("j".into()),
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Copilot,
+                from: "bob".into(),
+                text: String::new(),
+                status: "正在思考中".into(),
+                phase: Phase::Thinking,
+                ts: 1_700_000_000_000,
+            },
+        ],
+        input: String::new(),
+        images: Vec::new(),
+        cursor: 0,
+        scroll: 0,
+        follow: true,
+        toast: String::new(),
+        accept_dm: true,
+        allow_tools: false,
+        queued: 0,
+        spin: 1,
+        unread: HashSet::new(),
+        login: String::new(),
+        host_name: "mbp".into(),
+        busy: false,
+        want_join: None,
+        view_h: 10,
+        comp_i: 0,
+        comp_key: String::new(),
+        stop_queued: false,
+        stop_side: false,
+        want_restart: false,
+        want_reload: false,
+        want_update: false,
+        want_reconnect: false,
+        palette: Palette::vivid(),
+        selectable_lines: Vec::new(),
+        transcript_origin: (0, 0),
+        transcript_size: (0, 0),
+        selection_anchor: None,
+        selection_end: None,
+        ask_marks: Vec::new(),
+        reply_marks: Vec::new(),
+        name_marks: Vec::new(),
+        active_expanded: false,
+        active_toggle: None,
+        tasks: tasks::State::default(),
+    }
+}
+
+pub(super) fn enter() -> KeyEvent {
+    KeyEvent::new(KeyCode::Enter, KeyModifiers::empty())
+}
+
+pub(super) fn tab() -> KeyEvent {
+    KeyEvent::new(KeyCode::Tab, KeyModifiers::empty())
+}
+
+pub(super) fn complete() -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL)
+}
+
+pub(super) fn press(ui: &mut UiState, key: KeyEvent) -> bool {
+    let mut hist = Vec::new();
+    let mut pos = None;
+    let mut inflight = None;
+    room_key(ui, key, &mut hist, &mut pos, None, &mut inflight)
+}
+
+pub(super) fn frame_text(term: &Terminal<TestBackend>) -> String {
+    let mut text = String::new();
+    let buf = term.backend().buffer();
+    for y in 0..buf.area.height {
+        let mut x = 0;
+        while x < buf.area.width {
+            let cell = &buf[(x, y)];
+            text.push_str(cell.symbol());
+            x += UnicodeWidthStr::width(cell.symbol()).max(1) as u16;
+        }
+        text.push('\n');
+    }
+    text
+}
+
+pub(super) fn cell_x(term: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
+    let buf = term.backend().buffer();
+    let chars: Vec<char> = needle.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    for y in 0..buf.area.height {
+        let mut x = 0u16;
+        while x + chars.len() as u16 <= buf.area.width {
+            let ok = chars
+                .iter()
+                .enumerate()
+                .all(|(i, ch)| buf[(x + i as u16, y)].symbol() == ch.to_string());
+            if ok {
+                return Some(x);
+            }
+            x += 1;
+        }
+    }
+    None
+}
+
+pub(super) fn cell_y(term: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
+    let buf = term.backend().buffer();
+    let chars: Vec<char> = needle.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    for y in 0..buf.area.height {
+        let mut x = 0u16;
+        while x + chars.len() as u16 <= buf.area.width {
+            let ok = chars
+                .iter()
+                .enumerate()
+                .all(|(i, ch)| buf[(x + i as u16, y)].symbol() == ch.to_string());
+            if ok {
+                return Some(y);
+            }
+            x += 1;
+        }
+    }
+    None
+}
+
+pub(super) fn give_duty(name: &str) {
+    if let Some(dir) = crate::data_dir() {
+        let agents = dir.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join(format!("{name}.md")), "测试职责").unwrap();
+    }
+}
+
+pub(super) fn cell_at(term: &Terminal<TestBackend>, needle: &str) -> Option<(u16, u16)> {
+    let buf = term.backend().buffer();
+    let chars: Vec<char> = needle.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    for y in 0..buf.area.height {
+        let mut x = 0u16;
+        while x + chars.len() as u16 <= buf.area.width {
+            let ok = chars
+                .iter()
+                .enumerate()
+                .all(|(i, ch)| buf[(x + i as u16, y)].symbol() == ch.to_string());
+            if ok {
+                return Some((x, y));
+            }
+            x += 1;
+        }
+    }
+    None
+}
+
+pub(super) fn fg_at(term: &Terminal<TestBackend>, x: u16, y: u16) -> Option<Color> {
+    term.backend().buffer()[(x, y)].style().fg
+}
+
+pub(super) fn first_glyph(term: &Terminal<TestBackend>, y: u16) -> Option<u16> {
+    let buf = term.backend().buffer();
+    (0..buf.area.width).find(|&x| buf[(x, y)].symbol() != " ")
+}
+
+pub(super) fn hint_text(ui: &UiState) -> String {
+    super::status::hint(ui, 48)
+        .spans
+        .iter()
+        .map(|s| s.content.to_string())
+        .collect()
+}
