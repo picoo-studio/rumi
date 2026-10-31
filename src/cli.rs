@@ -64,6 +64,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let _ = std::io::stdout().flush();
         let stopped = wait_serve_stop().await;
+        // 端口先占着，把已经到套接字里的 Say 写进历史，再退出。调用方要等端口空出来才起新 hub。
+        tokio::time::sleep(Duration::from_millis(400)).await;
         hub.shutdown().await;
         remove_own_hub_meta(&data);
         stopped?;
@@ -189,6 +191,7 @@ rumi jobs：列出数据目录里的派发，默认最近 20 条。rumi jobs ID 
 /update 编译并重启。/restart 只重启 TUI。/reload 重启本机 hub 和当前 TUI，不编译；其他客户端会断线重连，执行中的任务会中断。/stop 停下。/clear 清空当前这列，重开一列。/compact 过滤闲聊、归并同类 task 摘要并压缩当前列上下文；保留聊天展示和原始任务记录。
 / 和 @ 用 Tab 补全。自己的话在右边。
 没名字时，输入 /name 起名，Tab 补本机名。记住之后下次直接进。/name 可改。本机连不上 hub 时，会在后台拉起一个。本机 hub 比当前二进制旧时，会自动重启换成新的。
+同一台机器上再开一个客户端是另一个座位，不会把先开的踢掉。已提交还没入账的话会留到重连后补发，同一句不会记两次。
 断线原因写在 error.log，房间里留一行。对话在 log/chat，每轮 copilot 全文在 log/t/。断了会重连，未完成的任务会重新向 hub 申请。/reconnect 手动重连。/stop 才清队列。"
     );
 }

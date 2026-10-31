@@ -51,6 +51,7 @@ mod tests {
             silent: false,
             device: "MacBook".into(),
             client_kind: rumi_core::protocol::ClientKind::Desktop,
+            session: String::new(),
         })
         .await
         .unwrap();

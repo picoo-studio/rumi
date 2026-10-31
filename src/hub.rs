@@ -30,6 +30,37 @@ const PROG_KEEP: usize = 4;
 const OUT_SOFT: usize = 48;
 const WRITE_TRIES: u32 = 3;
 
+/// Client ids are replay keys. Anything else gets a fresh hub id, same as before.
+fn accept_line_id(raw: &str) -> String {
+    let id = raw.trim();
+    if (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        id.to_string()
+    } else {
+        nid()
+    }
+}
+
+fn stored_msg(item: &Hist) -> Option<ServerMsg> {
+    match item {
+        Hist::Msg {
+            id,
+            scope,
+            from,
+            to,
+            text,
+            ts,
+        } => Some(ServerMsg::Msg {
+            id: id.clone(),
+            scope: *scope,
+            from: from.clone(),
+            to: to.clone(),
+            text: text.clone(),
+            ts: *ts,
+        }),
+        _ => None,
+    }
+}
+
 fn image_caption(text: &str, images: &[Image]) -> String {
     if images.is_empty() {
         text.to_string()
@@ -138,6 +169,8 @@ struct Seat {
     agent: bool,
     editor: bool,
     gen: u64,
+    /// Empty for old clients. Same person + device + session is one socket.
+    session: String,
 }
 
 struct CompactPending {
@@ -310,26 +343,36 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                                 &request.data, &request.text, &request.agents,
                             ).await;
                             h = hub.lock().await;
-                            if h.route_epoch != request.epoch
-                                || !h.seats.get(&who).is_some_and(|seat| seat.gen == gen)
-                            {
+                            let seat_live = h.seats.get(&who).is_some_and(|seat| seat.gen == gen);
+                            let route_current = seat_live && h.route_epoch == request.epoch;
+                            if route_current {
+                                match result {
+                                    Ok(Some(crate::local_intent::Destination::Agent(target))) => {
+                                        if h.agent_route_request(&who, &m).as_ref() == Some(&request)
+                                        {
+                                            if let ClientMsg::Say { runner, .. } = &mut m {
+                                                *runner = Some(target);
+                                            }
+                                        } else {
+                                            crate::log_err(
+                                                &h.data,
+                                                "本地 agent 候选或任务状态已变化，交回 rumi",
+                                            );
+                                        }
+                                    }
+                                    Err(error) => {
+                                        crate::log_err(
+                                            &h.data,
+                                            &format!("本地 agent 分派回退 rumi：{error}"),
+                                        );
+                                    }
+                                    Ok(_) => {}
+                                }
+                            } else if seat_live {
+                                // 清空使这次分派作废。座位还在，这句不入账。
                                 continue;
                             }
-                            match result {
-                                Ok(Some(crate::local_intent::Destination::Agent(target))) => {
-                                    if h.agent_route_request(&who, &m).as_ref() == Some(&request) {
-                                        if let ClientMsg::Say { runner, .. } = &mut m {
-                                            *runner = Some(target);
-                                        }
-                                    } else {
-                                        crate::log_err(&h.data, "本地 agent 候选或任务状态已变化，交回 rumi");
-                                    }
-                                }
-                                Err(error) => {
-                                    crate::log_err(&h.data, &format!("本地 agent 分派回退 rumi：{error}"));
-                                }
-                                Ok(_) => {}
-                            }
+                            // 座位已被接替：原句已经读进来，照原样入账，不丢掉。
                         }
                         let next = h.on_client(&who, m);
                         h.deliver_reviews();
@@ -535,6 +578,7 @@ impl Inner {
             text,
             ask: true,
             runner: Some(runner),
+            ..
         } = msg
         else {
             return None;
@@ -819,6 +863,30 @@ impl Inner {
         }
     }
 
+    fn find_line(&self, id: &str) -> Option<Hist> {
+        let hit = |item: &&Hist| matches!(item, Hist::Msg { id: found, .. } if found == id);
+        if let Some(item) = self.room.iter().find(hit) {
+            return Some(item.clone());
+        }
+        for log in self.dms.values() {
+            if let Some(item) = log.iter().find(hit) {
+                return Some(item.clone());
+            }
+        }
+        None
+    }
+
+    /// Same client id already in history. Ack the sender and do not start another job.
+    fn replay_line(&mut self, name: &str, id: &str) -> bool {
+        let Some(item) = self.find_line(id) else {
+            return false;
+        };
+        if let Some(msg) = stored_msg(&item) {
+            self.send_to(name, &msg);
+        }
+        true
+    }
+
     fn join(&mut self, tx: &Outbox, msg: ClientMsg) -> Result<(String, u64), String> {
         let ClientMsg::Join {
             name,
@@ -828,6 +896,7 @@ impl Inner {
             silent,
             device,
             client_kind,
+            session,
         } = msg
         else {
             return Err("先登录".into());
@@ -846,26 +915,38 @@ impl Inner {
             return Err("名字 1-24，不能有空格或 /".into());
         }
         let device = crate::device::normalize_device(&device);
+        let session = crate::device::normalize_session(&session);
         if !device.is_empty() {
-            if let Some(key) = self.seat_key(&name, &device) {
-                return self.takeover(tx, &key, &name, &device, client_kind, agent, editor);
+            if let Some(key) = self.seat_key(&name, &device, &session) {
+                return self.takeover(
+                    tx,
+                    &key,
+                    &name,
+                    &device,
+                    &session,
+                    client_kind,
+                    agent,
+                    editor,
+                );
             }
         }
-        // The name key is the dispatch address. A second device only branches
-        // off when that key is already held. Reclaiming a free name keeps
-        // mounts and assign pointed at the same person.
+        // The name key is the dispatch address. A second device or a second
+        // session only branches off when that key is already held. Reclaiming
+        // a free name keeps mounts and assign pointed at the same person.
+        // A different session does not replace the socket that is already live.
         if self.clients.contains_key(&name) || (device.is_empty() && self.live(&name)) {
             if device.is_empty() {
                 return Err("名字已被占用".into());
             }
-            return self.join_extra(tx, &name, &device, client_kind, agent, editor);
+            return self.join_extra(tx, &name, &device, &session, client_kind, agent, editor);
         }
-        self.join_primary(tx, &name, &device, client_kind, agent, editor)
+        self.join_primary(tx, &name, &device, &session, client_kind, agent, editor)
     }
 
-    fn seat_key(&self, person: &str, device: &str) -> Option<String> {
+    fn seat_key(&self, person: &str, device: &str, session: &str) -> Option<String> {
         self.seats.iter().find_map(|(key, seat)| {
-            (seat.person == person && seat.device == device).then(|| key.clone())
+            (seat.person == person && seat.device == device && seat.session == session)
+                .then(|| key.clone())
         })
     }
 
@@ -879,6 +960,7 @@ impl Inner {
         tx: &Outbox,
         name: &str,
         device: &str,
+        session: &str,
         kind: ClientKind,
         agent: bool,
         editor: bool,
@@ -898,23 +980,30 @@ impl Inner {
                 agent,
                 editor: editor && !claimed,
                 gen,
+                session: session.to_string(),
             },
         );
         self.greet(tx, name, name, true, claimed)
     }
 
     /// Second live client of `name`. The name key stays with the first seat so
-    /// dispatch and DMs keep their old address.
+    /// dispatch and DMs keep their old address. A different session on the
+    /// same device is this path, not a kick.
     fn join_extra(
         &mut self,
         tx: &Outbox,
         name: &str,
         device: &str,
+        session: &str,
         kind: ClientKind,
         agent: bool,
         editor: bool,
     ) -> Result<(String, u64), String> {
-        let key = format!("/{name}/{device}");
+        let key = if session.is_empty() {
+            format!("/{name}/{device}")
+        } else {
+            format!("/{name}/{device}/{session}")
+        };
         let gen = self.next_gen();
         let claimed = self.claim_editor(name, editor);
         self.clients.insert(key.clone(), tx.clone());
@@ -930,18 +1019,20 @@ impl Inner {
                 agent,
                 editor: editor && !claimed,
                 gen,
+                session: session.to_string(),
             },
         );
         self.greet(tx, &key, name, true, claimed)
     }
 
-    /// Same name and the same device label. Replace the socket. No new "进入".
+    /// Same name, device, and session. Replace that socket only. No new "进入".
     fn takeover(
         &mut self,
         tx: &Outbox,
         key: &str,
         name: &str,
         device: &str,
+        session: &str,
         kind: ClientKind,
         agent: bool,
         editor: bool,
@@ -970,6 +1061,7 @@ impl Inner {
                 agent,
                 editor: editor && !claimed,
                 gen,
+                session: session.to_string(),
             },
         );
         self.greet(tx, key, name, false, claimed)
@@ -1214,6 +1306,7 @@ impl Inner {
                 to,
                 runner,
                 images,
+                id,
             } => {
                 let error = if images.is_empty() {
                     Some("没有图片".to_string())
@@ -1236,12 +1329,14 @@ impl Inner {
                         to,
                         text,
                         ask: true,
+                        id,
                     }
                 } else {
                     ClientMsg::Say {
                         text,
                         ask: true,
                         runner,
+                        id,
                     }
                 };
                 (msg, images)
@@ -1328,9 +1423,18 @@ impl Inner {
                 }
                 return name.to_string();
             }
-            ClientMsg::Say { text, ask, runner } => {
+            ClientMsg::Say {
+                text,
+                ask,
+                runner,
+                id,
+            } => {
                 let text = text.trim().to_string();
                 if text.is_empty() {
+                    return name.to_string();
+                }
+                let id = accept_line_id(&id);
+                if self.replay_line(name, &id) {
                     return name.to_string();
                 }
                 let raw = runner.filter(|r| !r.is_empty());
@@ -1350,7 +1454,6 @@ impl Inner {
                     return name.to_string();
                 }
                 let ts = now_ms();
-                let id = nid();
                 let shown = image_caption(&text, &images);
                 let entry = Hist::Msg {
                     id: id.clone(),
@@ -1380,7 +1483,7 @@ impl Inner {
                     self.assign(&runner, Scope::Room, &who, None, text, flags);
                 }
             }
-            ClientMsg::Dm { to, text, ask } => {
+            ClientMsg::Dm { to, text, ask, id } => {
                 let to = to.trim().to_string();
                 let text = text.trim().to_string();
                 if to.is_empty() || text.is_empty() {
@@ -1390,6 +1493,10 @@ impl Inner {
                             message: "用法 /dm 名字 内容".into(),
                         },
                     );
+                    return name.to_string();
+                }
+                let id = accept_line_id(&id);
+                if self.replay_line(name, &id) {
                     return name.to_string();
                 }
                 if to == who {
@@ -1411,7 +1518,6 @@ impl Inner {
                     return name.to_string();
                 }
                 let ts = now_ms();
-                let id = nid();
                 let shown = image_caption(&text, &images);
                 let hist = Hist::Msg {
                     id: id.clone(),
@@ -3819,6 +3925,7 @@ mod tests {
                     silent: false,
                     device: String::new(),
                     client_kind: ClientKind::Unknown,
+                    session: String::new(),
                 },
             )
             .await
@@ -3846,6 +3953,35 @@ mod tests {
                     silent: false,
                     device: device.into(),
                     client_kind: kind,
+                    session: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+            Self { r, w }
+        }
+
+        async fn enter_session(
+            addr: SocketAddr,
+            name: &str,
+            agent: bool,
+            device: &str,
+            session: &str,
+        ) -> Self {
+            let sock = TcpStream::connect(addr).await.unwrap();
+            let _ = sock.set_nodelay(true);
+            let (r, mut w) = sock.into_split();
+            write_msg(
+                &mut w,
+                &ClientMsg::Join {
+                    name: name.into(),
+                    token: String::new(),
+                    agent,
+                    editor: false,
+                    silent: false,
+                    device: device.into(),
+                    client_kind: ClientKind::Desktop,
+                    session: session.into(),
                 },
             )
             .await
@@ -3871,6 +4007,7 @@ mod tests {
                     silent: true,
                     device: "Pixel".into(),
                     client_kind: ClientKind::Phone,
+                    session: String::new(),
                 },
             )
             .await
@@ -4214,6 +4351,7 @@ mod tests {
                 text: "deliver and verify".into(),
                 ask: true,
                 runner: Some(RUMI.into()),
+                id: String::new(),
             })
             .await;
         let ServerMsg::Job { job_id: root, .. } =
@@ -4242,6 +4380,7 @@ mod tests {
                         text: "怎么样了".into(),
                         ask: true,
                         runner: Some(RUMI.into()),
+                        id: String::new(),
                     })
                     .await;
                 let ServerMsg::Job {
@@ -4353,6 +4492,7 @@ mod tests {
                 text: "barrier".into(),
                 ask: false,
                 runner: None,
+                id: String::new(),
             })
             .await;
         until(
@@ -4373,6 +4513,7 @@ mod tests {
                     text: "direct request".into(),
                     ask: true,
                     runner: Some("coder".into()),
+                    id: String::new(),
                 })
                 .await;
             let ServerMsg::Job { job_id, asker, .. } =
@@ -4514,6 +4655,7 @@ mod tests {
                         text: "barrier".into(),
                         ask: false,
                         runner: None,
+                        id: String::new(),
                     })
                     .await;
                 until(
@@ -4553,6 +4695,7 @@ mod tests {
                     text: "followup".into(),
                     ask: true,
                     runner: Some("coder".into()),
+                    id: String::new(),
                 })
                 .await;
             let ServerMsg::Job { job_id, .. } =
@@ -4601,6 +4744,7 @@ mod tests {
                     text: "deliver".into(),
                     ask: true,
                     runner: Some("coder".into()),
+                    id: String::new(),
                 })
                 .await;
             let ServerMsg::Job { job_id, .. } =
@@ -4619,6 +4763,7 @@ mod tests {
                     text: "barrier".into(),
                     ask: false,
                     runner: None,
+                    id: String::new(),
                 })
                 .await;
             until(
@@ -4678,6 +4823,7 @@ mod tests {
                 to: None,
                 runner: Some(RUMI.into()),
                 images: vec![image(), image()],
+                id: String::new(),
             })
             .await;
         let job = until(&mut editor, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -4715,6 +4861,7 @@ mod tests {
                     to: Some("bob".into()),
                     runner: None,
                     images: vec![image()],
+                    id: String::new(),
                 })
                 .await;
         }
@@ -4778,6 +4925,7 @@ mod tests {
                     data: "broken".into(),
                     mime_type: "image/png".into(),
                 }],
+                id: String::new(),
             })
             .await;
         let err = until(&mut asker, |m| matches!(m, ServerMsg::Err { .. })).await;
@@ -4788,6 +4936,7 @@ mod tests {
                 to: None,
                 runner: Some("vision".into()),
                 images: vec![image()],
+                id: String::new(),
             })
             .await;
         let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -4830,6 +4979,7 @@ mod tests {
                 text: "这个问题怎么看".into(),
                 ask: true,
                 runner: Some(RUMI.into()),
+                id: String::new(),
             })
             .await;
         let ServerMsg::Job {
@@ -4848,6 +4998,7 @@ mod tests {
                 text: "再解释一下依据".into(),
                 ask: true,
                 runner: Some(RUMI.into()),
+                id: String::new(),
             })
             .await;
         let ServerMsg::Job {
@@ -4912,6 +5063,7 @@ mod tests {
                 text: "完成 TV 配置并验收".into(),
                 ask: true,
                 runner: Some("coder".into()),
+                id: String::new(),
             })
             .await;
         let ServerMsg::Job { job_id: first, .. } =
@@ -4943,6 +5095,7 @@ mod tests {
                 text: url.into(),
                 ask: false,
                 runner: None,
+                id: String::new(),
             })
             .await;
         assert!(!saw_job(&mut runner).await);
@@ -4952,6 +5105,7 @@ mod tests {
                 text: url.into(),
                 ask: true,
                 runner: Some("coder".into()),
+                id: String::new(),
             })
             .await;
         let ServerMsg::Job {
@@ -5046,6 +5200,7 @@ mod tests {
                 text: "还有新消息".into(),
                 ask: false,
                 runner: None,
+                id: String::new(),
             })
             .await;
         assert!(!saw_job(&mut runner).await);
@@ -5082,6 +5237,7 @@ mod tests {
                 text: "new address".into(),
                 ask: true,
                 runner: Some("coder".into()),
+                id: String::new(),
             })
             .await;
         let ServerMsg::Job {
@@ -5099,6 +5255,7 @@ mod tests {
                 text: "another update".into(),
                 ask: false,
                 runner: None,
+                id: String::new(),
             })
             .await;
         assert!(!saw_job(&mut runner).await);
@@ -5151,6 +5308,7 @@ mod tests {
             text: "someone else's update".into(),
             ask: false,
             runner: None,
+            id: String::new(),
         })
         .await;
         assert!(!saw_job(&mut runner).await);
@@ -5159,6 +5317,7 @@ mod tests {
                 to: "coder".into(),
                 text: "private update".into(),
                 ask: false,
+                id: String::new(),
             })
             .await;
         assert!(!saw_job(&mut runner).await);
@@ -5167,6 +5326,7 @@ mod tests {
                 text: "new address".into(),
                 ask: true,
                 runner: Some("coder".into()),
+                id: String::new(),
             })
             .await;
         let ServerMsg::Job {
@@ -5332,6 +5492,7 @@ mod tests {
                 text: "new address".into(),
                 ask: false,
                 runner: None,
+                id: String::new(),
             })
             .await;
         assert!(!saw_job(&mut runner).await);
@@ -5366,6 +5527,7 @@ mod tests {
             runner: None,
             text: "hi".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -5398,6 +5560,7 @@ mod tests {
             to: "bob".into(),
             text: "看一下".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         let job = until(&mut b, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -5454,6 +5617,7 @@ mod tests {
                     text: "测试消息链路".into(),
                     ask: true,
                     runner: Some(RUMI.into()),
+                    id: String::new(),
                 })
                 .await;
             let ServerMsg::Job { job_id, .. } =
@@ -5560,6 +5724,7 @@ mod tests {
                     .into(),
                     ask: true,
                     runner: Some("coder".into()),
+                    id: String::new(),
                 })
                 .await;
             let ServerMsg::Job { mut job_id, .. } =
@@ -5937,12 +6102,14 @@ mod tests {
                         text: "test".into(),
                         ask: true,
                         runner: Some("bob".into()),
+                        id: String::new(),
                     }
                 } else {
                     ClientMsg::Dm {
                         to: "bob".into(),
                         text: "test".into(),
                         ask: true,
+                        id: String::new(),
                     }
                 })
                 .await;
@@ -6024,6 +6191,7 @@ mod tests {
                 text: "test".into(),
                 ask: true,
                 runner: Some("bob".into()),
+                id: String::new(),
             })
             .await;
         let ServerMsg::Job { job_id, .. } =
@@ -6065,6 +6233,7 @@ mod tests {
             text: "看".into(),
             ask: true,
             runner: Some("bob".into()),
+            id: String::new(),
         })
         .await;
         let job = until(&mut b, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -6161,6 +6330,7 @@ mod tests {
                             text: "查日志".into(),
                             ask: true,
                             runner: Some(alias.into()),
+                            id: String::new(),
                         })
                         .await;
                 }
@@ -6216,6 +6386,7 @@ mod tests {
             text: "改一下".into(),
             ask: true,
             runner: Some(RUMI.into()),
+            id: String::new(),
         })
         .await;
         let held = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -6271,6 +6442,7 @@ mod tests {
             text: "改一下".into(),
             ask: true,
             runner: Some(RUMI.into()),
+            id: String::new(),
         })
         .await;
         let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -6305,6 +6477,7 @@ mod tests {
             to: "carol".into(),
             text: "hi".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         let err = until(&mut a, |m| matches!(m, ServerMsg::Err { .. })).await;
@@ -6329,6 +6502,7 @@ mod tests {
                 silent: false,
                 device: String::new(),
                 client_kind: ClientKind::Unknown,
+                session: String::new(),
             },
         )
         .await
@@ -6468,6 +6642,7 @@ mod tests {
                 text: "from the phone".into(),
                 ask: false,
                 runner: None,
+                id: String::new(),
             })
             .await;
         let said = until(&mut mac, |m| matches!(m, ServerMsg::Msg { .. })).await;
@@ -6488,6 +6663,7 @@ mod tests {
                 silent: false,
                 device: String::new(),
                 client_kind: ClientKind::Unknown,
+                session: String::new(),
             },
         )
         .await
@@ -6544,6 +6720,225 @@ mod tests {
             ServerMsg::Job { text, .. } if text == "keep the name"
         ));
         hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn two_sessions_keep_lines_across_takeover_and_hub_restart() {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut first = Conn::enter_session(hub.addr, "ada", true, "MacStudio", "s1").await;
+        let ok = first.recv().await;
+        assert!(matches!(ok, ServerMsg::Ok { name, .. } if name == "ada"));
+        let _ = first.recv().await;
+
+        let mut second = Conn::enter_session(hub.addr, "ada", true, "MacStudio", "s2").await;
+        let ok = second.recv().await;
+        let ServerMsg::Ok {
+            room,
+            devices,
+            peers,
+            ..
+        } = ok
+        else {
+            panic!("{ok:?}");
+        };
+        assert_eq!(peers, vec!["ada".to_string()]);
+        assert_eq!(
+            devices.iter().filter(|d| d.device == "MacStudio").count(),
+            2,
+            "a second session stays: {devices:?}"
+        );
+        assert!(
+            room.iter()
+                .any(|h| matches!(h, Hist::Sys { text, .. } if text.contains("进入"))),
+            "{room:?}"
+        );
+        let _ = second.recv().await;
+        let entered = until(
+            &mut first,
+            |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("进入")),
+        )
+        .await;
+        assert!(matches!(entered, ServerMsg::Sys { text, .. } if text.contains("MacStudio")));
+
+        first
+            .send(&ClientMsg::Say {
+                text: "第一句".into(),
+                ask: false,
+                runner: None,
+                id: "m1".into(),
+            })
+            .await;
+        let echo = until(&mut first, |m| matches!(m, ServerMsg::Msg { .. })).await;
+        assert!(
+            matches!(echo, ServerMsg::Msg { ref id, ref text, .. } if id == "m1" && text == "第一句")
+        );
+        let seen = until(&mut second, |m| matches!(m, ServerMsg::Msg { .. })).await;
+        assert!(matches!(seen, ServerMsg::Msg { ref text, .. } if text == "第一句"));
+
+        second
+            .send(&ClientMsg::Say {
+                text: "第二句".into(),
+                ask: false,
+                runner: None,
+                id: "m2".into(),
+            })
+            .await;
+        let _ = until(
+            &mut first,
+            |m| matches!(m, ServerMsg::Msg { text, .. } if text == "第二句"),
+        )
+        .await;
+        let _ = until(
+            &mut second,
+            |m| matches!(m, ServerMsg::Msg { text, .. } if text == "第二句"),
+        )
+        .await;
+
+        first
+            .send(&ClientMsg::Say {
+                text: "第一句".into(),
+                ask: false,
+                runner: None,
+                id: "m1".into(),
+            })
+            .await;
+        let again = until(
+            &mut first,
+            |m| matches!(m, ServerMsg::Msg { id, .. } if id == "m1"),
+        )
+        .await;
+        assert!(matches!(again, ServerMsg::Msg { ref text, .. } if text == "第一句"));
+
+        let mut replaced = Conn::enter_session(hub.addr, "ada", true, "MacStudio", "s1").await;
+        let ok = replaced.recv().await;
+        let ServerMsg::Ok { room, .. } = &ok else {
+            panic!("{ok:?}");
+        };
+        assert_eq!(
+            room.iter()
+                .filter(|h| matches!(h, Hist::Sys { text, .. } if text.contains("进入")))
+                .count(),
+            2,
+            "same session reconnect must not look like a new person: {room:?}"
+        );
+        assert_eq!(
+            room.iter()
+                .filter(|h| matches!(h, Hist::Msg { id, .. } if id == "m1"))
+                .count(),
+            1,
+            "{room:?}"
+        );
+        assert!(room
+            .iter()
+            .any(|h| matches!(h, Hist::Msg { text, .. } if text == "第二句")));
+
+        first
+            .send(&ClientMsg::Say {
+                text: "还在路上".into(),
+                ask: false,
+                runner: None,
+                id: "m3".into(),
+            })
+            .await;
+        let late = until(
+            &mut replaced,
+            |m| matches!(m, ServerMsg::Msg { text, .. } if text == "还在路上"),
+        )
+        .await;
+        assert!(matches!(late, ServerMsg::Msg { ref id, .. } if id == "m3"));
+
+        let chat = std::fs::read_to_string(data.join("log/chat")).unwrap();
+        assert!(chat.contains("第一句"), "{chat}");
+        assert!(chat.contains("第二句"), "{chat}");
+        assert!(chat.contains("还在路上"), "{chat}");
+        let hist = std::fs::read_to_string(data.join("hist.json")).unwrap();
+        assert_eq!(hist.matches("第一句").count(), 1, "{hist}");
+        assert!(hist.contains("第二句"), "{hist}");
+        assert!(hist.contains("还在路上"), "{hist}");
+
+        hub.shutdown().await;
+
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut back = Conn::enter_session(hub.addr, "ada", true, "MacStudio", "s1").await;
+        let ok = back.recv().await;
+        let ServerMsg::Ok { room, .. } = ok else {
+            panic!("{ok:?}");
+        };
+        assert!(room
+            .iter()
+            .any(|h| matches!(h, Hist::Msg { id, text, .. } if id == "m1" && text == "第一句")));
+        assert!(room
+            .iter()
+            .any(|h| matches!(h, Hist::Msg { id, text, .. } if id == "m2" && text == "第二句")));
+        assert!(room
+            .iter()
+            .any(|h| matches!(h, Hist::Msg { id, text, .. } if id == "m3" && text == "还在路上")));
+        back.send(&ClientMsg::Say {
+            text: "第一句".into(),
+            ask: false,
+            runner: None,
+            id: "m1".into(),
+        })
+        .await;
+        let replay = until(
+            &mut back,
+            |m| matches!(m, ServerMsg::Msg { id, .. } if id == "m1"),
+        )
+        .await;
+        assert!(matches!(replay, ServerMsg::Msg { ref text, .. } if text == "第一句"));
+        back.send(&ClientMsg::Say {
+            text: "补上的".into(),
+            ask: false,
+            runner: None,
+            id: "m4".into(),
+        })
+        .await;
+        let _ = until(
+            &mut back,
+            |m| matches!(m, ServerMsg::Msg { text, .. } if text == "补上的"),
+        )
+        .await;
+
+        let mut other = Conn::enter_session(hub.addr, "ada", false, "MacStudio", "s2").await;
+        let ok = other.recv().await;
+        let ServerMsg::Ok { room, .. } = ok else {
+            panic!("{ok:?}");
+        };
+        assert_eq!(
+            room.iter()
+                .filter(|h| matches!(h, Hist::Msg { id, .. } if id == "m1"))
+                .count(),
+            1,
+            "{room:?}"
+        );
+        assert!(room
+            .iter()
+            .any(|h| matches!(h, Hist::Msg { text, .. } if text == "补上的")));
+
+        let mut ghost = Conn::ghost(hub.addr).await;
+        let _ = ghost.recv().await;
+        ghost
+            .send(&ClientMsg::Assign {
+                text: "keep the name".into(),
+                runner: Some("ada".into()),
+                from: Some("Grok Bot".into()),
+                to: None,
+                loop_on: None,
+                loop_max: None,
+            })
+            .await;
+        let job = until(&mut back, |m| matches!(m, ServerMsg::Job { .. })).await;
+        assert!(matches!(job, ServerMsg::Job { text, .. } if text == "keep the name"));
+        let hist = std::fs::read_to_string(data.join("hist.json")).unwrap();
+        assert_eq!(hist.matches("第一句").count(), 1, "{hist}");
+        assert!(hist.contains("补上的"), "{hist}");
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[tokio::test]
@@ -6624,6 +7019,7 @@ mod tests {
                 text: "不许说".into(),
                 ask: false,
                 runner: None,
+                id: String::new(),
             })
             .await;
         let err = ghost.recv().await;
@@ -6732,6 +7128,7 @@ mod tests {
             runner: None,
             text: "hi".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -6794,6 +7191,7 @@ mod tests {
             runner: None,
             text: "hi".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -6862,6 +7260,7 @@ mod tests {
             runner: None,
             text: "hi".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -6992,6 +7391,7 @@ mod tests {
             to: "bob".into(),
             text: "私密任务".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         let ServerMsg::Job { job_id, .. } =
@@ -7053,6 +7453,7 @@ mod tests {
             runner: None,
             text: "one".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -7063,6 +7464,7 @@ mod tests {
             runner: None,
             text: "two".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         assert!(!saw_job(&mut a).await, "second job should stay queued");
@@ -7091,6 +7493,7 @@ mod tests {
             runner: None,
             text: "one".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -7101,6 +7504,7 @@ mod tests {
             runner: None,
             text: "two".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         assert!(!saw_job(&mut a).await, "queued job launched early");
@@ -7153,6 +7557,7 @@ mod tests {
             text: "改一下光标".into(),
             ask: true,
             runner: Some(RUMI.into()),
+            id: String::new(),
         })
         .await;
         let first = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -7186,6 +7591,7 @@ mod tests {
             text: "停".into(),
             ask: true,
             runner: Some(RUMI.into()),
+            id: String::new(),
         })
         .await;
         let second = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -7208,6 +7614,7 @@ mod tests {
             text: "再来".into(),
             ask: true,
             runner: Some(RUMI.into()),
+            id: String::new(),
         })
         .await;
         assert!(!saw_job(&mut owner).await, "third rumi job launched");
@@ -7248,6 +7655,7 @@ mod tests {
             runner: None,
             text: "hi".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -7301,6 +7709,7 @@ mod tests {
             runner: None,
             text: "hi".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         let again = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -7364,6 +7773,7 @@ mod tests {
             runner: None,
             text: "还在".into(),
             ask: false,
+            id: String::new(),
         })
         .await;
         let _ = until(
@@ -7389,6 +7799,7 @@ mod tests {
                 runner: None,
                 text: "记住".into(),
                 ask: false,
+                id: String::new(),
             })
             .await;
             let _ = until(
@@ -7400,6 +7811,7 @@ mod tests {
                 to: "bob".into(),
                 text: "悄悄".into(),
                 ask: false,
+                id: String::new(),
             })
             .await;
             let _ = until(
@@ -7438,6 +7850,7 @@ mod tests {
             text: "你好，重复闲聊".into(),
             ask: false,
             runner: None,
+            id: String::new(),
         })
         .await;
         until(&mut a, |m| matches!(m, ServerMsg::Msg { .. })).await;
@@ -7445,6 +7858,7 @@ mod tests {
             to: "bob".into(),
             text: "私密任务：核对账单".into(),
             ask: false,
+            id: String::new(),
         })
         .await;
         until(&mut a, |m| {
@@ -7461,6 +7875,7 @@ mod tests {
             text: "修复登录；验收登录测试".into(),
             ask: true,
             runner: None,
+            id: String::new(),
         })
         .await;
         let ServerMsg::Job { job_id, .. } =
@@ -7545,6 +7960,7 @@ mod tests {
             text: "压缩期间的新消息".into(),
             ask: false,
             runner: None,
+            id: String::new(),
         })
         .await;
         until(
@@ -7608,6 +8024,7 @@ mod tests {
             text: "继续".into(),
             ask: true,
             runner: None,
+            id: String::new(),
         })
         .await;
         let ServerMsg::Job { transcript, .. } =
@@ -7628,6 +8045,7 @@ mod tests {
             to: "alice".into(),
             text: "继续私信".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         let ServerMsg::Job { transcript, .. } = until(&mut a, |m| {
@@ -7691,6 +8109,7 @@ mod tests {
             text: "无关寒暄".into(),
             ask: false,
             runner: None,
+            id: String::new(),
         })
         .await;
         until(&mut a, |m| matches!(m, ServerMsg::Msg { .. })).await;
@@ -7712,6 +8131,7 @@ mod tests {
             text: "新任务".into(),
             ask: true,
             runner: None,
+            id: String::new(),
         })
         .await;
         let ServerMsg::Job { transcript, .. } =
@@ -7741,6 +8161,7 @@ mod tests {
             text: "保留原始上下文".into(),
             ask: false,
             runner: None,
+            id: String::new(),
         })
         .await;
         until(&mut a, |m| matches!(m, ServerMsg::Msg { .. })).await;
@@ -7794,6 +8215,7 @@ mod tests {
             text: "重新开始".into(),
             ask: true,
             runner: None,
+            id: String::new(),
         })
         .await;
         let ServerMsg::Job { transcript, .. } =
@@ -7821,6 +8243,7 @@ mod tests {
             runner: None,
             text: "记住".into(),
             ask: false,
+            id: String::new(),
         })
         .await;
         let _ = until(
@@ -7832,6 +8255,7 @@ mod tests {
             to: "bob".into(),
             text: "悄悄".into(),
             ask: false,
+            id: String::new(),
         })
         .await;
         let _ = until(
@@ -7843,6 +8267,7 @@ mod tests {
             runner: None,
             text: "在跑".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -7871,6 +8296,7 @@ mod tests {
             runner: None,
             text: "新的".into(),
             ask: true,
+            id: String::new(),
         })
         .await;
         let next = until(
@@ -7990,12 +8416,14 @@ mod tests {
             text: "@coder 看一下".into(),
             ask: true,
             runner: Some("coder".into()),
+            id: String::new(),
         })
         .await;
         bob.send(&ClientMsg::Say {
             text: "@scribe 记一下".into(),
             ask: true,
             runner: Some("scribe".into()),
+            id: String::new(),
         })
         .await;
         let first = until(
@@ -8147,6 +8575,7 @@ mod tests {
                 text: "修复 Rust 编译错误".into(),
                 ask: true,
                 runner: Some(RUMI.into()),
+                id: String::new(),
             })
             .await;
             timeout(Duration::from_secs(2), started.notified())
@@ -8174,6 +8603,7 @@ mod tests {
                     text: "帮我检查项目依赖".into(),
                     ask: true,
                     runner: Some(RUMI.into()),
+                    id: String::new(),
                 })
                 .await;
                 let followup = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -8193,6 +8623,7 @@ mod tests {
                 text: text.into(),
                 ask: true,
                 runner: Some(runner.into()),
+                id: String::new(),
             })
             .await;
             let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -8206,6 +8637,7 @@ mod tests {
             text: "修复 Rust 生命周期".into(),
             ask: true,
             runner: Some(RUMI.into()),
+            id: String::new(),
         })
         .await;
         timeout(Duration::from_secs(2), started.notified())
@@ -8238,6 +8670,7 @@ mod tests {
             text: "清空前尚未分派的 Rust 请求".into(),
             ask: true,
             runner: Some(RUMI.into()),
+            id: String::new(),
         })
         .await;
         timeout(Duration::from_secs(2), started.notified())
@@ -8259,6 +8692,7 @@ mod tests {
             text: "清空后的同步点".into(),
             ask: false,
             runner: None,
+            id: String::new(),
         })
         .await;
         loop {
@@ -8277,6 +8711,7 @@ mod tests {
             text: "修复 Rust 超时问题".into(),
             ask: true,
             runner: Some(RUMI.into()),
+            id: String::new(),
         })
         .await;
         timeout(Duration::from_secs(2), started.notified())
@@ -8418,6 +8853,7 @@ mod tests {
             text: "@coder 看一下".into(),
             ask: true,
             runner: Some("coder".into()),
+            id: String::new(),
         })
         .await;
         let job = until(
@@ -8782,6 +9218,7 @@ mod tests {
                 runner: None,
                 text: "hi".into(),
                 ask: true,
+                id: String::new(),
             })
             .await;
         let job = until(&mut alice, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -8815,6 +9252,7 @@ mod tests {
                 runner: None,
                 text: "还在".into(),
                 ask: false,
+                id: String::new(),
             })
             .await;
         let saw = timeout(Duration::from_secs(3), async {

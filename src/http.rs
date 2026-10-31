@@ -1478,6 +1478,7 @@ mod tests {
                 silent: false,
                 device: String::new(),
                 client_kind: ClientKind::Unknown,
+                session: String::new(),
             })
             .await
             .unwrap();
