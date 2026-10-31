@@ -65,6 +65,7 @@ pub struct ClientOpts {
 #[derive(Clone, PartialEq, Eq)]
 enum View {
     Room,
+    #[allow(dead_code)] // 私聊入口已移除，保留视图供兼容逻辑和测试使用。
     Dm(String),
 }
 

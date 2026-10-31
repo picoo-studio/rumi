@@ -5832,7 +5832,7 @@ mod tests {
         .await;
         let ServerMsg::Job {
             job_id: scribe,
-            voice,
+            voice: _,
             text,
             asker,
             ..

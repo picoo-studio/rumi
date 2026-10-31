@@ -1744,6 +1744,7 @@ mod tests {
         assert_eq!(ui.palette.mention, Color::Rgb(90, 170, 255));
     }
 
+    #[test]
     fn email_is_not_a_mention() {
         let ui = sample();
         let spans = paint_mentions(&ui, "user@bob.com", Style::default());
