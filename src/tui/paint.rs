@@ -1,10 +1,41 @@
 //! 对齐、折行、裁切。部位共用，少改。
 
+use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(super) const PROMPT: &str = "❯ ";
+
+pub(super) fn scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    content_length: usize,
+    position: usize,
+    palette: &crate::theme::Palette,
+) {
+    let viewport = area.height as usize;
+    if area.is_empty() || content_length <= viewport {
+        return;
+    }
+    // Ratatui 0.29 adds the viewport when calculating the thumb's size.
+    let mut state = ScrollbarState::new(content_length - viewport + 1)
+        .position(position.min(content_length - viewport))
+        .viewport_content_length(viewport);
+    frame.render_stateful_widget(
+        Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .track_style(Style::default().fg(palette.dim))
+            .thumb_symbol("│")
+            .thumb_style(Style::default().fg(palette.accent)),
+        area,
+        &mut state,
+    );
+}
 
 pub(super) fn wrap_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
     if width == 0 {

@@ -14,14 +14,38 @@ Each room or DM job gets a bounded pack with labeled sections, not the archive d
 automatically mounted on the active editing workspace. Both old names remain
 routing aliases; completion and the mount table use `rumi-bot`. Bare room
 messages use it too. All three names share the same two-turn execution pool.
-Authorized jobs use the normal tool-enabled Copilot prompt directly: no
-EDIT/CHAT classifier, editor-only scope, or separate text-only chat mode.
+Authorized tasks use the normal tool-enabled Copilot prompt directly, without
+a mandatory EDIT/CHAT classifier or editor-only scope. Standalone conversation
+can use the conservative no-tool lane described below.
 Editing grants and `permissions.json` still apply. A completed answer is
 published once, without a second copy as a system notice.
 Identity prompts tell agents not to prefix or sign replies with their names;
 the interface already displays the sender.
 
 ### 任务报告
+
+桌面仅保留 **current / tasks** 两个页签：current 显示会话与当前计划，
+tasks 页左侧显示任务列表，右侧显示选中任务的详情，不占用 current 页空间。
+列表仅展示状态与事项；上方「全部 / agent」页签按执行者筛选，页签较多时可在页签行滚轮切换。
+Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可点击页签或用 `/tasks` 切页。
+仅 current 显示输入区；tasks 不接收输入或粘贴，底部只保留状态提示，Tab / Shift-Tab 直接切回 current。
+切页保留草稿与聊天滚动位置；Ctrl-Space 也可补全（↑↓ 选择），未登录仍可用 Tab 补本机名。
+任务页的列表、详情独立滚动，PageUp / PageDown 翻动列表。
+列表、详情及 current 会话在内容溢出时显示竖向滚动条；滚轮按悬停区域滚动。
+
+- `/task [@agent] 内容` 新建独立任务；房间默认交给 `rumi-bot`，私信交给当前对方。
+  同一执行者的独立任务串行排队，任务链合为一项；面板可单独停止、继续或发起对话。
+- `/chat [@agent] 内容` 走独立只读模型通道，执行长任务时也能讨论；
+  不调用工具、不自动修改、恢复或验收任务。要影响原执行，仍使用原有追问／指令入口。
+- `/task` 创建的任务不随 `/clear` 清除或中断。断线／Hub 重启后从任务账本恢复展示，
+  不自动重放未知副作用；检查已有工作后手动继续。既有普通 `@` 与清空行为保持不变。
+- 会话 todos 由可选本地工具 `rumi_plan` 结构化上报：顶部显示当前步骤与完成比例，
+  面板显示清单。不解析任意 SQL 或正文猜状态，不自动把清单完成当作任务验收。
+  该工具同样遵守 `permissions.json`；使用工具白名单时需允许 `rumi_plan` 或 `rumi_*`。
+
+任务复用 `log/jobs`，todo 快照存于 `log/plan/<job-id>.json`，不挤进聊天正文。
+私信任务、结果和 todos 只向双方发送；仅发起人可操作任务。此任务面板仅实现桌面端。
+需更新 Hub 与桌面客户端后生效；不会自动重启当前运行实例。
 
 任务实际开始时在人名旁显示单行进度（排队时不假报开工）：
 只显示当前正在做的事情（例如「检索 · templates」）；过长截断，不换行、不提示下一步。
@@ -94,8 +118,10 @@ into `INTENT` when the description is first created; later changes belong in
 `DISPATCH` holds rumi-bot's collaboration policy: decide whether to answer or
 explicitly hand off, avoid duplicate full answers, and keep responding to follow-up
 questions. Older descriptions without this section use the built-in policy;
-custom descriptions are not overwritten. The Rust hub routes explicit requests
-and handoffs; it does not wake multiple agents to compete on a new message.
+custom descriptions are not overwritten. With a local model configured, the
+Rust hub can first select one matching expert for an unaddressed room request;
+rumi retains ambiguous dispatch and task coordination. Explicit requests and
+handoffs keep their existing routes; agents never compete on the same message.
 
 Included on every such prompt:
 
@@ -118,9 +144,11 @@ room and each DM. New messages during compression remain outside the snapshot;
 failed compression leaves the old context intact. `/clear` also drops that
 column's summary and invalidates pending compression.
 
-Included only when the user message contains 日志, 上一轮, or 留档:
+Included only when the user message contains 日志 or 留档:
 
 - **上一轮摘录** — head and tail of that previous turn, clipped, with a reminder not to write out secrets.
+
+Referring to 上一轮 alone keeps the summary, without adding the raw excerpt.
 
 Not pasted in: the whole of `log/chat`, older turns, and full run events. Those stay on disk under `log/`. The steer prompt stays a two-line judgment and does not use this pack.
 
@@ -168,7 +196,7 @@ installed binary, without compiling. It preserves the hub's bind address,
 TCP/HTTP ports, token, and data directory, and the TUI's command-line options.
 Other clients disconnect and reconnect; running jobs are interrupted.
 Remote hubs are not restarted. `/restart` restarts only the current TUI;
-`/update` builds before restarting it. `/reload` is also available in Tab
+`/update` builds before restarting it. `/reload` is also available in Ctrl-Space
 completion and `/help`.
 
 `rumi send` does not join the room. It posts one system line and starts a job on an online agent. The default source is `Grok Bot` (`--from`); that label is not a peer. The room shows `从 Grok Bot 收到：…` (long text is truncated; the job keeps the full task). The dispatcher never appears in presence and never writes enter/leave.
@@ -270,21 +298,187 @@ The hub appends the next stage to `log/jobs`. `continue` opens another job on th
 Automatic continuations keep the original goal separately from the current step,
 including across handoffs, instead of nesting earlier continuation prompts.
 A `continue` decision may include
-`"checkpoint":{"verified":["..."],"pending":["..."],"evidence":["..."]}`.
-The next turn receives these bounded progress sections (up to six entries of
-240 characters each) and the next step; agents without a checkpoint retain the
+`"checkpoint":{"acceptance":"one verifiable next-turn condition","verified":["..."],"pending":["..."],"evidence":["..."]}`.
+The optional acceptance condition is capped at 240 characters. The next turn
+receives relevant progress sections (up to six entries of 240 characters each)
+and the next step; agents without a checkpoint retain the
 bounded previous-result excerpt. Checkpoints do not grant authorization or
-replace acceptance against the original goal.
+replace acceptance against the original goal. Passing a slice does not accept
+the whole task: unfinished work continues or hands off with its evidence.
+
+Normal Copilot turns bound each create/send RPC to 20 seconds, model waiting
+between tool batches to 120 seconds, and each individual tool to 300 seconds.
+Streaming fragments, heartbeats, and completion of another parallel tool do not
+extend a deadline. Timeouts stop waiting, request abort of that session only,
+and return a blocked result rather than automatically retrying the operation.
+Abort and cleanup requests each have a two-second bound; abort failure is reported.
+An external tool's side effects may remain uncertain even after abort, so results
+must be checked before any replay. The shared engine and other sessions are not
+killed. Explicit stop retains its existing semantics. `/compact` keeps unlimited
+model waiting; its control-plane RPCs remain bounded.
+
+Turn logs add a numeric `timing` section: `preflight_ms` (engine startup/queueing),
+`setup_ms`, `model_wait_ms`, `tool_wait_ms`, nullable `first_tool_result_ms`,
+and nullable `first_text_ms` (first nonempty model answer, not reasoning/status).
+`response_ms` ends when the model result is ready; `total_ms` includes startup,
+queueing and session cleanup before returning the complete reply to the client.
+These are runner timings, not client-network/rendering measurements.
+`kind`, `prompt_bytes`, `success`, `model_calls`, `tool_calls`, reported `model`, `input_tokens` and
+`cache_read_tokens` help compare lanes and cache use. Parallel tools count as wall-clock waiting, not summed tool durations;
+the first tool result is an observation, not proof of business acceptance.
+
+Desktop rumi-bot uses a conservative local conversation lane: unambiguous
+greetings, and self-contained thanks/small talk without task candidates, use the
+same configured model with low reasoning and no tools. Replies are generated,
+not canned greetings. Rules run first; an optional local model can supplement
+standalone conversation detection as described below. This lane carries
+identity and recent conversation, omits task/agent inventories and archive
+lookups, removes coding instructions, and retains the SDK safety section.
+Unknown messages, numbered choices, “继续”, “好了没”, linked chains, running-turn
+follow-ups, reviews, images and explicitly addressed workers stay on the task
+path. Ambiguous acknowledgements do not select or accept a task. The conversation
+lane cannot emit task associations or dispatch decisions, even if the model
+returns them. No-tool permissions are enforced in the session, not just prose.
+
+Identity and contracts move to a stable system prefix; history, task state and
+current input remain turn data, including when a mounted agent has a role file.
+Task sessions retain the configured reasoning effort.
+Their SDK tool-efficiency section prioritizes batching deterministic steps,
+reusing verified collectors, bounded condition waits and propagating script
+failures, without removing safety instructions or changing permissions.
+Read-only/no-tool requests and compaction retain their configured reasoning.
+Execution processes request native deferred tool
+discovery via the CLI's `TOOL_SEARCH` feature flag; availability still depends on
+the installed CLI/model and upstream feature assignment. Permission policy is
+unchanged. Processes remain pooled, but sessions stay isolated per turn; this
+change does not claim session/MCP connection reuse or a three-second SLA.
+
+An optional `agent-models.json` in the data directory selects a model for each
+named tool-enabled worker, for example `{"max-restaurant":"gpt-6-luna"}`.
+The map is read on each turn. Unlisted workers, the coordinator, editor,
+reviews, conversation and compaction retain the CLI model. Model selection
+does not change reasoning effort, permissions or acceptance requirements.
+Malformed configuration and unavailable models fail explicitly; there is no
+silent model fallback.
+
+Run `cargo test --lib copilot::tests::live_chat_latency -- --ignored --exact --nocapture`
+for an explicit 40-request comparison (20 per lane, same reported model).
+It compares synthetic greetings outside the repository, reports startup separately
+and P95 first-text/result/complete-return timings, and fails on tools or model
+mismatch. The latency target remains P95 ≤ 3 seconds, not merely an earlier spinner.
+
+#### Optional local intent model
+
+Install Ollama (`brew install ollama` on macOS), start a loopback-only server
+with cloud models disabled, then pull the model in another terminal:
+
+```sh
+OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NO_CLOUD=1 OLLAMA_KEEP_ALIVE=30m ollama serve
+OLLAMA_HOST=127.0.0.1:11434 ollama pull qwen3:4b
+```
+
+Add `local-intent.json` to the Rumi data directory:
+
+```json
+{"model":"qwen3:4b","address":"127.0.0.1:11434","timeout_ms":1500}
+```
+
+The file is optional and read for each eligible turn. Only literal loopback
+addresses are allowed; proxies, redirects and cloud model names are disabled.
+For the conversation classifier, only the current user message (at most 512 characters), fixed instructions and
+fixed classification examples go to the classifier, not history, task state,
+role files or tools. It runs without thinking and produces
+strict JSON: `chat`, `task`, `progress` or `unclear`. Only `chat` can enter the
+existing no-tool lane; every other result keeps the original task/cloud path.
+This does not replace the answer model, planner, execution model or control
+steering, and cannot grant tools, stop work, associate or accept tasks.
+
+Existing task candidates/links, compacted task context, running-turn follow-ups,
+reviews, images and named workers bypass the model. Deterministic greetings and
+controls do not wait for inference. Concurrent classifications do not queue.
+Unavailable/busy service, invalid configuration/output and timeouts preserve
+the original route and report the reason in `error.log` and the turn's `intent`
+section, without copying the message or raw model output. The timeout covers
+the HTTP response and must be 100–5000 ms. Cold loading can exceed the default
+budget and safely fall back; models remain loaded for 30 minutes after use.
+Keep the server running; it is not automatically started by Rumi.
+
+Run `cargo test --lib local_intent::tests::live_chinese_routing -- --ignored --exact --nocapture`
+for 20 real Chinese routing cases, including operations, follow-ups and prompt
+injection. It warms the model separately, then reports classifier P50/P95 under
+the configured deadline. These timings do not include cloud reply generation
+or task execution.
+On the development machine (24 GB Apple Silicon, Ollama 0.40.13, Qwen3 4B Q4_K_M),
+all 20 routing cases passed with warm P50 654 ms, P95 845 ms and max 908 ms
+using the shared 4096-token context.
+This checks chat versus the original route, not perfect four-class accuracy or
+a universal latency guarantee; control decisions never use these labels.
+
+The hub also uses the same configuration for **local agent selection** before
+rumi dispatch. Unaddressed desktop room requests can go directly to one reachable
+agent with a nonempty `agents/{name}.md`; unmounted/offline agents without an
+execution host are not candidates. The selector receives only the current text,
+candidate names and short role excerpts (the first 240 characters of `## 角色`,
+or the description head when that section is absent), plus fixed examples.
+No conversation history, private messages, task records, context files or tools
+are sent. The output is a strict, range-checked candidate ID, not rewritten task
+text, a tool call or a permission grant.
+
+A unique role match bypasses the rumi assignment turn and uses normal worker
+execution, queueing, sender identity and acceptance/review rules. General chat,
+unmatched/ambiguous requests, multi-agent work and explicit model uncertainty
+go to rumi. Malformed results, unavailable/busy service or the configured timeout
+also return to rumi, with errors in `error.log`. There are at most eight
+candidates; larger rosters and messages over 512 characters bypass selection.
+Explicit `@agent`/`@rumi`, private messages, images, control messages, mounting
+requests, existing task candidates, running work for the sender and compacted
+room context preserve the original route rather than guessing task associations.
+The hub mutex is released during inference; role/host/task changes invalidate
+the selection, and `/clear` cancels a pending selection instead of reviving it.
+
+Run `cargo test --lib local_intent::tests::live_agent_routing -- --ignored --exact --nocapture`
+with the `max-bridge` and `max-restaurant` role files to reproduce the live
+selection check. On the same machine, all 13 cases passed: six expert matches
+and seven rumi fallbacks, warm P50 473 ms and P95/max 511 ms. This is a finite
+sample, not a guarantee of perfect routing. This feature runs in the **hub**:
+after building, an idle-time `/reload` is needed for an existing local hub;
+`/restart` alone only replaces the TUI. Reload interrupts running tasks, so
+do not use it while work must be preserved.
+
+Run `cargo test --lib copilot::tests::live_execution_latency -- --ignored --exact --nocapture`
+for eight real read-only tasks (four per lane, alternating order). It compares
+the previous execution profile with the optimized profile on the same reported
+model, checks valid JSON totals and detection of an invalid fixture, and reports
+mean/median latency plus model/tool call counts. This synthetic check is not a
+browser end-to-end benchmark or a latency guarantee.
+Set `RUMI_BENCH_MODEL` to compare a candidate execution model instead of requiring
+the same model in both lanes; the test checks the reported candidate model ID.
+
+Engine startup failures add `preflight` (`stage:"startup"`, `elapsed_ms`,
+`task_sent:false`) and `error` sections before any model input is sent.
+They remain errors, without business-loop continuation or interpreting error text
+as model decisions. Ordinary questions do not become pending tasks; existing tasks
+remain unaccepted and their failure is still returned to the coordinator.
 
 Jobs also show a `task` kind for work that needs delivery and acceptance.
 An agent can mark it with `"kind":"task"` in its `RUMI_LOOP` object;
 continue, handoff, and blocked decisions mark it automatically. Ordinary
 accepted questions are not added to the pending task list.
 
-Bare desktop room input goes to rumi-bot; `@agent` goes directly to that agent.
+Bare desktop room input uses local expert selection when eligible and configured,
+otherwise rumi-bot; `@agent` goes directly to that agent.
 Both receive the original sender's room task state and available agents. The model
 links a follow-up by adding an exact `"task_id":"..."` to its `RUMI_LOOP` object;
 the hub validates ownership and scope instead of picking the newest task.
+Unlinked task candidates carry `detail:false`, with goal/step summaries of up to
+160 characters and result summaries of up to 240. The linked chain retains full
+stored details, including its latest blocked/done/error source across continuation
+wrappers. To obtain full candidate evidence, associate its exact `task_id` and
+continue; the hub supplies details on the next turn, including to remote runners.
+When the archive is locally accessible, `rumi jobs show ID` is another option.
+Do not interpret a clipped choice or claim acceptance from a summary.
+Available-agent duties are capped at 600 characters;
+the selected agent's own role is still loaded separately. Archives are not rewritten.
 Ambiguous updates require clarification. Other agents are not automatically awakened.
 For blocked tasks, the stored result keeps both the latest blocker and the preceding
 answer, including numbered choices, within the existing result budget. A short
@@ -293,6 +487,8 @@ benefit when read, without rewriting the archive.
 Status-only questions about an already queued or running worker finish as ordinary
 answers, without linking or accepting that task. The worker keeps running and its
 result returns as an event; observers should not spend continuation rounds polling it.
+Greetings do not trigger historical lookups or resume old tasks. Recent small talk,
+idle agents or an empty task list alone do not prove that no unfinished work exists.
 
 An agent's task result returns to rumi-bot as a targeted, persisted event. Rumi's
 `DISPATCH` and `REVIEW` policies decide whether to continue, hand off, clarify, or

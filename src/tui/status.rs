@@ -25,8 +25,9 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             Style::default().fg(ui.palette.dim),
         ));
     }
-    let completing = !hits(ui).is_empty();
-    let holding = !ui.images.is_empty();
+    let tasks = ui.tasks.page == super::tasks::Page::Tasks;
+    let completing = !tasks && !hits(ui).is_empty();
+    let holding = !tasks && !ui.images.is_empty();
     let queued = (ui.queued > 0).then(|| format!("排队 {}", ui.queued));
     let link = (ui.busy && !completing && !holding).then(|| {
         if ui.name.is_empty() {
@@ -41,7 +42,9 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         }
         _ => None,
     };
-    let parts: &[(&str, &str)] = if completing {
+    let parts: &[(&str, &str)] = if tasks {
+        &[("tab", "切页")]
+    } else if completing {
         &[("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]
     } else if holding {
         &[("enter", "发送图片"), ("backspace", "移除")]
@@ -50,7 +53,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     } else if link.is_some() {
         &[]
     } else {
-        &[("/", "命令")]
+        &[("tab", "切页"), ("/", "命令")]
     };
     let mut labels = Vec::new();
     if let Some(q) = queued.as_deref() {

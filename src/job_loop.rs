@@ -28,6 +28,7 @@ pub(crate) const MAX_CAP: u32 = 32;
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub(crate) struct Checkpoint {
+    pub acceptance: String,
     pub verified: Vec<String>,
     pub pending: Vec<String>,
     pub evidence: Vec<String>,
@@ -162,6 +163,11 @@ pub(crate) fn continuation_task(
         origin.trim(),
         step.trim(),
     );
+    if !checkpoint.acceptance.trim().is_empty() {
+        text.push_str("\n本轮验收点：\n");
+        text.push_str(&crate::prompt::clip_head(checkpoint.acceptance.trim(), 240));
+        text.push('\n');
+    }
     for (label, items) in [
         ("已验证", &checkpoint.verified),
         ("待完成", &checkpoint.pending),
@@ -449,11 +455,15 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
 
     #[test]
     fn checkpoint_is_optional_bounded_and_invalid_shapes_block() {
-        let text = r#"RUMI_LOOP {"decision":"continue","task":"远端复验","checkpoint":{"verified":["本地测试通过"],"pending":["远端读回"],"evidence":["run/42.json"]}}"#;
+        let text = r#"RUMI_LOOP {"decision":"continue","task":"远端复验","checkpoint":{"acceptance":"远端读回与已验证产物一致","verified":["本地测试通过"],"pending":["远端读回"],"evidence":["run/42.json"]}}"#;
         let Verdict::Continue { task, checkpoint } = review(&input(text, true, 1, 4, false)) else {
             panic!("expected continuation");
         };
         let next = continuation_task("原成功标准", &task, "不复制长结果", &checkpoint, 2);
+        assert!(
+            next.contains("本轮验收点：\n远端读回与已验证产物一致"),
+            "{next}"
+        );
         assert!(next.contains("已验证：\n- 本地测试通过"), "{next}");
         assert!(next.contains("待完成：\n- 远端读回"), "{next}");
         assert!(next.contains("证据位置：\n- run/42.json"), "{next}");
@@ -461,12 +471,14 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
         assert!(!next.contains("上一轮结果"), "{next}");
 
         let checkpoint = Checkpoint {
+            acceptance: "验".repeat(300),
             evidence: (0..10).map(|_| "x".repeat(300)).collect(),
             ..Checkpoint::default()
         };
         let bounded = continuation_task("目标", "继续", "", &checkpoint, 3);
         assert_eq!(bounded.matches("- ").count(), 6);
         assert!(!bounded.contains(&"x".repeat(241)), "{bounded}");
+        assert!(!bounded.contains(&"验".repeat(241)), "{bounded}");
 
         assert_eq!(
             review(&input(

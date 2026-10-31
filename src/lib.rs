@@ -11,6 +11,7 @@ mod job_loop;
 mod jobs;
 mod jobs_cli;
 mod ledger;
+mod local_intent;
 mod perm;
 mod prompt;
 mod protocol;
