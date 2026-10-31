@@ -81,6 +81,14 @@ pub(super) fn extra_agents(ui: &UiState) -> Vec<String> {
 }
 
 pub(super) fn warm_mounted(name: &str, cwd: &std::path::Path) {
+    match crate::agent::local_exec::Config::load(crate::data_dir()) {
+        Ok(config) if config.runtime == crate::agent::local_exec::Runtime::Local => return,
+        Ok(_) => {}
+        Err(error) => {
+            crate::log_err_here(&error);
+            return;
+        }
+    }
     if name == RUMI || !local_agent(name) {
         return;
     }

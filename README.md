@@ -1,10 +1,56 @@
 # rumi
 
-A multi-client chat room. One machine runs the hub. Desktop clients can attach a local Copilot and own the workspace. Other clients only chat.
+A multi-client chat room. One machine runs the hub. Desktop workers use local Ollama by default; Copilot is an explicit opt-in. Other clients only chat.
 
 The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (hub and TUI) uses that crate.
 
 HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow the permissions allowlist below.
+
+### Execution runtime
+
+Room tasks, chat, steer and `/compact` default to **local**. They share the
+model/address in the data directory's `local-intent.json` (normally `~/.rumi/`):
+
+```json
+{"model":"qwen3:4b","address":"127.0.0.1:11434","timeout_ms":1500,"execution_timeout_ms":120000}
+```
+
+Missing config uses `qwen3:4b` at `127.0.0.1:11434`; nothing is installed or
+downloaded. `timeout_ms` stays the short intent-classification deadline;
+`execution_timeout_ms` is the whole execution budget (default/max 120 seconds).
+Only loopback, non-cloud model names are accepted; proxies and redirects are
+disabled. Unavailable models, HTTP errors, malformed replies, limits and
+cancellation fail explicitly, **never by falling back to Copilot**.
+
+To select the legacy backend, set `RUMI_RUNTIME=copilot` when starting the
+desktop, or add `"runtime":"copilot"` to that config. The environment wins;
+missing/omitted runtime means local, and unknown values are errors.
+`RUMI_RUNTIME=local` overrides a Copilot config.
+
+Local tasks can call only registered, policy-allowed tools (currently pure
+`rumi_echo` and `rumi_plan`), with at most 8 model rounds. Chat/steer/compact
+advertise no tools and reject tool calls. The shared transport caps requests
+at 128 KiB and responses at 1 MiB; image-bearing requests exceeding that bound
+fail explicitly. This is for validating progress, tools and failure handling,
+not cloud-feature parity. **Real isolation and workflow side effects remain
+blocked**; selecting local does not prove Ollama itself cannot reach the internet.
+
+Local prompts put the current message before room history and explicitly forbid
+greeting-only replies to non-greetings: identity questions name `rumi-bot`, and
+concrete needs receive relevant advice or a specific follow-up. Empty greeting
+echoes are filtered from local room context; informative lines, task state and
+compact summaries remain. Local chat and `--no-loop` turns use a short identity
+instead of the full task-loop contract (result reviews retain their contract).
+Loop-enabled tasks and the explicit Copilot path keep their existing contracts;
+room display and archives are unchanged.
+The hub forwards `loop_on` on desktop job frames; omitted fields from older hubs
+default to enabled, preserving the full task contract.
+The optional real-model regression uses only an already installed local model:
+
+```sh
+cargo test --offline -p rumi --lib local_qwen25_answers_identity_and_hunger_without_greeting_echo -- --ignored --nocapture
+```
+
 ### Local-first workflow (design in progress on `local`)
 
 This workflow is **not implemented**; there is no supported `/workflow` command yet. **Human review is only two files:** [requirements (G1)](docs/local-first-workflow-requirements.md) and [plan (G2)](docs/local-first-workflow-plan.md). Former spec/baseline content lives as appendices inside those two files—see [docs/README.md](docs/README.md). The optional [`scripts/prepare-local-model.sh`](scripts/prepare-local-model.sh) is manual environment preparation for Ollama/local-intent experiments, not part of workflow execution and not authorized by the current plan.
@@ -17,7 +63,7 @@ Each room or DM job gets a bounded pack with labeled sections, not the archive d
 automatically mounted on the active editing workspace. Both old names remain
 routing aliases; completion and the mount table use `rumi-bot`. Bare room
 messages use it too. All three names share the same two-turn execution pool.
-Authorized tasks use the normal tool-enabled Copilot prompt directly, without
+Authorized tasks use the normal tool-enabled execution prompt directly, without
 a mandatory EDIT/CHAT classifier or editor-only scope. Standalone conversation
 can use the conservative no-tool lane described below.
 Editing grants and `permissions.json` still apply. A completed answer is
@@ -135,7 +181,9 @@ Included on every such prompt:
 `/compact` compresses the current room or DM context using the initiating desktop's
 model, without tools. It drops irrelevant small talk, normalizes and groups tasks
 with matching goals, scope, and acceptance criteria, then produces a summary
-without a fixed length limit, compression deadline, or strict JSON requirement.
+without a strict JSON requirement. Local compression uses the bounded execution
+deadline and request/response limits above; the explicit Copilot mode retains
+its legacy behavior.
 The summary is injected without clipping. Pending work, distinct states,
 constraints, decisions, and verification evidence take priority. Grouping changes only the summary, not
 the actual task records. Chat display and archives remain unchanged.
@@ -166,7 +214,10 @@ A frame is a 4-byte little-endian length prefix plus one JSON object tagged with
 
 ## Custom tools
 
-Local tools are registered in `src/agent/tools/` and advertised on `session.create` (`tools`). The Copilot CLI stays unchanged. When it asks the client to run a tool (`external_tool.requested`, or the older `tool.call`), rumi runs the registered handler and answers with `session.tools.handlePendingToolCall` (v2: the `tool.call` result).
+Local tools are registered in `src/agent/tools/` and advertised as native Ollama
+function tools by the local executor. Arguments are schema-checked and results
+are returned in tool messages. In explicit Copilot mode they remain advertised
+on `session.create` (`tools`); its RPC tool handling stays unchanged.
 
 `rumi_echo` is the demo. It takes a string argument `text` and returns that string. GitHub, Teambition, and DingTalk bridges register on this same hook later; they are not in this tree.
 
@@ -188,7 +239,9 @@ cargo build --release
 ./target/release/rumi serve --host 0.0.0.0 --port 8787 --token secret
 ```
 
-On the Mac that should run Copilot and apply edits, join with `--edit` (the default):
+On the Mac that should execute tasks, join with `--edit` (the default). Local
+execution currently exposes only the registered pure tools, not Copilot's
+built-in file/shell capabilities:
 
 ```sh
 rumi --host 127.0.0.1 --port 8787 --token secret --edit

@@ -365,6 +365,9 @@ pub enum ServerMsg {
         chat: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         task: bool,
+        /// Whether this turn requires the full closed-loop contract.
+        #[serde(default = "loop_enabled")]
+        loop_on: bool,
     },
     Prog {
         job_id: String,
@@ -513,6 +516,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn loop_enabled() -> bool {
+    true
+}
+
 fn is_unknown_kind(kind: &ClientKind) -> bool {
     *kind == ClientKind::Unknown
 }
@@ -624,7 +631,22 @@ mod tests {
             r#"{"t":"job","job_id":"j","scope":"room","asker":"a","to":null,"text":"hi","transcript":[]}"#,
         )
         .unwrap();
-        assert!(matches!(msg, ServerMsg::Job { images, .. } if images.is_empty()));
+        assert!(matches!(msg, ServerMsg::Job { images, loop_on: true, .. } if images.is_empty()));
+    }
+
+    #[test]
+    fn job_loop_disabled_roundtrips_without_changing_legacy_default() {
+        let msg: ServerMsg = serde_json::from_str(
+            r#"{"t":"job","job_id":"j","scope":"room","asker":"ada","to":null,"text":"我饿了","transcript":[],"loop_on":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(&msg, ServerMsg::Job { loop_on: false, .. }));
+        let value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(value["loop_on"], false);
+        let mut legacy = value;
+        legacy.as_object_mut().unwrap().remove("loop_on");
+        let msg: ServerMsg = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(msg, ServerMsg::Job { loop_on: true, .. }));
     }
 
     #[test]

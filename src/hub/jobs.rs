@@ -718,6 +718,9 @@ impl Inner {
             let agents: Vec<_> = self
                 .backend_rows()
                 .into_iter()
+                .filter(|backend| {
+                    self.handoff_agent(&backend.name) && self.runner_host(&backend.name).is_some()
+                })
                 .map(|backend| {
                     let duty = if backend.name == RUMI {
                         None
@@ -773,6 +776,7 @@ impl Inner {
             ts: now_ms(),
         };
         let watch = job.watch.clone();
+        let loop_on = job.loop_on;
         self.relay_prog(&opening, watch.as_deref());
         self.send_to(
             &host,
@@ -792,6 +796,7 @@ impl Inner {
                 duty,
                 chat,
                 task,
+                loop_on,
             },
         );
     }
@@ -1032,11 +1037,21 @@ impl Inner {
     }
 
     pub(super) fn handoff(&mut self, job: &Job, to: &str, task: &str, full: &str) {
+        if self.person_of(to.trim()) == self.person_of(&job.asker) {
+            self.mark_blocked(job, "不能交接给提问人");
+            self.queue_review(job, Phase::Blocked, "不能交接给提问人");
+            return;
+        }
         let Some(target) = canon_agent(to) else {
             self.mark_blocked(job, "交接目标无效");
             self.queue_review(job, Phase::Blocked, "交接目标无效");
             return;
         };
+        if !self.handoff_agent(&target) {
+            self.mark_blocked(job, "交接目标不是 agent");
+            self.queue_review(job, Phase::Blocked, "交接目标不是 agent");
+            return;
+        }
         let sender = shown_runner(job);
         if target == RUMI && !job.rumi && job.scope == Scope::Room {
             self.archive(job, "handoff", task);

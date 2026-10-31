@@ -58,6 +58,10 @@ struct Config {
     address: SocketAddr,
     #[serde(default = "default_timeout")]
     timeout_ms: u64,
+    #[serde(default, rename = "runtime")]
+    _runtime: crate::agent::local_exec::Runtime,
+    #[serde(default)]
+    execution_timeout_ms: Option<u64>,
 }
 
 fn default_address() -> SocketAddr {
@@ -95,6 +99,12 @@ impl Config {
         }
         if !(100..=5000).contains(&config.timeout_ms) {
             return Err("本地意图超时必须在 100–5000 毫秒之间".into());
+        }
+        if config
+            .execution_timeout_ms
+            .is_some_and(|timeout| !(100..=120_000).contains(&timeout))
+        {
+            return Err("执行超时必须在 100–120000 毫秒之间".into());
         }
         Ok(Some(config))
     }
@@ -295,6 +305,8 @@ mod tests {
                 model: "test-model".into(),
                 address,
                 timeout_ms: 1000,
+                _runtime: crate::agent::local_exec::Runtime::Local,
+                execution_timeout_ms: None,
             },
             task: tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
         }
@@ -404,6 +416,10 @@ mod tests {
             Config::load(Some(&dir)).unwrap().unwrap().address,
             default_address()
         );
+        std::fs::write(&path, r#"{"model":"qwen3:4b","runtime":"local","execution_timeout_ms":120000,"timeout_ms":1500}"#).unwrap();
+        let config = Config::load(Some(&dir)).unwrap().unwrap();
+        assert_eq!(config.timeout_ms, 1500);
+        assert_eq!(config.execution_timeout_ms, Some(120000));
         assert!(classify(Some(&dir), &"长".repeat(MAX_CHARS + 1))
             .await
             .unwrap()

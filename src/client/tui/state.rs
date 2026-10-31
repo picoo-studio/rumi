@@ -76,6 +76,7 @@ pub(super) struct JobReq {
     pub(super) duty: String,
     pub(super) chat: bool,
     pub(super) task: bool,
+    pub(super) loop_on: bool,
 }
 
 pub(super) enum Note {

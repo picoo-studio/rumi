@@ -420,6 +420,7 @@ async fn task_area_private_tasks_and_plans_stay_private_and_require_the_host() {
 async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again() {
     let data = scratch();
     write_duty(&data, RUMI, crate::agent::prompt::DEFAULT_AGENT);
+    write_duty(&data, "coder", "改代码");
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
         .unwrap();
@@ -1040,6 +1041,9 @@ async fn mounted_agent_receives_images_and_invalid_images_report_errors() {
 #[tokio::test]
 async fn rumi_question_keeps_other_agents_idle_until_explicit_handoff_and_allows_followup() {
     let data = scratch();
+    write_duty(&data, RUMI, crate::agent::prompt::DEFAULT_AGENT);
+    write_duty(&data, "coder", "改代码");
+    write_duty(&data, "scribe", "记一下");
     for runner in ["coder", "scribe"] {
         crate::agent::archive::append_job_context(
             &data,

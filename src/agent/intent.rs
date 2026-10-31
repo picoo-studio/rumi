@@ -36,7 +36,7 @@ pub fn parse(text: &str) -> Intent {
 pub(crate) fn smalltalk(text: &str, has_tasks: bool) -> bool {
     let text = text
         .trim()
-        .trim_end_matches(|c: char| c.is_whitespace() || "。！!？?～~".contains(c));
+        .trim_end_matches(|c: char| c.is_whitespace() || "。！!？?～~.,，；;：:".contains(c));
     let lower = text.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
@@ -52,6 +52,19 @@ pub(crate) fn smalltalk(text: &str, has_tasks: bool) -> bool {
             | "下午好"
             | "晚上好"
             | "晚安"
+            | "你是谁"
+            | "你是谁啊"
+            | "你是谁呀"
+            | "请问你是谁"
+            | "你叫什么"
+            | "你叫什么名字"
+            | "你叫啥"
+            | "你叫啥名字"
+            | "你的名字是什么"
+            | "who are you"
+            | "who r u"
+            | "what is your name"
+            | "what's your name"
     ) {
         return true;
     }
@@ -421,7 +434,17 @@ mod tests {
 
     #[test]
     fn smalltalk_never_uses_message_length_as_task_intent() {
-        for text in ["Hey!", "你好？", "早上好", "在吗"] {
+        for text in [
+            "Hey!",
+            "你好？",
+            "早上好",
+            "在吗",
+            "你是谁？",
+            "你叫什么名字。",
+            "who are you?",
+            "WHO R U!",
+            "What's your name?",
+        ] {
             assert!(smalltalk(text, true), "{text}");
         }
         for text in ["谢谢", "讲个笑话", "写一首诗", "今天心情不好"] {
@@ -437,6 +460,8 @@ mod tests {
             "查一下",
             "hey，继续删",
             "写首诗保存到文件",
+            "你是谁，帮我修这个 bug",
+            "who are you and fix the login bug",
         ] {
             assert!(!smalltalk(text, false), "{text}");
             assert!(!smalltalk(text, true), "{text}");
