@@ -1141,6 +1141,18 @@ impl Drop for Unlisten<'_> {
     }
 }
 
+fn fallback_token() -> Option<String> {
+    for k in ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
+        if std::env::var_os(k).is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+    }
+    let dir = crate::data_dir()?;
+    let t = std::fs::read_to_string(dir.join("copilot.token")).ok()?;
+    let t = t.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
 impl Engine {
     async fn spawn(
         bin: &Path,
@@ -1157,6 +1169,11 @@ impl Engine {
             .kill_on_drop(true);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
+        }
+        // SSH 等拿不到钥匙串的会话里，copilot 读不到登录态。没设令牌变量时，
+        // 用数据目录里的 copilot.token（权限 600，只读不写日志）补上。
+        if let Some(tok) = fallback_token() {
+            cmd.env("COPILOT_GITHUB_TOKEN", tok);
         }
         #[cfg(unix)]
         {
