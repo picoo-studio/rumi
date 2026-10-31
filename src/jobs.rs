@@ -146,18 +146,133 @@ pub(crate) fn root<'a>(rows: &'a [JobRecord], id: &str) -> Option<&'a JobRecord>
     Some(row)
 }
 
-pub(crate) fn room_tasks(rows: &[JobRecord], asker: &str) -> Vec<serde_json::Value> {
+pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol::Task> {
+    use crate::protocol::{Scope, Task};
+    let mut tasks: HashMap<&str, Task> = HashMap::new();
+    for row in rows {
+        if !matches!(row.kind.as_str(), "task" | "review" | "managed_task") {
+            continue;
+        }
+        let Some(origin) = root(rows, &row.id) else {
+            continue;
+        };
+        let (scope, peer) = match origin.scope.as_str() {
+            "room" => (Scope::Room, None),
+            "dm" if origin.from == person => (Scope::Dm, Some(origin.runner.clone())),
+            "dm" if origin.runner == person => (Scope::Dm, Some(origin.from.clone())),
+            _ => continue,
+        };
+        if tasks.get(origin.id.as_str()).is_some_and(|task| {
+            if task.updated_ms != row.updated_ms {
+                return task.updated_ms > row.updated_ms;
+            }
+            let ancestors = |id: &str, ancestor: &str| {
+                std::iter::successors(rows.iter().find(|row| row.id == id), |row| {
+                    rows.iter().find(|parent| parent.id == row.parent)
+                })
+                .take(rows.len())
+                .skip(1)
+                .any(|parent| parent.id == ancestor)
+            };
+            if ancestors(&row.id, &task.job_id) {
+                false
+            } else if ancestors(&task.job_id, &row.id) {
+                true
+            } else {
+                task.job_id >= row.id
+            }
+        }) {
+            continue;
+        }
+        tasks.insert(
+            &origin.id,
+            Task {
+                id: origin.id.clone(),
+                job_id: row.id.clone(),
+                scope,
+                peer,
+                from: origin.from.clone(),
+                runner: row.runner.clone(),
+                title: crate::prompt::clip_head(&origin.task, 600),
+                status: row.phase.clone(),
+                result: crate::prompt::clip_ends(&row.result, 2000),
+                updated_ms: row.updated_ms,
+                todos: Vec::new(),
+            },
+        );
+    }
+    let mut tasks: Vec<_> = tasks
+        .into_values()
+        .filter(|task| task.status != "cleared")
+        .collect();
+    tasks.sort_by(|a, b| {
+        b.updated_ms
+            .cmp(&a.updated_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    tasks
+}
+
+pub(crate) fn save_plan(
+    data: &Path,
+    job_id: &str,
+    items: &[crate::protocol::Todo],
+) -> std::io::Result<()> {
+    let dir = data.join("log/plan");
+    std::fs::create_dir_all(&dir)?;
+    let bytes = serde_json::to_vec(items).map_err(std::io::Error::other)?;
+    let tmp = dir.join(format!("{job_id}.tmp"));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(tmp, dir.join(format!("{job_id}.json")))
+}
+
+pub(crate) fn load_plan(data: &Path, job_id: &str) -> Vec<crate::protocol::Todo> {
+    let path = data.join("log/plan").join(format!("{job_id}.json"));
+    let result = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(items) => items,
+        Err(error) => {
+            crate::log_err(data, &format!("任务计划读取失败 {job_id}: {error}"));
+            Vec::new()
+        }
+    }
+}
+
+pub(crate) fn room_tasks(
+    rows: &[JobRecord],
+    asker: &str,
+    related: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let related_root = related.and_then(|id| root(rows, id));
+    let related_source = related_root.and_then(|_| {
+        std::iter::successors(
+            rows.iter().find(|row| Some(row.id.as_str()) == related),
+            |row| rows.iter().find(|parent| parent.id == row.parent),
+        )
+        .take(rows.len())
+        .take_while(|row| {
+            row.phase != "cleared" && !matches!(row.result.as_str(), "已停止" | "断线取消")
+        })
+        .find(|row| {
+            !row.result.is_empty() && matches!(row.phase.as_str(), "blocked" | "error" | "done")
+        })
+        .map(|row| row.id.as_str())
+    });
     let parents: HashSet<_> = rows.iter().map(|row| row.parent.as_str()).collect();
     rows.iter()
         .filter_map(|row| {
             if row.scope != "room"
-                || !matches!(row.kind.as_str(), "task" | "review")
+                || !matches!(row.kind.as_str(), "task" | "review" | "managed_task")
                 || !matches!(
                     row.phase.as_str(),
                     "queued" | "inflight" | "blocked" | "error" | "done"
                 )
                 || matches!(row.result.as_str(), "已停止" | "断线取消")
-                || parents.contains(row.id.as_str())
+                || (parents.contains(row.id.as_str()) && related_source != Some(row.id.as_str()))
             {
                 return None;
             }
@@ -165,10 +280,13 @@ pub(crate) fn room_tasks(rows: &[JobRecord], asker: &str) -> Vec<serde_json::Val
             if origin.from != asker {
                 return None;
             }
+            let detail = related_root.is_some_and(|related| related.id == origin.id);
             Some(serde_json::json!({
                 "id": row.id, "root": origin.id, "from": origin.from,
-                "runner": row.runner, "status": row.phase, "goal": origin.task,
-                "task": row.task, "result": row.result,
+                "runner": row.runner, "status": row.phase, "detail": detail,
+                "goal": if detail { origin.task.clone() } else { crate::prompt::clip_ends(&origin.task, 160) },
+                "task": if detail { row.task.clone() } else { crate::prompt::clip_ends(&row.task, 160) },
+                "result": if detail { row.result.clone() } else { crate::prompt::clip_ends(&row.result, 240) },
             }))
         })
         .collect()
@@ -182,7 +300,7 @@ pub(crate) fn pending_tasks(data: &Path, asker: Option<&str>) -> Vec<JobRecord> 
     rows.iter()
         .filter_map(|row| {
             if row.scope != "room"
-                || !matches!(row.kind.as_str(), "task" | "review")
+                || !matches!(row.kind.as_str(), "task" | "review" | "managed_task")
                 || !matches!(row.phase.as_str(), "blocked" | "error" | "done")
                 || matches!(row.result.as_str(), "已停止" | "断线取消")
                 || row.task.is_empty()
@@ -561,6 +679,54 @@ mod tests {
     }
 
     #[test]
+    fn task_area_same_millisecond_continuations_choose_the_leaf_not_lexical_id() {
+        let data = scratch();
+        persist_meta(
+            &data,
+            "clock-f",
+            "alice",
+            "worker",
+            "done",
+            "original",
+            "",
+            1,
+            "",
+            1,
+            "managed_task",
+            "room",
+        );
+        persist_meta(
+            &data,
+            "clock-10",
+            "alice",
+            "worker",
+            "queued",
+            "next",
+            "",
+            1,
+            "clock-f",
+            2,
+            "managed_task",
+            "room",
+        );
+        let rows = query(
+            &data,
+            &JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        for rows in [rows.clone(), rows.into_iter().rev().collect()] {
+            let tasks = task_list(&rows, "alice");
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].id, "clock-f");
+            assert_eq!(tasks[0].job_id, "clock-10");
+            assert_eq!(tasks[0].status, "queued");
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn pending_tasks_keep_only_unfinished_room_leaves_for_the_original_sender() {
         let dir = scratch();
         let put = |id, from, phase, parent, kind, scope| {
@@ -676,7 +842,10 @@ mod tests {
             assert!(rows[0].result.chars().count() <= archive::JOB_TEXT_CHARS);
             let pending = pending_tasks(&dir, Some("alice"));
             assert_eq!(pending[0].result, rows[0].result);
-            assert_eq!(room_tasks(&rows, "alice")[0]["result"], rows[0].result);
+            assert_eq!(
+                room_tasks(&rows, "alice", Some("decision"))[0]["result"],
+                rows[0].result
+            );
 
             archive::append_job_context(
                 &dir,
@@ -706,6 +875,88 @@ mod tests {
             );
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn task_context_summarizes_candidates_but_keeps_linked_evidence_and_scope() {
+        let dir = scratch();
+        let goal = format!("原验收标准{}授权边界", "目".repeat(1500));
+        let answer = format!(
+            "已验证{}方案1：只读复验{}方案2：修改后复验",
+            "证".repeat(900),
+            "据".repeat(900)
+        );
+        for (id, from, parent, scope) in [
+            ("origin", "alice", "", "room"),
+            ("selected", "coder", "origin", "room"),
+            ("bridge", "coder", "origin", "room"),
+            ("unrelated", "alice", "", "room"),
+            ("other", "bob", "", "room"),
+            ("private", "alice", "", "dm"),
+        ] {
+            archive::append_job_context(
+                &dir,
+                1,
+                id,
+                from,
+                "coder",
+                if id == "bridge" {
+                    "continue"
+                } else {
+                    "blocked"
+                },
+                &goal,
+                &answer,
+                parent,
+                1,
+                "task",
+                scope,
+            );
+        }
+        let rows = query(
+            &dir,
+            &JobQuery {
+                id: None,
+                limit: 10,
+            },
+        );
+        let index = room_tasks(&rows, "alice", None);
+        assert_eq!(index.len(), 2);
+        for task in &index {
+            assert_eq!(task["detail"], false);
+            assert!(task["goal"].as_str().unwrap().chars().count() <= 160);
+            assert!(task["result"].as_str().unwrap().chars().count() <= 240);
+            assert!(!task["result"].as_str().unwrap().contains("方案1"));
+        }
+        let linked = room_tasks(&rows, "alice", Some("selected"));
+        let selected = linked.iter().find(|task| task["id"] == "selected").unwrap();
+        assert_eq!(selected["detail"], true);
+        assert_eq!(selected["goal"], goal);
+        assert_eq!(selected["result"], answer);
+        assert_eq!(
+            linked
+                .iter()
+                .find(|task| task["id"] == "unrelated")
+                .unwrap()["detail"],
+            false
+        );
+        assert!(linked
+            .iter()
+            .all(|task| task["id"] != "other" && task["id"] != "private"));
+        let resumed = room_tasks(&rows, "alice", Some("origin"));
+        assert_eq!(
+            resumed.iter().find(|task| task["id"] == "origin").unwrap()["result"],
+            answer
+        );
+        let continued = room_tasks(&rows, "alice", Some("bridge"));
+        assert_eq!(
+            continued
+                .iter()
+                .find(|task| task["id"] == "origin")
+                .unwrap()["result"],
+            answer
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

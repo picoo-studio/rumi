@@ -61,6 +61,8 @@ struct AskFlags {
     task: bool,
     review_of: String,
     goal: Option<String>,
+    chat: bool,
+    managed: bool,
 }
 
 impl AskFlags {
@@ -79,6 +81,8 @@ impl AskFlags {
             task: false,
             review_of: String::new(),
             goal: None,
+            chat: false,
+            managed: false,
         }
     }
 }
@@ -109,6 +113,9 @@ struct Job {
     iter: u32,
     task: bool,
     review_of: String,
+    chat: bool,
+    isolated_stop: bool,
+    managed: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -139,6 +146,15 @@ struct CompactPending {
     covered: HashSet<String>,
 }
 
+#[derive(PartialEq, Eq)]
+struct AgentRouteRequest {
+    data: PathBuf,
+    text: String,
+    agents: Vec<crate::local_intent::Agent>,
+    hosts: Vec<String>,
+    epoch: u64,
+}
+
 struct Inner {
     token: String,
     clients: HashMap<String, Outbox>,
@@ -160,8 +176,10 @@ struct Inner {
     compacting: HashMap<String, CompactPending>,
     reviews: HashMap<String, ReviewEvent>,
     jobs: HashMap<String, Job>,
+    task_subscribers: HashSet<String>,
     data: PathBuf,
     seq: u64,
+    route_epoch: u64,
 }
 
 pub struct Hub {
@@ -220,8 +238,10 @@ pub async fn start_hub(
         compacting: HashMap::new(),
         reviews,
         jobs: HashMap::new(),
+        task_subscribers: HashSet::new(),
         data,
         seq: 1,
+        route_epoch: 0,
     }));
     let (shutdown, mut flag) = watch::channel(false);
     let hub = inner.clone();
@@ -268,7 +288,7 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
             biased;
             msg = read_msg::<ClientMsg>(&mut read) => {
                 match msg {
-                    Ok(m) => {
+                    Ok(mut m) => {
                         let mut h = hub.lock().await;
                         if seat.is_none() {
                             match h.join(&out, m) {
@@ -284,6 +304,33 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                             continue;
                         }
                         let (who, gen) = seat.clone().unwrap_or_default();
+                        if let Some(request) = h.agent_route_request(&who, &m) {
+                            drop(h);
+                            let result = crate::local_intent::route(
+                                &request.data, &request.text, &request.agents,
+                            ).await;
+                            h = hub.lock().await;
+                            if h.route_epoch != request.epoch
+                                || !h.seats.get(&who).is_some_and(|seat| seat.gen == gen)
+                            {
+                                continue;
+                            }
+                            match result {
+                                Ok(Some(crate::local_intent::Destination::Agent(target))) => {
+                                    if h.agent_route_request(&who, &m).as_ref() == Some(&request) {
+                                        if let ClientMsg::Say { runner, .. } = &mut m {
+                                            *runner = Some(target);
+                                        }
+                                    } else {
+                                        crate::log_err(&h.data, "本地 agent 候选或任务状态已变化，交回 rumi");
+                                    }
+                                }
+                                Err(error) => {
+                                    crate::log_err(&h.data, &format!("本地 agent 分派回退 rumi：{error}"));
+                                }
+                                Ok(_) => {}
+                            }
+                        }
                         let next = h.on_client(&who, m);
                         h.deliver_reviews();
                         seat = Some((next, gen));
@@ -483,6 +530,89 @@ fn leave_text(data: &Path, name: &str, why: Option<&str>) -> String {
 }
 
 impl Inner {
+    fn agent_route_request(&self, name: &str, msg: &ClientMsg) -> Option<AgentRouteRequest> {
+        let ClientMsg::Say {
+            text,
+            ask: true,
+            runner: Some(runner),
+        } = msg
+        else {
+            return None;
+        };
+        if !crate::protocol::is_rumi(runner)
+            || self.silent.contains(name)
+            || !self.seats.contains_key(name)
+            || text.contains('@')
+            || text.trim().is_empty()
+            || text.chars().count() > crate::local_intent::MAX_CHARS
+            || crate::intent::steer_local(text).is_some()
+            || crate::intent::smalltalk(text, false)
+            || matches!(
+                crate::intent::parse(text),
+                crate::intent::Intent::Spawn | crate::intent::Intent::NeedName
+            )
+            || self
+                .contexts
+                .get("")
+                .is_some_and(|context| !context.summary.is_empty())
+        {
+            return None;
+        }
+        match self.data.join("local-intent.json").try_exists() {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(error) => {
+                crate::log_err(
+                    &self.data,
+                    &format!("本地 agent 分派配置无法检查，交回 rumi：{error}"),
+                );
+                return None;
+            }
+        }
+        let asker = self.person_of(name);
+        if self
+            .jobs
+            .values()
+            .any(|job| job.scope == Scope::Room && (job.asker == asker || job.rumi))
+        {
+            return None;
+        }
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        if !crate::jobs::room_tasks(&rows, &asker, None).is_empty() {
+            return None;
+        }
+        let mut agents = Vec::new();
+        let mut hosts = Vec::new();
+        for name in self.reachable_agents() {
+            if crate::protocol::is_rumi(&name) {
+                continue;
+            }
+            if let (Some(duty), Some(host)) = (
+                crate::backends::duty(&self.data, &name),
+                self.runner_host(&name),
+            ) {
+                agents.push(crate::local_intent::Agent { name, duty });
+                hosts.push(host);
+            }
+        }
+        if agents.is_empty() || agents.len() > crate::local_intent::MAX_AGENTS {
+            return None;
+        }
+        Some(AgentRouteRequest {
+            data: self.data.clone(),
+            text: text.trim().to_string(),
+            agents,
+            hosts,
+            epoch: self.route_epoch,
+        })
+    }
+
     fn peers(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .clients
@@ -977,6 +1107,7 @@ impl Inner {
         let extra = seat.as_ref().is_some_and(|s| s.person != name);
         let silent = self.silent.remove(name);
         let present = self.clients.remove(name).is_some();
+        self.task_subscribers.remove(name);
         if silent {
             return;
         }
@@ -1118,6 +1249,50 @@ impl Inner {
             msg => (msg, Vec::new()),
         };
         match msg {
+            ClientMsg::Tasks => {
+                self.task_subscribers.insert(name.to_string());
+                self.send_tasks(name);
+            }
+            ClientMsg::Task { text, runner, to } => {
+                self.start_independent(name, &who, text, runner, to, false);
+            }
+            ClientMsg::Talk { text, runner, to } => {
+                self.start_independent(name, &who, text, runner, to, true);
+            }
+            ClientMsg::TaskControl { id, action } => {
+                if let Err(message) = self.control_task(&who, &id, action) {
+                    self.send_to(name, &ServerMsg::Err { message });
+                }
+            }
+            ClientMsg::Plan { job_id, items } => {
+                if self.jobs.get(&job_id).is_some_and(|job| {
+                    job_host(job) == name && job.life == Life::Inflight && !job.chat
+                }) {
+                    match crate::tools::plan::validate(&items) {
+                        Ok(()) => {
+                            if let Err(error) = crate::jobs::save_plan(&self.data, &job_id, &items)
+                            {
+                                self.send_to(
+                                    name,
+                                    &ServerMsg::Err {
+                                        message: format!("任务计划保存失败：{error}"),
+                                    },
+                                );
+                            } else {
+                                self.relay_plan(&job_id, items);
+                            }
+                        }
+                        Err(message) => self.send_to(name, &ServerMsg::Err { message }),
+                    }
+                } else {
+                    self.send_to(
+                        name,
+                        &ServerMsg::Err {
+                            message: "计划不属于当前执行".into(),
+                        },
+                    );
+                }
+            }
             ClientMsg::Ask { .. } => unreachable!("image requests are normalized by on_client"),
             ClientMsg::Join { .. } => {}
             ClientMsg::Assign {
@@ -1365,6 +1540,9 @@ impl Inner {
         let Some(tx) = self.clients.remove(old) else {
             return old.to_string();
         };
+        if self.task_subscribers.remove(old) {
+            self.task_subscribers.insert(new.to_string());
+        }
         self.clients.insert(new.clone(), tx);
         if self.agents.remove(old) {
             self.agents.insert(new.clone());
@@ -1884,7 +2062,9 @@ impl Inner {
             now_ms(),
             &job.parent,
             job.iter,
-            if !job.review_of.is_empty() {
+            if job.managed {
+                "managed_task"
+            } else if !job.review_of.is_empty() {
                 "review"
             } else if job.task {
                 "task"
@@ -1897,6 +2077,222 @@ impl Inner {
                 "dm"
             },
         );
+        if job.task || job.managed || !job.review_of.is_empty() {
+            self.publish_tasks();
+        }
+    }
+
+    fn send_tasks(&self, name: &str) {
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        if let Some(tx) = self.clients.get(name) {
+            let mut tasks = crate::jobs::task_list(&rows, &self.person_of(name));
+            for task in &mut tasks {
+                task.todos = crate::jobs::load_plan(&self.data, &task.job_id);
+                if matches!(task.status.as_str(), "queued" | "inflight")
+                    && !self.jobs.contains_key(&task.job_id)
+                {
+                    task.status = "error".into();
+                    task.result = "执行已失联；请先检查已有工作，再手动继续。".into();
+                }
+            }
+            let _ = deliver(tx, &ServerMsg::Tasks { tasks });
+        }
+    }
+
+    fn publish_tasks(&self) {
+        for name in &self.task_subscribers {
+            if self.clients.contains_key(name) {
+                self.send_tasks(name);
+            }
+        }
+    }
+
+    fn relay_plan(&mut self, job_id: &str, items: Vec<crate::protocol::Todo>) {
+        let Some(job) = self.jobs.get(job_id) else {
+            return;
+        };
+        let (scope, asker, to) = (job.scope, job.asker.clone(), job.to.clone());
+        let event = ServerMsg::Plan {
+            job_id: job_id.into(),
+            scope,
+            asker: asker.clone(),
+            runner: shown_runner(job),
+            to: to.clone(),
+            items,
+        };
+        if scope == Scope::Room {
+            self.fanout(&event, None);
+        } else {
+            self.send_person(&asker, &event);
+            if let Some(to) = to {
+                self.send_person(&to, &event);
+            }
+        }
+    }
+
+    fn start_independent(
+        &mut self,
+        name: &str,
+        who: &str,
+        text: String,
+        runner: String,
+        to: Option<String>,
+        chat: bool,
+    ) {
+        let text = text.trim().to_string();
+        let runner = runner.trim();
+        let error = if text.is_empty() {
+            Some("任务或对话不能为空")
+        } else if to.as_ref().is_some_and(|to| to != runner || to == who) {
+            Some("私信只能交给当前对方")
+        } else if self.runner_host(runner).is_none() {
+            Some("执行者不在线")
+        } else {
+            None
+        };
+        if let Some(message) = error {
+            self.send_to(
+                name,
+                &ServerMsg::Err {
+                    message: message.into(),
+                },
+            );
+            return;
+        }
+        let mut flags = AskFlags::task(None);
+        flags.task = !chat;
+        flags.managed = !chat;
+        flags.chat = chat;
+        flags.loop_on = !chat;
+        flags.edit = crate::protocol::is_rumi(runner) && self.editors.contains(who) && !chat;
+        let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
+        let line = ServerMsg::Msg {
+            id: nid(),
+            scope,
+            from: who.into(),
+            to: to.clone(),
+            text: format!("@{runner} {text}"),
+            ts: now_ms(),
+        };
+        if let ServerMsg::Msg {
+            id,
+            scope,
+            from,
+            to,
+            text,
+            ts,
+        } = &line
+        {
+            let hist = Hist::Msg {
+                id: id.clone(),
+                scope: *scope,
+                from: from.clone(),
+                to: to.clone(),
+                text: text.clone(),
+                ts: *ts,
+            };
+            if *scope == Scope::Room {
+                self.push_room(hist);
+                self.fanout(&line, None);
+            } else if let Some(peer) = to {
+                self.push_dm(who, peer, hist);
+                self.send_person(who, &line);
+                self.send_person(peer, &line);
+            }
+        }
+        self.assign(runner, scope, who, to, text, flags);
+    }
+
+    fn control_task(
+        &mut self,
+        who: &str,
+        id: &str,
+        action: crate::protocol::TaskAction,
+    ) -> Result<(), String> {
+        use crate::protocol::TaskAction;
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let tasks = crate::jobs::task_list(&rows, who);
+        let task = tasks
+            .iter()
+            .find(|task| task.id == id)
+            .ok_or("任务不存在或不可见")?;
+        if task.from != who {
+            return Err("只能管理自己发起的任务".into());
+        }
+        match action {
+            TaskAction::Stop => {
+                let job = self
+                    .jobs
+                    .get_mut(&task.job_id)
+                    .ok_or("任务已停止或已结束")?;
+                if job.life == Life::Inflight {
+                    job.isolated_stop = true;
+                    let host = job_host(job).to_string();
+                    let job_id = job.id.clone();
+                    self.send_to(&host, &ServerMsg::Cancel { job_id });
+                } else {
+                    let job = self.jobs.remove(&task.job_id).unwrap();
+                    self.emit_terminal(&job, Phase::Error, STOPPED.into());
+                    self.promote(&job.runner);
+                }
+            }
+            TaskAction::Resume => {
+                if self
+                    .jobs
+                    .values()
+                    .any(|job| job.id == task.job_id || job.parent == task.job_id)
+                {
+                    return Err("任务已经在执行或排队".into());
+                }
+                if !matches!(
+                    task.status.as_str(),
+                    "blocked" | "error" | "done" | "inflight" | "queued"
+                ) {
+                    return Err("只能继续未验收的已停止任务".into());
+                }
+                let origin = crate::jobs::root(&rows, &task.job_id).ok_or("任务链不完整")?;
+                let mut flags = AskFlags::task(None);
+                flags.task = true;
+                flags.managed = true;
+                flags.parent = task.job_id.clone();
+                flags.iter = rows
+                    .iter()
+                    .find(|row| row.id == task.job_id)
+                    .map_or(1, |row| row.iter.saturating_add(1));
+                flags.goal = Some(origin.task.clone());
+                flags.edit = crate::protocol::is_rumi(&task.runner) && self.editors.contains(who);
+                let text = format!(
+                    "继续这项任务，先检查已完成的工作，不要盲目重复操作。\n目标：{}\n上次结果：{}",
+                    origin.task, task.result
+                );
+                if self
+                    .assign(
+                        &task.runner,
+                        task.scope,
+                        who,
+                        task.peer.clone(),
+                        text,
+                        flags,
+                    )
+                    .is_none()
+                {
+                    return Err("执行者不在线，任务未恢复".into());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn resume_context(
@@ -1914,6 +2310,7 @@ impl Inner {
         };
         flags.parent = pending.id.clone();
         flags.task = true;
+        flags.managed = pending.kind == "managed_task";
         let rows = crate::jobs::query(
             &self.data,
             &crate::jobs::JobQuery {
@@ -1949,7 +2346,7 @@ impl Inner {
         let origin = crate::jobs::root(&rows, id).ok_or("关联任务链无效")?;
         if target.scope != "room"
             || origin.from != owner.from
-            || !matches!(target.kind.as_str(), "task" | "review")
+            || !matches!(target.kind.as_str(), "task" | "review" | "managed_task")
             || matches!(target.phase.as_str(), "cleared")
             || matches!(target.result.as_str(), STOPPED | "断线取消")
         {
@@ -1973,6 +2370,7 @@ impl Inner {
         }
         job.parent = id.to_string();
         job.task = true;
+        job.managed |= origin.kind == "managed_task" || target.kind == "managed_task";
         if owner.id != origin.id {
             job.goal = format!(
                 "{}\n\n本次请求（不替代原验收标准）：\n{}",
@@ -2093,6 +2491,15 @@ impl Inner {
             let mut flags = AskFlags::task(None);
             flags.parent = source.clone();
             flags.task = true;
+            flags.managed = crate::jobs::query(
+                &self.data,
+                &crate::jobs::JobQuery {
+                    id: Some(source.clone()),
+                    limit: 1,
+                },
+            )
+            .iter()
+            .any(|row| row.kind == "managed_task");
             flags.edit = self.editors.contains(&event.asker);
             flags.review_of = source;
             flags.goal = Some(event.goal);
@@ -2144,7 +2551,16 @@ impl Inner {
         let Some(host) = self.runner_host(runner) else {
             return None;
         };
-        let launch_now = self.can_launch(runner, flags.rumi);
+        let launch_now = if flags.chat {
+            !self
+                .jobs
+                .values()
+                .any(|job| job.runner == runner && job.chat && job.life == Life::Inflight)
+        } else if flags.managed {
+            self.open_slots(runner) == (0, 0)
+        } else {
+            self.can_launch(runner, flags.rumi)
+        };
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         let job_id = nid();
@@ -2182,6 +2598,9 @@ impl Inner {
                 iter: flags.iter.max(1),
                 task: flags.task,
                 review_of: flags.review_of,
+                chat: flags.chat,
+                isolated_stop: false,
+                managed: flags.managed,
             },
         );
         if let Some(event) = self.reviews.get_mut(&review_of) {
@@ -2235,7 +2654,7 @@ impl Inner {
         let mut rumi = 0;
         let mut other = 0;
         for job in self.jobs.values() {
-            if job.runner != runner || job.life != Life::Inflight {
+            if job.runner != runner || job.life != Life::Inflight || job.chat {
                 continue;
             }
             if job.rumi {
@@ -2269,7 +2688,9 @@ impl Inner {
             return;
         }
         let runner = job.runner.clone();
-        let voice = if host == runner || job.rumi {
+        let voice = if job.chat {
+            shown_runner(job)
+        } else if host == runner || job.rumi {
             String::new()
         } else {
             runner.clone()
@@ -2282,6 +2703,8 @@ impl Inner {
         let edit = job.edit;
         let rumi = job.rumi;
         let review = !job.review_of.is_empty();
+        let chat = job.chat;
+        let task = job.managed;
         let mut transcript = self.transcript(scope, &asker, &runner);
         if scope == Scope::Room {
             let rows = crate::jobs::query(
@@ -2302,11 +2725,12 @@ impl Inner {
                         None
                     } else {
                         crate::backends::duty(&self.data, &backend.name)
+                            .map(|body| crate::prompt::clip_head(&body, 600))
                     };
                     serde_json::json!({"name": backend.name, "state": backend.state, "duty": duty})
                 })
                 .collect();
-            let mut tasks = crate::jobs::room_tasks(&rows, owner);
+            let mut tasks = crate::jobs::room_tasks(&rows, owner, Some(&job.parent));
             tasks.retain(|task| task["id"] != id);
             transcript.push(Line {
                 from: crate::prompt::TASK_FROM.into(),
@@ -2324,7 +2748,7 @@ impl Inner {
         if queued {
             self.remember_job(id, "inflight", "");
         }
-        let prior = if rumi && !review {
+        let prior = if rumi && !review && !task && !chat {
             self.peer_progress(id, &runner)
         } else {
             String::new()
@@ -2347,10 +2771,7 @@ impl Inner {
             runner: shown_runner(job),
             to: to.clone(),
             phase: Phase::Thinking,
-            text: format!(
-                "当前：准备处理 {}",
-                crate::copilot::one_line(&text)
-            ),
+            text: format!("当前：准备处理 {}", crate::copilot::one_line(&text)),
             ts: now_ms(),
         };
         let watch = job.watch.clone();
@@ -2371,6 +2792,8 @@ impl Inner {
                 voice,
                 prior,
                 duty,
+                chat,
+                task,
             },
         );
     }
@@ -2385,16 +2808,35 @@ impl Inner {
     }
 
     fn promote(&mut self, runner: &str) {
+        let chat = self
+            .jobs
+            .values()
+            .filter(|job| job.runner == runner && job.chat && job.life == Life::Queued)
+            .min_by_key(|job| job.seq)
+            .map(|job| job.id.clone());
+        if !self
+            .jobs
+            .values()
+            .any(|job| job.runner == runner && job.chat && job.life == Life::Inflight)
+        {
+            if let Some(id) = chat {
+                self.launch(&id);
+            }
+        }
         let next = self
             .jobs
             .iter()
-            .filter(|(_, j)| j.runner == runner && j.life == Life::Queued)
+            .filter(|(_, j)| j.runner == runner && !j.chat && j.life == Life::Queued)
             .min_by_key(|(_, j)| j.seq)
-            .map(|(id, j)| (id.clone(), j.rumi));
-        let Some((id, rumi)) = next else {
+            .map(|(id, j)| (id.clone(), j.rumi, j.managed));
+        let Some((id, rumi, task)) = next else {
             return;
         };
-        if self.can_launch(runner, rumi) {
+        if if task {
+            self.open_slots(runner) == (0, 0)
+        } else {
+            self.can_launch(runner, rumi)
+        } {
             self.launch(&id);
         }
     }
@@ -2436,11 +2878,11 @@ impl Inner {
             return;
         };
         let runner = job.runner.clone();
-        if stop {
+        if stop && !job.chat {
             self.emit_terminal(&job, phase, text);
             self.ack_review(&job);
             // 还有一段 rumi 在跑时，不要把排队的也清掉。/stop 会把两段都停掉，最后一段再清。
-            if self.open_slots(&runner).0 == 0 {
+            if !job.isolated_stop && self.open_slots(&runner).0 == 0 {
                 self.drop_queued(&runner);
             }
             self.promote(&runner);
@@ -2450,6 +2892,18 @@ impl Inner {
     }
 
     fn settle(&mut self, mut job: Job, phase: Phase, full: String) {
+        if job.chat {
+            self.emit_terminal(&job, phase, crate::job_loop::public_text(&full));
+            self.promote(&job.runner);
+            return;
+        }
+        if phase == Phase::Error && full.starts_with(crate::copilot::STARTUP_FAILED) {
+            self.emit_terminal(&job, phase, full.clone());
+            self.queue_review(&job, phase, &full);
+            self.ack_review(&job);
+            self.promote(&job.runner);
+            return;
+        }
         let mut relation_error = None;
         if let Ok(id) = crate::job_loop::task_id(&full) {
             if !id.is_empty() && id != job.parent {
@@ -2558,6 +3012,7 @@ impl Inner {
         flags.parent = job.id.clone();
         flags.iter = job.iter.saturating_add(1);
         flags.task = job.task;
+        flags.managed = job.managed;
         flags.review_of = job.review_of.clone();
         flags.continue_of = Some(job.id.clone());
         flags.goal = Some(job.goal.clone());
@@ -2605,6 +3060,7 @@ impl Inner {
         flags.loop_on = true;
         flags.loop_max = job.loop_max;
         flags.task = job.task;
+        flags.managed = job.managed;
         flags.goal = Some(job.goal.clone());
         self.assign(&target, Scope::Room, &sender, None, task.to_string(), flags);
     }
@@ -2688,6 +3144,7 @@ impl Inner {
         flags.loop_on = job.loop_on;
         flags.loop_max = job.loop_max;
         flags.task = job.task;
+        flags.managed = job.managed;
         self.note(&dispatch_notice(&sender, body));
         self.assign(&target, Scope::Room, &sender, None, body.to_string(), flags)
             .is_some()
@@ -2752,8 +3209,20 @@ impl Inner {
             );
             return name.to_string();
         }
+        self.route_epoch = self.route_epoch.wrapping_add(1);
         self.room.clear();
-        self.reviews.clear();
+        let managed: HashSet<_> = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        )
+        .into_iter()
+        .filter(|row| row.kind == "managed_task")
+        .map(|row| row.id)
+        .collect();
+        self.reviews.retain(|id, _| managed.contains(id));
         self.clear_context("");
         self.drop_cleared_jobs(Scope::Room, "", "");
         self.save();
@@ -2912,26 +3381,28 @@ impl Inner {
     fn drop_cleared_jobs(&mut self, scope: Scope, a: &str, b: &str) {
         if scope == Scope::Room {
             for pending in crate::jobs::pending_tasks(&self.data, None) {
-                crate::jobs::persist_meta(
-                    &self.data,
-                    &pending.id,
-                    "",
-                    "",
-                    "cleared",
-                    "",
-                    "",
-                    now_ms(),
-                    "",
-                    0,
-                    "",
-                    "",
-                );
+                if pending.kind != "managed_task" {
+                    crate::jobs::persist_meta(
+                        &self.data,
+                        &pending.id,
+                        "",
+                        "",
+                        "cleared",
+                        "",
+                        "",
+                        now_ms(),
+                        "",
+                        0,
+                        "",
+                        "",
+                    );
+                }
             }
         }
         let ids: Vec<(String, String)> = self
             .jobs
             .iter()
-            .filter(|(_, job)| job_matches_clear(job, scope, a, b))
+            .filter(|(_, job)| !job.managed && job_matches_clear(job, scope, a, b))
             .map(|(id, job)| (id.clone(), job.runner.clone()))
             .collect();
         let mut runners = Vec::new();
@@ -2945,6 +3416,7 @@ impl Inner {
         for runner in runners {
             self.promote(&runner);
         }
+        self.publish_tasks();
     }
 
     /// Jobs running on this socket only. Other devices of the same person keep theirs.
@@ -3460,6 +3932,268 @@ mod tests {
             text: text.into(),
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn task_area_queues_work_but_not_chat_and_stops_only_one_task() {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        let mut alice = Conn::join(hub.addr, "alice").await;
+        until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        alice.send(&ClientMsg::Tasks).await;
+        until(
+            &mut alice,
+            |msg| matches!(msg, ServerMsg::Tasks { tasks } if tasks.is_empty()),
+        )
+        .await;
+        alice
+            .send(&ClientMsg::Task {
+                text: "first".into(),
+                runner: "worker".into(),
+                to: None,
+            })
+            .await;
+        let ServerMsg::Job {
+            job_id: first,
+            task,
+            ..
+        } = until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        assert!(task);
+        until(
+            &mut alice,
+            |msg| matches!(msg, ServerMsg::Tasks { tasks } if tasks.len() == 1),
+        )
+        .await;
+        alice
+            .send(&ClientMsg::Task {
+                text: "second".into(),
+                runner: "worker".into(),
+                to: None,
+            })
+            .await;
+        until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks } if tasks.len() == 2 && tasks.iter().any(|task| task.status == "queued"))).await;
+        alice
+            .send(&ClientMsg::Talk {
+                text: "discuss without stopping".into(),
+                runner: "worker".into(),
+                to: None,
+            })
+            .await;
+        let ServerMsg::Job {
+            job_id: chat,
+            chat: true,
+            task: false,
+            edit: false,
+            ..
+        } = until(&mut worker, |msg| {
+            matches!(msg, ServerMsg::Job { chat: true, .. })
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        result(&mut worker, &chat, "still working").await;
+        until(&mut alice, |msg| matches!(msg, ServerMsg::Prog { job_id, phase: Phase::Done, .. } if job_id == &chat)).await;
+        alice.send(&ClientMsg::Clear { to: None }).await;
+        until(&mut alice, |msg| matches!(msg, ServerMsg::Cleared { .. })).await;
+        alice.send(&ClientMsg::Tasks).await;
+        until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks } if tasks.len() == 2 && tasks.iter().any(|task| task.job_id == first && task.status == "inflight"))).await;
+        let mut bob = Conn::join(hub.addr, "bob").await;
+        until(&mut bob, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        bob.send(&ClientMsg::TaskControl {
+            id: first.clone(),
+            action: crate::protocol::TaskAction::Stop,
+        })
+        .await;
+        until(
+            &mut bob,
+            |msg| matches!(msg, ServerMsg::Err { message } if message.contains("只能管理")),
+        )
+        .await;
+        alice
+            .send(&ClientMsg::TaskControl {
+                id: first.clone(),
+                action: crate::protocol::TaskAction::Stop,
+            })
+            .await;
+        until(
+            &mut worker,
+            |msg| matches!(msg, ServerMsg::Cancel { job_id } if job_id == &first),
+        )
+        .await;
+        worker
+            .send(&ClientMsg::Prog {
+                job_id: first,
+                scope: Scope::Room,
+                asker: "ignored".into(),
+                to: None,
+                phase: Phase::Error,
+                text: STOPPED.into(),
+            })
+            .await;
+        let next = until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await;
+        assert!(
+            matches!(next, ServerMsg::Job { text, task: true, chat: false, .. } if text == "second")
+        );
+        hub.shutdown().await;
+        drop((alice, bob, worker));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_area_restores_interrupted_work_and_todos_without_replaying() {
+        let data = scratch();
+        crate::jobs::persist_meta(
+            &data,
+            "seed",
+            "alice",
+            "worker",
+            "inflight",
+            "original acceptance",
+            "",
+            1,
+            "",
+            1,
+            "managed_task",
+            "room",
+        );
+        let items = vec![crate::protocol::Todo {
+            id: "check".into(),
+            title: "inspect existing work".into(),
+            status: crate::protocol::TodoStatus::InProgress,
+        }];
+        crate::jobs::save_plan(&data, "seed", &items).unwrap();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        let mut alice = Conn::join(hub.addr, "alice").await;
+        until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        alice.send(&ClientMsg::Tasks).await;
+        let ServerMsg::Tasks { tasks } =
+            until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, "error");
+        assert_eq!(tasks[0].todos, items);
+        alice
+            .send(&ClientMsg::TaskControl {
+                id: "seed".into(),
+                action: crate::protocol::TaskAction::Resume,
+            })
+            .await;
+        let ServerMsg::Job {
+            job_id,
+            transcript,
+            task: true,
+            ..
+        } = until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(task_state(&transcript)["goal"], "original acceptance");
+        assert_ne!(job_id, "seed");
+        let ServerMsg::Tasks { tasks } = until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks } if tasks.iter().any(|task| task.job_id == job_id))).await else { unreachable!() };
+        assert_eq!(tasks.len(), 1, "continuations are one durable task");
+        assert_eq!(tasks[0].id, "seed");
+        hub.shutdown().await;
+        drop((alice, worker));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_area_private_tasks_and_plans_stay_private_and_require_the_host() {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut bob = Conn::enter(hub.addr, "bob", true, false).await;
+        until(&mut bob, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        let mut alice = Conn::join(hub.addr, "alice").await;
+        until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        let mut eve = Conn::join(hub.addr, "eve").await;
+        until(&mut eve, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        alice
+            .send(&ClientMsg::Task {
+                text: "private goal".into(),
+                runner: "bob".into(),
+                to: Some("bob".into()),
+            })
+            .await;
+        let ServerMsg::Job {
+            job_id,
+            scope: Scope::Dm,
+            ..
+        } = until(&mut bob, |msg| matches!(msg, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        let items = vec![crate::protocol::Todo {
+            id: "private".into(),
+            title: "private plan".into(),
+            status: crate::protocol::TodoStatus::Pending,
+        }];
+        bob.send(&ClientMsg::Plan {
+            job_id: job_id.clone(),
+            items: items.clone(),
+        })
+        .await;
+        until(&mut alice, |msg| matches!(msg, ServerMsg::Plan { scope: Scope::Dm, runner, items: plan, .. } if runner == "bob" && plan == &items)).await;
+        for (person, peer) in [(&mut alice, "bob"), (&mut bob, "alice")] {
+            person.send(&ClientMsg::Tasks).await;
+            let ServerMsg::Tasks { tasks } =
+                until(person, |msg| matches!(msg, ServerMsg::Tasks { .. })).await
+            else {
+                unreachable!()
+            };
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].peer.as_deref(), Some(peer));
+            assert_eq!(tasks[0].todos, items);
+        }
+        eve.send(&ClientMsg::Plan {
+            job_id: job_id.clone(),
+            items: Vec::new(),
+        })
+        .await;
+        until(&mut eve, |msg| matches!(msg, ServerMsg::Err { .. })).await;
+        assert_eq!(crate::jobs::load_plan(&data, &job_id), items);
+        eve.send(&ClientMsg::Tasks).await;
+        loop {
+            let msg = eve.recv().await;
+            assert!(!matches!(
+                msg,
+                ServerMsg::Plan { .. }
+                    | ServerMsg::Msg {
+                        scope: Scope::Dm,
+                        ..
+                    }
+                    | ServerMsg::Prog {
+                        scope: Scope::Dm,
+                        ..
+                    }
+            ));
+            if let ServerMsg::Tasks { tasks } = msg {
+                assert!(tasks.is_empty());
+                break;
+            }
+        }
+        assert!(load_disk(&data)
+            .0
+            .iter()
+            .all(|hist| !matches!(hist, Hist::Msg { text, .. } if text.contains("private goal"))));
+        hub.shutdown().await;
+        drop((alice, bob, eve));
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]
@@ -4271,6 +5005,13 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(url));
+        assert!(task_state(&transcript)["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == first
+                && task["detail"] == true
+                && task["result"].as_str().unwrap().contains("缺预览入口")));
         runner
             .send(&ClientMsg::Prog {
                 job_id: verification,
@@ -4790,6 +5531,137 @@ mod tests {
             })
             .await;
             assert!(!saw_job(&mut owner).await);
+            hub.shutdown().await;
+            std::fs::remove_dir_all(data).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_failure_does_not_retry_or_promote_a_question_to_a_task() {
+        for delivery in [false, true] {
+            let data = scratch();
+            if delivery {
+                write_duty(&data, RUMI, crate::prompt::DEFAULT_AGENT);
+            }
+            let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+                .await
+                .unwrap();
+            let mut runner = Conn::enter(hub.addr, "coder", true, false).await;
+            until(&mut runner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+            let mut asker = Conn::join(hub.addr, "alice").await;
+            until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
+            asker
+                .send(&ClientMsg::Say {
+                    text: if delivery {
+                        "完成并验收，不得发布"
+                    } else {
+                        "hey"
+                    }
+                    .into(),
+                    ask: true,
+                    runner: Some("coder".into()),
+                })
+                .await;
+            let ServerMsg::Job { mut job_id, .. } =
+                until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
+            else {
+                unreachable!()
+            };
+            if delivery {
+                result(
+                    &mut runner,
+                    &job_id,
+                    "尚未验收\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"只读复验\"}",
+                )
+                .await;
+                let ServerMsg::Job { job_id: next, .. } =
+                    until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
+                else {
+                    unreachable!()
+                };
+                job_id = next;
+            }
+            let error = format!(
+                "{}copilot 启动超时{}",
+                crate::copilot::STARTUP_FAILED,
+                if delivery {
+                    "\nRUMI_LOOP {\"decision\":\"done\"}"
+                } else {
+                    ""
+                }
+            );
+            runner
+                .send(&ClientMsg::Prog {
+                    job_id: job_id.clone(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    to: None,
+                    phase: Phase::Error,
+                    text: error.clone(),
+                })
+                .await;
+            until(&mut asker, |m| matches!(m, ServerMsg::Prog { job_id: id, phase: Phase::Error, .. } if id == &job_id)).await;
+            assert!(!saw_job(&mut runner).await);
+            let rows = crate::jobs::query(
+                &data,
+                &crate::jobs::JobQuery {
+                    id: Some(job_id),
+                    limit: 1,
+                },
+            );
+            assert_eq!(rows[0].phase, "error");
+            assert_eq!(rows[0].result, error);
+            assert_eq!(rows[0].kind, if delivery { "task" } else { "" });
+            assert_eq!(rows[0].iter, if delivery { 2 } else { 1 });
+            assert!(rows[0].task.contains(if delivery {
+                "完成并验收，不得发布"
+            } else {
+                "hey"
+            }));
+            assert_eq!(
+                crate::jobs::pending_tasks(&data, Some("alice")).len(),
+                usize::from(delivery)
+            );
+            if delivery {
+                let mut owner = Conn::edit(hub.addr, "mac").await;
+                until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+                let ServerMsg::Job {
+                    job_id: review_id,
+                    text,
+                    review,
+                    ..
+                } = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await
+                else {
+                    unreachable!()
+                };
+                assert!(review);
+                let event: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(event["status"], "error");
+                assert_eq!(event["goal"], "完成并验收，不得发布");
+                assert_eq!(event["result"], error);
+                owner
+                    .send(&ClientMsg::Prog {
+                        job_id: review_id.clone(),
+                        scope: Scope::Room,
+                        asker: "alice".into(),
+                        to: None,
+                        phase: Phase::Error,
+                        text: error.clone(),
+                    })
+                    .await;
+                until(&mut asker, |m| matches!(m, ServerMsg::Prog { job_id, phase: Phase::Error, .. } if job_id == &review_id)).await;
+                assert!(!saw_job(&mut owner).await);
+                let rows = crate::jobs::query(
+                    &data,
+                    &crate::jobs::JobQuery {
+                        id: Some(review_id),
+                        limit: 1,
+                    },
+                );
+                assert_eq!(rows[0].phase, "error");
+                assert!(rows[0].task.contains("完成并验收，不得发布"));
+                assert_eq!(crate::jobs::pending_tasks(&data, Some("alice")).len(), 1);
+            }
             hub.shutdown().await;
             std::fs::remove_dir_all(data).unwrap();
         }
@@ -7176,6 +8048,253 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _local = crate::local_intent::TEST_LOCK.lock().await;
+        let dir = scratch();
+        write_duty(&dir, "coder", "Rust 开发");
+        write_duty(&dir, "scribe", "整理笔记");
+        let choice = Arc::new(AtomicUsize::new(1));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/api/chat",
+            axum::routing::post({
+                let (choice, calls, started, release) = (
+                    choice.clone(),
+                    calls.clone(),
+                    started.clone(),
+                    release.clone(),
+                );
+                move |axum::Json(input): axum::Json<serde_json::Value>| {
+                    let (choice, calls, started, release) = (
+                        choice.clone(),
+                        calls.clone(),
+                        started.clone(),
+                        release.clone(),
+                    );
+                    async move {
+                        let data: serde_json::Value = serde_json::from_str(
+                            input["messages"].as_array().unwrap().last().unwrap()["content"]
+                                .as_str()
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(data["agents"][0]["name"], "coder");
+                        assert!(data.get("history").is_none());
+                        let choice = choice.load(Ordering::SeqCst);
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        let content = if choice == 99 {
+                            "invalid".into()
+                        } else {
+                            serde_json::json!({"agent":choice}).to_string()
+                        };
+                        axum::Json(serde_json::json!({"message":{"content":content},"done":true}))
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = dir.join("local-intent.json");
+        std::fs::write(
+            &config,
+            serde_json::json!({"model":"test","address":address}).to_string(),
+        )
+        .unwrap();
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
+            .await
+            .unwrap();
+        let mut owner = Conn::edit(hub.addr, "alice").await;
+        until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        let mut bob = Conn::join(hub.addr, "bob").await;
+        until(&mut bob, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        for name in ["coder", "scribe"] {
+            owner
+                .send(&ClientMsg::Mount {
+                    name: name.into(),
+                    on: true,
+                    cwd: None,
+                    context: None,
+                })
+                .await;
+        }
+        until(&mut bob, |m| matches!(m, ServerMsg::Presence { agents, .. } if agents.iter().any(|a| a == "scribe"))).await;
+
+        async fn complete(owner: &mut Conn, bob: &mut Conn, job: ServerMsg) {
+            let ServerMsg::Job { job_id, .. } = job else {
+                panic!("expected job")
+            };
+            owner
+                .send(&ClientMsg::Prog {
+                    job_id: job_id.clone(),
+                    scope: Scope::Room,
+                    asker: "bob".into(),
+                    to: None,
+                    phase: Phase::Done,
+                    text: "已回复".into(),
+                })
+                .await;
+            until(bob, |m| matches!(m, ServerMsg::Prog { job_id:id, phase:Phase::Done, .. } if id == &job_id)).await;
+        }
+        for selected in [1, 0, 3, 99] {
+            choice.store(selected, Ordering::SeqCst);
+            bob.send(&ClientMsg::Say {
+                text: "修复 Rust 编译错误".into(),
+                ask: true,
+                runner: Some(RUMI.into()),
+            })
+            .await;
+            timeout(Duration::from_secs(2), started.notified())
+                .await
+                .unwrap();
+            if selected == 1 {
+                owner
+                    .send(&ClientMsg::Ready {
+                        name: "coder".into(),
+                        on: true,
+                    })
+                    .await;
+                until(&mut bob, |m| matches!(m, ServerMsg::Presence { backends, .. } if backends.iter().any(|b| b.name == "coder" && b.state == "ready"))).await;
+            }
+            release.notify_one();
+            let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
+            assert!(
+                matches!(&job, ServerMsg::Job { rumi, voice, edit:false, asker, text, .. }
+                if *rumi == (selected != 1) && voice == if selected == 1 { "coder" } else { "" }
+                    && asker == "bob" && text == "修复 Rust 编译错误")
+            );
+            if selected == 1 {
+                let before = calls.load(Ordering::SeqCst);
+                bob.send(&ClientMsg::Say {
+                    text: "帮我检查项目依赖".into(),
+                    ask: true,
+                    runner: Some(RUMI.into()),
+                })
+                .await;
+                let followup = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
+                assert!(matches!(&followup, ServerMsg::Job { rumi: true, .. }));
+                complete(&mut owner, &mut bob, followup).await;
+                assert_eq!(calls.load(Ordering::SeqCst), before);
+            }
+            complete(&mut owner, &mut bob, job).await;
+        }
+        let before = calls.load(Ordering::SeqCst);
+        for (text, runner, expected_rumi) in [
+            ("@scribe 整理笔记", "scribe", false),
+            ("@rumi 看一下", RUMI, true),
+            ("继续", RUMI, true),
+        ] {
+            bob.send(&ClientMsg::Say {
+                text: text.into(),
+                ask: true,
+                runner: Some(runner.into()),
+            })
+            .await;
+            let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
+            assert!(matches!(&job, ServerMsg::Job { rumi, .. } if *rumi == expected_rumi));
+            complete(&mut owner, &mut bob, job).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+
+        choice.store(1, Ordering::SeqCst);
+        bob.send(&ClientMsg::Say {
+            text: "修复 Rust 生命周期".into(),
+            ask: true,
+            runner: Some(RUMI.into()),
+        })
+        .await;
+        timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        owner
+            .send(&ClientMsg::Mount {
+                name: "coder".into(),
+                on: false,
+                cwd: None,
+                context: None,
+            })
+            .await;
+        until(&mut bob, |m| matches!(m, ServerMsg::Presence { agents, .. } if !agents.iter().any(|a| a == "coder"))).await;
+        release.notify_one();
+        let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
+        assert!(matches!(&job, ServerMsg::Job { rumi: true, .. }));
+        complete(&mut owner, &mut bob, job).await;
+        owner
+            .send(&ClientMsg::Mount {
+                name: "coder".into(),
+                on: true,
+                cwd: None,
+                context: None,
+            })
+            .await;
+        until(&mut bob, |m| matches!(m, ServerMsg::Presence { agents, .. } if agents.iter().any(|a| a == "coder"))).await;
+
+        bob.send(&ClientMsg::Say {
+            text: "清空前尚未分派的 Rust 请求".into(),
+            ask: true,
+            runner: Some(RUMI.into()),
+        })
+        .await;
+        timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        owner.send(&ClientMsg::Clear { to: None }).await;
+        until(&mut owner, |m| {
+            matches!(
+                m,
+                ServerMsg::Cleared {
+                    scope: Scope::Room,
+                    ..
+                }
+            )
+        })
+        .await;
+        release.notify_one();
+        bob.send(&ClientMsg::Say {
+            text: "清空后的同步点".into(),
+            ask: false,
+            runner: None,
+        })
+        .await;
+        loop {
+            let msg = owner.recv().await;
+            assert!(!matches!(msg, ServerMsg::Job { .. }), "{msg:?}");
+            if matches!(msg, ServerMsg::Msg { text, .. } if text == "清空后的同步点") {
+                break;
+            }
+        }
+        std::fs::write(
+            &config,
+            serde_json::json!({"model":"test","address":address,"timeout_ms":100}).to_string(),
+        )
+        .unwrap();
+        bob.send(&ClientMsg::Say {
+            text: "修复 Rust 超时问题".into(),
+            ask: true,
+            runner: Some(RUMI.into()),
+        })
+        .await;
+        timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
+        assert!(matches!(&job, ServerMsg::Job { rumi: true, .. }));
+        release.notify_one();
+        complete(&mut owner, &mut bob, job).await;
+        let errors = std::fs::read_to_string(dir.join("error.log")).unwrap();
+        assert!(errors.contains("本地 agent 分派回退 rumi"));
+        assert!(errors.contains("候选或任务状态已变化"));
+        server.abort();
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn mounted_agent_persists_across_restart() {
         let dir = scratch();
         write_duty(&dir, "coder", "修代码");
@@ -7445,9 +8564,9 @@ mod tests {
             ServerMsg::Ok { backends, .. } | ServerMsg::Presence { backends, .. } => backends,
             _ => return None,
         };
-        rows.iter().find(|row| row.name == name).map(|row| {
-            (row.cwd.clone(), row.context.clone())
-        })
+        rows.iter()
+            .find(|row| row.name == name)
+            .map(|row| (row.cwd.clone(), row.context.clone()))
     }
 
     #[tokio::test]
@@ -7489,14 +8608,18 @@ mod tests {
                 context: Some(context.clone()),
             })
             .await;
-        let note = until(&mut alice, |m| {
-            matches!(m, ServerMsg::Sys { text, .. } if text.contains("挂上 max-restaurant"))
-        })
+        let note = until(
+            &mut alice,
+            |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("挂上 max-restaurant")),
+        )
         .await;
         let ServerMsg::Sys { text, .. } = &note else {
             panic!("{note:?}");
         };
-        assert!(text.contains(&crate::short_path(std::path::Path::new(&cwd))), "{text}");
+        assert!(
+            text.contains(&crate::short_path(std::path::Path::new(&cwd))),
+            "{text}"
+        );
         assert!(text.contains("上下文"), "{text}");
         assert!(!text.contains(secret), "{text}");
         drop(alice);

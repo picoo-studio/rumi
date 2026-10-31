@@ -42,6 +42,7 @@ mod frame;
 mod paint;
 mod status;
 mod suggest;
+mod tasks;
 mod transcript;
 
 use frame::draw;
@@ -121,6 +122,8 @@ struct JobReq {
     prior: String,
     /// Body of `agents/{voice}.md`. Empty when this voice has no paired file.
     duty: String,
+    chat: bool,
+    task: bool,
 }
 
 enum Note {
@@ -194,6 +197,7 @@ struct UiState {
     name_marks: Vec<NameHit>,
     active_expanded: bool,
     active_toggle: Option<ratatui::layout::Rect>,
+    tasks: tasks::State,
 }
 
 pub(super) struct AskHit {
@@ -274,6 +278,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         name_marks: Vec::new(),
         active_expanded: false,
         active_toggle: None,
+        tasks: tasks::State::default(),
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
     let mut recon_fails: u32 = 0;
@@ -285,7 +290,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut inflight: Option<Inflight> = None;
     let mut side: Option<Inflight> = None;
     let mut side_gen = 0u64;
-    let mut voices: HashMap<String, (u64, watch::Sender<bool>)> = HashMap::new();
+    let mut voices: HashMap<String, (u64, JobReq, watch::Sender<bool>)> = HashMap::new();
     let mut voice_gen = 0u64;
     let mut voice_rx = copilot::subscribe_voices();
     let bin = copilot::which_bin();
@@ -366,7 +371,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     spawn_update(tx.clone());
                 }
                 if let Some(name) = ui.drop_voice.take() {
-                    if let Some((_, cancel)) = voices.remove(&name) {
+                    if let Some((_, _, cancel)) = voices.remove(&name) {
                         let _ = cancel.send(true);
                     }
                     copilot::drop_voice(&name);
@@ -389,7 +394,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     if let Some(job) = side.take() {
                         let _ = job.cancel.send(true);
                     }
-                    for (_, (_, cancel)) in voices.drain() {
+                    for (_, (_, _, cancel)) in voices.drain() {
                         let _ = cancel.send(true);
                     }
                     reject_queue(&mut queue, net_tx.as_ref());
@@ -535,6 +540,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     voice,
                     prior,
                     duty,
+                    chat,
+                    task,
                 } = msg
                 {
                     let req = JobReq {
@@ -552,18 +559,21 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         voice,
                         prior,
                         duty,
+                        chat,
+                        task,
                     };
-                    let voiced = !req.voice.is_empty() && req.voice != ui.name;
-                    if voiced {
+                    let voiced = req.chat || (!req.voice.is_empty() && req.voice != ui.name);
+                    if voiced && (req.scope != Scope::Dm || ui.accept_dm) {
                         if let Some(net) = net_tx.clone() {
                             voice_gen = voice_gen.wrapping_add(1);
                             let gen = voice_gen;
-                            let name = req.voice.clone();
+                            let name = voice_job_key(&req);
                             let dir = voice_dir(&ui, &req.voice, &cwd);
                             let role = voice_context(&ui, &req.voice);
+                            let kept = req.clone();
                             let cancel =
                                 start_voice(req, net, tx.clone(), &bin, &dir, role, true, gen);
-                            voices.insert(name, (gen, cancel));
+                            voices.insert(name, (gen, kept, cancel));
                         }
                     } else if req.scope == Scope::Dm && !ui.accept_dm {
                         if reissue_wait > 0 {
@@ -635,6 +645,18 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         apply_server(&mut ui, ServerMsg::Err { message });
                     }
                 } else {
+                    if let ServerMsg::Cancel { ref job_id } = msg {
+                        for slot in [&inflight, &side].into_iter().flatten() {
+                            if slot.job.job_id == *job_id {
+                                let _ = slot.cancel.send(true);
+                            }
+                        }
+                        for (_, job, cancel) in voices.values() {
+                            if job.job_id == *job_id {
+                                let _ = cancel.send(true);
+                            }
+                        }
+                    }
                     if let ServerMsg::Cleared {
                         scope,
                         ref a,
@@ -657,6 +679,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     apply_server(&mut ui, msg);
                     if joined {
                         if let Some(net) = &net_tx {
+                            if net.try_send(ClientMsg::Tasks).is_err() {
+                                ui.toast = "任务列表请求没发出去".into();
+                            }
                             for name in &ui.mounts {
                                 if name == RUMI {
                                     continue;
@@ -678,7 +703,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 if suspend(&mut inflight, &mut side, &mut queue) {
                     reissue_wait = 0;
                 }
-                for (_, (_, cancel)) in voices.drain() {
+                for (_, (_, _, cancel)) in voices.drain() {
                     let _ = cancel.send(true);
                 }
                 ui.queued = queue.len();
@@ -793,7 +818,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 ui.queued = queue.len();
             }
             Note::VoiceIdle(name, gen) => {
-                if voices.get(&name).is_some_and(|(g, _)| *g == gen) {
+                if voices.get(&name).is_some_and(|(g, _, _)| *g == gen) {
                     voices.remove(&name);
                 }
             }
@@ -846,6 +871,9 @@ fn paste_text(ui: &mut UiState, text: &str) {
 }
 
 fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
+    if ui.tasks.page == tasks::Page::Tasks {
+        return;
+    }
     match content {
         Ok(clipboard::Content::Text(text)) => paste_text(ui, &text),
         Ok(clipboard::Content::Image(image)) => {
@@ -974,7 +1002,10 @@ fn handle_key(
                         ui.selection_anchor = None;
                         ui.selection_end = None;
                     }
-                    if !moved && frame::click_active(ui, mouse.column, mouse.row) {
+                    if !moved
+                        && (tasks::click(ui, net_tx, mouse.column, mouse.row)
+                            || frame::click_active(ui, mouse.column, mouse.row))
+                    {
                         return false;
                     }
                     if !moved
@@ -985,12 +1016,16 @@ fn handle_key(
                         click_name(ui, mouse.column, mouse.row);
                     }
                 }
-                _ => wheel(ui, mouse.kind),
+                _ => {
+                    if !tasks::wheel(ui, mouse.column, mouse.row, mouse.kind) {
+                        wheel(ui, mouse.kind);
+                    }
+                }
             }
             false
         }
         Event::Resize(_, _) => false,
-        Event::Paste(text) => {
+        Event::Paste(text) if ui.tasks.page == tasks::Page::Current => {
             paste_text(ui, &text);
             hist.pos = None;
             false
@@ -1030,7 +1065,24 @@ fn room_key(
     inflight: &mut Option<Inflight>,
 ) -> bool {
     reset_hint(ui);
+    if ui.tasks.page == tasks::Page::Tasks {
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                tasks::toggle(ui);
+                return false;
+            }
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc => {}
+            _ => return false,
+        }
+    }
     match key.code {
+        KeyCode::Tab | KeyCode::BackTab
+            if !ui.name.is_empty()
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && hits(ui).is_empty() =>
+        {
+            tasks::toggle(ui);
+        }
         KeyCode::Enter => {
             if !ui.images.is_empty() {
                 return submit_images(ui, history, hist_pos, net_tx);
@@ -1056,13 +1108,10 @@ fn room_key(
             }
         }
         KeyCode::Tab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            sync_comp(ui);
-            if let Some(hit) = selected(ui) {
-                apply_hit(ui, &hit);
-            } else if ui.name.is_empty() && ui.input.is_empty() && valid_name(&ui.host_name) {
-                ui.input = format!("/{}", ui.host_name);
-                ui.cursor = ui.input.chars().count();
-            }
+            complete_input(ui);
+        }
+        KeyCode::Char(' ') | KeyCode::Null if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            complete_input(ui);
         }
         KeyCode::BackTab => {
             sync_comp(ui);
@@ -1103,6 +1152,9 @@ fn room_key(
                 recall(ui, history, hist_pos, false);
             }
         }
+        KeyCode::PageUp | KeyCode::PageDown if ui.tasks.page == tasks::Page::Tasks => {
+            tasks::scroll_page(ui, key.code == KeyCode::PageUp);
+        }
         KeyCode::PageUp => scroll_by(ui, ui.view_h.max(1) as usize, true),
         KeyCode::PageDown => scroll_by(ui, ui.view_h.max(1) as usize, false),
         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1133,6 +1185,16 @@ fn room_key(
     false
 }
 
+fn complete_input(ui: &mut UiState) {
+    sync_comp(ui);
+    if let Some(hit) = selected(ui) {
+        apply_hit(ui, &hit);
+    } else if ui.name.is_empty() && ui.input.is_empty() && valid_name(&ui.host_name) {
+        ui.input = format!("/{}", ui.host_name);
+        ui.cursor = ui.input.chars().count();
+    }
+}
+
 fn handle_cmd(
     ui: &mut UiState,
     text: &str,
@@ -1144,6 +1206,8 @@ fn handle_cmd(
         let cmd = parts.next().unwrap_or("");
         let arg = parts.next().unwrap_or("").trim();
         match cmd {
+            "tasks" => tasks::toggle(ui),
+            "task" | "chat" => tasks::send(ui, net_tx, arg, cmd == "chat"),
             "quit" | "q" => return true,
             "update" => ui.want_update = true,
             "restart" => {
@@ -1577,21 +1641,24 @@ fn drop_cleared_work(
     inflight: &mut Option<Inflight>,
     side: &mut Option<Inflight>,
     queue: &mut VecDeque<JobReq>,
-    voices: &mut HashMap<String, (u64, watch::Sender<bool>)>,
+    voices: &mut HashMap<String, (u64, JobReq, watch::Sender<bool>)>,
     scope: Scope,
     a: &str,
     b: &str,
     me: &str,
 ) {
-    let hit = |job: &JobReq| job_in_clear(job, scope, a, b, me);
+    let hit = |job: &JobReq| !job.task && job_in_clear(job, scope, a, b, me);
     cancel_if(inflight, &hit);
     cancel_if(side, &hit);
     queue.retain(|job| !hit(job));
-    if scope == Scope::Room {
-        for (_, (_, cancel)) in voices.drain() {
+    voices.retain(|_, (_, job, cancel)| {
+        if hit(job) {
             let _ = cancel.send(true);
+            false
+        } else {
+            true
         }
-    }
+    });
 }
 
 fn cancel_if(slot: &mut Option<Inflight>, hit: &impl Fn(&JobReq) -> bool) {
@@ -2070,6 +2137,9 @@ fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String> {
     if job.asker != name {
         return Err("不是你发起的，需要对方重试".into());
     }
+    if job.task || job.chat {
+        return Err("独立任务或对话不会自动重放；请在任务面板核对后继续".into());
+    }
     if !job.images.is_empty() {
         let (to, runner) = match job.scope {
             Scope::Room => (
@@ -2261,12 +2331,20 @@ fn start_voice(
     let (cancel, cancel_rx) = watch::channel(false);
     let bin = bin.to_path_buf();
     let cwd = cwd.to_path_buf();
-    let voice = job.voice.clone();
+    let voice = voice_job_key(&job);
     tokio::spawn(async move {
         run_plain(job, net, bin, cwd, allow_tools, cancel_rx, context).await;
         let _ = notes.send(Note::VoiceIdle(voice, gen));
     });
     cancel
+}
+
+fn voice_job_key(job: &JobReq) -> String {
+    if job.chat {
+        format!("chat:{}", job.job_id)
+    } else {
+        job.voice.clone()
+    }
 }
 
 async fn run_plain(
@@ -2278,6 +2356,35 @@ async fn run_plain(
     cancel: watch::Receiver<bool>,
     context: Option<String>,
 ) {
+    if job.chat {
+        let identity =
+            crate::prompt::voice_lead(&job.voice, &job.duty) + crate::prompt::CHAT_CONTRACT;
+        let recent: Vec<_> = job
+            .transcript
+            .iter()
+            .map(|line| (line.from.as_str(), line.text.as_str()))
+            .collect();
+        let prompt = crate::prompt::assemble(
+            &identity,
+            if job.scope == Scope::Room {
+                crate::prompt::CHAN_ROOM
+            } else {
+                crate::prompt::CHAN_DM
+            },
+            &recent,
+            "",
+            &job.asker,
+            &job.text,
+        );
+        let opts = packed(bin, cwd, prompt, "chat", turn_rec(&job));
+        finish(
+            &net,
+            &job,
+            drive(&net, &job, opts, cancel, true, false, &job.voice, None).await,
+        )
+        .await;
+        return;
+    }
     let _ = net
         .send(prog(&job, Phase::Thinking, "正在接通中".into()))
         .await;
@@ -2326,6 +2433,7 @@ async fn run_plain(
         }
     }
     let mut opts = packed(bin, cwd, with_log(prompt, &job), "plain", rec);
+    opts.allow_tools = allow_tools;
     if let Some(logged) = prompt_log {
         opts.prompt_log = Some(with_log(logged, &job));
     }
@@ -2488,9 +2596,6 @@ fn pin_prior(prompt: String, prior: &str, stopped: bool, log: &str) -> String {
     if block.is_empty() {
         return prompt;
     }
-    if log.trim().is_empty() {
-        return format!("{block}{prompt}");
-    }
     insert_before_ask(prompt, &block)
 }
 
@@ -2524,29 +2629,136 @@ async fn bot_turn(
     let _ = net
         .send(prog(job, Phase::Thinking, "正在接通中".into()))
         .await;
-    let prompt = match bot_prompt(agent, job, asked) {
+    let chat = match chat_route(job, asked, side, crate::data_dir(), &cancel, rec.as_deref()).await
+    {
+        Ok(chat) => chat,
+        Err(error) => {
+            finish(net, job, Err(error)).await;
+            return;
+        }
+    };
+    let prompt = match if chat {
+        crate::prompt::chat_prompt(agent, job.scope, &job.asker, asked, &job.transcript)
+    } else {
+        bot_prompt(agent, job, asked)
+    } {
         Ok(prompt) => prompt,
         Err(e) => {
             finish(net, job, Err(e)).await;
             return;
         }
     };
-    let opts = packed(
+    let mut opts = packed(
         bin,
         cwd,
-        with_log(
-            pin_prior(prompt, prior, stopped, &run_seen(side && !job.review, log)),
-            job,
-        ),
-        if job.review { "review" } else { "bot" },
+        if chat {
+            prompt
+        } else {
+            with_log(
+                pin_prior(prompt, prior, stopped, &run_seen(side && !job.review, log)),
+                job,
+            )
+        },
+        if chat {
+            "chat"
+        } else if job.review {
+            "review"
+        } else {
+            "bot"
+        },
         rec,
     );
+    opts.allow_tools = !chat && job.edit;
     finish(
         net,
         job,
         drive(net, job, opts, cancel, true, side, "", write_log(side, log)).await,
     )
     .await;
+}
+
+fn light_chat(job: &JobReq, asked: &str) -> bool {
+    chat_context(job).is_some_and(|has_tasks| intent::smalltalk(asked, has_tasks))
+}
+
+fn chat_context(job: &JobReq) -> Option<bool> {
+    if job.review || !job.images.is_empty() || !job.prior.is_empty() || !job.voice.is_empty() {
+        return None;
+    }
+    let mut has_tasks = false;
+    for line in &job.transcript {
+        if line.from != crate::prompt::TASK_FROM {
+            continue;
+        }
+        let Ok(state) = serde_json::from_str::<serde_json::Value>(&line.text) else {
+            return None;
+        };
+        if state["related_task"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        {
+            return None;
+        }
+        has_tasks |= state["tasks"]
+            .as_array()
+            .is_none_or(|tasks| !tasks.is_empty());
+    }
+    Some(has_tasks)
+}
+
+fn local_chat_candidate(job: &JobReq, asked: &str) -> bool {
+    chat_context(job) == Some(false)
+        && !job
+            .transcript
+            .iter()
+            .any(|line| line.from == crate::compact::FROM)
+        && intent::parse(asked) == Intent::Chat
+        && intent::steer_local(asked).is_none()
+        && !asked.trim().is_empty()
+        && asked.chars().count() <= crate::local_intent::MAX_CHARS
+}
+
+async fn chat_route(
+    job: &JobReq,
+    asked: &str,
+    side: bool,
+    data: Option<&std::path::Path>,
+    cancel: &watch::Receiver<bool>,
+    rec: Option<&crate::archive::Rec>,
+) -> Result<bool, String> {
+    if light_chat(job, asked) {
+        return Ok(true);
+    }
+    if side || !local_chat_candidate(job, asked) {
+        return Ok(false);
+    }
+    let started = Instant::now();
+    let mut cancelled = cancel.clone();
+    let result = tokio::select! {
+        biased;
+        _ = async { let _ = cancelled.wait_for(|value| *value).await; } => return Err(STOPPED.into()),
+        result = crate::local_intent::classify(data, asked) => result,
+    };
+    let (label, fallback) = match result {
+        Ok(None) => return Ok(false),
+        Ok(Some(label)) => (Some(label), None),
+        Err(error) => {
+            crate::log_err_here(&format!("本地意图回退任务路径：{error}"));
+            (None, Some(error))
+        }
+    };
+    let chat = label == Some(crate::local_intent::Label::Chat);
+    if let Some(rec) = rec {
+        rec.section(
+            "intent",
+            &serde_json::json!({
+                "source":"local", "label":label, "chat":chat,
+                "elapsed_ms":started.elapsed().as_millis(), "fallback":fallback
+            })
+            .to_string(),
+        );
+    }
+    Ok(chat)
 }
 
 fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<String, String> {
@@ -2606,6 +2818,7 @@ fn packed(
         prompt_log: None,
         images: Vec::new(),
         kind,
+        allow_tools: !matches!(kind, "steer" | "compact" | "chat"),
         rec,
     }
 }
@@ -2627,6 +2840,15 @@ async fn drive(
     let forward = async move {
         let mut draft = String::new();
         while let Some(ev) = ev_rx.recv().await {
+            if let Ev::Plan(items) = &ev {
+                let _ = net2
+                    .send(ClientMsg::Plan {
+                        job_id: meta.job_id.clone(),
+                        items: items.clone(),
+                    })
+                    .await;
+                continue;
+            }
             if let Some(log) = &log {
                 let mut guard = log.lock().unwrap();
                 match &ev {
@@ -2809,6 +3031,21 @@ fn seen_hist(ui: &UiState, item: &Hist) -> bool {
 
 fn apply_server(ui: &mut UiState, msg: ServerMsg) {
     match msg {
+        ServerMsg::Tasks { tasks: records } => {
+            ui.tasks.sync(records);
+        }
+        ServerMsg::Plan {
+            job_id,
+            scope,
+            asker,
+            runner,
+            to,
+            items,
+        } => {
+            let peer = dm_peer(&ui.name, scope, &asker, to.as_deref());
+            ui.tasks.plan(job_id, scope, peer, runner, items);
+        }
+        ServerMsg::Cancel { .. } => {}
         ServerMsg::Ok {
             name,
             peers,
@@ -4314,7 +4551,218 @@ mod tests {
             voice: String::new(),
             prior: String::new(),
             duty: String::new(),
+            chat: false,
+            task: false,
         }
+    }
+
+    #[test]
+    fn task_area_clear_preserves_managed_work_and_reconnect_never_replays_it() {
+        let mut req = job("managed");
+        req.task = true;
+        let (cancel, rx) = watch::channel(false);
+        let mut active = Some(Inflight {
+            cancel,
+            job: req.clone(),
+            gen: 1,
+            log: Arc::new(Mutex::new(RunLog::default())),
+        });
+        let mut queued = VecDeque::from([req.clone()]);
+        let mut side = None;
+        let mut voices = HashMap::new();
+        drop_cleared_work(
+            &mut active,
+            &mut side,
+            &mut queued,
+            &mut voices,
+            Scope::Room,
+            "",
+            "",
+            "ada",
+        );
+        assert!(active.is_some());
+        assert!(!*rx.borrow());
+        assert_eq!(queued.len(), 1);
+        assert!(reissue_msg(&req, "ada").is_err());
+    }
+
+    #[test]
+    fn lightweight_routing_preserves_task_followups_and_ambiguous_choices() {
+        let mut req = job("hey");
+        req.rumi = true;
+        req.edit = true;
+        req.transcript.push(crate::protocol::Line {
+            from: crate::prompt::TASK_FROM.into(),
+            text: serde_json::json!({
+                "related_task": "",
+                "tasks": [{"id":"task-a","result":"1. 修复 2. 保留"}],
+                "agents": [{"name":"worker","duty":"PRIVATE_DUTY"}],
+            })
+            .to_string(),
+        });
+        req.transcript.push(crate::protocol::Line {
+            from: crate::compact::FROM.into(),
+            text: "PRIVATE_OLD_TASK_SUMMARY".repeat(100),
+        });
+        assert!(light_chat(&req, "hey"));
+        let chat = crate::prompt::chat_prompt(
+            crate::prompt::DEFAULT_AGENT,
+            req.scope,
+            &req.asker,
+            "hey",
+            &req.transcript,
+        )
+        .unwrap();
+        assert!(!chat.contains("PRIVATE_DUTY"), "{chat}");
+        assert!(!chat.contains("task-a"), "{chat}");
+        assert!(!chat.contains("PRIVATE_OLD_TASK_SUMMARY"), "{chat}");
+        assert!(!chat.contains(crate::prompt::EXECUTION_CONTRACT));
+        for text in ["继续", "1", "好了没", "好了", "谢谢"] {
+            assert!(!light_chat(&req, text), "{text}");
+            let prompt = bot_prompt(crate::prompt::DEFAULT_AGENT, &req, text).unwrap();
+            assert!(prompt.contains("task-a"), "{prompt}");
+            assert!(prompt.contains("1. 修复 2. 保留"), "{prompt}");
+            assert!(prompt.contains(crate::prompt::TASK_CONTRACT));
+        }
+        req.transcript[0].text = r#"{"related_task":"task-a","tasks":[]}"#.into();
+        assert!(!light_chat(&req, "hey"));
+        req.transcript[0].text = "invalid task state".into();
+        assert!(!light_chat(&req, "hey"));
+        req.transcript.clear();
+        assert!(light_chat(&req, "讲个笑话"));
+        req.review = true;
+        assert!(!light_chat(&req, "hey"));
+        req.review = false;
+        req.prior = "正在执行原任务".into();
+        assert!(!light_chat(&req, "hey"));
+    }
+
+    #[test]
+    fn local_chat_never_classifies_task_context_or_control_messages() {
+        let text = "咱们聊聊电影吧";
+        let mut req = job(text);
+        assert!(local_chat_candidate(&req, text));
+        for control in ["继续", "1", "停下", "改一下代码", "挂一个叫 ada 的 agent"] {
+            assert!(!local_chat_candidate(&req, control), "{control}");
+        }
+        for state in [
+            r#"{"related_task":"task-a","tasks":[]}"#,
+            r#"{"tasks":[{"id":"task-a"}]}"#,
+            "{}",
+            "invalid",
+        ] {
+            req.transcript = vec![crate::protocol::Line {
+                from: crate::prompt::TASK_FROM.into(),
+                text: state.into(),
+            }];
+            assert!(!local_chat_candidate(&req, text), "{state}");
+        }
+        req.transcript = vec![crate::protocol::Line {
+            from: crate::compact::FROM.into(),
+            text: "previous work".into(),
+        }];
+        assert!(!local_chat_candidate(&req, text));
+        req.transcript.clear();
+        req.voice = "worker".into();
+        assert!(!local_chat_candidate(&req, text));
+        req.voice.clear();
+        req.prior = "running work".into();
+        assert!(!local_chat_candidate(&req, text));
+        req.prior.clear();
+        req.review = true;
+        assert!(!local_chat_candidate(&req, text));
+    }
+
+    #[tokio::test]
+    async fn local_chat_routes_only_chat_and_falls_back_without_queueing() {
+        let _local = crate::local_intent::TEST_LOCK.lock().await;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("rumi-chat-route-{}", crate::protocol::nid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let label = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = axum::Router::new().route(
+            "/api/chat",
+            axum::routing::post({
+                let label = label.clone();
+                let calls = calls.clone();
+                move || {
+                    let label = label.clone();
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let label = ["chat", "task", "progress", "unclear", "halt"]
+                            [label.load(Ordering::SeqCst)];
+                        axum::Json(serde_json::json!({
+                            "message":{"content":serde_json::json!({"intent":label}).to_string()},
+                            "done":true
+                        }))
+                    }
+                }
+            }),
+        );
+        std::fs::write(
+            dir.join("local-intent.json"),
+            serde_json::json!({"model":"test", "address":listener.local_addr().unwrap()})
+                .to_string(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let text = "咱们聊聊电影吧";
+        let req = job(text);
+        let (stop, cancel) = watch::channel(false);
+        for index in 0..5 {
+            label.store(index, Ordering::SeqCst);
+            assert_eq!(
+                chat_route(&req, text, false, Some(&dir), &cancel, None)
+                    .await
+                    .unwrap(),
+                index == 0
+            );
+        }
+        label.store(0, Ordering::SeqCst);
+        let (first, busy) = tokio::join!(
+            biased;
+            chat_route(&req, text, false, Some(&dir), &cancel, None),
+            chat_route(&req, text, false, Some(&dir), &cancel, None),
+        );
+        assert!(first.unwrap());
+        assert!(!busy.unwrap());
+        let before = calls.load(Ordering::SeqCst);
+        assert!(chat_route(&req, "hey", false, Some(&dir), &cancel, None)
+            .await
+            .unwrap());
+        assert!(!chat_route(&req, "继续", false, Some(&dir), &cancel, None)
+            .await
+            .unwrap());
+        assert!(!chat_route(&req, text, true, Some(&dir), &cancel, None)
+            .await
+            .unwrap());
+        stop.send(true).unwrap();
+        assert_eq!(
+            chat_route(&req, text, false, Some(&dir), &cancel, None)
+                .await
+                .unwrap_err(),
+            STOPPED
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+        stop.send(false).unwrap();
+        let (cancelled, ()) = tokio::join!(
+            biased;
+            chat_route(&req, text, false, Some(&dir), &cancel, None),
+            async {
+                stop.send(true).unwrap();
+            }
+        );
+        assert_eq!(cancelled.unwrap_err(), STOPPED);
+        stop.send(false).unwrap();
+        assert!(chat_route(&req, text, false, Some(&dir), &cancel, None)
+            .await
+            .unwrap());
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4446,6 +4894,11 @@ mod tests {
         let bare = pin_prior("正文".into(), "刚开始", false, "");
         assert!(bare.contains("进度：刚开始"), "{bare}");
         assert!(!bare.contains("运行日志"), "{bare}");
+        let prompt = bot_prompt(crate::prompt::DEFAULT_AGENT, &job("好了没"), "好了没").unwrap();
+        let pinned = pin_prior(prompt, "正在查证", false, "");
+        let (identity, turn) = crate::prompt::split_turn(&pinned);
+        assert!(!identity.contains("正在查证"));
+        assert!(turn.contains("正在查证"));
     }
 
     #[test]
@@ -4707,6 +5160,7 @@ mod tests {
             name_marks: Vec::new(),
             active_expanded: false,
             active_toggle: None,
+            tasks: tasks::State::default(),
         }
     }
 
@@ -4716,6 +5170,10 @@ mod tests {
 
     fn tab() -> KeyEvent {
         KeyEvent::new(KeyCode::Tab, KeyModifiers::empty())
+    }
+
+    fn complete() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL)
     }
 
     fn press(ui: &mut UiState, key: KeyEvent) -> bool {
@@ -4729,15 +5187,11 @@ mod tests {
         let mut text = String::new();
         let buf = term.backend().buffer();
         for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
+            let mut x = 0;
+            while x < buf.area.width {
                 let cell = &buf[(x, y)];
-                if x > 0
-                    && cell.symbol() == " "
-                    && UnicodeWidthStr::width(buf[(x - 1, y)].symbol()) >= 2
-                {
-                    continue;
-                }
                 text.push_str(cell.symbol());
+                x += UnicodeWidthStr::width(cell.symbol()).max(1) as u16;
             }
             text.push('\n');
         }
@@ -4945,21 +5399,164 @@ mod tests {
     }
 
     #[test]
+    fn task_tabs_keyboard_preserves_draft_chat_scroll_and_running_work() {
+        let mut ui = sample();
+        let template = ui.bubbles[0].clone();
+        for i in 0..50 {
+            let mut bubble = template.clone();
+            bubble.text = format!("history-{i}");
+            ui.bubbles.push(bubble);
+        }
+        ui.input = "draft".into();
+        ui.cursor = 5;
+        ui.follow = false;
+        ui.scroll = 12;
+        let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        let scroll = ui.scroll;
+        let bubbles = ui.bubbles.len();
+        let (cancel, cancelled) = watch::channel(false);
+        let mut active = Some(Inflight {
+            cancel,
+            job: job("running"),
+            gen: 1,
+            log: Arc::new(Mutex::new(RunLog::default())),
+        });
+        let (tx, mut rx) = mpsc::channel(2);
+        room_key(
+            &mut ui,
+            tab(),
+            &mut Vec::new(),
+            &mut None,
+            Some(&tx),
+            &mut active,
+        );
+        assert!(ui.tasks.page == tasks::Page::Tasks);
+        assert_eq!(ui.input, "draft");
+        assert_eq!(ui.cursor, 5);
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        assert!(!frame_text(&terminal).contains("history-"));
+        assert_eq!(ui.scroll, scroll);
+        assert!(ui.ask_marks.is_empty() && ui.reply_marks.is_empty() && ui.name_marks.is_empty());
+        press(
+            &mut ui,
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        );
+        assert_eq!(ui.scroll, scroll);
+        press(&mut ui, complete());
+        assert_eq!(ui.input, "draft");
+        assert!(ui.tasks.page == tasks::Page::Tasks);
+        press(
+            &mut ui,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        );
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        assert!(ui.tasks.page == tasks::Page::Current);
+        assert!(frame_text(&terminal).contains("history-"));
+        assert_eq!(ui.scroll, scroll);
+        assert_eq!(ui.input, "draft");
+        assert!(!ui.follow);
+        assert_eq!(ui.bubbles.len(), bubbles);
+        assert!(active.is_some() && !*cancelled.borrow());
+        assert!(rx.try_recv().is_err());
+        ui.input = "/up".into();
+        ui.cursor = 3;
+        press(&mut ui, complete());
+        assert_eq!(ui.input, "/update");
+        ui.input = "@b".into();
+        ui.cursor = 2;
+        press(&mut ui, KeyEvent::new(KeyCode::Null, KeyModifiers::CONTROL));
+        assert_eq!(ui.input, "@bob ");
+    }
+
+    #[test]
+    fn tab_prefers_completion_and_backtab_selects_previous() {
+        let mut ui = sample();
+        for (input, completed) in [
+            ("/up", "/update"),
+            ("@b", "@bob "),
+            ("/name ", "/name mbp "),
+        ] {
+            ui.input = input.into();
+            ui.cursor = ui.input.chars().count();
+            press(&mut ui, tab());
+            assert_eq!(ui.input, completed);
+            assert!(ui.tasks.page == tasks::Page::Current);
+        }
+        ui.input = "/".into();
+        ui.cursor = 1;
+        let last = hits(&ui).last().unwrap().replace.clone();
+        press(
+            &mut ui,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        );
+        assert_eq!(ui.input, "/");
+        assert!(ui.tasks.page == tasks::Page::Current);
+        press(&mut ui, tab());
+        assert_eq!(ui.input, last);
+        assert!(ui.tasks.page == tasks::Page::Current);
+    }
+
+    #[test]
+    fn tasks_page_does_not_edit_paste_or_submit_hidden_draft() {
+        let mut ui = sample();
+        ui.input = "/clear".into();
+        ui.cursor = 3;
+        tasks::set_page(&mut ui, tasks::Page::Tasks);
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut history = InputHist {
+            items: vec!["old draft".into()],
+            pos: Some(0),
+        };
+        for event in [
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+            Event::Key(enter()),
+            Event::Key(complete()),
+            Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+            Event::Paste("hidden paste".into()),
+        ] {
+            assert!(!handle_key(
+                &mut ui,
+                event,
+                &mut history,
+                Some(&tx),
+                &mut None
+            ));
+        }
+        apply_paste(&mut ui, Ok(clipboard::Content::Text("clipboard".into())));
+        apply_paste(&mut ui, Ok(clipboard::Content::Image(image())));
+        assert_eq!(ui.input, "/clear");
+        assert_eq!(ui.cursor, 3);
+        assert!(ui.images.is_empty());
+        assert_eq!(history.items, ["old draft"]);
+        assert_eq!(history.pos, Some(0));
+        assert!(rx.try_recv().is_err());
+        ui.input = "/cl".into();
+        press(&mut ui, tab());
+        assert!(ui.tasks.page == tasks::Page::Current);
+        assert_eq!(ui.input, "/cl");
+        press(&mut ui, tab());
+        assert_eq!(ui.input, "/clear");
+    }
+
+    #[test]
     fn slash_and_at_complete() {
         let mut ui = sample();
         ui.input = "/up".into();
         ui.cursor = 3;
-        press(&mut ui, tab());
+        press(&mut ui, complete());
         assert_eq!(ui.input, "/update");
 
         ui.input = "@b".into();
         ui.cursor = 2;
-        press(&mut ui, tab());
+        press(&mut ui, complete());
         assert_eq!(ui.input, "@bob ");
 
         ui.input = "/name ".into();
         ui.cursor = 6;
-        press(&mut ui, tab());
+        press(&mut ui, complete());
         assert_eq!(ui.input, "/name mbp ");
     }
 
@@ -4968,7 +5565,7 @@ mod tests {
         let mut ui = sample();
         ui.input = "/rel".into();
         ui.cursor = 4;
-        press(&mut ui, tab());
+        press(&mut ui, complete());
         assert_eq!(ui.input, "/reload");
         let (tx, mut rx) = mpsc::channel(2);
         assert!(!handle_cmd(&mut ui, "/reload", Some(&tx), &mut None));
@@ -5272,7 +5869,7 @@ mod tests {
 
         ui.input = "@code".into();
         ui.cursor = 5;
-        press(&mut ui, tab());
+        press(&mut ui, complete());
         assert_eq!(ui.input, "@coder ");
 
         ui.input = "@coder 看".into();
@@ -5429,7 +6026,7 @@ mod tests {
         let mut ui = sample();
         ui.input = "@r".into();
         ui.cursor = 2;
-        press(&mut ui, tab());
+        press(&mut ui, complete());
         assert_eq!(ui.input, "@rumi-bot ");
 
         ui.input = "@copilot 看一下".into();

@@ -33,6 +33,7 @@ impl Drop for Rec {
 impl Rec {
     pub fn section(&self, name: &str, body: &str) {
         let mut w = self.file.lock().unwrap();
+        self.headed.store(false, Ordering::Relaxed);
         let _ = write!(w, "\n--- {name}\n");
         let _ = w.write_all(body.as_bytes());
         if !body.ends_with('\n') {
@@ -156,7 +157,7 @@ pub fn prompt_note(dir: Option<&Path>, ask: &str, skip: &str) -> String {
 }
 
 pub(crate) fn wants(ask: &str) -> bool {
-    ask.contains("日志") || ask.contains("上一轮") || ask.contains("留档")
+    ask.contains("日志") || ask.contains("留档")
 }
 
 fn turn_name(ts: u64, id: &str) -> String {
@@ -526,6 +527,17 @@ mod tests {
         assert!(!note.contains("log/chat"), "{note}");
         assert!(!note.contains("hello prompt"), "{note}");
         assert!(!note.contains("ONLY-CURRENT"), "{note}");
+        for ask in [
+            "你上一轮的入口走错了，用这个地址",
+            "继续上一轮的任务",
+            "上一轮先不做了",
+        ] {
+            let note = prompt_note(Some(&dir), ask, "bb-2");
+            assert!(note.contains("ada：第一句（aa-1）"), "{note}");
+            assert!(!note.contains("上一轮摘录"), "{note}");
+            assert!(!note.contains("hello prompt"), "{note}");
+            assert!(!note.contains("pong"), "{note}");
+        }
         let asked = prompt_note(Some(&dir), "看上一轮日志", "bb-2");
         assert!(asked.contains("上一轮摘录:"), "{asked}");
         assert!(asked.contains("pong"), "{asked}");
@@ -535,6 +547,54 @@ mod tests {
         drop(b);
         assert!(open_turn(&dir, "../x", "ada", "no").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn events_resume_after_other_sections_without_repeating_each_event_header() {
+        let dir = scratch();
+        let rec = open_turn(&dir, "aa-1", "ada", "follow-up").unwrap();
+        rec.section("prompt steer", "steer");
+        rec.event(r#"{"type":"assistant.usage","data":{"duration":1}}"#);
+        rec.event(r#"{"type":"assistant.message","data":{"content":"FOLLOW"}}"#);
+        rec.section("result", "FOLLOW");
+        rec.section("prompt bot", "answer");
+        rec.event(r#"{"type":"assistant.usage","data":{"duration":2}}"#);
+        rec.event(r#"{"type":"assistant.message","data":{"content":"done"}}"#);
+        rec.section("result", "done");
+        rec.section("timing", "{}");
+        rec.event(r#"{"type":"session.idle","data":{}}"#);
+        drop(rec);
+
+        let hit = parse_hit(&index_lines(&dir)[0]).unwrap();
+        let body = read_turn(&dir, hit.ts, "aa-1").unwrap();
+        let sections: Vec<_> = body
+            .split("\n--- ")
+            .skip(1)
+            .map(|section| section.split_once('\n').unwrap())
+            .collect();
+        let events: Vec<Vec<serde_json::Value>> = sections
+            .iter()
+            .filter(|(name, _)| *name == "events")
+            .map(|(_, body)| {
+                body.lines()
+                    .filter(|line| !line.is_empty())
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(events.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2, 1]);
+        assert_eq!(events[0][0]["data"]["duration"], 1);
+        assert_eq!(events[1][0]["data"]["duration"], 2);
+        assert_eq!(events[2][0]["type"], "session.idle");
+        assert_eq!(
+            sections
+                .iter()
+                .filter(|(name, _)| name.starts_with("prompt "))
+                .map(|(_, body)| body.trim())
+                .collect::<Vec<_>>(),
+            ["steer", "answer"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

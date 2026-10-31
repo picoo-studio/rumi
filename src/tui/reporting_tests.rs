@@ -46,6 +46,122 @@ async fn recv(client: &mut Client) -> ServerMsg {
 }
 
 #[tokio::test]
+async fn task_area_chat_finishes_while_work_waits_and_plan_uses_real_rpc() {
+    let fixture = Fixture {
+        dir: std::env::current_dir()
+            .unwrap()
+            .join(format!(".rumi-task-test-{}", crate::protocol::nid())),
+        voice: format!("task-{}", crate::protocol::nid()),
+        http: None,
+    };
+    std::fs::create_dir_all(&fixture.dir).unwrap();
+    let bin = fixture.dir.join("copilot.js");
+    std::fs::write(
+        &bin,
+        r#"#!/usr/bin/env node
+const fs = require("fs");
+let buf = Buffer.alloc(0), sid, chat = false;
+function emit(msg) {
+  const body = Buffer.from(JSON.stringify(msg));
+  fs.writeSync(1, `Content-Length: ${body.length}\r\n\r\n`);
+  fs.writeSync(1, body);
+}
+function event(type, data) {
+  emit({jsonrpc:"2.0",method:"session.event",params:{sessionId:sid,event:{type,data}}});
+}
+function finish(text) {
+  event("assistant.message", {content:text});
+  event("session.idle", {});
+}
+function onMsg(msg) {
+  if (msg.id === undefined) return;
+  let result = {};
+  if (msg.method === "ping") result = {message:"pong: rumi",protocolVersion:3};
+  if (msg.method === "session.create") {
+    sid = msg.params.sessionId;
+    chat = Array.isArray(msg.params.availableTools) && msg.params.availableTools.length === 0;
+    if (chat && msg.params.tools !== undefined) throw Error("chat advertised tools");
+    result = {sessionId:sid};
+  }
+  emit({jsonrpc:"2.0",id:msg.id,result});
+  if (msg.method === "session.send") {
+    if (chat) return finish("chat-done");
+    event("external_tool.requested", {requestId:"plan",toolName:"rumi_plan",
+      arguments:{items:[{id:"check",title:"Verify current slice",status:"in_progress"}]}});
+  }
+  if (msg.method === "session.tools.handlePendingToolCall") {
+    if (msg.params.result.resultType !== "success") throw Error("plan rejected");
+    const timer = setInterval(() => {
+      if (fs.existsSync("release")) { clearInterval(timer); finish("work-done"); }
+    }, 10);
+  }
+}
+process.stdin.on("data", chunk => {
+  buf = Buffer.concat([buf,chunk]);
+  while (true) {
+    const sep = buf.indexOf("\r\n\r\n");
+    if (sep < 0) return;
+    const n = Number(/content-length:\s*(\d+)/i.exec(buf.subarray(0,sep).toString())[1]);
+    if (buf.length < sep + 4 + n) return;
+    const msg = JSON.parse(buf.subarray(sep+4,sep+4+n).toString());
+    buf = buf.subarray(sep+4+n); onMsg(msg);
+  }
+});
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (events, mut rx) = mpsc::channel(32);
+    let (_cancel, cancel) = watch::channel(false);
+    let work_opts = packed(
+        bin.clone(),
+        fixture.dir.clone(),
+        "work".into(),
+        "plain",
+        None,
+    );
+    let voice = fixture.voice.clone();
+    let work =
+        tokio::spawn(async move { copilot::run_voice(&voice, work_opts, events, cancel).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Ev::Plan(items)) = rx.recv().await {
+                assert_eq!(items[0].title, "Verify current slice");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("structured plan did not traverse the SDK callback");
+    assert!(!work.is_finished());
+    let chat_opts = packed(bin, fixture.dir.clone(), "chat".into(), "chat", None);
+    let (events, _rx) = mpsc::channel(32);
+    let (_cancel, cancel) = watch::channel(false);
+    let reply = tokio::time::timeout(
+        Duration::from_secs(5),
+        copilot::run_voice(&fixture.voice, chat_opts, events, cancel),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(crate::job_loop::public_text(&reply), "chat-done");
+    assert!(!work.is_finished(), "chat must not end the working task");
+    std::fs::write(fixture.dir.join("release"), "").unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), work)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        "work-done"
+    );
+}
+
+#[tokio::test]
 async fn long_task_reports_opening_real_prog_and_full_result_over_tcp() {
     reporting_case("mention").await;
 }
@@ -289,6 +405,8 @@ process.stdin.on("end", () => process.exit(0));
             voice,
             prior,
             duty,
+            chat,
+            task,
         } = recv(&mut runner).await
         {
             break JobReq {
@@ -305,6 +423,8 @@ process.stdin.on("end", () => process.exit(0));
                 voice,
                 prior,
                 duty,
+                chat,
+                task,
                 reissue: false,
             };
         }

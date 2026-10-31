@@ -9,6 +9,7 @@
 //! GitHub、Teambition、DingTalk 以后在 [`builtin`] 里再 `register` 一个工具。
 
 mod echo;
+pub(crate) mod plan;
 
 use serde_json::{json, Value};
 
@@ -69,6 +70,7 @@ impl Registry {
 pub fn builtin() -> Registry {
     let mut reg = Registry::new();
     reg.register(echo::Echo);
+    reg.register(plan::Plan);
     reg
 }
 

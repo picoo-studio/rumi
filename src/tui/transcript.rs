@@ -1382,14 +1382,14 @@ mod tests {
             peer: None,
             kind: Kind::Human,
             from: "alice".into(),
-            text: format!("{}BBBBBBBB", "A".repeat(22)),
+            text: format!("{}BBBBBBBB", "A".repeat(21)),
             status: String::new(),
             phase: Phase::Done,
             ts: 1_700_000_000_000,
         }];
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let corner = cell_at(&term, "╰").unwrap();
-        let top = cell_at(&term, &"A".repeat(22)).unwrap();
+        let top = cell_at(&term, &"A".repeat(21)).unwrap();
         let bot = cell_at(&term, "BBBBBBBB").unwrap();
         assert_eq!(
             corner.1,
@@ -1448,7 +1448,7 @@ mod tests {
             phase: Phase::Done,
             ts: 1_700_000_000_000,
         }];
-        let cols = 120usize;
+        let cols = term.backend().buffer().area.width as usize - 1;
         let edge = cols * 8 / 10;
         let peer_at = UnicodeWidthStr::width(PROMPT);
         let wrap = edge - peer_at - 2;

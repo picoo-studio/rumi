@@ -118,6 +118,25 @@ pub struct Device {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
+    Tasks,
+    Task {
+        text: String,
+        runner: String,
+        to: Option<String>,
+    },
+    Talk {
+        text: String,
+        runner: String,
+        to: Option<String>,
+    },
+    TaskControl {
+        id: String,
+        action: TaskAction,
+    },
+    Plan {
+        job_id: String,
+        items: Vec<Todo>,
+    },
     Join {
         name: String,
         token: String,
@@ -253,6 +272,20 @@ pub struct Backend {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    Plan {
+        job_id: String,
+        scope: Scope,
+        asker: String,
+        runner: String,
+        to: Option<String>,
+        items: Vec<Todo>,
+    },
+    Tasks {
+        tasks: Vec<Task>,
+    },
+    Cancel {
+        job_id: String,
+    },
     Ok {
         name: String,
         peers: Vec<String>,
@@ -328,6 +361,10 @@ pub enum ServerMsg {
         /// Duty from `agents/{voice}.md`. Empty when this voice has no paired file.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         duty: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        chat: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        task: bool,
     },
     Prog {
         job_id: String,
@@ -353,6 +390,45 @@ pub enum ServerMsg {
     Compacted {
         chars: usize,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAction {
+    Stop,
+    Resume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Todo {
+    pub id: String,
+    pub title: String,
+    pub status: TodoStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub job_id: String,
+    pub scope: Scope,
+    pub peer: Option<String>,
+    pub from: String,
+    pub runner: String,
+    pub title: String,
+    pub status: String,
+    pub result: String,
+    pub updated_ms: u64,
+    #[serde(default)]
+    pub todos: Vec<Todo>,
 }
 
 /// History entries. Finished answers use Prog; live Note/Pulse are not persisted.

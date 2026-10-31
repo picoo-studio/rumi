@@ -7,8 +7,8 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
-use super::paint::fit;
-use super::{composer, status, suggest, sync_comp, transcript, UiState};
+use super::paint::{fit, scrollbar};
+use super::{composer, status, suggest, sync_comp, tasks, transcript, UiState};
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     sync_comp(ui);
@@ -19,11 +19,20 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(foot_h)])
         .split(area);
-    let (lines, marks, replies, names, active) = transcript::lines(ui, chunks[0].width);
+    let Some(work) = tasks::layout(frame, ui, chunks[0]) else {
+        frame.render_widget(Paragraph::new(foot), chunks[1]);
+        return;
+    };
+    let scrollbar_area = work;
+    let work = Rect {
+        width: work.width.saturating_sub(1),
+        ..work
+    };
+    let (lines, marks, replies, names, active) = transcript::lines(ui, work.width);
     if ui.follow {
         ui.scroll = 0;
     }
-    let mut height = chunks[0].height as usize;
+    let mut height = work.height as usize;
     let mut pinned;
     let mut start;
     let mut hidden_count;
@@ -42,9 +51,9 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         }
         hidden.reverse();
         hidden_count = hidden.len();
-        pinned = active_lines(ui, &hidden, chunks[0].width);
-        pinned.truncate(chunks[0].height.saturating_sub(1) as usize);
-        let next_height = chunks[0].height as usize - pinned.len();
+        pinned = active_lines(ui, &hidden, work.width);
+        pinned.truncate(work.height.saturating_sub(1) as usize);
+        let next_height = work.height as usize - pinned.len();
         if next_height == height {
             ui.scroll = scroll;
             break;
@@ -56,12 +65,12 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     }
     let transcript_area = Rect {
         height: height as u16,
-        ..chunks[0]
+        ..work
     };
     let pinned_area = Rect {
-        y: chunks[0].y + height as u16,
+        y: work.y + height as u16,
         height: pinned.len() as u16,
-        ..chunks[0]
+        ..work
     };
     ui.active_toggle = (!pinned.is_empty() && hidden_count > 1).then_some(Rect {
         height: 1,
@@ -77,8 +86,8 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
                 return None;
             }
             Some(super::AskHit {
-                x: chunks[0].x.saturating_add(m.col),
-                y: chunks[0].y.saturating_add((m.line - start) as u16),
+                x: work.x.saturating_add(m.col),
+                y: work.y.saturating_add((m.line - start) as u16),
                 w: m.w,
                 text: m.text,
             })
@@ -91,8 +100,8 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
                 return None;
             }
             Some(super::ReplyHit {
-                x: chunks[0].x.saturating_add(m.col),
-                y: chunks[0].y.saturating_add((m.line - start) as u16),
+                x: work.x.saturating_add(m.col),
+                y: work.y.saturating_add((m.line - start) as u16),
                 w: m.w,
                 text: m.text,
             })
@@ -105,13 +114,14 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
                 return None;
             }
             Some(super::NameHit {
-                x: chunks[0].x.saturating_add(m.col),
-                y: chunks[0].y.saturating_add((m.line - start) as u16),
+                x: work.x.saturating_add(m.col),
+                y: work.y.saturating_add((m.line - start) as u16),
                 w: m.w,
                 name: m.name,
             })
         })
         .collect();
+    let content_length = lines.len();
     let window: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
     ui.selectable_lines = window
         .iter()
@@ -129,6 +139,16 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(window), transcript_area);
     frame.render_widget(Paragraph::new(pinned), pinned_area);
+    scrollbar(
+        frame,
+        Rect {
+            height: height as u16,
+            ..scrollbar_area
+        },
+        content_length,
+        start,
+        &ui.palette,
+    );
     frame.render_widget(Paragraph::new(foot), chunks[1]);
 }
 
@@ -279,6 +299,9 @@ fn highlight_selection<'a>(ui: &UiState, line_index: usize, line: Line<'a>) -> L
 
 fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     let cols = width as usize;
+    if ui.tasks.page == tasks::Page::Tasks {
+        return vec![status::hint(ui, cols)];
+    }
     let rule = Line::from(Span::styled(
         "─".repeat(cols),
         Style::default().fg(ui.palette.rule),
@@ -312,6 +335,67 @@ mod tests {
         let mut bubble = ui.bubbles[0].clone();
         bubble.text = "历史消息\n".repeat(30);
         ui.bubbles.push(bubble);
+    }
+
+    #[test]
+    fn current_scrollbar_tracks_chat_top_bottom_and_hides_without_overflow() {
+        let mut ui = sample();
+        ui.bubbles.truncate(1);
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        for y in ui.transcript_origin.1..ui.transcript_origin.1 + ui.transcript_size.1 {
+            assert_eq!(terminal.backend().buffer()[(79, y)].symbol(), " ");
+        }
+        let scrollbar_cell = |terminal: &Terminal<TestBackend>, row| {
+            let cell = &terminal.backend().buffer()[(79, row)];
+            (cell.symbol().to_string(), cell.fg)
+        };
+        add_history(&mut ui);
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        let y = ui.transcript_origin.1;
+        let bottom = y + ui.transcript_size.1 - 1;
+        assert_eq!(ui.transcript_size.0, 79);
+        assert!(!super::in_transcript(&ui, 79, y));
+        assert_eq!(
+            scrollbar_cell(&terminal, bottom),
+            ("│".into(), ui.palette.accent)
+        );
+        assert_eq!(scrollbar_cell(&terminal, y), ("│".into(), ui.palette.dim));
+        ui.follow = false;
+        ui.scroll = usize::MAX;
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        assert_eq!(
+            scrollbar_cell(&terminal, y),
+            ("│".into(), ui.palette.accent)
+        );
+        assert_eq!(
+            scrollbar_cell(&terminal, bottom),
+            ("│".into(), ui.palette.dim)
+        );
+        let mut history = InputHist {
+            items: Vec::new(),
+            pos: None,
+        };
+        for _ in 0..40 {
+            handle_key(
+                &mut ui,
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 79,
+                    row: y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &mut history,
+                None,
+                &mut None,
+            );
+        }
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        assert!(ui.follow && ui.scroll == 0);
+        assert_eq!(
+            scrollbar_cell(&terminal, bottom),
+            ("│".into(), ui.palette.accent)
+        );
     }
 
     #[test]
@@ -396,7 +480,7 @@ mod tests {
         );
         ui.follow = true;
         term.draw(|f| draw(f, &mut ui)).unwrap();
-        assert!(cell_y(&term, "bob").unwrap() < ui.transcript_size.1);
+        assert!(cell_y(&term, "bob").unwrap() < ui.transcript_origin.1 + ui.transcript_size.1);
         ui.view = View::Dm("bob".into());
         term.draw(|f| draw(f, &mut ui)).unwrap();
         assert!(!frame_text(&term).contains("正在思考中"));
