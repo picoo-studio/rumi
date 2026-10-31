@@ -12,10 +12,16 @@
 //! - Deleting the file, or joining with an empty label, drops that memory.
 //!   An empty label cannot be matched: a second join of the same name is
 //!   still `名字已被占用`.
-//! - Two clients with the same name and the same label are one seat. The
-//!   newer socket replaces the older one. In-flight work on that socket is
-//!   cancelled, the same as a disconnect. The name stays the assign target,
-//!   and the room does not get a second "进入".
+//! - A client may also send a per-process `session`. The same name, label,
+//!   and session are one seat: a reconnect replaces that socket only. In-flight
+//!   work on that socket is cancelled, the same as a disconnect. The name stays
+//!   the assign target, and the room does not get a second "进入".
+//! - A different session is another live seat of the same person, even on the
+//!   same label. The later join does not kick the earlier one and does not
+//!   drop its unread frames. This is how a runner and a person can both be
+//!   open on one machine.
+//! - An empty session keeps the old rule: the same name and label are one
+//!   seat, and the newer socket replaces the older one.
 //! - A different label is a second live client (MacBook and Pixel). Presence
 //!   lists both. Dispatch still goes to the seat that joined with `agent`
 //!   (the desktop), preferring the one that holds the name.
@@ -53,6 +59,11 @@ pub fn presence_suffix(kind: ClientKind, device: &str) -> String {
     } else {
         format!("（{}）", presence_label(kind, device))
     }
+}
+
+/// Same limits as a device label. Session ids are generated, not displayed.
+pub fn normalize_session(raw: &str) -> String {
+    normalize_device(raw)
 }
 
 /// Trim, drop `/` and control characters, collapse whitespace, cap at 32 characters.

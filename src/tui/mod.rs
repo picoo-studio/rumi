@@ -199,6 +199,9 @@ struct UiState {
     active_expanded: bool,
     active_toggle: Option<ratatui::layout::Rect>,
     tasks: tasks::State,
+    /// Chat lines accepted from the composer and not yet seen in hub history.
+    pending: Vec<ClientMsg>,
+    spool_path: Option<std::path::PathBuf>,
 }
 
 pub(super) struct AskHit {
@@ -280,7 +283,16 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         active_expanded: false,
         active_toggle: None,
         tasks: tasks::State::default(),
+        pending: Vec::new(),
+        spool_path: None,
     };
+    let session = crate::device::normalize_session(&crate::protocol::nid());
+    ui.spool_path = Some(opts.data.join("spool").join(format!("{session}.json")));
+    ui.pending = load_spool(&opts.data, &session);
+    let recovered = ui.pending.clone();
+    for msg in &recovered {
+        show_outgoing(&mut ui, msg);
+    }
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
     let mut recon_fails: u32 = 0;
     let mut up_at: Option<Instant> = None;
@@ -313,6 +325,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             ui.login.clone(),
             opts.data.clone(),
             opts.edit,
+            session.clone(),
         );
     }
 
@@ -423,6 +436,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             name,
                             opts.data.clone(),
                             opts.edit,
+                            session.clone(),
                         );
                     }
                 }
@@ -452,6 +466,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 who,
                                 opts.data.clone(),
                                 opts.edit,
+                                session.clone(),
                             );
                         }
                     }
@@ -502,6 +517,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 &tx,
                                 &opts,
                                 &why,
+                                &session,
                             );
                         }
                     }
@@ -679,6 +695,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     let joined = matches!(msg, ServerMsg::Ok { .. });
                     apply_server(&mut ui, msg);
                     if joined {
+                        flush_pending(&mut ui, net_tx.as_ref());
                         if let Some(net) = &net_tx {
                             if net.try_send(ClientMsg::Tasks).is_err() {
                                 ui.toast = "任务列表请求没发出去".into();
@@ -738,7 +755,15 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         recon_fails = 0;
                     }
                     let why = ui.toast.clone();
-                    schedule_reconnect(&mut ui, &mut recon_fails, &recon_gen, &tx, &opts, &why);
+                    schedule_reconnect(
+                        &mut ui,
+                        &mut recon_fails,
+                        &recon_gen,
+                        &tx,
+                        &opts,
+                        &why,
+                        &session,
+                    );
                 }
             }
             Note::Update(result) => match result {
@@ -932,15 +957,19 @@ fn submit_images(
         to,
         runner,
         images: ui.images.clone(),
+        id: crate::protocol::nid(),
     };
     if let Err(e) = crate::wire::frame_of(&msg) {
         ui.toast = format!("图片消息无法发送: {e}");
         return false;
     }
-    if let Err(e) = tx.try_send(msg) {
+    if let Err(e) = tx.try_send(msg.clone()) {
         ui.toast = format!("图片消息未发送: {e}");
         return false;
     }
+    show_outgoing(ui, &msg);
+    ui.pending.push(msg);
+    save_spool_of(ui);
     history.push(text);
     *hist_pos = None;
     ui.input.clear();
@@ -1018,6 +1047,12 @@ fn handle_key(
                     }
                 }
                 _ => {
+                    if matches!(
+                        mouse.kind,
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    ) {
+                        reset_hint(ui);
+                    }
                     if !tasks::wheel(ui, mouse.column, mouse.row, mouse.kind) {
                         wheel(ui, mouse.kind);
                     }
@@ -1291,15 +1326,15 @@ fn handle_cmd(
     if let Some(route) = agent_route(ui, text) {
         match route {
             AgentRoute::Bad(msg) => ui.toast = msg,
-            AgentRoute::Mine => send_ask(net_tx, text, None),
-            AgentRoute::Peer(to) => send_ask(net_tx, text, Some(&to)),
-            AgentRoute::Rumi => send_ask(net_tx, text, Some(RUMI)),
+            AgentRoute::Mine => send_ask(ui, net_tx, text, None),
+            AgentRoute::Peer(to) => send_ask(ui, net_tx, text, Some(&to)),
+            AgentRoute::Rumi => send_ask(ui, net_tx, text, Some(RUMI)),
         }
         return false;
     }
     // 房间里没写 @ 的话，当作 @rumi。斜杠命令和已有 @ 走上面。私信仍发给对方。
     if matches!(ui.view, View::Room) {
-        send_ask(net_tx, text, Some(RUMI));
+        send_ask(ui, net_tx, text, Some(RUMI));
         return false;
     }
     send_current(ui, net_tx, text, false);
@@ -1496,23 +1531,24 @@ fn skip_punct(text: &str, mut end: usize) -> usize {
 }
 
 /// 普通聊天不看 inflight。任务在后台跑，完成再由 Prog 汇合。
-fn send_current(ui: &UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, text: &str, ask: bool) {
-    let Some(tx) = net_tx else {
-        return;
-    };
+/// 提交先进待发队列，断线或 hub 重启后按同一 id 补发，不会静默丢掉。
+fn send_current(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, text: &str, ask: bool) {
+    let id = crate::protocol::nid();
     let msg = match &ui.view {
         View::Room => ClientMsg::Say {
             text: text.into(),
             ask,
             runner: None,
+            id,
         },
         View::Dm(peer) => ClientMsg::Dm {
             to: peer.clone(),
             text: text.into(),
             ask,
+            id,
         },
     };
-    let _ = tx.try_send(msg);
+    commit_out(ui, net_tx, msg);
 }
 
 fn hand_error(
@@ -1533,7 +1569,7 @@ fn hand_error(
         ui.toast = "还没连上，丢不出去".into();
         return true;
     }
-    send_ask(net_tx, &text, Some(RUMI));
+    send_ask(ui, net_tx, &text, Some(RUMI));
     ui.toast = "已丢给 rumi".into();
     ui.follow = true;
     ui.scroll = 0;
@@ -1621,15 +1657,201 @@ fn insert_mention(ui: &mut UiState, name: &str) {
     ui.comp_i = 0;
 }
 
-fn send_ask(net_tx: Option<&mpsc::Sender<ClientMsg>>, text: &str, runner: Option<&str>) {
-    let Some(tx) = net_tx else {
+fn send_ask(
+    ui: &mut UiState,
+    net_tx: Option<&mpsc::Sender<ClientMsg>>,
+    text: &str,
+    runner: Option<&str>,
+) {
+    commit_out(
+        ui,
+        net_tx,
+        ClientMsg::Say {
+            text: text.into(),
+            ask: true,
+            runner: runner.map(str::to_string),
+            id: crate::protocol::nid(),
+        },
+    );
+}
+
+fn outgoing_id(msg: &ClientMsg) -> Option<&str> {
+    let id = match msg {
+        ClientMsg::Say { id, .. } | ClientMsg::Dm { id, .. } | ClientMsg::Ask { id, .. } => {
+            id.as_str()
+        }
+        _ => return None,
+    };
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+fn speaker(ui: &UiState) -> String {
+    if !ui.name.is_empty() {
+        ui.name.clone()
+    } else {
+        ui.login.clone()
+    }
+}
+
+fn show_outgoing(ui: &mut UiState, msg: &ClientMsg) {
+    let (id, scope, peer, text) = match msg {
+        ClientMsg::Say { id, text, .. } => (id.clone(), Scope::Room, None, text.clone()),
+        ClientMsg::Dm { id, to, text, .. } => {
+            (id.clone(), Scope::Dm, Some(to.clone()), text.clone())
+        }
+        ClientMsg::Ask {
+            id,
+            text,
+            to,
+            images,
+            ..
+        } => {
+            let shown = if images.is_empty() {
+                text.clone()
+            } else {
+                format!("{text}\n[图片 ×{}]", images.len())
+            };
+            let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
+            (id.clone(), scope, to.clone(), shown)
+        }
+        _ => return,
+    };
+    if id.is_empty()
+        || ui
+            .bubbles
+            .iter()
+            .any(|b| b.job_id.as_deref() == Some(id.as_str()))
+    {
+        return;
+    }
+    park_above_live(
+        ui,
+        Bubble {
+            job_id: Some(id),
+            scope,
+            peer,
+            kind: Kind::Human,
+            from: speaker(ui),
+            text,
+            status: String::new(),
+            phase: Phase::Done,
+            ts: crate::protocol::now_ms(),
+        },
+    );
+}
+
+fn save_spool(path: &std::path::Path, items: &[ClientMsg]) {
+    if items.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(body) = serde_json::to_vec(items) else {
         return;
     };
-    let _ = tx.try_send(ClientMsg::Say {
-        text: text.into(),
-        ask: true,
-        runner: runner.map(str::to_string),
-    });
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn save_spool_of(ui: &UiState) {
+    let Some(path) = &ui.spool_path else {
+        return;
+    };
+    save_spool(path, &ui.pending);
+}
+
+/// Read every spool file in the data dir, keep one copy of each id, and leave
+/// them under this process's session. A restarted TUI can finish a submit the
+/// previous process did not see acknowledged.
+fn load_spool(data: &std::path::Path, session: &str) -> Vec<ClientMsg> {
+    let dir = data.join("spool");
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut paths: Vec<_> = rd
+            .filter_map(|ent| ent.ok())
+            .map(|ent| ent.path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(batch) = serde_json::from_slice::<Vec<ClientMsg>>(&bytes) else {
+                continue;
+            };
+            for msg in batch {
+                if let Some(id) = outgoing_id(&msg) {
+                    if seen.insert(id.to_string()) {
+                        items.push(msg);
+                    }
+                }
+            }
+        }
+    }
+    let mine = dir.join(format!("{session}.json"));
+    save_spool(&mine, &items);
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if path != mine {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    items
+}
+
+fn ack_outgoing(ui: &mut UiState, id: &str) {
+    if id.is_empty() {
+        return;
+    }
+    let before = ui.pending.len();
+    ui.pending.retain(|msg| outgoing_id(msg) != Some(id));
+    if ui.pending.len() != before {
+        save_spool_of(ui);
+    }
+}
+
+fn commit_out(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, msg: ClientMsg) {
+    show_outgoing(ui, &msg);
+    if outgoing_id(&msg).is_some() {
+        ui.pending.push(msg.clone());
+        save_spool_of(ui);
+    }
+    let queued = match net {
+        Some(tx) => tx.try_send(msg).is_err(),
+        None => true,
+    };
+    if queued {
+        ui.toast = "已记下，连上后发出".into();
+    }
+}
+
+fn flush_pending(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    let Some(tx) = net else {
+        return;
+    };
+    if ui.pending.is_empty() {
+        return;
+    }
+    for msg in &ui.pending {
+        if tx.try_send(msg.clone()).is_err() {
+            ui.toast = "已记下，连上后发出".into();
+            return;
+        }
+    }
 }
 
 fn stop_job(inflight: &mut Option<Inflight>) {
@@ -1743,9 +1965,10 @@ fn spawn_boot(
     name: String,
     data: std::path::PathBuf,
     editor: bool,
+    session: String,
 ) {
     tokio::spawn(async move {
-        let result = dial(&host, port, &token, name, &data, editor).await;
+        let result = dial(&host, port, &token, name, &data, editor, &session).await;
         let _ = tx.send(Note::Boot(result));
     });
 }
@@ -1767,6 +1990,7 @@ fn schedule_reconnect(
     notes: &mpsc::UnboundedSender<Note>,
     opts: &ClientOpts,
     why: &str,
+    session: &str,
 ) {
     *fails += 1;
     if *fails > RECONNECT_MAX {
@@ -1783,6 +2007,7 @@ fn schedule_reconnect(
     let token = opts.token.clone();
     let data = opts.data.clone();
     let editor = opts.edit;
+    let session = session.to_string();
     let who = if ui.name.is_empty() {
         ui.login.clone()
     } else {
@@ -1794,7 +2019,7 @@ fn schedule_reconnect(
         if gen.load(Ordering::SeqCst) != mine {
             return;
         }
-        let result = dial(&host, port, &token, who, &data, editor).await;
+        let result = dial(&host, port, &token, who, &data, editor, &session).await;
         if gen.load(Ordering::SeqCst) != mine {
             return;
         }
@@ -1809,6 +2034,7 @@ async fn dial(
     name: String,
     data: &std::path::Path,
     editor: bool,
+    session: &str,
 ) -> Result<
     (
         tokio::net::tcp::OwnedReadHalf,
@@ -1832,6 +2058,7 @@ async fn dial(
             silent: false,
             device: crate::device::stable_device(data),
             client_kind: ClientKind::Desktop,
+            session: session.to_string(),
         },
     )
     .await
@@ -1869,6 +2096,12 @@ async fn net_loop(
                         if skippable_frame(&e) {
                             crate::log_err_here(&format!("坏帧，丢掉: {e}"));
                             continue;
+                        }
+                        // 读侧先结束时，把还在通道里的提交写出去。写不走的留在 pending，重连再补。
+                        while let Ok(msg) = rx.try_recv() {
+                            if write_msg(&mut write, &msg).await.is_err() {
+                                break;
+                            }
                         }
                         break read_why(&e);
                     }
@@ -2168,6 +2401,7 @@ fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String> {
             to,
             runner,
             images: job.images.clone(),
+            id: String::new(),
         });
     }
     match job.scope {
@@ -2175,11 +2409,13 @@ fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String> {
             text: job.text.clone(),
             ask: true,
             runner: Some(RUMI.into()),
+            id: String::new(),
         }),
         Scope::Room => Ok(ClientMsg::Say {
             text: job.text.clone(),
             ask: true,
             runner: None,
+            id: String::new(),
         }),
         Scope::Dm => {
             let Some(to) = job.to.clone().filter(|to| !to.is_empty()) else {
@@ -2189,6 +2425,7 @@ fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String> {
                 to,
                 text: job.text.clone(),
                 ask: true,
+                id: String::new(),
             })
         }
     }
@@ -3064,6 +3301,17 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ui.mounts = owned;
             ui.backends = backends;
             sync_places(ui);
+            let acked: Vec<String> = room
+                .iter()
+                .chain(dm.iter())
+                .filter_map(|item| match item {
+                    Hist::Msg { id, .. } if !id.is_empty() => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
+            for id in acked {
+                ack_outgoing(ui, &id);
+            }
             for item in room {
                 if !seen_hist(ui, &item) {
                     apply_hist(ui, item);
@@ -3123,6 +3371,14 @@ fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             text,
             ts,
         } => {
+            let known = ui
+                .bubbles
+                .iter()
+                .any(|b| b.job_id.as_deref() == Some(id.as_str()));
+            ack_outgoing(ui, &id);
+            if known {
+                return;
+            }
             let peer = dm_peer(&ui.name, scope, &from, to.as_deref());
             note_unread(ui, scope, peer.as_deref());
             park_above_live(
@@ -4291,7 +4547,9 @@ mod tests {
             &mut None,
         );
         assert!(
-            matches!(rx.try_recv().unwrap(), ClientMsg::Ask { text, images, runner, to: None }
+            matches!(rx.try_recv().unwrap(), ClientMsg::Ask { text, images, runner, to: None,
+                ..
+            }
             if text == "请识别图片内容" && images == vec![image(), image()] && runner.as_deref() == Some(RUMI))
         );
         assert!(ui.images.is_empty());
@@ -4325,6 +4583,7 @@ mod tests {
                 runner,
                 images,
                 text: sent,
+                ..
             } = rx.try_recv().unwrap()
             else {
                 panic!("expected image request");
@@ -4410,6 +4669,7 @@ mod tests {
                 runner,
                 images,
                 text,
+                ..
             } = msg
             else {
                 panic!("expected image request");
@@ -4963,7 +5223,9 @@ mod tests {
         assert_eq!(queue[0].text, "wait");
         let msg = rx.try_recv().expect("re-ask");
         match msg {
-            ClientMsg::Say { text, ask, runner } => {
+            ClientMsg::Say {
+                text, ask, runner, ..
+            } => {
                 assert!(ask);
                 assert_eq!(text, "run");
                 assert!(runner.is_none());
@@ -5090,6 +5352,110 @@ mod tests {
         assert!(ui.bubbles.iter().any(|b| b.text.starts_with("连接断了")));
     }
 
+    #[test]
+    fn submitted_lines_survive_disconnect_and_replay_once() {
+        let mut ui = sample();
+        ui.input = "第一句".into();
+        ui.cursor = ui.input.chars().count();
+        let mut hist = Vec::new();
+        let mut pos = None;
+        room_key(&mut ui, enter(), &mut hist, &mut pos, None, &mut None);
+        assert!(ui.toast.contains("连上后"), "{}", ui.toast);
+        assert_eq!(ui.pending.len(), 1);
+        assert!(ui.bubbles.iter().any(|b| b.text == "第一句"));
+        let id1 = match &ui.pending[0] {
+            ClientMsg::Say { id, text, .. } => {
+                assert_eq!(text, "第一句");
+                assert!(!id.is_empty());
+                id.clone()
+            }
+            other => panic!("{other:?}"),
+        };
+
+        ui.input = "第二句".into();
+        ui.cursor = ui.input.chars().count();
+        room_key(&mut ui, enter(), &mut hist, &mut pos, None, &mut None);
+        assert_eq!(ui.pending.len(), 2);
+        assert!(ui.input.is_empty());
+
+        apply_server(
+            &mut ui,
+            ServerMsg::Ok {
+                name: "alice".into(),
+                peers: vec!["alice".into()],
+                agents: vec![],
+                room: vec![Hist::Msg {
+                    id: id1.clone(),
+                    scope: Scope::Room,
+                    from: "alice".into(),
+                    to: None,
+                    text: "第一句".into(),
+                    ts: 1,
+                }],
+                dm: vec![],
+                owned: vec![],
+                devices: vec![],
+                backends: vec![],
+            },
+        );
+        assert_eq!(ui.pending.len(), 1);
+        assert_eq!(ui.bubbles.iter().filter(|b| b.text == "第一句").count(), 1);
+
+        let (tx, mut rx) = mpsc::channel(4);
+        flush_pending(&mut ui, Some(&tx));
+        match rx.try_recv().unwrap() {
+            ClientMsg::Say { id, text, .. } => {
+                assert_eq!(text, "第二句");
+                assert_ne!(id, id1);
+                apply_server(
+                    &mut ui,
+                    ServerMsg::Msg {
+                        id,
+                        scope: Scope::Room,
+                        from: "alice".into(),
+                        to: None,
+                        text: "第二句".into(),
+                        ts: 2,
+                    },
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(ui.pending.is_empty());
+        assert_eq!(ui.bubbles.iter().filter(|b| b.text == "第二句").count(), 1);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn spool_keeps_unacked_submits_for_the_next_process() {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-spool-{}-{}",
+            std::process::id(),
+            crate::protocol::nid()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ui = sample();
+        ui.spool_path = Some(dir.join("spool").join("old.json"));
+        ui.input = "别丢".into();
+        ui.cursor = ui.input.chars().count();
+        room_key(
+            &mut ui,
+            enter(),
+            &mut Vec::new(),
+            &mut None,
+            None,
+            &mut None,
+        );
+        assert!(ui.spool_path.as_ref().unwrap().is_file());
+        let loaded = load_spool(&dir, "new");
+        assert_eq!(loaded.len(), 1);
+        assert!(matches!(&loaded[0], ClientMsg::Say { text, .. } if text == "别丢"));
+        assert!(!dir.join("spool").join("old.json").exists());
+        assert!(dir.join("spool").join("new.json").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     pub(super) fn sample() -> UiState {
         UiState {
             name: "alice".into(),
@@ -5162,6 +5528,8 @@ mod tests {
             active_expanded: false,
             active_toggle: None,
             tasks: tasks::State::default(),
+            pending: Vec::new(),
+            spool_path: None,
         }
     }
 
@@ -6044,7 +6412,9 @@ mod tests {
             &mut inflight,
         );
         match rx.try_recv().unwrap() {
-            ClientMsg::Say { text, ask, runner } => {
+            ClientMsg::Say {
+                text, ask, runner, ..
+            } => {
                 assert_eq!(text, "@copilot 看一下");
                 assert_eq!(prompt_text(&text), "看一下");
                 assert!(ask);
@@ -6064,7 +6434,9 @@ mod tests {
             &mut inflight,
         );
         match rx.try_recv().unwrap() {
-            ClientMsg::Say { text, ask, runner } => {
+            ClientMsg::Say {
+                text, ask, runner, ..
+            } => {
                 assert_eq!(text, "@bob 看");
                 assert_eq!(prompt_text(&text), "看");
                 assert!(ask);
@@ -6112,6 +6484,7 @@ mod tests {
                     text: got,
                     ask,
                     runner: got_runner,
+                    ..
                 } => {
                     assert_eq!(got, input, "{input}");
                     assert_eq!(prompt_text(&got), text, "{input}");
@@ -6133,7 +6506,9 @@ mod tests {
             &mut inflight,
         );
         match rx.try_recv().unwrap() {
-            ClientMsg::Say { text, ask, runner } => {
+            ClientMsg::Say {
+                text, ask, runner, ..
+            } => {
                 assert_eq!(text, "user@bob.com");
                 assert!(ask);
                 assert_eq!(runner.as_deref(), Some(RUMI));
@@ -6160,7 +6535,9 @@ mod tests {
             &mut inflight,
         );
         match rx.try_recv().unwrap() {
-            ClientMsg::Say { text, ask, runner } => {
+            ClientMsg::Say {
+                text, ask, runner, ..
+            } => {
                 assert_eq!(text, "你好");
                 assert!(ask);
                 assert_eq!(runner.as_deref(), Some(RUMI));
@@ -6245,7 +6622,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         hand_error(&mut ui, Some(&tx), 5, 2);
         match rx.try_recv().unwrap() {
-            ClientMsg::Say { text, ask, runner } => {
+            ClientMsg::Say {
+                text, ask, runner, ..
+            } => {
                 assert!(ask);
                 assert_eq!(runner.as_deref(), Some(RUMI));
                 assert!(text.contains("error: boom"));

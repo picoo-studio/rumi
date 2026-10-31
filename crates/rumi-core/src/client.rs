@@ -33,6 +33,8 @@ pub struct Join {
     pub device: String,
     /// Desktop, phone, or unknown. [`Join::chat`] is a phone.
     pub client_kind: ClientKind,
+    /// Per-process seat. Empty means the legacy one-socket rule for this device.
+    pub session: String,
 }
 
 impl Join {
@@ -46,6 +48,7 @@ impl Join {
             silent: false,
             device: String::new(),
             client_kind: ClientKind::Phone,
+            session: String::new(),
         }
     }
 
@@ -60,6 +63,7 @@ impl Join {
             silent: true,
             device: String::new(),
             client_kind: ClientKind::Unknown,
+            session: String::new(),
         }
     }
 }
@@ -118,6 +122,7 @@ impl Client {
             silent: join.silent,
             device: join.device,
             client_kind: join.client_kind,
+            session: join.session,
         })
         .await
     }
@@ -174,6 +179,7 @@ impl Client {
             text: text.into(),
             ask,
             runner,
+            id: String::new(),
         })
         .await
     }
@@ -188,6 +194,7 @@ impl Client {
             to: to.into(),
             text: text.into(),
             ask,
+            id: String::new(),
         })
         .await
     }
@@ -294,6 +301,7 @@ mod tests {
                     silent: false,
                     ref device,
                     client_kind: ClientKind::Phone,
+                    ..
                 } if name == "pixel" && token == "secret" && device.is_empty()
             ));
             write_msg(
@@ -321,12 +329,15 @@ mod tests {
                     ref text,
                     ask: true,
                     ref runner,
+                    ..
                 } if text == "ping" && runner.as_deref() == Some("mac")
             ));
             let dm: ClientMsg = read_msg(&mut read).await.unwrap();
             assert!(matches!(
                 dm,
-                ClientMsg::Dm { ref to, ref text, ask: false } if to == "mac" && text == "psst"
+                ClientMsg::Dm { ref to, ref text, ask: false,
+                    ..
+                } if to == "mac" && text == "psst"
             ));
             let phases = [
                 (Phase::Thinking, "正在想"),

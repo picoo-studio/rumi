@@ -67,6 +67,7 @@ mod tests {
             to: None,
             runner: None,
             images: vec![image.clone()],
+            id: String::new(),
         };
         let frame = frame_of(&msg).unwrap();
         assert!(frame.len() > 1024 * 1024);

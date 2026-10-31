@@ -155,6 +155,11 @@ pub enum ClientMsg {
         /// Desktop, phone, or unknown. Omitted by old clients.
         #[serde(default, skip_serializing_if = "is_unknown_kind")]
         client_kind: ClientKind,
+        /// Per-process seat. Empty on old clients: the same name and device
+        /// still replace that one socket. A non-empty value is its own seat,
+        /// so a second process with the same display name does not kick the first.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        session: String,
     },
     /// Start a job without a chat line. `from` is the asker label, not a peer.
     Assign {
@@ -180,11 +185,18 @@ pub enum ClientMsg {
         /// Whose copilot answers in the room. Empty means the sender.
         #[serde(default)]
         runner: Option<String>,
+        /// Client id for this line. Empty means the hub assigns one.
+        /// The same id is the same line: no second history row and no second job.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        id: String,
     },
     Dm {
         to: String,
         text: String,
         ask: bool,
+        /// See [`ClientMsg::Say`]'s `id`.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        id: String,
     },
     /// Image-bearing model request. Image data is sent only to the runner.
     Ask {
@@ -192,6 +204,9 @@ pub enum ClientMsg {
         to: Option<String>,
         runner: Option<String>,
         images: Vec<Image>,
+        /// See [`ClientMsg::Say`]'s `id`. Carried onto the room or DM line.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        id: String,
     },
     Prog {
         job_id: String,
@@ -677,6 +692,7 @@ mod tests {
             silent: false,
             device: "MacBook".into(),
             client_kind: ClientKind::Desktop,
+            session: String::new(),
         };
         let json = serde_json::to_string(&next).unwrap();
         assert!(json.contains("\"device\":\"MacBook\""), "{json}");
@@ -705,7 +721,14 @@ mod tests {
             r#"{"t":"join","name":"ada","token":"secret","agent":false,"editor":false}"#,
         )
         .unwrap();
-        assert!(matches!(msg, ClientMsg::Join { silent: false, .. }));
+        assert!(matches!(
+            msg,
+            ClientMsg::Join {
+                silent: false,
+                session,
+                ..
+            } if session.is_empty()
+        ));
         let ghost = ClientMsg::Join {
             name: "send".into(),
             token: String::new(),
@@ -714,6 +737,7 @@ mod tests {
             silent: true,
             device: String::new(),
             client_kind: ClientKind::Unknown,
+            session: String::new(),
         };
         let json = serde_json::to_string(&ghost).unwrap();
         assert!(json.contains("\"silent\":true"), "{json}");
@@ -761,6 +785,7 @@ mod tests {
             silent: false,
             device: String::new(),
             client_kind: ClientKind::Unknown,
+            session: String::new(),
         };
         assert_eq!(
             serde_json::to_string(&join).unwrap(),
@@ -770,6 +795,7 @@ mod tests {
             text: "hi".into(),
             ask: true,
             runner: None,
+            id: String::new(),
         };
         assert_eq!(
             serde_json::to_string(&say).unwrap(),
@@ -779,6 +805,7 @@ mod tests {
             text: "hi".into(),
             ask: true,
             runner: Some("mac".into()),
+            id: String::new(),
         };
         assert_eq!(
             serde_json::to_string(&say_to).unwrap(),
@@ -788,6 +815,7 @@ mod tests {
             to: "bob".into(),
             text: "psst".into(),
             ask: false,
+            id: String::new(),
         };
         assert_eq!(
             serde_json::to_string(&dm).unwrap(),
@@ -807,5 +835,32 @@ mod tests {
             serde_json::to_string(&prog).unwrap(),
             r#"{"t":"prog","job_id":"j","scope":"room","asker":"pixel","runner":"mac","to":null,"phase":"thinking","text":"正在想","ts":2}"#
         );
+    }
+
+    #[test]
+    fn old_say_omits_id_and_session_still_decodes() {
+        let old: ClientMsg =
+            serde_json::from_str(r#"{"t":"say","text":"hi","ask":false,"runner":null}"#).unwrap();
+        assert!(matches!(old, ClientMsg::Say { ref id, .. } if id.is_empty()));
+        let say = ClientMsg::Say {
+            text: "hi".into(),
+            ask: false,
+            runner: None,
+            id: "m1".into(),
+        };
+        let json = serde_json::to_string(&say).unwrap();
+        assert!(json.contains("\"id\":\"m1\""), "{json}");
+        let back: ClientMsg = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, ClientMsg::Say { ref id, .. } if id == "m1"));
+        let join: ClientMsg = serde_json::from_str(
+            r#"{"t":"join","name":"ada","token":"","agent":true,"editor":false,"session":"s1"}"#,
+        )
+        .unwrap();
+        assert!(matches!(join, ClientMsg::Join { ref session, .. } if session == "s1"));
+        let legacy: ClientMsg = serde_json::from_str(
+            r#"{"t":"join","name":"ada","token":"","agent":true,"editor":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(legacy, ClientMsg::Join { ref session, .. } if session.is_empty()));
     }
 }
