@@ -29,7 +29,7 @@ impl Inner {
         if !valid_name(&name) {
             return Err("名字 1-24，不能有空格或 /".into());
         }
-        let device = crate::device::normalize_device(&device);
+        let device = crate::client::device::normalize_device(&device);
         if !device.is_empty() {
             if let Some(key) = self.seat_key(&name, &device) {
                 return self.takeover(tx, &key, &name, &device, client_kind, agent, editor);
@@ -173,7 +173,7 @@ impl Inner {
         self.editor = Some(name.to_string());
         self.mounts.insert(
             RUMI.to_string(),
-            crate::backends::Mount {
+            crate::agent::backends::Mount {
                 owner: name.to_string(),
                 ..Default::default()
             },
@@ -198,7 +198,7 @@ impl Inner {
             let suffix = self
                 .seats
                 .get(key)
-                .map(|s| crate::device::presence_suffix(s.kind, &s.device))
+                .map(|s| crate::client::device::presence_suffix(s.kind, &s.device))
                 .unwrap_or_default();
             let text = format!("{person} 进入{suffix}");
             let ts = now_ms();
@@ -290,7 +290,7 @@ impl Inner {
             .unwrap_or_else(|| name.to_string());
         let suffix = seat
             .as_ref()
-            .map(|s| crate::device::presence_suffix(s.kind, &s.device))
+            .map(|s| crate::client::device::presence_suffix(s.kind, &s.device))
             .unwrap_or_default();
         let extra = seat.as_ref().is_some_and(|s| s.person != name);
         let silent = self.silent.remove(name);

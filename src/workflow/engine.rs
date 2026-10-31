@@ -228,7 +228,7 @@ impl<S: WorkflowStore> WorkflowApi for WorkflowEngine<S> {
                 WorkflowRecord {
                     summary: WorkflowSummary {
                         id,
-                        title: crate::prompt::clip_head(request, 120),
+                        title: crate::agent::prompt::clip_head(request, 120),
                         stage: state.snapshot().stage,
                         updated_at: 0,
                     },

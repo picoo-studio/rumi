@@ -16,7 +16,7 @@ pub(crate) struct WorkflowPolicy<'a> {
     pub invocation: &'a ToolInvocation,
 }
 
-impl crate::perm::PermissionPolicy for WorkflowPolicy<'_> {
+impl crate::agent::perm::PermissionPolicy for WorkflowPolicy<'_> {
     fn allow(&self, name: &str) -> bool {
         name == self.invocation.tool_name
             && LocalExecutor::<super::store::MemoryWorkflowStore>::authorize(
@@ -97,7 +97,7 @@ impl<S: WorkflowStore> LocalExecutor<S> {
         }
         // Only a fixed pure tool is runnable. Unknown/process/write tools cannot
         // gain authority from a model-produced isolation report or allowlist.
-        if invocation.tool_name != crate::tools::workflow::PURE_TOOL {
+        if invocation.tool_name != crate::agent::tools::workflow::PURE_TOOL {
             return Err(deny("real tool side effects blocked: T1 public egress denial unverified; bash scripts/test-local-isolation.sh"));
         }
         Ok(())
@@ -136,10 +136,10 @@ impl<S: WorkflowStore + Send> WorkflowToolExecutor for LocalExecutor<S> {
                 record: &record,
                 invocation: &invocation,
             };
-            if !crate::perm::PermissionPolicy::allow(&policy, &invocation.tool_name) {
+            if !crate::agent::perm::PermissionPolicy::allow(&policy, &invocation.tool_name) {
                 return Err(WorkflowError::Blocked("workflow tool policy denied".into()));
             }
-            let registry = crate::tools::workflow::registry();
+            let registry = crate::agent::tools::workflow::registry();
             let tool = registry
                 .get(&invocation.tool_name)
                 .ok_or_else(|| WorkflowError::Blocked("workflow tool is not registered".into()))?;
@@ -169,7 +169,7 @@ mod tests {
             approved_plan_version: 1,
             working_directory: cwd.clone(),
             allowed_paths: vec![cwd.clone()],
-            tool_name: crate::tools::workflow::PURE_TOOL.into(),
+            tool_name: crate::agent::tools::workflow::PURE_TOOL.into(),
             arguments: json!({"text":"proof"}),
         };
         let mut state = super::super::model::WorkflowState::new(id.clone()).unwrap();
@@ -305,18 +305,20 @@ mod tests {
             record: &record,
             invocation: &call,
         };
-        assert!(!crate::perm::PermissionPolicy::allow(
+        assert!(!crate::agent::perm::PermissionPolicy::allow(
             &policy,
             &call.tool_name
         ));
-        assert!(crate::tools::workflow::registry()
+        assert!(crate::agent::tools::workflow::registry()
             .definitions(&policy)
             .is_empty());
-        assert!(crate::perm::PermissionPolicy::allow(
-            &crate::perm::default_policy(),
+        assert!(crate::agent::perm::PermissionPolicy::allow(
+            &crate::agent::perm::default_policy(),
             "shell"
         ));
-        assert!(!crate::perm::PermissionPolicy::allow(&policy, "shell"));
+        assert!(!crate::agent::perm::PermissionPolicy::allow(
+            &policy, "shell"
+        ));
     }
 
     #[tokio::test]

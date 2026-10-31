@@ -27,10 +27,9 @@ pub const MOUNTED: &str = "mounted";
 pub const ONLINE: &str = "online";
 pub const READY: &str = "ready";
 
-pub const AGENT_USAGE: &str =
-    "用法 /agent 名字 [--cwd 目录] [--context 文件]，卸下用 /agent -名字";
+pub const AGENT_USAGE: &str = "用法 /agent 名字 [--cwd 目录] [--context 文件]，卸下用 /agent -名字";
 
-/// How much of a role file is read. The model sees at most [`crate::prompt::ROLE_CHARS`].
+/// How much of a role file is read. The model sees at most [`crate::agent::prompt::ROLE_CHARS`].
 const CONTEXT_BYTES: u64 = 64 * 1024;
 
 /// One saved mount. `cwd` and `context` empty means "not set".
@@ -44,7 +43,9 @@ pub struct Mount {
 #[derive(Debug, PartialEq, Eq)]
 pub enum AgentCmd {
     List,
-    Unmount { name: String },
+    Unmount {
+        name: String,
+    },
     Mount {
         name: String,
         cwd: Option<String>,
@@ -774,10 +775,18 @@ mod tests {
                 name: "coder".into()
             }
         );
-        assert!(parse_agent("coder --cwd").unwrap_err().contains("缺少 --cwd"));
-        assert!(parse_agent("coder --context").unwrap_err().contains("缺少 --context"));
-        assert!(parse_agent("coder --cwd a --cwd b").unwrap_err().contains("重复的 --cwd"));
-        assert!(parse_agent("coder --nope x").unwrap_err().contains("未知参数"));
+        assert!(parse_agent("coder --cwd")
+            .unwrap_err()
+            .contains("缺少 --cwd"));
+        assert!(parse_agent("coder --context")
+            .unwrap_err()
+            .contains("缺少 --context"));
+        assert!(parse_agent("coder --cwd a --cwd b")
+            .unwrap_err()
+            .contains("重复的 --cwd"));
+        assert!(parse_agent("coder --nope x")
+            .unwrap_err()
+            .contains("未知参数"));
         assert!(parse_agent("copilot").is_err());
         assert!(parse_agent("-coder --cwd a").is_err());
         assert!(parse_agent("\"no end").unwrap_err().contains("引号"));

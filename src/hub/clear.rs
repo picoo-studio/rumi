@@ -90,7 +90,7 @@ impl Inner {
         let mut lines = Vec::new();
         let mut ids = HashSet::new();
         for hist in log.into_iter().flatten() {
-            let Some(id) = crate::compact::key(hist) else {
+            let Some(id) = crate::agent::compact::key(hist) else {
                 continue;
             };
             if !previous.covered.contains(&id) {
@@ -144,7 +144,8 @@ impl Inner {
                 })
             })
             .collect();
-        let prompt = crate::compact::prompt(&previous.summary, &lines, &serde_json::json!(tasks))?;
+        let prompt =
+            crate::agent::compact::prompt(&previous.summary, &lines, &serde_json::json!(tasks))?;
         let id = nid();
         // Register before delivery: a failed socket may synchronously drop its pending work.
         self.compacting.insert(
@@ -179,7 +180,7 @@ impl Inner {
         let chars = summary.chars().count();
         let previous = self.contexts.insert(
             pending.key.clone(),
-            crate::compact::Context {
+            crate::agent::compact::Context {
                 summary,
                 covered: pending.covered,
             },

@@ -21,12 +21,12 @@ impl Inner {
             || !self.seats.contains_key(name)
             || text.contains('@')
             || text.trim().is_empty()
-            || text.chars().count() > crate::local_intent::MAX_CHARS
-            || crate::intent::steer_local(text).is_some()
-            || crate::intent::smalltalk(text, false)
+            || text.chars().count() > crate::agent::local_intent::MAX_CHARS
+            || crate::agent::intent::steer_local(text).is_some()
+            || crate::agent::intent::smalltalk(text, false)
             || matches!(
-                crate::intent::parse(text),
-                crate::intent::Intent::Spawn | crate::intent::Intent::NeedName
+                crate::agent::intent::parse(text),
+                crate::agent::intent::Intent::Spawn | crate::agent::intent::Intent::NeedName
             )
             || self
                 .contexts
@@ -71,14 +71,14 @@ impl Inner {
                 continue;
             }
             if let (Some(duty), Some(host)) = (
-                crate::backends::duty(&self.data, &name),
+                crate::agent::backends::duty(&self.data, &name),
                 self.runner_host(&name),
             ) {
-                agents.push(crate::local_intent::Agent { name, duty });
+                agents.push(crate::agent::local_intent::Agent { name, duty });
                 hosts.push(host);
             }
         }
-        if agents.is_empty() || agents.len() > crate::local_intent::MAX_AGENTS {
+        if agents.is_empty() || agents.len() > crate::agent::local_intent::MAX_AGENTS {
             return None;
         }
         Some(AgentRouteRequest {
@@ -171,7 +171,7 @@ impl Inner {
         names.extend(
             self.mounts
                 .keys()
-                .filter(|n| crate::backends::duty(&self.data, n).is_some())
+                .filter(|n| crate::agent::backends::duty(&self.data, n).is_some())
                 .cloned(),
         );
         names.sort();
@@ -199,8 +199,8 @@ impl Inner {
     }
 
     pub(super) fn backend_rows(&self) -> Vec<crate::protocol::Backend> {
-        crate::backends::classify(
-            &crate::backends::paired(&self.data, &self.mounts),
+        crate::agent::backends::classify(
+            &crate::agent::backends::paired(&self.data, &self.mounts),
             &self.agents,
             |name| self.clients.contains_key(name),
             &self.ready,
@@ -217,12 +217,12 @@ impl Inner {
                 .as_ref()
                 .filter(|name| {
                     self.clients.contains_key(*name)
-                        && crate::backends::duty(&self.data, RUMI).is_some()
+                        && crate::agent::backends::duty(&self.data, RUMI).is_some()
                 })
                 .cloned();
         }
         if let Some(mount) = self.mounts.get(runner) {
-            if crate::backends::duty(&self.data, runner).is_none() {
+            if crate::agent::backends::duty(&self.data, runner).is_none() {
                 return None;
             }
             return self

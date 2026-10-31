@@ -40,14 +40,14 @@ pub(super) struct Inner {
     seat_gen: u64,
     agents: HashSet<String>,
     /// Mounted agent name -> owner and optional place. Not a peer. Kept across disconnect.
-    mounts: HashMap<String, crate::backends::Mount>,
+    mounts: HashMap<String, crate::agent::backends::Mount>,
     /// Mounted names whose copilot process has answered. Not persisted.
     ready: HashSet<String>,
     editor: Option<String>,
     editors: HashSet<String>,
     room: VecDeque<Hist>,
     dms: HashMap<String, VecDeque<Hist>>,
-    contexts: HashMap<String, crate::compact::Context>,
+    contexts: HashMap<String, crate::agent::compact::Context>,
     compacting: HashMap<String, CompactPending>,
     reviews: HashMap<String, ReviewEvent>,
     jobs: HashMap<String, Job>,
@@ -77,7 +77,7 @@ impl Hub {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let hub = self.addr;
         tokio::spawn(async move {
-            if let Err(e) = crate::http::serve(addr, token, hub).await {
+            if let Err(e) = crate::client::http::serve(addr, token, hub).await {
                 crate::log_err_here(&format!("http: {e}"));
             }
         });
@@ -90,7 +90,7 @@ pub async fn start_hub(
     token: String,
     data: PathBuf,
 ) -> std::io::Result<Hub> {
-    crate::prompt::init_agent(&data)?;
+    crate::agent::prompt::init_agent(&data)?;
     let listener = TcpListener::bind((host, port)).await?;
     let addr = listener.local_addr()?;
     let (room, dms, contexts, reviews) = load_disk(&data);
@@ -181,7 +181,7 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                         let (who, gen) = seat.clone().unwrap_or_default();
                         if let Some(request) = h.agent_route_request(&who, &m) {
                             drop(h);
-                            let result = crate::local_intent::route(
+                            let result = crate::agent::local_intent::route(
                                 &request.data, &request.text, &request.agents,
                             ).await;
                             h = hub.lock().await;
@@ -191,7 +191,7 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                                 continue;
                             }
                             match result {
-                                Ok(Some(crate::local_intent::Destination::Agent(target))) => {
+                                Ok(Some(crate::agent::local_intent::Destination::Agent(target))) => {
                                     if h.agent_route_request(&who, &m).as_ref() == Some(&request) {
                                         if let ClientMsg::Say { runner, .. } = &mut m {
                                             *runner = Some(target);

@@ -10,72 +10,72 @@ struct Row {
 const ROWS: &[Row] = &[
     Row {
         phrases: &["光标", "输入框", "输入行", "占位", "ghost"],
-        at: "src/tui/composer.rs",
+        at: "src/client/tui/composer.rs",
         note: "只画输入行。回车发送不在这。",
     },
     Row {
         phrases: &["回车", "回车发送", "快捷键"],
-        at: "src/tui/mod.rs",
+        at: "src/client/tui/mod.rs",
         note: "键盘在 room_key。这里不要加绘制。",
     },
     Row {
         phrases: &["任意", "当作", "没写", "默认"],
-        at: "src/tui/mod.rs",
+        at: "src/client/tui/mod.rs",
         note: "房间里没 @ 的输入当作 @rumi。斜杠命令、已有 @、私信不动。",
     },
     Row {
         phrases: &["补全", "补全候选"],
-        at: "src/tui/mod.rs",
-        note: "候选在这里定。菜单样子在 src/tui/suggest.rs。",
+        at: "src/client/tui/mod.rs",
+        note: "候选在这里定。菜单样子在 src/client/tui/suggest.rs。",
     },
     Row {
         phrases: &["补全", "补全菜单"],
-        at: "src/tui/suggest.rs",
+        at: "src/client/tui/suggest.rs",
         note: "只画补全菜单。候选不在这。",
     },
     Row {
         phrases: &["气泡", "思考态", "空态"],
-        at: "src/tui/transcript.rs",
+        at: "src/client/tui/transcript.rs",
         note: "对话气泡。折行不在这。",
     },
     Row {
         phrases: &["第一句", "关键信息", "另起一条"],
-        at: "src/tui/mod.rs",
+        at: "src/client/tui/mod.rs",
         note: "被@后的首句不另起一条。关键信息由 rumi 发，不插到转圈上面。",
     },
     Row {
         phrases: &["第二次", "问询", "运行日志", "对话列表"],
-        at: "src/tui/mod.rs",
+        at: "src/client/tui/mod.rs",
         note: "第二次问询读前一段运行日志，不复述对话列表。日志不进房间。",
     },
     Row {
         phrases: &["第二次", "问询", "运行日志"],
-        at: "src/copilot.rs",
+        at: "src/agent/copilot.rs",
         note: "工具目标进 Trace，不进房间。",
     },
     Row {
         phrases: &["比例", "布局"],
-        at: "src/tui/frame.rs",
+        at: "src/client/tui/frame.rs",
         note: "上对话，下底栏。改比例才动这里。",
     },
     Row {
         phrases: &["在线", "底栏提示"],
-        at: "src/tui/status.rs",
-        note: "在线行和底栏提示。提示文案多在 src/tui/mod.rs。",
+        at: "src/client/tui/status.rs",
+        note: "在线行和底栏提示。提示文案多在 src/client/tui/mod.rs。",
     },
     Row {
         phrases: &["折行", "裁切", "对齐"],
-        at: "src/tui/paint.rs",
+        at: "src/client/tui/paint.rs",
         note: "对齐、折行、裁切。部位共用，少改。",
     },
     Row {
         phrases: &["颜色", "主题", "色深", "分割线"],
-        at: "src/theme.rs",
+        at: "src/client/theme.rs",
         note: "主题和色深。分割线在这。",
     },
     Row {
         phrases: &["系统信息", "灰字", "灰色", "进入", "离开"],
-        at: "src/tui/transcript.rs",
+        at: "src/client/tui/transcript.rs",
         note: "只有系统行为单行用灰。对话里的话，包括跟 rumi 说的，是正常正文。",
     },
     Row {
@@ -90,17 +90,17 @@ const ROWS: &[Row] = &[
     },
     Row {
         phrases: &["断连", "断线", "重连"],
-        at: "src/tui/mod.rs",
+        at: "src/client/tui/mod.rs",
         note: "重连在这。短连接不清失败次数。",
     },
     Row {
         phrases: &["意图", "触发", "反例"],
-        at: "src/intent.rs",
+        at: "src/agent/intent.rs",
         note: "意图拆解。文案在 agents/rumi.md 的 INTENT 节。旧 intent.txt 在首次生成描述时迁入。",
     },
     Row {
         phrases: &["日志", "留档", "上一轮"],
-        at: "src/archive.rs",
+        at: "src/agent/archive.rs",
         note: "对话追加在 log/chat，copilot 全文在 log/t/<毫秒时间戳>-<id>。index 记上一轮。不进房间。",
     },
     Row {
@@ -110,7 +110,7 @@ const ROWS: &[Row] = &[
     },
     Row {
         phrases: &["clear", "清空", "重开"],
-        at: "src/tui/mod.rs",
+        at: "src/client/tui/mod.rs",
         note: "/clear 清空当前房间或私信这一列，并停掉这列上的任务。hub 丢掉这段历史。重连不回来。下一句没有最近。不改 log/chat。",
     },
 ];
@@ -152,7 +152,7 @@ mod tests {
     #[test]
     fn cursor_points_at_composer() {
         let h = hint("把光标改成块状");
-        assert!(h.contains("src/tui/composer.rs"), "{h}");
+        assert!(h.contains("src/client/tui/composer.rs"), "{h}");
         assert!(!h.contains("room_key"), "{h}");
         assert!(hint("改 Ghost").contains("composer.rs"));
     }
@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn enter_does_not_point_at_composer() {
         let h = hint("回车发送改成 ctrl-enter");
-        assert!(h.contains("src/tui/mod.rs"), "{h}");
+        assert!(h.contains("src/client/tui/mod.rs"), "{h}");
         assert!(h.contains("room_key"), "{h}");
         assert!(!h.contains("composer.rs"), "{h}");
     }
@@ -168,21 +168,21 @@ mod tests {
     #[test]
     fn completion_names_both_sites() {
         let h = hint("补全菜单太高");
-        assert!(h.contains("src/tui/mod.rs"), "{h}");
-        assert!(h.contains("src/tui/suggest.rs"), "{h}");
+        assert!(h.contains("src/client/tui/mod.rs"), "{h}");
+        assert!(h.contains("src/client/tui/suggest.rs"), "{h}");
     }
 
     #[test]
     fn intent_points_at_its_text() {
         let h = hint("改意图拆解");
-        assert!(h.contains("src/intent.rs"), "{h}");
+        assert!(h.contains("src/agent/intent.rs"), "{h}");
         assert!(h.contains("intent.txt"), "{h}");
     }
 
     #[test]
     fn log_points_at_archive() {
         let h = hint("上一轮日志在哪");
-        assert!(h.contains("src/archive.rs"), "{h}");
+        assert!(h.contains("src/agent/archive.rs"), "{h}");
         assert!(h.contains("log/t"), "{h}");
     }
 

@@ -289,7 +289,7 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
         current
     };
     let current = current.strip_prefix("当前：").unwrap_or(current);
-    let mut result = format!("当前：{}", crate::prompt::clip_head(current, 96));
+    let mut result = format!("当前：{}", crate::agent::prompt::clip_head(current, 96));
     let next: Vec<_> = text
         .lines()
         .map(str::trim)
@@ -306,7 +306,7 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
     for step in next.into_iter().take(3) {
         if !step.trim_start_matches("接下来：").trim().is_empty() {
             result.push('\n');
-            result.push_str(&crate::prompt::clip_head(step, 96));
+            result.push_str(&crate::agent::prompt::clip_head(step, 96));
         }
     }
     result
@@ -416,7 +416,7 @@ pub(super) fn visible(b: &Bubble, ui: &UiState) -> bool {
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
-    use crate::tui::tests::*;
+    use crate::client::tui::tests::*;
 
     #[test]
     fn work_status_limits_the_plan_and_can_clear_it() {

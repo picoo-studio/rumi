@@ -159,7 +159,7 @@ async fn select(config: &Config, text: &str, agents: &[Agent]) -> Result<Destina
     let mut candidates = Vec::new();
     for (index, agent) in agents.iter().enumerate() {
         let role = if agent.duty.lines().any(|line| line == "## 角色") {
-            crate::prompt::section_from(&agent.duty, "角色")
+            crate::agent::prompt::section_from(&agent.duty, "角色")
                 .map_err(|_| format!("{} 的角色职责为空", agent.name))?
         } else {
             agent.duty.clone()
@@ -211,13 +211,14 @@ async fn completion(
     messages: serde_json::Value,
     format: serde_json::Value,
 ) -> Result<String, String> {
-    let adapter = crate::local_model::LocalModelAdapter::new(crate::local_model::ModelConfig {
-        address: config.address,
-        model: config.model.clone(),
-        timeout: Duration::from_millis(config.timeout_ms),
-        max_response_bytes: MAX_RESPONSE,
-    })
-    .map_err(|error| format!("本地意图客户端创建失败：{error:?}"))?;
+    let adapter =
+        crate::agent::local_model::LocalModelAdapter::new(crate::agent::local_model::ModelConfig {
+            address: config.address,
+            model: config.model.clone(),
+            timeout: Duration::from_millis(config.timeout_ms),
+            max_response_bytes: MAX_RESPONSE,
+        })
+        .map_err(|error| format!("本地意图客户端创建失败：{error:?}"))?;
     adapter
         .chat_content(json!({
             "model": config.model,
@@ -479,7 +480,7 @@ mod tests {
             .into_iter()
             .map(|name| Agent {
                 name: name.into(),
-                duty: crate::backends::duty(&dir, name).expect("agent duty is required"),
+                duty: crate::agent::backends::duty(&dir, name).expect("agent duty is required"),
             })
             .collect();
         let warm = Config {

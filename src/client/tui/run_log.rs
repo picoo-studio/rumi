@@ -99,7 +99,7 @@ pub(super) fn write_log(side: bool, log: &Arc<Mutex<RunLog>>) -> Option<Arc<Mute
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
-    use crate::tui::tests::*;
+    use crate::client::tui::tests::*;
 
     #[test]
     fn second_ask_reads_run_log_after_transcript() {
@@ -108,20 +108,25 @@ mod boundary_tests {
             prompt,
             "正在读文件中",
             false,
-            "正在读文件中 src/tui/mod.rs\n草稿：卡在首句",
+            "正在读文件中 src/client/tui/mod.rs\n草稿：卡在首句",
         );
         let log_at = out.find("运行日志").expect(&out);
         let recent_at = out.find("最近:").expect(&out);
         let ask_at = out.find("当前消息").expect(&out);
         assert!(recent_at < log_at && log_at < ask_at, "{out}");
-        assert!(out.contains("src/tui/mod.rs"), "{out}");
+        assert!(out.contains("src/client/tui/mod.rs"), "{out}");
         assert!(!out.contains("回复里用一句话带上这个进度"), "{out}");
         let bare = pin_prior("正文".into(), "刚开始", false, "");
         assert!(bare.contains("进度：刚开始"), "{bare}");
         assert!(!bare.contains("运行日志"), "{bare}");
-        let prompt = bot_prompt(crate::prompt::DEFAULT_AGENT, &job("好了没"), "好了没").unwrap();
+        let prompt = bot_prompt(
+            crate::agent::prompt::DEFAULT_AGENT,
+            &job("好了没"),
+            "好了没",
+        )
+        .unwrap();
         let pinned = pin_prior(prompt, "正在查证", false, "");
-        let (identity, turn) = crate::prompt::split_turn(&pinned);
+        let (identity, turn) = crate::agent::prompt::split_turn(&pinned);
         assert!(!identity.contains("正在查证"));
         assert!(turn.contains("正在查证"));
     }
@@ -131,14 +136,14 @@ mod boundary_tests {
         let mut log = RunLog::default();
         log.push("正在思考中");
         log.push("正在读文件中");
-        log.push("正在读文件中 src/tui/mod.rs");
-        log.push("正在读文件中 src/tui/mod.rs");
+        log.push("正在读文件中 src/client/tui/mod.rs");
+        log.push("正在读文件中 src/client/tui/mod.rs");
         log.set_draft("先看输入框");
         log.set_draft("卡在首句拆条");
         let s = log.snapshot();
         assert!(!s.contains("正在思考中"), "{s}");
         assert!(!s.lines().any(|l| l == "正在读文件中"), "{s}");
-        assert_eq!(s.matches("src/tui/mod.rs").count(), 1, "{s}");
+        assert_eq!(s.matches("src/client/tui/mod.rs").count(), 1, "{s}");
         assert!(s.contains("草稿：卡在首句拆条"), "{s}");
         assert!(!s.contains("先看输入框"), "{s}");
         log.set_draft("");

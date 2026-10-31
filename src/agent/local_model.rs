@@ -641,14 +641,14 @@ mod tests {
 
     #[tokio::test]
     async fn tool_calls_are_schema_bound_and_have_unique_ids() {
-        use crate::perm::PermissionPolicy;
+        use crate::agent::perm::PermissionPolicy;
         struct Pure;
         impl PermissionPolicy for Pure {
             fn allow(&self, _: &str) -> bool {
                 true
             }
         }
-        let definitions = crate::tools::workflow::registry().definitions(&Pure);
+        let definitions = crate::agent::tools::workflow::registry().definitions(&Pure);
         let schema = turn_schema(&definitions).unwrap();
         validate_schema(&schema, 0).unwrap();
         for (output, valid) in [

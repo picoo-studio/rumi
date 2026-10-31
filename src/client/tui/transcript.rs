@@ -4,8 +4,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use crate::client::theme::Palette;
 use crate::protocol::{hhmm, valid_name, Phase, RUMI, STOPPED};
-use crate::theme::Palette;
 
 use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, PROMPT};
 use super::{lead_boundary, token_start, trail_boundary, visible, Bubble, Kind, UiState, View};
@@ -1558,7 +1558,7 @@ mod tests {
             peer: None,
             kind: Kind::Copilot,
             from: "bob".into(),
-            text: "tried the build\nerror: boom\n   at src/tui.rs:1".into(),
+            text: "tried the build\nerror: boom\n   at src/client/tui.rs:1".into(),
             status: String::new(),
             phase: Phase::Error,
             ts: 1_700_000_000_000,
@@ -1588,7 +1588,7 @@ mod tests {
         assert!(quoted.starts_with("↩ "), "{quoted}");
         assert!(quoted.contains("bob"), "{quoted}");
         assert!(quoted.contains("tried"), "{quoted}");
-        assert!(quoted.contains("src/tui.rs"), "{quoted}");
+        assert!(quoted.contains("src/client/tui.rs"), "{quoted}");
         assert!(!quoted.contains('…'), "{quoted}");
     }
 

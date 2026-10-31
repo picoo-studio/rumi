@@ -166,19 +166,19 @@ pub(super) async fn run_plain(
     context: Option<String>,
 ) {
     if job.chat {
-        let identity =
-            crate::prompt::voice_lead(&job.voice, &job.duty) + crate::prompt::CHAT_CONTRACT;
+        let identity = crate::agent::prompt::voice_lead(&job.voice, &job.duty)
+            + crate::agent::prompt::CHAT_CONTRACT;
         let recent: Vec<_> = job
             .transcript
             .iter()
             .map(|line| (line.from.as_str(), line.text.as_str()))
             .collect();
-        let prompt = crate::prompt::assemble(
+        let prompt = crate::agent::prompt::assemble(
             &identity,
             if job.scope == Scope::Room {
-                crate::prompt::CHAN_ROOM
+                crate::agent::prompt::CHAN_ROOM
             } else {
-                crate::prompt::CHAN_DM
+                crate::agent::prompt::CHAN_DM
             },
             &recent,
             "",
@@ -198,7 +198,7 @@ pub(super) async fn run_plain(
         .send(prog(&job, Phase::Thinking, "正在接通中".into()))
         .await;
     let rec = turn_rec(&job);
-    let agent = match crate::prompt::read_agent() {
+    let agent = match crate::agent::prompt::read_agent() {
         Ok(agent) => agent,
         Err(e) => {
             finish(&net, &job, Err(e)).await;
@@ -221,13 +221,13 @@ pub(super) async fn run_plain(
         }
     };
     if !job.voice.is_empty() {
-        prompt.insert_str(0, &crate::prompt::voice_lead(&job.voice, &job.duty));
+        prompt.insert_str(0, &crate::agent::prompt::voice_lead(&job.voice, &job.duty));
     }
     let mut prompt_log = None;
     if let Some(path) = context.as_deref().filter(|p| !p.is_empty()) {
-        match crate::backends::read_context(path) {
+        match crate::agent::backends::read_context(path) {
             Ok(body) => {
-                let (model, logged) = crate::prompt::with_role(
+                let (model, logged) = crate::agent::prompt::with_role(
                     &prompt,
                     &body,
                     &crate::short_path(std::path::Path::new(path)),
@@ -272,7 +272,7 @@ pub(super) async fn run_rumi(
     log: Arc<Mutex<RunLog>>,
 ) {
     let agent = if job.duty.trim().is_empty() {
-        match crate::prompt::read_agent() {
+        match crate::agent::prompt::read_agent() {
             Ok(agent) => agent,
             Err(e) => {
                 finish(&net, &job, Err(e)).await;
@@ -358,7 +358,7 @@ pub(super) async fn judge_steer(
     asked: &str,
     prior: &str,
     log: &Mutex<RunLog>,
-    rec: Option<Arc<crate::archive::Rec>>,
+    rec: Option<Arc<crate::agent::archive::Rec>>,
 ) -> SteerStep {
     if let Some(steer) = intent::steer_local(asked) {
         return match steer {
@@ -401,7 +401,7 @@ pub(super) fn halt_main(cancel: Option<&watch::Sender<bool>>) {
 }
 
 pub(super) fn pin_prior(prompt: String, prior: &str, stopped: bool, log: &str) -> String {
-    let block = crate::prompt::prior_progress(prior, stopped, log);
+    let block = crate::agent::prompt::prior_progress(prior, stopped, log);
     if block.is_empty() {
         return prompt;
     }
@@ -433,7 +433,7 @@ pub(super) async fn bot_turn(
     prior: &str,
     stopped: bool,
     log: &Arc<Mutex<RunLog>>,
-    rec: Option<Arc<crate::archive::Rec>>,
+    rec: Option<Arc<crate::agent::archive::Rec>>,
 ) {
     let _ = net
         .send(prog(job, Phase::Thinking, "正在接通中".into()))
@@ -447,7 +447,7 @@ pub(super) async fn bot_turn(
         }
     };
     let prompt = match if chat {
-        crate::prompt::chat_prompt(agent, job.scope, &job.asker, asked, &job.transcript)
+        crate::agent::prompt::chat_prompt(agent, job.scope, &job.asker, asked, &job.transcript)
     } else {
         bot_prompt(agent, job, asked)
     } {
@@ -496,7 +496,7 @@ pub(super) fn chat_context(job: &JobReq) -> Option<bool> {
     }
     let mut has_tasks = false;
     for line in &job.transcript {
-        if line.from != crate::prompt::TASK_FROM {
+        if line.from != crate::agent::prompt::TASK_FROM {
             continue;
         }
         let Ok(state) = serde_json::from_str::<serde_json::Value>(&line.text) else {
@@ -520,11 +520,11 @@ pub(super) fn local_chat_candidate(job: &JobReq, asked: &str) -> bool {
         && !job
             .transcript
             .iter()
-            .any(|line| line.from == crate::compact::FROM)
+            .any(|line| line.from == crate::agent::compact::FROM)
         && intent::parse(asked) == Intent::Chat
         && intent::steer_local(asked).is_none()
         && !asked.trim().is_empty()
-        && asked.chars().count() <= crate::local_intent::MAX_CHARS
+        && asked.chars().count() <= crate::agent::local_intent::MAX_CHARS
 }
 
 pub(super) async fn chat_route(
@@ -533,7 +533,7 @@ pub(super) async fn chat_route(
     side: bool,
     data: Option<&std::path::Path>,
     cancel: &watch::Receiver<bool>,
-    rec: Option<&crate::archive::Rec>,
+    rec: Option<&crate::agent::archive::Rec>,
 ) -> Result<bool, String> {
     if light_chat(job, asked) {
         return Ok(true);
@@ -546,7 +546,7 @@ pub(super) async fn chat_route(
     let result = tokio::select! {
         biased;
         _ = async { let _ = cancelled.wait_for(|value| *value).await; } => return Err(STOPPED.into()),
-        result = crate::local_intent::classify(data, asked) => result,
+        result = crate::agent::local_intent::classify(data, asked) => result,
     };
     let (label, fallback) = match result {
         Ok(None) => return Ok(false),
@@ -556,7 +556,7 @@ pub(super) async fn chat_route(
             (None, Some(error))
         }
     };
-    let chat = label == Some(crate::local_intent::Label::Chat);
+    let chat = label == Some(crate::agent::local_intent::Label::Chat);
     if let Some(rec) = rec {
         rec.section(
             "intent",
@@ -571,13 +571,15 @@ pub(super) async fn chat_route(
 }
 
 pub(super) fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<String, String> {
-    let mut dispatch = crate::prompt::section_from(agent, "DISPATCH")
-        .or_else(|_| crate::prompt::section_from(crate::prompt::DEFAULT_AGENT, "DISPATCH"))?;
+    let mut dispatch = crate::agent::prompt::section_from(agent, "DISPATCH").or_else(|_| {
+        crate::agent::prompt::section_from(crate::agent::prompt::DEFAULT_AGENT, "DISPATCH")
+    })?;
     if job.review {
-        dispatch
-            .push_str(&crate::prompt::section_from(agent, "REVIEW").or_else(|_| {
-                crate::prompt::section_from(crate::prompt::DEFAULT_AGENT, "REVIEW")
-            })?);
+        dispatch.push_str(
+            &crate::agent::prompt::section_from(agent, "REVIEW").or_else(|_| {
+                crate::agent::prompt::section_from(crate::agent::prompt::DEFAULT_AGENT, "REVIEW")
+            })?,
+        );
     }
     let prompt = copilot::prompt_for(
         agent,
@@ -588,24 +590,25 @@ pub(super) fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<Strin
         job.edit,
         false,
     )?;
-    Ok(crate::prompt::voice_lead(RUMI, &dispatch) + &prompt)
+    Ok(crate::agent::prompt::voice_lead(RUMI, &dispatch) + &prompt)
 }
 
-pub(super) fn turn_rec(job: &JobReq) -> Option<Arc<crate::archive::Rec>> {
+pub(super) fn turn_rec(job: &JobReq) -> Option<Arc<crate::agent::archive::Rec>> {
     crate::data_dir()
-        .and_then(|dir| crate::archive::open_turn(dir, &job.job_id, &job.asker, &job.text))
+        .and_then(|dir| crate::agent::archive::open_turn(dir, &job.job_id, &job.asker, &job.text))
 }
 
 pub(super) fn with_log(prompt: String, job: &JobReq) -> String {
     if job
         .transcript
         .iter()
-        .any(|line| line.from == crate::compact::FROM)
-        && !crate::archive::wants(&prompt_text(&job.text))
+        .any(|line| line.from == crate::agent::compact::FROM)
+        && !crate::agent::archive::wants(&prompt_text(&job.text))
     {
         return prompt;
     }
-    let note = crate::archive::prompt_note(crate::data_dir(), &prompt_text(&job.text), &job.job_id);
+    let note =
+        crate::agent::archive::prompt_note(crate::data_dir(), &prompt_text(&job.text), &job.job_id);
     if note.is_empty() {
         prompt
     } else {
@@ -618,7 +621,7 @@ pub(super) fn packed(
     cwd: std::path::PathBuf,
     prompt: String,
     kind: &'static str,
-    rec: Option<Arc<crate::archive::Rec>>,
+    rec: Option<Arc<crate::agent::archive::Rec>>,
 ) -> Opts {
     Opts {
         bin,
@@ -729,7 +732,7 @@ pub(super) fn prog(job: &JobReq, phase: Phase, text: String) -> ClientMsg {
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
-    use crate::tui::tests::*;
+    use crate::client::tui::tests::*;
 
     #[test]
     fn lightweight_routing_preserves_task_followups_and_ambiguous_choices() {
@@ -737,7 +740,7 @@ mod boundary_tests {
         req.rumi = true;
         req.edit = true;
         req.transcript.push(crate::protocol::Line {
-            from: crate::prompt::TASK_FROM.into(),
+            from: crate::agent::prompt::TASK_FROM.into(),
             text: serde_json::json!({
                 "related_task": "",
                 "tasks": [{"id":"task-a","result":"1. 修复 2. 保留"}],
@@ -746,12 +749,12 @@ mod boundary_tests {
             .to_string(),
         });
         req.transcript.push(crate::protocol::Line {
-            from: crate::compact::FROM.into(),
+            from: crate::agent::compact::FROM.into(),
             text: "PRIVATE_OLD_TASK_SUMMARY".repeat(100),
         });
         assert!(light_chat(&req, "hey"));
-        let chat = crate::prompt::chat_prompt(
-            crate::prompt::DEFAULT_AGENT,
+        let chat = crate::agent::prompt::chat_prompt(
+            crate::agent::prompt::DEFAULT_AGENT,
             req.scope,
             &req.asker,
             "hey",
@@ -761,13 +764,13 @@ mod boundary_tests {
         assert!(!chat.contains("PRIVATE_DUTY"), "{chat}");
         assert!(!chat.contains("task-a"), "{chat}");
         assert!(!chat.contains("PRIVATE_OLD_TASK_SUMMARY"), "{chat}");
-        assert!(!chat.contains(crate::prompt::EXECUTION_CONTRACT));
+        assert!(!chat.contains(crate::agent::prompt::EXECUTION_CONTRACT));
         for text in ["继续", "1", "好了没", "好了", "谢谢"] {
             assert!(!light_chat(&req, text), "{text}");
-            let prompt = bot_prompt(crate::prompt::DEFAULT_AGENT, &req, text).unwrap();
+            let prompt = bot_prompt(crate::agent::prompt::DEFAULT_AGENT, &req, text).unwrap();
             assert!(prompt.contains("task-a"), "{prompt}");
             assert!(prompt.contains("1. 修复 2. 保留"), "{prompt}");
-            assert!(prompt.contains(crate::prompt::TASK_CONTRACT));
+            assert!(prompt.contains(crate::agent::prompt::TASK_CONTRACT));
         }
         req.transcript[0].text = r#"{"related_task":"task-a","tasks":[]}"#.into();
         assert!(!light_chat(&req, "hey"));
@@ -797,13 +800,13 @@ mod boundary_tests {
             "invalid",
         ] {
             req.transcript = vec![crate::protocol::Line {
-                from: crate::prompt::TASK_FROM.into(),
+                from: crate::agent::prompt::TASK_FROM.into(),
                 text: state.into(),
             }];
             assert!(!local_chat_candidate(&req, text), "{state}");
         }
         req.transcript = vec![crate::protocol::Line {
-            from: crate::compact::FROM.into(),
+            from: crate::agent::compact::FROM.into(),
             text: "previous work".into(),
         }];
         assert!(!local_chat_candidate(&req, text));
@@ -820,7 +823,7 @@ mod boundary_tests {
 
     #[tokio::test]
     async fn local_chat_routes_only_chat_and_falls_back_without_queueing() {
-        let _local = crate::local_intent::TEST_LOCK.lock().await;
+        let _local = crate::agent::local_intent::TEST_LOCK.lock().await;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let dir = std::env::temp_dir().join(format!("rumi-chat-route-{}", crate::protocol::nid()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -915,7 +918,7 @@ mod boundary_tests {
         let mut req = job("查日志，修另一个项目");
         req.rumi = true;
         req.edit = true;
-        let prompt = bot_prompt(crate::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
+        let prompt = bot_prompt(crate::agent::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
         assert!(prompt.starts_with("你的名字是 rumi-bot。"), "{prompt}");
         assert!(prompt.contains("回复正文不要加名字前缀或署名"), "{prompt}");
         assert!(prompt.contains("可以读改文件、跑命令、用工具"), "{prompt}");
@@ -942,7 +945,7 @@ mod boundary_tests {
         assert!(!custom.contains("房间协作由你统筹"), "{custom}");
 
         req.edit = false;
-        let prompt = bot_prompt(crate::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
+        let prompt = bot_prompt(crate::agent::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
         assert!(prompt.contains("不要调用工具，不要改文件"), "{prompt}");
         assert!(!prompt.contains("可以读改文件"), "{prompt}");
     }

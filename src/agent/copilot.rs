@@ -146,7 +146,8 @@ impl TurnClock {
             Some("assistant.message") => data.and_then(|data| data["content"].as_str()),
             _ => None,
         };
-        if content.is_some_and(|text| !crate::job_loop::public_text(text).trim().is_empty()) {
+        if content.is_some_and(|text| !crate::agent::job_loop::public_text(text).trim().is_empty())
+        {
             self.first_text.get_or_insert(now - self.started);
         }
         let id = str_field(data, "toolCallId");
@@ -206,7 +207,7 @@ fn budget_error(stage: &str, budget: Duration) -> String {
     );
     format!(
         "{reason}\n{} {}",
-        crate::job_loop::MARK,
+        crate::agent::job_loop::MARK,
         json!({"decision":"blocked", "kind":"task", "reason":reason})
     )
 }
@@ -221,7 +222,7 @@ pub struct Opts {
     pub prompt_log: Option<String>,
     pub kind: &'static str,
     pub allow_tools: bool,
-    pub rec: Option<std::sync::Arc<crate::archive::Rec>>,
+    pub rec: Option<std::sync::Arc<crate::agent::archive::Rec>>,
 }
 
 /// One warm `copilot --headless --stdio`. Chat and full stay on separate processes.
@@ -253,39 +254,39 @@ pub fn prompt_for(
     edit: bool,
 ) -> Result<String, String> {
     let identity = if edit {
-        let mut id = crate::prompt::section_from(agent, "EDIT")?;
-        id.push_str(&crate::intent::brief(agent)?);
+        let mut id = crate::agent::prompt::section_from(agent, "EDIT")?;
+        id.push_str(&crate::agent::intent::brief(agent)?);
         id
     } else if allow_tools {
-        crate::prompt::section_from(agent, "ROOM_TOOLS")?
+        crate::agent::prompt::section_from(agent, "ROOM_TOOLS")?
     } else {
-        crate::prompt::section_from(agent, "ROOM_ONLY")?
+        crate::agent::prompt::section_from(agent, "ROOM_ONLY")?
     };
     let mut identity = identity
-        + &crate::prompt::section_from(agent, "CONTEXT")?
-        + &crate::prompt::loop_contract(agent)
-        + crate::prompt::PROGRESS_CONTRACT;
+        + &crate::agent::prompt::section_from(agent, "CONTEXT")?
+        + &crate::agent::prompt::loop_contract(agent)
+        + crate::agent::prompt::PROGRESS_CONTRACT;
     let budget = TurnBudget::default();
     identity.push_str(&format!(
         "运行期预算：模型等待最多{}秒，单个工具等待最多{}秒；流式片段、心跳或重复进度不刷新预算。超时后核对已有结果并换路，工具副作用未知时不可直接重放。\n",
         budget.model.as_secs(), budget.tool.as_secs()
     ));
     if allow_tools || edit {
-        identity.push_str(crate::prompt::EXECUTION_CONTRACT);
+        identity.push_str(crate::agent::prompt::EXECUTION_CONTRACT);
         identity.push_str("若有多步计划且 rumi_plan 工具可用，用它上报本轮 todos 并随执行更新；不要另建重复的 SQL todos。每次只展开当前验收点。计划全部完成不等于整体任务已验收。\n");
     }
     let channel = if scope == Scope::Room {
-        crate::prompt::CHAN_ROOM
+        crate::agent::prompt::CHAN_ROOM
     } else {
-        crate::prompt::CHAN_DM
+        crate::agent::prompt::CHAN_DM
     };
     let extra = if edit {
-        crate::ledger::hint(text)
+        crate::agent::ledger::hint(text)
     } else {
         String::new()
     };
     let recent = recent_lines(transcript);
-    Ok(crate::prompt::assemble(
+    Ok(crate::agent::prompt::assemble(
         &identity, channel, &recent, &extra, asker, text,
     ))
 }
@@ -304,8 +305,8 @@ pub fn steer_prompt(
     prior: &str,
     log: &str,
 ) -> Result<String, String> {
-    let mut s = crate::prompt::steer(agent, asker, prior)?;
-    s.push_str(&crate::prompt::section_from(agent, "CONTEXT")?);
+    let mut s = crate::agent::prompt::steer(agent, asker, prior)?;
+    s.push_str(&crate::agent::prompt::section_from(agent, "CONTEXT")?);
     let log = log.trim();
     if !log.is_empty() {
         s.push_str("前一段运行日志：\n");
@@ -334,7 +335,7 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
     let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let data = v.get("data");
     match kind {
-        "rumi.plan" => match crate::tools::plan::parse(data.unwrap_or(&Value::Null)) {
+        "rumi.plan" => match crate::agent::tools::plan::parse(data.unwrap_or(&Value::Null)) {
             Ok(items) => out.push(Ev::Plan(items)),
             Err(error) => crate::log_err_here(&error),
         },
@@ -522,7 +523,7 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
 
 fn flush_note(acc: &mut Acc, out: &mut Vec<Ev>) {
     if let Some(text) = acc.pending_note.take() {
-        let text = crate::job_loop::public_text(&text)
+        let text = crate::agent::job_loop::public_text(&text)
             .lines()
             .map(one_line)
             .filter(|line| !line.is_empty())
@@ -713,7 +714,7 @@ fn report_path(root: Option<&Path>, path: &str) -> Option<String> {
 fn with_changes(acc: &Acc, text: String, review: bool) -> String {
     if !acc.saw_tools
         || (review
-            && crate::job_loop::public_text(&text).trim().is_empty()
+            && crate::agent::job_loop::public_text(&text).trim().is_empty()
             && acc.changes.is_empty()
             && acc.checks.is_empty())
     {
@@ -762,13 +763,18 @@ fn push_status(acc: &mut Acc, out: &mut Vec<Ev>, status: impl AsRef<str>) {
 }
 
 fn on_permission(acc: &mut Acc, out: &mut Vec<Ev>, event: &Value) {
-    on_permission_with(acc, out, &crate::perm::load(crate::data_dir()), event);
+    on_permission_with(
+        acc,
+        out,
+        &crate::agent::perm::load(crate::data_dir()),
+        event,
+    );
 }
 
 fn on_permission_with(
     acc: &mut Acc,
     out: &mut Vec<Ev>,
-    policy: &crate::perm::Policy,
+    policy: &crate::agent::perm::Policy,
     event: &Value,
 ) {
     let carried = if event.get("type").and_then(|t| t.as_str()) == Some("permission.denied") {
@@ -782,13 +788,13 @@ fn on_permission_with(
     } else {
         None
     };
-    let message = carried.or_else(|| crate::perm::reply(policy, event).denial);
+    let message = carried.or_else(|| crate::agent::perm::reply(policy, event).denial);
     if let Some(message) = message {
         acc.denied = Some(message.clone());
         push_status(acc, out, &message);
         out.push(Ev::Trace(format!(
             "{message}（{}）",
-            crate::perm::describe(policy)
+            crate::agent::perm::describe(policy)
         )));
         crate::log_err_here(&message);
         return;
@@ -1652,7 +1658,7 @@ impl Engine {
         .await;
         abort |= result
             .as_ref()
-            .is_err_and(|error| error == STOPPED || crate::job_loop::has_marker(error));
+            .is_err_and(|error| error == STOPPED || crate::agent::job_loop::has_marker(error));
         self.rpc.events.lock().unwrap().remove(&sid);
         while let Ok(event) = events.try_recv() {
             let line = event.to_string();
@@ -1669,7 +1675,7 @@ impl Engine {
         let mut result = result
             .and_then(|s| {
                 if opts.kind == "chat" {
-                    let text = crate::job_loop::public_text(&s);
+                    let text = crate::agent::job_loop::public_text(&s);
                     if text.trim().is_empty() {
                         return Err("闲聊没有返回正文；未执行任何任务".into());
                     }
@@ -1685,7 +1691,7 @@ impl Engine {
                 if s == STOPPED {
                     s
                 } else if opts.kind == "compact" {
-                    crate::job_loop::public_text(&s)
+                    crate::agent::job_loop::public_text(&s)
                 } else {
                     with_changes(&acc, s, false)
                 }
@@ -1738,7 +1744,7 @@ impl Engine {
 }
 
 fn send_params(sid: &str, opts: &Opts) -> Value {
-    let (_, turn) = crate::prompt::split_turn(&opts.prompt);
+    let (_, turn) = crate::agent::prompt::split_turn(&opts.prompt);
     let mut params = json!({"sessionId": sid, "prompt": turn});
     if !opts.images.is_empty() {
         params["attachments"] = Value::Array(
@@ -1762,7 +1768,7 @@ fn send_params(sid: &str, opts: &Opts) -> Value {
 fn turn_params(sid: &str, opts: &Opts) -> Value {
     let allow_tools = opts.allow_tools && !matches!(opts.kind, "chat" | "compact" | "steer");
     let mut params = create_params(sid, &opts.cwd, allow_tools);
-    let (identity, _) = crate::prompt::split_turn(&opts.prompt);
+    let (identity, _) = crate::agent::prompt::split_turn(&opts.prompt);
     if !identity.is_empty() {
         params["systemMessage"] = if opts.kind == "chat" {
             json!({
@@ -1785,7 +1791,7 @@ fn turn_params(sid: &str, opts: &Opts) -> Value {
                 "sections": {
                     "identity": {"action": "append", "content": identity},
                     "tool_efficiency": {
-                        "action": "replace", "content": crate::prompt::TOOL_EFFICIENCY
+                        "action": "replace", "content": crate::agent::prompt::TOOL_EFFICIENCY
                     }
                 }
             })
@@ -1832,7 +1838,7 @@ fn worker_params(
 }
 
 fn create_params(sid: &str, cwd: &Path, allow_tools: bool) -> Value {
-    with_local_tools(sid, cwd, allow_tools, crate::tools::advertised())
+    with_local_tools(sid, cwd, allow_tools, crate::agent::tools::advertised())
 }
 
 #[cfg(test)]
@@ -1840,9 +1846,14 @@ fn create_params_with(
     sid: &str,
     cwd: &Path,
     allow_tools: bool,
-    policy: &dyn crate::perm::PermissionPolicy,
+    policy: &dyn crate::agent::perm::PermissionPolicy,
 ) -> Value {
-    with_local_tools(sid, cwd, allow_tools, crate::tools::advertised_for(policy))
+    with_local_tools(
+        sid,
+        cwd,
+        allow_tools,
+        crate::agent::tools::advertised_for(policy),
+    )
 }
 
 fn with_local_tools(sid: &str, cwd: &Path, allow_tools: bool, tools: Value) -> Value {
@@ -1973,7 +1984,7 @@ impl Rpc {
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": crate::tools::tool_call_result(params),
+                    "result": crate::agent::tools::tool_call_result(params),
                 })
             }
             "hooks.invoke" | "systemMessage.transform" => {
@@ -2020,7 +2031,7 @@ impl Rpc {
             let rpc = Arc::clone(self);
             let sid = sid.clone();
             tokio::spawn(async move {
-                if let Some(body) = crate::tools::handle_event(&requested) {
+                if let Some(body) = crate::agent::tools::handle_event(&requested) {
                     let result = body["result"].clone();
                     match rpc.call("session.tools.handlePendingToolCall", body).await {
                         Ok(_) => {
@@ -2053,7 +2064,7 @@ impl Rpc {
     /// `surface` 为真时，拒绝会推进当前会话的事件流，让这一轮以中文原因结束。
     /// 事件路径自己会把 `permission.requested` 送进同一条流，这里不再发第二次。
     fn permission_decision(&self, params: &Value, surface: bool) -> Value {
-        let reply = crate::perm::reply(&crate::perm::load(crate::data_dir()), params);
+        let reply = crate::agent::perm::reply(&crate::agent::perm::load(crate::data_dir()), params);
         if surface {
             if let Some(message) = &reply.denial {
                 self.emit_denial(params, message);
@@ -2227,8 +2238,8 @@ mod tests {
         opts.allow_tools = true;
         let mut prefixes = Vec::new();
         for text in ["hey", "讲个笑话"] {
-            opts.prompt = crate::prompt::chat_prompt(
-                crate::prompt::DEFAULT_AGENT,
+            opts.prompt = crate::agent::prompt::chat_prompt(
+                crate::agent::prompt::DEFAULT_AGENT,
                 Scope::Room,
                 "alice",
                 text,
@@ -2252,7 +2263,7 @@ mod tests {
             let send = send_params("sid", &opts);
             let text = send["prompt"].as_str().unwrap();
             assert!(text.contains("earlier"));
-            assert!(!text.contains(crate::prompt::CHAT_CONTRACT));
+            assert!(!text.contains(crate::agent::prompt::CHAT_CONTRACT));
             prefixes.push(create["systemMessage"].clone());
         }
         assert_eq!(prefixes[0], prefixes[1]);
@@ -2303,12 +2314,12 @@ mod tests {
         let mut prefixes = Vec::new();
         for id in ["task-a", "task-b"] {
             let transcript = vec![Line {
-                from: crate::prompt::TASK_FROM.into(),
+                from: crate::agent::prompt::TASK_FROM.into(),
                 text: json!({"related_task": id, "result":format!("evidence-{id}")}).to_string(),
             }];
             let mut opts = budget_opts(Path::new("copilot"), Path::new("/tmp"), "");
             opts.prompt = prompt_for(
-                crate::prompt::DEFAULT_AGENT,
+                crate::agent::prompt::DEFAULT_AGENT,
                 Scope::Room,
                 "alice",
                 "1",
@@ -2338,7 +2349,7 @@ mod tests {
         let mut prefixes = Vec::new();
         for ask in ["检查 A", "检查 B"] {
             let prompt = prompt_for(
-                crate::prompt::DEFAULT_AGENT,
+                crate::agent::prompt::DEFAULT_AGENT,
                 Scope::Room,
                 "alice",
                 ask,
@@ -2347,7 +2358,8 @@ mod tests {
                 false,
             )
             .unwrap();
-            opts.prompt = crate::prompt::with_role(&prompt, "本仓库验收，不发布", "~/role.md").0;
+            opts.prompt =
+                crate::agent::prompt::with_role(&prompt, "本仓库验收，不发布", "~/role.md").0;
             let create = turn_params("sid", &opts);
             assert!(create.get("model").is_none());
             assert!(create.get("reasoningEffort").is_none());
@@ -2434,7 +2446,7 @@ mod tests {
 
     #[test]
     fn session_create_skips_tools_the_policy_denies() {
-        let policy = crate::perm::Policy::AllowList {
+        let policy = crate::agent::perm::Policy::AllowList {
             patterns: vec!["read".into()],
         };
         let params = create_params_with("sid", Path::new("/tmp"), true, &policy);
@@ -2443,7 +2455,7 @@ mod tests {
 
     #[test]
     fn session_create_advertises_echo_named_by_the_allowlist() {
-        let policy = crate::perm::Policy::AllowList {
+        let policy = crate::agent::perm::Policy::AllowList {
             patterns: vec!["rumi_echo".into()],
         };
         let params = create_params_with("sid", Path::new("/tmp"), true, &policy);
@@ -2475,12 +2487,15 @@ custom-context
             assert!(prompt.contains(marker), "{prompt}");
             assert!(prompt.contains("custom-context"), "{prompt}");
             assert!(
-                prompt.contains(crate::prompt::PROGRESS_CONTRACT),
+                prompt.contains(crate::agent::prompt::PROGRESS_CONTRACT),
                 "{prompt}"
             );
-            assert!(prompt.contains(crate::prompt::BLOCKER_CONTRACT), "{prompt}");
+            assert!(
+                prompt.contains(crate::agent::prompt::BLOCKER_CONTRACT),
+                "{prompt}"
+            );
             assert_eq!(
-                prompt.contains(crate::prompt::EXECUTION_CONTRACT),
+                prompt.contains(crate::agent::prompt::EXECUTION_CONTRACT),
                 tools || edit,
                 "{prompt}"
             );
@@ -2495,7 +2510,7 @@ custom-context
 
     #[test]
     fn tool_prompt_does_not_split_first_line() {
-        let agent = crate::prompt::DEFAULT_AGENT;
+        let agent = crate::agent::prompt::DEFAULT_AGENT;
         let room = prompt_for(agent, Scope::Room, "ada", "改输入框", &[], true, false).unwrap();
         assert!(room.contains("开场和工具状态由框架显示"), "{room}");
         assert!(!room.contains("第一句要短"), "{room}");
@@ -2505,7 +2520,7 @@ custom-context
         assert!(edit.contains("不要先另发一句开场"), "{edit}");
         assert!(edit.contains("触发："), "{edit}");
         assert!(!edit.contains("然后再调工具"), "{edit}");
-        assert!(edit.contains("src/tui/composer.rs"), "{edit}");
+        assert!(edit.contains("src/client/tui/composer.rs"), "{edit}");
         let missed = prompt_for(agent, Scope::Room, "ada", "写一首诗", &[], true, true).unwrap();
         assert!(missed.contains("没有命中"), "{missed}");
         let chat = prompt_for(agent, Scope::Dm, "ada", "在吗", &[], false, false).unwrap();
@@ -2521,15 +2536,15 @@ custom-context
 
     #[test]
     fn mounted_voice_and_dm_receive_blocker_choices_with_existing_descriptions() {
-        let agent = crate::prompt::DEFAULT_AGENT;
+        let agent = crate::agent::prompt::DEFAULT_AGENT;
         for scope in [Scope::Room, Scope::Dm] {
             let prompt = prompt_for(agent, scope, "ada", "继续验收", &[], true, false).unwrap();
-            let prompt = crate::prompt::voice_lead("max-aide", "验证预览流程") + &prompt;
-            assert!(prompt.contains(crate::prompt::BLOCKER_CONTRACT));
+            let prompt = crate::agent::prompt::voice_lead("max-aide", "验证预览流程") + &prompt;
+            assert!(prompt.contains(crate::agent::prompt::BLOCKER_CONTRACT));
             assert!(prompt.contains("已有授权且范围内的修复"));
             assert!(prompt.contains("已挂载 agent 交接直接推进"));
             assert!(prompt.contains("每项说清谁做什么"));
-            assert!(prompt.contains(crate::prompt::EXECUTION_CONTRACT));
+            assert!(prompt.contains(crate::agent::prompt::EXECUTION_CONTRACT));
         }
     }
 
@@ -2537,7 +2552,7 @@ custom-context
     fn room_recent_is_labeled_and_clipped() {
         let long = "字".repeat(400);
         let prompt = prompt_for(
-            crate::prompt::DEFAULT_AGENT,
+            crate::agent::prompt::DEFAULT_AGENT,
             Scope::Room,
             "bea",
             "在吗",
@@ -2557,7 +2572,7 @@ custom-context
         let ask_at = prompt.find("当前消息（来自 bea）:").expect(&prompt);
         assert!(room_at < ask_at, "{prompt}");
         let chat = prompt_for(
-            crate::prompt::DEFAULT_AGENT,
+            crate::agent::prompt::DEFAULT_AGENT,
             Scope::Room,
             "bea",
             "在吗",
@@ -2796,7 +2811,7 @@ custom-context
         let mut out = Vec::new();
         feed(
             &mut acc,
-            r#"{"type":"tool.execution_start","data":{"toolName":"view","toolTitle":"Viewing file","arguments":{"path":"/Users/ada/rumi/src/tui/mod.rs"}}}"#,
+            r#"{"type":"tool.execution_start","data":{"toolName":"view","toolTitle":"Viewing file","arguments":{"path":"/Users/ada/rumi/src/client/tui/mod.rs"}}}"#,
             &mut out,
         );
         assert!(out
@@ -2806,7 +2821,7 @@ custom-context
             .iter()
             .all(|e| !matches!(e, Ev::Status(s) if s.contains("/Users/"))));
         assert!(out.iter().any(
-            |e| matches!(e, Ev::Trace(s) if s.contains("src/tui/mod.rs") && !s.contains("Viewing"))
+            |e| matches!(e, Ev::Trace(s) if s.contains("src/client/tui/mod.rs") && !s.contains("Viewing"))
         ));
     }
 
@@ -3021,7 +3036,7 @@ custom-context
 
     #[test]
     fn denied_tool_fails_the_turn_in_chinese() {
-        let policy = crate::perm::Policy::AllowList {
+        let policy = crate::agent::perm::Policy::AllowList {
             patterns: vec!["read".into(), "view".into()],
         };
         let mut acc = Acc::default();
@@ -3204,7 +3219,7 @@ process.stdin.on("end", () => process.exit(0));
             std::fs::set_permissions(&path, perm).unwrap();
         }
         if compact_mode {
-            let prompt = crate::compact::prompt(
+            let prompt = crate::agent::compact::prompt(
                 "",
                 &[
                     Line {
@@ -3451,9 +3466,9 @@ else if (msg.method === "session.create") {
             .turn(&opts, &tx, &mut cancel, Instant::now())
             .await
             .unwrap();
-        assert_eq!(crate::job_loop::public_text(&result), "你好");
-        assert_eq!(crate::job_loop::task_id(&result).unwrap(), "");
-        assert!(!crate::job_loop::is_task(&result));
+        assert_eq!(crate::agent::job_loop::public_text(&result), "你好");
+        assert_eq!(crate::agent::job_loop::task_id(&result).unwrap(), "");
+        assert!(!crate::agent::job_loop::is_task(&result));
         assert!(result.ends_with(r#"RUMI_LOOP {"decision":"done"}"#));
         let mut timing = None;
         while let Ok(event) = rx.try_recv() {
@@ -3509,7 +3524,7 @@ else if (msg.method === "session.create") {
             for lane in if i % 2 == 0 { [0, 1] } else { [1, 0] } {
                 let mut opts = budget_opts(&bin, &dir, "");
                 opts.prompt = prompt_for(
-                    crate::prompt::DEFAULT_AGENT,
+                    crate::agent::prompt::DEFAULT_AGENT,
                     Scope::Room,
                     "benchmark",
                     ask,
@@ -3526,7 +3541,7 @@ else if (msg.method === "session.create") {
                 };
                 let mut clock = TurnClock::new(Instant::now());
                 let mut acc = Acc::default();
-                let (identity, _) = crate::prompt::split_turn(&opts.prompt);
+                let (identity, _) = crate::agent::prompt::split_turn(&opts.prompt);
                 let mut params = turn_params(&sid, &opts);
                 if lane == 0 {
                     params.as_object_mut().unwrap().remove("reasoningEffort");
@@ -3637,10 +3652,10 @@ child.on("exit", code => process.exit(code ?? 1));
                 .unwrap();
             engines.push((Stop(engine), started.elapsed().as_millis()));
         }
-        let agent = crate::prompt::DEFAULT_AGENT;
-        let identity = crate::prompt::voice_lead(
+        let agent = crate::agent::prompt::DEFAULT_AGENT;
+        let identity = crate::agent::prompt::voice_lead(
             crate::protocol::RUMI,
-            &crate::prompt::section_from(agent, "DISPATCH").unwrap(),
+            &crate::agent::prompt::section_from(agent, "DISPATCH").unwrap(),
         );
         let mut samples: [Vec<Value>; 2] = [Vec::new(), Vec::new()];
         for i in 0..20 {
@@ -3654,7 +3669,8 @@ child.on("exit", code => process.exit(code ?? 1));
                     identity.clone()
                         + &prompt_for(agent, Scope::Room, "alice", text, &[], true, false).unwrap()
                 } else {
-                    crate::prompt::chat_prompt(agent, Scope::Room, "alice", text, &[]).unwrap()
+                    crate::agent::prompt::chat_prompt(agent, Scope::Room, "alice", text, &[])
+                        .unwrap()
                 };
                 let sid = session_id();
                 let mut events = engine.rpc.listen(&sid);
@@ -3706,7 +3722,9 @@ child.on("exit", code => process.exit(code ?? 1));
                 .await
                 .expect("live request timed out")
                 .expect("live request failed");
-                assert!(!crate::job_loop::public_text(&response).trim().is_empty());
+                assert!(!crate::agent::job_loop::public_text(&response)
+                    .trim()
+                    .is_empty());
                 let mut report = clock.report();
                 report["response_ms"] = report["total_ms"].clone();
                 tokio::time::timeout(
@@ -3779,7 +3797,8 @@ child.on("exit", code => process.exit(code ?? 1));
             let cwd = dir.join(kind);
             std::fs::create_dir_all(&cwd).unwrap();
             let mut opts = budget_opts(&bin, &cwd, "hey");
-            opts.rec = Some(crate::archive::open_turn(&cwd, "startup", "alice", "hey").unwrap());
+            opts.rec =
+                Some(crate::agent::archive::open_turn(&cwd, "startup", "alice", "hey").unwrap());
             let (_stop, cancel) = watch::channel(false);
             let error = tokio::time::timeout(Duration::from_secs(5), async {
                 match kind {
@@ -3861,14 +3880,14 @@ child.on("exit", code => process.exit(code ?? 1));
             let error = failed.unwrap_err();
             assert!(error.contains(stage), "{error}");
             assert!(matches!(
-                crate::job_loop::review(&crate::job_loop::Input {
+                crate::agent::job_loop::review(&crate::agent::job_loop::Input {
                     failed: true,
                     text: &error,
                     loop_on: true,
                     iter: 1,
                     max: 4,
                 }),
-                crate::job_loop::Verdict::Blocked { .. }
+                crate::agent::job_loop::Verdict::Blocked { .. }
             ));
             assert_eq!(passed.unwrap(), "ok");
             assert!(engine.healthy());
@@ -3934,7 +3953,7 @@ child.on("exit", code => process.exit(code ?? 1));
             };
             let mut opts = budget_opts(&bin, &cwd, prompt);
             if prompt == "send-stall" {
-                opts.rec = crate::archive::open_turn(&dir, "setup-send", "alice", prompt);
+                opts.rec = crate::agent::archive::open_turn(&dir, "setup-send", "alice", prompt);
             }
             let (_stop, mut cancel) = watch::channel(false);
             let error = tokio::time::timeout(
@@ -3986,7 +4005,7 @@ child.on("exit", code => process.exit(code ?? 1));
             .await
             .unwrap_err();
         assert!(error.contains("创建会话"));
-        assert!(!crate::job_loop::has_marker(&error));
+        assert!(!crate::agent::job_loop::has_marker(&error));
         let opts = budget_opts(&bin, &dir.join("create-stall"), "cancelled");
         let (stop, mut cancel) = watch::channel(false);
         let cancel_soon = async {

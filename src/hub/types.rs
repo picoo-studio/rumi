@@ -38,7 +38,7 @@ impl AskFlags {
             watch,
             relay_path: Vec::new(),
             loop_on: true,
-            loop_max: crate::job_loop::DEFAULT_MAX,
+            loop_max: crate::agent::job_loop::DEFAULT_MAX,
             parent: String::new(),
             iter: 1,
             continue_of: None,
@@ -114,7 +114,7 @@ pub(super) struct CompactPending {
 pub(super) struct AgentRouteRequest {
     pub(super) data: PathBuf,
     pub(super) text: String,
-    pub(super) agents: Vec<crate::local_intent::Agent>,
+    pub(super) agents: Vec<crate::agent::local_intent::Agent>,
     pub(super) hosts: Vec<String>,
     pub(super) epoch: u64,
 }

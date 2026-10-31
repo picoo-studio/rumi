@@ -1,6 +1,6 @@
 /// 改编辑器前的拆解。文案在 agents/rumi.md。
 pub(crate) fn brief(agent: &str) -> Result<String, String> {
-    crate::prompt::section_from(agent, "INTENT")
+    crate::agent::prompt::section_from(agent, "INTENT")
 }
 
 /// Whether an @rumi line is asking to change the editor, before any tool runs.
@@ -207,14 +207,31 @@ fn wants_new_agent(t: &str) -> bool {
     if !t.to_ascii_lowercase().contains("agent") {
         return false;
     }
-    ["创建", "建一个", "建个", "新建", "挂一个", "挂个", "加一个", "加个"]
-        .iter()
-        .any(|s| t.contains(s))
+    [
+        "创建",
+        "建一个",
+        "建个",
+        "新建",
+        "挂一个",
+        "挂个",
+        "加一个",
+        "加个",
+    ]
+    .iter()
+    .any(|s| t.contains(s))
 }
 
 fn feature_talk(t: &str) -> bool {
     [
-        "命令", "持久", "意图", "编辑器", "改进", "问题", "不能", "支持", "判断",
+        "命令",
+        "持久",
+        "意图",
+        "编辑器",
+        "改进",
+        "问题",
+        "不能",
+        "支持",
+        "判断",
     ]
     .iter()
     .any(|s| t.contains(s))
@@ -491,11 +508,10 @@ mod tests {
 
     #[test]
     fn brief_uses_the_agent_description() {
-        assert!(brief(crate::prompt::DEFAULT_AGENT)
+        assert!(brief(crate::agent::prompt::DEFAULT_AGENT)
             .unwrap()
             .contains("触发："));
         assert_eq!(brief("## INTENT\n只认这一句\n").unwrap(), "只认这一句\n");
         assert!(brief("").is_err());
     }
-
 }

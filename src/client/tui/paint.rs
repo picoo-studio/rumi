@@ -14,7 +14,7 @@ pub(super) fn scrollbar(
     area: Rect,
     content_length: usize,
     position: usize,
-    palette: &crate::theme::Palette,
+    palette: &crate::client::theme::Palette,
 ) {
     let viewport = area.height as usize;
     if area.is_empty() || content_length <= viewport {

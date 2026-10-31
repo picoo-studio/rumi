@@ -26,14 +26,14 @@ use ratatui::Terminal;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
+use crate::agent::copilot::{self, Ev, Opts};
+use crate::agent::intent::{self, Intent};
 use crate::cli::ensure_hub;
-use crate::copilot::{self, Ev, Opts};
-use crate::intent::{self, Intent};
+use crate::client::theme::{self, Palette};
 use crate::protocol::{
     valid_name, validate_images, Backend, ClientKind, ClientMsg, Device, Hist, Image, Phase, Scope,
     ServerMsg, RUMI, STOPPED,
 };
-use crate::theme::{self, Palette};
 use crate::wire::{read_msg, skippable_frame, write_msg};
 
 mod clipboard;

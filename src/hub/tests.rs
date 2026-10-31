@@ -131,7 +131,7 @@ fn task_state(transcript: &[Line]) -> serde_json::Value {
     serde_json::from_str(
         &transcript
             .iter()
-            .find(|line| line.from == crate::prompt::TASK_FROM)
+            .find(|line| line.from == crate::agent::prompt::TASK_FROM)
             .unwrap()
             .text,
     )
@@ -419,7 +419,7 @@ async fn task_area_private_tasks_and_plans_stay_private_and_require_the_host() {
 #[tokio::test]
 async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again() {
     let data = scratch();
-    write_duty(&data, RUMI, crate::prompt::DEFAULT_AGENT);
+    write_duty(&data, RUMI, crate::agent::prompt::DEFAULT_AGENT);
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
         .unwrap();
@@ -502,7 +502,7 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
             );
             assert_eq!(active[0].phase, "inflight");
             assert!(!saw_job(&mut coder).await);
-            crate::archive::append_job_context(
+            crate::agent::archive::append_job_context(
                 &data,
                 now_ms(),
                 "followup",
@@ -644,8 +644,8 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
 async fn task_review_recovers_pending_and_interrupted_events_without_replaying_completed_ones() {
     for phase in ["", "inflight", "accepted", "handoff"] {
         let data = scratch();
-        write_duty(&data, RUMI, crate::prompt::DEFAULT_AGENT);
-        crate::archive::append_job_context(
+        write_duty(&data, RUMI, crate::agent::prompt::DEFAULT_AGENT);
+        crate::agent::archive::append_job_context(
             &data,
             1,
             "source",
@@ -660,7 +660,7 @@ async fn task_review_recovers_pending_and_interrupted_events_without_replaying_c
             "room",
         );
         if !phase.is_empty() {
-            crate::archive::append_job_context(
+            crate::agent::archive::append_job_context(
                 &data,
                 2,
                 "old-review",
@@ -676,7 +676,7 @@ async fn task_review_recovers_pending_and_interrupted_events_without_replaying_c
             );
         }
         if phase == "handoff" {
-            crate::archive::append_job_context(
+            crate::agent::archive::append_job_context(
                 &data,
                 3,
                 "successor",
@@ -760,7 +760,7 @@ async fn task_link_rejects_other_users_private_cleared_and_cyclic_targets() {
         ("private", "alice", "dm", "blocked"),
         ("cleared", "alice", "room", "cleared"),
     ] {
-        crate::archive::append_job_context(
+        crate::agent::archive::append_job_context(
             &data, 1, id, from, "coder", phase, "goal", "blocker", "", 1, "task", scope,
         );
     }
@@ -1041,7 +1041,7 @@ async fn mounted_agent_receives_images_and_invalid_images_report_errors() {
 async fn rumi_question_keeps_other_agents_idle_until_explicit_handoff_and_allows_followup() {
     let data = scratch();
     for runner in ["coder", "scribe"] {
-        crate::archive::append_job_context(
+        crate::agent::archive::append_job_context(
             &data,
             1,
             &format!("prior-{runner}"),
@@ -1296,7 +1296,7 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
 #[tokio::test]
 async fn addressed_update_resumes_persisted_task_without_duplicating_active_work() {
     let data = scratch();
-    crate::archive::append_job_context(
+    crate::agent::archive::append_job_context(
         &data,
         1,
         "prior",
@@ -1363,7 +1363,7 @@ async fn addressed_followup_exposes_candidates_without_picking_newest_or_private
         (2, "newest-room", "room"),
         (3, "private", "dm"),
     ] {
-        crate::archive::append_job_context(
+        crate::agent::archive::append_job_context(
             &data,
             ts,
             id,
@@ -1444,7 +1444,7 @@ async fn addressed_followup_exposes_candidates_without_picking_newest_or_private
 #[tokio::test]
 async fn dispatch_resumes_pending_tasks_only_when_the_loop_is_enabled() {
     let data = scratch();
-    crate::archive::append_job_context(
+    crate::agent::archive::append_job_context(
         &data,
         1,
         "prior",
@@ -1543,7 +1543,7 @@ async fn dispatch_resumes_pending_tasks_only_when_the_loop_is_enabled() {
 async fn clear_prevents_old_room_tasks_from_waking_without_touching_private_tasks() {
     let data = scratch();
     for (id, scope) in [("room-task", "room"), ("private-task", "dm")] {
-        crate::archive::append_job_context(
+        crate::agent::archive::append_job_context(
             &data,
             1,
             id,
@@ -1779,7 +1779,7 @@ async fn startup_failure_does_not_retry_or_promote_a_question_to_a_task() {
     for delivery in [false, true] {
         let data = scratch();
         if delivery {
-            write_duty(&data, RUMI, crate::prompt::DEFAULT_AGENT);
+            write_duty(&data, RUMI, crate::agent::prompt::DEFAULT_AGENT);
         }
         let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
             .await
@@ -1821,7 +1821,7 @@ async fn startup_failure_does_not_retry_or_promote_a_question_to_a_task() {
         }
         let error = format!(
             "{}copilot 启动超时{}",
-            crate::copilot::STARTUP_FAILED,
+            crate::agent::copilot::STARTUP_FAILED,
             if delivery {
                 "\nRUMI_LOOP {\"decision\":\"done\"}"
             } else {
@@ -2332,7 +2332,7 @@ async fn rumi_mount_and_dispatch_use_the_current_description() {
     assert!(matches!(ok, ServerMsg::Ok { backends, owned, .. }
             if owned.contains(&RUMI.to_string())
                 && backends.iter().any(|b| b.name == RUMI && b.owner == "owner")));
-    assert_eq!(crate::backends::load(&data)[RUMI].owner, "owner");
+    assert_eq!(crate::agent::backends::load(&data)[RUMI].owner, "owner");
 
     owner
         .send(&ClientMsg::Mount {
@@ -2344,9 +2344,10 @@ async fn rumi_mount_and_dispatch_use_the_current_description() {
         .await;
     let rejected = until(&mut owner, |m| matches!(m, ServerMsg::Err { .. })).await;
     assert!(matches!(rejected, ServerMsg::Err { message } if message.contains("自动挂载")));
-    assert_eq!(crate::backends::load(&data)[RUMI].owner, "owner");
+    assert_eq!(crate::agent::backends::load(&data)[RUMI].owner, "owner");
 
-    let updated = crate::prompt::DEFAULT_AGENT.replace("代表本机用简体中文回复", "CUSTOM_TOOLS");
+    let updated =
+        crate::agent::prompt::DEFAULT_AGENT.replace("代表本机用简体中文回复", "CUSTOM_TOOLS");
     std::fs::write(data.join("agents/rumi.md"), &updated).unwrap();
     let mut dispatcher = Conn::ghost(hub.addr).await;
     let ok = until(&mut dispatcher, |m| matches!(m, ServerMsg::Ok { .. })).await;
@@ -3128,16 +3129,16 @@ async fn progress_updates_live_task_and_only_result_reaches_history() {
     })
     .await;
     assert!(matches!(thinking, ServerMsg::Prog { text, .. } if text == "正在读文件中"));
-    let mut acc = crate::copilot::Acc::default();
+    let mut acc = crate::agent::copilot::Acc::default();
     let mut events = Vec::new();
     for line in [
         r#"{"type":"assistant.message","data":{"content":"已定位输入框问题，保留现有协议"}}"#,
         r#"{"type":"tool.execution_start","data":{"toolName":"edit"}}"#,
     ] {
-        crate::copilot::feed(&mut acc, line, &mut events);
+        crate::agent::copilot::feed(&mut acc, line, &mut events);
     }
     for event in events {
-        if let crate::copilot::Ev::Milestone(text) = event {
+        if let crate::agent::copilot::Ev::Milestone(text) = event {
             a.send(&ClientMsg::Prog {
                 job_id: job_id.clone(),
                 scope: Scope::Room,
@@ -3848,7 +3849,7 @@ async fn compact_keeps_history_new_messages_and_private_context_across_restart()
     };
     assert!(transcript
         .iter()
-        .any(|line| line.from == crate::compact::FROM && line.text == summary));
+        .any(|line| line.from == crate::agent::compact::FROM && line.text == summary));
     assert!(transcript
         .iter()
         .any(|line| line.text == "压缩期间的新消息"));
@@ -3953,7 +3954,7 @@ async fn compact_can_remove_all_small_talk_without_restoring_it_on_the_next_turn
     assert!(transcript.iter().all(|line| line.text != "无关寒暄"));
     assert!(transcript
         .iter()
-        .any(|line| line.from == crate::compact::FROM && line.text.is_empty()));
+        .any(|line| line.from == crate::agent::compact::FROM && line.text.is_empty()));
     assert_eq!(load_disk(&dir).2[""].summary, "");
     hub.shutdown().await;
 }
@@ -4034,7 +4035,7 @@ async fn compact_rejects_failed_foreign_stale_and_unsaved_results() {
     };
     assert!(transcript
         .iter()
-        .all(|line| line.from != crate::compact::FROM));
+        .all(|line| line.from != crate::agent::compact::FROM));
     hub.shutdown().await;
 }
 
@@ -4281,7 +4282,7 @@ async fn mounted_agent_runs_on_owner() {
 #[tokio::test]
 async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let _local = crate::local_intent::TEST_LOCK.lock().await;
+    let _local = crate::agent::local_intent::TEST_LOCK.lock().await;
     let dir = scratch();
     write_duty(&dir, "coder", "Rust 开发");
     write_duty(&dir, "scribe", "整理笔记");

@@ -78,7 +78,7 @@ where
     let mut no_wait = false;
     let mut timeout = Duration::from_secs(600);
     let mut loop_on = true;
-    let mut loop_max = crate::job_loop::DEFAULT_MAX;
+    let mut loop_max = crate::agent::job_loop::DEFAULT_MAX;
     let mut help = false;
     let mut text = Vec::new();
 
@@ -105,8 +105,11 @@ where
                 let n: u32 = next_flag(&mut it, "--loop-max")?
                     .parse()
                     .map_err(|_| "次数不对".to_string())?;
-                if n == 0 || n > crate::job_loop::MAX_CAP {
-                    return Err(format!("次数要在 1 到 {} 之间", crate::job_loop::MAX_CAP));
+                if n == 0 || n > crate::agent::job_loop::MAX_CAP {
+                    return Err(format!(
+                        "次数要在 1 到 {} 之间",
+                        crate::agent::job_loop::MAX_CAP
+                    ));
                 }
                 loop_max = n;
             }
@@ -422,7 +425,7 @@ mod tests {
         assert!(opts.data.is_none());
         assert!(!opts.no_wait);
         assert!(opts.loop_on);
-        assert_eq!(opts.loop_max, crate::job_loop::DEFAULT_MAX);
+        assert_eq!(opts.loop_max, crate::agent::job_loop::DEFAULT_MAX);
         assert_eq!(opts.timeout, Duration::from_secs(600));
 
         let opts = parse(&[
@@ -692,7 +695,7 @@ mod tests {
             no_wait: false,
             timeout: Duration::from_secs(5),
             loop_on: true,
-            loop_max: crate::job_loop::DEFAULT_MAX,
+            loop_max: crate::agent::job_loop::DEFAULT_MAX,
             text: text.into(),
         }
     }

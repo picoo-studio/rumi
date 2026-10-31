@@ -64,7 +64,7 @@ pub(super) fn save_name(name: &str) {
 
 pub(super) fn local_agent(name: &str) -> bool {
     match crate::data_dir() {
-        Some(dir) => crate::backends::duty(dir, name).is_some(),
+        Some(dir) => crate::agent::backends::duty(dir, name).is_some(),
         None => true,
     }
 }
@@ -164,7 +164,7 @@ pub(super) fn agent_list(ui: &UiState) -> String {
         rows.push(Backend {
             name: name.clone(),
             owner: ui.name.clone(),
-            state: crate::backends::ONLINE.into(),
+            state: crate::agent::backends::ONLINE.into(),
             cwd: place.map(|p| p.cwd.clone()).unwrap_or_default(),
             context: place.map(|p| p.context.clone()).unwrap_or_default(),
         });
@@ -179,14 +179,14 @@ pub(super) fn agent_list(ui: &UiState) -> String {
             }
         }
         if ui.mounts.iter().any(|name| name == &row.name) && copilot::voice_ready(&row.name) {
-            row.state = crate::backends::READY.into();
+            row.state = crate::agent::backends::READY.into();
         }
     }
-    crate::backends::summary(&rows, &ui.name)
+    crate::agent::backends::summary(&rows, &ui.name)
 }
 
 pub(super) fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
-    let cmd = match crate::backends::parse_agent(arg) {
+    let cmd = match crate::agent::backends::parse_agent(arg) {
         Ok(cmd) => cmd,
         Err(e) => {
             ui.toast = e;
@@ -194,10 +194,10 @@ pub(super) fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientM
         }
     };
     match cmd {
-        crate::backends::AgentCmd::List => {
+        crate::agent::backends::AgentCmd::List => {
             ui.toast = agent_list(ui);
         }
-        crate::backends::AgentCmd::Unmount { name } => {
+        crate::agent::backends::AgentCmd::Unmount { name } => {
             let Some(tx) = net_tx else {
                 ui.toast = "没连上，卸不下".into();
                 return;
@@ -216,9 +216,9 @@ pub(super) fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientM
             });
             ui.toast = format!("卸下 {name}");
         }
-        crate::backends::AgentCmd::Mount { name, cwd, context } => {
+        crate::agent::backends::AgentCmd::Mount { name, cwd, context } => {
             let (cwd, context) =
-                match crate::backends::check_paths(cwd.as_deref(), context.as_deref()) {
+                match crate::agent::backends::check_paths(cwd.as_deref(), context.as_deref()) {
                     Ok(pair) => pair,
                     Err(e) => {
                         ui.toast = e;
@@ -270,12 +270,12 @@ pub(super) fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientM
 }
 
 pub(super) fn mount_toast(name: &str, place: &Place, fresh: bool) -> String {
-    let mount = crate::backends::Mount {
+    let mount = crate::agent::backends::Mount {
         owner: String::new(),
         cwd: place.cwd.clone(),
         context: place.context.clone(),
     };
-    let note = crate::backends::mounted_note("", name, &mount, fresh);
+    let note = crate::agent::backends::mounted_note("", name, &mount, fresh);
     let text = note.trim();
     if fresh {
         text.trim_start().to_string()
@@ -305,7 +305,7 @@ pub(super) fn presence_hint(ui: &UiState, name: &str) -> String {
     }
     let body = seats
         .iter()
-        .map(|d| crate::device::presence_label(d.kind, &d.device))
+        .map(|d| crate::client::device::presence_label(d.kind, &d.device))
         .collect::<Vec<_>>()
         .join("、");
     if mine {
@@ -318,7 +318,7 @@ pub(super) fn presence_hint(ui: &UiState, name: &str) -> String {
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
-    use crate::tui::tests::*;
+    use crate::client::tui::tests::*;
 
     #[test]
     fn name_roundtrip_and_sanitize() {

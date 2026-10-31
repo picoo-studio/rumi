@@ -106,8 +106,8 @@ pub(crate) fn resume_task(job: &crate::jobs::JobRecord, update: &str) -> String 
          仍缺条件或新消息与任务无关则保持 blocked，不盲目重跑，不把新消息的答复当作原任务验收。\
          用户明确停止或改方向时遵从当前消息。原验收标准不能被摘要或本次答复替代。",
         job.id,
-        crate::prompt::clip_head(&job.task, 6_000),
-        crate::prompt::clip_head(&job.result, 1_200),
+        crate::agent::prompt::clip_head(&job.task, 6_000),
+        crate::agent::prompt::clip_head(&job.result, 1_200),
         job.from,
         update,
     )
@@ -165,7 +165,10 @@ pub(crate) fn continuation_task(
     );
     if !checkpoint.acceptance.trim().is_empty() {
         text.push_str("\n本轮验收点：\n");
-        text.push_str(&crate::prompt::clip_head(checkpoint.acceptance.trim(), 240));
+        text.push_str(&crate::agent::prompt::clip_head(
+            checkpoint.acceptance.trim(),
+            240,
+        ));
         text.push('\n');
     }
     for (label, items) in [
@@ -177,13 +180,13 @@ pub(crate) fn continuation_task(
             text.push_str(&format!("\n{label}：\n"));
             for item in items.iter().take(6) {
                 text.push_str("- ");
-                text.push_str(&crate::prompt::clip_head(item.trim(), 240));
+                text.push_str(&crate::agent::prompt::clip_head(item.trim(), 240));
                 text.push('\n');
             }
         }
     }
     if checkpoint == &Checkpoint::default() {
-        let prev = crate::prompt::clip_head(&public_text(previous), 1_200);
+        let prev = crate::agent::prompt::clip_head(&public_text(previous), 1_200);
         text.push_str(&format!("\n上一轮结果：\n{prev}"));
     }
     text

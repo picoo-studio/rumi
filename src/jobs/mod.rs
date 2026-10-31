@@ -18,7 +18,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::archive::{self, JobLine};
+use crate::agent::archive::{self, JobLine};
 use crate::protocol::{Hist, Phase};
 
 /// 按 id 或最近若干条查 Job。`id` 有值时只做精确匹配，忽略 `limit`。
@@ -164,9 +164,9 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
                 peer,
                 from: origin.from.clone(),
                 runner: row.runner.clone(),
-                title: crate::prompt::clip_head(&origin.task, 600),
+                title: crate::agent::prompt::clip_head(&origin.task, 600),
                 status: row.phase.clone(),
-                result: crate::prompt::clip_ends(&row.result, 2000),
+                result: crate::agent::prompt::clip_ends(&row.result, 2000),
                 updated_ms: row.updated_ms,
                 todos: Vec::new(),
             },
@@ -226,9 +226,9 @@ pub(crate) fn room_tasks(
             Some(serde_json::json!({
                 "id": row.id, "root": origin.id, "from": origin.from,
                 "runner": row.runner, "status": row.phase, "detail": detail,
-                "goal": if detail { origin.task.clone() } else { crate::prompt::clip_ends(&origin.task, 160) },
-                "task": if detail { row.task.clone() } else { crate::prompt::clip_ends(&row.task, 160) },
-                "result": if detail { row.result.clone() } else { crate::prompt::clip_ends(&row.result, 240) },
+                "goal": if detail { origin.task.clone() } else { crate::agent::prompt::clip_ends(&origin.task, 160) },
+                "task": if detail { row.task.clone() } else { crate::agent::prompt::clip_ends(&row.task, 160) },
+                "result": if detail { row.result.clone() } else { crate::agent::prompt::clip_ends(&row.result, 240) },
             }))
         })
         .collect()
@@ -270,7 +270,7 @@ pub(crate) fn pending_tasks(data: &Path, asker: Option<&str>) -> Vec<JobRecord> 
                     root.id,
                     root.task,
                     row.id,
-                    crate::prompt::clip_head(&row.task, 1_200),
+                    crate::agent::prompt::clip_head(&row.task, 1_200),
                 );
             }
             Some(pending)
@@ -410,10 +410,12 @@ fn fold(id: &str, evs: &[Ev]) -> JobRecord {
         if answer.contains(&result) {
             result = answer;
         } else {
-            let reason =
-                crate::prompt::clip_head(&format!("卡点：{result}\n\n"), archive::JOB_TEXT_CHARS);
+            let reason = crate::agent::prompt::clip_head(
+                &format!("卡点：{result}\n\n"),
+                archive::JOB_TEXT_CHARS,
+            );
             let budget = archive::JOB_TEXT_CHARS.saturating_sub(reason.chars().count());
-            result = reason + &crate::prompt::clip_ends(&answer, budget);
+            result = reason + &crate::agent::prompt::clip_ends(&answer, budget);
         }
     }
     let snippet = snippet_of(&task, &result);

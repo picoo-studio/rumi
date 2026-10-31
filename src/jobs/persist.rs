@@ -1,6 +1,6 @@
 //! Job snapshot persistence adapter; keeps archive failure behavior unchanged.
 
-use crate::archive;
+use crate::agent::archive;
 use std::path::Path;
 
 /// hub 写入一条快照。盘失败就当没写，不影响派发。

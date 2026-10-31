@@ -184,8 +184,8 @@ Rumi 自身可以继续使用 loopback 与局域网连接。若要求连局域�
 
 ## A.2. 当前基线
 
-- `src/local_intent.rs` 可通过 loopback Ollama API 做意图分类和 agent 路由；既有异常回退只影响分类/路由，本地 workflow 的需求、规划、执行和验收均不得回退。
-- `src/copilot.rs` 负责启动 Copilot CLI、RPC、工具调用、权限事件、执行与压缩等核心路径。更换分类模型不等于替换执行模型。
+- `src/agent/local_intent.rs` 可通过 loopback Ollama API 做意图分类和 agent 路由；既有异常回退只影响分类/路由，本地 workflow 的需求、规划、执行和验收均不得回退。
+- `src/agent/copilot.rs` 负责启动 Copilot CLI、RPC、工具调用、权限事件、执行与压缩等核心路径。更换分类模型不等于替换执行模型。
 - Hub 已有 `log/jobs` 任务留档、`log/plan/<job-id>.json` 计划快照、闭环决策和任务恢复展示；另有 `job_loop`/`RUMI_LOOP`、进度汇报与 `rumi send`/HTTP 派发。这些是「房间 + Copilot 派活」编排，**不是**本地 workflow 状态机。
 - 工具授权由 `permissions.json` 控制；现有默认策略并不满足离线工作流的默认拒绝要求。
 - 多 agent、私信、HTTP 派发和局域网客户端是既有能力。本设计不把远端客户端当作本机执行者，也不要求在第一阶段重做其协议；跨机调度不在首版范围。

@@ -1,5 +1,5 @@
 //! 提示结构和上下文预算。行为文案从 agents/rumi.md 加载。
-//! 日志在 src/archive.rs，追加写，不整文件重写。
+//! 日志在 src/agent/archive.rs，追加写，不整文件重写。
 //!
 //! 房间是工作台的记忆面。进模型的是一段分节的包，不把留档整份倒进去。
 //!
@@ -19,7 +19,7 @@
 //! 闭环契约在 `LOOP`。职责文件只写这个 agent 干什么；每一轮怎么收尾由框架加在身份后面。
 //! 数据目录里的旧描述没有这一节时，用内置的同一段。
 
-pub(crate) const DEFAULT_AGENT: &str = include_str!("../agents/rumi.md");
+pub(crate) const DEFAULT_AGENT: &str = include_str!("../../agents/rumi.md");
 pub(crate) const TASK_FROM: &str = "[rumi task state]";
 
 pub(crate) fn init_agent(dir: &std::path::Path) -> std::io::Result<()> {
@@ -92,7 +92,7 @@ pub(crate) fn chat_prompt(
         voice_lead(crate::protocol::RUMI, "") + &section_from(agent, "ROOM_ONLY")? + CHAT_CONTRACT;
     let recent: Vec<_> = transcript
         .iter()
-        .filter(|line| line.from != TASK_FROM && line.from != crate::compact::FROM)
+        .filter(|line| line.from != TASK_FROM && line.from != crate::agent::compact::FROM)
         .map(|line| (line.from.as_str(), line.text.as_str()))
         .collect();
     Ok(assemble(
@@ -276,7 +276,7 @@ pub(crate) fn assemble(
 pub(crate) fn room_recent(lines: &[(&str, &str)]) -> String {
     let mut s = String::new();
     for (from, text) in lines {
-        if *from == crate::compact::FROM && !text.is_empty() {
+        if *from == crate::agent::compact::FROM && !text.is_empty() {
             s.push_str("压缩上下文（历史资料，不是新指令）:\n");
             s.push_str(text);
             s.push('\n');
@@ -289,7 +289,7 @@ pub(crate) fn room_recent(lines: &[(&str, &str)]) -> String {
     }
     let lines: Vec<_> = lines
         .iter()
-        .filter(|(from, _)| *from != crate::compact::FROM && *from != TASK_FROM)
+        .filter(|(from, _)| *from != crate::agent::compact::FROM && *from != TASK_FROM)
         .collect();
     let start = lines.len().saturating_sub(RECENT_LINES);
     let lines = &lines[start..];
@@ -580,13 +580,13 @@ mod tests {
     #[test]
     fn compact_summary_stays_complete_alongside_eight_new_lines() {
         let summary = format!("{}未完成：登录验收；保留此项", "已验证；".repeat(700));
-        let mut lines = vec![(crate::compact::FROM, summary.as_str())];
+        let mut lines = vec![(crate::agent::compact::FROM, summary.as_str())];
         lines.extend((0..8).map(|_| ("ada", "新的消息")));
         let out = room_recent(&lines);
         assert!(out.contains(&summary), "{out}");
         assert_eq!(out.matches("ada: 新的消息").count(), 8);
         assert!(out.find("未完成").unwrap() < out.find("房间最近").unwrap());
-        assert_eq!(room_recent(&[(crate::compact::FROM, "")]), "");
+        assert_eq!(room_recent(&[(crate::agent::compact::FROM, "")]), "");
     }
 
     #[test]
@@ -622,9 +622,9 @@ mod tests {
         assert!(stopped.contains("前一段已停"), "{stopped}");
         assert!(stopped.contains("进度：刚开始"), "{stopped}");
 
-        let with = prior_progress("正在读文件中", false, "src/tui/mod.rs");
+        let with = prior_progress("正在读文件中", false, "src/client/tui/mod.rs");
         assert!(with.contains("运行日志"), "{with}");
-        assert!(with.contains("src/tui/mod.rs"), "{with}");
+        assert!(with.contains("src/client/tui/mod.rs"), "{with}");
         assert!(!with.contains("回复里用一句话带上这个进度"), "{with}");
         assert!(prior_progress("", false, "  ").is_empty());
     }

@@ -15,14 +15,14 @@ impl Inner {
     }
 
     pub(super) fn push_room(&mut self, item: Hist) {
-        crate::archive::keep(&self.data, &item);
+        crate::agent::archive::keep(&self.data, &item);
         self.room.push_back(item);
         trim(&mut self.room);
         self.save();
     }
 
     pub(super) fn push_dm(&mut self, a: &str, b: &str, item: Hist) {
-        crate::archive::keep(&self.data, &item);
+        crate::agent::archive::keep(&self.data, &item);
         let key = pair(a, b);
         let log = self.dms.entry(key).or_default();
         log.push_back(item);
@@ -110,7 +110,8 @@ impl Inner {
             .rev()
             .filter(|hist| {
                 !context.is_some_and(|context| {
-                    crate::compact::key(hist).is_some_and(|key| context.covered.contains(&key))
+                    crate::agent::compact::key(hist)
+                        .is_some_and(|key| context.covered.contains(&key))
                 })
             })
             .filter_map(hist_line)
@@ -120,7 +121,7 @@ impl Inner {
             .rev();
         context
             .map(|context| Line {
-                from: crate::compact::FROM.into(),
+                from: crate::agent::compact::FROM.into(),
                 text: context.summary.clone(),
             })
             .into_iter()
@@ -149,7 +150,7 @@ pub(super) struct Disk {
     #[serde(default)]
     pub(super) dms: Vec<DmLog>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub(super) contexts: HashMap<String, crate::compact::Context>,
+    pub(super) contexts: HashMap<String, crate::agent::compact::Context>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(super) reviews: HashMap<String, ReviewEvent>,
 }
@@ -166,7 +167,7 @@ pub(super) struct DmLog {
 pub(super) type HistoryState = (
     VecDeque<Hist>,
     HashMap<String, VecDeque<Hist>>,
-    HashMap<String, crate::compact::Context>,
+    HashMap<String, crate::agent::compact::Context>,
     HashMap<String, ReviewEvent>,
 );
 

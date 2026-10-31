@@ -388,7 +388,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             "{} {} {}",
             if selected { "›" } else { " " },
             label(&task.status),
-            crate::copilot::one_line(&task.title)
+            crate::agent::copilot::one_line(&task.title)
         );
         row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
         lines.push(Line::from(Span::styled(
@@ -1135,8 +1135,8 @@ mod tests {
 
 #[cfg(test)]
 mod boundary_tests {
-    use crate::tui::tests::*;
-    use crate::tui::*;
+    use crate::client::tui::tests::*;
+    use crate::client::tui::*;
     use ratatui::backend::TestBackend;
 
     #[test]

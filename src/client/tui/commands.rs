@@ -211,7 +211,7 @@ pub(super) fn send_ask(net_tx: Option<&mpsc::Sender<ClientMsg>>, text: &str, run
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
-    use crate::tui::tests::*;
+    use crate::client::tui::tests::*;
 
     #[test]
     fn reload_completes_and_requests_hub_restart_without_sending_chat() {

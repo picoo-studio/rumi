@@ -46,17 +46,17 @@ impl Inner {
             self.send_to(
                 who,
                 &ServerMsg::Err {
-                    message: crate::backends::AGENT_USAGE.into(),
+                    message: crate::agent::backends::AGENT_USAGE.into(),
                 },
             );
             return who.to_string();
         }
         if let Some(mut mount) = self.mounts.get(name).cloned() {
             if mount.owner == who {
-                if !crate::backends::merge_place(&mut mount, cwd, context) {
+                if !crate::agent::backends::merge_place(&mut mount, cwd, context) {
                     return who.to_string();
                 }
-                let note = crate::backends::mounted_note(who, name, &mount, false);
+                let note = crate::agent::backends::mounted_note(who, name, &mount, false);
                 self.mounts.insert(name.to_string(), mount);
                 save_mounts(&self.data, &self.mounts);
                 self.note(&note);
@@ -88,12 +88,12 @@ impl Inner {
             );
             return who.to_string();
         }
-        let mount = crate::backends::Mount {
+        let mount = crate::agent::backends::Mount {
             owner: who.to_string(),
             cwd: cwd.unwrap_or_default(),
             context: context.unwrap_or_default(),
         };
-        let note = crate::backends::mounted_note(who, name, &mount, true);
+        let note = crate::agent::backends::mounted_note(who, name, &mount, true);
         self.mounts.insert(name.to_string(), mount);
         save_mounts(&self.data, &self.mounts);
         self.note(&note);
@@ -102,14 +102,16 @@ impl Inner {
     }
 
     pub(super) fn counts(&self, name: &str) -> bool {
-        self.mounts.contains_key(name) && crate::backends::duty(&self.data, name).is_some()
+        self.mounts.contains_key(name) && crate::agent::backends::duty(&self.data, name).is_some()
     }
 
     pub(super) fn owned_by(&self, who: &str) -> Vec<String> {
         let mut names: Vec<_> = self
             .mounts
             .iter()
-            .filter(|(n, m)| m.owner == who && crate::backends::duty(&self.data, n).is_some())
+            .filter(|(n, m)| {
+                m.owner == who && crate::agent::backends::duty(&self.data, n).is_some()
+            })
             .map(|(n, _)| n.clone())
             .collect();
         names.sort();
@@ -191,12 +193,12 @@ impl Inner {
     }
 }
 
-pub(super) fn load_mounts(dir: &Path) -> HashMap<String, crate::backends::Mount> {
-    crate::backends::load(dir)
+pub(super) fn load_mounts(dir: &Path) -> HashMap<String, crate::agent::backends::Mount> {
+    crate::agent::backends::load(dir)
 }
 
-pub(super) fn save_mounts(dir: &Path, mounts: &HashMap<String, crate::backends::Mount>) {
-    crate::backends::save(dir, mounts);
+pub(super) fn save_mounts(dir: &Path, mounts: &HashMap<String, crate::agent::backends::Mount>) {
+    crate::agent::backends::save(dir, mounts);
 }
 
 pub(super) fn load_editors(dir: &Path) -> HashSet<String> {

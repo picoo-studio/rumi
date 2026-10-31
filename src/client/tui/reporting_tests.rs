@@ -148,7 +148,7 @@ process.stdin.on("data", chunk => {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(crate::job_loop::public_text(&reply), "chat-done");
+    assert_eq!(crate::agent::job_loop::public_text(&reply), "chat-done");
     assert!(!work.is_finished(), "chat must not end the working task");
     std::fs::write(fixture.dir.join("release"), "").unwrap();
     assert_eq!(
@@ -353,7 +353,7 @@ process.stdin.on("end", () => process.exit(0));
                 "核对本地输入".into(),
             ];
             dispatch = Some(tokio::spawn(async move {
-                assert_eq!(crate::send::entry(&args).await, 0);
+                assert_eq!(crate::client::send::entry(&args).await, 0);
             }));
         }
         "http" => {
@@ -361,7 +361,7 @@ process.stdin.on("end", () => process.exit(0));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             drop(listener);
-            fixture.http = Some(tokio::spawn(crate::http::serve(
+            fixture.http = Some(tokio::spawn(crate::client::http::serve(
                 addr,
                 String::new(),
                 hub.addr,

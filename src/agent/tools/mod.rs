@@ -4,7 +4,7 @@
 //! （或旧协议 `tool.call`）时在这里执行，再由 copilot 模块回
 //! `session.tools.handlePendingToolCall`。
 //!
-//! 每次调用先问 [`crate::perm::PermissionPolicy`]（数据目录的 `permissions.json`）。
+//! 每次调用先问 [`crate::agent::perm::PermissionPolicy`]（数据目录的 `permissions.json`）。
 //! 没有这份文件时与批准路径一样全部放行。名单里没有的工具不进 `session.create`，也不执行。
 //! GitHub、Teambition、DingTalk 以后在 [`builtin`] 里再 `register` 一个工具。
 
@@ -14,7 +14,7 @@ pub(crate) mod workflow;
 
 use serde_json::{json, Value};
 
-use crate::perm::PermissionPolicy;
+use crate::agent::perm::PermissionPolicy;
 
 /// 一个本地工具。`name` 用 `rumi_` 前缀，避免和 Copilot 内置工具撞名。
 /// CLI 只接受 `^[a-zA-Z0-9_-]+$`；点号会让整次 `session.create` 失败。
@@ -75,8 +75,8 @@ pub fn builtin() -> Registry {
     reg
 }
 
-fn current_policy() -> crate::perm::Policy {
-    crate::perm::load(crate::data_dir())
+fn current_policy() -> crate::agent::perm::Policy {
+    crate::agent::perm::load(crate::data_dir())
 }
 
 /// `session.create` 用的 `tools` 数组。空数组表示策略一个都没放行。
@@ -193,7 +193,7 @@ pub fn tool_call_result(params: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::perm::default_policy;
+    use crate::agent::perm::default_policy;
 
     struct Deny;
 
@@ -295,20 +295,15 @@ mod tests {
 
     #[test]
     fn allowlist_omits_echo_until_it_is_named() {
-        let shell_only = crate::perm::Policy::AllowList {
+        let shell_only = crate::agent::perm::Policy::AllowList {
             patterns: vec!["shell".into()],
         };
         assert!(advertised_for(&shell_only).as_array().unwrap().is_empty());
-        let reply = invoke(
-            &builtin(),
-            &shell_only,
-            "rumi_echo",
-            &json!({"text": "x"}),
-        );
+        let reply = invoke(&builtin(), &shell_only, "rumi_echo", &json!({"text": "x"}));
         assert_eq!(reply.result_type, "failure");
         assert!(reply.text.contains("未获授权"));
 
-        let named = crate::perm::Policy::AllowList {
+        let named = crate::agent::perm::Policy::AllowList {
             patterns: vec!["rumi_*".into()],
         };
         assert_eq!(advertised_for(&named)[0]["name"], "rumi_echo");
@@ -318,10 +313,8 @@ mod tests {
 
     #[test]
     fn empty_or_broken_policy_advertises_nothing() {
-        let empty = crate::perm::Policy::AllowList {
-            patterns: vec![],
-        };
-        let broken = crate::perm::Policy::Broken {
+        let empty = crate::agent::perm::Policy::AllowList { patterns: vec![] };
+        let broken = crate::agent::perm::Policy::Broken {
             message: "不是合法的 JSON".into(),
         };
         assert!(advertised_for(&empty).as_array().unwrap().is_empty());

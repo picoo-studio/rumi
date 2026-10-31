@@ -4,7 +4,7 @@
 //! 上一轮：读 log/index 尾巴，再打开那一个文件。不扫目录。
 //!
 //! 注入提示的只有 [`prompt_note`]：自动是上一轮一行摘要；用户点了日志才附摘录。
-//! 分节和截断在 src/prompt.rs。整份 log/chat 不进提示。
+//! 分节和截断在 src/agent/prompt.rs。整份 log/chat 不进提示。
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -145,15 +145,15 @@ pub fn prompt_note(dir: Option<&Path>, ask: &str, skip: &str) -> String {
         .filter_map(|l| parse_hit(&l))
         .find(|h| h.id != skip);
     let Some(prev) = prev else {
-        return crate::prompt::prior_section(None, asked, None);
+        return crate::agent::prompt::prior_section(None, asked, None);
     };
     let summary = format!("{}：{}（{}）", prev.asker, prev.line, prev.id);
     if !asked {
-        return crate::prompt::prior_section(Some(&summary), false, None);
+        return crate::agent::prompt::prior_section(Some(&summary), false, None);
     }
     let body = read_turn(dir, prev.ts, &prev.id)
-        .map(|raw| crate::prompt::clip_ends(&raw, crate::prompt::PRIOR_BODY_CHARS));
-    crate::prompt::prior_section(Some(&summary), true, body.as_deref())
+        .map(|raw| crate::agent::prompt::clip_ends(&raw, crate::agent::prompt::PRIOR_BODY_CHARS));
+    crate::agent::prompt::prior_section(Some(&summary), true, body.as_deref())
 }
 
 pub(crate) fn wants(ask: &str) -> bool {
@@ -797,7 +797,7 @@ mod tests {
         let after = &asked[at + mark.len()..];
         let excerpt = after;
         assert!(
-            excerpt.chars().count() <= crate::prompt::PRIOR_BODY_CHARS + 1,
+            excerpt.chars().count() <= crate::agent::prompt::PRIOR_BODY_CHARS + 1,
             "{}",
             excerpt.chars().count()
         );

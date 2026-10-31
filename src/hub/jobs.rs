@@ -321,7 +321,7 @@ impl Inner {
                 origin.task,
             ));
         }
-        crate::job_loop::resume_task(&pending, &text)
+        crate::agent::job_loop::resume_task(&pending, &text)
     }
 
     pub(super) fn link_task(&self, job: &mut Job, id: &str) -> Result<(), String> {
@@ -590,7 +590,7 @@ impl Inner {
                 watch: flags.watch,
                 relay_path: flags.relay_path,
                 loop_on: flags.loop_on,
-                loop_max: crate::job_loop::clamp_max(flags.loop_max),
+                loop_max: crate::agent::job_loop::clamp_max(flags.loop_max),
                 parent: flags.parent,
                 iter: flags.iter.max(1),
                 task: flags.task,
@@ -722,8 +722,8 @@ impl Inner {
                     let duty = if backend.name == RUMI {
                         None
                     } else {
-                        crate::backends::duty(&self.data, &backend.name)
-                            .map(|body| crate::prompt::clip_head(&body, 600))
+                        crate::agent::backends::duty(&self.data, &backend.name)
+                            .map(|body| crate::agent::prompt::clip_head(&body, 600))
                     };
                     serde_json::json!({"name": backend.name, "state": backend.state, "duty": duty})
                 })
@@ -731,7 +731,7 @@ impl Inner {
             let mut tasks = crate::jobs::room_tasks(&rows, owner, Some(&job.parent));
             tasks.retain(|task| task["id"] != id);
             transcript.push(Line {
-                from: crate::prompt::TASK_FROM.into(),
+                from: crate::agent::prompt::TASK_FROM.into(),
                 text: serde_json::json!({
                     "request_id": id, "from": owner,
                     "related_task": job.parent, "goal": job.goal,
@@ -752,11 +752,11 @@ impl Inner {
             String::new()
         };
         let duty = if rumi {
-            crate::backends::duty(&self.data, RUMI).unwrap_or_default()
+            crate::agent::backends::duty(&self.data, RUMI).unwrap_or_default()
         } else if voice.is_empty() {
             String::new()
         } else {
-            crate::backends::duty(&self.data, &voice).unwrap_or_default()
+            crate::agent::backends::duty(&self.data, &voice).unwrap_or_default()
         };
         if !prior.is_empty() {
             self.note(&format!("{asker}，前一段走到：{prior}。"));
@@ -769,7 +769,7 @@ impl Inner {
             runner: shown_runner(job),
             to: to.clone(),
             phase: Phase::Thinking,
-            text: format!("当前：准备处理 {}", crate::copilot::one_line(&text)),
+            text: format!("当前：准备处理 {}", crate::agent::copilot::one_line(&text)),
             ts: now_ms(),
         };
         let watch = job.watch.clone();
@@ -898,11 +898,11 @@ impl Inner {
 
     pub(super) fn settle(&mut self, mut job: Job, phase: Phase, full: String) {
         if job.chat {
-            self.emit_terminal(&job, phase, crate::job_loop::public_text(&full));
+            self.emit_terminal(&job, phase, crate::agent::job_loop::public_text(&full));
             self.promote(&job.runner);
             return;
         }
-        if phase == Phase::Error && full.starts_with(crate::copilot::STARTUP_FAILED) {
+        if phase == Phase::Error && full.starts_with(crate::agent::copilot::STARTUP_FAILED) {
             self.emit_terminal(&job, phase, full.clone());
             self.queue_review(&job, phase, &full);
             self.ack_review(&job);
@@ -910,18 +910,18 @@ impl Inner {
             return;
         }
         let mut relation_error = None;
-        if let Ok(id) = crate::job_loop::task_id(&full) {
+        if let Ok(id) = crate::agent::job_loop::task_id(&full) {
             if !id.is_empty() && id != job.parent {
                 if let Err(error) = self.link_task(&mut job, &id) {
                     relation_error = Some(error);
                 }
             }
         }
-        let marked = crate::job_loop::has_marker(&full);
+        let marked = crate::agent::job_loop::has_marker(&full);
         let verdict = relation_error
-            .map(|reason| crate::job_loop::Verdict::Blocked { reason })
+            .map(|reason| crate::agent::job_loop::Verdict::Blocked { reason })
             .unwrap_or_else(|| {
-                crate::job_loop::review(&crate::job_loop::Input {
+                crate::agent::job_loop::review(&crate::agent::job_loop::Input {
                     failed: phase == Phase::Error,
                     text: &full,
                     loop_on: job.loop_on,
@@ -930,15 +930,15 @@ impl Inner {
                 })
             });
         let runner = job.runner.clone();
-        job.task |= crate::job_loop::is_task(&full)
+        job.task |= crate::agent::job_loop::is_task(&full)
             || matches!(
                 verdict,
-                crate::job_loop::Verdict::Continue { .. }
-                    | crate::job_loop::Verdict::Handoff { .. }
-                    | crate::job_loop::Verdict::Blocked { .. }
+                crate::agent::job_loop::Verdict::Continue { .. }
+                    | crate::agent::job_loop::Verdict::Handoff { .. }
+                    | crate::agent::job_loop::Verdict::Blocked { .. }
             );
         match verdict {
-            crate::job_loop::Verdict::Pass => {
+            crate::agent::job_loop::Verdict::Pass => {
                 let shown = terminal_line(&job, &full, "已完成");
                 self.emit_terminal(&job, phase, shown);
                 let relayed = phase == Phase::Done
@@ -949,7 +949,7 @@ impl Inner {
                 }
                 self.ack_review(&job);
             }
-            crate::job_loop::Verdict::Accept => {
+            crate::agent::job_loop::Verdict::Accept => {
                 let shown = terminal_line(&job, &full, "已验收");
                 self.emit_terminal(&job, phase, shown.clone());
                 if job.loop_on || job.task {
@@ -965,18 +965,18 @@ impl Inner {
                 }
                 self.ack_review(&job);
             }
-            crate::job_loop::Verdict::Continue { task, checkpoint } => {
+            crate::agent::job_loop::Verdict::Continue { task, checkpoint } => {
                 let shown = room_line(&full, &task);
                 self.emit_terminal(&job, phase, shown);
                 self.spawn_continue(&job, &task, &full, &checkpoint);
             }
-            crate::job_loop::Verdict::Handoff { to, task } => {
+            crate::agent::job_loop::Verdict::Handoff { to, task } => {
                 let shown = room_line(&full, &task);
                 self.emit_terminal(&job, phase, shown);
                 self.handoff(&job, &to, &task, &full);
                 self.ack_review(&job);
             }
-            crate::job_loop::Verdict::Blocked { reason } => {
+            crate::agent::job_loop::Verdict::Blocked { reason } => {
                 let shown = room_line(&full, &reason);
                 self.emit_terminal(&job, phase, shown);
                 self.mark_blocked(&job, &reason);
@@ -992,7 +992,7 @@ impl Inner {
         job: &Job,
         task: &str,
         full: &str,
-        checkpoint: &crate::job_loop::Checkpoint,
+        checkpoint: &crate::agent::job_loop::Checkpoint,
     ) {
         if self.runner_host(&job.runner).is_none() {
             self.mark_blocked(job, "执行者不在，没法继续");
@@ -1001,7 +1001,7 @@ impl Inner {
             return;
         }
         self.archive(job, "continue", "");
-        let next = crate::job_loop::continuation_task(
+        let next = crate::agent::job_loop::continuation_task(
             &job.goal,
             task,
             full,
@@ -1049,7 +1049,7 @@ impl Inner {
             return;
         }
         if self.runner_host(&target).is_none() {
-            let why = crate::backends::offline_reason(&target, self.counts(&target));
+            let why = crate::agent::backends::offline_reason(&target, self.counts(&target));
             self.mark_blocked(job, &why);
             self.queue_review(job, Phase::Blocked, &why);
             return;
@@ -1138,7 +1138,7 @@ impl Inner {
         if self.runner_host(&target).is_none() {
             self.note(&format!(
                 "{sender} → {target} 未派发：{}",
-                crate::backends::offline_reason(&target, self.counts(&target))
+                crate::agent::backends::offline_reason(&target, self.counts(&target))
             ));
             return false;
         }

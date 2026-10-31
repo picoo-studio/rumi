@@ -377,7 +377,7 @@ pub(super) fn is_name_cmd(word: &str) -> bool {
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
-    use crate::tui::tests::*;
+    use crate::client::tui::tests::*;
 
     #[test]
     fn tab_prefers_completion_and_backtab_selects_previous() {

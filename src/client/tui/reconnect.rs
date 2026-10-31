@@ -97,7 +97,7 @@ pub(super) async fn dial(
             agent: true,
             editor,
             silent: false,
-            device: crate::device::stable_device(data),
+            device: crate::client::device::stable_device(data),
             client_kind: ClientKind::Desktop,
         },
     )

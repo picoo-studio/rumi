@@ -28,7 +28,7 @@ T1 可行性验证 ─────┘               ├─ T4 批准元数据 �
 
 ### Hub 并行文件边界（2026-10-31）
 
-`src/hub.rs` 已按职责迁入 `src/hub/`；`mod.rs` 仅保留 `Inner`/`Hub` 状态与入口编排，跨文件实现通过 `pub(super)` 协作。保持 Hub 既有运行行为，不在本波做根目录 hub/agent/client 分类。
+`src/hub.rs` 已按职责迁入 `src/hub/`；`mod.rs` 仅保留 `Inner`/`Hub` 状态与入口编排，跨文件实现通过 `pub(super)` 协作。保持 Hub 既有运行行为，此前只拆 Hub；根目录归类现已获批，见下表。
 
 | 独占路径 | 职责 |
 |---|---|
@@ -47,11 +47,50 @@ T1 可行性验证 ─────┘               ├─ T4 批准元数据 �
 
 并行时各负责人只修改上表独占路径；跨职责契约不够先集中协调 `mod.rs`，避免多人争改入口。拆分期间仅作可见性调整和实现搬迁，不改变协议或业务规则。离线验收：`cargo check --workspace --offline`、`cargo test --workspace --offline --lib hub:: -- --test-threads=1`。
 
+### 根目录 hub/agent/client 边界（2026-10-31，已批准）
+
+用户已批准根目录职责归类；沿用已拆好的 `hub/`，仅搬迁实现和更新 Rust 路径，不改协议、业务行为或 Cargo 依赖。`copilot.rs` 本波只迁入 `agent/`，进一步拆文件另议。
+
+| 路径 / 独占所有权 | 职责与包含文件 |
+|---|---|
+| `src/hub/` | 已拆分的 Hub 房间/座位/分派/Job 生命周期；保留上述子文件所有权 |
+| `src/agent/` | 本机 worker/模型/工具：`archive.rs`、`backends.rs`、`compact.rs`、`copilot.rs`、`intent.rs`、`job_loop.rs`、`ledger.rs`、`local_intent.rs`、`local_model.rs`、`perm.rs`、`prompt.rs`、`tools/` |
+| `src/client/` | 连接/发送/桌面：`device.rs`、`http.rs`、`send.rs`、`theme.rs`、测试用 `core_client.rs`、原样迁入的 `tui/` |
+| `src/jobs/`、`src/workflow/`、`src/offline/` | 保持既有物理位置、职责和子文件所有权 |
+| `src/cli.rs`、`jobs_cli.rs`、`protocol.rs`、`wire.rs`、`lib.rs`、`main.rs` | 保持根目录；本波仅按需更新调用路径和 `lib.rs` 模块声明 |
+
+**接线规则：** `lib.rs` 声明 `mod agent; mod client;`，两个新 `mod.rs` 仅用 `pub(crate) mod` 声明实现，不设根模块兼容别名、不用 `#[path]`。跨目录使用真实路径（如 `crate::agent::copilot`、`crate::client::tui`）；目录内保留原子模块的 `pub(super)` 边界。HTTP 虽由 Hub 入口启动，本次明确归连接/发送目录 `client/`，不改变运行位置或网络策略。
+
+**并行规则：** 目录是职责分类，不是一位负责人独占全部实现；每个文件/工具子文件仍由单一负责人维护。共享入口 `lib.rs`、`agent/mod.rs`、`client/mod.rs`、`hub/mod.rs` 由接线协调者集中维护，功能任务不得堆实现或争改入口；契约变化先协调。旧 T3/T5/T6 及 TUI 表中的所有权跟随新路径，不扩大功能范围。
+
+```text
+src/
+├── agent/
+│   ├── mod.rs
+│   ├── archive/backends/compact/copilot/intent/job_loop/ledger.rs
+│   ├── local_intent/local_model/perm/prompt.rs
+│   └── tools/{mod,echo,plan,workflow}.rs
+├── client/
+│   ├── mod.rs
+│   ├── core_client/device/http/send/theme.rs
+│   └── tui/                 # 原子文件整体迁入，仍保持薄入口
+├── hub/                     # 已完成拆分，不回退
+├── jobs/
+├── workflow/
+├── offline/
+└── cli/jobs_cli/protocol/wire/lib/main.rs
+```
+
+**验收方法：** `cargo check --workspace --offline`；仓库内 `TMPDIR` 下定向 `cargo test --workspace --offline --lib agent::`、`client::`（含 `client::tui::`）、`hub::`，各带 `-- --test-threads=1`；变更 Rust 文件 rustfmt 检查和 `git diff --check`。真实模型/真实 Copilot live 测试仍 ignored，不运行安装、下载或公网调用。入口行数：`agent/mod.rs` **14**、`client/mod.rs` **9**、`lib.rs` **58**；Hub 入口仍为 **261**、TUI 入口仍为 **693**。源码逐文件比对确认只发生搬迁、引用/源码指针与 include 路径调整、rustfmt 格式化；`lib.rs` 只改模块接线。
+
+**本波验收结果：** 上述离线 check、64 个变更/迁入 Rust 文件的 rustfmt 检查及 `git diff --check` 通过。`agent::` 129 passed / 4 ignored（tools 15、perm 7）；`client::` 167 passed（含 TUI 119），workspace core-client 另 2 passed；`hub::` 63、`workflow::` 30、`offline::` 4、`jobs::` 13 passed。workflow 工具测试被两个筛选重复命中，去重 **407 passed / 4 ignored**。目录总行数含单测：agent 16 个 Rust 文件 / 10261 行、client 31 / 15671、hub 12 / 8965；只表示搬迁后的规模，不作为功能新增。测试临时数据仅在仓库 `target/`，未安装/下载、未公网调用、未改 Cargo 清单/锁文件、未提交/推送。
+
 ## 已决事项（正文约束）
 
 1. **UI：** 采用方案 **B**——在现有 tasks 页增加「Hub Jobs / Local workflows」子视图切换；列表与详情复用当前布局，数据源与生命周期分离。不采用 A（混合列表）或 C（新主页签）。
 2. **隔离降级：** macOS 无法证明公网阻断时，T1 以「可证项通过 + 不可证项记 blocked/降级」收口；T7 / 真隔离副作用执行保持 **blocked**，不得伪造成功。账本、UI、mock、模型适配路径可继续推进。
 3. **权限边界（本批准）：** 仓库内改动与离线 `cargo fmt/check/test` 可做；**不**授权安装/下载运行时或模型、公网调用、改全局网络、仓库外写入、提交/推送。`RUMI_DATA/workflows/` 属产品运行时另批。`prepare-local-model.sh` 未授权。
+4. **根目录归类：** 已批准 `hub/agent/client` 物理边界；本波仅搬迁与接线，`jobs/workflow/offline` 和根协议/CLI 文件位置保持，不追加产品功能或继续拆 Copilot。
 
 ## Tasks
 
@@ -72,14 +111,14 @@ T1 可行性验证 ─────┘               ├─ T4 批准元数据 �
 #### T1 验证记录（2026-10-31）
 
 - **本机策略检查：** macOS 27.2 有 `/usr/bin/sandbox-exec`。本机 mock 验证了 `(allow default)(deny network-outbound)` 会拒绝进程对 loopback mock 的连接；再显式允许 `localhost:<mock-port>` 后，同一进程可访问 loopback mock。可重复执行 `bash scripts/test-local-isolation.sh`；脚本只绑定 `127.0.0.1` 的临时端口，不写文件、不联系非 loopback 地址，也不改系统策略。该脚本是策略能力探针，不是 T7 执行器接线或生产隔离实现。
-- **模型协议：** `src/local_intent.rs` 现有 loopback 客户端强制 loopback IP/非零端口，禁用代理和重定向，并限制响应大小及超时。mock 测试覆盖结构化分类/路由、HTTP 错误、重定向、超限响应和超时；无需真实模型或运行时。已通过 `cargo test --workspace --offline --lib local_intent::tests -- --skip optional_config_limits_local_access_and_skips_unbounded_input`（3 passed、2 ignored）；为避免仓库外临时文件，跳过会创建临时目录的配置测试。`cargo check --workspace --offline` 通过。
+- **模型协议：** `src/agent/local_intent.rs` 现有 loopback 客户端强制 loopback IP/非零端口，禁用代理和重定向，并限制响应大小及超时。mock 测试覆盖结构化分类/路由、HTTP 错误、重定向、超限响应和超时；无需真实模型或运行时。已通过 `cargo test --workspace --offline --lib local_intent::tests -- --skip optional_config_limits_local_access_and_skips_unbounded_input`（3 passed、2 ignored）；为避免仓库外临时文件，跳过会创建临时目录的配置测试。`cargo check --workspace --offline` 通过。
 - **结论：可证项通过，公网出站不可证，T1 降级收口。** 本机验证只证明 macOS 进程策略能拒绝 outbound 并可精确放行一个 loopback mock；按本任务禁止公网探测的约束，不能声称公网出站已被阻断，也不能把本机策略检查当成真实公网封锁证明。
 - **对后续的影响：** T7 的执行隔离与依赖真模型的副作用执行保持 **blocked**，不得启用或报告“离线执行成功”。T2–T6、T8 中不依赖真实隔离的账本、UI、mock 与模型适配工作可继续；真实模型/运行时及用户数据路径仍需各自按权限准备和批准。
 
 ### T2 — 共享骨架、接口与文件所有权
 
 - **范围：** 建立可编译的最小 workflow 模块骨架、必要数据/API 契约和 mock harness；记录既有代码复用边界及 T3–T7 文件所有权。只为真正缺失的功能预留入口，不先造平行模型 client、Job 引擎、TUI 或工具系统。
-- **所有权：** 共享类型和入口声明，包括 `src/lib.rs`、`src/workflow/mod.rs`、`src/tui/mod.rs`。预留 `/workflow` 路由钩子（本波 TUI 拆分后位于 `src/tui/commands.rs`）及可编译的 `src/tui/workflow_ui.rs`；只负责路由/接口，不实现完整界面。T5 后续只实现 UI 文件，不改 `src/tui/mod.rs` 或命令路由。并行模块不改共享入口，也不新增 Cargo 依赖。
+- **所有权：** 共享类型和入口声明，包括 `src/lib.rs`、`src/workflow/mod.rs`、`src/client/tui/mod.rs`。预留 `/workflow` 路由钩子（本波 TUI 拆分后位于 `src/client/tui/commands.rs`）及可编译的 `src/client/tui/workflow_ui.rs`；只负责路由/接口，不实现完整界面。T5 后续只实现 UI 文件，不改 `src/client/tui/mod.rs` 或命令路由。并行模块不改共享入口，也不新增 Cargo 依赖。
 - **完成：** 空实现可编译；各并行模块能只依赖契约独立实现和测试；集成入口无须多个并行任务同时修改。
 - **依赖：** T0 基线已记录、T1 验证已完成（本机可证项通过，公网阻断降级收口）。
 
@@ -88,23 +127,23 @@ T1 可行性验证 ─────┘               ├─ T4 批准元数据 �
 以下占位/边界描述记录 **此前 T2 波次**；当前实现状态以「T3–T7 实施与验收记录」为准。
 
 - `src/workflow/mod.rs` 仅声明模块并 re-export：共享数据在 `types.rs`，进程内 `WorkflowApi`、`WorkflowStore`、`LocalModel`、`WorkflowToolExecutor`、`OfflinePreflight` 在 `ports.rs`，测试 fake 在 `testing.rs`。实现下沉到所有权文件，默认模型/工具失败关闭、隔离为 blocked；不经 Hub。
-- 既有能力复用：T3 延续 `src/local_intent.rs` 的 loopback HTTP、代理/重定向禁用、超时/响应限额；T6 复用 `src/tools::Registry` 与 `src/perm::PermissionPolicy`；T5 延续 `src/tui/tasks.rs` 布局/交互惯例，但 workflow 数据不复用 Hub Job。T7 受 T1 降级约束，真隔离与真模型副作用执行保持 blocked。
+- 既有能力复用：T3 延续 `src/agent/local_intent.rs` 的 loopback HTTP、代理/重定向禁用、超时/响应限额；T6 复用 `src/agent/tools::Registry` 与 `src/agent/perm::PermissionPolicy`；T5 延续 `src/client/tui/tasks.rs` 布局/交互惯例，但 workflow 数据不复用 Hub Job。T7 受 T1 降级约束，真隔离与真模型副作用执行保持 blocked。
 - 本波交付可独立验收的边界而非完整产品：`model.rs` 验证内存版本/G1/G2 审核与失效；`store.rs` 提供纯路径 API、版本化编解码与内存存储；`local_model.rs` 提供 loopback HTTP mock 可测传输（未接旧意图分类、未实现 tool-call/schema 完整校验）；`executor.rs` 默认拒绝；`engine.rs` 只通过 Store trait 读取并拒绝执行命令；`offline` 报资源观察及 blocked 隔离。各文件含本地测试，无 `todo!()` 假实现。不新增 Cargo 依赖。
 - `/workflow` 当前仅命中本地占位路由并提示尚未启用，不调用 Hub、不发送消息；TUI 具体子视图及操作留给 T5。
 
 | 路径（一个交付物） | 负责人 | 禁止改 |
 |---|---|---|
 | `src/workflow/types.rs`、`ports.rs`、`testing.rs` | 共享契约协调者 | 并行功能任务不得修改 |
-| `src/local_model.rs`（传输）；`src/local_intent.rs` 仅最小接线 | T3 | 共享入口及其他负责人文件 |
+| `src/agent/local_model.rs`（传输）；`src/agent/local_intent.rs` 仅最小接线 | T3 | 共享入口及其他负责人文件 |
 | `src/workflow/model.rs`（领域规则） | T4-领域 | 共享入口、store 及其他负责人文件 |
 | `src/workflow/store.rs`（路径/编解码/存储） | T4-存储 | 共享入口、model 及其他负责人文件 |
-| `src/tui/workflow_ui.rs`、`src/tui/tasks.rs`（UI=B） | T5 | 共享入口及其他负责人文件 |
-| `src/workflow/executor.rs`、`src/tools/**`（注册接线） | T6 | 共享入口及其他负责人文件 |
+| `src/client/tui/workflow_ui.rs`、`src/client/tui/tasks.rs`（UI=B） | T5 | 共享入口及其他负责人文件 |
+| `src/workflow/executor.rs`、`src/agent/tools/**`（注册接线） | T6 | 共享入口及其他负责人文件 |
 | `src/offline/**`（资源观察/隔离评估） | T7 | 共享入口及其他负责人文件 |
 | `src/workflow/engine.rs`（通过 ports 编排） | T8 | 共享入口及 T3–T7 实现文件 |
 | `src/jobs/plan.rs`、`persist.rs`（旧 Job 存储适配） | Job 维护者，按文件单人 | workflow 文件及无关 Job 查询逻辑 |
 
-**并行规则：** 一片可独立验收的交付物对应一位负责人；T4 两文件若并行则分两个负责人。共享入口 `src/lib.rs`、`src/workflow/mod.rs`、`src/tui/mod.rs` 一次声明后禁止 T3–T8 再改，契约不足先停下集中协调，不自行扩接口或 Cargo 清单/锁文件。依赖单向：UI → API trait；engine → Store/model/tool/preflight ports；实现不依赖 TUI、不经 Hub。T4-存储仅消费领域公开校验 API，不改领域文件；其余实现仅消费共享 types/ports，以 fake 独立测试，不依赖其他任务的具体实现。
+**并行规则：** 一片可独立验收的交付物对应一位负责人；T4 两文件若并行则分两个负责人。共享入口 `src/lib.rs`、`src/workflow/mod.rs`、`src/client/tui/mod.rs` 一次声明后禁止 T3–T8 再改，契约不足先停下集中协调，不自行扩接口或 Cargo 清单/锁文件。依赖单向：UI → API trait；engine → Store/model/tool/preflight ports；实现不依赖 TUI、不经 Hub。T4-存储仅消费领域公开校验 API，不改领域文件；其余实现仅消费共享 types/ports，以 fake 独立测试，不依赖其他任务的具体实现。
 
 T5 的 `route(ui, args)` 钩子保留（调用已迁至 `commands.rs`）；子视图类型/切换及本地 API 投影在 `workflow_ui.rs`，尚未接入布局，不改变旧 tasks 页面。Job 侧只迁移 `jobs.rs` 为 `jobs/mod.rs`，抽出 plan/persist 并 re-export 原 API，保留旧失败行为与查询/历史测试，不重写 Job 系统。
 
@@ -112,7 +151,7 @@ T5 的 `route(ui, args)` 钩子保留（调用已迁至 `commands.rs`）；子�
 
 `tui/mod.rs` 由 6409 行缩至 **693 行**，只保留入口声明、共享导入与 `run_client` 编排；状态在 `state.rs`，跨文件 API 用 `pub(super)`。原事件/渲染/任务测试按职责迁入各文件的 `boundary_tests`，`tests.rs` 只保留共享 fixtures；已有 frame/transcript/tasks/reporting 测试保留。单元测试约束主入口不得超过 1200 行。禁止继续向主入口堆实现，契约变化先由入口协调者集中处理。
 
-| 独占路径 `src/tui/` | 负责人/职责 | 禁止改 |
+| 独占路径 `src/client/tui/` | 负责人/职责 | 禁止改 |
 |---|---|---|
 | `state.rs` | 状态协调者：UiState、消息与任务状态类型 | 其他实现及共享入口 |
 | `input.rs` | 输入负责人：键鼠、粘贴、复制、编辑/滚动 | commands、completion、共享入口 |
@@ -131,6 +170,8 @@ T5 的 `route(ui, args)` 钩子保留（调用已迁至 `commands.rs`）；子�
 | `tests.rs`、`reporting_tests.rs` | 测试协调者：fixtures/TCP mock 集成 | 产品实现/共享入口 |
 
 现有 `frame.rs`、`transcript.rs`、`composer.rs`、`clipboard.rs`、`paint.rs`、`status.rs`、`suggest.rs` 各按文件单人负责；不与上述工作者同时改同一文件。任务排序不构成依赖，除共享状态/ports 外可用本文件测试独立验收。实现是移动与可见性调整；唯一行为修正是补齐原回归测试已要求的「滚轮清除旧提示」，原实现缺少该清理。本波没有改变协议、Copilot/Hub 执行路径或导航产品设计。
+
+以下树为此前拆分后的布局；现行位置以「根目录 hub/agent/client 边界」为准。
 
 ```text
 src/
@@ -164,7 +205,7 @@ src/
 
 #### T3–T7 实施与验收记录
 
-本波按既有所有权实现功能，不做根目录 hub/agent/client 归类。**可证部分交付；真隔离与真实副作用执行仍 blocked，不宣称完整产品闭环。**
+T3–T7 波次按既有所有权实现功能；此后根目录 hub/agent/client 归类已另获批准。**可证部分交付；真隔离与真实副作用执行仍 blocked，不宣称完整产品闭环。**
 
 | 任务 / 独占路径 | 本波交付 | 结论 / 边界 |
 |---|---|---|
@@ -193,7 +234,7 @@ src/
 ```sh
 mkdir -p target/local-workflow-tests/tmp
 cargo check --workspace --offline
-for suite in workflow:: local_model:: offline:: tui:: local_intent:: tools:: jobs:: perm::; do
+for suite in workflow:: agent::local_model:: offline:: client::tui:: agent::local_intent:: agent::tools:: jobs:: agent::perm::; do
   TMPDIR="$PWD/target/local-workflow-tests/tmp" \
     cargo test --workspace --offline --lib "$suite" -- --test-threads=1 || exit 1
 done
@@ -205,7 +246,7 @@ done
 
 ### T3 — 本地模型适配
 
-- **所有权：** 本地推理适配及 `src/local_intent.rs` 的最小接线；不改 TUI/任务入口。
+- **所有权：** 本地推理适配及 `src/agent/local_intent.rs` 的最小接线；不改 TUI/任务入口。
 - **内容：** 从现有 local-intent loopback HTTP 能力抽出通用调用层，供意图分类和 workflow 共用；增加 workflow 所需结构化响应和 tool-call 格式；明确失败、不回退。
 - **完成：** 复用现有超时、限额、禁代理/重定向模式；mock 覆盖成功、错误 schema、超时、超限响应、HTTP 错误和服务不可用；现有意图分类/路由测试保持通过。
 - **依赖：** T2 契约。
@@ -219,7 +260,7 @@ done
 
 ### T5 — 三关 TUI 审核
 
-- **所有权：** `src/tui/tasks.rs`、`src/tui/workflow_ui.rs` 及相应测试；不改 `src/tui/mod.rs`（`/workflow` 空路由由 T2 所有并已预留）。
+- **所有权：** `src/client/tui/tasks.rs`、`src/client/tui/workflow_ui.rs` 及相应测试；不改 `src/client/tui/mod.rs`（`/workflow` 空路由由 T2 所有并已预留）。
 - **内容：** 复用现有 TUI 布局和交互，呈现 workflow 阶段/审核产物；workflow 操作由 T2 路由钩子接到本地 API，不发 Hub 消息。
 - **完成：** current 草稿、Tab 导航、旧 tasks 布局与 `/task` 行为不回归；workflow 内容不走 Hub/房间发送路径；只保留 G1/G2/G3 三个审核点，G2 计划与权限同一时机分别决定。
 - **依赖：** T2 契约；以 fake workflow API 独立测试。
@@ -228,7 +269,7 @@ done
 
 ### T6 — 受限本地工具执行
 
-- **所有权：** 本地模型 tool-call loop 与 `src/tools/` 注册接线；不重做已有工具注册表。
+- **所有权：** 本地模型 tool-call loop 与 `src/agent/tools/` 注册接线；不重做已有工具注册表。
 - **内容：** 复用 `tools::Registry`、工具定义及 `PermissionPolicy`；新增 workflow 专用、默认拒绝的策略实现，并只补现有 Copilot CLI 才提供的必要文件/命令工具。每次调用绑定 task、批准版本、cwd 与路径范围。
 - **完成：** 临时工作区验证越界路径/符号链接、未授权工具/命令、非零退出、取消和真实工具结果；没有 G2 明确批准的命令/参数不得运行；旧 Copilot/`permissions.json` 默认行为不变。
 - **依赖：** T2 契约；以 fake policy 独立测试。
@@ -296,7 +337,7 @@ done
 - 两页共用主页签与底部区域。切到 `tasks` 后隐藏输入区，底部只显示状态提示；页面会保留 current 草稿和聊天滚动位置。
 - 列表、详情与 transcript 内容超出可视区时有各自的竖向滚动条；活动任务进度贴近 transcript 区显示。
 
-**主要依据：** `src/tui/frame.rs::draw/footer`、`src/tui/tasks.rs::layout/draw_tasks`、`src/tui/transcript.rs::lines`、`README.md`“任务报告”。
+**主要依据：** `src/client/tui/frame.rs::draw/footer`、`src/client/tui/tasks.rs::layout/draw_tasks`、`src/client/tui/transcript.rs::lines`、`README.md`“任务报告”。
 
 ## B.2. 已有交互
 
@@ -315,7 +356,7 @@ done
 - tasks 列表展示状态/事项；详情可“对话”。发起人可以对排队/执行中任务“停止”，对 blocked/error/done 任务“继续”。
 - 这些操作通过 `ClientMsg` 发给 Hub。状态和任务由现有 Hub/Job 体系管理；todo 由 `rumi_plan` 上报，作为执行计划快照展示。
 
-**主要依据：** `src/tui/mod.rs::room_key/handle_cmd`、`src/tui/tasks.rs::send/click/draw_tasks`、`crates/rumi-core/src/protocol.rs::TaskAction`、`README.md`“任务报告”。
+**主要依据：** `src/client/tui/mod.rs::room_key/handle_cmd`、`src/client/tui/tasks.rs::send/click/draw_tasks`、`crates/rumi-core/src/protocol.rs::TaskAction`、`README.md`“任务报告”。
 
 ## B.3. 当前执行与数据流
 
@@ -325,7 +366,7 @@ done
 - `local_intent.rs` 可选调用 loopback Ollama 服务做分类/路由，但它并不替代 Copilot 执行模型。
 - 该分类/路由路径的异常回退只影响分类与路由；不能据此为本地 workflow 的推理或执行引入回退。
 
-**主要依据：** `src/tui/mod.rs::drive`、`src/copilot.rs::run/run_side/run_voice`、`src/local_intent.rs`、`src/jobs.rs`、`README.md`。
+**主要依据：** `src/client/tui/mod.rs::drive`、`src/agent/copilot.rs::run/run_side/run_voice`、`src/agent/local_intent.rs`、`src/jobs.rs`、`README.md`。
 
 ## B.4. 当前已有与尚不存在的审核能力
 
@@ -348,11 +389,11 @@ done
 
 ### 5.1 已有（接近「房间 + 闭环派活」编排）
 
-- `src/job_loop.rs` + `RUMI_LOOP`：`continue` / `handoff` / `done` / `blocked`，含迭代上限。
+- `src/agent/job_loop.rs` + `RUMI_LOOP`：`continue` / `handoff` / `done` / `blocked`，含迭代上限。
 - `src/jobs.rs` / ledger、`rumi send`、HTTP assign：派发、留档与等待完成。
-- 进度汇报：`src/tui` 的进度/Note 通道与 `reporting_tests`；里程碑相关逻辑在 Copilot 执行路径上。
+- 进度汇报：`src/client/tui` 的进度/Note 通道与 `reporting_tests`；里程碑相关逻辑在 Copilot 执行路径上。
 - agents 职责文件（`~/.rumi/agents` / 仓库 `agents/`）、`permissions.json`、多后端与多设备进房入口。
-- 执行内核仍是本机 Copilot 子进程（`src/copilot.rs`），不是本机通用模型执行器。
+- 执行内核仍是本机 Copilot 子进程（`src/agent/copilot.rs`），不是本机通用模型执行器。
 
 ### 5.2 尚不存在（相对「本地优先工作流 + 协调者」）
 
@@ -373,7 +414,7 @@ done
 - 新 workflow 可以复用 current/tasks 的页签、提示栏、任务列表/详情、滚动和键盘交互习惯；不能把当前 `/task` 的“提交即运行”语义直接套用到需要 G1/G2 的 workflow。
 - 新增的审核状态必须和现有 Job 状态、todo 快照区分显示与持久化；`done` 或全部 todo 完成不能隐式等同 G3 接受。
 - workflow 状态必须本机独立存储/不经 Hub；tasks UI 必须明确区分本地 workflow 数据与 Hub Job，且不能沿用会广播的普通发送路径；不意味着需要另建页面。
-- 本地模型接入已有 `src/local_intent.rs` 的 loopback HTTP、超时/限额和结构化 JSON 经验；新的通用模型调用应考虑抽取复用，而非再造一套并行 HTTP client。
-- 工具已有 `src/tools::Registry` 与 `PermissionPolicy`；本地模型执行可复用注册/描述/权限接口，只补 Copilot CLI 目前替 Rumi 隐藏的本机工具调用循环及必要工具。
+- 本地模型接入已有 `src/agent/local_intent.rs` 的 loopback HTTP、超时/限额和结构化 JSON 经验；新的通用模型调用应考虑抽取复用，而非再造一套并行 HTTP client。
+- 工具已有 `src/agent/tools::Registry` 与 `PermissionPolicy`；本地模型执行可复用注册/描述/权限接口，只补 Copilot CLI 目前替 Rumi 隐藏的本机工具调用循环及必要工具。
 - 现有 Hub Job/任务账本只服务旧 `/task` 路径；workflow 的本机账本、状态推进和证据必须独立且不经 Hub，不能把 Hub Job/TODO/留档作为其真相源。workflow 只新增自身所需状态和证据记录，不复制完整 Job 引擎。
 - 具体是否将本地 workflow 条目嵌入现有 tasks 列表，仍是 G2 设计选择；若复用，应清楚区分本地 workflow 与 Hub Job，不能假装两者有同一数据源或生命周期。

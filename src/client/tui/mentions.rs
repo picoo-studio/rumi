@@ -23,7 +23,7 @@ pub(super) fn agent_route(ui: &UiState, text: &str) -> Option<AgentRoute> {
         && ui
             .backends
             .iter()
-            .any(|b| b.name == hit.token && b.state == crate::backends::MOUNTED);
+            .any(|b| b.name == hit.token && b.state == crate::agent::backends::MOUNTED);
     if away {
         return Some(AgentRoute::Bad(format!("{} 已挂，主人不在", hit.token)));
     }
@@ -34,7 +34,7 @@ pub(super) fn agent_route(ui: &UiState, text: &str) -> Option<AgentRoute> {
         || ui
             .backends
             .iter()
-            .any(|b| b.name == hit.token && crate::backends::accepts(&b.state));
+            .any(|b| b.name == hit.token && crate::agent::backends::accepts(&b.state));
     if !online {
         return Some(AgentRoute::Bad(format!("{} 不在线", hit.token)));
     }

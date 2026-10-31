@@ -73,7 +73,7 @@ impl super::Tool for Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::Tool;
+    use crate::agent::tools::Tool;
 
     #[test]
     fn task_area_plan_validates_structured_updates_and_can_clear() {

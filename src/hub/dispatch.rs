@@ -87,7 +87,7 @@ impl Inner {
                 if self.jobs.get(&job_id).is_some_and(|job| {
                     job_host(job) == name && job.life == Life::Inflight && !job.chat
                 }) {
-                    match crate::tools::plan::validate(&items) {
+                    match crate::agent::tools::plan::validate(&items) {
                         Ok(()) => {
                             if let Err(error) = crate::jobs::save_plan(&self.data, &job_id, &items)
                             {
@@ -163,7 +163,10 @@ impl Inner {
                     self.send_to(
                         name,
                         &ServerMsg::Err {
-                            message: crate::backends::offline_reason(&runner, self.counts(&runner)),
+                            message: crate::agent::backends::offline_reason(
+                                &runner,
+                                self.counts(&runner),
+                            ),
                         },
                     );
                     return name.to_string();
@@ -439,7 +442,7 @@ impl Inner {
             let mut flags = AskFlags::task(Some(session.to_string()));
             flags.loop_on = loop_on.unwrap_or(false);
             if let Some(max) = loop_max {
-                flags.loop_max = crate::job_loop::clamp_max(max);
+                flags.loop_max = crate::agent::job_loop::clamp_max(max);
             }
             self.assign(&peer, Scope::Dm, &from, Some(peer.clone()), text, flags);
             return session.to_string();
@@ -455,7 +458,7 @@ impl Inner {
         let mut flags = AskFlags::task(Some(session.to_string()));
         flags.loop_on = loop_on.unwrap_or(false);
         if let Some(max) = loop_max {
-            flags.loop_max = crate::job_loop::clamp_max(max);
+            flags.loop_max = crate::agent::job_loop::clamp_max(max);
         }
         let text = if flags.loop_on {
             self.resume_context(&from, &runner, text, &mut flags)
@@ -476,7 +479,7 @@ impl Inner {
             }
         });
         let names = self.dispatch_agents();
-        crate::backends::choose_runner(
+        crate::agent::backends::choose_runner(
             explicit,
             &names,
             |name| self.runner_host(name).is_some(),
