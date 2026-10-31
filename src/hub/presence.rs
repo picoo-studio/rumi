@@ -186,6 +186,18 @@ impl Inner {
             .collect()
     }
 
+    pub(super) fn handoff_agent(&self, name: &str) -> bool {
+        crate::agent::backends::duty(&self.data, name).is_some()
+            && (name == RUMI || self.mounts.contains_key(name) || self.agents.contains(name))
+    }
+
+    pub(super) fn handoff_agents(&self) -> Vec<String> {
+        self.reachable_agents()
+            .into_iter()
+            .filter(|name| self.handoff_agent(name))
+            .collect()
+    }
+
     /// Silent dispatch sees names that can take a job. If nobody is reachable,
     /// the saved mounts stay so the hub can answer「已挂」instead of「没有 runner」.
 

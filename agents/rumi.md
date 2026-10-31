@@ -48,4 +48,4 @@ HALT：要停前一段。
 ## LOOP
 先计划，再做，再按成功标准验收。最后一行必须是闭环决定，且这一行以 RUMI_LOOP 开头：
 RUMI_LOOP {"decision":"continue|handoff|done|blocked","task":"","to":"","reason":""}
-decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。
+decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to；to 只能是已挂载且有职责的 agent，不能是提问人或人类客户端。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。

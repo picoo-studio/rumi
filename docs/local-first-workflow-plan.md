@@ -90,7 +90,22 @@ src/
 1. **UI：** 采用方案 **B**——在现有 tasks 页增加「Hub Jobs / Local workflows」子视图切换；列表与详情复用当前布局，数据源与生命周期分离。不采用 A（混合列表）或 C（新主页签）。
 2. **隔离降级：** macOS 无法证明公网阻断时，T1 以「可证项通过 + 不可证项记 blocked/降级」收口；T7 / 真隔离副作用执行保持 **blocked**，不得伪造成功。账本、UI、mock、模型适配路径可继续推进。
 3. **权限边界（本批准）：** 仓库内改动与离线 `cargo fmt/check/test` 可做；**不**授权安装/下载运行时或模型、公网调用、改全局网络、仓库外写入、提交/推送。`RUMI_DATA/workflows/` 属产品运行时另批。`prepare-local-model.sh` 未授权。
-4. **根目录归类：** 已批准 `hub/agent/client` 物理边界；本波仅搬迁与接线，`jobs/workflow/offline` 和根协议/CLI 文件位置保持，不追加产品功能或继续拆 Copilot。
+4. **根目录归类：** 已批准并完成 `hub/agent/client` 物理边界；`jobs/workflow/offline` 和根协议/CLI 文件位置保持，不回退布局，不继续拆 Copilot。
+5. **默认 runtime = local：** 普通房间任务/chat、steer、compact 默认使用本机 Ollama；未配置 runtime 或省略该字段都为 local。本地不可用、超时、坏响应或超限必须明确失败，绝不启动 Copilot 回退。仅 `RUMI_RUNTIME=copilot` 或数据目录 `local-intent.json` 的 `"runtime":"copilot"` 显式选旧模式；环境优先，未知值报错。意图分类仍保持原短超时和原分类/路由失败处理，不决定执行后端。
+6. **共用模型配置：** 执行使用同一个 `address`/`model`；未配置时为 `127.0.0.1:11434` / `qwen3:4b`，不自动安装、启动或下载。`timeout_ms` 仍为意图分类（默认 1500 ms），`execution_timeout_ms` 为执行整轮总预算（默认/最大 120000 ms，最小 100 ms）；共享 loopback client 禁代理/重定向/cloud 模型名，请求 128 KiB、响应最多 1 MiB。普通 task 使用现有 `permissions.json` 策略和 Registry，仅有纯 echo/plan；不沿用为 workflow 的 G2 授权，也不宣称真隔离或文件/shell 能力。
+
+### 默认本机执行实施记录
+
+| 独占路径 | 职责 / 接线边界 |
+|---|---|
+| `src/agent/local_exec.rs` | 严格 runtime/config、Ollama 原生 tool_calls、至多 8 轮、取消/限额/失败关闭、安全进度与本文件 mock 测试 |
+| `src/agent/local_model.rs`、`local_intent.rs` | 同一个 HTTP 传输，增加完整 message 响应；共享配置接受 runtime/执行超时，分类超时不扩大 |
+| `src/client/tui/jobs_run.rs` | drive/compact 选择后端；注入配置供独立 mock 验收，不增加自动回退 |
+| `src/client/tui/agents.rs`、`reporting_tests.rs` | local 禁止 Copilot mount 预热；旧假 Copilot 回归显式选旧模式，不依赖全局环境修改 |
+
+共享入口例外仅 `agent/mod.rs` 声明 `local_exec`、`tui/mod.rs` 启动预热 gating 与 compact helper 调用；不改 `lib.rs` / `workflow/mod.rs`，不回退 Hub/TUI 拆分。进度公开行只有固定 Status/Milestone，Trace 留私有日志，推理字段与工具参数/结果不广播。默认本地的用途是给永杰验证执行机制，不是替代全部云端工具能力。
+
+**验收：** 仓库 `target/local-exec-test-tmp/` 下 `cargo check --workspace --offline`、变更文件 rustfmt 与 `git diff --check` 通过；`agent::local_` **19 passed / 2 ignored**、`client::tui::` **120 passed**、`workflow::` **30 passed**（共 169 passed）。mock 覆盖文本、工具多轮/plan、未知/禁用/坏参数、HTTP/坏响应/超限/超时、不可用、取消与轮次上限；验证总预算不是每次请求各自重新计时。真 Ollama/Copilot live 测试仍不运行。T1 公网出站不可证，T7 真隔离及 workflow 真模型副作用仍 **blocked**；用户 workflow 磁盘写入未启用。未安装/下载、未公网、未提交/推送。
 
 ## Tasks
 
@@ -209,7 +224,7 @@ T3–T7 波次按既有所有权实现功能；此后根目录 hub/agent/client 
 
 | 任务 / 独占路径 | 本波交付 | 结论 / 边界 |
 |---|---|---|
-| T3 `local_model.rs`、`local_intent.rs` | 共用 loopback HTTP；禁代理/重定向；100 ms–60 s 超时、128 KiB 请求、配置化响应上限（至多 1 MiB）；输出 schema 与 final/tool_calls 协议校验 | 成功、坏 schema、重复 call ID、未知工具、HTTP、超限、超时、不可用 mock 通过；旧分类/路由 prompt 与选项保留；workflow 无 Copilot 回退 |
+| T3 `local_model.rs`、`local_intent.rs` | 共用 loopback HTTP；禁代理/重定向；100 ms–120 s 传输上限（执行波次扩至 120 s；意图配置仍至多 5 s）、128 KiB 请求、配置化响应上限（至多 1 MiB）；输出 schema 与 final/tool_calls 协议校验 | 成功、坏 schema、重复 call ID、未知工具、HTTP、超限、超时、不可用 mock 通过；旧分类/路由 prompt 与选项保留；workflow 无 Copilot 回退 |
 | T4 `workflow/model.rs` | 版本/批准失效、G1/G2/G3、合法迁移、取消、缺项与隔离阻断、未知副作用恢复 | 禁止越关、过期批准、执行中修订、终态复活；恢复执行/验证态为 blocked，不自动重放 |
 | T4 `workflow/store.rs` | 版本化编解码、内存及显式目录文件存储；4 MiB 上限；校验产物/版本/摘要一致；排他 pending、sync/原子替换、比较保存 | 损坏/错版本/错 ID/符号链接/未完成事务显式失败；拒绝回滚与同版本改产物；旧模型结果不能覆盖新批准需求；文件测试只写仓库 `target/` |
 | T5 `tui/workflow_ui.rs`、必要的 `tasks.rs` | UI=B；独立本地列表/详情/滚动；三关产物/批准展示；`approve <版本>` 只开表单；G2 分别选择计划/权限，再提交；fake API 验证 | 不发送 Hub 消息，旧 `/task` 与 current 草稿/导航回归通过；默认仅本会话内存 API，退出不保留，未启用用户磁盘账本 |
@@ -361,12 +376,12 @@ done
 ## B.3. 当前执行与数据流
 
 - TUI 连接 Hub；房间/私信输入、`/task`、`/chat` 经现有协议交给 Hub 路由。
-- 执行由桌面端 `drive` 调用 `copilot::run`、`run_side` 或 `run_voice`；Copilot CLI 是现有主要任务执行路径。
+- 桌面 `jobs_run::drive` 默认调用 `local_exec`；仅显式 runtime=copilot 才调用 `copilot::run/run_side/run_voice`，local 错误不回退。
 - Hub 记录 `log/jobs` 等 Job 信息；todo 快照另存。进度与最终答复沿现有协议回到房间/任务面板。
-- `local_intent.rs` 可选调用 loopback Ollama 服务做分类/路由，但它并不替代 Copilot 执行模型。
+- `local_intent.rs` 可选做短时限分类/路由；`local_exec` 共用其 address/model 与传输，单独使用执行预算。
 - 该分类/路由路径的异常回退只影响分类与路由；不能据此为本地 workflow 的推理或执行引入回退。
 
-**主要依据：** `src/client/tui/mod.rs::drive`、`src/agent/copilot.rs::run/run_side/run_voice`、`src/agent/local_intent.rs`、`src/jobs.rs`、`README.md`。
+**主要依据：** `src/client/tui/jobs_run.rs::drive`、`src/agent/local_exec.rs`、`src/agent/copilot.rs::run/run_side/run_voice`、`src/agent/local_intent.rs`、`src/jobs/`、`README.md`。
 
 ## B.4. 当前已有与尚不存在的审核能力
 
@@ -385,7 +400,7 @@ done
 
 ## B.5. 编排相关代码事实：已有与缺口
 
-本节只记录仓库现状，不批准新范围。对照结论：编排骨架大体已有；本地优先工作流缺的是另一类能力，不是再发明一套 jobs。
+本节的缺口列表保留原设计阶段基线，不批准新范围；已落地的本地执行和 workflow 边界以正文实施记录为准。对照结论：编排骨架大体已有；本地优先工作流缺的是另一类能力，不是再发明一套 jobs。
 
 ### 5.1 已有（接近「房间 + 闭环派活」编排）
 
@@ -393,7 +408,7 @@ done
 - `src/jobs.rs` / ledger、`rumi send`、HTTP assign：派发、留档与等待完成。
 - 进度汇报：`src/client/tui` 的进度/Note 通道与 `reporting_tests`；里程碑相关逻辑在 Copilot 执行路径上。
 - agents 职责文件（`~/.rumi/agents` / 仓库 `agents/`）、`permissions.json`、多后端与多设备进房入口。
-- 执行内核仍是本机 Copilot 子进程（`src/agent/copilot.rs`），不是本机通用模型执行器。
+- 执行内核默认是 loopback Ollama（`src/agent/local_exec.rs`）；Copilot 子进程保留为显式旧模式，不是本地失败回退。
 
 ### 5.2 尚不存在（相对「本地优先工作流 + 协调者」）
 

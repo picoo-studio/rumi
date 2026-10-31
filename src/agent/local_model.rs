@@ -29,7 +29,7 @@ impl ModelConfig {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/".contains(&byte))
             || self.timeout < Duration::from_millis(100)
-            || self.timeout > Duration::from_secs(60)
+            || self.timeout > Duration::from_secs(120)
             || self.max_response_bytes == 0
             || self.max_response_bytes > 1024 * 1024
         {
@@ -95,6 +95,14 @@ impl LocalModelAdapter {
 
     /// Existing intent/routing keeps its prompts and response validators.
     pub(crate) async fn chat_content(&self, payload: Value) -> Result<String, ModelError> {
+        let response = self.chat_response(payload).await?;
+        response["message"]["content"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(ModelError::InvalidResponse)
+    }
+
+    pub(crate) async fn chat_response(&self, payload: Value) -> Result<Value, ModelError> {
         if payload["model"] != self.config.model
             || payload["stream"] != false
             || payload["think"] != false
@@ -132,21 +140,12 @@ impl LocalModelAdapter {
             }
             body.extend_from_slice(&chunk);
         }
-        #[derive(Deserialize)]
-        struct Message {
-            content: String,
-        }
-        #[derive(Deserialize)]
-        struct Response {
-            message: Message,
-            done: bool,
-        }
-        let response: Response =
+        let response: Value =
             serde_json::from_slice(&body).map_err(|_| ModelError::InvalidResponse)?;
-        if !response.done {
+        if response["done"] != true || !response["message"].is_object() {
             return Err(ModelError::InvalidResponse);
         }
-        Ok(response.message.content)
+        Ok(response)
     }
 }
 
@@ -172,11 +171,18 @@ pub(crate) fn validate_schema(schema: &Value, depth: usize) -> Result<(), ModelE
             "maxItems",
             "minLength",
             "maxLength",
+            "description",
         ]
         .contains(&key.as_str())
         {
             return Err(invalid());
         }
+    }
+    if object
+        .get("description")
+        .is_some_and(|value| !value.is_string())
+    {
+        return Err(invalid());
     }
     if object.get("type").is_some_and(|kind| {
         !matches!(

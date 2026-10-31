@@ -156,9 +156,17 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let bin = copilot::which_bin();
     let cwd = copilot::cwd();
     let warm_bin = bin.clone();
-    tokio::spawn(async move {
-        let _ = copilot::warm(warm_bin, true).await;
-    });
+    match crate::agent::local_exec::Config::load(crate::data_dir()) {
+        Ok(config) if config.runtime == crate::agent::local_exec::Runtime::Copilot => {
+            tokio::spawn(async move {
+                if let Err(error) = copilot::warm(warm_bin, true).await {
+                    crate::log_err_here(&format!("Copilot 预热失败：{error}"));
+                }
+            });
+        }
+        Ok(_) => {}
+        Err(error) => ui.toast = error,
+    }
     let mut input_hist = InputHist::default();
 
     if !ui.login.is_empty() {
@@ -374,7 +382,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         let cwd = cwd.clone();
                         ui.toast = "正在压缩上下文".into();
                         tokio::spawn(async move {
-                            let (summary, error) = match copilot::compact(bin, cwd, prompt).await {
+                            let (summary, error) = match compact_turn(bin, cwd, prompt).await {
                                 Ok(summary) => (summary, String::new()),
                                 Err(error) => (String::new(), error),
                             };
@@ -402,6 +410,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     duty,
                     chat,
                     task,
+                    loop_on,
                 } = msg
                 {
                     let req = JobReq {
@@ -421,6 +430,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         duty,
                         chat,
                         task,
+                        loop_on,
                     };
                     let voiced = req.chat || (!req.voice.is_empty() && req.voice != ui.name);
                     if voiced && (req.scope != Scope::Dm || ui.accept_dm) {

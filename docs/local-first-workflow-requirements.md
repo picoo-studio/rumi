@@ -6,11 +6,11 @@
 
 ## 1. 背景与目标
 
-Rumi 当前虽可选用本地模型做意图分类和 agent 路由，但主要任务执行仍依赖 Copilot CLI。本项目希望验证一条完整的本地工作流：由本机模型协助整理需求、形成可执行计划、驱动本机 agent 执行，并以实际证据支持最终产物验收。
+Rumi 普通房间任务/chat 已默认使用本机 Ollama；仅环境 `RUMI_RUNTIME=copilot` 或 `local-intent.json` 的 `"runtime":"copilot"` 显式选旧模式，本地失败不回退。执行共用意图分类的 address/model，另有默认 120 s 总预算；这是执行机制验证，不代表完整本地工作流或真隔离已完成。本项目希望验证一条完整的本地工作流：由本机模型协助整理需求、形成可执行计划、驱动本机 agent 执行，并以实际证据支持最终产物验收。
 
 本需求的目标不是单纯把模型 API 地址换成本地地址，而是让该工作流的模型推理、执行工具和任务数据均留在本地信任边界内，并让用户只在三个关键验收时机介入，其余常规过程由助手主动推进。
 
-代码事实基线见 附录 B §5：仓库已有 `job_loop` / `RUMI_LOOP`、jobs 留档、`rumi send`/HTTP 派发、进度汇报、agents 与权限，以及 Copilot 执行内核；**仍缺**本地推理主路径、G1/G2/G3 可版本化批准账本，以及相对 Copilot 派活的独立协调者角色。本需求要补的是这些缺口，不是再发明一套 Hub Job。跨机编排与 docs 自检工具不在首版交付内（见 §6）。
+代码事实基线见附录 B §5；新增 `local_exec` / `local_model` 默认执行主路径，以及 G1/G2/G3 内存/存储边界与 fake 审核，当前缺口见 plan 实施记录。**仍缺**真隔离、真实副作用执行与完整独立协调者验收。本需求要补的是这些缺口，不是再发明一套 Hub Job。跨机编排与 docs 自检工具不在首版交付内（见 §6）。
 
 ## 2. 用户与首版范围
 
@@ -185,8 +185,8 @@ Rumi 自身可以继续使用 loopback 与局域网连接。若要求连局域�
 ## A.2. 当前基线
 
 - `src/agent/local_intent.rs` 可通过 loopback Ollama API 做意图分类和 agent 路由；既有异常回退只影响分类/路由，本地 workflow 的需求、规划、执行和验收均不得回退。
-- `src/agent/copilot.rs` 负责启动 Copilot CLI、RPC、工具调用、权限事件、执行与压缩等核心路径。更换分类模型不等于替换执行模型。
-- Hub 已有 `log/jobs` 任务留档、`log/plan/<job-id>.json` 计划快照、闭环决策和任务恢复展示；另有 `job_loop`/`RUMI_LOOP`、进度汇报与 `rumi send`/HTTP 派发。这些是「房间 + Copilot 派活」编排，**不是**本地 workflow 状态机。
+- `src/agent/local_exec.rs` 通过 `local_model` 默认执行；`copilot.rs` 的启动/RPC/权限/执行/压缩仅在显式选 Copilot 后可达。更换分类模型本身不决定执行后端。
+- Hub 已有 `log/jobs` 任务留档、`log/plan/<job-id>.json` 计划快照、闭环决策和任务恢复展示；另有 `job_loop`/`RUMI_LOOP`、进度汇报与 `rumi send`/HTTP 派发。这些是房间 Job 编排（默认 local），**不是**本地 workflow 状态机。
 - 工具授权由 `permissions.json` 控制；现有默认策略并不满足离线工作流的默认拒绝要求。
 - 多 agent、私信、HTTP 派发和局域网客户端是既有能力。本设计不把远端客户端当作本机执行者，也不要求在第一阶段重做其协议；跨机调度不在首版范围。
 - 桌面 TUI 的页面、键鼠交互、任务卡片和现有 Job/TODO 语义见[附录 B](local-first-workflow-plan.md#附录-b--桌面端现状基线原-baseline非投票)；编排已有/缺口清单见该文档 §5。新工作流须区分：复用现有交互与 Job 闭环经验，以及新增的本机推理、三关批准账本与协调者职责。

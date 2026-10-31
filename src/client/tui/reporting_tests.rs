@@ -407,6 +407,7 @@ process.stdin.on("end", () => process.exit(0));
             duty,
             chat,
             task,
+            loop_on,
         } = recv(&mut runner).await
         {
             break JobReq {
@@ -425,6 +426,7 @@ process.stdin.on("end", () => process.exit(0));
                 duty,
                 chat,
                 task,
+                loop_on,
                 reissue: false,
             };
         }
@@ -463,7 +465,9 @@ process.stdin.on("end", () => process.exit(0));
     let voice = fixture.voice.clone();
     let (_cancel, cancel) = watch::channel(false);
     let work = tokio::spawn(async move {
-        let result = drive(&net, &job, opts, cancel, true, false, &voice, None).await;
+        let config = crate::agent::local_exec::Config::parse(None, Some("copilot")).unwrap();
+        let result =
+            drive_with_config(&net, &job, opts, cancel, true, false, &voice, None, config).await;
         finish(&net, &job, result).await;
     });
     let mut notes = Vec::new();

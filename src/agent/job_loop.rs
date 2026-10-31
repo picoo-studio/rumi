@@ -238,6 +238,17 @@ fn cap_reason(max: u32, task: &str) -> String {
 }
 
 fn looks_incomplete(text: &str) -> bool {
+    if text.trim().starts_with("当前：") {
+        return true;
+    }
+    let mut lines = text
+        .lines()
+        .map(|line| line.trim().trim_matches(['。', '.']).trim())
+        .filter(|line| !line.is_empty())
+        .peekable();
+    if lines.peek().is_some() && lines.all(|line| line.starts_with("当前：")) {
+        return true;
+    }
     const CUES: &[&str] = &[
         "未完成",
         "未验收",
@@ -436,6 +447,61 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
             )),
             Verdict::Blocked {
                 reason: "交接没有目标".into()
+            }
+        );
+    }
+
+    #[test]
+    fn unmarked_progress_echoes_continue_instead_of_accepting() {
+        for text in [
+            "当前：正在本机推理中。",
+            "  \n当前：正在执行 rumi_echo\n",
+            "当前：已调用 rumi_echo。\n当前：等待 AIDE",
+            "。\n\n当前：正在本机推理中\n。",
+            ".\n当前：正在检查职责\n.",
+        ] {
+            assert!(
+                matches!(
+                    review(&input(text, true, 1, 4, false)),
+                    Verdict::Continue { .. }
+                ),
+                "{text}"
+            );
+            assert_eq!(review(&input(text, false, 1, 4, false)), Verdict::Pass);
+            assert!(matches!(
+                review(&input(text, true, 4, 4, false)),
+                Verdict::Blocked { .. }
+            ));
+        }
+        for text in [
+            "已验证预览，测试通过。",
+            "界面显示“当前：正在本机推理中”，这是进度，不是验收。",
+            "验收结果：测试通过。\n当前：测试结束",
+            "",
+            "。",
+        ] {
+            assert_eq!(review(&input(text, true, 1, 4, false)), Verdict::Accept);
+        }
+        assert_eq!(
+            review(&input(
+                "当前：已验证\nRUMI_LOOP {\"decision\":\"done\"}",
+                true,
+                1,
+                4,
+                false,
+            )),
+            Verdict::Accept
+        );
+        assert_eq!(
+            review(&input(
+                "当前：缺 AIDE\nRUMI_LOOP {\"decision\":\"blocked\",\"reason\":\"缺 AIDE\"}",
+                true,
+                1,
+                4,
+                false,
+            )),
+            Verdict::Blocked {
+                reason: "缺 AIDE".into()
             }
         );
     }

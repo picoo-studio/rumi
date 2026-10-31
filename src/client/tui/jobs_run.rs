@@ -635,7 +635,44 @@ pub(super) fn packed(
     }
 }
 
+pub(super) async fn compact_turn(
+    bin: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+    prompt: String,
+) -> Result<String, String> {
+    let config = crate::agent::local_exec::Config::load(crate::data_dir())?;
+    if config.runtime == crate::agent::local_exec::Runtime::Copilot {
+        return copilot::compact(bin, cwd, prompt).await;
+    }
+    let (tx, mut rx) = mpsc::channel(32);
+    let (_cancel, cancel) = watch::channel(false);
+    let work = crate::agent::local_exec::execute(
+        config,
+        packed(bin, cwd, prompt, "compact", None),
+        tx,
+        cancel,
+        false,
+        "",
+    );
+    let (result, _) = tokio::join!(work, async { while rx.recv().await.is_some() {} });
+    result
+}
+
 pub(super) async fn drive(
+    net: &mpsc::Sender<ClientMsg>,
+    job: &JobReq,
+    opts: Opts,
+    cancel: watch::Receiver<bool>,
+    stream: bool,
+    side: bool,
+    voice: &str,
+    log: Option<Arc<Mutex<RunLog>>>,
+) -> Result<String, String> {
+    let config = crate::agent::local_exec::Config::load(crate::data_dir())?;
+    drive_with_config(net, job, opts, cancel, stream, side, voice, log, config).await
+}
+
+pub(super) async fn drive_with_config(
     net: &mpsc::Sender<ClientMsg>,
     job: &JobReq,
     mut opts: Opts,
@@ -644,8 +681,19 @@ pub(super) async fn drive(
     side: bool,
     voice: &str,
     log: Option<Arc<Mutex<RunLog>>>,
+    config: crate::agent::local_exec::Config,
 ) -> Result<String, String> {
     opts.images = job.images.clone();
+    if config.runtime == crate::agent::local_exec::Runtime::Local
+        && !job.review
+        && opts.kind != "steer"
+    {
+        opts.prompt = crate::agent::prompt::local_short_prompt(
+            &opts.prompt,
+            job.chat || opts.kind == "chat",
+            job.loop_on,
+        );
+    }
     let (ev_tx, mut ev_rx) = mpsc::channel(32);
     let net2 = net.clone();
     let meta = job.clone();
@@ -693,13 +741,7 @@ pub(super) async fn drive(
     };
     let voice = voice.to_string();
     let work = async move {
-        if !voice.is_empty() {
-            copilot::run_voice(&voice, opts, ev_tx, cancel).await
-        } else if side {
-            copilot::run_side(opts, ev_tx, cancel).await
-        } else {
-            copilot::run(opts, ev_tx, cancel).await
-        }
+        crate::agent::local_exec::execute(config, opts, ev_tx, cancel, side, &voice).await
     };
     let (res, _) = tokio::join!(work, forward);
     res
@@ -733,6 +775,173 @@ pub(super) fn prog(job: &JobReq, phase: Phase, text: String) -> ClientMsg {
 mod boundary_tests {
     use super::*;
     use crate::client::tui::tests::*;
+
+    #[tokio::test]
+    async fn local_drive_shortens_chat_and_loops_but_keeps_reviews() {
+        use axum::{routing::post, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = Router::new().route(
+            "/api/chat",
+            post(move |Json(input): Json<serde_json::Value>| {
+                seen.lock().unwrap().push(input);
+                async { Json(serde_json::json!({"done":true,"message":{"role":"assistant","content":"answer"}})) }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = crate::agent::local_exec::Config::parse(
+            Some(
+                &serde_json::json!({"address":address.to_string(),"execution_timeout_ms":1000})
+                    .to_string(),
+            ),
+            None,
+        )
+        .unwrap();
+        for (chat, loop_on, review, kind, long) in [
+            (true, true, false, "chat", false),
+            (false, false, false, "bot", false),
+            (false, true, false, "bot", false),
+            (false, false, true, "review", true),
+        ] {
+            let mut req = job("我饿了");
+            req.chat = chat;
+            req.loop_on = loop_on;
+            req.review = review;
+            req.task = loop_on;
+            let prompt = bot_prompt(crate::agent::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
+            let opts = packed(
+                "must-not-start-copilot".into(),
+                std::env::current_dir().unwrap(),
+                prompt,
+                kind,
+                None,
+            );
+            let (net, _outgoing) = mpsc::channel(32);
+            let (_cancel, cancel) = watch::channel(false);
+            let answer = drive_with_config(
+                &net,
+                &req,
+                opts,
+                cancel,
+                false,
+                false,
+                "",
+                None,
+                config.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(answer, "answer");
+            let requests = requests.lock().unwrap();
+            let messages = &requests.last().unwrap()["messages"];
+            let system = messages[0]["content"].as_str().unwrap();
+            let user = messages[1]["content"].as_str().unwrap();
+            assert_eq!(
+                system.contains(crate::agent::prompt::CHECKPOINT_CONTRACT),
+                long
+            );
+            assert_eq!(system.contains("RUMI_LOOP {"), long);
+            if !review {
+                assert!(system.contains("你的名字是 rumi-bot。"));
+                for patch in ["AIDE", "rumi_echo", "你好！有什么想聊的吗", "先计划，再做"]
+                {
+                    assert!(!system.contains(patch), "{system}");
+                }
+            }
+            assert!(user.starts_with("当前消息（来自 ada）:\n我饿了"));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn local_drive_forwards_safe_progress_and_final_or_explicit_error() {
+        use axum::{routing::post, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/api/chat",
+            post(|| async {
+                Json(serde_json::json!({"done":true,"message":{
+                    "role":"assistant","content":"local result","thinking":"PRIVATE_REASON"
+                }}))
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let config = crate::agent::local_exec::Config::parse(
+            Some(
+                &serde_json::json!({"address":address.to_string(),"execution_timeout_ms":1000})
+                    .to_string(),
+            ),
+            None,
+        )
+        .unwrap();
+        let req = job("mock local turn");
+        let (net, mut outgoing) = mpsc::channel(32);
+        let (_cancel, cancel) = watch::channel(false);
+        let opts = packed(
+            "must-not-start-copilot".into(),
+            std::env::current_dir().unwrap(),
+            "mock".into(),
+            "chat",
+            None,
+        );
+        let result = drive_with_config(
+            &net,
+            &req,
+            opts,
+            cancel,
+            true,
+            true,
+            "mounted",
+            None,
+            config.clone(),
+        )
+        .await;
+        assert_eq!(result.as_deref().unwrap(), "local result");
+        finish(&net, &req, result).await;
+        let mut phases = Vec::new();
+        while let Ok(message) = outgoing.try_recv() {
+            if let ClientMsg::Prog { phase, text, .. } = message {
+                assert!(!text.contains("PRIVATE_REASON"));
+                phases.push(phase);
+            } else {
+                panic!("unexpected local chat event");
+            }
+        }
+        assert!(phases.contains(&Phase::Thinking));
+        assert!(phases.contains(&Phase::Note));
+        assert!(phases.contains(&Phase::Done));
+        server.abort();
+        // Reserve then close a fresh loopback port; never probe the public network.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = config;
+        config.address = listener.local_addr().unwrap();
+        drop(listener);
+        let (_cancel, cancel) = watch::channel(false);
+        let opts = packed(
+            "must-not-start-copilot".into(),
+            std::env::current_dir().unwrap(),
+            "mock".into(),
+            "chat",
+            None,
+        );
+        let result =
+            drive_with_config(&net, &req, opts, cancel, true, false, "", None, config).await;
+        assert!(result.is_err());
+        finish(&net, &req, result).await;
+        let mut failed = false;
+        while let Ok(message) = outgoing.try_recv() {
+            if let ClientMsg::Prog { phase, .. } = message {
+                assert_ne!(phase, Phase::Done);
+                failed |= phase == Phase::Error;
+            }
+        }
+        assert!(failed);
+    }
 
     #[test]
     fn lightweight_routing_preserves_task_followups_and_ambiguous_choices() {
