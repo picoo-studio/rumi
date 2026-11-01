@@ -1,0 +1,1002 @@
+//! input responsibility extracted from the event loop.
+
+use super::*;
+
+#[derive(Default)]
+pub(super) struct InputHist {
+    pub(super) items: Vec<String>,
+    pub(super) pos: Option<usize>,
+}
+
+pub(super) fn is_paste_key(key: &KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && matches!(key.code, KeyCode::Char('v' | 'V'))
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+}
+
+pub(super) fn input_note(
+    ev: Event,
+    read_clipboard: impl FnOnce() -> Result<clipboard::Content, String>,
+) -> Note {
+    let clipboard_paste = match &ev {
+        Event::Key(key) => is_paste_key(key),
+        Event::Paste(text) => text.is_empty(),
+        _ => false,
+    };
+    if clipboard_paste {
+        Note::Clipboard(read_clipboard())
+    } else {
+        Note::Key(ev)
+    }
+}
+
+pub(super) fn reset_hint(ui: &mut UiState) {
+    ui.toast.clear();
+}
+
+pub(super) fn paste_text(ui: &mut UiState, text: &str) {
+    reset_hint(ui);
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let at = byte_at(&ui.input, ui.cursor);
+    ui.input.insert_str(at, &text);
+    ui.cursor += text.chars().count();
+    ui.comp_key.clear();
+}
+
+pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
+    if ui.tasks.page == tasks::Page::Tasks {
+        return;
+    }
+    match content {
+        Ok(clipboard::Content::Text(text)) => paste_text(ui, &text),
+        Ok(clipboard::Content::Image(image)) => {
+            ui.images.push(image);
+            if let Err(e) = validate_images(&ui.images) {
+                ui.images.pop();
+                ui.toast = e;
+            } else {
+                ui.toast = format!("已粘贴图片，共 {} 张，Enter 发送", ui.images.len());
+            }
+        }
+        Err(e) => ui.toast = e,
+    }
+}
+
+pub(super) fn submit_images(
+    ui: &mut UiState,
+    history: &mut Vec<String>,
+    hist_pos: &mut Option<usize>,
+    net_tx: Option<&mpsc::Sender<ClientMsg>>,
+) -> bool {
+    let Some(tx) = net_tx.filter(|_| !ui.name.is_empty()) else {
+        ui.toast = "还没连上，图片未发送".into();
+        return false;
+    };
+    let raw = ui.input.trim();
+    if raw.starts_with('/') {
+        ui.toast = "图片不能随斜杠命令发送；清空文字后按 Backspace 可移除图片".into();
+        return false;
+    }
+    let mut text = if raw.is_empty() {
+        "请识别图片内容".to_string()
+    } else {
+        raw.to_string()
+    };
+    if find_mention(ui, &text).is_some_and(|hit| mention_body(&text, hit.start, hit.end).is_empty())
+    {
+        text.push_str(" 请识别图片内容");
+    }
+    let (to, runner) = match agent_route(ui, &text) {
+        Some(AgentRoute::Bad(e)) => {
+            ui.toast = e;
+            return false;
+        }
+        Some(AgentRoute::Mine) => (None, None),
+        Some(AgentRoute::Peer(peer)) => (None, Some(peer)),
+        Some(AgentRoute::Rumi) => (None, Some(RUMI.into())),
+        None => match &ui.view {
+            View::Room => (None, Some(RUMI.into())),
+            View::Dm(peer) => (Some(peer.clone()), None),
+        },
+    };
+    let msg = ClientMsg::Ask {
+        text: text.clone(),
+        to,
+        runner,
+        images: ui.images.clone(),
+            id: String::new(),
+        };
+    if let Err(e) = crate::wire::frame_of(&msg) {
+        ui.toast = format!("图片消息无法发送: {e}");
+        return false;
+    }
+    if let Err(e) = tx.try_send(msg) {
+        ui.toast = format!("图片消息未发送: {e}");
+        return false;
+    }
+    history.push(text);
+    *hist_pos = None;
+    ui.input.clear();
+    ui.images.clear();
+    ui.cursor = 0;
+    ui.comp_key.clear();
+    ui.comp_i = 0;
+    ui.toast = "图片消息已发送".into();
+    false
+}
+
+pub(super) fn handle_key(
+    ui: &mut UiState,
+    ev: Event,
+    hist: &mut InputHist,
+    net_tx: Option<&mpsc::Sender<ClientMsg>>,
+    inflight: &mut Option<Inflight>,
+) -> bool {
+    match ev {
+        Event::Key(key) if key.kind != KeyEventKind::Release => {
+            if is_copy_key(&key) && copy_selection(ui) {
+                return false;
+            }
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                if inflight.is_some() || ui.queued > 0 {
+                    stop_job(inflight);
+                    ui.stop_queued = true;
+                    ui.toast = "Ctrl-C 已停".into();
+                    return false;
+                }
+                return true;
+            }
+            room_key(ui, key, &mut hist.items, &mut hist.pos, net_tx, inflight)
+        }
+        Event::Mouse(mouse) => {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left)
+                    if frame::in_transcript(ui, mouse.column, mouse.row) =>
+                {
+                    ui.selection_anchor = Some((mouse.column, mouse.row));
+                    ui.selection_end = Some((mouse.column, mouse.row));
+                }
+                MouseEventKind::Drag(MouseButton::Left) if ui.selection_anchor.is_some() => {
+                    ui.selection_end = Some((mouse.column, mouse.row));
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    let moved = ui.selection_anchor != ui.selection_end;
+                    if !moved {
+                        ui.selection_anchor = None;
+                        ui.selection_end = None;
+                    } else if frame::in_transcript(ui, mouse.column, mouse.row)
+                        && frame::in_transcript(
+                            ui,
+                            ui.selection_anchor.unwrap().0,
+                            ui.selection_anchor.unwrap().1,
+                        )
+                    {
+                        copy_selection(ui);
+                    } else {
+                        ui.selection_anchor = None;
+                        ui.selection_end = None;
+                    }
+                    if !moved
+                        && (tasks::click(ui, net_tx, mouse.column, mouse.row)
+                            || frame::click_active(ui, mouse.column, mouse.row))
+                    {
+                        return false;
+                    }
+                    if !moved
+                        && frame::in_transcript(ui, mouse.column, mouse.row)
+                        && !hand_error(ui, net_tx, mouse.column, mouse.row)
+                        && !click_reply(ui, mouse.column, mouse.row)
+                    {
+                        click_name(ui, mouse.column, mouse.row);
+                    }
+                }
+                _ => {
+                    if !tasks::wheel(ui, mouse.column, mouse.row, mouse.kind) {
+                        wheel(ui, mouse.kind);
+                    }
+                }
+            }
+            false
+        }
+        Event::Resize(_, _) => false,
+        Event::Paste(text) if ui.tasks.page == tasks::Page::Current => {
+            paste_text(ui, &text);
+            hist.pos = None;
+            false
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn is_copy_key(key: &KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && matches!(key.code, KeyCode::Char('c' | 'C'))
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+}
+
+pub(super) fn copy_selection(ui: &mut UiState) -> bool {
+    let Some((start, end)) = ui.selection_anchor.zip(ui.selection_end) else {
+        return false;
+    };
+    let Some(text) = frame::selected_text(ui, start, end).filter(|text| !text.is_empty()) else {
+        return false;
+    };
+    match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+        Ok(()) => ui.toast = "已复制选中文案".into(),
+        Err(e) => ui.toast = format!("复制失败: {e}"),
+    }
+    true
+}
+
+pub(super) fn room_key(
+    ui: &mut UiState,
+    key: KeyEvent,
+    history: &mut Vec<String>,
+    hist_pos: &mut Option<usize>,
+    net_tx: Option<&mpsc::Sender<ClientMsg>>,
+    inflight: &mut Option<Inflight>,
+) -> bool {
+    reset_hint(ui);
+    if ui.tasks.page == tasks::Page::Tasks {
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                tasks::toggle(ui);
+                return false;
+            }
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc => {}
+            _ => return false,
+        }
+    }
+    match key.code {
+        KeyCode::Tab | KeyCode::BackTab
+            if !ui.name.is_empty()
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && hits(ui).is_empty() =>
+        {
+            tasks::toggle(ui);
+        }
+        KeyCode::Enter => {
+            if !ui.images.is_empty() {
+                return submit_images(ui, history, hist_pos, net_tx);
+            }
+            sync_comp(ui);
+            if let Some(hit) = pending_completion(ui) {
+                let submit_now = !hit.replace.ends_with(' ') && hits(ui).len() == 1;
+                apply_hit(ui, &hit);
+                if !submit_now {
+                    return false;
+                }
+            }
+            let text = std::mem::take(&mut ui.input);
+            ui.cursor = 0;
+            *hist_pos = None;
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                return false;
+            }
+            history.push(text.clone());
+            if handle_cmd(ui, &text, net_tx, inflight) {
+                return true;
+            }
+        }
+        KeyCode::Tab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            complete_input(ui);
+        }
+        KeyCode::Char(' ') | KeyCode::Null if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            complete_input(ui);
+        }
+        KeyCode::BackTab => {
+            sync_comp(ui);
+            let n = hits(ui).len();
+            if n > 0 {
+                ui.comp_i = if ui.comp_i == 0 { n - 1 } else { ui.comp_i - 1 };
+            }
+        }
+        KeyCode::Backspace if ui.input.is_empty() && !ui.images.is_empty() => {
+            ui.images.pop();
+            ui.toast = if ui.images.is_empty() {
+                "图片已移除".into()
+            } else {
+                format!("还剩 {} 张图片", ui.images.len())
+            };
+        }
+        KeyCode::Backspace => del_before(&mut ui.input, &mut ui.cursor),
+        KeyCode::Delete => del_at(&mut ui.input, &mut ui.cursor),
+        KeyCode::Left => ui.cursor = ui.cursor.saturating_sub(1),
+        KeyCode::Right => ui.cursor = (ui.cursor + 1).min(ui.input.chars().count()),
+        KeyCode::Home => ui.cursor = 0,
+        KeyCode::End => ui.cursor = ui.input.chars().count(),
+        KeyCode::Up => {
+            sync_comp(ui);
+            let n = hits(ui).len();
+            if n > 0 {
+                ui.comp_i = if ui.comp_i == 0 { n - 1 } else { ui.comp_i - 1 };
+            } else {
+                recall(ui, history, hist_pos, true);
+            }
+        }
+        KeyCode::Down => {
+            sync_comp(ui);
+            let n = hits(ui).len();
+            if n > 0 {
+                ui.comp_i = (ui.comp_i + 1) % n;
+            } else {
+                recall(ui, history, hist_pos, false);
+            }
+        }
+        KeyCode::PageUp | KeyCode::PageDown if ui.tasks.page == tasks::Page::Tasks => {
+            tasks::scroll_page(ui, key.code == KeyCode::PageUp);
+        }
+        KeyCode::PageUp => scroll_by(ui, ui.view_h.max(1) as usize, true),
+        KeyCode::PageDown => scroll_by(ui, ui.view_h.max(1) as usize, false),
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            let bytes = byte_at(&ui.input, ui.cursor);
+            ui.input.replace_range(..bytes, "");
+            ui.cursor = 0;
+        }
+        KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => delete_word(ui),
+        KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            let bytes = byte_at(&ui.input, ui.cursor);
+            ui.input.truncate(bytes);
+        }
+        KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => ui.cursor = 0,
+        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            ui.cursor = ui.input.chars().count()
+        }
+        KeyCode::Esc => {
+            stop_job(inflight);
+            ui.stop_side = true;
+            ui.toast = "Esc 已停".into();
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            insert_at(&mut ui.input, &mut ui.cursor, c);
+            *hist_pos = None;
+        }
+        _ => {}
+    }
+    false
+}
+
+pub(super) fn click_reply(ui: &mut UiState, col: u16, row: u16) -> bool {
+    let Some(text) = ui
+        .reply_marks
+        .iter()
+        .find(|m| row == m.y && col >= m.x && col < m.x.saturating_add(m.w))
+        .map(|m| m.text.clone())
+    else {
+        return false;
+    };
+    let rest = strip_reply(&ui.input);
+    ui.input = if rest.is_empty() {
+        format!("{text}\n")
+    } else {
+        format!("{text}\n{rest}")
+    };
+    ui.cursor = ui.input.chars().count();
+    ui.comp_key.clear();
+    ui.comp_i = 0;
+    ui.toast = "在回这句".into();
+    true
+}
+
+pub(super) fn strip_reply(input: &str) -> String {
+    let Some(rest) = input.strip_prefix("↩ ") else {
+        return input.to_string();
+    };
+    match rest.find('\n') {
+        Some(i) => rest[i + 1..].to_string(),
+        None => String::new(),
+    }
+}
+
+pub(super) fn click_name(ui: &mut UiState, col: u16, row: u16) {
+    let Some(name) = ui
+        .name_marks
+        .iter()
+        .find(|m| row == m.y && col >= m.x && col < m.x.saturating_add(m.w))
+        .map(|m| m.name.clone())
+    else {
+        return;
+    };
+    insert_mention(ui, &name);
+}
+
+pub(super) fn insert_mention(ui: &mut UiState, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    if let Some(Slot::At { start, end, .. }) = slot(&ui.input, ui.cursor) {
+        apply_hit(
+            ui,
+            &Hit {
+                show: format!("@{name}"),
+                hint: String::new(),
+                replace: format!("@{name} "),
+                start,
+                end,
+            },
+        );
+        return;
+    }
+    let chars: Vec<char> = ui.input.chars().collect();
+    let cursor = ui.cursor.min(chars.len());
+    let lead = cursor > 0 && !chars[cursor - 1].is_whitespace();
+    let tail = cursor == chars.len() || !chars[cursor].is_whitespace();
+    let mut piece = String::new();
+    if lead {
+        piece.push(' ');
+    }
+    piece.push('@');
+    piece.push_str(name);
+    if tail {
+        piece.push(' ');
+    }
+    let at = byte_at(&ui.input, cursor);
+    ui.input.insert_str(at, &piece);
+    ui.cursor = cursor + piece.chars().count();
+    ui.comp_key.clear();
+    ui.comp_i = 0;
+}
+
+pub(super) fn insert_at(s: &mut String, cursor: &mut usize, ch: char) {
+    let at = byte_at(s, *cursor);
+    s.insert(at, ch);
+    *cursor += 1;
+}
+
+pub(super) fn del_before(s: &mut String, cursor: &mut usize) {
+    if *cursor == 0 {
+        return;
+    }
+    let end = byte_at(s, *cursor);
+    *cursor -= 1;
+    let start = byte_at(s, *cursor);
+    s.replace_range(start..end, "");
+}
+
+pub(super) fn del_at(s: &mut String, cursor: &mut usize) {
+    let start = byte_at(s, *cursor);
+    if start >= s.len() {
+        return;
+    }
+    let end = byte_at(s, *cursor + 1);
+    s.replace_range(start..end, "");
+}
+
+pub(super) fn delete_word(ui: &mut UiState) {
+    if ui.cursor == 0 {
+        return;
+    }
+    let chars: Vec<char> = ui.input.chars().collect();
+    let mut i = ui.cursor;
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    while i > 0 && !chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    let start = byte_at(&ui.input, i);
+    let end = byte_at(&ui.input, ui.cursor);
+    ui.input.replace_range(start..end, "");
+    ui.cursor = i;
+}
+
+pub(super) fn byte_at(s: &str, cursor: usize) -> usize {
+    s.char_indices()
+        .nth(cursor)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
+}
+
+pub(super) fn recall(ui: &mut UiState, history: &[String], pos: &mut Option<usize>, up: bool) {
+    if history.is_empty() {
+        return;
+    }
+    let next = match (*pos, up) {
+        (None, true) => history.len() - 1,
+        (Some(0), true) => 0,
+        (Some(i), true) => i - 1,
+        (None, false) => return,
+        (Some(i), false) if i + 1 >= history.len() => {
+            *pos = None;
+            ui.input.clear();
+            ui.cursor = 0;
+            return;
+        }
+        (Some(i), false) => i + 1,
+    };
+    *pos = Some(next);
+    ui.input = history[next].clone();
+    ui.cursor = ui.input.chars().count();
+}
+
+pub(super) fn wheel(ui: &mut UiState, kind: MouseEventKind) {
+    match kind {
+        MouseEventKind::ScrollUp => {
+            reset_hint(ui);
+            scroll_by(ui, WHEEL, true);
+        }
+        MouseEventKind::ScrollDown => {
+            reset_hint(ui);
+            scroll_by(ui, WHEEL, false);
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn scroll_by(ui: &mut UiState, n: usize, up: bool) {
+    if up {
+        ui.follow = false;
+        ui.scroll = ui.scroll.saturating_add(n.max(1));
+    } else if ui.scroll <= n {
+        ui.scroll = 0;
+        ui.follow = true;
+    } else {
+        ui.scroll -= n;
+    }
+}
+
+pub(super) fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || loop {
+        match crossterm::event::poll(Duration::from_millis(200)) {
+            Ok(true) => {
+                if let Ok(ev) = crossterm::event::read() {
+                    if let Event::Mouse(mouse) = &ev {
+                        let scroll = matches!(
+                            mouse.kind,
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                        );
+                        let pointer = matches!(
+                            mouse.kind,
+                            MouseEventKind::Down(MouseButton::Left)
+                                | MouseEventKind::Drag(MouseButton::Left)
+                                | MouseEventKind::Up(MouseButton::Left)
+                        );
+                        if !scroll && !pointer {
+                            continue;
+                        }
+                    }
+                    if tx.send(input_note(ev, clipboard::read)).is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(false) => {
+                if tx.is_closed() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    })
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    use crate::client::tui::tests::*;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn image_only_paste_and_enter_sends_multiple_images_without_preview() {
+        let mut ui = sample();
+        for _ in 0..2 {
+            apply_paste(&mut ui, Ok(clipboard::Content::Image(image())));
+        }
+        assert!(ui.input.is_empty());
+        let backend = TestBackend::new(72, 18);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        assert!(text.contains("[图片 ×2]"), "{text}");
+        assert!(!text.contains(&image().data), "{text}");
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut history = Vec::new();
+        room_key(
+            &mut ui,
+            enter(),
+            &mut history,
+            &mut None,
+            Some(&tx),
+            &mut None,
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::Ask { text, images, runner, to: None, .. }
+            if text == "请识别图片内容" && images == vec![image(), image()] && runner.as_deref() == Some(RUMI))
+        );
+        assert!(ui.images.is_empty());
+        assert!(ui.input.is_empty());
+        assert_eq!(history, vec!["请识别图片内容"]);
+    }
+
+    #[test]
+    fn image_routes_follow_mentions_and_dm_view() {
+        for (text, dm, expected_to, expected_runner) in [
+            ("说明这张图", false, None, Some(RUMI)),
+            ("@copilot 看图", false, None, Some(RUMI)),
+            ("@rumi-bot 看图", false, None, Some(RUMI)),
+            ("@bob 看图", false, None, Some("bob")),
+            ("@vision 看图", false, None, Some("vision")),
+            ("@rumi", false, None, Some(RUMI)),
+            ("看图", true, Some("bob"), None),
+        ] {
+            let mut ui = sample();
+            ui.agents.push("vision".into());
+            if dm {
+                ui.view = View::Dm("bob".into());
+            }
+            ui.input = text.into();
+            ui.cursor = ui.input.chars().count();
+            ui.images.push(image());
+            let (tx, mut rx) = mpsc::channel(4);
+            submit_images(&mut ui, &mut Vec::new(), &mut None, Some(&tx));
+            let ClientMsg::Ask {
+                to,
+                runner,
+                images,
+                text: sent, ..
+        } = rx.try_recv().unwrap()
+            else {
+                panic!("expected image request");
+            };
+            assert_eq!(to.as_deref(), expected_to, "{text}");
+            assert_eq!(runner.as_deref(), expected_runner, "{text}");
+            assert_eq!(images, vec![image()]);
+            if text == "@rumi" {
+                assert_eq!(sent, "@rumi 请识别图片内容");
+            } else {
+                assert_eq!(sent, text);
+            }
+        }
+    }
+
+    #[test]
+    fn image_send_failures_preserve_draft() {
+        for failure in ["offline", "full", "closed", "route", "command"] {
+            let mut ui = sample();
+            ui.input = match failure {
+                "route" => "@nobody 看图",
+                "command" => "/help",
+                _ => "看图",
+            }
+            .into();
+            ui.cursor = ui.input.chars().count();
+            ui.images.push(image());
+            let original = ui.input.clone();
+            let (tx, mut rx) = mpsc::channel(1);
+            if failure == "full" {
+                tx.try_send(ClientMsg::Rename {
+                    name: "test".into(),
+                })
+                .unwrap();
+            } else if failure == "closed" {
+                rx.close();
+            }
+            submit_images(
+                &mut ui,
+                &mut Vec::new(),
+                &mut None,
+                (failure != "offline").then_some(&tx),
+            );
+            assert_eq!(ui.input, original, "{failure}");
+            assert_eq!(ui.images, vec![image()], "{failure}");
+            assert!(!ui.toast.is_empty(), "{failure}");
+        }
+    }
+
+    #[test]
+    fn image_paste_failure_preserves_existing_images_and_empty_backspace_removes_one() {
+        let mut ui = sample();
+        ui.images.push(image());
+        apply_paste(&mut ui, Err("无法读取剪贴板".into()));
+        assert_eq!(ui.images, vec![image()]);
+        assert_eq!(ui.toast, "无法读取剪贴板");
+        apply_paste(
+            &mut ui,
+            Ok(clipboard::Content::Image(Image {
+                data: "bad".into(),
+                mime_type: "image/png".into(),
+            })),
+        );
+        assert_eq!(ui.images, vec![image()]);
+        press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        );
+        assert!(ui.images.is_empty());
+    }
+
+    #[test]
+    fn empty_paste_reads_clipboard_image_and_enter_sends_it() {
+        let mut ui = sample();
+        let note = input_note(Event::Paste(String::new()), || {
+            Ok(clipboard::Content::Image(image()))
+        });
+        let Note::Clipboard(content) = note else {
+            panic!("empty paste must read the system clipboard");
+        };
+        apply_paste(&mut ui, content);
+        assert_eq!(ui.images, vec![image()]);
+        assert!(ui.input.is_empty());
+
+        let backend = TestBackend::new(72, 18);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        assert!(frame_text(&term).contains("[图片 ×1]"));
+
+        let (tx, mut rx) = mpsc::channel(4);
+        handle_key(
+            &mut ui,
+            Event::Key(enter()),
+            &mut InputHist::default(),
+            Some(&tx),
+            &mut None,
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::Ask { images, .. } if images == vec![image()]
+        ));
+        assert!(ui.images.is_empty());
+    }
+
+    #[test]
+    fn empty_paste_clipboard_error_is_visible_and_preserves_draft() {
+        let mut ui = sample();
+        ui.input = "看图".into();
+        ui.cursor = 2;
+        ui.images.push(image());
+        let Note::Clipboard(content) =
+            input_note(Event::Paste(String::new()), || Err("无法读取剪贴板".into()))
+        else {
+            panic!("empty paste must read the system clipboard");
+        };
+        apply_paste(&mut ui, content);
+        assert_eq!(ui.toast, "无法读取剪贴板");
+        assert_eq!(ui.input, "看图");
+        assert_eq!(ui.cursor, 2);
+        assert_eq!(ui.images, vec![image()]);
+    }
+
+    #[test]
+    fn nonempty_paste_keeps_event_text_without_reading_clipboard() {
+        for text in ["普通文字", "第一行\r\n第二行", " ", "\n"] {
+            let Note::Key(ev) = input_note(Event::Paste(text.into()), || {
+                panic!("text paste must not read potentially unrelated clipboard images");
+            }) else {
+                panic!("nonempty paste must remain a text event");
+            };
+            assert_eq!(ev, Event::Paste(text.into()));
+        }
+    }
+
+    #[test]
+    fn paste_shortcuts_and_multiline_text_do_not_submit_messages() {
+        assert!(is_paste_key(&KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(is_paste_key(&KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::SUPER
+        )));
+        assert!(!is_paste_key(&KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::NONE
+        )));
+        let mut ui = sample();
+        ui.input = "前后".into();
+        ui.cursor = 1;
+        let (tx, mut rx) = mpsc::channel(4);
+        handle_key(
+            &mut ui,
+            Event::Paste("第一行\r\n第二行".into()),
+            &mut InputHist::default(),
+            Some(&tx),
+            &mut None,
+        );
+        assert_eq!(ui.input, "前第一行\n第二行后");
+        assert_eq!(ui.cursor, "前第一行\n第二行".chars().count());
+        assert!(rx.try_recv().is_err());
+        apply_paste(&mut ui, Ok(clipboard::Content::Text("文字".into())));
+        assert_eq!(ui.input, "前第一行\n第二行文字后");
+    }
+
+    #[test]
+    fn copy_shortcuts_accept_terminal_key_variants() {
+        for modifiers in [KeyModifiers::SUPER, KeyModifiers::CONTROL] {
+            assert!(is_copy_key(&KeyEvent::new(KeyCode::Char('c'), modifiers)));
+            assert!(is_copy_key(&KeyEvent::new(KeyCode::Char('C'), modifiers)));
+        }
+        assert!(!is_copy_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE
+        )));
+    }
+
+    #[test]
+    fn click_name_fills_mention_and_keeps_the_cursor_after_it() {
+        let mut ui = sample();
+        ui.name_marks = vec![NameHit {
+            x: 2,
+            y: 1,
+            w: 3,
+            name: "bob".into(),
+        }];
+        click_name(&mut ui, 2, 1);
+        assert_eq!(ui.input, "@bob ");
+        assert_eq!(ui.cursor, ui.input.chars().count());
+
+        ui.input = "你好".into();
+        ui.cursor = 2;
+        click_name(&mut ui, 4, 1);
+        assert_eq!(ui.input, "你好 @bob ");
+        assert_eq!(ui.cursor, ui.input.chars().count());
+
+        let kept = ui.input.clone();
+        click_name(&mut ui, 0, 0);
+        assert_eq!(ui.input, kept);
+
+        ui.input = "@b".into();
+        ui.cursor = 2;
+        click_name(&mut ui, 2, 1);
+        assert_eq!(ui.input, "@bob ");
+        assert_eq!(ui.cursor, 5);
+    }
+
+    #[test]
+    fn ask_button_sends_the_error_to_rumi() {
+        let mut ui = sample();
+        ui.ask_marks = vec![AskHit {
+            x: 4,
+            y: 2,
+            w: 2,
+            text: "这个报错帮我看一下（bob）：\nerror: boom".into(),
+        }];
+        hand_error(&mut ui, None, 4, 2);
+        assert_eq!(ui.toast, "还没连上，丢不出去");
+
+        let (tx, mut rx) = mpsc::channel(1);
+        hand_error(&mut ui, Some(&tx), 5, 2);
+        match rx.try_recv().unwrap() {
+            ClientMsg::Say { text, ask, runner, ..
+        } => {
+                assert!(ask);
+                assert_eq!(runner.as_deref(), Some(RUMI));
+                assert!(text.contains("error: boom"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(ui.toast, "已丢给 rumi");
+        hand_error(&mut ui, Some(&tx), 1, 1);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn hint_is_dim_and_each_action_has_its_own_line() {
+        let mut ui = sample();
+        ui.toast = "已丢给 rumi".into();
+        let line = super::status::hint(&ui, 48);
+        assert_eq!(line.spans[0].style.fg, Some(ui.palette.dim));
+        assert_ne!(ui.palette.dim, ui.palette.gold);
+        assert!(line
+            .spans
+            .iter()
+            .all(|s| s.style.fg != Some(ui.palette.gold)));
+
+        press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
+        assert!(ui.toast.is_empty(), "typing clears the previous hint");
+        ui.input.clear();
+        ui.cursor = 0;
+
+        ui.view = View::Dm("bob".into());
+        let dm = hint_text(&ui);
+        assert!(dm.contains("私信 · bob"), "{dm}");
+        assert!(dm.contains("命令"), "{dm}");
+        assert!(!dm.contains("已丢给"), "{dm}");
+
+        ui.view = View::Room;
+        ui.busy = true;
+        let again = hint_text(&ui);
+        assert!(again.contains("重连中"), "{again}");
+        assert!(!again.contains("命令"), "{again}");
+
+        ui.name.clear();
+        let boot = hint_text(&ui);
+        assert!(boot.contains("连接中"), "{boot}");
+        assert!(!boot.contains("重连中"), "{boot}");
+
+        ui.busy = false;
+        ui.name = "ada".into();
+        ui.queued = 2;
+        let queued = super::status::hint(&ui, 48);
+        let queued_text = hint_text(&ui);
+        assert!(queued_text.contains("排队 2"), "{queued_text}");
+        assert!(queued
+            .spans
+            .iter()
+            .all(|s| s.style.fg != Some(ui.palette.gold)));
+
+        let mut inflight = None;
+        room_key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut Vec::new(),
+            &mut None,
+            None,
+            &mut inflight,
+        );
+        assert_eq!(ui.toast, "Esc 已停");
+        handle_cmd(&mut ui, "/stop", None, &mut inflight);
+        assert_eq!(ui.toast, "/stop 已停");
+        ui.queued = 1;
+        let quit = handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            &mut InputHist::default(),
+            None,
+            &mut inflight,
+        );
+        assert!(!quit);
+        assert_eq!(ui.toast, "Ctrl-C 已停");
+
+        ui.toast = "Ctrl-C 已停".into();
+        handle_key(
+            &mut ui,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut InputHist::default(),
+            None,
+            &mut inflight,
+        );
+        assert!(ui.toast.is_empty(), "scroll clears the previous hint");
+    }
+
+    #[test]
+    fn reply_icon_quotes_into_the_composer() {
+        let mut ui = sample();
+        ui.reply_marks = vec![ReplyHit {
+            x: 4,
+            y: 2,
+            w: 2,
+            text: "↩ bob：登录态用什么存".into(),
+        }];
+        click_reply(&mut ui, 4, 2);
+        assert_eq!(ui.input, "↩ bob：登录态用什么存\n");
+        assert_eq!(ui.cursor, ui.input.chars().count());
+        assert_eq!(ui.toast, "在回这句");
+
+        ui.input.push_str("接着说");
+        ui.cursor = ui.input.chars().count();
+        ui.reply_marks[0].text = "↩ alice：另一句".into();
+        click_reply(&mut ui, 5, 2);
+        assert_eq!(ui.input, "↩ alice：另一句\n接着说");
+        assert_eq!(ui.cursor, ui.input.chars().count());
+
+        let kept = ui.input.clone();
+        assert!(!click_reply(&mut ui, 0, 0));
+        assert_eq!(ui.input, kept);
+    }
+
+    #[test]
+    fn wheel_scrolls_inside_the_room() {
+        let mut ui = sample();
+        assert!(ui.follow);
+        wheel(&mut ui, MouseEventKind::ScrollUp);
+        assert!(!ui.follow);
+        assert_eq!(ui.scroll, WHEEL);
+        wheel(&mut ui, MouseEventKind::ScrollDown);
+        assert_eq!(ui.scroll, 0);
+        assert!(ui.follow);
+    }
+}

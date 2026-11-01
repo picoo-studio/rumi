@@ -1,0 +1,1033 @@
+//! `rumi send`：静默派发。房间留一行系统通知，再由指定 agent 开跑。
+//!
+//! 派发连接不进 peers，不写进入/离开。任务全文进 Job，通知过长会截断。
+
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
+
+use rumi_core::client::Client;
+
+use crate::protocol::{
+    received_prefix, valid_name, valid_source, Phase, Scope, ServerMsg, DEFAULT_SOURCE,
+};
+
+const LOGIN_WAIT: Duration = Duration::from_secs(10);
+
+/// 这次等待的结局。退出码只从这里来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitEnd {
+    Done,
+    Failed,
+    TimedOut,
+}
+
+pub(crate) fn exit_code(end: WaitEnd) -> i32 {
+    match end {
+        WaitEnd::Done => 0,
+        WaitEnd::Failed => 1,
+        WaitEnd::TimedOut => 2,
+    }
+}
+
+#[derive(Debug)]
+struct SendOpts {
+    from: String,
+    runner: Option<String>,
+    dm: Option<String>,
+    host: String,
+    port: u16,
+    token: String,
+    data: Option<String>,
+    no_wait: bool,
+    timeout: Duration,
+    /// 默认开。失败或没做完会再派，直到验收、交接或卡住。
+    loop_on: bool,
+    loop_max: u32,
+    text: String,
+}
+
+#[derive(Debug)]
+enum Parsed {
+    Help,
+    Send(SendOpts),
+}
+
+pub(crate) async fn entry(args: &[String]) -> i32 {
+    match parse_send_args(args) {
+        Ok(Parsed::Help) => {
+            crate::cli::print_help();
+            exit_code(WaitEnd::Done)
+        }
+        Ok(Parsed::Send(opts)) => execute(opts).await,
+        Err(e) => fail(e),
+    }
+}
+
+fn parse_send_args<I, S>(args: I) -> Result<Parsed, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut from = DEFAULT_SOURCE.to_string();
+    let mut runner = None;
+    let mut dm = None;
+    let mut host = "127.0.0.1".to_string();
+    let mut port = 8787u16;
+    let mut token = String::new();
+    let mut data = None;
+    let mut no_wait = false;
+    let mut timeout = Duration::from_secs(600);
+    let mut loop_on = true;
+    let mut loop_max = crate::agent::job_loop::DEFAULT_MAX;
+    let mut help = false;
+    let mut text = Vec::new();
+
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let a = a.as_ref();
+        match a {
+            "-h" | "--help" => help = true,
+            "--from" => from = next_flag(&mut it, "--from")?,
+            "--to" => runner = Some(next_flag(&mut it, "--to")?),
+            "--dm" => dm = Some(next_flag(&mut it, "--dm")?),
+            "--host" => host = next_flag(&mut it, "--host")?,
+            "--port" => {
+                port = next_flag(&mut it, "--port")?
+                    .parse()
+                    .map_err(|_| "端口不对".to_string())?;
+            }
+            "--token" => token = next_flag(&mut it, "--token")?,
+            "--data" => data = Some(next_flag(&mut it, "--data")?),
+            "--no-wait" => no_wait = true,
+            "--loop" => loop_on = true,
+            "--no-loop" => loop_on = false,
+            "--loop-max" => {
+                let n: u32 = next_flag(&mut it, "--loop-max")?
+                    .parse()
+                    .map_err(|_| "次数不对".to_string())?;
+                if n == 0 || n > crate::agent::job_loop::MAX_CAP {
+                    return Err(format!(
+                        "次数要在 1 到 {} 之间",
+                        crate::agent::job_loop::MAX_CAP
+                    ));
+                }
+                loop_max = n;
+            }
+            "--timeout" => {
+                let secs: u64 = next_flag(&mut it, "--timeout")?
+                    .parse()
+                    .map_err(|_| "超时不对".to_string())?;
+                timeout = Duration::from_secs(secs);
+            }
+            other if other.starts_with('-') => return Err(format!("未知参数 {other}")),
+            other => text.push(other.to_string()),
+        }
+    }
+    if help {
+        return Ok(Parsed::Help);
+    }
+    let text = text.join(" ").trim().to_string();
+    if text.is_empty() {
+        return Err("缺少任务文本".into());
+    }
+    let from = from.trim().to_string();
+    if !valid_source(&from) {
+        return Err("来源 1-24，不能有 /".into());
+    }
+    if let Some(peer) = dm.as_deref() {
+        if !valid_name(peer) {
+            return Err("名字 1-24，不能有空格或 /".into());
+        }
+    }
+    if let Some(who) = runner.as_deref() {
+        if !valid_name(who) {
+            return Err("名字 1-24，不能有空格或 /".into());
+        }
+    }
+    Ok(Parsed::Send(SendOpts {
+        from,
+        runner,
+        dm,
+        host,
+        port,
+        token,
+        data,
+        no_wait,
+        timeout,
+        loop_on,
+        loop_max,
+        text,
+    }))
+}
+
+fn next_flag<I, S>(it: &mut I, flag: &str) -> Result<String, String>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    it.next()
+        .map(|s| s.as_ref().to_string())
+        .ok_or_else(|| format!("缺少 {flag}"))
+}
+
+/// 不给 runner 时，在线 agent 只有一个就用它，否则列出。
+pub(crate) fn pick_runner(explicit: Option<&str>, agents: &[String]) -> Result<String, String> {
+    if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(name.to_string());
+    }
+    let mut names = Vec::new();
+    for name in agents {
+        if !name.is_empty() && !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    match names.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err("没有在线 runner".into()),
+        many => Err(format!("多个 runner，用 --to 指定: {}", many.join(", "))),
+    }
+}
+
+struct Watch {
+    from: String,
+    prefix: String,
+    runner: String,
+    dm: Option<String>,
+    job_id: Option<String>,
+    acked: bool,
+    /// 开了就等到验收、交接或卡住。中途的 done / error 只是一轮。
+    looping: bool,
+}
+
+enum Step {
+    Quiet,
+    Line(String),
+    Done(String),
+    Failed(String),
+    Reject(String),
+}
+
+/// 先认自己的系统通知，再绑定 asker/runner/列对得上的第一段 Prog。
+/// 通知之前的进度不当成这次的。
+fn watch_msg(watch: &mut Watch, msg: &ServerMsg) -> Step {
+    match msg {
+        ServerMsg::Err { message } => Step::Reject(message.clone()),
+        ServerMsg::Sys { text, .. } => {
+            if !watch.acked && text.starts_with(&watch.prefix) {
+                watch.acked = true;
+                Step::Line(text.clone())
+            } else {
+                Step::Quiet
+            }
+        }
+        ServerMsg::Prog {
+            job_id,
+            scope,
+            asker,
+            runner,
+            to,
+            phase,
+            text,
+            ..
+        } => {
+            if !watch.acked
+                || asker != &watch.from
+                || runner != &watch.runner
+                || !same_column(watch, *scope, to)
+            {
+                return Step::Quiet;
+            }
+            if watch.job_id.is_none() {
+                watch.job_id = Some(job_id.clone());
+            } else if watch.job_id.as_deref() != Some(job_id) {
+                return Step::Quiet;
+            }
+            match phase {
+                Phase::Done if watch.looping => Step::Line(text.clone()),
+                Phase::Done => Step::Done(text.clone()),
+                Phase::Error if watch.looping && !hard_stop(text) => Step::Line(text.clone()),
+                Phase::Error => Step::Failed(text.clone()),
+                Phase::Accepted => Step::Done(String::new()),
+                Phase::Blocked => Step::Failed(text.clone()),
+                Phase::Handoff => Step::Done(text.clone()),
+                Phase::Continue if watch.looping => {
+                    let next = text.trim();
+                    if !next.is_empty() {
+                        watch.job_id = Some(next.to_string());
+                        Step::Line(format!("继续 {next}"))
+                    } else {
+                        Step::Quiet
+                    }
+                }
+                _ if text.is_empty() => Step::Quiet,
+                _ => Step::Line(format!("{runner}: {text}")),
+            }
+        }
+        _ => Step::Quiet,
+    }
+}
+
+fn hard_stop(text: &str) -> bool {
+    text == crate::protocol::STOPPED || text == "断线取消"
+}
+
+fn same_column(watch: &Watch, scope: Scope, to: &Option<String>) -> bool {
+    match &watch.dm {
+        Some(peer) => scope == Scope::Dm && to.as_deref() == Some(peer.as_str()),
+        None => scope == Scope::Room,
+    }
+}
+
+async fn execute(opts: SendOpts) -> i32 {
+    let text = opts.text.trim().to_string();
+    if text.is_empty() {
+        return fail("缺少任务文本");
+    }
+    let data = crate::cli::data_dir(opts.data.as_deref());
+    crate::set_data(data.clone());
+    if let Err(e) = crate::cli::ensure_hub(&opts.host, opts.port, &opts.token, &data).await {
+        return fail(e);
+    }
+    let mut client = match Client::connect_silent(&opts.host, opts.port, &opts.token).await {
+        Ok(client) => client,
+        Err(e) => return fail(e),
+    };
+    let agents = match hello(&mut client).await {
+        Ok(agents) => agents,
+        Err(e) => return fail(e),
+    };
+    let runner = if let Some(peer) = opts.dm.clone() {
+        peer
+    } else {
+        match pick_runner(opts.runner.as_deref(), &agents) {
+            Ok(name) => name,
+            Err(e) => return fail(e),
+        }
+    };
+    if let Err(e) = client
+        .assign_with(
+            &text,
+            &opts.from,
+            Some(runner.clone()),
+            opts.dm.clone(),
+            Some(opts.loop_on),
+            Some(opts.loop_max),
+        )
+        .await
+    {
+        return fail(e);
+    }
+    let mut watch = Watch {
+        from: opts.from.clone(),
+        prefix: received_prefix(&opts.from),
+        runner,
+        dm: opts.dm,
+        job_id: None,
+        acked: false,
+        looping: opts.loop_on,
+    };
+    let deadline = Instant::now() + opts.timeout;
+    loop {
+        if opts.no_wait && watch.acked {
+            return exit_code(WaitEnd::Done);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return timed_out();
+        }
+        let msg = match tokio::time::timeout(left, client.recv()).await {
+            Err(_) => return timed_out(),
+            Ok(None) => return fail("连接断了"),
+            Ok(Some(Err(e))) => return fail(e),
+            Ok(Some(Ok(msg))) => msg,
+        };
+        match watch_msg(&mut watch, &msg) {
+            Step::Quiet => {}
+            Step::Line(line) => emit(&line),
+            Step::Done(text) => {
+                emit_result(&text);
+                return exit_code(WaitEnd::Done);
+            }
+            Step::Failed(text) => {
+                emit_result(&text);
+                return exit_code(WaitEnd::Failed);
+            }
+            Step::Reject(message) => return fail(message),
+        }
+    }
+}
+
+async fn hello(client: &mut Client) -> Result<Vec<String>, String> {
+    match tokio::time::timeout(LOGIN_WAIT, client.recv()).await {
+        Err(_) => Err("登录超时".into()),
+        Ok(None) => Err("连接断了".into()),
+        Ok(Some(Err(e))) => Err(e.to_string()),
+        Ok(Some(Ok(ServerMsg::Ok { agents, .. }))) => Ok(agents),
+        Ok(Some(Ok(ServerMsg::Err { message }))) => Err(format!("进不去: {message}")),
+        Ok(Some(Ok(_))) => Err("登录没有回应".into()),
+    }
+}
+
+fn emit(line: &str) {
+    println!("{line}");
+    let _ = io::stdout().flush();
+}
+
+fn emit_result(text: &str) {
+    if !text.is_empty() {
+        emit(text);
+    }
+}
+
+fn fail(msg: impl std::fmt::Display) -> i32 {
+    eprintln!("rumi: {msg}");
+    exit_code(WaitEnd::Failed)
+}
+
+fn timed_out() -> i32 {
+    eprintln!("rumi: 超时");
+    exit_code(WaitEnd::TimedOut)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use rumi_core::client::{Client, Join};
+    use rumi_core::protocol::{ClientKind, ClientMsg, Hist, Phase, Scope, ServerMsg};
+
+    use super::*;
+    use crate::hub::start_hub;
+    use crate::protocol::nid;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn parse(list: &[&str]) -> SendOpts {
+        match parse_send_args(args(list)).unwrap() {
+            Parsed::Send(opts) => opts,
+            Parsed::Help => panic!("help"),
+        }
+    }
+
+    #[test]
+    fn parse_defaults_and_flags() {
+        let opts = parse(&["修一下"]);
+        assert_eq!(opts.from, "Grok Bot");
+        assert_eq!(opts.text, "修一下");
+        assert!(opts.runner.is_none());
+        assert!(opts.dm.is_none());
+        assert_eq!(opts.host, "127.0.0.1");
+        assert_eq!(opts.port, 8787);
+        assert!(opts.token.is_empty());
+        assert!(opts.data.is_none());
+        assert!(!opts.no_wait);
+        assert!(opts.loop_on);
+        assert_eq!(opts.loop_max, crate::agent::job_loop::DEFAULT_MAX);
+        assert_eq!(opts.timeout, Duration::from_secs(600));
+
+        let opts = parse(&[
+            "--from",
+            "pixel",
+            "--to",
+            "mac",
+            "--host",
+            "localhost",
+            "--port",
+            "9",
+            "--token",
+            "s",
+            "--data",
+            "/tmp/rumi",
+            "--timeout",
+            "3",
+            "--no-wait",
+            "hello",
+            "world",
+        ]);
+        assert_eq!(opts.from, "pixel");
+        assert_eq!(parse(&["--from", "Grok Bot", "hi"]).from, "Grok Bot");
+        assert_eq!(opts.runner.as_deref(), Some("mac"));
+        assert_eq!(opts.host, "localhost");
+        assert_eq!(opts.port, 9);
+        assert_eq!(opts.token, "s");
+        assert_eq!(opts.data.as_deref(), Some("/tmp/rumi"));
+        assert!(opts.no_wait);
+        assert!(opts.loop_on);
+        assert_eq!(opts.timeout, Duration::from_secs(3));
+        assert_eq!(opts.text, "hello world");
+
+        let opts = parse(&["--dm", "mac", "悄悄"]);
+        assert_eq!(opts.dm.as_deref(), Some("mac"));
+        assert_eq!(opts.text, "悄悄");
+        assert!(matches!(
+            parse_send_args(args(&["--help"])),
+            Ok(Parsed::Help)
+        ));
+        assert!(matches!(
+            parse_send_args(args(&["-h", "x"])),
+            Ok(Parsed::Help)
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_bad_input() {
+        assert_eq!(parse_send_args(args(&[])).unwrap_err(), "缺少任务文本");
+        assert_eq!(parse_send_args(args(&["  "])).unwrap_err(), "缺少任务文本");
+        assert_eq!(
+            parse_send_args(args(&["--port"])).unwrap_err(),
+            "缺少 --port"
+        );
+        assert_eq!(
+            parse_send_args(args(&["--port", "no"])).unwrap_err(),
+            "端口不对"
+        );
+        assert_eq!(
+            parse_send_args(args(&["--timeout", "x", "hi"])).unwrap_err(),
+            "超时不对"
+        );
+        assert_eq!(
+            parse_send_args(args(&["--from", "a/b", "hi"])).unwrap_err(),
+            "来源 1-24，不能有 /"
+        );
+        assert!(parse_send_args(args(&["--as", "pixel", "hi"]))
+            .unwrap_err()
+            .contains("未知参数"));
+        assert!(parse_send_args(args(&["--nope", "hi"]))
+            .unwrap_err()
+            .contains("未知参数"));
+        assert_eq!(parse(&["--timeout", "0", "hi"]).timeout, Duration::ZERO);
+        assert!(!parse(&["--no-loop", "hi"]).loop_on);
+        assert_eq!(parse(&["--loop-max", "2", "hi"]).loop_max, 2);
+        assert!(parse_send_args(args(&["--loop-max", "0", "hi"])).is_err());
+        assert!(parse_send_args(args(&["--loop-max", "99", "hi"])).is_err());
+    }
+
+    #[test]
+    fn pick_runner_uses_the_only_agent_or_lists() {
+        assert_eq!(pick_runner(None, &["mac".into()]).unwrap(), "mac");
+        assert_eq!(
+            pick_runner(Some("lee"), &["mac".into(), "lee".into()]).unwrap(),
+            "lee"
+        );
+        assert_eq!(
+            pick_runner(Some("  "), &["mac".into()]).unwrap(),
+            "mac",
+            "空白 --to 当没给"
+        );
+        assert_eq!(pick_runner(None, &[]).unwrap_err(), "没有在线 runner");
+        let err = pick_runner(None, &["lee".into(), "mac".into(), "lee".into()]).unwrap_err();
+        assert_eq!(err, "多个 runner，用 --to 指定: lee, mac");
+        assert_eq!(
+            pick_runner(Some("ghost"), &["mac".into()]).unwrap(),
+            "ghost"
+        );
+    }
+
+    #[test]
+    fn exit_code_maps_outcome() {
+        assert_eq!(exit_code(WaitEnd::Done), 0);
+        assert_eq!(exit_code(WaitEnd::Failed), 1);
+        assert_eq!(exit_code(WaitEnd::TimedOut), 2);
+    }
+
+    fn watch(dm: Option<&str>) -> Watch {
+        Watch {
+            from: "Grok Bot".into(),
+            prefix: received_prefix("Grok Bot"),
+            runner: "mac".into(),
+            dm: dm.map(str::to_string),
+            job_id: None,
+            acked: false,
+            looping: false,
+        }
+    }
+
+    fn room_sys(text: &str) -> ServerMsg {
+        ServerMsg::Sys {
+            text: text.into(),
+            ts: 1,
+        }
+    }
+
+    fn room_prog(id: &str, asker: &str, phase: Phase, text: &str) -> ServerMsg {
+        ServerMsg::Prog {
+            job_id: id.into(),
+            scope: Scope::Room,
+            asker: asker.into(),
+            runner: "mac".into(),
+            to: None,
+            phase,
+            text: text.into(),
+            ts: 2,
+        }
+    }
+
+    #[test]
+    fn watch_binds_this_job_and_maps_terminal_phases() {
+        let mut w = watch(None);
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("old", "Grok Bot", Phase::Done, "旧的")),
+            Step::Quiet
+        ));
+        assert!(!w.acked);
+        assert!(matches!(
+            watch_msg(&mut w, &room_sys("从别人收到：ping")),
+            Step::Quiet
+        ));
+        assert!(matches!(
+            watch_msg(&mut w, &room_sys("从 Grok Bot 收到：ping")),
+            Step::Line(line) if line == "从 Grok Bot 收到：ping"
+        ));
+        assert!(w.acked);
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "lee", Phase::Thinking, "别人")),
+            Step::Quiet
+        ));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "Grok Bot", Phase::Thinking, "正在想")),
+            Step::Line(line) if line == "mac: 正在想"
+        ));
+        assert_eq!(w.job_id.as_deref(), Some("j"));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("other", "Grok Bot", Phase::Done, "不是")),
+            Step::Quiet
+        ));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "Grok Bot", Phase::Error, "炸了")),
+            Step::Failed(text) if text == "炸了"
+        ));
+
+        let mut w = watch(None);
+        watch_msg(&mut w, &room_sys("从 Grok Bot 收到：ping"));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "Grok Bot", Phase::Done, "好了")),
+            Step::Done(text) if text == "好了"
+        ));
+
+        let mut w = watch(None);
+        assert!(matches!(
+            watch_msg(&mut w, &ServerMsg::Err { message: "mac 不在线".into() }),
+            Step::Reject(text) if text == "mac 不在线"
+        ));
+    }
+
+    #[test]
+    fn loop_waits_for_accept_and_follows_continue() {
+        let mut w = watch(None);
+        w.looping = true;
+        watch_msg(&mut w, &room_sys("从 Grok Bot 收到：ping"));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "Grok Bot", Phase::Done, "还没好")),
+            Step::Line(text) if text == "还没好"
+        ));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "Grok Bot", Phase::Continue, "j2")),
+            Step::Line(text) if text == "继续 j2"
+        ));
+        assert_eq!(w.job_id.as_deref(), Some("j2"));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "Grok Bot", Phase::Done, "旧的")),
+            Step::Quiet
+        ));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j2", "Grok Bot", Phase::Accepted, "好了")),
+            Step::Done(text) if text.is_empty()
+        ));
+
+        let mut w = watch(None);
+        w.looping = true;
+        watch_msg(&mut w, &room_sys("从 Grok Bot 收到：ping"));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "Grok Bot", Phase::Blocked, "缺权限")),
+            Step::Failed(text) if text == "缺权限"
+        ));
+        let mut w = watch(None);
+        w.looping = true;
+        watch_msg(&mut w, &room_sys("从 Grok Bot 收到：ping"));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "Grok Bot", Phase::Handoff, "交给 scribe")),
+            Step::Done(text) if text == "交给 scribe"
+        ));
+    }
+
+    #[test]
+    fn watch_dm_ignores_room_traffic() {
+        let mut w = watch(Some("mac"));
+        assert!(matches!(
+            watch_msg(&mut w, &room_prog("j", "Grok Bot", Phase::Done, "房间")),
+            Step::Quiet
+        ));
+        watch_msg(&mut w, &room_sys("从 Grok Bot 收到：ping"));
+        let prog = ServerMsg::Prog {
+            job_id: "j".into(),
+            scope: Scope::Dm,
+            asker: "Grok Bot".into(),
+            runner: "mac".into(),
+            to: Some("mac".into()),
+            phase: Phase::Done,
+            text: "悄悄好了".into(),
+            ts: 2,
+        };
+        assert!(matches!(
+            watch_msg(&mut w, &prog),
+            Step::Done(text) if text == "悄悄好了"
+        ));
+    }
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rumi-send-{}-{}", std::process::id(), nid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn opts(port: u16, data: &Path, text: &str) -> SendOpts {
+        SendOpts {
+            from: "Grok Bot".into(),
+            runner: None,
+            dm: None,
+            host: "127.0.0.1".into(),
+            port,
+            token: String::new(),
+            data: Some(data.display().to_string()),
+            no_wait: false,
+            timeout: Duration::from_secs(5),
+            loop_on: true,
+            loop_max: crate::agent::job_loop::DEFAULT_MAX,
+            text: text.into(),
+        }
+    }
+
+    async fn boot() -> (crate::hub::Hub, u16, PathBuf) {
+        let dir = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
+            .await
+            .unwrap();
+        let port = hub.addr.port();
+        (hub, port, dir)
+    }
+
+    async fn join_agent(port: u16, name: &str) -> Client {
+        let mut client = Client::connect("127.0.0.1", port).await.unwrap();
+        client
+            .join(Join {
+                name: name.into(),
+                token: String::new(),
+                agent: true,
+                editor: false,
+                silent: false,
+                device: String::new(),
+                client_kind: ClientKind::Unknown,
+                session: String::new(),
+            })
+            .await
+            .unwrap();
+        let ok = tokio::time::timeout(Duration::from_secs(2), client.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ok, ServerMsg::Ok { .. }), "{ok:?}");
+        client
+    }
+
+    async fn until_job(client: &mut Client) -> ServerMsg {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "no job");
+            let msg = tokio::time::timeout(left, client.recv())
+                .await
+                .expect("timeout")
+                .expect("closed")
+                .expect("frame");
+            if matches!(msg, ServerMsg::Job { .. }) {
+                return msg;
+            }
+        }
+    }
+
+    async fn answer(client: &mut Client, text: &str) {
+        let job = until_job(client).await;
+        let ServerMsg::Job {
+            job_id,
+            scope,
+            asker,
+            to,
+            ..
+        } = job
+        else {
+            unreachable!();
+        };
+        client
+            .send(ClientMsg::Prog {
+                job_id: job_id.clone(),
+                scope,
+                asker: asker.clone(),
+                to: to.clone(),
+                phase: Phase::Thinking,
+                text: "正在想".into(),
+            })
+            .await
+            .unwrap();
+        client
+            .send(ClientMsg::Prog {
+                job_id,
+                scope,
+                asker,
+                to,
+                phase: Phase::Done,
+                text: text.into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn room(port: u16) -> Vec<Hist> {
+        let mut peek = Client::connect_chat("127.0.0.1", port, "peek", "")
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(2), peek.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            ServerMsg::Ok { room, .. } => room,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_waits_for_the_only_runner_and_lands_in_history() {
+        let (hub, port, dir) = boot().await;
+        let mut mac = join_agent(port, "mac").await;
+        let opts = opts(port, &dir, "ping");
+        let run = tokio::spawn(async move { execute(opts).await });
+        answer(&mut mac, "好了").await;
+        assert_eq!(run.await.unwrap(), 0);
+        let room = room(port).await;
+        assert!(room.iter().any(|h| matches!(
+            h,
+            Hist::Sys { text, .. } if text == "从 Grok Bot 收到：ping"
+        )));
+        assert!(room.iter().any(|h| matches!(
+            h,
+            Hist::Prog { phase: Phase::Done, text, asker, runner, .. }
+                if text == "好了" && asker == "Grok Bot" && runner == "mac"
+        )));
+        assert!(!room.iter().any(|h| matches!(h, Hist::Msg { .. })));
+        assert!(!room.iter().any(|h| matches!(
+            h,
+            Hist::Sys { text, .. } if text.contains("离开") || text.contains("rumi-bot")
+        )));
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn send_to_named_runner_when_several_are_online() {
+        let (hub, port, dir) = boot().await;
+        let mut mac = join_agent(port, "mac").await;
+        let _lee = join_agent(port, "lee").await;
+        let mut opts = opts(port, &dir, "问 mac");
+        opts.runner = Some("mac".into());
+        let run = tokio::spawn(async move { execute(opts).await });
+        let job = until_job(&mut mac).await;
+        let ServerMsg::Job {
+            job_id,
+            scope,
+            asker,
+            to,
+            text,
+            ..
+        } = job
+        else {
+            unreachable!();
+        };
+        assert_eq!(text, "问 mac");
+        assert_eq!(asker, "Grok Bot");
+        mac.send(ClientMsg::Prog {
+            job_id,
+            scope,
+            asker,
+            to,
+            phase: Phase::Done,
+            text: "mac 答了".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(run.await.unwrap(), 0);
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn several_runners_without_to_does_not_post() {
+        let (hub, port, dir) = boot().await;
+        let _mac = join_agent(port, "mac").await;
+        let _lee = join_agent(port, "lee").await;
+        let code = execute(opts(port, &dir, "不要发出去")).await;
+        assert_eq!(code, 1);
+        let room = room(port).await;
+        assert!(!room.iter().any(|h| matches!(
+            h,
+            Hist::Msg { text, .. } | Hist::Sys { text, .. } if text.contains("不要发出去")
+        )));
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dispatch_does_not_enter_or_leave() {
+        let (hub, port, dir) = boot().await;
+        let mut mac = join_agent(port, "mac").await;
+        let opts = opts(port, &dir, "通知");
+        let run = tokio::spawn(async move { execute(opts).await });
+        answer(&mut mac, "好了").await;
+        assert_eq!(run.await.unwrap(), 0);
+        let mut peek = Client::connect_chat("127.0.0.1", port, "peek", "")
+            .await
+            .unwrap();
+        let ok = tokio::time::timeout(Duration::from_secs(2), peek.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ServerMsg::Ok { peers, room, .. } = ok else {
+            panic!("{ok:?}");
+        };
+        assert!(peers.iter().any(|p| p == "mac"));
+        assert!(!peers
+            .iter()
+            .any(|p| { p == "Grok Bot" || p == "send" || p == "rumi-bot" || p.starts_with('~') }));
+        assert!(room.iter().any(|h| matches!(
+            h,
+            Hist::Sys { text, .. } if text == "从 Grok Bot 收到：通知"
+        )));
+        assert!(!room.iter().any(|h| matches!(
+            h,
+            Hist::Sys { text, .. } if text.contains("离开") || text.contains("rumi-bot") || text.contains("send 进入")
+        )));
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn missing_runner_fails_without_a_room_line() {
+        let (hub, port, dir) = boot().await;
+        let _mac = join_agent(port, "mac").await;
+        let mut opts = opts(port, &dir, "没人");
+        opts.runner = Some("ghost".into());
+        assert_eq!(execute(opts).await, 1);
+        let room = room(port).await;
+        assert!(!room.iter().any(|h| matches!(
+            h,
+            Hist::Msg { text, .. } | Hist::Sys { text, .. } if text.contains("没人")
+        )));
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_timeout_is_exit_two() {
+        let (hub, port, dir) = boot().await;
+        let _mac = join_agent(port, "mac").await;
+        let mut opts = opts(port, &dir, "别回");
+        opts.timeout = Duration::from_millis(400);
+        assert_eq!(execute(opts).await, exit_code(WaitEnd::TimedOut));
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn no_wait_returns_after_the_say_is_in_the_room() {
+        let (hub, port, dir) = boot().await;
+        let mut mac = join_agent(port, "mac").await;
+        let mut opts = opts(port, &dir, "先走");
+        opts.no_wait = true;
+        assert_eq!(execute(opts).await, 0);
+        let job = until_job(&mut mac).await;
+        assert!(
+            matches!(job, ServerMsg::Job { text, asker, .. } if text == "先走" && asker == "Grok Bot")
+        );
+        let room = room(port).await;
+        assert!(room.iter().any(|h| matches!(
+            h,
+            Hist::Sys { text, .. } if text == "从 Grok Bot 收到：先走"
+        )));
+        assert!(!room.iter().any(|h| matches!(
+            h,
+            Hist::Sys { text, .. } if text.contains("离开") || text.contains("rumi-bot")
+        )));
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dm_is_a_normal_ask_and_is_stored() {
+        let (hub, port, dir) = boot().await;
+        let mut mac = join_agent(port, "mac").await;
+        let mut opts = opts(port, &dir, "私信");
+        opts.dm = Some("mac".into());
+        let run = tokio::spawn(async move { execute(opts).await });
+        let job = until_job(&mut mac).await;
+        let ServerMsg::Job {
+            job_id,
+            scope,
+            asker,
+            to,
+            text,
+            ..
+        } = job
+        else {
+            unreachable!();
+        };
+        assert_eq!(scope, Scope::Dm);
+        assert_eq!(text, "私信");
+        assert_eq!(asker, "Grok Bot");
+        mac.send(ClientMsg::Prog {
+            job_id,
+            scope,
+            asker,
+            to,
+            phase: Phase::Done,
+            text: "私信好了".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(run.await.unwrap(), 0);
+        drop(mac);
+        let mut back = Client::connect_chat("127.0.0.1", port, "mac", "")
+            .await
+            .unwrap();
+        let ok = tokio::time::timeout(Duration::from_secs(2), back.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ServerMsg::Ok {
+            dm, room, peers, ..
+        } = ok
+        else {
+            panic!("{ok:?}");
+        };
+        assert!(!peers.iter().any(|p| p == "Grok Bot" || p == "rumi-bot"));
+        assert!(dm.iter().any(|h| matches!(
+            h,
+            Hist::Sys { text, .. } if text == "从 Grok Bot 收到：私信"
+        )));
+        assert!(dm.iter().any(|h| matches!(
+            h,
+            Hist::Prog { phase: Phase::Done, text, .. } if text == "私信好了"
+        )));
+        assert!(!room.iter().any(|h| matches!(
+            h,
+            Hist::Msg { text, .. } if text == "私信"
+        )));
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

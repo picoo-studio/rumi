@@ -1,28 +1,13 @@
-mod archive;
-mod backends;
+mod agent;
 mod cli;
-mod compact;
-mod copilot;
-mod device;
-mod http;
+mod client;
 mod hub;
-mod intent;
-mod job_loop;
 mod jobs;
 mod jobs_cli;
-mod ledger;
-mod local_intent;
-mod perm;
-mod prompt;
+pub(crate) mod offline;
 mod protocol;
-mod send;
-mod theme;
-mod tools;
-mod tui;
 mod wire;
-
-#[cfg(test)]
-mod core_client;
+pub(crate) mod workflow;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

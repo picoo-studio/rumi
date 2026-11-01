@@ -1,0 +1,693 @@
+//! 会话事件循环：键盘、网络、任务完成都是 Note。主循环不 sync 等 Copilot。
+//! Job：普通 ask 同时一个 inflight。rumi 执行中可再接一段，池子两段；第二段判续、改、停，从第一段运行日志汇总用户看不到的进展，日志不进房间。断线把任务标成待重新指派，重连后重新 Say，等新 Job 再跑。
+//! 不要对旧 job_id 发 Prog。完成回推：Prog 发回 hub，由房间汇合。/stop 才清队列。
+//! /clear 清空当前这列。hub 丢掉这段历史，下一句没有最近。
+//! 画面在同目录的部位文件里。这里不要加绘制。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{self, Stdout, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, Clear, ClearType,
+    EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::Frame;
+use ratatui::Terminal;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+
+use crate::agent::copilot::{self, Ev, Opts};
+use crate::agent::intent::{self, Intent};
+use crate::cli::ensure_hub;
+use crate::client::theme::{self, Palette};
+use crate::protocol::{
+    valid_name, validate_images, Backend, ClientKind, ClientMsg, Device, Hist, Image, Phase, Scope,
+    ServerMsg, RUMI, STOPPED,
+};
+use crate::wire::{read_msg, skippable_frame, write_msg};
+
+mod clipboard;
+mod composer;
+mod frame;
+mod paint;
+mod status;
+mod suggest;
+mod tasks;
+mod transcript;
+mod workflow_ui;
+
+use frame::draw;
+
+const WHEEL: usize = 3;
+const RECONNECT_MAX: u32 = 6;
+const RECONNECT_STABLE: Duration = Duration::from_secs(8);
+
+mod agents;
+mod commands;
+mod completion;
+mod input;
+mod jobs_queue;
+mod jobs_run;
+mod mentions;
+mod net_apply;
+mod reconnect;
+mod run_log;
+mod state;
+mod terminal;
+mod update;
+
+use agents::*;
+use commands::*;
+use completion::*;
+use input::*;
+use jobs_queue::*;
+use jobs_run::*;
+use mentions::*;
+use net_apply::*;
+use reconnect::*;
+use run_log::*;
+pub use state::ClientOpts;
+use state::*;
+use terminal::*;
+use update::*;
+
+pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
+    let mut term = RawTerm::enter()?;
+    let (tx, mut rx) = mpsc::unbounded_channel::<Note>();
+    let _keys = spawn_keys(tx.clone());
+    let host_name = machine_name();
+    let login = if let Some(name) = opts.name.clone() {
+        name
+    } else {
+        saved_name().unwrap_or_default()
+    };
+    let mut ui = UiState {
+        name: String::new(),
+        peers: Vec::new(),
+        devices: Vec::new(),
+        agents: Vec::new(),
+        mounts: Vec::new(),
+        backends: Vec::new(),
+        places: HashMap::new(),
+        drop_voice: None,
+        rewarm: None,
+        view: View::Room,
+        bubbles: Vec::new(),
+        input: String::new(),
+        images: Vec::new(),
+        cursor: 0,
+        scroll: 0,
+        follow: true,
+        toast: String::new(),
+        accept_dm: opts.accept_dm,
+        allow_tools: opts.allow_tools,
+        queued: 0,
+        spin: 0,
+        unread: HashSet::new(),
+        login,
+        host_name,
+        busy: false,
+        want_join: None,
+        view_h: 1,
+        comp_i: 0,
+        comp_key: String::new(),
+        stop_queued: false,
+        stop_side: false,
+        want_restart: false,
+        want_reload: false,
+        want_update: false,
+        want_reconnect: false,
+        palette: theme::load(),
+        selectable_lines: Vec::new(),
+        transcript_origin: (0, 0),
+        transcript_size: (0, 0),
+        selection_anchor: None,
+        selection_end: None,
+        ask_marks: Vec::new(),
+        reply_marks: Vec::new(),
+        name_marks: Vec::new(),
+        active_expanded: false,
+        active_toggle: None,
+        tasks: tasks::State::default(),
+    };
+    let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
+    let mut recon_fails: u32 = 0;
+    let mut up_at: Option<Instant> = None;
+    let recon_gen = Arc::new(AtomicU64::new(0));
+    let mut job_gen = 0u64;
+    let mut reissue_wait: u32 = 0;
+    let mut queue: VecDeque<JobReq> = VecDeque::new();
+    let mut inflight: Option<Inflight> = None;
+    let mut side: Option<Inflight> = None;
+    let mut side_gen = 0u64;
+    let mut voices: HashMap<String, (u64, JobReq, watch::Sender<bool>)> = HashMap::new();
+    let mut voice_gen = 0u64;
+    let mut voice_rx = copilot::subscribe_voices();
+    let bin = copilot::which_bin();
+    let cwd = copilot::cwd();
+    let warm_bin = bin.clone();
+    tokio::spawn(async move {
+        let _ = copilot::warm(warm_bin, true).await;
+    });
+    let mut input_hist = InputHist::default();
+
+    if !ui.login.is_empty() {
+        ui.busy = true;
+        ui.toast = "连接中".into();
+        spawn_boot(
+            tx.clone(),
+            opts.host.clone(),
+            opts.port,
+            opts.token.clone(),
+            ui.login.clone(),
+            opts.data.clone(),
+            opts.edit,
+        );
+    }
+
+    loop {
+        term.draw(|f| draw(f, &mut ui))?;
+        let thinking = ui
+            .bubbles
+            .iter()
+            .any(|b| visible(b, &ui) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
+        let note = tokio::select! {
+            biased;
+            note = rx.recv() => note,
+            _ = voice_rx.changed() => {
+                let pulse = voice_rx.borrow().clone();
+                if !pulse.name.is_empty() {
+                    if let Some(net) = &net_tx {
+                        let _ = net.try_send(ClientMsg::Ready {
+                            name: pulse.name,
+                            on: pulse.ready,
+                        });
+                    }
+                }
+                continue;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(80)), if thinking => {
+                ui.spin = ui.spin.wrapping_add(1);
+                continue;
+            }
+        };
+        ui.spin = ui.spin.wrapping_add(1);
+        let Some(note) = note else { break };
+        match note {
+            Note::Key(ev) => {
+                if handle_key(&mut ui, ev, &mut input_hist, net_tx.as_ref(), &mut inflight) {
+                    break;
+                }
+                if ui.want_reload {
+                    ui.want_reload = false;
+                    ui.toast = "重启 hub 和 TUI".into();
+                    term.draw(|f| draw(f, &mut ui))?;
+                    match crate::cli::reload_hub(&opts.host, opts.port, &opts.token, &opts.data)
+                        .await
+                    {
+                        Ok(()) => {
+                            ui.want_restart = true;
+                            break;
+                        }
+                        Err(e) => {
+                            crate::log_err(&opts.data, &format!("/reload: {e}"));
+                            ui.toast = e;
+                        }
+                    }
+                }
+                if ui.want_update {
+                    ui.want_update = false;
+                    ui.toast = "在编译".into();
+                    spawn_update(tx.clone());
+                }
+                if let Some(name) = ui.drop_voice.take() {
+                    if let Some((_, _, cancel)) = voices.remove(&name) {
+                        let _ = cancel.send(true);
+                    }
+                    copilot::drop_voice(&name);
+                    if ui.rewarm.as_deref() == Some(name.as_str()) {
+                        ui.rewarm = None;
+                        let dir = voice_dir(&ui, &name, &cwd);
+                        warm_mounted(&name, &dir);
+                    }
+                }
+                if ui.stop_side {
+                    if let Some(job) = side.take() {
+                        let _ = job.cancel.send(true);
+                    }
+                    ui.stop_side = false;
+                }
+                if ui.stop_queued {
+                    if let Some(job) = inflight.take() {
+                        let _ = job.cancel.send(true);
+                    }
+                    if let Some(job) = side.take() {
+                        let _ = job.cancel.send(true);
+                    }
+                    for (_, (_, _, cancel)) in voices.drain() {
+                        let _ = cancel.send(true);
+                    }
+                    reject_queue(&mut queue, net_tx.as_ref());
+                    reissue_wait = 0;
+                    ui.queued = queue.len();
+                    ui.stop_queued = false;
+                }
+                if let Some(name) = ui.want_join.take() {
+                    ui.want_reconnect = false;
+                    if net_tx.is_some() {
+                        if let Some(tx) = net_tx.as_ref() {
+                            let _ = tx.try_send(ClientMsg::Rename { name });
+                        }
+                    } else {
+                        recon_fails = 0;
+                        recon_gen.fetch_add(1, Ordering::SeqCst);
+                        ui.login = name.clone();
+                        ui.busy = true;
+                        ui.toast = format!("正在以 {name} 连接");
+                        spawn_boot(
+                            tx.clone(),
+                            opts.host.clone(),
+                            opts.port,
+                            opts.token.clone(),
+                            name,
+                            opts.data.clone(),
+                            opts.edit,
+                        );
+                    }
+                }
+                if ui.want_reconnect {
+                    ui.want_reconnect = false;
+                    if net_tx.is_some() {
+                        ui.toast = "还连着".into();
+                    } else {
+                        let who = if ui.name.is_empty() {
+                            ui.login.clone()
+                        } else {
+                            ui.name.clone()
+                        };
+                        if who.is_empty() {
+                            ui.toast = "先起名，再重连".into();
+                        } else {
+                            recon_fails = 0;
+                            recon_gen.fetch_add(1, Ordering::SeqCst);
+                            ui.login = who.clone();
+                            ui.busy = true;
+                            ui.toast = "重连中".into();
+                            spawn_boot(
+                                tx.clone(),
+                                opts.host.clone(),
+                                opts.port,
+                                opts.token.clone(),
+                                who,
+                                opts.data.clone(),
+                                opts.edit,
+                            );
+                        }
+                    }
+                }
+            }
+            Note::Boot(result) => {
+                ui.busy = false;
+                match result {
+                    Ok((read, write)) => {
+                        let again = recon_fails > 0;
+                        if !ui.login.is_empty() {
+                            ui.name = ui.login.clone();
+                        }
+                        save_name(&ui.name);
+                        up_at = Some(Instant::now());
+                        recon_gen.fetch_add(1, Ordering::SeqCst);
+                        let (sx, sr) = mpsc::channel(64);
+                        net_tx = Some(sx);
+                        let notes = tx.clone();
+                        tokio::spawn(net_loop(read, write, sr, notes));
+                        let pump = pump_job(
+                            &mut inflight,
+                            &mut queue,
+                            net_tx.as_ref(),
+                            &tx,
+                            CopilotLoc {
+                                bin: &bin,
+                                cwd: &cwd,
+                            },
+                            &mut job_gen,
+                            &ui.name,
+                        );
+                        if pump.reissued {
+                            reissue_wait = reissue_wait.saturating_add(1);
+                        }
+                        ui.queued = queue.len();
+                        note_pump(&mut ui, &pump, again, true);
+                    }
+                    Err(e) => {
+                        if ui.name.is_empty() {
+                            ui.toast = e;
+                        } else {
+                            let why = format!("重连失败: {e}");
+                            schedule_reconnect(
+                                &mut ui,
+                                &mut recon_fails,
+                                &recon_gen,
+                                &tx,
+                                &opts,
+                                &why,
+                            );
+                        }
+                    }
+                }
+            }
+            Note::Clipboard(content) => apply_paste(&mut ui, content),
+            Note::Srv(msg) => {
+                if let ServerMsg::Compact { id, prompt } = msg {
+                    if let Some(net) = net_tx.clone() {
+                        let bin = bin.clone();
+                        let cwd = cwd.clone();
+                        ui.toast = "正在压缩上下文".into();
+                        tokio::spawn(async move {
+                            let (summary, error) = match copilot::compact(bin, cwd, prompt).await {
+                                Ok(summary) => (summary, String::new()),
+                                Err(error) => (String::new(), error),
+                            };
+                            if let Err(e) = net
+                                .send(ClientMsg::CompactResult { id, summary, error })
+                                .await
+                            {
+                                crate::log_err_here(&format!("压缩结果发送失败：{e}"));
+                            }
+                        });
+                    }
+                } else if let ServerMsg::Job {
+                    job_id,
+                    scope,
+                    asker,
+                    to,
+                    text,
+                    images,
+                    transcript,
+                    edit,
+                    rumi,
+                    review,
+                    voice,
+                    prior,
+                    duty,
+                    chat,
+                    task,
+                } = msg
+                {
+                    let req = JobReq {
+                        job_id,
+                        scope,
+                        asker,
+                        to,
+                        text,
+                        images,
+                        transcript,
+                        edit,
+                        rumi,
+                        review,
+                        reissue: false,
+                        voice,
+                        prior,
+                        duty,
+                        chat,
+                        task,
+                    };
+                    let voiced = req.chat || (!req.voice.is_empty() && req.voice != ui.name);
+                    if voiced && (req.scope != Scope::Dm || ui.accept_dm) {
+                        if let Some(net) = net_tx.clone() {
+                            voice_gen = voice_gen.wrapping_add(1);
+                            let gen = voice_gen;
+                            let name = voice_job_key(&req);
+                            let dir = voice_dir(&ui, &req.voice, &cwd);
+                            let role = voice_context(&ui, &req.voice);
+                            let kept = req.clone();
+                            let cancel =
+                                start_voice(req, net, tx.clone(), &bin, &dir, role, true, gen);
+                            voices.insert(name, (gen, kept, cancel));
+                        }
+                    } else if req.scope == Scope::Dm && !ui.accept_dm {
+                        if reissue_wait > 0 {
+                            reissue_wait = reissue_wait.saturating_sub(1);
+                            note_retry_fail(&mut ui, "未接受私信任务");
+                        }
+                        if let Some(net) = &net_tx {
+                            let _ = net.try_send(prog(&req, Phase::Error, "未接受私信任务".into()));
+                        }
+                    } else {
+                        match admit(
+                            inflight.is_some(),
+                            side.is_some(),
+                            req.rumi,
+                            tracked(&inflight, &side, &queue, &req.job_id),
+                        ) {
+                            Admit::Skip => {}
+                            Admit::Queue => {
+                                reissue_wait = reissue_wait.saturating_sub(1);
+                                queue.push_back(req);
+                                ui.queued = queue.len();
+                            }
+                            Admit::Start => {
+                                if let Some(net) = net_tx.clone() {
+                                    reissue_wait = reissue_wait.saturating_sub(1);
+                                    job_gen = job_gen.wrapping_add(1);
+                                    inflight = Some(start_job(
+                                        req,
+                                        net,
+                                        tx.clone(),
+                                        &bin,
+                                        &cwd,
+                                        true,
+                                        job_gen,
+                                    ));
+                                }
+                            }
+                            Admit::Side => {
+                                if let Some(net) = net_tx.clone() {
+                                    if let Some(main) = inflight.as_ref() {
+                                        let cancel = main.cancel.clone();
+                                        let log = main.log.clone();
+                                        reissue_wait = reissue_wait.saturating_sub(1);
+                                        side_gen = side_gen.wrapping_add(1);
+                                        side = Some(start_side(
+                                            req,
+                                            net,
+                                            tx.clone(),
+                                            &bin,
+                                            &cwd,
+                                            cancel,
+                                            log,
+                                            side_gen,
+                                        ));
+                                    } else {
+                                        reissue_wait = reissue_wait.saturating_sub(1);
+                                        queue.push_back(req);
+                                        ui.queued = queue.len();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let ServerMsg::Err { message } = msg {
+                    if reissue_wait > 0 {
+                        reissue_wait = reissue_wait.saturating_sub(1);
+                        note_retry_fail(&mut ui, &message);
+                    } else {
+                        apply_server(&mut ui, ServerMsg::Err { message });
+                    }
+                } else {
+                    if let ServerMsg::Cancel { ref job_id } = msg {
+                        for slot in [&inflight, &side].into_iter().flatten() {
+                            if slot.job.job_id == *job_id {
+                                let _ = slot.cancel.send(true);
+                            }
+                        }
+                        for (_, job, cancel) in voices.values() {
+                            if job.job_id == *job_id {
+                                let _ = cancel.send(true);
+                            }
+                        }
+                    }
+                    if let ServerMsg::Cleared {
+                        scope,
+                        ref a,
+                        ref b,
+                    } = msg
+                    {
+                        drop_cleared_work(
+                            &mut inflight,
+                            &mut side,
+                            &mut queue,
+                            &mut voices,
+                            scope,
+                            a,
+                            b,
+                            &ui.name,
+                        );
+                        ui.queued = queue.len();
+                    }
+                    let joined = matches!(msg, ServerMsg::Ok { .. });
+                    apply_server(&mut ui, msg);
+                    if joined {
+                        if let Some(net) = &net_tx {
+                            if net.try_send(ClientMsg::Tasks).is_err() {
+                                ui.toast = "任务列表请求没发出去".into();
+                            }
+                            for name in &ui.mounts {
+                                if name == RUMI {
+                                    continue;
+                                }
+                                let _ = net.try_send(ClientMsg::Mount {
+                                    name: name.clone(),
+                                    on: true,
+                                    cwd: None,
+                                    context: None,
+                                });
+                                let dir = voice_dir(&ui, name, &cwd);
+                                warm_mounted(name, &dir);
+                            }
+                        }
+                    }
+                }
+            }
+            Note::Down(why) => {
+                if suspend(&mut inflight, &mut side, &mut queue) {
+                    reissue_wait = 0;
+                }
+                for (_, (_, _, cancel)) in voices.drain() {
+                    let _ = cancel.send(true);
+                }
+                ui.queued = queue.len();
+                let path = crate::log_err(&opts.data, &format!("连接断了: {why}"));
+                let shown = format!("连接断了: {why}");
+                for b in &mut ui.bubbles {
+                    if matches!(b.phase, Phase::Thinking | Phase::Streaming) {
+                        b.phase = Phase::Error;
+                        if b.text.is_empty() {
+                            b.text = shown.clone();
+                        }
+                        b.status.clear();
+                    }
+                }
+                ui.bubbles.push(Bubble {
+                    job_id: None,
+                    scope: Scope::Room,
+                    peer: None,
+                    kind: Kind::Sys,
+                    from: RUMI.into(),
+                    text: format!("{shown} · {path}"),
+                    status: String::new(),
+                    phase: Phase::Done,
+                    ts: crate::protocol::now_ms(),
+                });
+                ui.toast = format!("{shown} · {path}");
+                net_tx = None;
+                if !ui.want_restart {
+                    let up_for = up_at.take().map(|t| t.elapsed());
+                    if reset_fail_streak(up_for) {
+                        recon_fails = 0;
+                    }
+                    let why = ui.toast.clone();
+                    schedule_reconnect(&mut ui, &mut recon_fails, &recon_gen, &tx, &opts, &why);
+                }
+            }
+            Note::Update(result) => match result {
+                Ok(()) => {
+                    ui.want_restart = true;
+                    ui.toast = "编译好了，重启".into();
+                    break;
+                }
+                Err(e) => ui.toast = e,
+            },
+            Note::JobIdle(gen) => {
+                let stale = inflight.as_ref().is_some_and(|j| j.gen != gen);
+                if inflight.as_ref().is_some_and(|j| j.gen == gen) {
+                    inflight = None;
+                }
+                if !stale {
+                    let pump = pump_job(
+                        &mut inflight,
+                        &mut queue,
+                        net_tx.as_ref(),
+                        &tx,
+                        CopilotLoc {
+                            bin: &bin,
+                            cwd: &cwd,
+                        },
+                        &mut job_gen,
+                        &ui.name,
+                    );
+                    if pump.reissued {
+                        reissue_wait = reissue_wait.saturating_add(1);
+                    }
+                    note_pump(&mut ui, &pump, false, false);
+                }
+                fill_side(
+                    &mut side,
+                    &mut inflight,
+                    &mut queue,
+                    net_tx.as_ref(),
+                    &tx,
+                    &bin,
+                    &cwd,
+                    &mut side_gen,
+                );
+                ui.queued = queue.len();
+            }
+            Note::SideIdle(gen) => {
+                if side.as_ref().is_some_and(|j| j.gen == gen) {
+                    side = None;
+                }
+                if inflight.is_none() {
+                    let pump = pump_job(
+                        &mut inflight,
+                        &mut queue,
+                        net_tx.as_ref(),
+                        &tx,
+                        CopilotLoc {
+                            bin: &bin,
+                            cwd: &cwd,
+                        },
+                        &mut job_gen,
+                        &ui.name,
+                    );
+                    if pump.reissued {
+                        reissue_wait = reissue_wait.saturating_add(1);
+                    }
+                    note_pump(&mut ui, &pump, false, false);
+                }
+                fill_side(
+                    &mut side,
+                    &mut inflight,
+                    &mut queue,
+                    net_tx.as_ref(),
+                    &tx,
+                    &bin,
+                    &cwd,
+                    &mut side_gen,
+                );
+                ui.queued = queue.len();
+            }
+            Note::VoiceIdle(name, gen) => {
+                if voices.get(&name).is_some_and(|(g, _, _)| *g == gen) {
+                    voices.remove(&name);
+                }
+            }
+        }
+    }
+    Ok(ui.want_restart)
+}
+
+#[cfg(test)]
+mod reporting_tests;
+#[cfg(test)]
+mod tests;

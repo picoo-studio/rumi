@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::client::tui::{self, ClientOpts};
 use crate::hub::start_hub;
 use crate::protocol::valid_name;
-use crate::tui::{self, ClientOpts};
 
 struct Args {
     serve: bool,
@@ -29,7 +29,7 @@ struct Args {
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.first().map(String::as_str) == Some("send") {
-        let code = crate::send::entry(&raw[1..]).await;
+        let code = crate::client::send::entry(&raw[1..]).await;
         std::process::exit(code);
     }
     if matches!(raw.first().map(String::as_str), Some("jobs" | "log")) {
@@ -43,7 +43,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let data = data_dir(args.data.as_deref());
     crate::set_data(data.clone());
-    crate::prompt::init_agent(&data)?;
+    crate::agent::prompt::init_agent(&data)?;
     if args.serve {
         let hub = start_hub(&args.host, args.port, args.token.clone(), data.clone()).await?;
         let http_port = args.http_port;

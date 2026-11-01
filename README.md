@@ -4,11 +4,14 @@ A multi-client chat room. One machine runs the hub. Desktop clients can attach a
 
 The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (hub and TUI) uses that crate.
 
-Workbench features are split by file ownership. HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow the permissions allowlist below. The matrix and merge order are in [docs/workbench.md](docs/workbench.md).
+HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow the permissions allowlist below.
+### Local-first workflow (design in progress on `local`)
+
+This workflow is **not implemented**; there is no supported `/workflow` command yet. **Human review is only two files:** [requirements (G1)](docs/local-first-workflow-requirements.md) and [plan (G2)](docs/local-first-workflow-plan.md). Former spec/baseline content lives as appendices inside those two files—see [docs/README.md](docs/README.md). The optional [`scripts/prepare-local-model.sh`](scripts/prepare-local-model.sh) is manual environment preparation for Ollama/local-intent experiments, not part of workflow execution and not authorized by the current plan.
 
 ## Context the agent sees
 
-Each room or DM job gets a bounded pack with labeled sections, not the archive dumped in whole. Budgets live in `src/prompt.rs`.
+Each room or DM job gets a bounded pack with labeled sections, not the archive dumped in whole. Budgets live in `src/agent/prompt.rs`.
 
 `rumi-bot` unifies the former `@rumi` and `@copilot` entry points and is
 automatically mounted on the active editing workspace. Both old names remain
@@ -82,7 +85,7 @@ Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可
 完整长任务链路（需 Node.js，无付费模型、不影响当前服务）：
 
 ```sh
-cargo test --lib tui::reporting_tests
+cargo test --lib client::tui::reporting_tests
 cargo test --lib copilot::tests
 cargo test --workspace milestone
 ```
@@ -164,16 +167,16 @@ A frame is a 4-byte little-endian length prefix plus one JSON object tagged with
 
 ## Custom tools
 
-Local tools are registered in `src/tools/` and advertised on `session.create` (`tools`). The Copilot CLI stays unchanged. When it asks the client to run a tool (`external_tool.requested`, or the older `tool.call`), rumi runs the registered handler and answers with `session.tools.handlePendingToolCall` (v2: the `tool.call` result).
+Local tools are registered in `src/agent/tools/` and advertised on `session.create` (`tools`). The Copilot CLI stays unchanged. When it asks the client to run a tool (`external_tool.requested`, or the older `tool.call`), rumi runs the registered handler and answers with `session.tools.handlePendingToolCall` (v2: the `tool.call` result).
 
 `rumi_echo` is the demo. It takes a string argument `text` and returns that string. GitHub, Teambition, and DingTalk bridges register on this same hook later; they are not in this tree.
 
-Every call goes through `PermissionPolicy` (`src/perm.rs`): the data directory's `permissions.json`, the same allowlist as Copilot tool approvals. No file means allow-all. A name or wildcard in `allow` (for example `rumi_echo` or `rumi_*`) is what puts that tool on `session.create`.
+Every call goes through `PermissionPolicy` (`src/agent/perm.rs`): the data directory's `permissions.json`, the same allowlist as Copilot tool approvals. No file means allow-all. A name or wildcard in `allow` (for example `rumi_echo` or `rumi_*`) is what puts that tool on `session.create`.
 
 ### Add a tool
 
-1. Add `src/tools/<name>.rs` with a type that implements `Tool`: `name`, `description`, a JSON Schema `parameters`, and `call`.
-2. In `src/tools/mod.rs`, add `mod <name>;` and `reg.register(...);` inside `builtin()`.
+1. Add `src/agent/tools/<name>.rs` with a type that implements `Tool`: `name`, `description`, a JSON Schema `parameters`, and `call`.
+2. In `src/agent/tools/mod.rs`, add `mod <name>;` and `reg.register(...);` inside `builtin()`.
 3. Name it `rumi_<name>` so it does not collide with a Copilot built-in. Only ASCII letters, digits, `_`, and `-`; a `.` fails `session.create`.
 4. Run `cargo test --workspace`. Cover `call`, and the `external_tool.requested` path when the arguments are easy to get wrong.
 
@@ -404,7 +407,7 @@ the HTTP response and must be 100–5000 ms. Cold loading can exceed the default
 budget and safely fall back; models remain loaded for 30 minutes after use.
 Keep the server running; it is not automatically started by Rumi.
 
-Run `cargo test --lib local_intent::tests::live_chinese_routing -- --ignored --exact --nocapture`
+Run `cargo test --lib agent::local_intent::tests::live_chinese_routing -- --ignored --exact --nocapture`
 for 20 real Chinese routing cases, including operations, follow-ups and prompt
 injection. It warms the model separately, then reports classifier P50/P95 under
 the configured deadline. These timings do not include cloud reply generation
@@ -437,7 +440,7 @@ room context preserve the original route rather than guessing task associations.
 The hub mutex is released during inference; role/host/task changes invalidate
 the selection, and `/clear` cancels a pending selection instead of reviving it.
 
-Run `cargo test --lib local_intent::tests::live_agent_routing -- --ignored --exact --nocapture`
+Run `cargo test --lib agent::local_intent::tests::live_agent_routing -- --ignored --exact --nocapture`
 with the `max-bridge` and `max-restaurant` role files to reproduce the live
 selection check. On the same machine, all 13 cases passed: six expert matches
 and seven rumi fallbacks, warm P50 473 ms and P95/max 511 ms. This is a finite
