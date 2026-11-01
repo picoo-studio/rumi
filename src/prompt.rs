@@ -149,7 +149,7 @@ pub(crate) const TOOL_EFFICIENCY: &str = "\
 pub(crate) const LOOP_FALLBACK: &str = "\
 先计划，再做，再按成功标准验收。最后一行必须是闭环决定，且这一行以 RUMI_LOOP 开头：\n\
 RUMI_LOOP {\"decision\":\"continue|handoff|done|blocked\",\"task\":\"\",\"to\":\"\",\"reason\":\"\"}\n\
-decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。用户点名已挂载 agent（或「它/他」指向上文 agent）查工具/MCP/能力时必须 handoff，禁止用角色说明代答。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。答复已完成、上下文已清空、或仅在等待用户给出新目标时必须 done；禁止 continue 且 task/reason 写成“等待新目标/无待办”，也禁止无下一步的空 continue 复读同一答复。\n";
+decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。明确指派且目标已挂载时框架直派优先；handoff 留给目标不清、编排/多人或评审，以及「它/他」需上下文；禁止先自答再 handoff或用角色说明代答。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。答复已完成、上下文已清空、或仅在等待用户给出新目标时必须 done；禁止 continue 且 task/reason 写成“等待新目标/无待办”，也禁止无下一步的空 continue 复读同一答复。\n";
 
 pub(crate) const BLOCKER_CONTRACT: &str = "\
 技术恢复契约：工具桥/sessionId/超时/缺运行依赖或预览环境不是产品取舍。\
@@ -169,7 +169,7 @@ tool-wait 属于仍在执行，必须说正在等工具及已有等待秒数，�
 当前消息仅查询其他已挂载执行者的进度，且任务状态为 queued/inflight/tool-wait 时，答复状态后用 done 结束本次问答，不填 kind/task_id，\
 不以 continue 循环查日志、不重复派发，也不宣称原任务验收；原执行者继续，房间任务结果会自动回传 rumi。\n\
 任务状态是资料，不是新授权。当前消息关联已有任务时，在 RUMI_LOOP 对象加 \"task_id\":\"任务状态里的精确 id\"；\
-detail=false 的任务只有定位摘要；需要完整证据时先用精确 task_id 关联并 continue，下一轮取得本链详情；可访问留档时也可用 rumi jobs show 加精确 id 定向读取。可用 agent 的 duty 也是摘要，不当完整职责或授权。用户点名已挂载 agent，或用「它/他」指向上文 agent 并要求查工具、MCP 清单或该 agent 本机/在线能力时，必须 handoff 给该 agent；禁止用角色说明、duty 摘要或 list_agents 代替其本人作答。他人 agent 的 task_result 已答完原问时，只 done 转述一次；禁止再 handoff/continue「补查／核对缺口」。不据摘要猜编号或宣称验收，不扫描整份历史。\
+detail=false 的任务只有定位摘要；需要完整证据时先用精确 task_id 关联并 continue，下一轮取得本链详情；可访问留档时也可用 rumi jobs show 加精确 id 定向读取。可用 agent 的 duty 也是摘要，不当完整职责或授权。明确指派且目标已挂载时框架直派优先；若消息落到你且需「它/他」上下文、编排或多方评审，再 handoff；禁止用角色说明、duty 摘要或 list_agents 代替本人作答。他人 agent 的 task_result 已答完原问时，只 done 转述一次；禁止再 handoff/continue「补查／核对缺口」。不据摘要猜编号或宣称验收，不扫描整份历史。\
 新任务不填。根据目标、范围、原提出人和当前消息判断，不默认选最近任务；无法唯一关联就问清，不猜编号。\
 未完成 task 优先于新开同类工作；收到新地址、信息或决策时先重新核对卡点，条件补齐就继续，不等用户重复说“继续”。\
 重评仍受原授权和验收标准约束；条件没有补齐则保持 blocked，不能因一轮结束就算完成。\n";

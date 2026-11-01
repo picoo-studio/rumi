@@ -589,7 +589,6 @@ impl Inner {
         if !crate::protocol::is_rumi(runner)
             || self.silent.contains(name)
             || !self.seats.contains_key(name)
-            || text.contains('@')
             || text.trim().is_empty()
             || text.chars().count() > crate::local_intent::MAX_CHARS
             || crate::intent::steer_local(text).is_some()
