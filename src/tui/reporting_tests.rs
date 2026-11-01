@@ -385,7 +385,6 @@ process.stdin.on("end", () => process.exit(0));
                 socket.read_to_string(&mut reply).await.unwrap();
                 assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
                 assert!(reply.contains("\"status\":\"done\""), "{reply}");
-                assert!(reply.contains("Changes：result.js"), "{reply}");
             }));
         }
         _ => unreachable!(),
@@ -519,12 +518,7 @@ process.stdin.on("end", () => process.exit(0));
                 if entry == "short" {
                     assert_eq!(text, final_text, "完整多行结果不得截断");
                 } else {
-                    assert_eq!(
-                        text,
-                        format!(
-                            "{final_text}\nChanges：result.js；验证：Node 语法检查命令：退出 0"
-                        )
-                    );
+                    assert_eq!(text, final_text);
                     assert_eq!(
                         std::fs::read_to_string(fixture.dir.join("result.js")).unwrap(),
                         "module.exports = 42;\n"

@@ -164,22 +164,25 @@ fn text_of(value: Value) -> String {
 }
 
 /// 协议 v3：`external_tool.requested` → `session.tools.handlePendingToolCall` 的参数。
-/// 不是这条事件，或没有 `requestId`，返回 `None`（调用方保持原样）。
-pub fn handle_event(event: &Value) -> Option<Value> {
+/// 会话与请求 id 在执行工具前校验；坏请求必须显式失败，不能留下悬空等待。
+pub fn handle_event(sid: &str, event: &Value) -> Result<Option<Value>, String> {
     if event.get("type").and_then(Value::as_str) != Some("external_tool.requested") {
-        return None;
+        return Ok(None);
     }
-    let data = event.get("data")?;
-    let request_id = data.get("requestId").and_then(Value::as_str)?;
-    if request_id.is_empty() {
-        return None;
+    if sid.trim().is_empty() {
+        return Err("Missing sessionId in session.tools.handlePendingToolCall".into());
     }
-    let name = data.get("toolName").and_then(Value::as_str).unwrap_or("");
+    let data = event.get("data").ok_or("external_tool.requested 缺 data")?;
+    let request_id = data.get("requestId").and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty()).ok_or("external_tool.requested 缺 requestId")?;
+    let name = data.get("toolName").and_then(Value::as_str)
+        .filter(|name| !name.is_empty()).ok_or("external_tool.requested 缺 toolName")?;
     let args = data.get("arguments").cloned().unwrap_or(Value::Null);
-    Some(json!({
+    Ok(Some(json!({
+        "sessionId": sid,
         "requestId": request_id,
         "result": invoke_builtin(name, &args).wire(),
-    }))
+    })))
 }
 
 /// 协议 v2：`tool.call` 的 JSON-RPC `result`。失败也走 result，不走 JSON-RPC error。
@@ -338,7 +341,9 @@ mod tests {
                 "arguments": {"text": "pong"}
             }
         });
-        let body = handle_event(&event).unwrap();
+        let body = handle_event("session-1", &event).unwrap().unwrap();
+        assert_eq!(body["sessionId"], "session-1");
+        assert!(handle_event("", &event).unwrap_err().contains("Missing sessionId"));
         assert_eq!(body["requestId"], "req-1");
         assert_eq!(body["result"]["textResultForLlm"], "pong");
         assert_eq!(body["result"]["resultType"], "success");
@@ -347,12 +352,12 @@ mod tests {
 
     #[test]
     fn other_events_are_ignored() {
-        assert!(handle_event(&json!({"type": "assistant.message"})).is_none());
-        assert!(handle_event(&json!({
+        assert!(handle_event("s", &json!({"type": "assistant.message"})).unwrap().is_none());
+        assert!(handle_event("s", &json!({
             "type": "external_tool.requested",
             "data": {"toolName": "rumi_echo"}
         }))
-        .is_none());
+        .is_err());
     }
 
     #[test]

@@ -293,6 +293,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     for msg in &recovered {
         show_outgoing(&mut ui, msg);
     }
+    if auto_update_needed() {
+        ui.toast = "检测到改动，正在自动编译".into();
+        spawn_update(tx.clone());
+    }
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
     let mut recon_fails: u32 = 0;
     let mut up_at: Option<Instant> = None;
@@ -1332,9 +1336,13 @@ fn handle_cmd(
         }
         return false;
     }
-    // 房间里没写 @ 的话，当作 @rumi。斜杠命令和已有 @ 走上面。私信仍发给对方。
+    // 只要不是命令或显式 @/回指，就默认交给 rumi-bot，而不是把用户话当普通聊天。
     if matches!(ui.view, View::Room) {
-        send_ask(ui, net_tx, text, Some(RUMI));
+        if room_auto_ask(text) {
+            send_ask(ui, net_tx, text, Some(RUMI));
+            return false;
+        }
+        send_current(ui, net_tx, text, false);
         return false;
     }
     send_current(ui, net_tx, text, false);
@@ -1420,6 +1428,29 @@ fn agent_route(ui: &UiState, text: &str) -> Option<AgentRoute> {
     } else {
         Some(AgentRoute::Peer(hit.token))
     }
+}
+
+fn room_auto_ask(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.starts_with('/') || text.starts_with('@') || text.starts_with("↩ ") {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if [
+        "聊聊",
+        "聊天",
+        "和你聊",
+        "跟你聊",
+        "想聊",
+        "陪我聊",
+        "聊一下",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
+    {
+        return false;
+    }
+    true
 }
 
 struct Mention {
@@ -2124,6 +2155,52 @@ fn read_why(e: &std::io::Error) -> String {
     format!("{kind} ({e})")
 }
 
+fn auto_update_needed() -> bool {
+    let Some(root) = workspace_root() else {
+        return false;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(exe_stamp) = crate::cli::exe_build(&exe) else {
+        return false;
+    };
+    let Some(root_stamp) = workspace_build_stamp(&root) else {
+        return false;
+    };
+    root_stamp > exe_stamp
+}
+
+fn workspace_build_stamp(root: &std::path::Path) -> Option<String> {
+    let mut latest: Option<(u128, u64)> = None;
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let entries = std::fs::read_dir(&dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_dir = path.is_dir();
+            let is_target = path
+                .components()
+                .any(|c| c.as_os_str() == "target" || c.as_os_str() == ".git");
+            if is_dir && !is_target && !path.ends_with("node_modules") {
+                dirs.push(path);
+                continue;
+            }
+            let meta = std::fs::metadata(&path).ok()?;
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+            let current = (mtime, meta.len());
+            match latest {
+                Some((latest_mtime, latest_len)) if latest_mtime >= mtime && latest_len >= meta.len() => {}
+                _ => latest = Some(current),
+            }
+        }
+    }
+    latest.map(|(mtime, len)| crate::cli::build_stamp(mtime, len))
+}
+
 fn spawn_update(notes: mpsc::UnboundedSender<Note>) {
     let Some(root) = workspace_root() else {
         let _ = notes.send(Note::Update(Err("找不到 Cargo.toml".into())));
@@ -2211,7 +2288,6 @@ fn suspend(
 
 fn mark_reissue(job: &mut JobReq) {
     job.reissue = true;
-    job.job_id.clear();
 }
 
 fn next_retry(
@@ -2373,6 +2449,12 @@ fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String> {
     }
     if job.task || job.chat {
         return Err("独立任务或对话不会自动重放；请在任务面板核对后继续".into());
+    }
+    if !job.job_id.is_empty() {
+        return Ok(ClientMsg::Retry {
+            job_id: job.job_id.clone(),
+            images: job.images.clone(),
+        });
     }
     if !job.images.is_empty() {
         let (to, runner) = match job.scope {
@@ -3110,7 +3192,7 @@ async fn drive(
                 continue;
             }
             let (phase, text) = match ev {
-                Ev::Status(text) => (Phase::Thinking, text),
+                Ev::Status(text) | Ev::Activity(text) => (Phase::Thinking, text),
                 Ev::Milestone(text) => (Phase::Note, text),
                 _ => continue,
             };
@@ -4505,6 +4587,16 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     #[test]
+    fn room_auto_ask_defaults_to_rumi_for_plain_lines() {
+        for text in ["你好", "hey", "不对，我说的话不能直接认定为普通", "系统信息是什么"] {
+            assert!(room_auto_ask(text), "{text}");
+        }
+        for text in ["/help", "@rumi-bot 你好", "↩ 继续\nhello"] {
+            assert!(!room_auto_ask(text), "{text}");
+        }
+    }
+
+    #[test]
     fn work_status_limits_the_plan_and_can_clear_it() {
         let plan = work_status(
             "",
@@ -4656,6 +4748,31 @@ mod tests {
     }
 
     #[test]
+    fn room_smalltalk_stays_normal_but_actionable_requests_auto_route_to_rumi() {
+        let mut ui = sample();
+        ui.name = "ada".into();
+        ui.view = View::Room;
+
+        let chat = "我想和你聊聊电影";
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(!handle_cmd(&mut ui, chat, Some(&tx), &mut None));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::Say { text: body, ask: false, runner: None, .. }
+                if body == chat
+        ));
+
+        let task = "回车发送有问题，修一下";
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(!handle_cmd(&mut ui, task, Some(&tx), &mut None));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::Say { text: body, ask: true, runner: Some(runner), .. }
+                if body == task && runner == RUMI
+        ));
+    }
+
+    #[test]
     fn image_reissue_retains_attachments_and_route() {
         for scope in [Scope::Room, Scope::Dm] {
             let mut req = job("看图");
@@ -4664,20 +4781,18 @@ mod tests {
             req.to = (scope == Scope::Dm).then(|| "bob".into());
             req.images.push(image());
             let msg = reissue_msg(&req, "ada").unwrap();
-            let ClientMsg::Ask {
-                to,
-                runner,
-                images,
-                text,
-                ..
-            } = msg
+            let ClientMsg::Retry { job_id, images } = msg
             else {
-                panic!("expected image request");
+                panic!("expected linked image retry");
             };
             assert_eq!(images, vec![image()]);
-            assert_eq!(text, "看图");
-            assert_eq!(to, req.to);
-            assert_eq!(runner.as_deref(), req.rumi.then_some(RUMI));
+            assert_eq!(job_id, req.job_id);
+            let mut legacy = req.clone();
+            legacy.job_id.clear();
+            assert!(matches!(reissue_msg(&legacy, "ada").unwrap(),
+                ClientMsg::Ask {to, runner, images, ..}
+                    if to == legacy.to && images == legacy.images
+                        && runner.as_deref() == legacy.rumi.then_some(RUMI)));
         }
     }
 
@@ -5094,7 +5209,7 @@ mod tests {
         assert_eq!(queue.len(), 2);
         assert_eq!(queue[0].text, "run");
         assert!(queue[0].reissue);
-        assert!(queue[0].job_id.is_empty());
+        assert_eq!(queue[0].job_id, "run");
         assert_eq!(queue[1].text, "wait");
         assert!(!queue[1].reissue);
     }
@@ -5104,7 +5219,7 @@ mod tests {
         let mut queue = VecDeque::from([job("wait")]);
         assert!(suspend(&mut None, &mut None, &mut queue));
         assert!(queue[0].reissue);
-        assert!(queue[0].job_id.is_empty());
+        assert_eq!(queue[0].job_id, "wait");
         assert_eq!(queue[0].text, "wait");
     }
 
@@ -5223,14 +5338,11 @@ mod tests {
         assert_eq!(queue[0].text, "wait");
         let msg = rx.try_recv().expect("re-ask");
         match msg {
-            ClientMsg::Say {
-                text, ask, runner, ..
-            } => {
-                assert!(ask);
-                assert_eq!(text, "run");
-                assert!(runner.is_none());
+            ClientMsg::Retry { job_id, images } => {
+                assert_eq!(job_id, "run");
+                assert!(images.is_empty());
             }
-            other => panic!("expected Say, got {other:?}"),
+            other => panic!("expected linked Retry, got {other:?}"),
         }
         assert!(rx.try_recv().is_err(), "must not Prog the old id");
     }
@@ -5243,7 +5355,7 @@ mod tests {
         let msg = reissue_msg(&rumi, "ada").unwrap();
         assert!(matches!(
             msg,
-            ClientMsg::Say { ask: true, runner: Some(r), .. } if r == RUMI
+            ClientMsg::Retry { job_id, .. } if job_id == rumi.job_id
         ));
     }
 
@@ -5623,6 +5735,24 @@ mod tests {
         assert_eq!(saved_name().as_deref(), Some("ada"));
         let _ = std::fs::remove_dir_all(&dir);
         std::env::remove_var("RUMI_CONFIG_DIR");
+    }
+
+    #[test]
+    fn workspace_build_stamp_tracks_latest_file_change() {
+        let dir = std::env::temp_dir().join(format!("rumi-workspace-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let src = dir.join("src/lib.rs");
+        std::fs::write(&src, "pub fn hi() {}\n").unwrap();
+
+        let first = workspace_build_stamp(&dir).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&src, "pub fn hi() { println!(\"boom\"); }\n").unwrap();
+        let second = workspace_build_stamp(&dir).unwrap();
+
+        assert_ne!(first, second, "source changes should produce a newer workspace stamp");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

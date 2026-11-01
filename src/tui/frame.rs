@@ -309,7 +309,11 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     // 在线人数还没做，先不画。恢复时换回 status::online。
     // let mut lines = vec![status::online(ui, cols)];
     let mut lines = Vec::new();
-    lines.extend(suggest::lines(ui, width));
+    let suggest = suggest::lines(ui, width);
+    if !suggest.is_empty() {
+        lines.push(Line::from(""));
+        lines.extend(suggest);
+    }
     lines.push(rule.clone());
     lines.extend(composer::lines(ui, cols));
     lines.push(rule);
@@ -321,6 +325,7 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
 mod tests {
     use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::backend::TestBackend;
+    use ratatui::text::Line;
     use ratatui::Terminal;
     use unicode_width::UnicodeWidthStr;
 
@@ -502,6 +507,21 @@ mod tests {
                 .unwrap();
             term.draw(|f| draw(f, &mut ui)).unwrap();
         }
+    }
+
+    #[test]
+    fn footer_keeps_a_blank_line_before_suggestions() {
+        let mut ui = sample();
+        ui.input = "@b".into();
+        ui.cursor = 2;
+        let lines = super::footer(&ui, 40);
+        let first_sug = lines.iter().position(|line| {
+            line.spans
+                .iter()
+                .any(|span| span.content.as_ref().contains("@"))
+        });
+        assert_eq!(lines.first(), Some(&Line::from("")));
+        assert!(first_sug.is_some_and(|idx| idx > 0), "{lines:#?}");
     }
 
     #[test]

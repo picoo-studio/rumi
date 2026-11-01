@@ -23,6 +23,7 @@ pub struct JobQuery {
 /// 一条可回溯的派发。`snippet` 是列表用的短摘要，`task` / `result` 是留档里的正文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRecord {
+    pub submission_id: String,
     pub id: String,
     pub from: String,
     pub runner: String,
@@ -48,6 +49,7 @@ pub(crate) enum Found {
 }
 
 struct Ev {
+    submission_id: String,
     ts: u64,
     /// 同一时间：hist 先叠，索引后叠，索引赢。
     rank: u8,
@@ -395,6 +397,7 @@ fn push_ev(by_id: &mut HashMap<String, Vec<Ev>>, ev: Ev) {
 
 fn line_ev(line: JobLine) -> Ev {
     Ev {
+        submission_id: line.submission_id,
         ts: line.ts,
         rank: 1,
         id: line.id,
@@ -411,6 +414,7 @@ fn line_ev(line: JobLine) -> Ev {
 }
 
 fn fold(id: &str, evs: &[Ev]) -> JobRecord {
+    let mut submission_id = String::new();
     let mut from = String::new();
     let mut runner = String::new();
     let mut phase = String::new();
@@ -424,6 +428,9 @@ fn fold(id: &str, evs: &[Ev]) -> JobRecord {
     let mut created_ms = evs[0].ts;
     let mut updated_ms = evs[0].ts;
     for ev in evs {
+        if !ev.submission_id.is_empty() {
+            submission_id = ev.submission_id.clone();
+        }
         if ev.ts < created_ms {
             created_ms = ev.ts;
         }
@@ -476,6 +483,7 @@ fn fold(id: &str, evs: &[Ev]) -> JobRecord {
     }
     let snippet = snippet_of(&task, &result);
     JobRecord {
+        submission_id,
         id: id.to_string(),
         from,
         runner,
@@ -579,6 +587,7 @@ fn push_hist(out: &mut Vec<Ev>, item: &Hist) {
         return;
     }
     out.push(Ev {
+        submission_id: String::new(),
         ts: *ts,
         rank: 0,
         id: job_id.clone(),
@@ -975,6 +984,7 @@ mod tests {
     #[test]
     fn record_keeps_dispatch_fields() {
         let row = JobRecord {
+            submission_id: String::new(),
             id: "job-1".into(),
             from: "Grok Bot".into(),
             runner: "mac".into(),

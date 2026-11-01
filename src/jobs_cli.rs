@@ -259,6 +259,7 @@ mod tests {
         assert!(text.contains("另一条"), "{text}");
         assert!(text.contains("来源"), "{text}");
         let shown = render_show(&JobRecord {
+            submission_id: String::new(),
             id: "ab-1".into(),
             from: "Grok Bot".into(),
             runner: "mac".into(),

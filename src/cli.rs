@@ -259,11 +259,11 @@ const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 
 /// mtime 毫秒 + 文件大小。同一路径上重新编译后会变。
-fn build_stamp(mtime_ms: u128, len: u64) -> String {
+pub(crate) fn build_stamp(mtime_ms: u128, len: u64) -> String {
     format!("{mtime_ms}+{len}")
 }
 
-fn exe_build(path: &Path) -> Option<String> {
+pub(crate) fn exe_build(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?;
     let ms = modified.duration_since(UNIX_EPOCH).ok()?.as_millis();

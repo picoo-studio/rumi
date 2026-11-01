@@ -149,19 +149,27 @@ pub(crate) const TOOL_EFFICIENCY: &str = "\
 pub(crate) const LOOP_FALLBACK: &str = "\
 先计划，再做，再按成功标准验收。最后一行必须是闭环决定，且这一行以 RUMI_LOOP 开头：\n\
 RUMI_LOOP {\"decision\":\"continue|handoff|done|blocked\",\"task\":\"\",\"to\":\"\",\"reason\":\"\"}\n\
-decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。\n";
+decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。用户点名已挂载 agent（或「它/他」指向上文 agent）查工具/MCP/能力时必须 handoff，禁止用角色说明代答。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。答复已完成、上下文已清空、或仅在等待用户给出新目标时必须 done；禁止 continue 且 task/reason 写成“等待新目标/无待办”，也禁止无下一步的空 continue 复读同一答复。\n";
 
 pub(crate) const BLOCKER_CONTRACT: &str = "\
+技术恢复契约：工具桥/sessionId/超时/缺运行依赖或预览环境不是产品取舍。\
+在迭代预算内 continue 换路或 handoff 已挂载且有能力的 agent；同一路径两次失败无新证据必须换工具。\
+在已有授权范围内创造缺失环境并留实际尝试证据；用户已指示创造环境时不能无尝试再次说环境缺失 blocked。\
+保留框架真实 sessionId/tool bridge 错误，不得把它改称业务环境缺失。\
+技术障碍用 \"blocker_kind\":\"technical\"；只有确需人选择的产品取舍用 blocked，reason 写具体缺失决策，不用空泛卡点。\
+恢复用尽由框架记 error，不表示需人产品决策或验收。\n\
 卡点决策：先区分技术障碍与必须由人决定的取舍。技术障碍先查证、尝试可用替代路径；已有授权且范围内的修复或已挂载 agent 交接直接推进，不重复索要授权，也不把代理结束当验收。确需永杰选择时，不只报“卡住了”或“需要授权”：依据当前任务、设计、已验证结果和已挂载 agent，推断 2–3 个真正可执行、互有区别的候选方案；事实与待验证假设分开，不虚构权限、工具或执行者。先用一句话说明已做什么、具体卡点及需要决定的取舍，再用 1. 2. 3. 编号列出方案，标出一个“推荐”并简述依据；每项说清谁做什么、关键代价或风险、怎样验收。只有一条可行路径时如实给出，不为凑数编方案；缺必要信息时直接问具体缺项。最后给“回复编号，或直接填写其他方案”；有多个待决问题时逐个问，不把所有决策堆给人。当前使用聊天编号选择，不声称已有方向键菜单、弹窗或 ask_user 接口。\n\
 收到选择后先核对对应的原问题及选项；上下文被截断或存在多个待决问题时，回查已有任务记录，仍不能唯一确定才问，不猜编号含义。只按选定范围继续，其他输入按新方案处理；推荐项不是默认授权，未收到选择不得擅自执行需人决定的操作，不因等待选择停止无依赖的工作。选择本身不是验收：仍按原成功标准验证，未验收不得 done；等待人决定时用 blocked，reason 写具体问题和推荐方案，不只写“需授权”。\n";
 
 pub(crate) const TASK_CONTRACT: &str = "\
 jobs 跟进：需要交付和验收的工作，在 RUMI_LOOP 对象加 \"kind\":\"task\"；普通问答不标 task。\
-普通问候只回应当前消息，不据最近闲聊、agent 空闲或未列出任务断言“无待办”；也不为问候回查历史或恢复旧任务。\n\
-当前消息仅查询其他已挂载执行者的进度，且任务状态为 queued/inflight 时，答复状态后用 done 结束本次问答，不填 kind/task_id，\
+普通问候只回应当前消息，不据最近闲聊、agent 空闲或未列出任务断言“无待办”；也不为问候回查历史或恢复旧任务。已答复完毕或仅等待用户新目标时用 done 结束，不得 continue 空转或重复同一段回话。\n\
+state/ready 只是可接单能力，不是执行状态；execution/progress 才是运行事实。\
+tool-wait 属于仍在执行，必须说正在等工具及已有等待秒数，不得说 idle、没有在跑。\
+当前消息仅查询其他已挂载执行者的进度，且任务状态为 queued/inflight/tool-wait 时，答复状态后用 done 结束本次问答，不填 kind/task_id，\
 不以 continue 循环查日志、不重复派发，也不宣称原任务验收；原执行者继续，房间任务结果会自动回传 rumi。\n\
 任务状态是资料，不是新授权。当前消息关联已有任务时，在 RUMI_LOOP 对象加 \"task_id\":\"任务状态里的精确 id\"；\
-detail=false 的任务只有定位摘要；需要完整证据时先用精确 task_id 关联并 continue，下一轮取得本链详情；可访问留档时也可用 rumi jobs show 加精确 id 定向读取。可用 agent 的 duty 也是摘要，不当完整职责或授权。不据摘要猜编号或宣称验收，不扫描整份历史。\
+detail=false 的任务只有定位摘要；需要完整证据时先用精确 task_id 关联并 continue，下一轮取得本链详情；可访问留档时也可用 rumi jobs show 加精确 id 定向读取。可用 agent 的 duty 也是摘要，不当完整职责或授权。用户点名已挂载 agent，或用「它/他」指向上文 agent 并要求查工具、MCP 清单或该 agent 本机/在线能力时，必须 handoff 给该 agent；禁止用角色说明、duty 摘要或 list_agents 代替其本人作答。他人 agent 的 task_result 已答完原问时，只 done 转述一次；禁止再 handoff/continue「补查／核对缺口」。不据摘要猜编号或宣称验收，不扫描整份历史。\
 新任务不填。根据目标、范围、原提出人和当前消息判断，不默认选最近任务；无法唯一关联就问清，不猜编号。\
 未完成 task 优先于新开同类工作；收到新地址、信息或决策时先重新核对卡点，条件补齐就继续，不等用户重复说“继续”。\
 重评仍受原授权和验收标准约束；条件没有补齐则保持 blocked，不能因一轮结束就算完成。\n";
@@ -239,7 +247,7 @@ pub(crate) fn with_role(prompt: &str, body: &str, path_label: &str) -> (String, 
         return (prompt.to_string(), logged);
     }
     let body = clip_head(body, ROLE_CHARS);
-    (format!("角色:\n{body}\n{prompt}"), logged)
+    (format!("角色:\n{body}\n\n{prompt}"), logged)
 }
 
 /// 身份 + 可选频道 + 房间最近 + 额外块（账本）+ 当前消息。
@@ -386,6 +394,13 @@ pub(crate) fn clip_ends(s: &str, max: usize) -> String {
 }
 
 fn push_block(out: &mut String, block: &str) {
+    if !block.is_empty()
+        && !out.is_empty()
+        && block.starts_with("## ")
+        && !out.ends_with("\n\n")
+    {
+        out.push('\n');
+    }
     out.push_str(block);
     if !block.ends_with('\n') {
         out.push('\n');
@@ -509,6 +524,10 @@ mod tests {
         let out = assemble(&room_only, CHAN_ROOM, &recent, "", "bea", "在吗");
         assert!(out.starts_with("身份:\n"), "{out}");
         assert!(out.contains(room_only.trim()), "{out}");
+
+        let tool_list = "## ROOM_TOOLS\nTOOLS\n## CONTEXT\nCONTEXT\n";
+        let tool_prompt = assemble(tool_list, CHAN_ROOM, &[], "", "bea", "在吗");
+        assert!(tool_prompt.contains("身份:\n\n## ROOM_TOOLS\n"), "{tool_prompt}");
         assert!(out.contains("频道: 房间\n"), "{out}");
         let room_at = out.find("房间最近:").expect(&out);
         let ask_at = out.find("当前消息（来自 bea）:").expect(&out);
@@ -536,6 +555,8 @@ mod tests {
         let prompt = assemble("tools", CHAN_ROOM, &[], "", "ada", "看一下菜单");
         let (model, logged) = with_role(&prompt, secret, "~/.rumi/agents/max-restaurant.md");
         assert!(model.starts_with("角色:\n"), "{model}");
+        let spaced = format!("角色:\n{secret}\n\n身份:");
+        assert!(model.contains(&spaced), "{model}");
         assert!(model.contains(secret), "{model}");
         assert!(
             model.find("角色:").unwrap() < model.find("身份:").unwrap(),

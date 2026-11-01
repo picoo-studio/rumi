@@ -56,6 +56,7 @@ struct ToolRun {
     keyword: Option<String>,
     path: Option<String>,
     check: Option<&'static str>,
+    started: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -69,8 +70,8 @@ impl Default for TurnBudget {
     fn default() -> Self {
         Self {
             request: Duration::from_secs(20),
-            model: Duration::from_secs(120),
-            tool: Duration::from_secs(300),
+            model: Duration::from_secs(86_400),
+            tool: Duration::from_secs(86_400),
         }
     }
 }
@@ -82,7 +83,7 @@ struct TurnClock {
     setup: Option<Duration>,
     model: Duration,
     tool: Duration,
-    active: HashMap<String, Instant>,
+    active: HashMap<String, (Instant, String)>,
     first_tool_result: Option<Duration>,
     first_text: Option<Duration>,
     model_name: Option<String>,
@@ -151,9 +152,11 @@ impl TurnClock {
         }
         let id = str_field(data, "toolCallId");
         match event.get("type").and_then(Value::as_str) {
-            Some("tool.execution_start") => {
-                self.tool_calls += 1;
-                self.active.entry(id).or_insert(now);
+            Some("tool.execution_start" | "external_tool.requested") => {
+                if !self.active.contains_key(&id) {
+                    self.tool_calls += 1;
+                    self.active.insert(id, (now, tool_wait_name(data)));
+                }
             }
             Some("tool.execution_complete") => {
                 let completed = self.active.remove(&id).map(|_| now - self.started);
@@ -172,9 +175,20 @@ impl TurnClock {
     }
 
     fn deadline(&self, budget: TurnBudget) -> (Instant, &'static str, Duration) {
-        match self.active.values().min() {
-            Some(started) => (*started + budget.tool, "工具等待", budget.tool),
+        match self.active.values().min_by_key(|(started, _)| *started) {
+            Some((started, _)) => (*started + budget.tool, "工具等待", budget.tool),
             None => (self.phase_started + budget.model, "模型等待", budget.model),
+        }
+    }
+
+    fn status(&self) -> String {
+        match self.active.values().min_by_key(|(started, _)| *started) {
+            Some((started, label)) => format!(
+                "正在等工具（{}，tool-wait），已等{}s",
+                label.trim(),
+                started.elapsed().as_secs()
+            ),
+            None => "正在等模型（inflight）".into(),
         }
     }
 
@@ -199,16 +213,23 @@ impl TurnClock {
     }
 }
 
-fn budget_error(stage: &str, budget: Duration) -> String {
-    let reason = format!(
+fn budget_error(stage: &str, budget: Duration, changes: &[String]) -> String {
+    let mut reason = format!(
         "运行期{stage}超时（{}秒）。本轮已停止等待；工具是否完成须核对已有证据，不得自动重放，需换路或明确卡点。",
         budget.as_secs_f64()
     );
-    format!(
-        "{reason}\n{} {}",
-        crate::job_loop::MARK,
-        json!({"decision":"blocked", "kind":"task", "reason":reason})
-    )
+    let evidence: Vec<_> = changes.iter().take(3).cloned().collect();
+    if !evidence.is_empty() {
+        reason.push_str(&format!("已确认工具结果：{}。", evidence.join("、")));
+    }
+    technical_error(&reason)
+}
+
+fn technical_error(reason: &str) -> String {
+    format!("{reason}\n{} {}", crate::job_loop::MARK,
+        json!({"decision":"continue", "kind":"task", "blocker_kind":"technical",
+            "task":format!("先核对已执行工具的结果，再修复或更换工具桥/执行环境；不得盲目重放。真实错误：{reason}"),
+            "reason":reason}))
 }
 
 pub struct Opts {
@@ -374,11 +395,9 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             if !acc.answer.is_empty() || !acc.streamed.is_empty() {
                 out.push(Ev::Replace(String::new()));
             }
-            let run = tool_run(data);
-            let status = match &run.keyword {
-                Some(keyword) => format!("{} · {keyword}", run.label),
-                None => tool_step(data).to_string(),
-            };
+            let mut run = tool_run(data);
+            run.started = Some(Instant::now());
+            let status = tool_status(&run, None, tool_step(data));
             push_status(acc, out, status);
             out.push(Ev::Trace(tool_trace(data)));
             out.push(Ev::Activity(format!("{}中", run.label)));
@@ -406,19 +425,21 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                 };
                 out.push(Ev::Activity(format!("{}{state}", run.label)));
                 if acc.tools.is_empty() {
-                    let suffix = run
-                        .keyword
-                        .as_ref()
-                        .map(|keyword| format!(" · {keyword}"))
-                        .unwrap_or_default();
-                    push_status(acc, out, format!("{}{state}{suffix}", run.label));
+                    let elapsed = run.started.map(|started| started.elapsed());
+                    push_status(acc, out, tool_status(&run, elapsed, tool_step(data)));
                 }
-                if success == Some(true) {
+                let file_edits = data
+                    .and_then(|d| d.get("fileEdits"))
+                    .and_then(Value::as_array)
+                    .filter(|edits| !edits.is_empty());
+                let recorded_change = match success {
+                    Some(false) => false,
+                    Some(true) => true,
+                    _ => file_edits.is_some(),
+                };
+                if recorded_change {
                     let mut paths: Vec<_> = run.path.into_iter().collect();
-                    if let Some(edits) = data
-                        .and_then(|d| d.get("fileEdits"))
-                        .and_then(Value::as_array)
-                    {
+                    if let Some(edits) = file_edits {
                         paths.extend(
                             edits
                                 .iter()
@@ -435,10 +456,10 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                 }
                 if let Some(check) = run.check {
                     let result = match (success, exit) {
-                        (Some(true), Some(0)) => "退出 0",
                         (Some(false), _) => "失败",
                         (_, Some(code)) if code != 0 => "失败",
-                        _ => "结果未确认",
+                        (_, Some(0)) => "通过",
+                        _ => "未确认",
                     };
                     let line = format!("{check}：{result}");
                     if !acc.checks.contains(&line) && acc.checks.len() < 6 {
@@ -588,6 +609,42 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
         keyword,
         path,
         check,
+        started: None,
+    }
+}
+
+fn tool_status(run: &ToolRun, elapsed: Option<Duration>, fallback: &'static str) -> String {
+    let mut status = match run.keyword.as_deref() {
+        Some(keyword) => {
+            let mut status = run.label.to_string();
+            if keyword.chars().any(|ch| !ch.is_ascii()) {
+                status.push(' ');
+            } else {
+                status.push_str(" · ");
+            }
+            status.push_str(keyword);
+            status
+        }
+        None => fallback.to_string(),
+    };
+    if let Some(duration) = elapsed.filter(|elapsed| *elapsed >= Duration::from_secs(3)) {
+        status.push_str(" · ");
+        status.push_str(&format_duration(duration));
+    }
+    status
+}
+
+fn format_duration(duration: Duration) -> String {
+    let total = duration.as_secs_f64();
+    if total < 60.0 {
+        return format!("{}s", total.ceil() as u64);
+    }
+    let minutes = (total / 60.0).floor() as u64;
+    let seconds = (total.rem_euclid(60.0)).ceil() as u64;
+    if seconds == 0 {
+        format!("{minutes}m")
+    } else {
+        format!("{minutes}m{seconds}s")
     }
 }
 
@@ -610,9 +667,9 @@ fn check_command(command: &str) -> Option<&'static str> {
                 .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with("&&"))
     };
     if ["cargo check", "cargo test"].iter().any(|c| starts(c)) {
-        Some("Cargo 检查/测试命令")
+        Some("Cargo 检查")
     } else if starts("node --check") {
-        Some("Node 语法检查命令")
+        Some("Node 语法检查")
     } else if [
         "npm test",
         "npm run test",
@@ -623,7 +680,7 @@ fn check_command(command: &str) -> Option<&'static str> {
     .iter()
     .any(|c| starts(c))
     {
-        Some("npm 检查/测试命令")
+        Some("npm 检查")
     } else {
         None
     }
@@ -710,36 +767,9 @@ fn report_path(root: Option<&Path>, path: &str) -> Option<String> {
     safe_report_path(relative).then(|| relative.to_string())
 }
 
-fn with_changes(acc: &Acc, text: String, review: bool) -> String {
-    if !acc.saw_tools
-        || (review
-            && crate::job_loop::public_text(&text).trim().is_empty()
-            && acc.changes.is_empty()
-            && acc.checks.is_empty())
-    {
-        return text;
-    }
-    let paths = if acc.changes.is_empty() {
-        "未记录成功文件写入".into()
-    } else {
-        acc.changes.join("、")
-    };
-    let checks = if acc.checks.is_empty() {
-        "未记录检查/测试命令".into()
-    } else {
-        acc.checks.join("、")
-    };
-    let summary = format!("Changes：{paths}；验证：{checks}");
-    // 闭环控制行必须仍是最后一行。
-    if let Some(i) = text
-        .rfind("\nRUMI_LOOP ")
-        .map(|i| i + 1)
-        .or_else(|| text.starts_with("RUMI_LOOP ").then_some(0))
-    {
-        format!("{}\n{summary}\n{}", text[..i].trim_end(), &text[i..])
-    } else {
-        format!("{}\n{summary}", text.trim_end())
-    }
+fn with_changes(_acc: &Acc, text: String, _review: bool) -> String {
+    // 变更与验证已在正文中展示；不再在终稿尾部重复追加「Changes/验证」汇总。
+    text
 }
 
 fn leave_send(acc: &mut Acc, out: &mut Vec<Ev>) {
@@ -905,6 +935,15 @@ fn step_for_tool(name: &str) -> &'static str {
 }
 
 const ACT_W: usize = 32;
+
+fn tool_wait_name(data: Option<&Value>) -> String {
+    let name = tool_name(data).trim().to_string();
+    if name.is_empty() {
+        "工具".to_string()
+    } else {
+        name
+    }
+}
 
 fn tool_name(data: Option<&Value>) -> String {
     let primary = str_field(data, "toolName");
@@ -1535,6 +1574,10 @@ impl Engine {
         stage: &str,
         budget: Duration,
         cancel: &mut watch::Receiver<bool>,
+        events: &mut mpsc::UnboundedReceiver<Value>,
+        acc: &mut Acc,
+        clock: &mut TurnClock,
+        rec: Option<&std::sync::Arc<crate::archive::Rec>>,
     ) -> Result<Value, String> {
         tokio::select! {
             biased;
@@ -1542,7 +1585,18 @@ impl Engine {
             result = tokio::time::timeout(budget, self.rpc.call(method, params)) => {
                 match result {
                     Ok(result) => result.map_err(|error| self.annotate(error)),
-                    Err(_) => Err(budget_error(stage, budget)),
+                    Err(_) => {
+                        while let Ok(event) = events.try_recv() {
+                            let line = serde_json::to_string(&event).unwrap_or_default();
+                            if let Some(rec) = rec {
+                                rec.event(&line);
+                            }
+                            clock.observe(&event);
+                            let mut out = Vec::new();
+                            feed(acc, &line, &mut out);
+                        }
+                        Err(budget_error(stage, budget, &acc.changes))
+                    }
                 }
             }
         }
@@ -1587,14 +1641,21 @@ impl Engine {
         };
         let mut abort = false;
         let result = async {
-            self.session_request(
+            let created = self.session_request(
                 "session.create",
                 worker_params(&sid, opts, crate::data_dir(), self.voice.as_deref())?,
                 "创建会话",
                 budget.request,
                 cancel,
+                &mut events,
+                &mut acc,
+                &mut clock,
+                opts.rec.as_ref(),
             )
             .await?;
+            if created["sessionId"].as_str() != Some(sid.as_str()) {
+                return Err(technical_error("session.create 返回缺失或不匹配的 sessionId；请求未发送"));
+            }
             let _ = tx.send(Ev::Status("正在发送中".into())).await;
             self.session_request(
                 "session.send",
@@ -1602,9 +1663,15 @@ impl Engine {
                 "发送请求",
                 budget.request,
                 cancel,
+                &mut events,
+                &mut acc,
+                &mut clock,
+                opts.rec.as_ref(),
             )
             .await?;
             clock.begin();
+            let mut pulse = tokio::time::interval(Duration::from_secs(1));
+            pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 let (deadline, stage, limit) = clock.deadline(budget);
                 tokio::select! {
@@ -1621,7 +1688,10 @@ impl Engine {
                         }
                     } => {
                         abort = true;
-                        break Err(budget_error(stage, limit));
+                        break Err(budget_error(stage, limit, &acc.changes));
+                    }
+                    _ = pulse.tick(), if !clock.active.is_empty() => {
+                        let _ = tx.send(Ev::Status(clock.status())).await;
                     }
                     ev = events.recv() => {
                         let Some(ev) = ev else {
@@ -1633,6 +1703,9 @@ impl Engine {
                             rec.event(&line);
                         }
                         clock.observe(&ev);
+                        if matches!(kind, "tool.execution_start" | "tool.execution_complete" | "external_tool.requested") {
+                            let _ = tx.send(Ev::Status(clock.status())).await;
+                        }
                         let mut out = Vec::new();
                         feed(&mut acc, &line, &mut out);
                         for item in out {
@@ -1650,6 +1723,7 @@ impl Engine {
             }
         }
         .await;
+        abort |= result.is_err();
         abort |= result
             .as_ref()
             .is_err_and(|error| error == STOPPED || crate::job_loop::has_marker(error));
@@ -1687,6 +1761,7 @@ impl Engine {
                 } else if opts.kind == "compact" {
                     crate::job_loop::public_text(&s)
                 } else {
+                    let s = if crate::job_loop::has_marker(&s) { s } else { technical_error(&s) };
                     with_changes(&acc, s, false)
                 }
             });
@@ -1876,6 +1951,11 @@ impl Rpc {
     }
 
     async fn call(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, String> {
+        if method.starts_with("session.") && method != "session.create"
+            && !params["sessionId"].as_str().is_some_and(|sid| !sid.trim().is_empty())
+        {
+            return Err(format!("Missing sessionId in {method}"));
+        }
         if self.dead.load(Ordering::SeqCst) {
             return Err(self.cause());
         }
@@ -1989,11 +2069,13 @@ impl Rpc {
     }
 
     fn on_event(self: &Arc<Self>, params: Value) {
-        let sid = params
+        let Some(sid) = params
             .get("sessionId")
             .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
+            .filter(|sid| !sid.trim().is_empty()).map(str::to_string) else {
+                self.fail_all("Missing sessionId in session.event / tool bridge；不能安全关联会话");
+                return;
+            };
         let Some(ev) = params.get("event").cloned() else {
             return;
         };
@@ -2006,12 +2088,11 @@ impl Rpc {
                 let sid = sid.clone();
                 let rpc = Arc::clone(self);
                 tokio::spawn(async move {
-                    let _ = rpc
-                        .call(
+                    let response = tokio::time::timeout(Duration::from_secs(20), rpc.call(
                             "session.permissions.handlePendingPermissionRequest",
                             json!({"sessionId": sid, "requestId": request_id, "result": result}),
-                        )
-                        .await;
+                        )).await;
+                    rpc.bridge_result(&sid, "permission bridge", response);
                 });
             }
         }
@@ -2020,17 +2101,24 @@ impl Rpc {
             let rpc = Arc::clone(self);
             let sid = sid.clone();
             tokio::spawn(async move {
-                if let Some(body) = crate::tools::handle_event(&requested) {
+                let body = match crate::tools::handle_event(&sid, &requested) {
+                    Ok(Some(body)) => body,
+                    Ok(None) => return,
+                    Err(error) => {
+                        rpc.bridge_error(&sid, &error);
+                        return;
+                    }
+                };
                     let result = body["result"].clone();
-                    match rpc.call("session.tools.handlePendingToolCall", body).await {
-                        Ok(_) => {
+                    match tokio::time::timeout(Duration::from_secs(20),
+                        rpc.call("session.tools.handlePendingToolCall", body)).await {
+                        Ok(Ok(_)) => {
                             let mut params = requested["data"].clone();
                             params["sessionId"] = Value::String(sid);
                             rpc.publish_plan(&params, &result);
                         }
-                        Err(error) => crate::log_err_here(&format!("本地工具回传失败：{error}")),
+                        response => rpc.bridge_result(&sid, "session.tools.handlePendingToolCall", response),
                     }
-                }
             });
         }
         if let Some(tx) = self.events.lock().unwrap().get(&sid) {
@@ -2038,6 +2126,23 @@ impl Rpc {
         }
     }
 
+        fn bridge_result(&self, sid: &str, method: &str,
+            result: Result<Result<Value, String>, tokio::time::error::Elapsed>) {
+            match result {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => self.bridge_error(sid, &format!("{method}: {error}")),
+                Err(_) => self.bridge_error(sid, &format!("{method} 回传超时（20秒）；工具结果须核对")),
+            }
+        }
+
+        fn bridge_error(&self, sid: &str, error: &str) {
+            let reason = format!("Copilot tool bridge 错误（sessionId={sid}）：{error}");
+            crate::log_err_here(&reason);
+            if let Some(tx) = self.events.lock().unwrap().get(sid) {
+                let _ = tx.send(json!({"type":"session.error",
+                    "data":{"message":technical_error(&reason)}}));
+            }
+        }
     fn publish_plan(&self, params: &Value, result: &Value) {
         if params["toolName"] != "rumi_plan" || result["resultType"] != "success" {
             return;
@@ -2811,6 +2916,37 @@ custom-context
     }
 
     #[test]
+    fn tool_evidence_is_recorded_when_file_edits_or_zero_exit_are_observed() {
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"edit-1","toolName":"edit","arguments":{"path":"src/write.rs"}}}"#,
+            &mut out,
+        );
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"edit-1","fileEdits":[{"path":"src/write.rs"}]}}"#,
+            &mut out,
+        );
+        assert_eq!(acc.changes, ["src/write.rs"]);
+
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"check-1","toolName":"bash","arguments":{"command":"cargo test"}}}"#,
+            &mut out,
+        );
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"check-1","shellExecution":{"exitCode":0}}}"#,
+            &mut out,
+        );
+        assert_eq!(acc.checks, ["Cargo 检查：通过"]);
+    }
+
+    #[test]
     fn spinner_shows_safe_tool_category_and_never_reasoning() {
         let mut acc = Acc::default();
         let mut out = Vec::new();
@@ -2821,7 +2957,7 @@ custom-context
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "检索 · 正在处理中")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "检索 正在处理中")));
         feed(
             &mut acc,
             r#"{"type":"tool.execution_complete","data":{}}"#,
@@ -3762,6 +3898,81 @@ child.on("exit", code => process.exit(code ?? 1));
     }
 
     #[tokio::test]
+    async fn external_bridge_routes_session_and_fails_fast() {
+        let dir = std::env::temp_dir().join(format!("rumi-bridge-{}", session_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = dir.join("bridge.jsonl");
+        let requests = r#"
+else if (msg.method === "session.create") {
+  emit({jsonrpc:"2.0", id:msg.id, result:msg.params.workingDirectory.endsWith("bad-create") ? {} : {sessionId:msg.params.sessionId}});
+} else if (msg.method === "session.send") {
+  const sid = msg.params.sessionId, mode = msg.params.prompt;
+  modes.set(sid, mode);
+  emit({jsonrpc:"2.0", id:msg.id, result:{}});
+  const data = {requestId:"req",toolCallId:"call",toolName:"rumi_echo",arguments:{text:"isolated-pong"}};
+  if (mode === "missing-request") delete data.requestId;
+  emit({jsonrpc:"2.0",method:"session.event",params:{
+    ...(mode === "missing-envelope" ? {} : {sessionId:sid}),event:{type:"external_tool.requested",data}}});
+} else if (msg.method === "session.tools.handlePendingToolCall") {
+  fs.appendFileSync(CALLS, JSON.stringify(msg.params)+"\n");
+  const sid = msg.params.sessionId;
+  if (modes.get(sid) === "bridge-error") {
+    emit({jsonrpc:"2.0",id:msg.id,error:{message:"Missing sessionId in session.tools.handlePendingToolCall"}});
+  } else {
+    emit({jsonrpc:"2.0",id:msg.id,result:{}});
+    for (const [type,data] of [
+      ["tool.execution_complete",{toolCallId:"call",success:true}],
+      ["assistant.message",{content:msg.params.result.textResultForLlm}],
+      ["session.idle",{}]]) {
+        emit({jsonrpc:"2.0",method:"session.event",params:{sessionId:sid,event:{type,data}}});
+    }
+  }
+}"#;
+        let script = rpc_script("emit({jsonrpc:'2.0',id:msg.id,result:{}});", requests)
+            .replace("let buf = Buffer.alloc(0);", &format!("let buf = Buffer.alloc(0); const modes = new Map(); const CALLS={calls:?};"));
+        let bin = write_mock(&script);
+        for mode in ["ok", "bridge-error", "missing-request", "bad-create", "missing-envelope"] {
+            let engine = Engine::spawn(&bin, true, None, 0, None).await.unwrap();
+            let cwd = dir.join(mode);
+            std::fs::create_dir_all(&cwd).unwrap();
+            let mut opts = budget_opts(&bin, &cwd, mode);
+            opts.rec = crate::archive::open_turn(&dir, mode, "tester", mode);
+            let (tx, mut rx) = mpsc::channel(256);
+            let (_stop, mut cancel) = watch::channel(false);
+            let now = Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(5),
+                engine.turn_with_budget(&opts, &tx, &mut cancel, TurnBudget::default()))
+                .await.expect("bridge must not wait for the 300s tool budget");
+            if mode == "ok" {
+                assert_eq!(result.unwrap(), "isolated-pong");
+                assert!(std::fs::read_to_string(&calls).unwrap().lines().all(|line| {
+                    let body: Value = serde_json::from_str(line).unwrap();
+                    body["sessionId"].as_str().is_some_and(|sid| !sid.is_empty())
+                        && body["result"]["resultType"] == "success"
+                }));
+            } else {
+                let error = result.unwrap_err();
+                let expected = match mode {
+                    "missing-request" => "requestId",
+                    "bad-create" => "session.create",
+                    _ => "Missing sessionId",
+                };
+                assert!(error.contains(expected), "{mode}: {error}");
+                assert!(error.contains("RUMI_LOOP"), "{error}");
+                assert!(!error.contains("预览环境"), "{error}");
+            }
+            assert!(now.elapsed() < Duration::from_secs(5));
+            if mode == "ok" || mode == "bridge-error" {
+                assert!(std::iter::from_fn(|| rx.try_recv().ok())
+                    .any(|event| matches!(event, Ev::Status(s) if s.contains("tool-wait"))));
+            }
+            engine.kill();
+        }
+        std::fs::remove_file(bin).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn startup_failures_are_archived_without_sending_tasks() {
         let dir = std::env::temp_dir().join(format!("rumi-startup-{}", session_id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3867,8 +4078,9 @@ child.on("exit", code => process.exit(code ?? 1));
                     loop_on: true,
                     iter: 1,
                     max: 4,
+                    review: false,
                 }),
-                crate::job_loop::Verdict::Blocked { .. }
+                crate::job_loop::Verdict::Continue { .. }
             ));
             assert_eq!(passed.unwrap(), "ok");
             assert!(engine.healthy());
@@ -4195,7 +4407,7 @@ child.on("exit", code => process.exit(code ?? 1));
             feed(&mut acc, line, &mut out);
         }
         assert_eq!(acc.changes, ["src/good.rs"]);
-        assert_eq!(acc.checks, ["Cargo 检查/测试命令：退出 0"]);
+        assert_eq!(acc.checks, ["Cargo 检查：通过"]);
         assert!(out
             .iter()
             .any(|e| matches!(e, Ev::Activity(s) if s == "修改文件失败")));
@@ -4212,7 +4424,7 @@ child.on("exit", code => process.exit(code ?? 1));
             answer.lines().last().unwrap(),
             "RUMI_LOOP {\"decision\":\"blocked\"}"
         );
-        assert!(answer.contains("Changes：src/good.rs；验证：Cargo 检查/测试命令：退出 0"));
+        assert!(!answer.contains("Changes："));
         assert!(!answer.contains("failed.rs"));
     }
 
@@ -4232,8 +4444,8 @@ child.on("exit", code => process.exit(code ?? 1));
             feed(&mut acc, line, &mut out);
         }
         assert!(acc.changes.is_empty());
-        assert_eq!(acc.checks, ["Cargo 检查/测试命令：结果未确认"]);
-        assert!(with_changes(&acc, "未验收".into(), false).contains("未记录成功文件写入"));
+        assert_eq!(acc.checks, ["Cargo 检查：未确认"]);
+        assert_eq!(with_changes(&acc, "未验收".into(), false), "未验收");
         for name in ["task", "read_agent", "write_agent", "sql"] {
             let run = tool_run(Some(&json!({"toolName":name})));
             assert!(run.path.is_none());
@@ -4257,12 +4469,12 @@ child.on("exit", code => process.exit(code ?? 1));
         }
         assert_eq!(
             acc.checks,
-            ["npm 检查/测试命令：失败", "npm 检查/测试命令：退出 0"]
+            ["npm 检查：失败", "npm 检查：通过"]
         );
         assert!(out
             .iter()
             .any(|event| matches!(event, Ev::Activity(text) if text == "检查/测试失败")));
-        assert!(!with_changes(&acc, "已复核".into(), false).contains("PRIVATE"));
+        assert_eq!(with_changes(&acc, "已复核".into(), false), "已复核");
     }
 
     #[test]
@@ -4286,6 +4498,7 @@ child.on("exit", code => process.exit(code ?? 1));
             ["src/good.rs", ".github/skills/review/SKILL.md"]
         );
         let answer = with_changes(&acc, "已复核".into(), false);
+        assert_eq!(answer, "已复核");
         assert!(!answer.contains("PRIVATE"));
         assert!(!answer.contains(".env"));
         assert!(!answer.contains("/private"));
@@ -4299,9 +4512,9 @@ child.on("exit", code => process.exit(code ?? 1));
         };
         let silent = "RUMI_LOOP {\"decision\":\"done\"}";
         assert_eq!(with_changes(&acc, silent.into(), true), silent);
-        assert!(with_changes(&acc, silent.into(), false).contains("Changes"));
-        assert!(with_changes(&acc, format!("new evidence\n{silent}"), true).contains("Changes"));
+        assert_eq!(with_changes(&acc, silent.into(), false), silent);
+        assert_eq!(with_changes(&acc, format!("new evidence\n{silent}"), true), format!("new evidence\n{silent}"));
         acc.changes.push("src/result.rs".into());
-        assert!(with_changes(&acc, silent.into(), true).contains("src/result.rs"));
+        assert_eq!(with_changes(&acc, silent.into(), true), silent);
     }
 }

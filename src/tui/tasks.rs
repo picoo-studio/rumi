@@ -119,6 +119,7 @@ fn label(status: &str) -> &str {
     match status {
         "queued" => "[ ] 待执行",
         "inflight" => "[-] 执行",
+        "tool-wait" => "[-] 正在等工具",
         "blocked" => "待你",
         "error" => "[~] 中断",
         "accepted" => "[x] 已验收",
@@ -459,7 +460,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ..parts[2]
     };
     let manageable = task.from == ui.name;
-    let action = if matches!(task.status.as_str(), "queued" | "inflight") {
+    let action = if matches!(task.status.as_str(), "queued" | "inflight" | "tool-wait") {
         Some((TaskAction::Stop, "停止"))
     } else if matches!(task.status.as_str(), "blocked" | "error" | "done") {
         Some((TaskAction::Resume, "继续"))

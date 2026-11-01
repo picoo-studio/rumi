@@ -230,6 +230,14 @@ pub(crate) fn append_job_context(
     kind: &str,
     scope: &str,
 ) {
+    append_job_submission(dir, ts, id, from, runner, phase, task, result, parent, iter, kind, scope, "");
+}
+
+pub(crate) fn append_job_submission(
+    dir: &Path, ts: u64, id: &str, from: &str, runner: &str, phase: &str,
+    task: &str, result: &str, parent: &str, iter: u32, kind: &str, scope: &str,
+    submission_id: &str,
+) {
     if !safe_id(id) || phase.is_empty() {
         return;
     }
@@ -253,17 +261,21 @@ pub(crate) fn append_job_context(
     escape_into(&mut line, &task);
     line.push('\t');
     escape_into(&mut line, &result);
-    if !parent.is_empty() || iter > 0 || !kind.is_empty() || !scope.is_empty() {
+    if !parent.is_empty() || iter > 0 || !kind.is_empty() || !scope.is_empty() || !submission_id.is_empty() {
         line.push('\t');
         escape_into(&mut line, parent);
         line.push('\t');
         line.push_str(&iter.to_string());
     }
-    if !kind.is_empty() || !scope.is_empty() {
+    if !kind.is_empty() || !scope.is_empty() || !submission_id.is_empty() {
         line.push('\t');
         escape_into(&mut line, kind);
         line.push('\t');
         escape_into(&mut line, scope);
+    }
+    if !submission_id.is_empty() {
+        line.push('\t');
+        escape_into(&mut line, submission_id);
     }
     line.push('\n');
     let _g = jobs_mu().lock().unwrap();
@@ -288,6 +300,7 @@ pub(crate) fn read_job_lines(dir: &Path) -> Vec<JobLine> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JobLine {
+    pub submission_id: String,
     pub ts: u64,
     pub id: String,
     pub from: String,
@@ -320,6 +333,7 @@ fn parse_job_line(raw: &str) -> Option<JobLine> {
         return None;
     }
     Some(JobLine {
+        submission_id: fields.get(11).cloned().unwrap_or_default(),
         ts,
         id,
         from: fields[2].clone(),

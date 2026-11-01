@@ -57,13 +57,14 @@ Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可
 其他工具显示工具名；不回显完整命令、绝对路径、描述、输出或隐藏推理。
 无法安全提取关键词时保留动作类别，不猜测、不泄露敏感参数。
 终稿替换处理区，每个 Job 单独成条，不再把同一 agent 的多个任务总结合成一段。
-终态仍发送完整回答一次，工具任务附 `Changes：路径；验证：结果` 一行；
-只有关联 `toolCallId` 且明确成功的文件工具写入才计入路径，
+终态仍发送完整回答一次，不再追加 `Changes：路径；验证：结果` 尾行；
+正文中已展示的变更与验证不重复堆在最后一段，以免重复拼接和误导阅读。
+只有关联 `toolCallId` 且明确成功的文件工具写入才计入正文中的安全相对路径，
 检查/测试命令必须有退出码才能确认结果，退出 0 不等于「全部测试通过」。
 摘要最多列 6 个安全相对路径和 6 项验证结果。补丁完成事件提供的 `fileEdits` 也计入；
 工作目录内的绝对路径转为相对路径，目录外路径及敏感路径不展示，允许 `.github/` 技能路径。
 识别 Cargo 检查/测试、Node 语法检查和 npm 检查/测试命令，支持简单的 `cd 目录 &&` 前缀。
-未提供结构化路径的 Shell 间接写入、未识别的检查命令不自动推断，验收由模型在终稿如实补充；
+未提供结构化路径的 Shell 间接写入、未识别的检查命令不自动推断，验收由模型在正文如实补充；
 未观测到时明确写「未记录」，不冒充无改动或已验证。
 闭环控制行保持在最后，验收、继续、交接和卡点沿用原有 Job。
 仅终稿和来源通知留在现有 `hist.json` / `log/chat`；过程仍留在运行留档中，不进入聊天历史。
@@ -307,7 +308,7 @@ replace acceptance against the original goal. Passing a slice does not accept
 the whole task: unfinished work continues or hands off with its evidence.
 
 Normal Copilot turns bound each create/send RPC to 20 seconds, model waiting
-between tool batches to 120 seconds, and each individual tool to 300 seconds.
+between tool batches to 24 hours, and each individual tool to 24 hours.
 Streaming fragments, heartbeats, and completion of another parallel tool do not
 extend a deadline. Timeouts stop waiting, request abort of that session only,
 and return a blocked result rather than automatically retrying the operation.

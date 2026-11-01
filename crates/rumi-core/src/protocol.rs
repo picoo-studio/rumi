@@ -12,6 +12,21 @@ pub fn is_rumi(name: &str) -> bool {
     matches!(name, RUMI | "rumi" | "copilot")
 }
 
+/// Old desktop retry captions are presentation, not a new task body.
+/// A multiline quote retains the new reply below it, never executes the quote.
+pub fn replayed_text(text: &str) -> Option<&str> {
+    let caption = text.strip_prefix("↩ ")?;
+    let first = caption.split('\n').next()?;
+    let (speaker, body) = first.split_once('：').or_else(|| first.split_once(": "))?;
+    if speaker.trim().is_empty() || speaker.chars().count() > 64 {
+        return None;
+    }
+    Some(match text.split_once('\n') {
+        Some((_, reply)) => reply,
+        None => body,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Image {
     pub data: String,
@@ -207,6 +222,13 @@ pub enum ClientMsg {
         /// See [`ClientMsg::Say`]'s `id`. Carried onto the room or DM line.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         id: String,
+    },
+    /// Resume an interrupted execution, not a new human submission.
+    /// Old clients may continue to use Say/Dm; new clients preserve the job link.
+    Retry {
+        job_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
     },
     Prog {
         job_id: String,
@@ -864,3 +886,13 @@ mod tests {
         assert!(matches!(legacy, ClientMsg::Join { ref session, .. } if session.is_empty()));
     }
 }
+    #[test]
+    fn retry_caption_is_not_task_text_and_retry_keeps_job_identity() {
+        assert_eq!(replayed_text("↩ briefguo的MacStudio：建一个餐厅预览"), Some("建一个餐厅预览"));
+        assert_eq!(replayed_text("↩ bob：旧问题\n继续验收"), Some("继续验收"));
+        assert_eq!(replayed_text("↩ bob: legacy"), Some("legacy"));
+        assert_eq!(replayed_text("用户正常重复提交"), None);
+        assert_eq!(replayed_text("↩ 没有分隔符"), None);
+        let msg: ClientMsg = serde_json::from_str(r#"{"t":"retry","job_id":"run-1"}"#).unwrap();
+        assert!(matches!(msg, ClientMsg::Retry { job_id, images } if job_id == "run-1" && images.is_empty()));
+    }
