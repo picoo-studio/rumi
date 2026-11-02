@@ -122,6 +122,10 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
     let max = clamp_max(input.max);
     let value = marked_value(input.text).ok().flatten();
     let reason = value.as_ref().map(|v| field(v, "reason")).unwrap_or_default();
+    let ask = if reason.is_empty() { public_text(input.text) } else { reason.clone() };
+    if input.loop_on && !input.failed && !input.review && needs_user_input(&ask) {
+        return Verdict::Blocked { reason: ask };
+    }
     let technical = (input.failed && (input.loop_on || has_marker(input.text)))
         || value.as_ref().is_some_and(|v| field(v, "blocker_kind") == "technical")
         || technical_obstacle(&reason)
@@ -342,6 +346,18 @@ pub(crate) fn is_user_wait(text: &str) -> bool {
     let lower = text.to_lowercase();
     CUES.iter()
         .any(|cue| text.contains(cue) || lower.contains(&cue.to_lowercase()))
+}
+
+/// 结果在向人索要只有人能给的信息（登录态地址、凭据、决策）：
+/// 自动续派换不出这些，直接停给人，不算技术障碍。
+pub(crate) fn needs_user_input(text: &str) -> bool {
+    const CUES: &[&str] = &[
+        "需要永杰提供", "需要你提供", "请永杰提供", "请你提供", "请提供", "请发当前", "请发我",
+        "请在已登录", "需要永杰介入", "需要你介入", "需要永杰发", "需永杰提供", "未登录",
+        "need you to provide", "please provide", "please send",
+    ];
+    let lower = text.to_lowercase();
+    CUES.iter().any(|cue| lower.contains(&cue.to_lowercase()))
 }
 
 pub(crate) fn technical_obstacle(reason: &str) -> bool {
@@ -571,6 +587,19 @@ mod tests {
             iter: 1,
             max: 4,
             review: true,
+        }
+    }
+
+    #[test]
+    fn asking_the_user_for_info_blocks_instead_of_auto_continuing() {
+        for reason in ["预览渲染超时；需要永杰提供已登录的列表页预览地址",
+            "直开浏览器未登录，请发当前列表页的预览地址"] {
+            let text = format!("未完成\nRUMI_LOOP {{\"decision\":\"blocked\",\"blocker_kind\":\"technical\",\"reason\":{}}}",
+                serde_json::to_string(reason).unwrap());
+            for iter in [1, 2, 3] {
+                assert!(matches!(review(&input(&text, true, iter, 4, false)),
+                    Verdict::Blocked { .. }), "{text}");
+            }
         }
     }
 
