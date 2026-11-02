@@ -297,6 +297,14 @@ pub(super) fn room_key(
                     return false;
                 }
             }
+            let pending = ui.input.trim();
+            if !pending.is_empty()
+                && !pending.starts_with('/')
+                && net_tx.map_or(true, |tx| tx.is_closed())
+            {
+                ui.toast = "还没连上，消息留在输入框".into();
+                return false;
+            }
             let text = std::mem::take(&mut ui.input);
             ui.cursor = 0;
             *hist_pos = None;

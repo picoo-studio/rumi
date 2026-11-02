@@ -98,19 +98,32 @@ pub(super) fn handle_cmd(
     if let Some(route) = agent_route(ui, text) {
         match route {
             AgentRoute::Bad(msg) => ui.toast = msg,
-            AgentRoute::Mine => send_ask(net_tx, text, None),
-            AgentRoute::Peer(to) => send_ask(net_tx, text, Some(&to)),
-            AgentRoute::Rumi => send_ask(net_tx, text, Some(RUMI)),
+            AgentRoute::Mine => sent(ui, text, send_ask(net_tx, text, None)),
+            AgentRoute::Peer(to) => sent(ui, text, send_ask(net_tx, text, Some(&to))),
+            AgentRoute::Rumi => sent(ui, text, send_ask(net_tx, text, Some(RUMI))),
         }
         return false;
     }
     // 房间里没写 @ 的话，当作 @rumi。斜杠命令和已有 @ 走上面。私信仍发给对方。
     if matches!(ui.view, View::Room) {
-        send_ask(net_tx, text, Some(RUMI));
+        let ok = send_ask(net_tx, text, Some(RUMI));
+        sent(ui, text, ok);
         return false;
     }
-    send_current(ui, net_tx, text, false);
+    let ok = send_current(ui, net_tx, text, false);
+    sent(ui, text, ok);
     false
+}
+
+/// 发送失败不静默：提示并把原文放回输入框。
+fn sent(ui: &mut UiState, text: &str, ok: bool) {
+    if !ok {
+        ui.toast = "没发出去（还没连上或队列满），消息留在输入框".into();
+        if ui.input.is_empty() {
+            ui.input = text.to_string();
+            ui.cursor = ui.input.chars().count();
+        }
+    }
 }
 
 pub(super) fn set_name(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
@@ -153,9 +166,9 @@ pub(super) fn send_current(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     text: &str,
     ask: bool,
-) {
+) -> bool {
     let Some(tx) = net_tx else {
-        return;
+        return false;
     };
     let msg = match &ui.view {
         View::Room => ClientMsg::Say {
@@ -171,7 +184,7 @@ pub(super) fn send_current(
             id: String::new(),
         },
     };
-    let _ = tx.try_send(msg);
+    tx.try_send(msg).is_ok()
 }
 
 pub(super) fn hand_error(
@@ -192,23 +205,32 @@ pub(super) fn hand_error(
         ui.toast = "还没连上，丢不出去".into();
         return true;
     }
-    send_ask(net_tx, &text, Some(RUMI));
-    ui.toast = "已丢给 rumi".into();
+    ui.toast = if send_ask(net_tx, &text, Some(RUMI)) {
+        "已丢给 rumi"
+    } else {
+        "没丢出去，稍后再试"
+    }
+    .into();
     ui.follow = true;
     ui.scroll = 0;
     true
 }
 
-pub(super) fn send_ask(net_tx: Option<&mpsc::Sender<ClientMsg>>, text: &str, runner: Option<&str>) {
+pub(super) fn send_ask(
+    net_tx: Option<&mpsc::Sender<ClientMsg>>,
+    text: &str,
+    runner: Option<&str>,
+) -> bool {
     let Some(tx) = net_tx else {
-        return;
+        return false;
     };
-    let _ = tx.try_send(ClientMsg::Say {
+    tx.try_send(ClientMsg::Say {
         text: text.into(),
         ask: true,
         runner: runner.map(str::to_string),
-            id: String::new(),
-        });
+        id: String::new(),
+    })
+    .is_ok()
 }
 
 #[cfg(test)]
@@ -469,5 +491,50 @@ mod boundary_tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn enter_offline_keeps_input_and_history() {
+        let mut ui = sample();
+        ui.input = "你好".into();
+        ui.cursor = 2;
+        let mut hist = Vec::new();
+        let mut pos = None;
+        let mut inflight = None;
+        room_key(&mut ui, enter(), &mut hist, &mut pos, None, &mut inflight);
+        assert_eq!(ui.input, "你好");
+        assert!(hist.is_empty());
+        assert!(ui.toast.contains("没连上"));
+    }
+
+    #[test]
+    fn enter_closed_channel_keeps_input() {
+        let (tx, rx) = mpsc::channel::<ClientMsg>(2);
+        drop(rx);
+        let mut ui = sample();
+        ui.input = "你好".into();
+        ui.cursor = 2;
+        let mut hist = Vec::new();
+        let mut pos = None;
+        let mut inflight = None;
+        room_key(&mut ui, enter(), &mut hist, &mut pos, Some(&tx), &mut inflight);
+        assert_eq!(ui.input, "你好");
+        assert!(hist.is_empty());
+        assert!(ui.toast.contains("没连上"));
+    }
+
+    #[test]
+    fn full_channel_restores_input_with_toast() {
+        let (tx, _rx) = mpsc::channel::<ClientMsg>(1);
+        tx.try_send(ClientMsg::Clear { to: None }).unwrap();
+        let mut ui = sample();
+        ui.input = "你好".into();
+        ui.cursor = 2;
+        let mut hist = Vec::new();
+        let mut pos = None;
+        let mut inflight = None;
+        room_key(&mut ui, enter(), &mut hist, &mut pos, Some(&tx), &mut inflight);
+        assert_eq!(ui.input, "你好");
+        assert!(ui.toast.contains("没发出去"));
     }
 }
