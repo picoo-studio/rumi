@@ -45,6 +45,7 @@ mod tests {
             id: "one".into(),
             title: "mock".into(),
             status: TodoStatus::Pending,
+            ..Default::default()
         }];
         save_plan(&dir, "job", &items).unwrap();
         assert_eq!(load_plan(&dir, "job"), items);

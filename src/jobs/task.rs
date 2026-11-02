@@ -112,6 +112,8 @@ pub struct TaskRecord {
     pub scope: String,
     pub runner: String,
     pub result: String,
+    /// 范围与落点（rumi_plan.scope）。`scope` 字段是 room/dm。
+    pub scope_note: String,
     pub no_go: Vec<String>,
     pub acceptance: Vec<String>,
     pub refs: Vec<String>,
@@ -331,23 +333,39 @@ fn step_status(s: TodoStatus) -> StepStatus {
         TodoStatus::Pending => StepStatus::Pending,
         TodoStatus::InProgress => StepStatus::Running,
         TodoStatus::Completed => StepStatus::Done,
+        TodoStatus::Failed => StepStatus::Failed,
+        TodoStatus::Skipped => StepStatus::Skipped,
     }
 }
 
-/// `rumi_plan` 快照 → steps/cursor（单向）。标题相同的步骤保留起止时间。
+/// `rumi_plan` 快照 → steps/cursor（单向）。按序号 n（缺省按位置）对齐旧步骤：
+/// 保留起止时间；已 done 的步骤若新 plan 标 pending 或缺失，保留 done（除非 redo）。
+/// 返回 (steps, cursor, 被保留的序号)。
 pub fn steps_from_plan(
     old: &[TaskStep],
     items: &[Todo],
     job_id: &str,
     agent: &str,
     now: u64,
-) -> (Vec<TaskStep>, u32) {
-    let steps: Vec<TaskStep> = items
+) -> (Vec<TaskStep>, u32, Vec<u32>) {
+    let mut kept = Vec::new();
+    let mut steps: Vec<TaskStep> = items
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            let prev = old.iter().find(|s| s.title == item.title);
-            let status = step_status(item.status);
+            let n = item.n.unwrap_or(i as u32 + 1);
+            let prev = old
+                .iter()
+                .find(|s| s.n == n)
+                .or_else(|| old.iter().find(|s| s.title == item.title));
+            let mut status = step_status(item.status);
+            if !item.redo
+                && status == StepStatus::Pending
+                && prev.is_some_and(|p| p.status == StepStatus::Done)
+            {
+                status = StepStatus::Done;
+                kept.push(n);
+            }
             let started_ms = prev.map_or(0, |s| s.started_ms);
             let started_ms = if started_ms == 0 && status != StepStatus::Pending {
                 now
@@ -355,52 +373,119 @@ pub fn steps_from_plan(
                 started_ms
             };
             let ended_ms = match (status, prev.map_or(0, |s| s.ended_ms)) {
-                (StepStatus::Done, 0) => now,
-                (StepStatus::Done, t) => t,
+                (StepStatus::Done | StepStatus::Failed | StepStatus::Skipped, 0) => now,
+                (StepStatus::Done | StepStatus::Failed | StepStatus::Skipped, t) => t,
                 _ => 0,
             };
+            let keep_prev = status == StepStatus::Done && kept.last() == Some(&n);
             TaskStep {
-                n: i as u32 + 1,
+                n,
                 title: item.title.clone(),
                 status,
-                agent: agent.to_string(),
+                agent: if !item.agent.is_empty() {
+                    item.agent.clone()
+                } else if keep_prev {
+                    prev.map_or(agent.to_string(), |p| p.agent.clone())
+                } else {
+                    agent.to_string()
+                },
                 started_ms,
                 ended_ms,
-                summary: prev.map(|s| s.summary.clone()).unwrap_or_default(),
-                job_id: job_id.to_string(),
+                summary: if item.summary.is_empty() {
+                    prev.map(|s| s.summary.clone()).unwrap_or_default()
+                } else {
+                    item.summary.clone()
+                },
+                job_id: if keep_prev {
+                    prev.map_or(job_id.to_string(), |p| p.job_id.clone())
+                } else {
+                    job_id.to_string()
+                },
             }
         })
         .collect();
+    for prev in old {
+        if prev.status == StepStatus::Done && !steps.iter().any(|s| s.n == prev.n) {
+            steps.push(prev.clone());
+            kept.push(prev.n);
+        }
+    }
+    steps.sort_by_key(|s| s.n);
     let cursor = steps
         .iter()
         .find(|s| s.status != StepStatus::Done && s.status != StepStatus::Skipped)
         .map_or(0, |s| s.n);
-    (steps, cursor)
+    (steps, cursor, kept)
 }
 
 pub fn on_plan(data: &Path, job_id: &str, agent: &str, items: &[Todo]) -> Option<TaskRecord> {
+    on_plan_update(data, job_id, agent, Some(items), None)
+}
+
+/// 一次 rumi_plan：items 为 None 时只写内容（简单任务）。
+pub fn on_plan_update(
+    data: &Path,
+    job_id: &str,
+    agent: &str,
+    items: Option<&[Todo]>,
+    meta: Option<&crate::protocol::PlanMeta>,
+) -> Option<TaskRecord> {
     let id = owner(data, job_id)?;
     let mut rec = load(data, &id)?;
     let now = crate::protocol::now_ms();
-    let (steps, cursor) = steps_from_plan(&rec.steps, items, job_id, agent, now);
-    rec.steps = steps;
-    rec.cursor = cursor;
-    rec.kind = TaskKind::Planned;
+    if let Some(meta) = meta {
+        if !meta.goal.trim().is_empty() {
+            rec.goal = meta.goal.trim().to_string();
+        }
+        if !meta.scope.trim().is_empty() {
+            rec.scope_note = meta.scope.trim().to_string();
+        }
+        if !meta.no_go.is_empty() {
+            rec.no_go = meta.no_go.clone();
+        }
+        if !meta.acceptance.is_empty() {
+            rec.acceptance = meta.acceptance.clone();
+        }
+        append_log(data, &id, "meta", None, job_id, &format!("验收 {} 项", rec.acceptance.len()));
+    }
+    let mut kept = Vec::new();
+    if let Some(items) = items {
+        let (steps, cursor, k) = steps_from_plan(&rec.steps, items, job_id, agent, now);
+        kept = k;
+        rec.steps = steps;
+        rec.cursor = cursor;
+        if !rec.steps.is_empty() {
+            rec.kind = TaskKind::Planned;
+        }
+    }
     rec.updated_ms = now;
     save(data, &rec).ok()?;
-    let done = rec
-        .steps
-        .iter()
-        .filter(|s| s.status == StepStatus::Done)
-        .count();
-    append_log(
-        data,
-        &id,
-        "plan",
-        (cursor > 0).then_some(cursor),
-        job_id,
-        &format!("{done}/{}", rec.steps.len()),
-    );
+    if items.is_some() {
+        let done = rec
+            .steps
+            .iter()
+            .filter(|s| s.status == StepStatus::Done)
+            .count();
+        append_log(
+            data,
+            &id,
+            "plan",
+            (rec.cursor > 0).then_some(rec.cursor),
+            job_id,
+            &format!("{done}/{}", rec.steps.len()),
+        );
+    }
+    if !kept.is_empty() {
+        let list: Vec<String> = kept.iter().map(u32::to_string).collect();
+        append_log(
+            data,
+            &id,
+            "keep_done",
+            None,
+            job_id,
+            &format!("新计划把已完成的第 {} 步标成未完成或漏掉，保留完成（要重做请标 redo）", list.join("、")),
+        );
+    }
     Some(rec)
 }
 
@@ -426,6 +511,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             task.cursor = rec.cursor;
             task.steps = rec.steps.clone();
             task.goal = rec.goal.clone();
+            task.scope_note = rec.scope_note.clone();
             task.no_go = rec.no_go.clone();
             task.acceptance = rec.acceptance.clone();
             task.status = super::control::effective(&task.status, &task.result, Some(rec));
@@ -465,6 +551,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             cursor: 0,
             steps: Vec::new(),
             goal: String::new(),
+            scope_note: String::new(),
             no_go: Vec::new(),
             acceptance: Vec::new(),
         });
@@ -589,6 +676,7 @@ mod tests {
             id: id.into(),
             title: id.into(),
             status: s,
+            ..Default::default()
         };
         let rec = on_plan(
             &data,
@@ -661,6 +749,7 @@ mod tests {
                 id: "a".into(),
                 title: "a".into(),
                 status: TodoStatus::InProgress,
+                ..Default::default()
             }],
         )
         .unwrap();
@@ -691,5 +780,53 @@ mod tests {
         let mut done = tasks[0].clone();
         done.status = "done".into();
         assert!(!pause_orphan(&mut done, false));
+    }
+
+    #[test]
+    fn plan_meta_writes_record_and_done_steps_do_not_regress() {
+        use crate::protocol::PlanMeta;
+        let data = tmp("meta");
+        on_job(&data, &ev("m-1", "", "inflight", "task")).unwrap();
+        let meta = PlanMeta {
+            goal: "目标G".into(),
+            scope: "src/jobs".into(),
+            no_go: vec!["不改 CI".into()],
+            acceptance: vec!["测试通过".into()],
+        };
+        // 简单任务：只写内容，不出步骤。
+        let rec = on_plan_update(&data, "m-1", "w", None, Some(&meta)).unwrap();
+        assert_eq!((rec.goal.as_str(), rec.scope_note.as_str()), ("目标G", "src/jobs"));
+        assert_eq!(rec.acceptance, vec!["测试通过".to_string()]);
+        assert!(rec.steps.is_empty() && rec.kind == TaskKind::Simple);
+        let step = |n: u32, s: TodoStatus, redo: bool| Todo {
+            id: format!("s{n}"),
+            n: Some(n),
+            title: format!("步{n}"),
+            status: s,
+            summary: if s == TodoStatus::Completed { format!("完成{n}") } else { String::new() },
+            redo,
+            ..Default::default()
+        };
+        let first = [
+            step(1, TodoStatus::Completed, false),
+            step(2, TodoStatus::Completed, false),
+            step(3, TodoStatus::InProgress, false),
+        ];
+        on_plan(&data, "m-1", "w", &first).unwrap();
+        // 续跑后 agent 重写：1 标 pending、2 漏掉、3 运行中。
+        let again = [step(1, TodoStatus::Pending, false), step(3, TodoStatus::InProgress, false)];
+        let rec = on_plan(&data, "m-1", "w", &again).unwrap();
+        let st: Vec<_> = rec.steps.iter().map(|s| (s.n, s.status)).collect();
+        assert_eq!(st, [(1, StepStatus::Done), (2, StepStatus::Done), (3, StepStatus::Running)]);
+        assert_eq!(rec.steps[0].summary, "完成1");
+        assert_eq!(rec.cursor, 3);
+        let log = read_log(&data, "m-1");
+        assert!(log.iter().any(|l| l["event"] == "keep_done"
+            && l["note"].as_str().unwrap().contains("1、2")));
+        // 明确 redo 才回退。
+        let redo = [step(1, TodoStatus::Pending, true), step(2, TodoStatus::Completed, false)];
+        let rec = on_plan(&data, "m-1", "w", &redo).unwrap();
+        assert_eq!(rec.steps[0].status, StepStatus::Pending);
+        assert_eq!(rec.cursor, 1);
     }
 }

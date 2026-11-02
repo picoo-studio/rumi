@@ -160,7 +160,8 @@ pub(crate) const TOOL_EFFICIENCY: &str = "\
 pub(crate) const LOOP_FALLBACK: &str = "\
 先计划，再做，再按成功标准验收。最后一行必须是闭环决定，且这一行以 RUMI_LOOP 开头：\n\
 RUMI_LOOP {\"decision\":\"continue|handoff|done|blocked\",\"task\":\"\",\"to\":\"\",\"reason\":\"\"}\n\
-decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。handoff/continue 的 task 用一段写全，依次含：动作与目标；沿用的决定、约束与落点；先从来源任务记录恢复完整上下文、不猜截断内容；依据（需求、设计或证据）；产出；验收（写入后回读核验覆盖范围、内容与落点）。明确指派且目标已挂载时框架直派优先；handoff 留给目标不清、编排/多人或评审，以及「它/他」需上下文；禁止先自答再 handoff或用角色说明代答。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。答复已完成、上下文已清空、或仅在等待用户给出新目标时必须 done；禁止 continue 且 task/reason 写成“等待新目标/无待办”，也禁止无下一步的空 continue 复读同一答复。\n";
+decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。handoff/continue 的 task 用一段写全，依次含：动作与目标；沿用的决定、约束与落点；先从来源任务记录恢复完整上下文、不猜截断内容；依据（需求、设计或证据）；产出；验收（写入后回读核验覆盖范围、内容与落点）。明确指派且目标已挂载时框架直派优先；handoff 留给目标不清、编排/多人或评审，以及「它/他」需上下文；禁止先自答再 handoff或用角色说明代答。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。答复已完成、上下文已清空、或仅在等待用户给出新目标时必须 done；禁止 continue 且 task/reason 写成“等待新目标/无待办”，也禁止无下一步的空 continue 复读同一答复。\n\
+任务卡：rumi_plan 可用时，建任务或接手 handoff/continue 先记 goal（动作与目标）、scope（沿用决定与落点）、no_go（禁区）、acceptance（验收项）。简单任务只填目标+验收，不要列步骤；需要分多阶段才列步骤 1..N（n、title、status、summary），随进展更新每步状态（running/done/failed/skipped），同一时刻最多一个 running；已完成步骤不改回 pending，确需重做标 redo。\n";
 
 pub(crate) const BLOCKER_CONTRACT: &str = "\
 技术恢复契约：工具桥/sessionId/超时/缺运行依赖或预览环境不是产品取舍。\

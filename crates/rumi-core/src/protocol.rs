@@ -154,6 +154,12 @@ pub enum ClientMsg {
     Plan {
         job_id: String,
         items: Vec<Todo>,
+        /// 任务内容（目标/范围/禁区/验收）。旧客户端不发。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<PlanMeta>,
+        /// 只更新内容、不碰步骤（简单任务）。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        meta_only: bool,
     },
     Join {
         name: String,
@@ -443,20 +449,55 @@ pub enum TaskAction {
     Start,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TodoStatus {
+    #[default]
     Pending,
+    #[serde(alias = "running")]
     InProgress,
+    #[serde(alias = "done")]
     Completed,
+    Failed,
+    Skipped,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `rumi_plan` 的一步。后四个字段可选，旧格式（id/title/status）照常解析。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Todo {
     pub id: String,
     pub title: String,
     pub status: TodoStatus,
+    /// 步骤序号，从 1 起；缺省按列表位置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// 明确要求重做已完成的这一步；否则 hub 不让 done 回退。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redo: bool,
+}
+
+/// `rumi_plan` 可同时设置的任务内容。全部可选，空的不覆盖。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlanMeta {
+    pub goal: String,
+    pub scope: String,
+    pub no_go: Vec<String>,
+    pub acceptance: Vec<String>,
+}
+
+impl PlanMeta {
+    pub fn is_empty(&self) -> bool {
+        self.goal.trim().is_empty()
+            && self.scope.trim().is_empty()
+            && self.no_go.is_empty()
+            && self.acceptance.is_empty()
+    }
 }
 
 /// 任务步骤状态。
@@ -511,6 +552,9 @@ pub struct Task {
     pub steps: Vec<TaskStep>,
     #[serde(default)]
     pub goal: String,
+    /// 范围与落点。
+    #[serde(default)]
+    pub scope_note: String,
     #[serde(default)]
     pub no_go: Vec<String>,
     #[serde(default)]

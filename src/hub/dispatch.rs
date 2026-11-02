@@ -86,11 +86,29 @@ impl Inner {
                     self.send_to(name, &ServerMsg::Err { message });
                 }
             }
-            ClientMsg::Plan { job_id, items } => {
+            ClientMsg::Plan {
+                job_id,
+                items,
+                meta,
+                meta_only,
+            } => {
                 if self.jobs.get(&job_id).is_some_and(|job| {
                     job_host(job) == name && job.life == Life::Inflight && !job.chat
                 }) {
                     match crate::agent::tools::plan::validate(&items) {
+                        Ok(()) if meta_only => {
+                            if let Some(job) = self.jobs.get(&job_id) {
+                                let agent = super::util::shown_runner(job);
+                                crate::jobs::task::on_plan_update(
+                                    &self.data,
+                                    &job_id,
+                                    &agent,
+                                    None,
+                                    meta.as_ref(),
+                                );
+                            }
+                            self.publish_tasks();
+                        }
                         Ok(()) => {
                             if let Err(error) = crate::jobs::save_plan(&self.data, &job_id, &items)
                             {
@@ -103,9 +121,16 @@ impl Inner {
                             } else {
                                 if let Some(job) = self.jobs.get(&job_id) {
                                     let agent = super::util::shown_runner(job);
-                                    crate::jobs::task::on_plan(&self.data, &job_id, &agent, &items);
+                                    crate::jobs::task::on_plan_update(
+                                        &self.data,
+                                        &job_id,
+                                        &agent,
+                                        Some(&items),
+                                        meta.as_ref(),
+                                    );
                                 }
                                 self.relay_plan(&job_id, items);
+                                self.publish_tasks();
                             }
                         }
                         Err(message) => self.send_to(name, &ServerMsg::Err { message }),

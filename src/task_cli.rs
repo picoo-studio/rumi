@@ -123,6 +123,9 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
         rec.status.as_str(),
         rec.goal.trim()
     );
+    if !rec.scope_note.is_empty() {
+        out.push_str(&format!("范围：{}\n", rec.scope_note));
+    }
     if !rec.no_go.is_empty() {
         out.push_str(&format!("范围与禁区：{}\n", rec.no_go.join("；")));
     }

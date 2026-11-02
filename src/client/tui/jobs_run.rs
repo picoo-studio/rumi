@@ -654,11 +654,13 @@ pub(super) async fn drive(
     let forward = async move {
         let mut draft = String::new();
         while let Some(ev) = ev_rx.recv().await {
-            if let Ev::Plan(items) = &ev {
+            if let Ev::Plan(update) = &ev {
                 let _ = net2
                     .send(ClientMsg::Plan {
                         job_id: meta.job_id.clone(),
-                        items: items.clone(),
+                        items: update.items.clone(),
+                        meta: update.meta.clone(),
+                        meta_only: update.meta_only,
                     })
                     .await;
                 continue;

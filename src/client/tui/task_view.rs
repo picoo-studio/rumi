@@ -76,6 +76,8 @@ pub(super) fn steps_or_plan(task: &Task, plan: Option<&[Todo]>) -> Vec<TaskStep>
                 TodoStatus::Pending => StepStatus::Pending,
                 TodoStatus::InProgress => StepStatus::Running,
                 TodoStatus::Completed => StepStatus::Done,
+                TodoStatus::Failed => StepStatus::Failed,
+                TodoStatus::Skipped => StepStatus::Skipped,
             },
             agent: task.runner.clone(),
             ..TaskStep::default()
@@ -101,10 +103,17 @@ pub(super) fn detail(
         Detail::Head("目标".into()),
         Detail::Body(goal.trim().to_string()),
     ];
-    if !task.no_go.is_empty() && !steps.is_empty() {
+    if (!task.no_go.is_empty() || !task.scope_note.is_empty()) && !steps.is_empty() {
         out.push(Detail::Blank);
         out.push(Detail::Head("范围与禁区".into()));
-        out.extend(task.no_go.iter().map(|x| Detail::Body(format!("· {x}"))));
+        if !task.scope_note.is_empty() {
+            out.push(Detail::Body(format!("范围：{}", task.scope_note)));
+        }
+        out.extend(
+            task.no_go
+                .iter()
+                .map(|x| Detail::Body(format!("· 不做：{x}"))),
+        );
     }
     if !steps.is_empty() {
         let done = steps

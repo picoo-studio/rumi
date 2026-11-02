@@ -893,6 +893,7 @@ mod tests {
             cursor: 0,
             steps: Vec::new(),
             goal: String::new(),
+            scope_note: String::new(),
             no_go: Vec::new(),
             acceptance: Vec::new(),
         }
@@ -1139,6 +1140,7 @@ mod tests {
             id: "check".into(),
             title: "verify current slice".into(),
             status: TodoStatus::Completed,
+            ..Default::default()
         }];
         let mut dm = task("private", "blocked");
         dm.scope = Scope::Dm;
@@ -1531,6 +1533,8 @@ mod tests {
         let mut ui = super::super::tests::sample();
         let mut t = task("s1", "paused");
         t.from = ui.name.clone();
+        t.goal = "简单目标".into();
+        t.acceptance = vec!["页面能打开".into()];
         ui.tasks.sync(vec![t]);
         set_page(&mut ui, Page::Tasks);
         let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
@@ -1538,8 +1542,9 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("目标") && rendered.contains("验收"), "{rendered}");
-        assert!(!rendered.contains("步骤 "), "{rendered}");
+        assert!(rendered.contains("简单目标") && rendered.contains("· 页面能打开"), "{rendered}");
+        assert!(!rendered.contains("步骤 ") && !rendered.contains("未设"), "{rendered}");
+        assert!(!rendered.contains("范围与禁区"), "{rendered}");
         assert!(rendered.contains("[继续]") && rendered.contains("[停止]"), "{rendered}");
         assert!(rendered.contains("暂停·卡住"), "{rendered}");
     }

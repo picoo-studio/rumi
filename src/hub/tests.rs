@@ -294,6 +294,7 @@ async fn task_area_restores_interrupted_work_and_todos_without_replaying() {
         id: "check".into(),
         title: "inspect existing work".into(),
         status: crate::protocol::TodoStatus::InProgress,
+        ..Default::default()
     }];
     crate::jobs::save_plan(&data, "seed", &items).unwrap();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
@@ -370,10 +371,13 @@ async fn task_area_private_tasks_and_plans_stay_private_and_require_the_host() {
         id: "private".into(),
         title: "private plan".into(),
         status: crate::protocol::TodoStatus::Pending,
+        ..Default::default()
     }];
     bob.send(&ClientMsg::Plan {
         job_id: job_id.clone(),
         items: items.clone(),
+        meta: None,
+        meta_only: false,
     })
     .await;
     until(&mut alice, |msg| matches!(msg, ServerMsg::Plan { scope: Scope::Dm, runner, items: plan, .. } if runner == "bob" && plan == &items)).await;
@@ -391,6 +395,8 @@ async fn task_area_private_tasks_and_plans_stay_private_and_require_the_host() {
     eve.send(&ClientMsg::Plan {
         job_id: job_id.clone(),
         items: Vec::new(),
+        meta: None,
+        meta_only: false,
     })
     .await;
     until(&mut eve, |msg| matches!(msg, ServerMsg::Err { .. })).await;

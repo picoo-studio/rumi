@@ -129,8 +129,8 @@ process.stdin.on("data", chunk => {
         tokio::spawn(async move { copilot::run_voice(&voice, work_opts, events, cancel).await });
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(Ev::Plan(items)) = rx.recv().await {
-                assert_eq!(items[0].title, "Verify current slice");
+            if let Some(Ev::Plan(update)) = rx.recv().await {
+                assert_eq!(update.items[0].title, "Verify current slice");
                 break;
             }
         }

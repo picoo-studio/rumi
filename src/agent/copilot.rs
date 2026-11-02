@@ -29,7 +29,7 @@ pub enum Ev {
     Activity(String),
     /// Hidden run log. Never a chat line, never sent to the room.
     Trace(String),
-    Plan(Vec<crate::protocol::Todo>),
+    Plan(crate::agent::tools::plan::PlanUpdate),
 }
 
 #[derive(Debug, Default)]
@@ -305,7 +305,7 @@ pub fn prompt_for(
     ));
     if allow_tools || edit {
         identity.push_str(crate::agent::prompt::EXECUTION_CONTRACT);
-        identity.push_str("若有多步计划且 rumi_plan 工具可用，用它上报本轮 todos 并随执行更新；不要另建重复的 SQL todos。每次只展开当前验收点。计划全部完成不等于整体任务已验收。\n");
+        identity.push_str("rumi_plan 可用时用它记任务卡：简单任务只填 goal+acceptance；多阶段才列步骤并随执行更新状态；不要另建重复的 SQL todos。每次只展开当前验收点。计划全部完成不等于整体任务已验收。\n");
     }
     let channel = if scope == Scope::Room {
         crate::agent::prompt::CHAN_ROOM
@@ -369,7 +369,7 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
     let data = v.get("data");
     match kind {
         "rumi.plan" => match crate::agent::tools::plan::parse(data.unwrap_or(&Value::Null)) {
-            Ok(items) => out.push(Ev::Plan(items)),
+            Ok(update) => out.push(Ev::Plan(update)),
             Err(error) => crate::log_err_here(&error),
         },
         "assistant.turn_start"

@@ -178,6 +178,7 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
                 cursor: 0,
                 steps: Vec::new(),
                 goal: String::new(),
+                scope_note: String::new(),
                 no_go: Vec::new(),
                 acceptance: Vec::new(),
             },
