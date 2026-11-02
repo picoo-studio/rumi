@@ -450,7 +450,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .split(shell[2]);
     let list_area = Rect {
         x: columns[0].x.saturating_add(2),
+        y: columns[0].y + columns[0].height.min(1),
         width: columns[0].width.saturating_sub(3),
+        height: columns[0].height.saturating_sub(2),
         ..columns[0]
     };
     ui.tasks.list = list_area;
@@ -465,6 +467,15 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .take(list_area.height as usize)
         .enumerate()
     {
+        let row = if i == 0 {
+            rows[..=ui.tasks.offset]
+                .iter()
+                .rev()
+                .find(|row| matches!(row, super::task_view::ListRow::Header(_)))
+                .unwrap_or(row)
+        } else {
+            row
+        };
         let task = match row {
             super::task_view::ListRow::Blank => {
                 lines.push(Line::default());
@@ -493,7 +504,13 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         )));
     }
     let list_len = rows.len();
-    frame.render_widget(Paragraph::new(lines), list_area);
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect {
+            width: list_area.width.saturating_sub(2),
+            ..list_area
+        },
+    );
     paint::scrollbar(
         frame,
         list_area,
@@ -852,8 +869,9 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     ui.tasks.selected = Some(records[task_index].id.clone());
     ui.tasks.delete_confirm = None;
     let visible = ui.tasks.list.height.max(1) as usize;
-    if next_index < ui.tasks.offset {
-        ui.tasks.offset = next_index;
+    // 首行留给吸顶标题，选中任务不能滚到标题下面。
+    if next_index <= ui.tasks.offset {
+        ui.tasks.offset = next_index.saturating_sub(1);
     } else if next_index >= ui.tasks.offset.saturating_add(visible) {
         ui.tasks.offset = next_index.saturating_sub(visible.saturating_sub(1));
     }
@@ -1411,6 +1429,265 @@ mod tests {
     }
 
     #[test]
+    fn task_list_padding_stays_blank_and_hits_follow_scrolled_rows() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks
+            .sync((0..40).map(|id| task(&id.to_string(), "queued")).collect());
+        set_page(&mut ui, Page::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        for pass in 0..3 {
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let list = ui.tasks.list;
+            assert_eq!(list.y, ui.tasks.agent_bar.y + 3);
+            assert_eq!(list.bottom() + 1, ui.tasks.page_area.bottom());
+            for y in [list.y - 1, list.bottom()] {
+                for x in list.x..list.right() {
+                    assert_eq!(terminal.backend().buffer()[(x, y)].symbol(), " ");
+                }
+                let selected = ui.tasks.selected.clone();
+                let offset = ui.tasks.offset;
+                assert!(click(&mut ui, None, list.x, y));
+                assert!(wheel(&mut ui, list.x, y, MouseEventKind::ScrollDown));
+                assert_eq!(ui.tasks.selected, selected);
+                assert_eq!(ui.tasks.offset, offset);
+            }
+            let hits: Vec<_> = ui
+                .tasks
+                .hits
+                .iter()
+                .filter_map(|(rect, action)| match action {
+                    Action::Select(id) => Some((*rect, id.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert!(hits.len() > 1);
+            for pair in hits.windows(2) {
+                assert_eq!(pair[1].0.y, pair[0].0.y + 1);
+            }
+            for (rect, id) in hits {
+                assert!(list.contains((rect.x, rect.y).into()));
+                let rendered: String = (list.x..list.right())
+                    .map(|x| terminal.backend().buffer()[(x, rect.y)].symbol())
+                    .collect();
+                assert!(rendered.contains(&format!("goal-{id}")));
+                assert!(click(&mut ui, None, rect.x, rect.y));
+                assert_eq!(ui.tasks.selected.as_deref(), Some(id.as_str()));
+            }
+            if pass == 0 {
+                scroll_page(&mut ui, false);
+                assert_eq!(ui.tasks.offset, list.height as usize);
+            } else if pass == 1 {
+                scroll_page(&mut ui, false);
+                scroll_page(&mut ui, false);
+                assert_eq!(ui.tasks.offset, ui.tasks.list_max);
+            }
+        }
+        assert!(text(&terminal).contains("goal-39"));
+        move_selection(&mut ui, 1);
+        assert_eq!(ui.tasks.selected.as_deref(), Some("0"));
+        assert_eq!(ui.tasks.offset, 0);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(text(&terminal).contains("goal-0"));
+    }
+
+    #[test]
+    fn task_list_keeps_one_blank_column_between_long_titles_and_scrollbar() {
+        for count in [1, 40] {
+            let mut ui = super::super::tests::sample();
+            ui.tasks.sync(
+                (0..count)
+                    .map(|id| {
+                        let mut record = task(&id.to_string(), "queued");
+                        record.title = "X".repeat(200);
+                        record
+                    })
+                    .collect(),
+            );
+            set_page(&mut ui, Page::Tasks);
+            for width in [120, 60, 45] {
+                let mut terminal = Terminal::new(TestBackend::new(width, 26)).unwrap();
+                for offset in [0, usize::MAX] {
+                    ui.tasks.offset = offset;
+                    terminal
+                        .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                        .unwrap();
+                    let list = ui.tasks.list;
+                    for y in list.y..list.bottom() {
+                        let buffer = terminal.backend().buffer();
+                        assert_eq!(buffer[(list.right() - 2, y)].symbol(), " ");
+                        assert_eq!(
+                            buffer[(list.right() - 1, y)].symbol(),
+                            if count > 1 { "│" } else { " " }
+                        );
+                    }
+                    let hits: Vec<_> = ui
+                        .tasks
+                        .hits
+                        .iter()
+                        .filter_map(|(rect, action)| match action {
+                            Action::Select(id) => Some((*rect, id.clone())),
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(!hits.is_empty());
+                    for (rect, id) in hits {
+                        assert_eq!(
+                            terminal.backend().buffer()[(list.right() - 3, rect.y)].symbol(),
+                            "X"
+                        );
+                        assert!(click(&mut ui, None, rect.x, rect.y));
+                        assert_eq!(ui.tasks.selected.as_deref(), Some(id.as_str()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn task_group_headers_stick_across_scroll_offsets_and_hits_match_rows() {
+        use super::super::task_view::{list_rows, ListRow, GROUPS};
+
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync(
+            ["inflight", "queued", "blocked", "accepted"]
+                .iter()
+                .flat_map(|status| {
+                    (0..24).map(move |id| task(&format!("{status}-{id}"), status))
+                })
+                .collect(),
+        );
+        set_page(&mut ui, Page::Tasks);
+        let statuses: Vec<_> = ui
+            .tasks
+            .records
+            .iter()
+            .map(|task| task.status.as_str())
+            .collect();
+        let (rows, _) = list_rows(&statuses);
+        for height in [26, 12, 9, 8, 7, 4, 1] {
+            let mut terminal = Terminal::new(TestBackend::new(120, height)).unwrap();
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let mut seen = Vec::new();
+            for offset in 0..=ui.tasks.list_max {
+                ui.tasks.offset = offset;
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let list = ui.tasks.list;
+                let hits: Vec<_> = ui
+                    .tasks
+                    .hits
+                    .iter()
+                    .filter_map(|(rect, action)| match action {
+                        Action::Select(id) => Some((*rect, id.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                if list.is_empty() {
+                    assert!(hits.is_empty());
+                    continue;
+                }
+                let header = rows[..=offset]
+                    .iter()
+                    .rev()
+                    .find_map(|row| match row {
+                        ListRow::Header(name) => Some(*name),
+                        _ => None,
+                    })
+                    .unwrap();
+                let rendered = text(&terminal);
+                assert!(
+                    rendered
+                        .lines()
+                        .nth(list.y as usize)
+                        .unwrap()
+                        .trim_start()
+                        .starts_with(header),
+                    "height={height}, offset={offset}, header={header}"
+                );
+                if seen.last() != Some(&header) {
+                    seen.push(header);
+                }
+                assert!(hits.iter().all(|(rect, _)| rect.y > list.y));
+                let selected = ui.tasks.selected.clone();
+                assert!(click(&mut ui, None, list.x, list.y));
+                assert_eq!(ui.tasks.selected, selected);
+                for (i, row) in rows
+                    .iter()
+                    .skip(offset)
+                    .take(list.height as usize)
+                    .enumerate()
+                    .skip(1)
+                {
+                    let hit = hits.iter().find(|(rect, _)| rect.y == list.y + i as u16);
+                    if let ListRow::Task(index) = row {
+                        let (rect, id) = hit.unwrap();
+                        assert_eq!(id, &ui.tasks.records[*index].id);
+                        let rendered: String = (list.x..list.right() - 1)
+                            .map(|x| terminal.backend().buffer()[(x, rect.y)].symbol())
+                            .collect();
+                        assert!(rendered.contains(&format!("goal-{id}")));
+                        assert!(click(&mut ui, None, rect.x, rect.y));
+                        assert_eq!(ui.tasks.selected.as_ref(), Some(id));
+                    } else {
+                        assert!(hit.is_none());
+                    }
+                }
+            }
+            if !ui.tasks.list.is_empty() {
+                assert_eq!(seen, GROUPS);
+            }
+        }
+    }
+
+    #[test]
+    fn task_keyboard_selection_stays_below_sticky_header_across_groups_and_wraps() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync(
+            ["inflight", "queued", "blocked", "accepted"]
+                .iter()
+                .flat_map(|status| {
+                    (0..8).map(move |id| task(&format!("{status}-{id}"), status))
+                })
+                .collect(),
+        );
+        set_page(&mut ui, Page::Tasks);
+        for height in [26, 12, 9] {
+            let mut terminal = Terminal::new(TestBackend::new(120, height)).unwrap();
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert!(ui.tasks.list.height >= 2);
+            for delta in [1, -1] {
+                for _ in 0..=ui.tasks.records.len() {
+                    move_selection(&mut ui, delta);
+                    terminal
+                        .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                        .unwrap();
+                    let (rect, _) = ui
+                        .tasks
+                        .hits
+                        .iter()
+                        .find(|(_, action)| {
+                            matches!(action, Action::Select(id) if Some(id) == ui.tasks.selected.as_ref())
+                        })
+                        .expect("selected task must remain visible below the sticky header");
+                    assert!(rect.y > ui.tasks.list.y);
+                    assert!(rect.bottom() <= ui.tasks.list.bottom());
+                    let cell = &terminal.backend().buffer()[(rect.x, rect.y)];
+                    assert_eq!(cell.symbol(), "›");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn task_columns_have_independent_scrollbars_and_clamp_at_both_ends() {
         let mut ui = super::super::tests::sample();
         let mut records: Vec<_> = (0..80).map(|id| task(&id.to_string(), "queued")).collect();
@@ -1427,8 +1704,8 @@ mod tests {
         let list = ui.tasks.list;
         let detail = ui.tasks.detail;
         assert!(list.right() < detail.x);
-        assert_eq!(list.y, detail.y);
-        assert_eq!(list.height, detail.height);
+        assert_eq!(list.y, detail.y + 1);
+        assert_eq!(list.height + 2, detail.height);
         let scrollbar_cell = |terminal: &Terminal<TestBackend>, area: Rect, row: u16| {
             let cell = &terminal.backend().buffer()[(area.right() - 1, row)];
             (cell.symbol().to_string(), cell.fg)

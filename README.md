@@ -30,6 +30,7 @@ the interface already displays the sender.
 桌面仅保留 **current / tasks** 两个页签：current 显示会话与当前计划，
 tasks 页左侧显示任务列表，右侧显示选中任务的详情，不占用 current 页空间。
 列表仅展示状态与事项；上方「全部 / agent」页签按执行者筛选，页签较多时可在页签行滚轮切换。
+列表上下各留一行空白，内容与右侧滚动条之间留一列空白；当前分组标题吸顶，滚到下一组时替换。
 Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可点击页签或用 `/tasks` 切页。
 仅 current 显示输入区；tasks 不接收输入或粘贴，底部只保留状态提示，Tab / Shift-Tab 直接切回 current。
 切页保留草稿与聊天滚动位置；Ctrl-Space 也可补全（↑↓ 选择），未登录仍可用 Tab 补本机名。
