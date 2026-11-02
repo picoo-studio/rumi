@@ -32,6 +32,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let code = crate::client::send::entry(&raw[1..]).await;
         std::process::exit(code);
     }
+    if raw.first().map(String::as_str) == Some("cron") {
+        let code = crate::cron_cli::entry(&raw[1..]).await;
+        std::process::exit(code);
+    }
     if raw.first().map(String::as_str) == Some("task") {
         let code = crate::task_cli::entry(&raw[1..]).await;
         std::process::exit(code);

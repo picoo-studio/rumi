@@ -241,12 +241,34 @@ pub(super) fn room_key(
     inflight: &mut Option<Inflight>,
 ) -> bool {
     reset_hint(ui);
+    if ui.tasks.page == tasks::Page::Cron {
+        match key.code {
+            KeyCode::BackTab => {
+                tasks::toggle_back(ui);
+                return false;
+            }
+            KeyCode::Tab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                tasks::toggle(ui);
+                return false;
+            }
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc => {}
+            code if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
+                cron::key(ui, code, net_tx);
+                return false;
+            }
+            _ => return false,
+        }
+    }
     if ui.tasks.page == tasks::Page::Tasks {
         if key.code != KeyCode::Char('q') {
             tasks::cancel_stop(ui);
         }
         match key.code {
-            KeyCode::Tab | KeyCode::BackTab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::BackTab => {
+                tasks::toggle_back(ui);
+                return false;
+            }
+            KeyCode::Tab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 tasks::toggle(ui);
                 return false;
             }
@@ -264,6 +286,9 @@ pub(super) fn room_key(
             }
             KeyCode::Char('d' | 'D') => {
                 tasks::delete_key(ui, net_tx);
+                return false;
+            }
+            KeyCode::Enter if ui.input.trim().is_empty() && tasks::enter_key(ui) => {
                 return false;
             }
             KeyCode::Up => {

@@ -14,7 +14,10 @@ use super::{paint, UiState, View};
 #[derive(Default)]
 pub(super) struct State {
     pub(super) workflow: workflow_ui::WorkflowView,
+    pub(super) cron: super::cron::State,
     records: Vec<Task>,
+    /// Cron 预约行（只读，不混进 records）。
+    bookings: Vec<Task>,
     plans: Vec<Plan>,
     pub page: Page,
     agent: Option<String>,
@@ -28,7 +31,7 @@ pub(super) struct State {
     list_max: usize,
     detail_scroll: usize,
     detail_max: usize,
-    tabs: [Rect; 2],
+    tabs: [Rect; 3],
     page_area: Rect,
     list: Rect,
     detail: Rect,
@@ -40,6 +43,7 @@ pub(super) enum Page {
     #[default]
     Current,
     Tasks,
+    Cron,
 }
 
 struct Plan {
@@ -100,7 +104,26 @@ impl State {
 
     fn selected_task(&self) -> Option<&Task> {
         let id = self.selected.as_deref()?;
-        self.records.iter().find(|task| task.id == id)
+        self.records
+            .iter()
+            .chain(&self.bookings)
+            .find(|task| task.id == id)
+    }
+
+    pub fn sync_crons(&mut self, items: Vec<crate::protocol::CronItem>) {
+        self.cron.sync(items);
+        self.refresh_bookings(crate::protocol::now_ms() as i64);
+    }
+
+    pub(super) fn refresh_bookings(&mut self, now: i64) {
+        self.bookings = super::cron::bookings(&self.cron.items, now);
+    }
+
+    /// 列表要画的：真实任务 + 预约行，按分组稳定排序。
+    fn shown(&self) -> Vec<Task> {
+        let mut all: Vec<Task> = self.records.iter().chain(&self.bookings).cloned().collect();
+        all.sort_by_key(|task| super::task_view::group(&task.status));
+        all
     }
 
     pub(super) fn selected_id(&self) -> Option<&str> {
@@ -190,7 +213,20 @@ pub(super) fn toggle(ui: &mut UiState) {
         ui,
         match ui.tasks.page {
             Page::Current => Page::Tasks,
+            Page::Tasks => Page::Cron,
+            Page::Cron => Page::Current,
+        },
+    );
+}
+
+/// Shift+Tab：反向切页。
+pub(super) fn toggle_back(ui: &mut UiState) {
+    set_page(
+        ui,
+        match ui.tasks.page {
+            Page::Current => Page::Cron,
             Page::Tasks => Page::Current,
+            Page::Cron => Page::Tasks,
         },
     );
 }
@@ -209,7 +245,7 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
         height: areas[0].height.min(1),
         ..areas[0]
     };
-    let tab_titles = [" Current ", " Tasks "];
+    let tab_titles = [" Current ", " Tasks ", " Cron "];
     let widths = tab_titles
         .iter()
         .map(|title| Line::from(*title).width() as u16)
@@ -227,24 +263,40 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
                 .min(widths[1]),
             ..header
         },
+        Rect {
+            x: header.x + (widths[0] + widths[1] + 2).min(header.width),
+            width: header
+                .width
+                .saturating_sub(widths[0] + widths[1] + 2)
+                .min(widths[2]),
+            ..header
+        },
     ];
     frame.render_widget(
         Tabs::new(tab_titles)
             .padding("", "")
             .divider(" ")
-            .select(usize::from(ui.tasks.page == Page::Tasks))
+            .select(match ui.tasks.page {
+                Page::Current => 0,
+                Page::Tasks => 1,
+                Page::Cron => 2,
+            })
             .style(Style::default().fg(ui.palette.dim))
             .highlight_style(Style::default().fg(ui.palette.ink).bg(ui.palette.accent)),
         header,
     );
     ui.tasks.page_area = areas[2];
+    if ui.tasks.page == Page::Cron {
+        super::cron::draw(frame, ui, areas[2]);
+        return None;
+    }
     if ui.tasks.page == Page::Tasks {
+        ui.tasks.refresh_bookings(crate::protocol::now_ms() as i64);
         let records: Vec<_> = ui
             .tasks
-            .records
-            .iter()
+            .shown()
+            .into_iter()
             .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
-            .cloned()
             .collect();
         draw_tasks(frame, ui, areas[2], &records);
         return None;
@@ -539,7 +591,19 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .find(|plan| plan.job_id == task.job_id)
         .map(|plan| plan.items.as_slice());
     let steps = super::task_view::steps_or_plan(task, plan);
-    let detail = super::task_view::detail(task, &steps, live.as_deref(), &updated);
+    let mut detail = super::task_view::detail(task, &steps, live.as_deref(), &updated);
+    if !task.cron.is_empty() && !super::cron::is_booking(&task.id) {
+        let name = ui
+            .tasks
+            .cron
+            .name_of(&task.cron)
+            .unwrap_or(&task.cron)
+            .to_string();
+        detail.insert(
+            1.min(detail.len()),
+            super::task_view::Detail::Meta(format!("来自定时：{name}（Enter 打开定时页）")),
+        );
+    }
     let parts = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -666,6 +730,10 @@ fn own_selected(ui: &mut UiState) -> Option<(String, String)> {
         ui.toast = "先选中任务".into();
         return None;
     };
+    if super::cron::is_booking(&task.id) {
+        ui.toast = "预约行只读，Enter 打开定时页".into();
+        return None;
+    }
     if task.from != ui.name {
         ui.toast = "只能管理自己发起的任务".into();
         return None;
@@ -713,6 +781,11 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
         return;
     };
     let (id, status, from) = (task.id.clone(), task.status.clone(), task.from.clone());
+    if super::cron::is_booking(&id) {
+        ui.tasks.delete_confirm = None;
+        ui.toast = "预约行只读，到定时页删除".into();
+        return;
+    }
     if !ui.tasks.delete_confirm_for(&id) {
         ui.tasks.delete_confirm = Some(id);
         ui.toast = "再按一次 d 删除当前任务".into();
@@ -739,6 +812,30 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
 }
 
 /// 其它键打断 qq 待确认。
+/// Tasks 页 Enter：预约行或定时来源的任务 → 打开 Cron 页。返回 true = 已处理。
+pub(super) fn enter_key(ui: &mut UiState) -> bool {
+    let Some(cron) = ui
+        .tasks
+        .selected_task()
+        .map(|task| task.cron.clone())
+        .filter(|c| !c.is_empty())
+    else {
+        return false;
+    };
+    super::cron::open(ui, Some(&cron));
+    true
+}
+
+/// 跳到 Tasks 页并选中任务（Cron 页 Enter）。
+pub(super) fn open_task(ui: &mut UiState, id: &str) {
+    set_page(ui, Page::Tasks);
+    ui.tasks.set_agent(None);
+    ui.tasks.selected = Some(id.to_string());
+    if !ui.tasks.records.iter().any(|task| task.id == id) {
+        ui.toast = "任务记录已清理".into();
+    }
+}
+
 pub(super) fn cancel_stop(ui: &mut UiState) {
     if ui.tasks.stop_confirm.take().is_some() && ui.toast == "再按 q 终止" {
         ui.toast.clear();
@@ -755,14 +852,17 @@ pub(super) fn click(
         if rect.contains((x, y).into()) {
             set_page(
                 ui,
-                if index == 0 {
-                    Page::Current
-                } else {
-                    Page::Tasks
+                match index {
+                    0 => Page::Current,
+                    1 => Page::Tasks,
+                    _ => Page::Cron,
                 },
             );
             return true;
         }
+    }
+    if ui.tasks.page == Page::Cron {
+        return super::cron::click(ui, x, y) || ui.tasks.page_area.contains((x, y).into());
     }
     if ui.tasks.page == Page::Tasks && workflow_ui::click(ui, x, y) {
         return true;
@@ -840,9 +940,8 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     if ui.tasks.page != Page::Tasks {
         return;
     }
-    let records: Vec<_> = ui
-        .tasks
-        .records
+    let shown = ui.tasks.shown();
+    let records: Vec<_> = shown
         .iter()
         .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
         .filter(|task| {
@@ -971,6 +1070,7 @@ mod tests {
             scope_note: String::new(),
             no_go: Vec::new(),
             acceptance: Vec::new(),
+            cron: String::new(),
         }
     }
 
@@ -996,7 +1096,7 @@ mod tests {
                 .unwrap()
                 .split_whitespace()
                 .collect::<Vec<_>>(),
-            ["Current", "Tasks"]
+            ["Current", "Tasks", "Cron"]
         );
         assert!(text(&terminal).lines().nth(1).unwrap().trim().is_empty());
         assert!(!click(&mut ui, None, 1, 1));
@@ -2152,6 +2252,8 @@ mod boundary_tests {
         assert_eq!(history.pos, Some(0));
         assert!(rx.try_recv().is_err());
         ui.input = "/cl".into();
+        press(&mut ui, tab());
+        assert!(ui.tasks.page == tasks::Page::Cron);
         press(&mut ui, tab());
         assert!(ui.tasks.page == tasks::Page::Current);
         assert_eq!(ui.input, "/cl");

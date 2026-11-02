@@ -15,6 +15,7 @@ use std::sync::Weak;
 use crate::jobs::cron::{self, CronDef, CronRun, OnMiss, OnOverlap, RunStatus, Trigger};
 use crate::jobs::cron_expr;
 use crate::jobs::task::TaskStatus;
+use crate::protocol::CronAction;
 
 use super::*;
 
@@ -420,8 +421,203 @@ impl Inner {
         self.cron_record(def, run);
     }
 
-    /// S4 之前没有订阅者，留空实现由 S4 填充。
-    pub(super) fn publish_crons(&self) {}
+    pub(super) fn send_crons(&self, name: &str) {
+        if let Some(tx) = self.clients.get(name) {
+            let crons = cron::load_all(&self.cron_log()).iter().map(item).collect();
+            let _ = deliver(tx, &ServerMsg::Crons { crons });
+        }
+    }
+
+    pub(super) fn publish_crons(&self) {
+        for name in &self.cron_subscribers {
+            if self.clients.contains_key(name) {
+                self.send_crons(name);
+            }
+        }
+    }
+
+    /// Cron 页 / `rumi cron` 的操作。只有发起人能管。
+    pub(super) fn cron_control(
+        &mut self,
+        who: &str,
+        id: &str,
+        action: CronAction,
+    ) -> Result<(), String> {
+        let log = self.cron_log();
+        let mut def = cron::load(&log, id).ok_or("定时任务不存在")?;
+        if def.created_by.from != who {
+            return Err("只能管理自己创建的定时任务".into());
+        }
+        let now = now_ms() as i64;
+        match action {
+            CronAction::Pause => {
+                def.enabled = false;
+                def.paused_reason = "手动暂停".into();
+            }
+            CronAction::Resume => {
+                def.enabled = true;
+                def.fail_streak = 0;
+                def.paused_reason.clear();
+                // 恢复后从现在起排期，不补暂停期间的。
+                def.next_run = 0;
+                def.next_run = decide(&def, now).1;
+            }
+            CronAction::Delete => {
+                std::fs::remove_file(cron::dir(&log).join(format!("{}.json", def.id)))
+                    .map_err(|error| format!("删除失败：{error}"))?;
+                self.publish_crons();
+                return Ok(());
+            }
+            CronAction::Run | CronAction::Dry | CronAction::Approve => {
+                if !machine_ok(&self.machine, &def.machine) {
+                    return Err(format!("这条只在「{}」执行，本机不跑", def.machine));
+                }
+                let mut due = now;
+                if action == CronAction::Approve {
+                    let Some(mut wait) = def
+                        .last()
+                        .filter(|run| run.status == RunStatus::AwaitConfirm)
+                        .cloned()
+                    else {
+                        return Err("没有待放行的运行".into());
+                    };
+                    def.confirm_first = false;
+                    due = wait.due_at;
+                    wait.status = RunStatus::Stopped;
+                    wait.reason = "已放行".into();
+                    wait.ended_at = now;
+                    self.cron_record(&mut def, wait);
+                } else if busy(&def) && def.on_overlap == OnOverlap::Skip {
+                    return Err("上次运行未结束（或待放行），先处理上一次".into());
+                }
+                let trigger = if action == CronAction::Dry {
+                    Trigger::Dry
+                } else {
+                    Trigger::Manual
+                };
+                self.cron_fire(&mut def, due, trigger, now, action == CronAction::Dry);
+            }
+        }
+        self.cron_save(&def);
+        self.publish_crons();
+        Ok(())
+    }
+
+    /// 新建或覆盖（`ClientMsg::CronSave`）。发起人固定为 who；校验表达式与时区，算好下次运行。
+    pub(super) fn cron_put(&mut self, who: &str, json: &str) -> Result<String, String> {
+        let mut def: CronDef =
+            serde_json::from_str(json).map_err(|e| format!("定时任务格式不对：{e}"))?;
+        let spec = cron_expr::parse(&def.schedule.expr)?;
+        cron_expr::tz_offset(&def.tz)?;
+        if def.name.trim().is_empty() {
+            return Err("定时任务缺少名称".into());
+        }
+        let log = self.cron_log();
+        if def.id.trim().is_empty() {
+            def.id = format!("c-{}", nid());
+        }
+        if let Some(old) = cron::load(&log, &def.id) {
+            if old.created_by.from != who {
+                return Err("同名 id 已被别人占用".into());
+            }
+            def.runs = old.runs;
+            def.last_due = old.last_due;
+            def.fail_streak = old.fail_streak;
+        }
+        let now = now_ms() as i64;
+        def.created_by.from = who.to_string();
+        if def.created_by.at <= 0 {
+            def.created_by.at = now;
+        }
+        if def.created_by.kind.is_empty() {
+            def.created_by.kind = "chat".into();
+        }
+        def.schedule.human = cron_expr::human(&def.schedule.expr);
+        def.next_run = 0;
+        def.next_run = decide(&def, now).1;
+        drop(spec);
+        cron::save(&log, &def).map_err(|e| format!("保存失败：{e}"))?;
+        self.publish_crons();
+        let next = if def.next_run > 0 {
+            crate::jobs::format_ts(def.next_run as u64)
+        } else {
+            "未排期".into()
+        };
+        Ok(format!(
+            "已创建定时任务「{}」：{}，下次运行 {next}",
+            def.name, def.schedule.human
+        ))
+    }
+}
+
+pub(super) fn verb(action: CronAction) -> &'static str {
+    match action {
+        CronAction::Pause => "暂停",
+        CronAction::Resume => "恢复",
+        CronAction::Run => "开始运行",
+        CronAction::Dry => "开始试跑",
+        CronAction::Delete => "删除",
+        CronAction::Approve => "放行",
+    }
+}
+
+fn snake<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// 定义 → Cron 页一行。
+pub(super) fn item(def: &CronDef) -> crate::protocol::CronItem {
+    crate::protocol::CronItem {
+        id: def.id.clone(),
+        name: def.name.clone(),
+        human: if def.schedule.human.is_empty() {
+            cron_expr::human(&def.schedule.expr)
+        } else {
+            def.schedule.human.clone()
+        },
+        expr: def.schedule.expr.clone(),
+        tz: def.tz.clone(),
+        machine: def.machine.clone(),
+        runner: if def.runner.is_empty() {
+            RUMI.into()
+        } else {
+            def.runner.clone()
+        },
+        owner: def.created_by.from.clone(),
+        enabled: def.enabled,
+        dry_run: def.dry_run,
+        confirm_first: def.confirm_first,
+        next_run: if def.enabled { def.next_run } else { 0 },
+        fail_streak: def.fail_streak,
+        paused_reason: def.paused_reason.clone(),
+        goal: def.card.goal.clone(),
+        steps: def
+            .card
+            .steps
+            .iter()
+            .map(|s| format!("{}. {}", s.n, s.title))
+            .collect(),
+        acceptance: def.card.acceptance.clone(),
+        runs: def
+            .runs
+            .iter()
+            .rev()
+            .take(5)
+            .rev()
+            .map(|run| crate::protocol::CronRunItem {
+                run_id: run.run_id.clone(),
+                status: snake(&run.status),
+                trigger: snake(&run.trigger),
+                due_at: run.due_at,
+                fired_at: run.fired_at,
+                task_id: run.task_id.clone(),
+                reason: run.reason.clone(),
+            })
+            .collect(),
+    }
 }
 
 #[cfg(test)]

@@ -319,6 +319,7 @@ impl Inner {
         let silent = self.silent.remove(name);
         let present = self.clients.remove(name).is_some();
         self.task_subscribers.remove(name);
+        self.cron_subscribers.remove(name);
         if silent {
             return;
         }
@@ -431,6 +432,9 @@ impl Inner {
         let Some(tx) = self.clients.remove(old) else {
             return old.to_string();
         };
+        if self.cron_subscribers.remove(old) {
+            self.cron_subscribers.insert(new.to_string());
+        }
         if self.task_subscribers.remove(old) {
             self.task_subscribers.insert(new.to_string());
         }

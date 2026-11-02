@@ -14,6 +14,7 @@ pub(super) fn handle_cmd(
         let arg = parts.next().unwrap_or("").trim();
         match cmd {
             "tasks" => tasks::toggle(ui),
+            "cron" => cron::command(ui, net_tx, arg),
             "task" | "chat" => tasks::send(ui, net_tx, arg, cmd == "chat"),
             "workflow" => workflow_ui::route(ui, arg),
             "quit" | "q" => return true,

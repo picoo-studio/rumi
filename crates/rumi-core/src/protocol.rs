@@ -296,6 +296,21 @@ pub enum ClientMsg {
         #[serde(default)]
         error: String,
     },
+    /// 订阅 Cron 列表（回 `ServerMsg::Crons`，之后有变化就推）。旧 hub 当坏帧丢掉。
+    Crons,
+    CronControl {
+        id: String,
+        action: CronAction,
+        /// 只给静默连接（`rumi cron`）用：以谁的身份操作。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// 新建或覆盖一条定时任务。`def` 是 `log/cron/<id>.json` 同格式的 JSON。
+    CronSave {
+        def: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
 }
 
 /// One named copilot in the room. `state` is `mounted`, `online`, or `ready`.
@@ -436,6 +451,10 @@ pub enum ServerMsg {
     Compacted {
         chars: usize,
     },
+    /// Cron 列表，只发给发过 `ClientMsg::Crons` 的连接。
+    Crons {
+        crons: Vec<CronItem>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,6 +580,64 @@ pub struct Task {
     pub no_go: Vec<String>,
     #[serde(default)]
     pub acceptance: Vec<String>,
+    /// 定时任务 id（source=cron 时）；其它来源为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cron: String,
+}
+
+/// Cron 页一条定时任务（hub 下发；全部字段可缺省）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CronItem {
+    pub id: String,
+    pub name: String,
+    /// 人话计划，如「每天 03:00」。
+    pub human: String,
+    pub expr: String,
+    pub tz: String,
+    pub machine: String,
+    pub runner: String,
+    pub owner: String,
+    pub enabled: bool,
+    pub dry_run: bool,
+    pub confirm_first: bool,
+    /// 下次运行（UTC ms）；0 = 未排期。Tasks「待开始」的预约行由它生成。
+    pub next_run: i64,
+    pub fail_streak: u32,
+    pub paused_reason: String,
+    pub goal: String,
+    pub steps: Vec<String>,
+    pub acceptance: Vec<String>,
+    /// 最近几次运行，最新在后。
+    pub runs: Vec<CronRunItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CronRunItem {
+    pub run_id: String,
+    /// skipped / started / ok / failed / await_confirm / stopped
+    pub status: String,
+    /// schedule / catchup / manual / dry
+    pub trigger: String,
+    pub due_at: i64,
+    pub fired_at: i64,
+    pub task_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CronAction {
+    Pause,
+    Resume,
+    /// 立即运行一次。
+    Run,
+    /// 试跑：只出清单和分析，不动数据。
+    Dry,
+    Delete,
+    /// 放行待确认的首次运行。
+    Approve,
 }
 
 /// History entries. Finished answers use Prog; live Note/Pulse are not persisted.
@@ -991,3 +1068,31 @@ mod tests {
         let msg: ClientMsg = serde_json::from_str(r#"{"t":"retry","job_id":"run-1"}"#).unwrap();
         assert!(matches!(msg, ClientMsg::Retry { job_id, images } if job_id == "run-1" && images.is_empty()));
     }
+
+#[cfg(test)]
+mod cron_wire_tests {
+    use super::*;
+
+    #[test]
+    fn cron_frames_default_missing_fields_and_old_task_has_empty_cron() {
+        let msg: ServerMsg =
+            serde_json::from_str(r#"{"t":"crons","crons":[{"id":"c1"}]}"#).unwrap();
+        let ServerMsg::Crons { crons } = msg else {
+            panic!()
+        };
+        assert_eq!(crons[0].id, "c1");
+        assert!(!crons[0].enabled && crons[0].runs.is_empty());
+        let msg: ClientMsg =
+            serde_json::from_str(r#"{"t":"cron_control","id":"c1","action":"dry"}"#).unwrap();
+        assert!(matches!(
+            msg,
+            ClientMsg::CronControl {
+                action: CronAction::Dry,
+                from: None,
+                ..
+            }
+        ));
+        let msg: ClientMsg = serde_json::from_str(r#"{"t":"cron_save","def":"{}"}"#).unwrap();
+        assert!(matches!(msg, ClientMsg::CronSave { from: None, .. }));
+    }
+}

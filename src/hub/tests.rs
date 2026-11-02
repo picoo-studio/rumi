@@ -5296,3 +5296,77 @@ async fn cron_tick_creates_cron_task_once_and_records_result() {
     assert_eq!(saved.last().unwrap().status, RunStatus::Ok);
     assert_eq!(cron::load_runs(&log, "c-t").last().unwrap().status, RunStatus::Ok);
 }
+
+#[tokio::test]
+async fn cron_save_publishes_list_and_control_is_owner_only() {
+    use crate::jobs::cron;
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    hub.inner.lock().await.machine = vec!["test box".into()];
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut bob = Conn::join(hub.addr, "bob").await;
+    until(&mut bob, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice.send(&ClientMsg::Crons).await;
+    until(
+        &mut alice,
+        |msg| matches!(msg, ServerMsg::Crons { crons } if crons.is_empty()),
+    )
+    .await;
+    let def = r#"{"id":"c-s","name":"日报","schedule":{"expr":"0 3 * * *"},"machine":"Test Box","created_by":{"from":"mallory"}}"#;
+    alice
+        .send(&ClientMsg::CronSave {
+            def: def.into(),
+            from: None,
+        })
+        .await;
+    let ServerMsg::Crons { crons } = until(
+        &mut alice,
+        |msg| matches!(msg, ServerMsg::Crons { crons } if !crons.is_empty()),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    until(
+        &mut alice,
+        |msg| matches!(msg, ServerMsg::Sys { text, .. } if text.contains("日报")),
+    )
+    .await;
+    assert_eq!(crons[0].owner, "alice");
+    assert!(crons[0].next_run > now_ms() as i64);
+    bob.send(&ClientMsg::CronControl {
+        id: "c-s".into(),
+        action: crate::protocol::CronAction::Pause,
+        from: None,
+    })
+    .await;
+    until(
+        &mut bob,
+        |msg| matches!(msg, ServerMsg::Err { message } if message.contains("自己")),
+    )
+    .await;
+    alice
+        .send(&ClientMsg::CronControl {
+            id: "c-s".into(),
+            action: crate::protocol::CronAction::Pause,
+            from: None,
+        })
+        .await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Crons { crons } if crons.first().is_some_and(|c| !c.enabled))).await;
+    assert!(!cron::load(&data.join("log"), "c-s").unwrap().enabled);
+    alice
+        .send(&ClientMsg::CronControl {
+            id: "c-s".into(),
+            action: crate::protocol::CronAction::Delete,
+            from: None,
+        })
+        .await;
+    until(
+        &mut alice,
+        |msg| matches!(msg, ServerMsg::Crons { crons } if crons.is_empty()),
+    )
+    .await;
+}

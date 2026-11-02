@@ -6,7 +6,7 @@ use crate::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo, TodoStatus};
 pub(super) fn group(status: &str) -> usize {
     match status {
         "inflight" | "running" | "tool-wait" => 0,
-        "queued" | "planned" => 1,
+        "queued" | "planned" | "scheduled" => 1,
         "paused" | "blocked" => 2,
         _ => 3,
     }

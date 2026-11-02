@@ -59,6 +59,9 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         ServerMsg::Tasks { tasks: records } => {
             ui.tasks.sync(records);
         }
+        ServerMsg::Crons { crons } => {
+            ui.tasks.sync_crons(crons);
+        }
         ServerMsg::Plan {
             job_id,
             scope,

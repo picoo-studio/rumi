@@ -539,6 +539,9 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
         if let Some(rec) = recs.get(&task.id) {
             task.kind = kind_str(rec.kind).into();
             task.source = rec.source.kind.as_str().into();
+            task.cron = cron_of(&rec.source.submission_id)
+                .unwrap_or_default()
+                .to_string();
             task.cursor = rec.cursor;
             task.steps = rec.steps.clone();
             task.goal = rec.goal.clone();
@@ -586,6 +589,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             scope_note: String::new(),
             no_go: Vec::new(),
             acceptance: Vec::new(),
+            cron: String::new(),
         });
     }
     tasks.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.id.cmp(&b.id)));

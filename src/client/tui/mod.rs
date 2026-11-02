@@ -56,6 +56,7 @@ const RECONNECT_STABLE: Duration = Duration::from_secs(8);
 mod agents;
 mod commands;
 mod completion;
+mod cron;
 mod input;
 mod jobs_queue;
 mod jobs_run;
@@ -546,6 +547,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             if net.try_send(ClientMsg::Tasks).is_err() {
                                 ui.toast = "任务列表请求没发出去".into();
                             }
+                            let _ = net.try_send(ClientMsg::Crons);
                             for name in &ui.mounts {
                                 if name == RUMI {
                                     continue;
