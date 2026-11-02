@@ -21,6 +21,8 @@ pub(super) struct State {
     pub(super) items: Vec<CronItem>,
     pub(super) selected: Option<String>,
     delete_confirm: Option<String>,
+    /// 对话创建进行中（`/cron new`）。
+    pub(super) wizard: Option<crate::agent::cron_wizard::Wizard>,
     offset: usize,
     list: Rect,
 }
@@ -373,17 +375,89 @@ pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {
     true
 }
 
-/// `/cron`：无参数打开定时页。
-pub(super) fn command(ui: &mut UiState, _net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
+/// `/cron`：无参数打开定时页；`/cron new <话>` 开始对话创建；创建中 `/cron <回答>` 继续。
+pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
+    use crate::agent::cron_wizard::{Step, Wizard};
     if arg.is_empty() {
         open(ui, None);
         return;
     }
-    ui.toast = "用法：/cron 打开定时页".into();
+    let text = if let Some(rest) = arg.strip_prefix("new") {
+        ui.tasks.cron.wizard = Some(Wizard::new());
+        rest.trim()
+    } else {
+        arg
+    };
+    let Some(wizard) = ui.tasks.cron.wizard.as_mut() else {
+        ui.toast = "用法：/cron 打开定时页 · /cron new 每天3点 做什么".into();
+        return;
+    };
+    // 本地模型可缺省：TUI 侧只走规则，抽不出就追问。
+    let step = if text.is_empty() {
+        wizard.feed("", None)
+    } else {
+        wizard.feed(text, None)
+    };
+    let say = match step {
+        Step::Ask(_, q) => {
+            prefill(ui);
+            q
+        }
+        Step::Card(card) => {
+            prefill(ui);
+            card
+        }
+        Step::Cancelled => {
+            ui.tasks.cron.wizard = None;
+            "已取消新建定时任务".into()
+        }
+        Step::Save(def) => {
+            ui.tasks.cron.wizard = None;
+            let def = serde_json::to_string(&*def).unwrap_or_default();
+            match net {
+                Some(net)
+                    if net
+                        .try_send(ClientMsg::CronSave { def, from: None })
+                        .is_ok() =>
+                {
+                    "正在创建…".into()
+                }
+                _ => "没连上 hub，定时任务没保存".into(),
+            }
+        }
+    };
+    super::apply_server(
+        ui,
+        crate::protocol::ServerMsg::Sys {
+            text: say,
+            ts: crate::protocol::now_ms(),
+        },
+    );
+}
+
+fn prefill(ui: &mut UiState) {
+    ui.input = "/cron ".into();
+    ui.cursor = ui.input.len();
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slash_cron_new_asks_then_cards_then_saves_only_after_confirm() {
+        let mut ui = super::super::tests::sample();
+        let (tx, mut rx) = mpsc::channel(8);
+        command(&mut ui, Some(&tx), "new 每天3点 归档旧任务");
+        assert_eq!(ui.input, "/cron ");
+        command(&mut ui, Some(&tx), "默认");
+        assert!(rx.try_recv().is_err());
+        command(&mut ui, Some(&tx), "确认");
+        let Ok(ClientMsg::CronSave { def, from: None }) = rx.try_recv() else {
+            panic!()
+        };
+        assert!(def.contains("0 3 * * *"));
+        assert!(ui.tasks.cron.wizard.is_none());
+    }
+
     use super::*;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 

@@ -291,6 +291,12 @@ pub(super) fn room_key(
             KeyCode::Enter if ui.input.trim().is_empty() && tasks::enter_key(ui) => {
                 return false;
             }
+            KeyCode::Char('g') if key.modifiers.is_empty() => {
+                if !tasks::enter_key(ui) {
+                    ui.toast = "这条不是定时任务".into();
+                }
+                return false;
+            }
             KeyCode::Up => {
                 tasks::move_selection(ui, -1);
                 return false;
