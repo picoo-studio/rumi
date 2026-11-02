@@ -19,13 +19,15 @@ pub(super) fn online(ui: &UiState, cols: usize) -> Line<'static> {
 }
 
 pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
-    if !ui.toast.is_empty() {
+    let tasks = ui.tasks.page == super::tasks::Page::Tasks;
+    let delete_confirm = tasks
+        && ui.tasks.selected_id().is_some_and(|id| ui.tasks.delete_confirm_for(id));
+    if !ui.toast.is_empty() && !delete_confirm {
         return Line::from(Span::styled(
             format!(" {}", fit(&ui.toast, cols.saturating_sub(1))),
             Style::default().fg(ui.palette.dim),
         ));
     }
-    let tasks = ui.tasks.page == super::tasks::Page::Tasks;
     let completing = !tasks && !hits(ui).is_empty();
     let holding = !tasks && !ui.images.is_empty();
     let queued = (ui.queued > 0).then(|| format!("排队 {}", ui.queued));
@@ -43,7 +45,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         _ => None,
     };
     let parts: &[(&str, &str)] = if tasks {
-        &[("tab", "切页")]
+        &[("n", "新任务"), ("↑↓", "选择"), ("dd", "删除"), ("tab", "切页")]
     } else if completing {
         &[("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]
     } else if holding {
@@ -93,10 +95,24 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         if need_dot {
             spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
         }
-        spans.push(Span::styled(
-            (*key).to_string(),
-            Style::default().fg(ui.palette.accent),
-        ));
+        if *key == "dd"
+            && tasks
+            && ui.tasks.selected_id().is_some_and(|id| ui.tasks.delete_confirm_for(id))
+        {
+            spans.push(Span::styled(
+                "d".to_string(),
+                Style::default().fg(ui.palette.dim),
+            ));
+            spans.push(Span::styled(
+                "d".to_string(),
+                Style::default().fg(ui.palette.accent),
+            ));
+        } else {
+            spans.push(Span::styled(
+                (*key).to_string(),
+                Style::default().fg(ui.palette.accent),
+            ));
+        }
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
             (*desc).to_string(),

@@ -184,11 +184,15 @@ impl TurnClock {
 
     fn status(&self) -> String {
         match self.active.values().min_by_key(|(started, _)| *started) {
-            Some((started, label)) => format!(
-                "正在等工具（{}，tool-wait），已等{}s",
-                label.trim(),
-                started.elapsed().as_secs()
-            ),
+            Some((started, label)) => {
+                let name = label.trim();
+                let elapsed = started.elapsed().as_secs();
+                if name.is_empty() {
+                    format!("工具 {}s", elapsed)
+                } else {
+                    format!("{name} {elapsed}s")
+                }
+            }
             None => "正在等模型（inflight）".into(),
         }
     }
@@ -283,7 +287,14 @@ pub fn prompt_for(
     } else {
         crate::agent::prompt::section_from(agent, "ROOM_ONLY")?
     };
+    let mut identity = identity;
+    if allow_tools {
+        identity.push_str(crate::agent::prompt::TOOL_ACCESS_CONTRACT);
+    } else if !edit {
+        identity.push_str(crate::agent::prompt::NO_TOOLS_CONTRACT);
+    }
     let mut identity = identity
+        + crate::agent::prompt::SAFETY_CONTRACT
         + &crate::agent::prompt::section_from(agent, "CONTEXT")?
         + &crate::agent::prompt::loop_contract(agent)
         + crate::agent::prompt::PROGRESS_CONTRACT;
@@ -326,7 +337,8 @@ pub fn steer_prompt(
     prior: &str,
     log: &str,
 ) -> Result<String, String> {
-    let mut s = crate::agent::prompt::steer(agent, asker, prior)?;
+    let mut s = crate::agent::prompt::SAFETY_CONTRACT.to_string();
+    s.push_str(&crate::agent::prompt::steer(agent, asker, prior)?);
     s.push_str(&crate::agent::prompt::section_from(agent, "CONTEXT")?);
     let log = log.trim();
     if !log.is_empty() {
@@ -2591,6 +2603,27 @@ custom-context
             let prompt = prompt_for(body, Scope::Room, "ada", "ask", &[], tools, edit).unwrap();
             assert!(prompt.contains(marker), "{prompt}");
             assert!(prompt.contains("custom-context"), "{prompt}");
+            assert_eq!(
+                prompt
+                    .matches(crate::agent::prompt::SAFETY_CONTRACT)
+                    .count(),
+                1,
+                "{prompt}"
+            );
+            assert_eq!(
+                prompt
+                    .matches(crate::agent::prompt::NO_TOOLS_CONTRACT)
+                    .count(),
+                usize::from(!tools && !edit),
+                "{prompt}"
+            );
+            assert_eq!(
+                prompt
+                    .matches(crate::agent::prompt::TOOL_ACCESS_CONTRACT)
+                    .count(),
+                usize::from(tools),
+                "{prompt}"
+            );
             assert!(
                 prompt.contains(crate::agent::prompt::PROGRESS_CONTRACT),
                 "{prompt}"
@@ -2609,6 +2642,11 @@ custom-context
         let steer = steer_prompt(body, "ada", "ask", "progress", "log").unwrap();
         assert!(steer.contains("custom-steer ada progress"), "{steer}");
         assert!(steer.contains("log"), "{steer}");
+        assert_eq!(
+            steer.matches(crate::agent::prompt::SAFETY_CONTRACT).count(),
+            1,
+            "{steer}"
+        );
         assert!(prompt_for("", Scope::Room, "ada", "ask", &[], true, true).is_err());
         assert!(steer_prompt("", "ada", "ask", "", "").is_err());
     }
@@ -2622,7 +2660,10 @@ custom-context
         assert!(!room.contains("然后再调工具"), "{room}");
         let edit = prompt_for(agent, Scope::Room, "ada", "改输入框", &[], true, true).unwrap();
         assert!(edit.contains("已经收到回复"));
-        assert!(edit.contains("不要先另发一句开场"), "{edit}");
+        assert!(
+            edit.contains("开场和工具状态由框架显示，不要重复开场"),
+            "{edit}"
+        );
         assert!(edit.contains("触发："), "{edit}");
         assert!(!edit.contains("然后再调工具"), "{edit}");
         assert!(edit.contains("src/client/tui/composer.rs"), "{edit}");
@@ -3982,7 +4023,7 @@ else if (msg.method === "session.create") {
             assert!(now.elapsed() < Duration::from_secs(5));
             if mode == "ok" || mode == "bridge-error" {
                 assert!(std::iter::from_fn(|| rx.try_recv().ok())
-                    .any(|event| matches!(event, Ev::Status(s) if s.contains("tool-wait"))));
+                    .any(|event| matches!(event, Ev::Status(s) if s.contains("tool") || (s.chars().any(|c| c.is_ascii_digit()) && s.ends_with('s')))));
             }
             engine.kill();
         }

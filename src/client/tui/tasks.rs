@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 use crate::protocol::{ClientMsg, Scope, Task, TaskAction, Todo, TodoStatus, RUMI};
 
-use super::workflow_ui::{self, TaskSubview};
+use super::workflow_ui;
 use super::{paint, UiState, View};
 
 #[derive(Default)]
@@ -21,6 +21,7 @@ pub(super) struct State {
     agents: Vec<String>,
     agent_bar: Rect,
     selected: Option<String>,
+    delete_confirm: Option<String>,
     offset: usize,
     list_max: usize,
     detail_scroll: usize,
@@ -59,6 +60,7 @@ impl State {
     fn set_agent(&mut self, agent: Option<String>) {
         self.agent = agent;
         self.selected = None;
+        self.delete_confirm = None;
         self.offset = 0;
         self.detail_scroll = 0;
         self.hits.clear();
@@ -81,6 +83,34 @@ impl State {
             .is_some_and(|id| !self.records.iter().any(|task| &task.id == id))
         {
             self.selected = None;
+        }
+        if self.delete_confirm.as_ref().is_some_and(|id| !self.records.iter().any(|task| &task.id == id)) {
+            self.delete_confirm = None;
+        }
+    }
+
+    pub(super) fn selected_id(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    pub(super) fn delete_confirm_for(&self, selected: &str) -> bool {
+        self.delete_confirm.as_deref() == Some(selected)
+    }
+
+    pub(super) fn delete_selected(&mut self) {
+        let Some(id) = self.selected.clone() else {
+            self.delete_confirm = None;
+            return;
+        };
+        match self.delete_confirm.as_deref() {
+            Some(confirm) if confirm == id => {
+                self.records.retain(|task| task.id != id);
+                self.delete_confirm = None;
+                self.selected = self.records.first().map(|task| task.id.clone());
+            }
+            _ => {
+                self.delete_confirm = Some(id);
+            }
         }
     }
 
@@ -118,21 +148,16 @@ fn visible(view: &View, scope: Scope, peer: Option<&str>) -> bool {
 }
 
 fn label(status: &str) -> &str {
-    match status {
-        "queued" => "[ ] 待执行",
-        "inflight" => "[-] 执行",
-        "tool-wait" => "[-] 正在等工具",
-        "blocked" => "待你",
-        "error" => "[~] 中断",
-        "accepted" => "[x] 已验收",
-        "done" => "待验收",
-        "handoff" => "交接",
-        _ => status,
+    if status == "accepted" {
+        "[x]"
+    } else {
+        "[ ]"
     }
 }
 
 pub(super) fn set_page(ui: &mut UiState, page: Page) {
     ui.tasks.page = page;
+    ui.tasks.delete_confirm = None;
     ui.selection_anchor = None;
     ui.selection_end = None;
     ui.transcript_size = (0, 0);
@@ -157,43 +182,46 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
     ui.tasks.hits.clear();
     let areas = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Min(0)])
+        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)])
         .split(area);
     let header = Rect {
         height: areas[0].height.min(1),
         ..areas[0]
     };
+    let tab_titles = [" Current ", " Tasks "];
+    let widths = tab_titles
+        .iter()
+        .map(|title| Line::from(*title).width() as u16)
+        .collect::<Vec<_>>();
     ui.tasks.tabs = [
         Rect {
-            width: 9.min(header.width),
+            width: widths[0].min(header.width),
             ..header
         },
         Rect {
-            x: header.x + 10.min(header.width),
-            width: header.width.saturating_sub(10).min(7),
+            x: header.x + (widths[0].saturating_add(1)).min(header.width),
+            width: header
+                .width
+                .saturating_sub(widths[0].saturating_add(1))
+                .min(widths[1]),
             ..header
         },
     ];
     frame.render_widget(
-        Tabs::new(["current", "tasks"])
-            .padding(" ", " ")
+        Tabs::new(tab_titles)
+            .padding("", "")
             .divider(" ")
             .select(usize::from(ui.tasks.page == Page::Tasks))
             .style(Style::default().fg(ui.palette.dim))
             .highlight_style(
                 Style::default()
-                    .fg(ui.palette.accent)
-                    .add_modifier(Modifier::UNDERLINED),
+                    .fg(ui.palette.ink)
+                    .bg(ui.palette.accent),
             ),
         header,
     );
-    ui.tasks.page_area = areas[1];
+    ui.tasks.page_area = areas[2];
     if ui.tasks.page == Page::Tasks {
-        let area = workflow_ui::tabs(frame, ui, areas[1]);
-        if ui.tasks.workflow.subview == TaskSubview::LocalWorkflows {
-            workflow_ui::draw(frame, ui, area);
-            return None;
-        }
         let records: Vec<_> = ui
             .tasks
             .records
@@ -201,7 +229,7 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
             .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
             .cloned()
             .collect();
-        draw_tasks(frame, ui, area, &records);
+        draw_tasks(frame, ui, areas[2], &records);
         return None;
     }
     let plan = ui
@@ -223,7 +251,7 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
         let areas = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(0)])
-            .split(areas[1]);
+            .split(areas[2]);
         frame.render_widget(
             Paragraph::new(format!(
                 " {} · {}/{} · {}",
@@ -239,7 +267,7 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
         );
         return Some(areas[1]);
     }
-    Some(areas[1])
+    Some(areas[2])
 }
 
 fn row_hit(ui: &mut UiState, area: Rect, row: u16, action: Action) {
@@ -260,6 +288,26 @@ fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     if area.is_empty() {
         return;
     }
+    let label = "Executor:";
+    let padding = 1;
+    let label_width = Line::from(label).width() as u16;
+    let label_area = Rect {
+        x: area.x + padding,
+        width: label_width.min(area.width.saturating_sub(padding)),
+        ..area
+    };
+    let tabs_area = Rect {
+        x: label_area.right() + padding,
+        width: area
+            .right()
+            .saturating_sub(label_area.right() + padding)
+            .min(area.width.saturating_sub(label_area.width + padding + padding)),
+        ..area
+    };
+    frame.render_widget(
+        Paragraph::new(label).style(Style::default().fg(ui.palette.dim)),
+        label_area,
+    );
     let titles: Vec<_> = std::iter::once("全部")
         .chain(ui.tasks.agents.iter().map(String::as_str))
         .collect();
@@ -275,7 +323,7 @@ fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         .map(|title| Line::from(*title).width() + 2)
         .sum::<usize>()
         + selected;
-    while width > area.width as usize && start < selected {
+    while width > tabs_area.width as usize && start < selected {
         width -= Line::from(titles[start]).width() + 3;
         start += 1;
     }
@@ -287,19 +335,19 @@ fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
             .style(Style::default().fg(ui.palette.dim))
             .highlight_style(
                 Style::default()
-                    .fg(ui.palette.accent)
-                    .add_modifier(Modifier::UNDERLINED),
+                    .fg(ui.palette.ink)
+                    .bg(ui.palette.accent),
             ),
-        area,
+        tabs_area,
     );
-    let mut x = area.x;
+    let mut x = tabs_area.x;
     for (index, title) in titles.iter().enumerate().skip(start) {
-        if x >= area.right() {
+        if x >= tabs_area.right() {
             break;
         }
-        let width = (Line::from(*title).width() + 2).min((area.right() - x) as usize) as u16;
+        let width = (Line::from(*title).width() + 2).min((tabs_area.right() - x) as usize) as u16;
         ui.tasks.hits.push((
-            Rect { x, width, ..area },
+            Rect { x, width, ..tabs_area },
             Action::Filter(
                 index
                     .checked_sub(1)
@@ -308,6 +356,24 @@ fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         ));
         x = x.saturating_add(width).saturating_add(1);
     }
+}
+
+pub(super) fn begin_compose(ui: &mut UiState, chat: bool, runner: String) {
+    if !ui.input.is_empty() || !ui.images.is_empty() {
+        ui.toast = "current 有草稿，先发送或清空".into();
+        return;
+    }
+    ui.input = format!(
+        "/{} {}",
+        if chat { "chat" } else { "task" },
+        if runner.is_empty() {
+            String::new()
+        } else {
+            format!("@{runner} ")
+        }
+    );
+    ui.cursor = ui.input.chars().count();
+    set_page(ui, Page::Current);
 }
 
 fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]) {
@@ -345,6 +411,15 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.offset = 0;
         ui.tasks.detail_scroll = 0;
     }
+    let shell = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .split(inner);
+    draw_agents(frame, ui, shell[0]);
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -352,29 +427,13 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             Constraint::Length(2),
             Constraint::Min(0),
         ])
-        .split(inner);
-    let parts = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .split(columns[0]);
-    draw_agents(frame, ui, parts[0]);
-    ui.tasks.list = parts[2];
+        .split(shell[2]);
     let list_area = Rect {
-        width: parts[2].width.saturating_sub(1),
-        ..parts[2]
+        x: columns[0].x.saturating_add(2),
+        width: columns[0].width.saturating_sub(3),
+        ..columns[0]
     };
-    frame.render_widget(Paragraph::new(" [+] 新任务"), parts[1]);
-    ui.tasks.hits.push((
-        Rect {
-            width: 11.min(parts[1].width),
-            ..parts[1]
-        },
-        Action::Compose(false, String::new()),
-    ));
+    ui.tasks.list = list_area;
     ui.tasks.list_max = records.len().saturating_sub(list_area.height as usize);
     ui.tasks.offset = ui.tasks.offset.min(ui.tasks.list_max);
     let mut lines = Vec::new();
@@ -404,7 +463,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         )));
     }
     frame.render_widget(Paragraph::new(lines), list_area);
-    paint::scrollbar(frame, parts[2], records.len(), ui.tasks.offset, &ui.palette);
+    paint::scrollbar(frame, list_area, records.len(), ui.tasks.offset, &ui.palette);
     let Some(task) = records
         .iter()
         .find(|task| Some(&task.id) == ui.tasks.selected.as_ref())
@@ -413,22 +472,20 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         frame.render_widget(Paragraph::new("暂无任务"), columns[2]);
         return;
     };
+    let created = crate::jobs::format_ts(task.updated_ms);
+    let updated = crate::jobs::format_ts(task.updated_ms);
     let mut detail = vec![
-        format!(
-            "{} · 执行者 {} · 发起人 {}",
-            label(&task.status),
-            task.runner,
-            task.from
-        ),
-        task.title.clone(),
+        format!("内容: {}", task.title),
+        String::new(),
     ];
+    let mut progress = Vec::new();
     if let Some(bubble) = ui
         .bubbles
         .iter()
         .find(|bubble| bubble.job_id.as_deref() == Some(&task.job_id))
     {
         if !bubble.status.is_empty() {
-            detail.push(bubble.status.clone());
+            progress.push(format!("进展: {}", bubble.status));
         }
     }
     let plans = ui
@@ -437,23 +494,36 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .iter()
         .find(|plan| plan.job_id == task.job_id);
     if let Some(plan) = plans {
-        detail.push("── 本轮 todos ──".into());
-        for item in &plan.items {
-            detail.push(format!(
-                "{} {}",
-                match item.status {
-                    TodoStatus::Pending => "□",
-                    TodoStatus::InProgress => "▸",
-                    TodoStatus::Completed => "✓",
-                },
-                item.title
-            ));
+        if !plan.items.is_empty() {
+            progress.push("进展: 本轮 todos".into());
+            for item in &plan.items {
+                progress.push(format!(
+                    "{} {}",
+                    match item.status {
+                        TodoStatus::Pending => "□",
+                        TodoStatus::InProgress => "▸",
+                        TodoStatus::Completed => "✓",
+                    },
+                    item.title
+                ));
+            }
         }
     }
     if !task.result.is_empty() {
-        detail.push("── 最近结果 ──".into());
-        detail.push(task.result.clone());
+        progress.push("最近结果:".into());
+        progress.push(task.result.clone());
     }
+    if !progress.is_empty() {
+        detail.push(String::new());
+        detail.extend(progress);
+    }
+    detail.push(String::new());
+    detail.push("基础信息:".to_string());
+    detail.push(format!("agent: @{}", task.runner));
+    detail.push(format!("发起人: {}", task.from));
+    detail.push(format!("状态: {}", task.status));
+    detail.push(format!("创建时间: {created}"));
+    detail.push(format!("更新时间: {updated}"));
     let parts = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -474,17 +544,35 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     } else {
         None
     };
-    let mut controls = String::from("[对话]");
+    let agent_line = Line::from(vec![
+        Span::raw("agent: "),
+        Span::styled(
+            format!("@{}", task.runner),
+            Style::default()
+                .fg(ui.palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    let agent_width = agent_line.width() as u16;
+    let mut controls = vec![
+        Span::raw("agent: "),
+        Span::styled(
+            format!("@{}", task.runner),
+            Style::default()
+                .fg(ui.palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
     ui.tasks.hits.push((
         Rect {
-            width: 8.min(parts[1].width),
+            width: agent_width.min(parts[1].width),
             ..parts[1]
         },
         Action::Compose(true, task.runner.clone()),
     ));
     if let Some((action, name)) = action.filter(|_| manageable) {
-        controls.push_str(&format!("    [{name}]"));
-        let x = 8.min(parts[1].width);
+        controls.push(Span::raw(format!("  [{name}]")));
+        let x = agent_width.min(parts[1].width);
         ui.tasks.hits.push((
             Rect {
                 x: parts[1].x + x,
@@ -494,19 +582,34 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             Action::Control(task.id.clone(), action),
         ));
     }
-    frame.render_widget(Paragraph::new(controls), parts[1]);
+    frame.render_widget(Paragraph::new(Line::from(controls)), parts[1]);
     let lines: Vec<Line> = detail
         .iter()
-        .flat_map(|text| text.lines())
         .flat_map(|text| {
-            paint::wrap_spans(
-                vec![Span::raw(text.to_string())],
-                detail_area.width.max(1) as usize,
-            )
+            if text.starts_with("agent: @") {
+                vec![Line::from(vec![
+                    Span::raw("agent: "),
+                    Span::styled(
+                        text.strip_prefix("agent: ").unwrap_or(text).to_string(),
+                        Style::default()
+                            .fg(ui.palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ])]
+            } else {
+                text.lines()
+                    .flat_map(|text| {
+                        paint::wrap_spans(
+                            vec![Span::raw(text.to_string())],
+                            detail_area.width.max(1) as usize,
+                        )
+                    })
+                    .map(Line::from)
+                    .collect::<Vec<_>>()
+            }
         })
-        .map(Line::from)
         .collect();
-    ui.tasks.detail = parts[2];
+    ui.tasks.detail = columns[2];
     let content_length = lines.len();
     ui.tasks.detail_max = content_length.saturating_sub(detail_area.height as usize);
     ui.tasks.detail_scroll = ui.tasks.detail_scroll.min(ui.tasks.detail_max);
@@ -521,7 +624,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     );
     paint::scrollbar(
         frame,
-        parts[2],
+        columns[2],
         content_length,
         ui.tasks.detail_scroll,
         &ui.palette,
@@ -560,25 +663,10 @@ pub(super) fn click(
         Some(Action::Filter(agent)) => ui.tasks.set_agent(agent),
         Some(Action::Select(id)) => {
             ui.tasks.selected = Some(id);
+            ui.tasks.delete_confirm = None;
             ui.tasks.detail_scroll = 0;
         }
-        Some(Action::Compose(chat, runner)) => {
-            if !ui.input.is_empty() || !ui.images.is_empty() {
-                ui.toast = "current 有草稿，先发送或清空".into();
-            } else {
-                ui.input = format!(
-                    "/{} {}",
-                    if chat { "chat" } else { "task" },
-                    if runner.is_empty() {
-                        String::new()
-                    } else {
-                        format!("@{runner} ")
-                    }
-                );
-                ui.cursor = ui.input.chars().count();
-                set_page(ui, Page::Current);
-            }
-        }
+        Some(Action::Compose(chat, runner)) => begin_compose(ui, chat, runner),
         Some(Action::Control(id, action)) => {
             ui.toast = match net {
                 Some(net) if net.try_send(ClientMsg::TaskControl { id, action }).is_ok() => {
@@ -597,16 +685,6 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
         return false;
     }
     if !ui.tasks.page_area.contains((x, y).into()) {
-        return true;
-    }
-    if ui.tasks.workflow.subview == TaskSubview::LocalWorkflows {
-        workflow_ui::scroll(
-            &mut ui.tasks.workflow,
-            x,
-            y,
-            kind == MouseEventKind::ScrollUp,
-            3,
-        );
         return true;
     }
     if ui.tasks.agent_bar.contains((x, y).into()) {
@@ -644,17 +722,45 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
     true
 }
 
-pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
-    if ui.tasks.workflow.subview == TaskSubview::LocalWorkflows {
-        workflow_ui::scroll(
-            &mut ui.tasks.workflow,
-            0,
-            0,
-            back,
-            ui.view_h.max(1) as usize,
-        );
+pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
+    if ui.tasks.page != Page::Tasks {
         return;
     }
+    let records: Vec<_> = ui
+        .tasks
+        .records
+        .iter()
+        .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
+        .filter(|task| {
+            ui.tasks
+                .agent
+                .as_ref()
+                .is_none_or(|agent| &task.runner == agent)
+        })
+        .collect();
+    if records.is_empty() {
+        ui.tasks.selected = None;
+        return;
+    }
+    let current = records
+        .iter()
+        .position(|task| Some(&task.id) == ui.tasks.selected.as_ref())
+        .unwrap_or(0);
+    let len = records.len() as isize;
+    let next = ((current as isize + delta) % len + len) % len;
+    let next_index = next as usize;
+    ui.tasks.selected = Some(records[next_index].id.clone());
+    ui.tasks.delete_confirm = None;
+    let visible = ui.tasks.list.height.max(1) as usize;
+    if next_index < ui.tasks.offset {
+        ui.tasks.offset = next_index;
+    } else if next_index >= ui.tasks.offset.saturating_add(visible) {
+        ui.tasks.offset = next_index.saturating_sub(visible.saturating_sub(1));
+    }
+    ui.tasks.detail_scroll = 0;
+}
+
+pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
     let amount = (ui.tasks.list.height as usize).max(1);
     ui.tasks.offset = if back {
         ui.tasks.offset.saturating_sub(amount)
@@ -723,6 +829,7 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{backend::TestBackend, Terminal};
 
     fn task(id: &str, status: &str) -> Task {
@@ -763,7 +870,7 @@ mod tests {
                 .unwrap()
                 .split_whitespace()
                 .collect::<Vec<_>>(),
-            ["current", "tasks"]
+            ["Current", "Tasks"]
         );
         assert!(text(&terminal).lines().nth(1).unwrap().trim().is_empty());
         assert!(!click(&mut ui, None, 1, 1));
@@ -773,13 +880,16 @@ mod tests {
         terminal
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
-        assert!(text(&terminal).contains("[-] 执行 goal-first"));
+        assert!(ui.tasks.list.y > ui.tasks.agent_bar.y);
+        assert!(text(&terminal).contains("[ ] goal-first"));
         assert!(text(&terminal).lines().nth(1).unwrap().trim().is_empty());
         assert_eq!(ui.transcript_size, (0, 0));
         assert_eq!(ui.tasks.page_area.width, 120);
         assert_eq!(ui.tasks.page_area.bottom(), 25);
         assert!(!text(&terminal).contains(paint::PROMPT));
         assert!(!text(&terminal).contains("编译并重启"));
+        assert!(text(&terminal).contains("n 新任务"));
+        assert!(text(&terminal).contains("↑↓ 选择"));
         assert!(text(&terminal).contains("tab 切页"));
         assert!(!text(&terminal).contains("登录态用什么存"));
         let (rect, _) = ui
@@ -814,6 +924,7 @@ mod tests {
             text(&terminal)
         );
         assert!(!text(&terminal).contains("goal-first"));
+        let mut hist = super::super::input::InputHist::default();
         for (chat, expected) in [(false, "/task "), (true, "/chat @worker ")] {
             ui.input.clear();
             ui.cursor = 0;
@@ -821,17 +932,123 @@ mod tests {
             terminal
                 .draw(|frame| super::super::frame::draw(frame, &mut ui))
                 .unwrap();
-            let (button, _) = ui
-                .tasks
-                .hits
-                .iter()
-                .find(|(_, action)| matches!(action, Action::Compose(value, _) if *value == chat))
-                .unwrap()
-                .clone();
-            assert!(click(&mut ui, None, button.x, button.y));
+            if chat {
+                let (button, _) = ui
+                    .tasks
+                    .hits
+                    .iter()
+                    .find(|(_, action)| matches!(action, Action::Compose(value, _) if *value == chat))
+                    .unwrap()
+                    .clone();
+                assert!(click(&mut ui, None, button.x, button.y));
+            } else {
+                let event = Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+                let _ = super::super::handle_key(&mut ui, event, &mut hist, None, &mut None);
+            }
             assert!(ui.tasks.page == Page::Current);
             assert_eq!(ui.input, expected);
         }
+    }
+
+    #[test]
+    fn task_tabs_keyboard_moves_selection_with_up_down() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync(vec![task("first", "queued"), task("second", "queued"), task("third", "queued")]);
+        set_page(&mut ui, Page::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert_eq!(ui.tasks.selected.as_deref(), Some("first"));
+        let mut hist = super::super::input::InputHist::default();
+        for event in [
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+        ] {
+            let _ = super::super::handle_key(&mut ui, event, &mut hist, None, &mut None);
+        }
+        assert_eq!(ui.tasks.selected.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn task_tabs_keyboard_selection_wraps_around_list_edges() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync(vec![task("first", "queued"), task("second", "queued"), task("third", "queued")]);
+        set_page(&mut ui, Page::Tasks);
+        let mut hist = super::super::input::InputHist::default();
+
+        let _ = super::super::handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            &mut hist,
+            None,
+            &mut None,
+        );
+        assert_eq!(ui.tasks.selected.as_deref(), Some("third"));
+
+        let _ = super::super::handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            &mut hist,
+            None,
+            &mut None,
+        );
+        assert_eq!(ui.tasks.selected.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn task_delete_requires_second_d_key_after_confirmation_hint() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync(vec![task("first", "queued"), task("second", "queued")]);
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.selected = Some("first".into());
+        let mut hist = super::super::input::InputHist::default();
+        let event = Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let _ = super::super::handle_key(&mut ui, event, &mut hist, None, &mut None);
+        assert_eq!(ui.tasks.delete_confirm.as_deref(), Some("first"));
+        assert_eq!(ui.toast, "再按一次 d 删除当前任务");
+        let _ = super::super::handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
+            &mut hist,
+            None,
+            &mut None,
+        );
+        assert_eq!(ui.tasks.delete_confirm, None);
+        assert_eq!(ui.tasks.selected.as_deref(), Some("second"));
+        assert_eq!(ui.tasks.records.iter().map(|task| task.id.as_str()).collect::<Vec<_>>(), vec!["second"]);
+        assert_eq!(ui.toast, "已删除任务");
+    }
+
+    #[test]
+    fn task_delete_hint_shows_dd_delete_and_highlights_second_d() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync(vec![task("first", "queued")]);
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.selected = Some("first".into());
+        let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(text(&terminal).contains("dd 删除"));
+        let (x, y) = super::super::tests::cell_at(&terminal, "dd").unwrap();
+        assert_eq!(super::super::tests::fg_at(&terminal, x, y).unwrap(), ui.palette.accent);
+        assert_eq!(super::super::tests::fg_at(&terminal, x + 1, y).unwrap(), ui.palette.accent);
+        let mut hist = super::super::input::InputHist::default();
+        let _ = super::super::handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
+            &mut hist,
+            None,
+            &mut None,
+        );
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let (x, y) = super::super::tests::cell_at(&terminal, "dd").unwrap();
+        assert_eq!(super::super::tests::fg_at(&terminal, x, y).unwrap(), ui.palette.dim);
+        assert_eq!(super::super::tests::fg_at(&terminal, x + 1, y).unwrap(), ui.palette.accent);
     }
 
     #[test]
@@ -883,13 +1100,14 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         for row in [
-            "[ ] 待执行 goal-queued",
-            "[x] 已验收 goal-accepted",
-            "[~] 中断 goal-stopped",
+            "[ ] goal-queued",
+            "[x] goal-accepted",
+            "[ ] goal-stopped",
         ] {
             assert!(rendered.contains(row), "{rendered}");
         }
-        assert!(rendered.contains("执行者 worker"));
+        assert!(rendered.contains("Executor:"));
+        assert!(rendered.contains("全部"));
         let (tab, _) = ui
             .tasks
             .hits
@@ -904,8 +1122,8 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("[x] 已验收 goal-accepted"));
-        assert!(rendered.contains("执行者 helper"));
+        assert!(rendered.contains("[x] goal-accepted"));
+        assert!(rendered.contains("Executor: helper"));
         assert!(!rendered.contains("goal-queued"));
         assert!(!rendered.contains("goal-stopped"));
         assert_eq!(ui.tasks.selected.as_deref(), Some("accepted"));

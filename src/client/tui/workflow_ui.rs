@@ -2,7 +2,7 @@
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Tabs};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::{paint, tasks, UiState};
@@ -11,16 +11,8 @@ use crate::workflow::{
     WorkflowStage, WorkflowSummary,
 };
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum TaskSubview {
-    #[default]
-    HubJobs,
-    LocalWorkflows,
-}
-
 #[derive(Clone)]
 enum Action {
-    Switch(TaskSubview),
     Select(WorkflowId),
     Decision(bool, ReviewDecision),
     Submit,
@@ -35,7 +27,6 @@ struct ReviewForm {
 }
 
 pub(super) struct WorkflowView {
-    pub(super) subview: TaskSubview,
     pub(super) records: Vec<WorkflowSummary>,
     pub(super) detail: Option<WorkflowRecord>,
     api: Box<dyn WorkflowApi>,
@@ -58,7 +49,6 @@ impl Default for WorkflowView {
 impl WorkflowView {
     pub(super) fn with_api(api: Box<dyn WorkflowApi>) -> Self {
         Self {
-            subview: TaskSubview::HubJobs,
             records: Vec::new(),
             detail: None,
             api,
@@ -170,7 +160,6 @@ impl WorkflowView {
 pub(super) fn route(ui: &mut UiState, args: &str) {
     tasks::set_page(ui, tasks::Page::Tasks);
     let view = &mut ui.tasks.workflow;
-    view.subview = TaskSubview::LocalWorkflows;
     let result = (|| {
         let args = args.trim();
         if let Some(version) = args.strip_prefix("approve ") {
@@ -213,35 +202,10 @@ pub(super) fn route(ui: &mut UiState, args: &str) {
     };
 }
 
-pub(super) fn tabs(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Rect {
-    let parts = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(0)])
-        .split(area);
+pub(super) fn tabs(_frame: &mut Frame, ui: &mut UiState, area: Rect) -> Rect {
     let view = &mut ui.tasks.workflow;
     view.hits.clear();
-    frame.render_widget(
-        Tabs::new(["Hub Jobs", "Local workflows"])
-            .select(usize::from(view.subview == TaskSubview::LocalWorkflows))
-            .style(ratatui::style::Style::default().fg(ui.palette.dim))
-            .highlight_style(ratatui::style::Style::default().fg(ui.palette.accent)),
-        parts[0],
-    );
-    for (x, width, subview) in [
-        (0, 11, TaskSubview::HubJobs),
-        (12, 19, TaskSubview::LocalWorkflows),
-    ] {
-        view.hits.push((
-            Rect {
-                x: area.x + x.min(area.width),
-                y: area.y,
-                width: width.min(area.width.saturating_sub(x)),
-                height: parts[0].height,
-            },
-            Action::Switch(subview),
-        ));
-    }
-    parts[1]
+    area
 }
 
 fn gate(stage: WorkflowStage) -> &'static str {
@@ -447,17 +411,9 @@ pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {
         .find(|(rect, _)| rect.contains((x, y).into()))
         .map(|(_, action)| action.clone())
     else {
-        return view.subview == TaskSubview::LocalWorkflows;
+        return false;
     };
     let result = match action {
-        Action::Switch(subview) => {
-            view.subview = subview;
-            if subview == TaskSubview::LocalWorkflows {
-                view.refresh()
-            } else {
-                Ok(())
-            }
-        }
         Action::Select(id) => view.select(&id),
         Action::Decision(permission, decision) => match view.form.as_mut() {
             Some(form) => {
@@ -624,7 +580,6 @@ mod tests {
             assert!(api.borrow().commands.is_empty());
             let text = render(&mut ui);
             assert!(text.contains(label) && text.contains(artifact), "{text}");
-            assert!(text.contains("Hub Jobs") && text.contains("Local workflows"));
             assert_eq!(ui.input, "private current draft");
             route(&mut ui, "approve 2");
             assert!(ui.toast.contains("StaleVersion"));
@@ -661,10 +616,6 @@ mod tests {
             ui.tasks.workflow.detail.as_ref().unwrap().snapshot.stage,
             WorkflowStage::TaskReview
         );
-        press(&mut ui, |action| {
-            matches!(action, Action::Switch(TaskSubview::HubJobs))
-        });
-        assert_eq!(ui.tasks.workflow.subview, TaskSubview::HubJobs);
     }
 
     #[test]

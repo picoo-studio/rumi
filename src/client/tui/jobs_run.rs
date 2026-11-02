@@ -167,6 +167,8 @@ pub(super) async fn run_plain(
 ) {
     if job.chat {
         let identity = crate::agent::prompt::voice_lead(&job.voice, &job.duty)
+            + crate::agent::prompt::SAFETY_CONTRACT
+            + crate::agent::prompt::NO_TOOLS_CONTRACT
             + crate::agent::prompt::CHAT_CONTRACT;
         let recent: Vec<_> = job
             .transcript
@@ -921,7 +923,18 @@ mod boundary_tests {
         let prompt = bot_prompt(crate::agent::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
         assert!(prompt.starts_with("你的名字是 rumi-bot。"), "{prompt}");
         assert!(prompt.contains("回复正文不要加名字前缀或署名"), "{prompt}");
-        assert!(prompt.contains("可以读改文件、跑命令、用工具"), "{prompt}");
+        assert!(
+            prompt.contains(crate::agent::prompt::TOOL_ACCESS_CONTRACT),
+            "{prompt}"
+        );
+        assert_eq!(prompt.matches("你的名字是 rumi-bot").count(), 1, "{prompt}");
+        assert_eq!(
+            prompt
+                .matches(crate::agent::prompt::SAFETY_CONTRACT)
+                .count(),
+            1,
+            "{prompt}"
+        );
         assert!(
             !prompt.contains("只改当前工作空间里 rumi 编辑器自身"),
             "{prompt}"
@@ -946,8 +959,11 @@ mod boundary_tests {
 
         req.edit = false;
         let prompt = bot_prompt(crate::agent::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
-        assert!(prompt.contains("不要调用工具，不要改文件"), "{prompt}");
-        assert!(!prompt.contains("可以读改文件"), "{prompt}");
+        assert!(prompt.contains("不调用工具、不改文件"), "{prompt}");
+        assert!(
+            !prompt.contains(crate::agent::prompt::TOOL_ACCESS_CONTRACT),
+            "{prompt}"
+        );
     }
 
     #[test]
@@ -962,7 +978,7 @@ mod boundary_tests {
         )
         .unwrap();
         assert!(prompt.contains("不是用户新指令或新授权"), "{prompt}");
-        assert!(prompt.contains("框架会静默确认"), "{prompt}");
+        assert!(prompt.contains("由框架静默确认"), "{prompt}");
         assert!(prompt.contains("不要调用工具，不要改文件"), "{prompt}");
     }
 }
