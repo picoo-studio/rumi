@@ -5,9 +5,6 @@
 //! `@midnight` `@hourly` 与 `@every 1h30m`（单位 s/m/h/d，不足 1 分钟按 1 分钟）。
 //! 时区只支持固定偏移（Asia/Shanghai 等无夏令时地区、UTC、`+08:00`），不涉及夏令时。
 
-// S3 调度器接入前暂无调用方。
-#![allow(dead_code)]
-
 const MIN_MS: i64 = 60_000;
 const DAY_MIN: i64 = 1440;
 /// 向前/向后找匹配日期的最大天数（覆盖 2 月 29 日恰逢某周几的 28 年周期）。

@@ -5242,3 +5242,57 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn cron_tick_creates_cron_task_once_and_records_result() {
+    use crate::jobs::cron::{self, CronDef, CreatedBy, RunStatus};
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice.send(&ClientMsg::Tasks).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { .. })).await;
+    let now = now_ms() as i64;
+    let log = data.join("log");
+    let mut def = CronDef {
+        id: "c-t".into(),
+        name: "测试定时".into(),
+        schedule: cron::Schedule { expr: "@every 1h".into(), human: String::new() },
+        machine: "Test Box".into(),
+        runner: "worker".into(),
+        confirm_first: false,
+        created_by: CreatedBy { kind: "chat".into(), from: "alice".into(), at: now - 3_600_000 },
+        next_run: now - 1_000,
+        last_due: now - 7_200_000,
+        ..Default::default()
+    };
+    def.card.title = "定时标题".into();
+    cron::save(&log, &def).unwrap();
+    // 不是本机：不跑。
+    hub.inner.lock().await.machine = vec!["Other".into()];
+    hub.inner.lock().await.cron_tick(now);
+    assert!(cron::load(&log, "c-t").unwrap().runs.is_empty());
+    hub.inner.lock().await.machine = vec!["test box".into()];
+    hub.inner.lock().await.cron_tick(now);
+    hub.inner.lock().await.cron_tick(now + 1_000);
+    let ServerMsg::Job { job_id, task, text, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    assert!(task && text.starts_with("定时标题"));
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks } if tasks.iter().any(|t| t.job_id == job_id && t.source == "cron"))).await;
+    let saved = cron::load(&log, "c-t").unwrap();
+    assert_eq!(saved.runs.len(), 1, "同一应运行时刻只触发一次");
+    assert_eq!(saved.runs[0].task_id, job_id);
+    result(&mut worker, &job_id, "完成").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks } if tasks.iter().any(|t| t.job_id == job_id && t.status == "done"))).await;
+    hub.inner.lock().await.cron_tick(now + 2_000);
+    let saved = cron::load(&log, "c-t").unwrap();
+    assert_eq!(saved.last().unwrap().status, RunStatus::Ok);
+    assert_eq!(cron::load_runs(&log, "c-t").last().unwrap().status, RunStatus::Ok);
+}

@@ -3,9 +3,6 @@
 //! 定义存 `log/cron/<id>.json`（写临时文件再 rename），运行记录追加 `log/cron/runs/<id>.jsonl`。
 //! 字段全带 serde 默认，旧文件缺字段也能读。本模块只管数据，不调度。
 
-// S3 调度器接入前暂无调用方。
-#![allow(dead_code)]
-
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -151,7 +148,10 @@ pub struct CronDef {
     pub name: String,
     pub schedule: Schedule,
     pub tz: String,
+    /// 执行机器名（见 hub/cron.rs `machine_ok`）；空 = 任何机器都不执行。
     pub machine: String,
+    /// 交给哪个 agent 跑；空按 rumi。
+    pub runner: String,
     pub card: CardTemplate,
     pub on_miss: OnMiss,
     pub on_overlap: OnOverlap,
@@ -178,6 +178,7 @@ impl Default for CronDef {
             schedule: Schedule::default(),
             tz: "Asia/Shanghai".into(),
             machine: String::new(),
+            runner: String::new(),
             card: CardTemplate::default(),
             on_miss: OnMiss::default(),
             on_overlap: OnOverlap::default(),

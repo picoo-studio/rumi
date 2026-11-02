@@ -55,10 +55,14 @@ pub(super) struct Inner {
     data: PathBuf,
     seq: u64,
     route_epoch: u64,
+    /// 本机的机器名（`RUMI_MACHINE`、电脑名、hostname），定时任务按它判定归属。
+    machine: Vec<String>,
 }
 
 pub struct Hub {
     pub addr: SocketAddr,
+    #[cfg(test)]
+    inner: Arc<Mutex<Inner>>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
@@ -117,7 +121,9 @@ pub async fn start_hub(
         data,
         seq: 1,
         route_epoch: 0,
+        machine: cron::machine_names(),
     }));
+    tokio::spawn(cron::run_ticks(Arc::downgrade(&inner)));
     let (shutdown, mut flag) = watch::channel(false);
     let hub = inner.clone();
     let task = tokio::spawn(async move {
@@ -139,6 +145,8 @@ pub async fn start_hub(
     });
     Ok(Hub {
         addr,
+        #[cfg(test)]
+        inner: inner.clone(),
         shutdown,
         task,
     })
@@ -241,6 +249,7 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
 }
 
 mod clear;
+mod cron;
 mod dispatch;
 mod history;
 mod jobs;

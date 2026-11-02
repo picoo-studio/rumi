@@ -79,6 +79,17 @@ pub enum SourceKind {
     Slash,
     Agent,
     Api,
+    /// 定时任务到点建的任务（submission_id 以 `cron:` 开头）。
+    Cron,
+}
+
+/// 定时任务派发的 submission_id 前缀：`cron:<cron_id>:<run_id>`。
+pub const CRON_SUBMISSION: &str = "cron:";
+
+/// 从 submission_id 取定时任务 id。
+pub fn cron_of(submission_id: &str) -> Option<&str> {
+    let rest = submission_id.strip_prefix(CRON_SUBMISSION)?;
+    rest.split(':').next().filter(|id| !id.is_empty())
 }
 
 impl SourceKind {
@@ -89,6 +100,7 @@ impl SourceKind {
             Self::Slash => "slash",
             Self::Agent => "agent",
             Self::Api => "api",
+            Self::Cron => "cron",
         }
     }
 }
@@ -285,6 +297,9 @@ pub struct JobEvent<'a> {
 }
 
 fn source_of(ev: &JobEvent) -> SourceKind {
+    if cron_of(ev.submission_id).is_some() {
+        return SourceKind::Cron;
+    }
     match ev.kind {
         "task" | "managed_task" => SourceKind::Slash,
         "review" => SourceKind::Agent,
