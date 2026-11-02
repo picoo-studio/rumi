@@ -45,7 +45,13 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         _ => None,
     };
     let parts: &[(&str, &str)] = if tasks {
-        &[("n", "新任务"), ("↑↓", "选择"), ("dd", "删除"), ("tab", "切页")]
+        &[
+            ("n", "新任务"),
+            ("↑↓", "选择"),
+            ("s/p/r", "停止/暂停/继续"),
+            ("dd", "删除"),
+            ("tab", "切页"),
+        ]
     } else if completing {
         &[("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]
     } else if holding {
