@@ -83,6 +83,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             owned,
             devices,
             backends,
+            ..
         } => {
             ui.name = name;
             ui.peers = peers;

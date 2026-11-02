@@ -349,6 +349,9 @@ pub enum ServerMsg {
     },
     Ok {
         name: String,
+        /// Hub-owned queued and inflight jobs. Missing on older hubs, not zero.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_jobs: Option<usize>,
         peers: Vec<String>,
         /// Peer agents and counted mounts. A mount counts only with `agents/{name}.md`.
         /// A counted name stays listed when its owner is away.

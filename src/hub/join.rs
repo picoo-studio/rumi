@@ -263,6 +263,7 @@ impl Inner {
             tx,
             &ServerMsg::Ok {
                 name: person.to_string(),
+                active_jobs: Some(self.jobs.len()),
                 peers: self.peers(),
                 agents: self.agents(),
                 room: self.room.iter().cloned().collect(),
@@ -285,6 +286,7 @@ impl Inner {
             tx,
             &ServerMsg::Ok {
                 name: key.clone(),
+                active_jobs: Some(self.jobs.len()),
                 peers: self.peers(),
                 agents: self.dispatch_agents(),
                 room: self.room.iter().cloned().collect(),

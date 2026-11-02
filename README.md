@@ -204,6 +204,12 @@ Remote hubs are not restarted. `/restart` restarts only the current TUI;
 `/update` builds before restarting it. `/reload` is also available in Ctrl-Space
 completion and `/help`.
 
+When a newer local binary connects, automatic hub replacement checks the hub's
+live queued/inflight count, not archived job records. Busy hubs stay running.
+If an older hub cannot report that count, or the check fails, the client quietly
+keeps the hub without guessing a task count or showing a startup warning.
+Query failures are still recorded in `error.log`.
+
 `rumi send` does not join the room. It posts one system line and starts a job on an online agent. The default source is `Grok Bot` (`--from`); that label is not a peer. The room shows `从 Grok Bot 收到：…` (long text is truncated; the job keeps the full task). The dispatcher never appears in presence and never writes enter/leave.
 
 By default the dispatch stays in a closed loop (`--no-loop` turns it off, `--loop-max N` caps the chain, default 4). After each Copilot turn the hub reads a `RUMI_LOOP` decision and either continues the same chain, hands the task to another mounted agent, accepts it, or stops with a blocker. `rumi send` waits for accept, handoff, or blocked instead of the first `done`.

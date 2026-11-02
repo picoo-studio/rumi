@@ -86,13 +86,14 @@ pub(super) fn steps_or_plan(task: &Task, plan: Option<&[Todo]>) -> Vec<TaskStep>
 }
 
 /// 详情「内容」：目标 / 范围与禁区 / 步骤 N/M / 验收 / 底部 dim 元信息。
-/// 简单任务（无步骤）只显示目标与验收。
+/// 实时进展紧跟运行步骤；没有运行步骤时保留任务级展示。
 pub(super) fn detail(
     task: &Task,
     steps: &[TaskStep],
     live: Option<&str>,
     updated: &str,
 ) -> Vec<Detail> {
+    let mut live = live.filter(|x| !x.is_empty());
     let goal = if task.goal.trim().is_empty() {
         &task.title
     } else {
@@ -138,11 +139,16 @@ pub(super) fn detail(
                     span(s)
                 ),
             ));
+            if s.status == StepStatus::Running {
+                if let Some(live) = live.take() {
+                    out.push(Detail::Meta(format!("  {live}")));
+                }
+            }
         }
-        if let Some(live) = live.filter(|x| !x.is_empty()) {
+        if let Some(live) = live {
             out.push(Detail::Meta(format!("  {live}")));
         }
-    } else if let Some(live) = live.filter(|x| !x.is_empty()) {
+    } else if let Some(live) = live {
         out.push(Detail::Blank);
         out.push(Detail::Head("进展".into()));
         out.push(Detail::Body(live.to_string()));
@@ -181,10 +187,19 @@ pub(super) fn detail(
 pub(super) fn actions(status: &str) -> Vec<(TaskAction, &'static str)> {
     match status {
         "inflight" | "running" | "tool-wait" => {
-            vec![(TaskAction::Pause, "暂停 空格"), (TaskAction::Stop, "终止 qq")]
+            vec![
+                (TaskAction::Pause, "暂停 空格"),
+                (TaskAction::Stop, "终止 qq"),
+            ]
         }
-        "paused" | "blocked" => vec![(TaskAction::Resume, "继续 空格"), (TaskAction::Stop, "终止 qq")],
-        "planned" | "queued" => vec![(TaskAction::Start, "启动 空格"), (TaskAction::Stop, "终止 qq")],
+        "paused" | "blocked" => vec![
+            (TaskAction::Resume, "继续 空格"),
+            (TaskAction::Stop, "终止 qq"),
+        ],
+        "planned" | "queued" => vec![
+            (TaskAction::Start, "启动 空格"),
+            (TaskAction::Stop, "终止 qq"),
+        ],
         _ => Vec::new(),
     }
 }
@@ -209,6 +224,97 @@ pub(super) fn can_stop(status: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn task() -> Task {
+        Task {
+            id: "task".into(),
+            job_id: "job".into(),
+            scope: crate::protocol::Scope::Room,
+            peer: None,
+            from: "alice".into(),
+            runner: "worker".into(),
+            title: "goal".into(),
+            status: "inflight".into(),
+            result: String::new(),
+            updated_ms: 0,
+            todos: Vec::new(),
+            kind: String::new(),
+            source: String::new(),
+            cursor: 0,
+            steps: Vec::new(),
+            goal: String::new(),
+            scope_note: String::new(),
+            no_go: Vec::new(),
+            acceptance: Vec::new(),
+            cron: String::new(),
+        }
+    }
+
+    fn steps() -> Vec<TaskStep> {
+        (1..=3)
+            .map(|n| TaskStep {
+                n,
+                title: format!("step-{n}"),
+                ..TaskStep::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn live_progress_follows_running_step_and_moves_on_transition() {
+        let task = task();
+        let mut steps = steps();
+        for current in 0..steps.len() {
+            if current > 0 {
+                steps[current - 1].status = StepStatus::Done;
+            }
+            steps[current].status = StepStatus::Running;
+            let rows = detail(&task, &steps, Some("working"), "now");
+            let running = rows
+                .iter()
+                .position(|row| matches!(row, Detail::Step(StepStatus::Running, _)))
+                .unwrap();
+            let progress = Detail::Meta("  working".into());
+            assert_eq!(rows[running + 1], progress);
+            assert_eq!(rows.iter().filter(|row| **row == progress).count(), 1);
+            if current + 1 < steps.len() {
+                assert!(matches!(
+                    &rows[running + 2],
+                    Detail::Step(StepStatus::Pending, text)
+                        if text.contains(&format!("step-{}", current + 2))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn live_progress_without_running_step_keeps_task_level_position() {
+        let task = task();
+        let steps = steps();
+        let rows = detail(&task, &steps, Some("waiting"), "now");
+        let last_step = rows
+            .iter()
+            .rposition(|row| matches!(row, Detail::Step(_, _)))
+            .unwrap();
+        assert_eq!(rows[last_step + 1], Detail::Meta("  waiting".into()));
+
+        let rows = detail(&task, &[], Some("waiting"), "now");
+        assert!(rows.windows(2).any(|pair| {
+            pair == [Detail::Head("进展".into()), Detail::Body("waiting".into())]
+        }));
+    }
+
+    #[test]
+    fn missing_or_empty_progress_adds_no_rows() {
+        let task = task();
+        let mut steps = steps();
+        steps[1].status = StepStatus::Running;
+        for steps in [steps.as_slice(), &[]] {
+            let rows = detail(&task, steps, None, "now");
+            assert_eq!(detail(&task, steps, Some(""), "now"), rows);
+            assert!(!rows.contains(&Detail::Head("进展".into())));
+        }
+    }
 
     #[test]
     fn space_toggles_by_status() {

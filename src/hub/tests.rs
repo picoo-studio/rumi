@@ -154,6 +154,56 @@ async fn result(conn: &mut Conn, id: &str, text: &str) {
 }
 
 #[tokio::test]
+async fn silent_login_reports_only_live_queued_and_inflight_jobs() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+
+    let mut probe = Conn::ghost(hub.addr).await;
+    assert!(matches!(probe.recv().await, ServerMsg::Ok { active_jobs: Some(0), .. }));
+    drop(probe);
+    for text in ["first", "second"] {
+        alice.send(&ClientMsg::Task {
+            text: text.into(),
+            runner: "worker".into(),
+            to: None,
+        }).await;
+    }
+    let ServerMsg::Job { job_id: first, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else { unreachable!() };
+    // Same connection's Tasks request is processed after both submissions.
+    alice.send(&ClientMsg::Tasks).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks }
+        if tasks.len() == 2 && tasks.iter().any(|task| task.status == "queued"))).await;
+    let mut probe = Conn::ghost(hub.addr).await;
+    assert!(matches!(probe.recv().await, ServerMsg::Ok { active_jobs: Some(2), .. }));
+    drop(probe);
+
+    result(&mut worker, &first, "RUMI_LOOP {\"decision\":\"done\"}").await;
+    let ServerMsg::Job { job_id: second, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else { unreachable!() };
+    let mut probe = Conn::ghost(hub.addr).await;
+    assert!(matches!(probe.recv().await, ServerMsg::Ok { active_jobs: Some(1), .. }));
+    drop(probe);
+    result(&mut worker, &second, "RUMI_LOOP {\"decision\":\"done\"}").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Prog {
+        job_id, phase: Phase::Done, ..
+    } if job_id == &second)).await;
+    let mut probe = Conn::ghost(hub.addr).await;
+    assert!(matches!(probe.recv().await, ServerMsg::Ok { active_jobs: Some(0), .. }));
+    drop(probe);
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
 async fn task_area_queues_work_but_not_chat_and_stops_only_one_task() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())

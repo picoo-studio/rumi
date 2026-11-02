@@ -308,6 +308,7 @@ mod tests {
                 &mut write,
                 &ServerMsg::Ok {
                     name: "pixel".into(),
+                    active_jobs: None,
                     peers: vec!["pixel".into()],
                     agents: vec![],
                     room: vec![Hist::Sys {
