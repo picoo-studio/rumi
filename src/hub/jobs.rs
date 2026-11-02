@@ -1026,7 +1026,7 @@ impl Inner {
                         },
                     )
                     .iter()
-                    .any(|row| row.phase == "blocked" && row.result.trim() == reason.trim());
+                    .any(|row| row.phase == "blocked");
                 if duplicate {
                     self.archive(&job, "blocked", &reason);
                     self.ack_review(&job);
