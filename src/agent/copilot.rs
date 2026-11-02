@@ -231,10 +231,13 @@ fn budget_error(stage: &str, budget: Duration, changes: &[String]) -> String {
 }
 
 fn technical_error(reason: &str) -> String {
-    format!("{reason}\n{} {}", crate::agent::job_loop::MARK,
+    format!(
+        "{reason}\n{} {}",
+        crate::agent::job_loop::MARK,
         json!({"decision":"continue", "kind":"task", "blocker_kind":"technical",
             "task":format!("先核对已执行工具的结果，再修复或更换工具桥/执行环境；不得盲目重放。真实错误：{reason}"),
-            "reason":reason}))
+            "reason":reason})
+    )
 }
 
 pub struct Opts {
@@ -700,7 +703,16 @@ fn effective_shell_command(command: &str) -> String {
         let first = first_shell_word(segment);
         if matches!(
             first,
-            "cargo" | "npm" | "pnpm" | "yarn" | "node" | "git" | "go" | "python" | "pytest" | "make"
+            "cargo"
+                | "npm"
+                | "pnpm"
+                | "yarn"
+                | "node"
+                | "git"
+                | "go"
+                | "python"
+                | "pytest"
+                | "make"
         ) {
             return segment.to_string();
         }
@@ -756,7 +768,8 @@ fn shell_segments(command: &str) -> Vec<String> {
         }
         if matches!(ch, '&' | ';' | '|') {
             let pending = &command[i..];
-            if (ch == '&' && pending.starts_with("&&")) || (ch == '|' && pending.starts_with("||")) {
+            if (ch == '&' && pending.starts_with("&&")) || (ch == '|' && pending.starts_with("||"))
+            {
                 let s = current.trim();
                 if !s.is_empty() {
                     segments.push(s.to_string());
@@ -790,11 +803,7 @@ fn is_shell_prefix(segment: &str) -> bool {
     if segment.is_empty() {
         return true;
     }
-    let first = segment
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim();
+    let first = segment.split_whitespace().next().unwrap_or("").trim();
     match first {
         "cd" | "pushd" | "popd" | "source" | "." => true,
         "export" | "unset" | "set" | "alias" | "ulimit" => true,
@@ -1859,6 +1868,11 @@ impl Engine {
             clock.observe(&event);
             feed(&mut acc, &line, &mut Vec::new());
         }
+        // 最终回复超大时整段落盘，回给 hub/聊天/task_result 的只有头尾 + 路径。
+        let result = match (&opts.rec, result) {
+            (Some(rec), Ok(s)) => Ok(rec.spill_text(&s)),
+            (_, r) => r,
+        };
         let mut timing = clock.report();
         timing["kind"] = json!(opts.kind);
         timing["prompt_bytes"] = json!(opts.prompt.len());
@@ -1884,7 +1898,11 @@ impl Engine {
                 } else if opts.kind == "compact" {
                     crate::agent::job_loop::public_text(&s)
                 } else {
-                    let s = if crate::agent::job_loop::has_marker(&s) { s } else { technical_error(&s) };
+                    let s = if crate::agent::job_loop::has_marker(&s) {
+                        s
+                    } else {
+                        technical_error(&s)
+                    };
                     with_changes(&acc, s, false)
                 }
             });
@@ -2079,8 +2097,11 @@ impl Rpc {
     }
 
     async fn call(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, String> {
-        if method.starts_with("session.") && method != "session.create"
-            && !params["sessionId"].as_str().is_some_and(|sid| !sid.trim().is_empty())
+        if method.starts_with("session.")
+            && method != "session.create"
+            && !params["sessionId"]
+                .as_str()
+                .is_some_and(|sid| !sid.trim().is_empty())
         {
             return Err(format!("Missing sessionId in {method}"));
         }
@@ -2200,10 +2221,12 @@ impl Rpc {
         let Some(sid) = params
             .get("sessionId")
             .and_then(|s| s.as_str())
-            .filter(|sid| !sid.trim().is_empty()).map(str::to_string) else {
-                self.fail_all("Missing sessionId in session.event / tool bridge；不能安全关联会话");
-                return;
-            };
+            .filter(|sid| !sid.trim().is_empty())
+            .map(str::to_string)
+        else {
+            self.fail_all("Missing sessionId in session.event / tool bridge；不能安全关联会话");
+            return;
+        };
         let Some(ev) = params.get("event").cloned() else {
             return;
         };
@@ -2216,10 +2239,14 @@ impl Rpc {
                 let sid = sid.clone();
                 let rpc = Arc::clone(self);
                 tokio::spawn(async move {
-                    let response = tokio::time::timeout(Duration::from_secs(20), rpc.call(
+                    let response = tokio::time::timeout(
+                        Duration::from_secs(20),
+                        rpc.call(
                             "session.permissions.handlePendingPermissionRequest",
                             json!({"sessionId": sid, "requestId": request_id, "result": result}),
-                        )).await;
+                        ),
+                    )
+                    .await;
                     rpc.bridge_result(&sid, "permission bridge", response);
                 });
             }
@@ -2237,16 +2264,22 @@ impl Rpc {
                         return;
                     }
                 };
-                    let result = body["result"].clone();
-                    match tokio::time::timeout(Duration::from_secs(20),
-                        rpc.call("session.tools.handlePendingToolCall", body)).await {
-                        Ok(Ok(_)) => {
-                            let mut params = requested["data"].clone();
-                            params["sessionId"] = Value::String(sid);
-                            rpc.publish_plan(&params, &result);
-                        }
-                        response => rpc.bridge_result(&sid, "session.tools.handlePendingToolCall", response),
+                let result = body["result"].clone();
+                match tokio::time::timeout(
+                    Duration::from_secs(20),
+                    rpc.call("session.tools.handlePendingToolCall", body),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {
+                        let mut params = requested["data"].clone();
+                        params["sessionId"] = Value::String(sid);
+                        rpc.publish_plan(&params, &result);
                     }
+                    response => {
+                        rpc.bridge_result(&sid, "session.tools.handlePendingToolCall", response)
+                    }
+                }
             });
         }
         if let Some(tx) = self.events.lock().unwrap().get(&sid) {
@@ -2254,23 +2287,27 @@ impl Rpc {
         }
     }
 
-        fn bridge_result(&self, sid: &str, method: &str,
-            result: Result<Result<Value, String>, tokio::time::error::Elapsed>) {
-            match result {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => self.bridge_error(sid, &format!("{method}: {error}")),
-                Err(_) => self.bridge_error(sid, &format!("{method} 回传超时（20秒）；工具结果须核对")),
-            }
+    fn bridge_result(
+        &self,
+        sid: &str,
+        method: &str,
+        result: Result<Result<Value, String>, tokio::time::error::Elapsed>,
+    ) {
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => self.bridge_error(sid, &format!("{method}: {error}")),
+            Err(_) => self.bridge_error(sid, &format!("{method} 回传超时（20秒）；工具结果须核对")),
         }
+    }
 
-        fn bridge_error(&self, sid: &str, error: &str) {
-            let reason = format!("Copilot tool bridge 错误（sessionId={sid}）：{error}");
-            crate::log_err_here(&reason);
-            if let Some(tx) = self.events.lock().unwrap().get(sid) {
-                let _ = tx.send(json!({"type":"session.error",
+    fn bridge_error(&self, sid: &str, error: &str) {
+        let reason = format!("Copilot tool bridge 错误（sessionId={sid}）：{error}");
+        crate::log_err_here(&reason);
+        if let Some(tx) = self.events.lock().unwrap().get(sid) {
+            let _ = tx.send(json!({"type":"session.error",
                     "data":{"message":technical_error(&reason)}}));
-            }
         }
+    }
     fn publish_plan(&self, params: &Value, result: &Value) {
         if params["toolName"] != "rumi_plan" || result["resultType"] != "success" {
             return;
@@ -2456,8 +2493,14 @@ mod tests {
     #[test]
     fn shell_checks_look_past_cd_and_chained_commands() {
         assert_eq!(check_command("cd /tmp && cargo test"), Some("Cargo 检查"));
-        assert_eq!(check_command("cd \"dir with spaces\" && npm run typecheck"), Some("npm 检查"));
-        assert_eq!(check_command("export PATH=$PATH && cargo check"), Some("Cargo 检查"));
+        assert_eq!(
+            check_command("cd \"dir with spaces\" && npm run typecheck"),
+            Some("npm 检查")
+        );
+        assert_eq!(
+            check_command("export PATH=$PATH && cargo check"),
+            Some("Cargo 检查")
+        );
         assert_eq!(check_command("pwd && cargo test"), Some("Cargo 检查"));
         assert_eq!(check_command("npm test && npm run lint"), Some("npm 检查"));
     }
@@ -2465,8 +2508,14 @@ mod tests {
     #[test]
     fn shell_keywords_use_the_first_real_command_after_chaining() {
         let command = "cd examples/max-tech-design && npm test && npm run typecheck";
-        assert_eq!(tool_keyword(None, "bash", command), Some("npm test".to_string()));
-        assert_eq!(tool_keyword(None, "bash", "pwd && cargo test"), Some("cargo test".to_string()));
+        assert_eq!(
+            tool_keyword(None, "bash", command),
+            Some("npm test".to_string())
+        );
+        assert_eq!(
+            tool_keyword(None, "bash", "pwd && cargo test"),
+            Some("cargo test".to_string())
+        );
     }
 
     #[test]
@@ -4108,10 +4157,18 @@ else if (msg.method === "session.create") {
     }
   }
 }"#;
-        let script = rpc_script("emit({jsonrpc:'2.0',id:msg.id,result:{}});", requests)
-            .replace("let buf = Buffer.alloc(0);", &format!("let buf = Buffer.alloc(0); const modes = new Map(); const CALLS={calls:?};"));
+        let script = rpc_script("emit({jsonrpc:'2.0',id:msg.id,result:{}});", requests).replace(
+            "let buf = Buffer.alloc(0);",
+            &format!("let buf = Buffer.alloc(0); const modes = new Map(); const CALLS={calls:?};"),
+        );
         let bin = write_mock(&script);
-        for mode in ["ok", "bridge-error", "missing-request", "bad-create", "missing-envelope"] {
+        for mode in [
+            "ok",
+            "bridge-error",
+            "missing-request",
+            "bad-create",
+            "missing-envelope",
+        ] {
             let engine = Engine::spawn(&bin, true, None, 0, None).await.unwrap();
             let cwd = dir.join(mode);
             std::fs::create_dir_all(&cwd).unwrap();
@@ -4120,16 +4177,24 @@ else if (msg.method === "session.create") {
             let (tx, mut rx) = mpsc::channel(256);
             let (_stop, mut cancel) = watch::channel(false);
             let now = Instant::now();
-            let result = tokio::time::timeout(Duration::from_secs(5),
-                engine.turn_with_budget(&opts, &tx, &mut cancel, TurnBudget::default()))
-                .await.expect("bridge must not wait for the 300s tool budget");
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                engine.turn_with_budget(&opts, &tx, &mut cancel, TurnBudget::default()),
+            )
+            .await
+            .expect("bridge must not wait for the 300s tool budget");
             if mode == "ok" {
                 assert_eq!(result.unwrap(), "isolated-pong");
-                assert!(std::fs::read_to_string(&calls).unwrap().lines().all(|line| {
-                    let body: Value = serde_json::from_str(line).unwrap();
-                    body["sessionId"].as_str().is_some_and(|sid| !sid.is_empty())
-                        && body["result"]["resultType"] == "success"
-                }));
+                assert!(std::fs::read_to_string(&calls)
+                    .unwrap()
+                    .lines()
+                    .all(|line| {
+                        let body: Value = serde_json::from_str(line).unwrap();
+                        body["sessionId"]
+                            .as_str()
+                            .is_some_and(|sid| !sid.is_empty())
+                            && body["result"]["resultType"] == "success"
+                    }));
             } else {
                 let error = result.unwrap_err();
                 let expected = match mode {
@@ -4648,10 +4713,7 @@ else if (msg.method === "session.create") {
         ] {
             feed(&mut acc, line, &mut out);
         }
-        assert_eq!(
-            acc.checks,
-            ["npm 检查：失败", "npm 检查：通过"]
-        );
+        assert_eq!(acc.checks, ["npm 检查：失败", "npm 检查：通过"]);
         assert!(out
             .iter()
             .any(|event| matches!(event, Ev::Activity(text) if text == "检查/测试失败")));
@@ -4694,7 +4756,10 @@ else if (msg.method === "session.create") {
         let silent = "RUMI_LOOP {\"decision\":\"done\"}";
         assert_eq!(with_changes(&acc, silent.into(), true), silent);
         assert_eq!(with_changes(&acc, silent.into(), false), silent);
-        assert_eq!(with_changes(&acc, format!("new evidence\n{silent}"), true), format!("new evidence\n{silent}"));
+        assert_eq!(
+            with_changes(&acc, format!("new evidence\n{silent}"), true),
+            format!("new evidence\n{silent}")
+        );
         acc.changes.push("src/result.rs".into());
         assert_eq!(with_changes(&acc, silent.into(), true), silent);
     }

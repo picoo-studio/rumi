@@ -20,6 +20,43 @@ pub struct Rec {
     file: Mutex<BufWriter<File>>,
     headed: AtomicBool,
     n: AtomicUsize,
+    /// 大输出落盘目录 `log/out` 与本轮 id。
+    out_dir: std::path::PathBuf,
+    id: String,
+    spills: AtomicUsize,
+}
+
+/// 单条输出超过这么多字节就整段落盘，日志/上下文只留头尾。
+pub const SPILL_BYTES: usize = 256 * 1024;
+const SPILL_KEEP: usize = 2048;
+
+fn floor_char(s: &str, mut i: usize) -> usize {
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// 超阈值：完整写到 `out_dir/<id>-<n>.txt`，返回头尾摘要 + 路径提示（提示在中间，尾部原样保留）。
+/// 未超阈值或写盘失败：原样返回，不丢信息。
+pub fn spill(out_dir: &Path, id: &str, n: usize, text: &str) -> String {
+    if text.len() <= SPILL_BYTES || !safe_id(id) {
+        return text.to_string();
+    }
+    let path = out_dir.join(format!("{id}-{n}.txt"));
+    if std::fs::create_dir_all(out_dir)
+        .and_then(|_| std::fs::write(&path, text))
+        .is_err()
+    {
+        return text.to_string();
+    }
+    let head = &text[..floor_char(text, SPILL_KEEP)];
+    let tail = &text[floor_char(text, text.len() - SPILL_KEEP)..];
+    format!(
+        "{head}\n…（省略 {} 字节）完整输出已存 {}，用 grep/head/tail 取需要的部分…\n{tail}",
+        text.len() - head.len() - tail.len(),
+        path.display()
+    )
 }
 
 impl Drop for Rec {
@@ -42,7 +79,28 @@ impl Rec {
         let _ = w.flush();
     }
 
+    /// 大段文本落盘，返回摘要；小的原样。
+    pub fn spill_text(&self, text: &str) -> String {
+        if text.len() <= SPILL_BYTES {
+            return text.to_string();
+        }
+        let n = self.spills.fetch_add(1, Ordering::Relaxed) + 1;
+        spill(&self.out_dir, &self.id, n, text)
+    }
+
     pub fn event(&self, line: &str) {
+        let spilled;
+        let line = if line.len() > SPILL_BYTES {
+            let kind = serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            spilled = serde_json::json!({"type": kind, "rumi_spilled": self.spill_text(line)})
+                .to_string();
+            spilled.as_str()
+        } else {
+            line
+        };
         let mut w = self.file.lock().unwrap();
         if !self.headed.swap(true, Ordering::Relaxed) {
             let _ = w.write_all(b"\n--- events\n");
@@ -103,6 +161,9 @@ pub fn open_turn(dir: &Path, id: &str, asker: &str, text: &str) -> Option<Arc<Re
         file: Mutex::new(w),
         headed: AtomicBool::new(false),
         n: AtomicUsize::new(0),
+        out_dir: root.join("out"),
+        id: id.to_string(),
+        spills: AtomicUsize::new(0),
     }))
 }
 
@@ -230,12 +291,24 @@ pub(crate) fn append_job_context(
     kind: &str,
     scope: &str,
 ) {
-    append_job_submission(dir, ts, id, from, runner, phase, task, result, parent, iter, kind, scope, "");
+    append_job_submission(
+        dir, ts, id, from, runner, phase, task, result, parent, iter, kind, scope, "",
+    );
 }
 
 pub(crate) fn append_job_submission(
-    dir: &Path, ts: u64, id: &str, from: &str, runner: &str, phase: &str,
-    task: &str, result: &str, parent: &str, iter: u32, kind: &str, scope: &str,
+    dir: &Path,
+    ts: u64,
+    id: &str,
+    from: &str,
+    runner: &str,
+    phase: &str,
+    task: &str,
+    result: &str,
+    parent: &str,
+    iter: u32,
+    kind: &str,
+    scope: &str,
     submission_id: &str,
 ) {
     if !safe_id(id) || phase.is_empty() {
@@ -261,7 +334,12 @@ pub(crate) fn append_job_submission(
     escape_into(&mut line, &task);
     line.push('\t');
     escape_into(&mut line, &result);
-    if !parent.is_empty() || iter > 0 || !kind.is_empty() || !scope.is_empty() || !submission_id.is_empty() {
+    if !parent.is_empty()
+        || iter > 0
+        || !kind.is_empty()
+        || !scope.is_empty()
+        || !submission_id.is_empty()
+    {
         line.push('\t');
         escape_into(&mut line, parent);
         line.push('\t');
@@ -609,6 +687,29 @@ mod tests {
             ["steer", "answer"]
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn large_output_spills_to_file_and_small_stays() {
+        let dir = std::env::temp_dir().join(format!("rumi-spill-{}", crate::protocol::nid()));
+        let out = dir.join("log/out");
+        assert_eq!(spill(&out, "job-1", 1, "short"), "short");
+        let big = format!("HEAD{}中TAIL", "x".repeat(SPILL_BYTES));
+        let s = spill(&out, "job-1", 2, &big);
+        let path = out.join("job-1-2.txt");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), big);
+        assert!(s.len() < 8 * 1024, "{}", s.len());
+        assert!(s.starts_with("HEAD") && s.ends_with("中TAIL"));
+        assert!(s.contains(&path.display().to_string()) && s.contains("grep/head/tail"));
+        // Rec 写 log/t 时大事件也落盘。
+        let rec = open_turn(&dir, "job-2", "alice", "t").unwrap();
+        let line = serde_json::json!({"type": "tool.execution_complete", "data": big}).to_string();
+        rec.event(&line);
+        rec.event(r#"{"type":"small"}"#);
+        drop(rec);
+        let saved = std::fs::read_to_string(out.join("job-2-1.txt")).unwrap();
+        assert_eq!(saved, line);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
