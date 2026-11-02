@@ -187,7 +187,8 @@ pub(super) fn render_card(def: &CronDef, run: &CronRun, dry: bool) -> String {
     }
     if !card.steps.is_empty() {
         out.push_str("步骤：\n");
-        for s in &card.steps {
+        let only_dry = dry && card.steps.iter().any(|s| s.dry);
+        for s in card.steps.iter().filter(|s| !only_dry || s.dry) {
             out.push_str(&format!(
                 "{}. {} — {}；验收：{}",
                 s.n, s.title, s.target, s.check
@@ -785,6 +786,7 @@ mod tests {
             target: "log/task".into(),
             check: "10 条".into(),
             deps: vec![],
+            dry: false,
         });
         let run = CronRun {
             run_id: "r1".into(),
@@ -794,5 +796,20 @@ mod tests {
         assert!(text.starts_with("归档\n"));
         assert!(text.contains("试跑") && text.contains("1. 选清单 — log/task；验收：10 条"));
         assert!(!render_card(&def, &run, false).contains("试跑"));
+    }
+}
+
+#[cfg(test)]
+mod builtin_tests {
+    use super::*;
+
+    #[test]
+    fn builtin_dry_card_lists_only_steps_1_3_4() {
+        let def = crate::jobs::archive_clean::builtin("alice", 0);
+        let run = CronRun::default();
+        let dry = render_card(&def, &run, true);
+        assert!(dry.contains("1. 选清单") && dry.contains("3. 分析") && dry.contains("4. 去重"));
+        assert!(!dry.contains("2. 归档") && !dry.contains("5. 移除") && !dry.contains("7. 开 PR"));
+        assert!(render_card(&def, &run, false).contains("7. 开 PR"));
     }
 }

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use rumi_core::client::Client;
 
+use crate::jobs::archive_clean;
 use crate::jobs::cron::{self, CronDef};
 use crate::protocol::{ClientMsg, CronAction, ServerMsg};
 
@@ -66,6 +67,7 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
         [] | ["list"] => list(&log),
         ["show", id] => show(&log, id),
         ["builtin", name] => builtin(&opts, name).await,
+        ["clean", rest @ ..] => clean(&data, &opts, rest).await,
         [verb, id] => {
             let action = match *verb {
                 "run" => CronAction::Run,
@@ -190,8 +192,100 @@ pub(crate) async fn request(opts: &Opts, msg: ClientMsg) -> i32 {
     }
 }
 
-async fn builtin(_opts: &Opts, name: &str) -> i32 {
-    fail(format!("没有内置模板 {name}"))
+async fn builtin(opts: &Opts, name: &str) -> i32 {
+    if name != "daily-archive" {
+        return fail(format!("没有内置模板 {name}（现有：daily-archive）"));
+    }
+    let Some(from) = opts.from.clone().filter(|s| !s.trim().is_empty()) else {
+        return fail("缺少 --from（以谁的名义创建）");
+    };
+    let def = archive_clean::builtin(&from, crate::protocol::now_ms() as i64);
+    let def = match serde_json::to_string(&def) {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+    request(
+        opts,
+        ClientMsg::CronSave {
+            def,
+            from: Some(from),
+        },
+    )
+    .await
+}
+
+/// `rumi cron clean plan|archive|verify|remove`：内置归档模板各步骤的确定性实现。
+async fn clean(data: &Path, opts: &Opts, rest: &[&str]) -> i32 {
+    let today = || archive_clean::date_of(crate::protocol::now_ms() as i64, "Asia/Shanghai");
+    let root = |date: &str| data.join("log/archive").join(date);
+    match rest {
+        ["plan"] => {
+            let plan = archive_clean::plan(data, archive_clean::DEFAULT_LIMIT);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&plan).unwrap_or_default()
+            );
+            0
+        }
+        ["archive"] | ["archive", _] => {
+            let date = rest.get(1).map(|d| d.to_string()).unwrap_or_else(today);
+            let plan = archive_clean::plan(data, archive_clean::DEFAULT_LIMIT);
+            if plan.entries.is_empty() {
+                return fail("没有可归档的任务");
+            }
+            match archive_clean::archive(data, &date, &plan) {
+                Ok(dir) => {
+                    println!(
+                        "已归档 {} 条到 {}，sha256 校验通过",
+                        plan.entries.len(),
+                        dir.display()
+                    );
+                    if !plan.anomaly.is_empty() {
+                        println!("注意：{}", plan.anomaly);
+                    }
+                    0
+                }
+                Err(e) => fail(e),
+            }
+        }
+        ["verify", date] => match archive_clean::verify(data, &root(date)) {
+            Ok(index) => {
+                println!("{} 条，sha256 一致", index.len());
+                0
+            }
+            Err(e) => fail(e),
+        },
+        ["remove", date] => {
+            let dir = root(date);
+            let index = match archive_clean::verify(data, &dir) {
+                Ok(i) => i,
+                Err(e) => return fail(format!("校验没过，不移除：{e}")),
+            };
+            // 先经 hub 删除（cleared + 刷新 Tasks 页），hub 不在就什么都不动。
+            for entry in &index {
+                let from = opts.from.clone().unwrap_or_else(|| entry.from.clone());
+                let msg = ClientMsg::TaskControl {
+                    id: entry.id.clone(),
+                    action: crate::protocol::TaskAction::Delete,
+                    from: Some(from),
+                };
+                if request(opts, msg).await != 0 {
+                    return fail(format!("hub 删除 {} 失败，停止移除", entry.id));
+                }
+            }
+            match archive_clean::remove(data, &dir) {
+                Ok(n) => {
+                    println!("已移除 {n} 条（归档在 {}）", dir.display());
+                    0
+                }
+                Err(e) => fail(e),
+            }
+        }
+        _ => {
+            print_help();
+            2
+        }
+    }
 }
 
 fn fail(e: impl std::fmt::Display) -> i32 {
@@ -204,6 +298,9 @@ fn print_help() {
         "rumi cron [list]\n\
          rumi cron show <id>\n\
          rumi cron run|dry|pause|resume|delete|approve <id> [--from 名字] [--host H --port P --token T]\n\
+         \n\
+         rumi cron builtin daily-archive --from 名字   安装内置「每日归档清理+分析」（默认 03:00、首次待放行）\n\
+         rumi cron clean plan | archive [日期] | verify <日期> | remove <日期>\n\
          \n\
          run 立即运行一次；dry 试跑（只出清单与分析，不动数据）；approve 放行待确认的首次运行。"
     );

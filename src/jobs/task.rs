@@ -139,6 +139,8 @@ pub struct TaskRecord {
     pub pause_req: bool,
     /// 用户删除了：tasks 页 / 列表不再显示。
     pub deleted: bool,
+    /// 归档清理后指向归档目录；空 = 未归档。
+    pub archived: String,
     pub created_ms: u64,
     pub updated_ms: u64,
 }

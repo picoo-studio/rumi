@@ -79,6 +79,8 @@ pub struct CardStep {
     pub target: String,
     pub check: String,
     pub deps: Vec<u32>,
+    /// 试跑（dry-run）时也做的步骤。没有任何步骤标 dry 时试跑照常列全部步骤。
+    pub dry: bool,
 }
 
 /// 到点生成普通任务用的任务卡模板。

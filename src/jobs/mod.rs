@@ -5,6 +5,7 @@
 //! 查询把两边合并：同一 id 按时间叠在一起，同一时间以 `log/jobs` 为准。
 //! 没有索引的旧 hist 仍能列出。
 
+pub mod archive_clean;
 pub mod cron;
 pub mod cron_expr;
 mod persist;
