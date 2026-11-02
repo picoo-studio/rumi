@@ -308,7 +308,8 @@ async fn task_area_restores_interrupted_work_and_todos_without_replaying() {
         unreachable!()
     };
     assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].status, "error");
+    assert_eq!(tasks[0].status, "paused");
+    assert_eq!(tasks[0].result, crate::jobs::task::ORPHAN_NOTE);
     assert_eq!(tasks[0].todos, items);
     alice
         .send(&ClientMsg::TaskControl {

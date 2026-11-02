@@ -101,6 +101,10 @@ impl Inner {
                                     },
                                 );
                             } else {
+                                if let Some(job) = self.jobs.get(&job_id) {
+                                    let agent = super::util::shown_runner(job);
+                                    crate::jobs::task::on_plan(&self.data, &job_id, &agent, &items);
+                                }
                                 self.relay_plan(&job_id, items);
                             }
                         }

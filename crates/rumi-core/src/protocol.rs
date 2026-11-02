@@ -492,6 +492,16 @@ pub struct Task {
     pub updated_ms: u64,
     #[serde(default)]
     pub todos: Vec<Todo>,
+    /// simple / planned；旧 hub 不发时为空。
+    #[serde(default)]
+    pub kind: String,
+    /// chat / send / slash / agent / api。
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub cursor: u32,
+    #[serde(default)]
+    pub steps: Vec<TaskStep>,
 }
 
 /// History entries. Finished answers use Prog; live Note/Pulse are not persisted.

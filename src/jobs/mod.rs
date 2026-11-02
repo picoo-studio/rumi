@@ -172,6 +172,10 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
                 result: crate::agent::prompt::clip_ends(&row.result, 2000),
                 updated_ms: row.updated_ms,
                 todos: Vec::new(),
+                kind: String::new(),
+                source: String::new(),
+                cursor: 0,
+                steps: Vec::new(),
             },
         );
     }

@@ -84,36 +84,51 @@ impl Inner {
     }
 
     pub(super) fn archive(&self, job: &Job, phase: &str, result: &str) {
+        let ts = now_ms();
+        let kind = if job.managed {
+            "managed_task"
+        } else if !job.review_of.is_empty() {
+            "review"
+        } else if job.task {
+            "task"
+        } else {
+            ""
+        };
+        let scope = if job.scope == Scope::Room { "room" } else { "dm" };
+        let runner = shown_runner(job);
+        crate::jobs::task::on_job(
+            &self.data,
+            &crate::jobs::task::JobEvent {
+                id: &job.id,
+                parent: &job.parent,
+                from: &job.asker,
+                runner: &runner,
+                phase,
+                text: &job.text,
+                result,
+                kind,
+                scope,
+                submission_id: &job.submission_id,
+                ts,
+            },
+        );
         crate::jobs::persist_meta(
             &self.data,
             &job.id,
             &job.asker,
-            &shown_runner(job),
+            &runner,
             phase,
             &job.text,
             result,
-            now_ms(),
+            ts,
             &job.parent,
             job.iter,
-            if job.managed {
-                "managed_task"
-            } else if !job.review_of.is_empty() {
-                "review"
-            } else if job.task {
-                "task"
-            } else {
-                ""
-            },
-            if job.scope == Scope::Room {
-                "room"
-            } else {
-                "dm"
-            },
+            kind,
+            scope,
             &job.submission_id,
         );
-        if job.task || job.managed || !job.review_of.is_empty() {
-            self.publish_tasks();
-        }
+        // 普通对话进行中也列在 tasks 里，结束时要撤下，所以每次都推。
+        self.publish_tasks();
     }
 
     pub(super) fn send_tasks(&self, name: &str) {
@@ -125,14 +140,12 @@ impl Inner {
             },
         );
         if let Some(tx) = self.clients.get(name) {
-            let mut tasks = crate::jobs::task_list(&rows, &self.person_of(name));
+            let mut tasks = crate::jobs::task::view(&self.data, &rows, &self.person_of(name));
             for task in &mut tasks {
                 task.todos = crate::jobs::load_plan(&self.data, &task.job_id);
-                if matches!(task.status.as_str(), "queued" | "inflight")
-                    && !self.jobs.contains_key(&task.job_id)
-                {
-                    task.status = "error".into();
-                    task.result = "执行已失联；请先检查已有工作，再手动继续。".into();
+                let alive = self.jobs.contains_key(&task.job_id);
+                if crate::jobs::task::pause_orphan(task, alive) {
+                    crate::jobs::task::mark_paused(&self.data, &task.id);
                 }
             }
             let _ = deliver(tx, &ServerMsg::Tasks { tasks });
@@ -257,7 +270,7 @@ impl Inner {
                 limit: usize::MAX,
             },
         );
-        let tasks = crate::jobs::task_list(&rows, who);
+        let tasks = crate::jobs::task::view(&self.data, &rows, who);
         let task = tasks
             .iter()
             .find(|task| task.id == id)
@@ -292,7 +305,7 @@ impl Inner {
                 }
                 if !matches!(
                     task.status.as_str(),
-                    "blocked" | "error" | "done" | "inflight" | "queued"
+                    "blocked" | "error" | "done" | "inflight" | "queued" | "paused"
                 ) {
                     return Err("只能继续未验收的已停止任务".into());
                 }

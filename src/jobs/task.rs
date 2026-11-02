@@ -396,6 +396,92 @@ pub fn on_plan(data: &Path, job_id: &str, agent: &str, items: &[Todo]) -> Option
     Some(rec)
 }
 
+fn kind_str(k: TaskKind) -> &'static str {
+    match k {
+        TaskKind::Simple => "simple",
+        TaskKind::Planned => "planned",
+    }
+}
+
+/// tasks 页数据：旧链推导为底，叠上 `log/task` 记录的步骤等字段；
+/// 再补上 kind 为空、仍在排队或执行的普通派发，让进行中的任务可见。
+pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::protocol::Task> {
+    use crate::protocol::{Scope, Task};
+    use std::collections::{HashMap, HashSet};
+    let mut tasks = super::task_list(rows, person);
+    let recs: HashMap<String, TaskRecord> =
+        list(data).into_iter().map(|r| (r.id.clone(), r)).collect();
+    for task in &mut tasks {
+        if let Some(rec) = recs.get(&task.id) {
+            task.kind = kind_str(rec.kind).into();
+            task.source = rec.source.kind.as_str().into();
+            task.cursor = rec.cursor;
+            task.steps = rec.steps.clone();
+        }
+    }
+    let known: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
+    for row in rows {
+        if !row.kind.is_empty()
+            || !row.parent.is_empty()
+            || !matches!(row.phase.as_str(), "queued" | "inflight")
+            || known.contains(&row.id)
+        {
+            continue;
+        }
+        let (scope, peer) = match row.scope.as_str() {
+            "room" => (Scope::Room, None),
+            "dm" if row.from == person => (Scope::Dm, Some(row.runner.clone())),
+            "dm" if row.runner == person => (Scope::Dm, Some(row.from.clone())),
+            _ => continue,
+        };
+        tasks.push(Task {
+            id: row.id.clone(),
+            job_id: row.id.clone(),
+            scope,
+            peer,
+            from: row.from.clone(),
+            runner: row.runner.clone(),
+            title: crate::agent::prompt::clip_head(&row.task, 600),
+            status: row.phase.clone(),
+            result: crate::agent::prompt::clip_ends(&row.result, 2000),
+            updated_ms: row.updated_ms,
+            todos: Vec::new(),
+            kind: "simple".into(),
+            source: "chat".into(),
+            cursor: 0,
+            steps: Vec::new(),
+        });
+    }
+    tasks.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.id.cmp(&b.id)));
+    tasks
+}
+
+pub const ORPHAN_NOTE: &str = "hub 重启后已暂停，可续跑";
+
+/// hub 内存里已没有的排队/执行任务（hub 重启或失联）显示为 paused，可续跑，不再算失败。
+/// 返回是否改了。
+pub fn pause_orphan(task: &mut crate::protocol::Task, alive: bool) -> bool {
+    if alive || !matches!(task.status.as_str(), "queued" | "inflight") {
+        return false;
+    }
+    task.status = "paused".into();
+    task.result = ORPHAN_NOTE.into();
+    true
+}
+
+/// 把记录落成 paused（有记录才写）。
+pub fn mark_paused(data: &Path, id: &str) {
+    if let Some(mut rec) = load(data, id) {
+        if matches!(rec.status, TaskStatus::Queued | TaskStatus::Running) {
+            rec.status = TaskStatus::Paused;
+            rec.result = ORPHAN_NOTE.into();
+            if save(data, &rec).is_ok() {
+                append_log(data, id, "paused", None, "", ORPHAN_NOTE);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,5 +605,74 @@ mod tests {
         assert_eq!(TaskStatus::from_phase("error", "x"), Some(TaskStatus::Failed));
         assert_eq!(TaskStatus::from_phase("accepted", ""), Some(TaskStatus::Done));
         assert_eq!(TaskStatus::from_phase("cleared", ""), None);
+    }
+
+    fn row(id: &str, kind: &str, phase: &str, scope: &str) -> super::super::JobRecord {
+        super::super::JobRecord {
+            submission_id: String::new(),
+            id: id.into(),
+            from: "alice".into(),
+            runner: "max".into(),
+            phase: phase.into(),
+            snippet: String::new(),
+            task: format!("做 {id}"),
+            result: String::new(),
+            created_ms: 1,
+            updated_ms: 1,
+            parent: String::new(),
+            iter: 1,
+            kind: kind.into(),
+            scope: scope.into(),
+        }
+    }
+
+    #[test]
+    fn view_lists_empty_kind_inflight_and_overlays_steps() {
+        let data = tmp("view");
+        let rows = vec![
+            row("chat-run", "", "inflight", "room"),
+            row("chat-done", "", "done", "room"),
+            row("dm-other", "", "inflight", "dm"),
+            row("t-1", "task", "inflight", "room"),
+        ];
+        on_job(&data, &ev("t-1", "", "inflight", "task")).unwrap();
+        on_plan(
+            &data,
+            "t-1",
+            "max",
+            &[Todo {
+                id: "a".into(),
+                title: "a".into(),
+                status: TodoStatus::InProgress,
+            }],
+        )
+        .unwrap();
+        let tasks = view(&data, &rows, "bob");
+        let ids: Vec<_> = tasks.iter().map(|t| t.id.as_str()).collect();
+        assert!(ids.contains(&"chat-run"), "{ids:?}");
+        assert!(!ids.contains(&"chat-done"));
+        assert!(!ids.contains(&"dm-other"));
+        let t = tasks.iter().find(|t| t.id == "t-1").unwrap();
+        assert_eq!((t.kind.as_str(), t.cursor, t.steps.len()), ("planned", 1, 1));
+        let c = tasks.iter().find(|t| t.id == "chat-run").unwrap();
+        assert_eq!(c.source, "chat");
+    }
+
+    #[test]
+    fn orphan_running_becomes_paused_not_error() {
+        let data = tmp("orphan");
+        let rows = vec![row("t-1", "task", "inflight", "room")];
+        on_job(&data, &ev("t-1", "", "inflight", "task")).unwrap();
+        let mut tasks = view(&data, &rows, "alice");
+        assert!(!pause_orphan(&mut tasks[0], true));
+        assert_eq!(tasks[0].status, "inflight");
+        assert!(pause_orphan(&mut tasks[0], false));
+        assert_eq!(tasks[0].status, "paused");
+        assert_eq!(tasks[0].result, ORPHAN_NOTE);
+        mark_paused(&data, "t-1");
+        assert_eq!(load(&data, "t-1").unwrap().status, TaskStatus::Paused);
+        let mut done = tasks[0].clone();
+        done.status = "done".into();
+        assert!(!pause_orphan(&mut done, false));
     }
 }

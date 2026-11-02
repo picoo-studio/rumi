@@ -570,7 +570,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let manageable = task.from == ui.name;
     let action = if matches!(task.status.as_str(), "queued" | "inflight" | "tool-wait") {
         Some((TaskAction::Stop, "停止"))
-    } else if matches!(task.status.as_str(), "blocked" | "error" | "done") {
+    } else if matches!(task.status.as_str(), "blocked" | "error" | "done" | "paused") {
         Some((TaskAction::Resume, "继续"))
     } else {
         None
@@ -871,6 +871,10 @@ mod tests {
             result: String::new(),
             updated_ms: 1,
             todos: Vec::new(),
+            kind: String::new(),
+            source: String::new(),
+            cursor: 0,
+            steps: Vec::new(),
         }
     }
 
