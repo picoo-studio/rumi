@@ -719,6 +719,14 @@ impl Inner {
             }
         });
         let names = self.dispatch_agents();
+        for name in &names {
+            let _ = crate::agent::backends::duty(&self.data, name);
+        }
+        if let Some(name) = explicit.as_deref() {
+            if !crate::protocol::is_rumi(name) {
+                let _ = crate::agent::backends::duty(&self.data, name);
+            }
+        }
         crate::agent::backends::choose_runner(
             explicit,
             &names,

@@ -44,6 +44,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let code = crate::jobs_cli::entry(&raw[1..]);
         std::process::exit(code);
     }
+    if raw.first().map(String::as_str) == Some("agent") {
+        let code = agent_entry(&raw[1..]);
+        std::process::exit(code);
+    }
     let args = parse_args()?;
     if args.help {
         print_help();
@@ -165,6 +169,44 @@ fn parse_args() -> Result<Args, String> {
 
 fn next(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
     it.next().ok_or_else(|| format!("缺少 {flag}"))
+}
+
+fn agent_entry(args: &[String]) -> i32 {
+    let mut it = args.iter();
+    let action = it.next().map(String::as_str).unwrap_or("help");
+    let name = it.next().map(String::as_str);
+    match action {
+        "pull" => match crate::agent::backends::git_pull(&std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))) {
+            Ok(root) => {
+                println!("已从 git 拉取 agent 规则：{root}");
+                0
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                1
+            }
+        },
+        "publish" => match name {
+            Some(name) => match crate::agent::backends::git_publish(&std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")), name) {
+                Ok(text) => {
+                    println!("{text}");
+                    0
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    1
+                }
+            },
+            None => {
+                eprintln!("用法: rumi agent publish NAME");
+                1
+            }
+        },
+        _ => {
+            println!("用法: rumi agent pull | rumi agent publish NAME");
+            1
+        }
+    }
 }
 
 pub(crate) fn print_help() {
