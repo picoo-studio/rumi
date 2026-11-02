@@ -452,6 +452,32 @@ pub struct Todo {
     pub status: TodoStatus,
 }
 
+/// 任务步骤状态。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    #[default]
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Skipped,
+}
+
+/// 任务的一个步骤。字段全有默认值，旧数据可读。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskStep {
+    pub n: u32,
+    pub title: String,
+    pub status: StepStatus,
+    pub agent: String,
+    pub started_ms: u64,
+    pub ended_ms: u64,
+    pub summary: String,
+    pub job_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,

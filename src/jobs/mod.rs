@@ -7,6 +7,7 @@
 
 mod persist;
 mod plan;
+pub mod task;
 
 #[cfg(test)]
 pub use persist::persist;
