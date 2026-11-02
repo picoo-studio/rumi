@@ -5177,3 +5177,68 @@ async fn prog_flood_does_not_drop_peer() {
     assert!(saw, "durable msg dropped");
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn task_runner_disconnect_pauses_task_and_resume_continues() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice.send(&ClientMsg::Tasks).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { .. })).await;
+    alice
+        .send(&ClientMsg::Task {
+            text: "long job".into(),
+            runner: "worker".into(),
+            to: None,
+        })
+        .await;
+    let ServerMsg::Job { job_id: first, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    drop(worker);
+    // 线上仍推「断线取消」给旧客户端；落盘为 paused，不是 error。
+    until(
+        &mut alice,
+        |m| matches!(m, ServerMsg::Prog { job_id, phase: Phase::Error, text, .. } if job_id == &first && text == "断线取消"),
+    )
+    .await;
+    alice.send(&ClientMsg::Tasks).await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::Tasks { tasks } if tasks.iter().any(|t| t.job_id == first && t.status == "paused" && t.result == crate::jobs::task::DISCONNECT_NOTE))
+    })
+    .await;
+    let rec = crate::jobs::task::load(&data, &first).unwrap();
+    assert_eq!(rec.status, crate::jobs::task::TaskStatus::Paused);
+    let rows = crate::jobs::query(&data, &crate::jobs::JobQuery { id: Some(first.clone()), limit: 1 });
+    assert!(rows.iter().all(|r| r.phase != "error" && r.result != "断线取消"), "{rows:?}");
+    // 执行者回来后可续跑，新 job 挂在原链上，不另起一条任务。
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    // 等执行者挂载完成（Ok 之后 hub 才登记 agent）。
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    alice
+        .send(&ClientMsg::TaskControl {
+            id: first.clone(),
+            action: crate::protocol::TaskAction::Resume,
+            from: None,
+        })
+        .await;
+    let ServerMsg::Job { job_id: second, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_ne!(second, first);
+    alice.send(&ClientMsg::Tasks).await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::Tasks { tasks } if tasks.len() == 1 && tasks[0].id == first && tasks[0].job_id == second)
+    })
+    .await;
+}

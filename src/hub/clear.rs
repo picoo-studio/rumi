@@ -256,7 +256,7 @@ impl Inner {
             let Some(job) = self.jobs.remove(&id) else {
                 continue;
             };
-            self.emit_terminal(&job, Phase::Error, "断线取消".into());
+            self.end_disconnected(&job);
         }
     }
 
@@ -274,7 +274,7 @@ impl Inner {
             let Some(job) = self.jobs.remove(&id) else {
                 continue;
             };
-            self.emit_terminal(&job, Phase::Error, "断线取消".into());
+            self.end_disconnected(&job);
         }
     }
 

@@ -1,5 +1,6 @@
 //! Hub jobs responsibility.
 
+const DISCONNECTED: &str = "断线取消";
 use super::*;
 
 impl Inner {
@@ -932,6 +933,32 @@ impl Inner {
                 ts: now_ms(),
             },
             watch.as_deref(),
+        );
+    }
+
+    /// 客户端/执行者断线。任务类 job 落成 paused（可续跑，不记 error）；
+    /// 普通派发仍记「断线取消」，由客户端重连后重发，避免出现第二条链。
+    /// 线上仍推 Error「断线取消」给在线客户端，旧客户端据此停止跟踪。
+    pub(super) fn end_disconnected(&mut self, job: &Job) {
+        if !(job.task || job.managed || !job.review_of.is_empty()) {
+            self.emit_terminal(job, Phase::Error, DISCONNECTED.into());
+            return;
+        }
+        // Prog 也会进 hist；ts 取在落盘之前，合并时同 id 以更晚/同时的 log/jobs 为准。
+        let ts = now_ms();
+        self.archive(job, "paused", crate::jobs::task::DISCONNECT_NOTE);
+        self.publish(
+            &ServerMsg::Prog {
+                job_id: job.id.clone(),
+                scope: job.scope,
+                asker: job.asker.clone(),
+                runner: shown_runner(job),
+                to: job.to.clone(),
+                phase: Phase::Error,
+                text: DISCONNECTED.into(),
+                ts,
+            },
+            job.watch.as_deref(),
         );
     }
 

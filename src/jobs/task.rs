@@ -55,6 +55,7 @@ impl TaskStatus {
             "done" | "accepted" => Self::Done,
             "error" if result == crate::protocol::STOPPED => Self::Cancelled,
             "error" if result == "断线取消" => Self::Paused,
+            "paused" => Self::Paused,
             "error" => Self::Failed,
             _ => return None,
         })
@@ -577,6 +578,8 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
 }
 
 pub const ORPHAN_NOTE: &str = "hub 重启后已暂停，可续跑";
+/// 客户端/执行者断线时任务落 paused 的说明。
+pub const DISCONNECT_NOTE: &str = "客户端断线，已暂停，可续跑";
 
 /// hub 内存里已没有的排队/执行任务（hub 重启或失联）显示为 paused，可续跑，不再算失败。
 /// 返回是否改了。

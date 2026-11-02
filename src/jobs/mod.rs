@@ -209,7 +209,9 @@ pub(crate) fn room_tasks(
         )
         .take(rows.len())
         .take_while(|row| {
-            row.phase != "cleared" && !matches!(row.result.as_str(), "已停止" | "断线取消")
+            row.phase != "cleared"
+                && row.phase != "paused"
+                && !matches!(row.result.as_str(), "已停止" | "断线取消")
         })
         .find(|row| {
             !row.result.is_empty() && matches!(row.phase.as_str(), "blocked" | "error" | "done")
