@@ -1,6 +1,6 @@
 use crossterm::event::MouseEventKind;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Tabs};
 use ratatui::Frame;
@@ -84,7 +84,11 @@ impl State {
         {
             self.selected = None;
         }
-        if self.delete_confirm.as_ref().is_some_and(|id| !self.records.iter().any(|task| &task.id == id)) {
+        if self
+            .delete_confirm
+            .as_ref()
+            .is_some_and(|id| !self.records.iter().any(|task| &task.id == id))
+        {
             self.delete_confirm = None;
         }
     }
@@ -155,6 +159,33 @@ fn label(status: &str) -> &str {
     }
 }
 
+/// 终态：已结束、不会再自己动的任务。blocked 仍等人，不算。
+fn finished(status: &str) -> bool {
+    matches!(
+        status,
+        "done" | "accepted" | "error" | "cancelled" | "canceled" | "stopped" | "cleared"
+    )
+}
+
+/// 列表行：选中=正文色加粗；未选未完成=mist；未选已完成=dim（同提示文字）。
+fn row_style(palette: &crate::client::theme::Palette, selected: bool, status: &str) -> Style {
+    if selected {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else if finished(status) {
+        Style::default().fg(palette.dim)
+    } else {
+        Style::default().fg(palette.mist)
+    }
+}
+
+/// 详情里的一行，按层次着色。
+enum DetailLine {
+    Head(String),
+    Body(String),
+    Meta(String),
+    Blank,
+}
+
 pub(super) fn set_page(ui: &mut UiState, page: Page) {
     ui.tasks.page = page;
     ui.tasks.delete_confirm = None;
@@ -182,7 +213,11 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
     ui.tasks.hits.clear();
     let areas = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
         .split(area);
     let header = Rect {
         height: areas[0].height.min(1),
@@ -213,11 +248,7 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
             .divider(" ")
             .select(usize::from(ui.tasks.page == Page::Tasks))
             .style(Style::default().fg(ui.palette.dim))
-            .highlight_style(
-                Style::default()
-                    .fg(ui.palette.ink)
-                    .bg(ui.palette.accent),
-            ),
+            .highlight_style(Style::default().fg(ui.palette.ink).bg(ui.palette.accent)),
         header,
     );
     ui.tasks.page_area = areas[2];
@@ -301,7 +332,10 @@ fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         width: area
             .right()
             .saturating_sub(label_area.right() + padding)
-            .min(area.width.saturating_sub(label_area.width + padding + padding)),
+            .min(
+                area.width
+                    .saturating_sub(label_area.width + padding + padding),
+            ),
         ..area
     };
     frame.render_widget(
@@ -333,11 +367,7 @@ fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
             .divider(" ")
             .select(selected - start)
             .style(Style::default().fg(ui.palette.dim))
-            .highlight_style(
-                Style::default()
-                    .fg(ui.palette.ink)
-                    .bg(ui.palette.accent),
-            ),
+            .highlight_style(Style::default().fg(ui.palette.ink).bg(ui.palette.accent)),
         tabs_area,
     );
     let mut x = tabs_area.x;
@@ -347,7 +377,11 @@ fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         }
         let width = (Line::from(*title).width() + 2).min((tabs_area.right() - x) as usize) as u16;
         ui.tasks.hits.push((
-            Rect { x, width, ..tabs_area },
+            Rect {
+                x,
+                width,
+                ..tabs_area
+            },
             Action::Filter(
                 index
                     .checked_sub(1)
@@ -453,17 +487,17 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
         lines.push(Line::from(Span::styled(
             text,
-            if selected {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            },
+            row_style(&ui.palette, selected, &task.status),
         )));
     }
     frame.render_widget(Paragraph::new(lines), list_area);
-    paint::scrollbar(frame, list_area, records.len(), ui.tasks.offset, &ui.palette);
+    paint::scrollbar(
+        frame,
+        list_area,
+        records.len(),
+        ui.tasks.offset,
+        &ui.palette,
+    );
     let Some(task) = records
         .iter()
         .find(|task| Some(&task.id) == ui.tasks.selected.as_ref())
@@ -472,11 +506,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         frame.render_widget(Paragraph::new("暂无任务"), columns[2]);
         return;
     };
-    let created = crate::jobs::format_ts(task.updated_ms);
     let updated = crate::jobs::format_ts(task.updated_ms);
     let mut detail = vec![
-        format!("内容: {}", task.title),
-        String::new(),
+        DetailLine::Blank,
+        DetailLine::Head("内容".into()),
+        DetailLine::Body(task.title.clone()),
     ];
     let mut progress = Vec::new();
     if let Some(bubble) = ui
@@ -485,7 +519,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .find(|bubble| bubble.job_id.as_deref() == Some(&task.job_id))
     {
         if !bubble.status.is_empty() {
-            progress.push(format!("进展: {}", bubble.status));
+            progress.push(DetailLine::Body(bubble.status.clone()));
         }
     }
     let plans = ui
@@ -494,36 +528,33 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .iter()
         .find(|plan| plan.job_id == task.job_id);
     if let Some(plan) = plans {
-        if !plan.items.is_empty() {
-            progress.push("进展: 本轮 todos".into());
-            for item in &plan.items {
-                progress.push(format!(
-                    "{} {}",
-                    match item.status {
-                        TodoStatus::Pending => "□",
-                        TodoStatus::InProgress => "▸",
-                        TodoStatus::Completed => "✓",
-                    },
-                    item.title
-                ));
-            }
+        for item in &plan.items {
+            progress.push(DetailLine::Body(format!(
+                "{} {}",
+                match item.status {
+                    TodoStatus::Pending => "□",
+                    TodoStatus::InProgress => "▸",
+                    TodoStatus::Completed => "✓",
+                },
+                item.title
+            )));
         }
     }
-    if !task.result.is_empty() {
-        progress.push("最近结果:".into());
-        progress.push(task.result.clone());
-    }
     if !progress.is_empty() {
-        detail.push(String::new());
+        detail.push(DetailLine::Blank);
+        detail.push(DetailLine::Head("进展".into()));
         detail.extend(progress);
     }
-    detail.push(String::new());
-    detail.push("基础信息:".to_string());
-    detail.push(format!("agent: @{}", task.runner));
-    detail.push(format!("发起人: {}", task.from));
-    detail.push(format!("状态: {}", task.status));
-    detail.push(format!("创建时间: {created}"));
-    detail.push(format!("更新时间: {updated}"));
+    if !task.result.is_empty() {
+        detail.push(DetailLine::Blank);
+        detail.push(DetailLine::Head("最近结果".into()));
+        detail.push(DetailLine::Body(task.result.clone()));
+    }
+    detail.push(DetailLine::Blank);
+    detail.push(DetailLine::Meta(format!(
+        "{} · 发起 {} · 更新 {updated} · {}",
+        task.status, task.from, task.id
+    )));
     let parts = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -583,30 +614,25 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(controls)), parts[1]);
+    let width = detail_area.width.max(1) as usize;
     let lines: Vec<Line> = detail
         .iter()
-        .flat_map(|text| {
-            if text.starts_with("agent: @") {
-                vec![Line::from(vec![
-                    Span::raw("agent: "),
-                    Span::styled(
-                        text.strip_prefix("agent: ").unwrap_or(text).to_string(),
-                        Style::default()
-                            .fg(ui.palette.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ])]
-            } else {
-                text.lines()
-                    .flat_map(|text| {
-                        paint::wrap_spans(
-                            vec![Span::raw(text.to_string())],
-                            detail_area.width.max(1) as usize,
-                        )
-                    })
-                    .map(Line::from)
-                    .collect::<Vec<_>>()
-            }
+        .flat_map(|line| {
+            let (text, style) = match line {
+                DetailLine::Blank => return vec![Line::default()],
+                DetailLine::Head(t) => (
+                    t,
+                    Style::default()
+                        .fg(ui.palette.mist)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                DetailLine::Body(t) => (t, Style::default()),
+                DetailLine::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
+            };
+            text.lines()
+                .flat_map(|t| paint::wrap_spans(vec![Span::styled(t.to_string(), style)], width))
+                .map(Line::from)
+                .collect::<Vec<_>>()
         })
         .collect();
     ui.tasks.detail = columns[2];
@@ -937,7 +963,9 @@ mod tests {
                     .tasks
                     .hits
                     .iter()
-                    .find(|(_, action)| matches!(action, Action::Compose(value, _) if *value == chat))
+                    .find(
+                        |(_, action)| matches!(action, Action::Compose(value, _) if *value == chat),
+                    )
                     .unwrap()
                     .clone();
                 assert!(click(&mut ui, None, button.x, button.y));
@@ -953,7 +981,11 @@ mod tests {
     #[test]
     fn task_tabs_keyboard_moves_selection_with_up_down() {
         let mut ui = super::super::tests::sample();
-        ui.tasks.sync(vec![task("first", "queued"), task("second", "queued"), task("third", "queued")]);
+        ui.tasks.sync(vec![
+            task("first", "queued"),
+            task("second", "queued"),
+            task("third", "queued"),
+        ]);
         set_page(&mut ui, Page::Tasks);
         let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
         terminal
@@ -974,7 +1006,11 @@ mod tests {
     #[test]
     fn task_tabs_keyboard_selection_wraps_around_list_edges() {
         let mut ui = super::super::tests::sample();
-        ui.tasks.sync(vec![task("first", "queued"), task("second", "queued"), task("third", "queued")]);
+        ui.tasks.sync(vec![
+            task("first", "queued"),
+            task("second", "queued"),
+            task("third", "queued"),
+        ]);
         set_page(&mut ui, Page::Tasks);
         let mut hist = super::super::input::InputHist::default();
 
@@ -1000,7 +1036,8 @@ mod tests {
     #[test]
     fn task_delete_requires_second_d_key_after_confirmation_hint() {
         let mut ui = super::super::tests::sample();
-        ui.tasks.sync(vec![task("first", "queued"), task("second", "queued")]);
+        ui.tasks
+            .sync(vec![task("first", "queued"), task("second", "queued")]);
         set_page(&mut ui, Page::Tasks);
         ui.tasks.selected = Some("first".into());
         let mut hist = super::super::input::InputHist::default();
@@ -1017,7 +1054,14 @@ mod tests {
         );
         assert_eq!(ui.tasks.delete_confirm, None);
         assert_eq!(ui.tasks.selected.as_deref(), Some("second"));
-        assert_eq!(ui.tasks.records.iter().map(|task| task.id.as_str()).collect::<Vec<_>>(), vec!["second"]);
+        assert_eq!(
+            ui.tasks
+                .records
+                .iter()
+                .map(|task| task.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["second"]
+        );
         assert_eq!(ui.toast, "已删除任务");
     }
 
@@ -1033,8 +1077,14 @@ mod tests {
             .unwrap();
         assert!(text(&terminal).contains("dd 删除"));
         let (x, y) = super::super::tests::cell_at(&terminal, "dd").unwrap();
-        assert_eq!(super::super::tests::fg_at(&terminal, x, y).unwrap(), ui.palette.accent);
-        assert_eq!(super::super::tests::fg_at(&terminal, x + 1, y).unwrap(), ui.palette.accent);
+        assert_eq!(
+            super::super::tests::fg_at(&terminal, x, y).unwrap(),
+            ui.palette.accent
+        );
+        assert_eq!(
+            super::super::tests::fg_at(&terminal, x + 1, y).unwrap(),
+            ui.palette.accent
+        );
         let mut hist = super::super::input::InputHist::default();
         let _ = super::super::handle_key(
             &mut ui,
@@ -1047,8 +1097,14 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let (x, y) = super::super::tests::cell_at(&terminal, "dd").unwrap();
-        assert_eq!(super::super::tests::fg_at(&terminal, x, y).unwrap(), ui.palette.dim);
-        assert_eq!(super::super::tests::fg_at(&terminal, x + 1, y).unwrap(), ui.palette.accent);
+        assert_eq!(
+            super::super::tests::fg_at(&terminal, x, y).unwrap(),
+            ui.palette.dim
+        );
+        assert_eq!(
+            super::super::tests::fg_at(&terminal, x + 1, y).unwrap(),
+            ui.palette.accent
+        );
     }
 
     #[test]
@@ -1099,11 +1155,7 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        for row in [
-            "[ ] goal-queued",
-            "[x] goal-accepted",
-            "[ ] goal-stopped",
-        ] {
+        for row in ["[ ] goal-queued", "[x] goal-accepted", "[ ] goal-stopped"] {
             assert!(rendered.contains(row), "{rendered}");
         }
         assert!(rendered.contains("Executor:"));
@@ -1123,7 +1175,7 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         assert!(rendered.contains("[x] goal-accepted"));
-        assert!(rendered.contains("Executor: helper"));
+        assert!(rendered.contains("agent: @helper"), "{rendered}");
         assert!(!rendered.contains("goal-queued"));
         assert!(!rendered.contains("goal-stopped"));
         assert_eq!(ui.tasks.selected.as_deref(), Some("accepted"));
@@ -1349,6 +1401,42 @@ mod tests {
         assert!(
             matches!(rx.try_recv().unwrap(), ClientMsg::Talk { runner, text, to: None } if runner == "worker" && text == "discuss")
         );
+    }
+
+    #[test]
+    fn row_styles_follow_selection_and_completion() {
+        let p = crate::client::theme::Palette::vivid();
+        let sel = row_style(&p, true, "done");
+        assert_eq!(sel.fg, None);
+        assert!(sel.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(row_style(&p, false, "inflight").fg, Some(p.mist));
+        assert_eq!(row_style(&p, false, "blocked").fg, Some(p.mist));
+        assert_eq!(row_style(&p, false, "done").fg, Some(p.dim));
+        assert_eq!(row_style(&p, false, "accepted").fg, Some(p.dim));
+        assert_ne!(p.mist, p.dim);
+    }
+
+    #[test]
+    fn detail_has_layers_without_basic_info_or_duplicate_agent() {
+        let mut ui = super::super::tests::sample();
+        let mut t = task("t1", "done");
+        t.runner = "helper".into();
+        t.result = "已完成".into();
+        ui.tasks.sync(vec![t]);
+        set_page(&mut ui, Page::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = text(&terminal);
+        assert!(!rendered.contains("基础信息"), "{rendered}");
+        assert_eq!(rendered.matches("@helper").count(), 1, "{rendered}");
+        let rows: Vec<&str> = rendered.lines().map(str::trim_end).collect();
+        let col = |row: &str| row.split_once("  ").map(|x| x.1.trim()).unwrap_or("").to_string();
+        let at = |needle: &str| rows.iter().position(|r| r.ends_with(needle)).unwrap();
+        let result = at("最近结果");
+        assert!(col(rows[result - 1]).is_empty() || rows[result - 1].trim().is_empty(), "{rendered}");
+        assert!(rendered.contains("done · 发起"), "{rendered}");
     }
 }
 
