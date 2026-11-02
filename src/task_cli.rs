@@ -1,0 +1,229 @@
+//! `rumi task`：列出 / 查看任务记录，停止 / 暂停 / 启动 / 续跑。
+//!
+//! list / show 只读数据目录；控制动作走 hub（静默连接 + `TaskControl{from}`），不改进程。
+
+use std::path::Path;
+use std::time::Duration;
+
+use rumi_core::client::Client;
+
+use crate::jobs::task::{self, StepStatus};
+use crate::protocol::{ClientMsg, ServerMsg, TaskAction};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+struct Opts {
+    host: String,
+    port: u16,
+    token: String,
+    data: Option<String>,
+    from: Option<String>,
+    limit: usize,
+}
+
+pub(crate) async fn entry(args: &[String]) -> i32 {
+    let mut opts = Opts {
+        host: "127.0.0.1".into(),
+        port: 8787,
+        token: String::new(),
+        data: None,
+        from: None,
+        limit: 20,
+    };
+    let mut words = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |flag: &str| it.next().cloned().ok_or(format!("缺少 {flag}"));
+        let r: Result<(), String> = match a.as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return 0;
+            }
+            "--host" => val("--host").map(|v| opts.host = v),
+            "--port" => val("--port").and_then(|v| {
+                opts.port = v.parse().map_err(|_| "端口不对".to_string())?;
+                Ok(())
+            }),
+            "--token" => val("--token").map(|v| opts.token = v),
+            "--data" => val("--data").map(|v| opts.data = Some(v)),
+            "--from" => val("--from").map(|v| opts.from = Some(v)),
+            "--limit" => val("--limit").and_then(|v| {
+                opts.limit = v.parse().map_err(|_| "条数不对".to_string())?;
+                Ok(())
+            }),
+            other if other.starts_with('-') => Err(format!("未知参数 {other}")),
+            other => {
+                words.push(other.to_string());
+                Ok(())
+            }
+        };
+        if let Err(e) = r {
+            return fail(e);
+        }
+    }
+    let data = crate::cli::data_dir(opts.data.as_deref());
+    match words
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] | ["list"] => list(&data, opts.limit),
+        ["show", id] => show(&data, id),
+        [verb, id] => {
+            let action = match *verb {
+                "stop" => TaskAction::Stop,
+                "pause" => TaskAction::Pause,
+                "start" => TaskAction::Start,
+                "resume" => TaskAction::Resume,
+                other => return fail(format!("未知动作 {other}")),
+            };
+            control(&data, &opts, id, action).await
+        }
+        _ => {
+            print_help();
+            2
+        }
+    }
+}
+
+fn list(data: &Path, limit: usize) -> i32 {
+    let recs = task::list(data);
+    if recs.is_empty() {
+        println!("没有任务记录");
+        return 0;
+    }
+    for rec in recs.into_iter().take(limit.max(1)) {
+        let progress = if rec.steps.is_empty() {
+            String::new()
+        } else {
+            let done = rec
+                .steps
+                .iter()
+                .filter(|s| s.status == StepStatus::Done)
+                .count();
+            format!(" {done}/{}", rec.steps.len())
+        };
+        println!(
+            "{}  {:<9} {}{}  {}",
+            rec.id,
+            rec.status.as_str(),
+            rec.runner,
+            progress,
+            rec.title
+        );
+    }
+    0
+}
+
+pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
+    let mut out = format!(
+        "任务 {}  [{}]\n目标：{}\n",
+        rec.id,
+        rec.status.as_str(),
+        rec.goal.trim()
+    );
+    if !rec.no_go.is_empty() {
+        out.push_str(&format!("范围与禁区：{}\n", rec.no_go.join("；")));
+    }
+    if !rec.steps.is_empty() {
+        let done = rec
+            .steps
+            .iter()
+            .filter(|s| s.status == StepStatus::Done)
+            .count();
+        out.push_str(&format!("步骤 {done}/{}\n", rec.steps.len()));
+        for s in &rec.steps {
+            out.push_str(&format!(
+                "  {} {}. {}  {}\n",
+                crate::jobs::control::mark(s.status),
+                s.n,
+                s.title,
+                s.agent
+            ));
+        }
+    }
+    if !rec.acceptance.is_empty() {
+        out.push_str(&format!("验收：{}\n", rec.acceptance.join("；")));
+    }
+    if !rec.result.is_empty() {
+        out.push_str(&format!("结果：{}\n", rec.result.trim()));
+    }
+    out.push_str(&format!(
+        "来源 {} · {} · jobs {}（rumi jobs show <id>）\n",
+        rec.source.kind.as_str(),
+        rec.source.from,
+        rec.jobs.join(" ")
+    ));
+    out
+}
+
+fn show(data: &Path, id: &str) -> i32 {
+    let Some(rec) = task::load(data, id) else {
+        return fail(format!("没有任务 {id}（旧任务用 rumi jobs show）"));
+    };
+    print!("{}", render_record(&rec));
+    for line in task::read_log(data, id).iter().rev().take(10).rev() {
+        println!(
+            "  · {} {}",
+            line["event"].as_str().unwrap_or(""),
+            line["note"].as_str().unwrap_or("")
+        );
+    }
+    0
+}
+
+async fn control(data: &Path, opts: &Opts, id: &str, action: TaskAction) -> i32 {
+    let from = opts
+        .from
+        .clone()
+        .or_else(|| task::load(data, id).map(|r| r.source.from))
+        .filter(|s| !s.trim().is_empty());
+    let Some(from) = from else {
+        return fail("缺少 --from（找不到任务发起人）");
+    };
+    // 不拉起或替换 hub：没开就直接报错。
+    let mut client = match Client::connect_silent(&opts.host, opts.port, &opts.token).await {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    match tokio::time::timeout(WAIT, client.recv()).await {
+        Ok(Some(Ok(ServerMsg::Ok { .. }))) => {}
+        Ok(Some(Ok(ServerMsg::Err { message }))) => return fail(format!("进不去: {message}")),
+        _ => return fail("登录没有回应"),
+    }
+    let msg = ClientMsg::TaskControl {
+        id: id.to_string(),
+        action,
+        from: Some(from),
+    };
+    if let Err(e) = client.send(msg).await {
+        return fail(e);
+    }
+    loop {
+        match tokio::time::timeout(WAIT, client.recv()).await {
+            Ok(Some(Ok(ServerMsg::Sys { text, .. }))) => {
+                println!("{text}");
+                return 0;
+            }
+            Ok(Some(Ok(ServerMsg::Err { message }))) => return fail(message),
+            Ok(Some(Ok(_))) => continue,
+            _ => return fail("hub 没有回应"),
+        }
+    }
+}
+
+fn fail(e: impl std::fmt::Display) -> i32 {
+    eprintln!("rumi task: {e}");
+    1
+}
+
+fn print_help() {
+    println!(
+        "rumi task [list] [--limit N]\n\
+         rumi task show <id>\n\
+         rumi task stop|pause|start|resume <id> [--from 名字] [--host H --port P --token T]\n\
+         \n\
+         pause 可续跑；stop 后不能续跑；resume 从上次未完成的步骤接着做。"
+    );
+}

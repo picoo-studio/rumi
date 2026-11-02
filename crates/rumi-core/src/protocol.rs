@@ -147,6 +147,9 @@ pub enum ClientMsg {
     TaskControl {
         id: String,
         action: TaskAction,
+        /// 只给静默连接（`rumi task`）用：以谁的身份操作。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     Plan {
         job_id: String,
@@ -434,6 +437,10 @@ pub enum ServerMsg {
 pub enum TaskAction {
     Stop,
     Resume,
+    /// 取消当前 job，任务可续跑。
+    Pause,
+    /// 启动待开始或已暂停的任务。
+    Start,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,6 +509,12 @@ pub struct Task {
     pub cursor: u32,
     #[serde(default)]
     pub steps: Vec<TaskStep>,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub no_go: Vec<String>,
+    #[serde(default)]
+    pub acceptance: Vec<String>,
 }
 
 /// History entries. Finished answers use Prog; live Note/Pulse are not persisted.

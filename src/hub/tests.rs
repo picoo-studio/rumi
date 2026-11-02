@@ -233,6 +233,7 @@ async fn task_area_queues_work_but_not_chat_and_stops_only_one_task() {
     bob.send(&ClientMsg::TaskControl {
         id: first.clone(),
         action: crate::protocol::TaskAction::Stop,
+        from: None,
     })
     .await;
     until(
@@ -244,6 +245,7 @@ async fn task_area_queues_work_but_not_chat_and_stops_only_one_task() {
         .send(&ClientMsg::TaskControl {
             id: first.clone(),
             action: crate::protocol::TaskAction::Stop,
+            from: None,
         })
         .await;
     until(
@@ -315,6 +317,7 @@ async fn task_area_restores_interrupted_work_and_todos_without_replaying() {
         .send(&ClientMsg::TaskControl {
             id: "seed".into(),
             action: crate::protocol::TaskAction::Resume,
+            from: None,
         })
         .await;
     let ServerMsg::Job {

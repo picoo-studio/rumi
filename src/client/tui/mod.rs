@@ -42,6 +42,7 @@ mod frame;
 mod paint;
 mod status;
 mod suggest;
+mod task_view;
 mod tasks;
 mod transcript;
 mod workflow_ui;

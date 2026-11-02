@@ -278,12 +278,20 @@ impl Inner {
         if task.from != who {
             return Err("只能管理自己发起的任务".into());
         }
+        let alive = self
+            .jobs
+            .values()
+            .any(|job| job.id == task.job_id || job.parent == task.job_id);
+        crate::jobs::control::check(action, &task.status, alive)?;
+        let rec = crate::jobs::task::load(&self.data, &task.id);
         match action {
-            TaskAction::Stop => {
-                let job = self
-                    .jobs
-                    .get_mut(&task.job_id)
-                    .ok_or("任务已停止或已结束")?;
+            TaskAction::Stop | TaskAction::Pause => {
+                crate::jobs::control::record(&self.data, &task.id, action, who, &task.job_id);
+                let Some(job) = self.jobs.get_mut(&task.job_id) else {
+                    // 没有活着的 job（失联或待开始）：只改记录。
+                    self.publish_tasks();
+                    return Ok(());
+                };
                 if job.life == Life::Inflight {
                     job.isolated_stop = true;
                     let host = job_host(job).to_string();
@@ -295,20 +303,7 @@ impl Inner {
                     self.promote(&job.runner);
                 }
             }
-            TaskAction::Resume => {
-                if self
-                    .jobs
-                    .values()
-                    .any(|job| job.id == task.job_id || job.parent == task.job_id)
-                {
-                    return Err("任务已经在执行或排队".into());
-                }
-                if !matches!(
-                    task.status.as_str(),
-                    "blocked" | "error" | "done" | "inflight" | "queued" | "paused"
-                ) {
-                    return Err("只能继续未验收的已停止任务".into());
-                }
+            TaskAction::Resume | TaskAction::Start => {
                 let origin = crate::jobs::root(&rows, &task.job_id).ok_or("任务链不完整")?;
                 let mut flags = AskFlags::task(None);
                 flags.task = true;
@@ -320,23 +315,19 @@ impl Inner {
                     .map_or(1, |row| row.iter.saturating_add(1));
                 flags.goal = Some(origin.task.clone());
                 flags.edit = crate::protocol::is_rumi(&task.runner) && self.editors.contains(who);
-                let text = format!(
-                    "继续这项任务，先检查已完成的工作，不要盲目重复操作。\n目标：{}\n上次结果：{}",
-                    origin.task, task.result
+                let text = crate::jobs::control::resume_prompt(
+                    &task.id,
+                    &origin.task,
+                    &task.result,
+                    rec.as_ref(),
                 );
-                if self
-                    .assign(
-                        &task.runner,
-                        task.scope,
-                        who,
-                        task.peer.clone(),
-                        text,
-                        flags,
-                    )
-                    .is_none()
-                {
+                let (runner, scope, peer, job_id) =
+                    (task.runner.clone(), task.scope, task.peer.clone(), task.job_id.clone());
+                let id = task.id.clone();
+                if self.assign(&runner, scope, who, peer, text, flags).is_none() {
                     return Err("执行者不在线，任务未恢复".into());
                 }
+                crate::jobs::control::record(&self.data, &id, action, who, &job_id);
             }
         }
         Ok(())

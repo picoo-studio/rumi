@@ -120,6 +120,8 @@ pub struct TaskRecord {
     pub cursor: u32,
     pub jobs: Vec<String>,
     pub workflow_id: Option<String>,
+    /// 用户按了暂停：当前 job 的「已停止」终态记成 paused 而不是 cancelled。
+    pub pause_req: bool,
     pub created_ms: u64,
     pub updated_ms: u64,
 }
@@ -303,7 +305,13 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         link(data, ev.id, &id);
     }
     if let Some(status) = TaskStatus::from_phase(ev.phase, ev.result) {
-        rec.status = status;
+        rec.status = match status {
+            TaskStatus::Cancelled if rec.pause_req => TaskStatus::Paused,
+            other => other,
+        };
+        if !matches!(status, TaskStatus::Queued) {
+            rec.pause_req = false;
+        }
     }
     rec.runner = ev.runner.to_string();
     if !ev.result.is_empty() {
@@ -417,6 +425,12 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             task.source = rec.source.kind.as_str().into();
             task.cursor = rec.cursor;
             task.steps = rec.steps.clone();
+            task.goal = rec.goal.clone();
+            task.no_go = rec.no_go.clone();
+            task.acceptance = rec.acceptance.clone();
+            task.status = super::control::effective(&task.status, &task.result, Some(rec));
+        } else {
+            task.status = super::control::effective(&task.status, &task.result, None);
         }
     }
     let known: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
@@ -450,6 +464,9 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             source: "chat".into(),
             cursor: 0,
             steps: Vec::new(),
+            goal: String::new(),
+            no_go: Vec::new(),
+            acceptance: Vec::new(),
         });
     }
     tasks.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.id.cmp(&b.id)));

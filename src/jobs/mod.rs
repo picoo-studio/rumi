@@ -7,6 +7,7 @@
 
 mod persist;
 mod plan;
+pub mod control;
 pub mod task;
 
 #[cfg(test)]
@@ -176,6 +177,9 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
                 source: String::new(),
                 cursor: 0,
                 steps: Vec::new(),
+                goal: String::new(),
+                no_go: Vec::new(),
+                acceptance: Vec::new(),
             },
         );
     }

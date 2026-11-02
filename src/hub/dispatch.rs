@@ -81,7 +81,7 @@ impl Inner {
             ClientMsg::Talk { text, runner, to } => {
                 self.start_independent(name, &who, text, runner, to, true);
             }
-            ClientMsg::TaskControl { id, action } => {
+            ClientMsg::TaskControl { id, action, .. } => {
                 if let Err(message) = self.control_task(&who, &id, action) {
                     self.send_to(name, &ServerMsg::Err { message });
                 }
@@ -519,6 +519,24 @@ impl Inner {
                 loop_on,
                 loop_max,
             } => self.dispatch(name, text, runner, from, to, loop_on, loop_max),
+            // `rumi task stop|pause|start|resume`：以 from 的身份操作，结果用 Err / Notice 回给这条连接。
+            ClientMsg::TaskControl { id, action, from } => {
+                let who = from.unwrap_or_default().trim().to_string();
+                let reply = if who.is_empty() {
+                    Err("缺少 --from".to_string())
+                } else {
+                    self.control_task(&who, &id, action)
+                };
+                let msg = match reply {
+                    Ok(()) => ServerMsg::Sys {
+                        text: format!("任务 {id} 已{}", crate::jobs::control::verb(action)),
+                        ts: now_ms(),
+                    },
+                    Err(message) => ServerMsg::Err { message },
+                };
+                self.send_to(name, &msg);
+                name.to_string()
+            }
             _ => {
                 self.send_to(
                     name,

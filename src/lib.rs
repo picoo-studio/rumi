@@ -4,6 +4,7 @@ mod client;
 mod hub;
 mod jobs;
 mod jobs_cli;
+mod task_cli;
 pub(crate) mod offline;
 mod protocol;
 mod wire;

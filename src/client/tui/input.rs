@@ -251,6 +251,10 @@ pub(super) fn room_key(
                 tasks::begin_compose(ui, false, String::new());
                 return false;
             }
+            KeyCode::Char(c @ ('s' | 'p' | 'r')) if key.modifiers.is_empty() => {
+                tasks::control_key(ui, net_tx, c);
+                return false;
+            }
             KeyCode::Char('d' | 'D') => {
                 if let Some(selected) = ui.tasks.selected_id() {
                     let first_press = !ui.tasks.delete_confirm_for(selected);

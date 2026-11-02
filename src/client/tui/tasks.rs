@@ -93,6 +93,11 @@ impl State {
         }
     }
 
+    fn selected_task(&self) -> Option<&Task> {
+        let id = self.selected.as_deref()?;
+        self.records.iter().find(|task| task.id == id)
+    }
+
     pub(super) fn selected_id(&self) -> Option<&str> {
         self.selected.as_deref()
     }
@@ -657,6 +662,28 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     );
 }
 
+/// 任务页按键 s/p/r：只发给自己发起的选中任务。
+pub(super) fn control_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, key: char) {
+    let Some(task) = ui.tasks.selected_task() else {
+        ui.toast = "先选中任务".into();
+        return;
+    };
+    if task.from != ui.name {
+        ui.toast = "只能管理自己发起的任务".into();
+        return;
+    }
+    let id = task.id.clone();
+    ui.toast = match super::task_view::key_action(&task.status, key) {
+        Err(reason) => reason.into(),
+        Ok(action) => match net {
+            Some(net) if net.try_send(ClientMsg::TaskControl { id, action, from: None }).is_ok() => {
+                format!("已发送{}请求", crate::jobs::control::verb(action))
+            }
+            _ => "任务操作没发出去，请检查连接".into(),
+        },
+    };
+}
+
 pub(super) fn click(
     ui: &mut UiState,
     net: Option<&mpsc::Sender<ClientMsg>>,
@@ -695,7 +722,7 @@ pub(super) fn click(
         Some(Action::Compose(chat, runner)) => begin_compose(ui, chat, runner),
         Some(Action::Control(id, action)) => {
             ui.toast = match net {
-                Some(net) if net.try_send(ClientMsg::TaskControl { id, action }).is_ok() => {
+                Some(net) if net.try_send(ClientMsg::TaskControl { id, action, from: None }).is_ok() => {
                     "已发送任务操作请求".into()
                 }
                 _ => "任务操作没发出去，请检查连接".into(),
@@ -875,6 +902,9 @@ mod tests {
             source: String::new(),
             cursor: 0,
             steps: Vec::new(),
+            goal: String::new(),
+            no_go: Vec::new(),
+            acceptance: Vec::new(),
         }
     }
 
@@ -932,7 +962,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(2);
         click(&mut ui, Some(&tx), rect.x, rect.y);
         assert!(
-            matches!(rx.try_recv().unwrap(), ClientMsg::TaskControl { id, action: TaskAction::Stop } if id == "first")
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskControl { id, action: TaskAction::Stop, .. } if id == "first")
         );
         assert!(rx.try_recv().is_err());
         terminal

@@ -1,0 +1,286 @@
+//! 任务控制（P3）：暂停 / 停止 / 启动 / 续跑的状态判定与续跑 prompt。
+//!
+//! - pause：取消当前 job，任务记 paused，cursor 不变，可续跑。
+//! - stop：任务记 cancelled，不可续跑。
+//! - start：planned / 未派发的 queued / paused 启动。
+//! - resume：从 cursor（第一个未完成步骤）接着跑，不重做已完成步骤。
+//!
+//! hub 只负责派发和取消；这里是纯判定 + 记录落盘，便于单测。
+
+use std::path::Path;
+
+use super::task::{self, StepStatus, TaskRecord, TaskStatus};
+use crate::protocol::TaskAction;
+
+/// 合并旧链状态与记录状态：记录里的 paused / cancelled 优先。
+pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String {
+    match rec.map(|r| r.status) {
+        Some(TaskStatus::Paused)
+            if matches!(status, "error" | "queued" | "inflight" | "paused") =>
+        {
+            "paused".into()
+        }
+        Some(TaskStatus::Cancelled) if status == "error" => "cancelled".into(),
+        Some(TaskStatus::Planned) if status.is_empty() => "planned".into(),
+        _ if status == "error" && result == crate::protocol::STOPPED => "cancelled".into(),
+        _ => status.to_string(),
+    }
+}
+
+/// 某状态下能不能做这个动作。`alive` = hub 内存里还有这条任务的 job。
+pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'static str> {
+    let ended = matches!(status, "done" | "accepted" | "cancelled" | "cleared");
+    match action {
+        TaskAction::Stop => {
+            if status == "cancelled" {
+                Err("任务已停止")
+            } else if matches!(status, "accepted" | "cleared") {
+                Err("任务已结束")
+            } else {
+                Ok(())
+            }
+        }
+        TaskAction::Pause => {
+            if alive && matches!(status, "inflight" | "running" | "queued") {
+                Ok(())
+            } else {
+                Err("只能暂停正在执行或排队的任务")
+            }
+        }
+        TaskAction::Start => {
+            if alive {
+                Err("任务已经在执行或排队")
+            } else if matches!(status, "planned" | "queued" | "paused") {
+                Ok(())
+            } else {
+                Err("只能启动待开始或已暂停的任务")
+            }
+        }
+        TaskAction::Resume => {
+            if status == "cancelled" {
+                Err("任务已停止，不能续跑")
+            } else if alive {
+                Err("任务已经在执行或排队")
+            } else if ended && status != "done" {
+                Err("任务已结束")
+            } else if matches!(
+                status,
+                "paused"
+                    | "blocked"
+                    | "error"
+                    | "failed"
+                    | "done"
+                    | "inflight"
+                    | "queued"
+                    | "planned"
+            ) {
+                Ok(())
+            } else {
+                Err("只能继续未验收的已停止任务")
+            }
+        }
+    }
+}
+
+/// 续跑 prompt。有步骤：已完成摘要 + 从第 N 步开始 + 来源引用；没有步骤：旧的「目标＋上次结果」。
+pub fn resume_prompt(task_id: &str, goal: &str, last: &str, rec: Option<&TaskRecord>) -> String {
+    let steps = rec.map(|r| r.steps.as_slice()).unwrap_or_default();
+    if steps.is_empty() {
+        return format!(
+            "继续这项任务，先检查已完成的工作，不要盲目重复操作。\n目标：{goal}\n上次结果：{last}"
+        );
+    }
+    let cursor = rec.map_or(0, |r| r.cursor);
+    let next = steps.iter().find(|s| s.n == cursor).or_else(|| {
+        steps
+            .iter()
+            .find(|s| !matches!(s.status, StepStatus::Done | StepStatus::Skipped))
+    });
+    let mut out = format!(
+        "续跑任务 [{task_id}]。来源：`rumi task show {task_id}`，过程记录 log/task/{task_id}.log。\n目标：{goal}\n"
+    );
+    let done: Vec<_> = steps
+        .iter()
+        .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
+        .collect();
+    if !done.is_empty() {
+        out.push_str("已完成步骤（不要重做）：\n");
+        for s in &done {
+            let summary = if s.summary.is_empty() {
+                "已完成"
+            } else {
+                s.summary.as_str()
+            };
+            out.push_str(&format!("  ✓ {}. {} — {}\n", s.n, s.title, summary));
+        }
+    }
+    match next {
+        Some(next) => {
+            out.push_str(&format!("从第 {} 步开始：{}\n", next.n, next.title));
+            let rest: Vec<_> = steps.iter().filter(|s| s.n > next.n).collect();
+            if !rest.is_empty() {
+                out.push_str("之后：\n");
+                for s in rest {
+                    out.push_str(&format!("  ○ {}. {}\n", s.n, s.title));
+                }
+            }
+            out.push_str("先核对第 ");
+            out.push_str(&next.n.to_string());
+            out.push_str(" 步是否做到一半，再接着做；用 rumi_plan 更新进度。");
+        }
+        None => out.push_str("步骤都已完成，只做收尾核对与验收。"),
+    }
+    if !last.is_empty() {
+        out.push_str(&format!("\n上次结果：{last}"));
+    }
+    out
+}
+
+/// 步骤标记：✓ 完成 ● 运行中 ○ 待跑 ✗ 失败 – 跳过。
+pub fn mark(status: StepStatus) -> &'static str {
+    match status {
+        StepStatus::Done => "✓",
+        StepStatus::Running => "●",
+        StepStatus::Pending => "○",
+        StepStatus::Failed => "✗",
+        StepStatus::Skipped => "–",
+    }
+}
+
+pub fn verb(action: TaskAction) -> &'static str {
+    match action {
+        TaskAction::Stop => "停止",
+        TaskAction::Pause => "暂停",
+        TaskAction::Start => "启动",
+        TaskAction::Resume => "继续",
+    }
+}
+
+/// 记一次控制动作：状态落盘 + 过程记录。pause 只打标记，等 job 终态到来时记成 paused。
+pub fn record(data: &Path, id: &str, action: TaskAction, who: &str, job_id: &str) {
+    let mut rec = task::load(data, id);
+    let event = match action {
+        TaskAction::Stop => "control:stop",
+        TaskAction::Pause => "control:pause",
+        TaskAction::Start => "control:start",
+        TaskAction::Resume => "control:resume",
+    };
+    let cursor = rec.as_ref().map(|r| r.cursor).filter(|c| *c > 0);
+    if let Some(rec) = rec.as_mut() {
+        match action {
+            TaskAction::Pause => {
+                rec.pause_req = true;
+                rec.status = TaskStatus::Paused;
+            }
+            TaskAction::Stop => {
+                rec.pause_req = false;
+                rec.status = TaskStatus::Cancelled;
+            }
+            TaskAction::Start | TaskAction::Resume => {
+                rec.pause_req = false;
+                rec.status = TaskStatus::Queued;
+            }
+        }
+        rec.updated_ms = crate::protocol::now_ms();
+        if let Err(error) = task::save(data, rec) {
+            crate::log_err(data, &format!("任务记录保存失败 {id}: {error}"));
+        }
+    }
+    task::append_log(data, id, event, cursor, job_id, who);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::TaskStep;
+
+    fn five(cursor: u32) -> TaskRecord {
+        let steps = (1..=5)
+            .map(|n| TaskStep {
+                n,
+                title: format!("步骤{n}"),
+                status: if n < cursor {
+                    StepStatus::Done
+                } else if n == cursor {
+                    StepStatus::Running
+                } else {
+                    StepStatus::Pending
+                },
+                summary: if n < cursor {
+                    format!("完成{n}")
+                } else {
+                    String::new()
+                },
+                ..TaskStep::default()
+            })
+            .collect();
+        TaskRecord {
+            id: "t1".into(),
+            goal: "五步任务".into(),
+            status: TaskStatus::Paused,
+            steps,
+            cursor,
+            ..TaskRecord::default()
+        }
+    }
+
+    #[test]
+    fn resume_starts_at_cursor_and_does_not_redo_done_steps() {
+        let rec = five(3);
+        let text = resume_prompt("t1", "五步任务", "", Some(&rec));
+        assert!(text.contains("从第 3 步开始：步骤3"), "{text}");
+        assert!(!text.contains("从第 1 步") && !text.contains("从第 2 步"));
+        assert!(text.contains("✓ 1. 步骤1 — 完成1") && text.contains("✓ 2. 步骤2"));
+        assert!(!text.contains("○ 1.") && !text.contains("○ 2."));
+        assert!(text.contains("○ 4. 步骤4") && text.contains("○ 5. 步骤5"));
+        assert!(text.contains("rumi task show t1"));
+    }
+
+    #[test]
+    fn no_steps_falls_back_to_goal_and_last_result() {
+        let text = resume_prompt("t1", "目标X", "上次Y", None);
+        assert!(text.contains("目标：目标X") && text.contains("上次结果：上次Y"));
+        assert!(!text.contains("从第"));
+    }
+
+    #[test]
+    fn stop_then_resume_is_refused() {
+        let data = std::env::temp_dir().join(format!("rumi-control-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        task::save(&data, &five(3)).unwrap();
+        record(&data, "t1", TaskAction::Stop, "yj", "j1");
+        let rec = task::load(&data, "t1").unwrap();
+        let status = effective("error", crate::protocol::STOPPED, Some(&rec));
+        assert_eq!(status, "cancelled");
+        assert!(check(TaskAction::Resume, &status, false).is_err());
+        assert!(check(TaskAction::Start, &status, false).is_err());
+        let log = task::read_log(&data, "t1");
+        assert_eq!(log.last().unwrap()["event"], "control:stop");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn paused_can_start_and_resume_keeps_cursor() {
+        let data = std::env::temp_dir().join(format!("rumi-control-p-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        task::save(&data, &five(3)).unwrap();
+        record(&data, "t1", TaskAction::Pause, "yj", "j1");
+        let rec = task::load(&data, "t1").unwrap();
+        assert_eq!(rec.cursor, 3);
+        // job 被取消后旧链是 error/已停止，记录的 paused 优先。
+        let status = effective("error", crate::protocol::STOPPED, Some(&rec));
+        assert_eq!(status, "paused");
+        assert!(check(TaskAction::Start, &status, false).is_ok());
+        assert!(check(TaskAction::Resume, &status, false).is_ok());
+        assert!(check(TaskAction::Pause, &status, false).is_err());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn pause_needs_live_job_and_start_refuses_live() {
+        assert!(check(TaskAction::Pause, "inflight", true).is_ok());
+        assert!(check(TaskAction::Start, "queued", true).is_err());
+        assert!(check(TaskAction::Start, "planned", false).is_ok());
+        assert!(check(TaskAction::Stop, "accepted", false).is_err());
+    }
+}
