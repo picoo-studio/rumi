@@ -1142,7 +1142,8 @@ async fn rumi_question_keeps_other_agents_idle_until_explicit_handoff_and_allows
         unreachable!()
     };
     assert_eq!(asker, RUMI);
-    assert_eq!(text, "只核对证据并报告差异");
+    assert!(text.starts_with("只核对证据并报告差异"), "{text}");
+    assert!(text.contains("原任务全文：\n这个问题怎么看"), "{text}");
     let rows = crate::jobs::query(
         &data,
         &crate::jobs::JobQuery {

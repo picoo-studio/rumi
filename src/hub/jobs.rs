@@ -1119,7 +1119,7 @@ impl Inner {
         self.tell(job, Phase::Handoff, &format!("交给 {target}"));
         let mut path = job.relay_path.clone();
         path.push(sender.clone());
-        self.note(&dispatch_notice(&sender, task));
+        self.note(&dispatch_notice(&sender, &format!("[{}] {task}", job.id)));
         let mut flags = AskFlags::task(None);
         flags.relay_path = path;
         flags.parent = job.id.clone();
@@ -1128,7 +1128,8 @@ impl Inner {
         flags.task = job.task;
         flags.managed = job.managed;
         flags.goal = Some(job.goal.clone());
-        self.assign(&target, Scope::Room, &sender, None, task.to_string(), flags);
+        let prompt = handoff_prompt(&job.id, &sender, &job.text, task);
+        self.assign(&target, Scope::Room, &sender, None, prompt, flags);
     }
 
     pub(super) fn mark_blocked(&mut self, job: &Job, reason: &str) {
@@ -1247,5 +1248,34 @@ impl Inner {
             self.push_dm(asker, other, hist);
         }
         self.relay_prog(msg, watch);
+    }
+}
+
+/// 转交给下一棒的完整 prompt：交接说明 + 来源引用 + 原任务全文。不截断。
+pub(super) fn handoff_prompt(source_id: &str, sender: &str, source_text: &str, task: &str) -> String {
+    let mut out = task.trim().to_string();
+    out.push_str(&format!(
+        "\n\n---\n来源任务：{source_id}（来自 {sender}）\n回溯全文：rumi jobs show {source_id}"
+    ));
+    let original = source_text.trim();
+    if !original.is_empty() && original != task.trim() {
+        out.push_str("\n原任务全文：\n");
+        out.push_str(original);
+    }
+    out
+}
+
+#[cfg(test)]
+mod handoff_prompt_tests {
+    use super::handoff_prompt;
+
+    #[test]
+    fn handoff_prompt_carries_source_and_full_text() {
+        let long = "订位要求：".to_string() + &"细节".repeat(2_000);
+        let p = handoff_prompt("1a19b49e7e0-13", "rumi-bot", &long, "去订餐厅");
+        assert!(p.starts_with("去订餐厅"));
+        assert!(p.contains("来源任务：1a19b49e7e0-13（来自 rumi-bot）"));
+        assert!(p.contains("rumi jobs show 1a19b49e7e0-13"));
+        assert!(p.ends_with(&long));
     }
 }
