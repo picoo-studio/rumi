@@ -1,0 +1,218 @@
+# 任务卡 v2：归并、验收闸门、步骤颗粒度 — 方案（草案）
+
+**状态：** 草案；4 个产品分叉已拍板（见 E 节）
+**需求来源：** 永杰 2026-11-02 的三条要求（同一任务连续多轮归并；验收必填且可判定；步骤颗粒度）
+**约束：** 用户不做技术判断；归并判不准时问一句；有未通过/未验证条目停 blocked；合并本期不做拆分/撤销；默认验收模板逐条确认；状态机优先，本地模型只做分类和填槽；人审关口只有 G1（需求）和 G2（计划）
+**现有模型：** `src/jobs/task.rs`（TaskRecord）、`src/jobs/control.rs`（check/record）、`rumi-core` 的 `TaskStep` / `PlanMeta`、`src/agent/prompt.rs` 的「任务卡」段
+
+---
+
+## A. 任务卡字段
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `id` / `title` / `goal` | str | 是 | 已有。goal = 一句动作+对象 |
+| `decisions` | `[Decision{q, choice, why}]` | 否 | 技术取舍只写这里，步骤里不再讨论 |
+| `scope` (`scope_note`) | str | 是 | 落点：仓库/模块/文件 |
+| `no_go` | `[str]` | 否 | 禁区（不重启 hub、不 fmt 全仓…） |
+| `acceptance` | `[Check]` | **是** | 见下 |
+| `acceptance_state` | `ok｜draft｜waived` | 是 | draft = 模板补的、待确认；waived 需 `waive_reason` |
+| `steps` | `[Step]` | 否 | 简单任务可无步骤 |
+| `merged_from` / `merged_into` | `[id]` / id | 否 | 归并关系（B 节） |
+| `kind` | `code｜query｜ops｜doc` | 是 | 决定默认验收模板 |
+
+**Check（验收条目）：** `{id, text, how, type, result}`
+- `type`：`cmd`（命令退出码/输出）、`test`（测试名）、`visible`（界面/文件可见结果）、`manual`（只能人看，尽量少用）
+- `how`：可执行判据，如 `cargo test deleted_task_stays_gone` / `rg -n "cleared" src/hub/jobs.rs` / 「tasks 页重进不出现已删任务」
+- `result`：`pass｜fail｜unverified` + `evidence`（命令输出摘要或文件:行）
+
+**Step（步骤）：** `{n, title, target, check, deps, parallel, owner_files, status, summary, agent, job_id}`
+- `title`：一个动作；`target`：文件/模块 + 做什么
+- `check`：本步验收（同 Check 格式，至少一条可跑）
+- `deps`：依赖步骤号；`parallel`：可与哪些步骤并行；`owner_files`：本步独占文件
+- 粒度：约一个提交，30 分钟–2 小时；改 >5 个文件或 >400 行要拆，<10 行且同文件的相邻步骤要并
+- `status`：pending/running/done/failed/skipped（已有）
+
+### 标准示例
+
+```yaml
+id: t-7f3a  kind: code  title: 任务页 dd 真删除
+goal: dd 删除的任务在重进/重连/hub 重启后都不再出现
+decisions:
+  - q: 删除如何落盘   choice: 链上写 cleared + 记录 deleted:bool   why: task_list/view/pending 已认 cleared，最小改动
+scope: src/hub/jobs.rs, src/jobs/{control,task}.rs, src/client/tui/{tasks,input}.rs, src/task_cli.rs
+no_go: [不重启 hub/TUI, 不 cargo fmt 全仓]
+acceptance_state: ok
+acceptance:
+  - {id: a1, type: test, text: 删除终态任务后 view 不再返回, how: cargo test deleted_task_stays_gone}
+  - {id: a2, type: test, text: 运行中拒绝删除, how: 同上测试内 check(Delete,"inflight")}
+  - {id: a3, type: cmd,  text: 失败集合不变, how: cargo test 仅原 6 个失败}
+steps:
+  - {n: 1, title: 协议加 Delete, target: rumi-core protocol.rs TaskAction, check: cargo check, deps: [], parallel: [], owner_files: [crates/rumi-core/src/protocol.rs]}
+  - {n: 2, title: hub 处理删除, target: hub/jobs.rs control_task, check: a1 a2, deps: [1], parallel: [3]}
+  - {n: 3, title: TUI dd 发 Delete, target: tui/tasks.rs delete_key, check: cargo test sends_delete_to_hub, deps: [1], parallel: [2]}
+```
+
+---
+
+## B. 归并机制
+
+### B1 当前任务指针
+- 每个会话（person × scope × peer）一个 `current_task: Option<id>`，存在 `log/task/_current.json`（hub 持有，重启可恢复）。
+- 显式设置：任务详情页回车、`/task <id>` → 绑定；`/task new` → 清空并下一句建新任务；任务 done/accepted/deleted → 自动清空。
+- 指针只影响「下一条消息归到哪」，不改任务状态。
+
+### B2 规则表（按顺序，命中即停）
+
+| # | 规则 | 结果 |
+|---|---|---|
+| R1 | 消息含任务 id（`t-xxxx` / `[id]`） | 归该任务 |
+| R2 | 显式 `/task new` 或「新任务/另外一件事」 | 新任务 |
+| R3 | 指代词（刚才那个/继续/上一个/它/这个 bug）且指针非空 | 归指针 |
+| R4 | 指针非空，且该任务运行中、同 agent、距上条 <10 分钟 | 归指针 |
+| R5 | 关键词命中：消息里的文件路径/模块名/目标词与某个未结束任务的 scope/goal 重叠 ≥2 个 token，且只有 1 个候选 | 归该任务 |
+| R6 | 纯寒暄/问答（无动词祈使、<8 字、问号结尾且无文件名） | 闲聊，不归 |
+| — | 都判不了 | 交给 B3 |
+
+### B3 本地模型分类契约
+- 输入（JSON）：`{message, pointer: {id,title,goal}|null, candidates: [{id,title,goal,scope,status,updated_ago_min}] (≤5，未结束优先、按时间), recent: [最近 3 条消息摘要]}`
+- 输出（严格 JSON，schema 校验）：`{"label": "task"|"new"|"chat", "task_id": "<候选内 id 或空>", "confidence": 0..1}`
+- 规则：`task_id` 必须在候选内；解析失败、越界或 `confidence < 0.6` → **必须问用户一句**「归到 X 还是新任务」（TUI 一行选择，不阻塞输入）；不默认建新任务。模型不生成任何其他文本。
+- 每次判定写 `log/task/<id>.log`：`route:<rule|model> label conf`。
+
+### B4 合并操作
+- 任务页「合并到…」（选目标任务）/ `rumi task merge <src> <dst>`，走 hub `TaskAction::Merge{into}`。
+- 效果：src 记录 `merged_into=dst`、状态 `merged`（tasks 页隐藏，可在 dst 详情看到来源）；dst `merged_from += src`；src 未完成步骤追加到 dst（标 `from: src#n`）；验收条目按 text 去重后合并到 dst，`acceptance_state` 取较差者（draft 优先于 ok）；dst 已有的 ok 条目不变，src 并入的 draft 条目仍需逐条确认。
+- 合并后验收只看 dst 一份；src 的 job 链写 `cleared` 行防复活（同删除）。
+- 本期不做拆分/撤销合并（已拍板）；合并前 TUI 二次确认。
+
+### B5 数据落点（`log/task/<id>.json` 新增，均 serde default）
+`decisions, acceptance_state, waive_reason, acceptance: Vec<Check>（兼容旧 Vec<String> → type=manual,result=unverified）, merged_into, merged_from, kind_hint`；`_current.json`: `{ "<person>|<scope>|<peer>": "<id>" }`。
+
+---
+
+## C. 验收闸门
+
+```text
+ 建任务 ──► 有可判定验收? ──是──► ok ──┐
+    │            │否                    │
+    │            ▼                      ▼
+    │   按 kind 套模板 → draft(待确认)  planned
+    │            │ 用户逐条确认/改 → 全部确认后 ok      │ Start/派发
+    │            │ 用户「不用验收」→ waived(记原因)
+    ▼            ▼                      ▼
+ 启动闸门：acceptance_state ∈ {ok, waived} 才能 planned→queued；draft 停在 planned，toast「验收待确认」
+    ▼
+ 执行 … 收尾：agent 必须逐条回报 a1..an = pass/fail/unverified + evidence
+    ▼
+ 全部 pass → done；有 fail/unverified → blocked「验收未通过：a2,a3」；缺任一条 → blocked「验收未逐条回报」
+```
+
+- 「含糊」判定（纯规则）：条目为空，或去标点后 ≤6 字且命中词表（完成/做好/搞定/可以用/没问题/ok），或无 `how` 且 type≠manual。
+- 默认模板（draft，**逐条确认**，不提供一键全收；任一条未确认仍算 draft）：
+  - **改代码**：`cargo check --all-targets` 通过；`cargo test` 失败集合不扩大；新增/修改行为有 ≥1 个测试名；`git status` 只含 scope 内文件。
+  - **查询**：给出结论 + ≥1 个来源（文件:行 / URL / 命令输出）；回答覆盖问题里每个子问。
+  - **运维**：目标状态可用命令验证（如 `git log -1` 指定提交、`cargo build` 成功、进程/端口检查）；未触碰 no_go（未重启进程等）；有回滚说明。
+  - **文档**：文件存在于指定路径；包含要求的章节标题（`rg -n "^## "` 列出）；无 TODO/待填。
+- done 的唯一条件：所有条目 `result=pass`（waived 任务除外，记原因）。
+- 存量扫描：`rumi task lint`（只读）列出 acceptance 为空/含糊的任务；`--fix` 写模板并标 draft（不改状态）。
+
+---
+
+## D. 接入点与 slice
+
+| Slice | 内容 | 独占文件 | 验收 |
+|---|---|---|---|
+| S1 数据模型 | Check/Decision/acceptance_state/merged_* 字段，旧格式兼容反序列化 | `crates/rumi-core/src/protocol.rs`（PlanMeta/Task 字段）、`src/jobs/task.rs` | 旧 json 可读；新字段往返测试 |
+| S2 验收判定 | 含糊判定、模板、闸门（check 增加 Start 拦截）、收尾逐条对照 | 新 `src/jobs/accept.rs`、`src/jobs/control.rs` | 单测：空/含糊→draft；部分确认仍 draft；draft Start 被拒；waived 可启动；缺回报/fail/unverified→blocked |
+| S3 rumi_plan 扩展 | 工具接受 decisions/acceptance(Check)/step.target/check/deps；收尾回报 `acceptance_result` | `src/agent/tools/plan.rs`、`src/agent/prompt.rs`（任务卡段） | parse 测试；prompt 快照 |
+| S4 归并规则 | 指针 + R1–R6 | 新 `src/jobs/route.rs`、`src/hub/dispatch.rs`（调用点一处） | 表驱动单测每条规则 |
+| S5 模型分类 | 契约、schema 校验、降级 | 新 `src/jobs/route_model.rs` | mock 模型：越界/低置信/坏 JSON 均降级 |
+| S6 合并 | `TaskAction::Merge`、hub 处理、CLI | `src/hub/jobs.rs`（control_task 分支）、`src/task_cli.rs` | 合并后 src 不显示、dst 验收去重、重启不复活 |
+| S7 TUI | 详情显示验收状态/判据/结果、模板条目逐条确认、「合并到…」（二次确认）、回车绑定指针、归并提问行、验收待确认 toast | `src/client/tui/{tasks,task_view,input}.rs` | 快照测试 + 按键测试 |
+| S8 存量扫描 | `rumi task lint [--fix]` | `src/task_cli.rs`（S6 之后串行） | 临时目录 fixture 测试 |
+
+依赖：S1 → (S2, S3, S4, S6, S7 并行)；S4 → S5；S6 → S8（同文件 task_cli.rs 串行）。protocol.rs 只由 S1 改。
+
+**测试清单：** 旧记录兼容；含糊词表；四类模板；闸门 Start 拒绝/waived 放行；收尾缺项/fail/unverified 均 blocked；逐条确认（部分确认仍拦截）；R1–R6 各一例 + 冲突（R5 多候选→模型）；模型输出越界/低置信/坏 JSON 降级；合并去重与防复活；指针在 done/delete 后清空；TUI 详情渲染验收结果；lint 只读不改状态。验收统一：`cargo test` 失败集合不扩大。
+
+---
+
+## E. 风险与已拍板
+
+**风险**
+- 归并误判会把两件事搅进一张卡：R5 阈值保守 + 低置信必问；合并可在详情页看到来源。
+- 闸门可能卡住紧急小活：允许一句「不用验收」→ waived（记原因）。
+- 旧 agent 不按条回报会大量 blocked：上线初期对旧任务（无 Check id）只警告不拦截。
+- protocol 新字段需 hub/TUI 同时重启。
+
+**已拍板（产品约束）**
+1. 归并判不准时问用户一句，不默认建新任务。
+2. 有 fail/unverified 条目时停在 blocked，不标 done。
+3. 合并本期不做拆分/撤销。
+4. 默认验收模板逐条确认，不一键全收。
+
+---
+
+## 样例任务卡
+
+### 1. tasks 页 dd 删除
+```yaml
+kind: code  title: tasks 页 dd 真删除  acceptance_state: ok
+goal: dd 删除的任务重进/重连/hub 重启后不再出现
+decisions: [{q: 落盘方式, choice: cleared 行 + deleted 字段, why: 复用现有过滤}]
+scope: hub/jobs.rs, jobs/{task,control}.rs, tui/{tasks,input}.rs, task_cli.rs
+no_go: [不重启 hub/TUI]
+acceptance:
+  - {type: test, text: 删除后重读磁盘不出现, how: cargo test deleted_task_stays_gone_after_reload}
+  - {type: test, text: 未连上不删并提示, how: cargo test sends_delete_to_hub}
+  - {type: cmd, text: 失败集合不变, how: cargo test → 仅原 6 个}
+steps:
+  - {n: 1, title: 协议加 Delete, target: rumi-core TaskAction, check: cargo check}
+  - {n: 2, title: hub 删除, target: control_task Delete 分支, deps: [1], parallel: [3]}
+  - {n: 3, title: TUI dd 发送, target: tasks.rs delete_key, deps: [1], parallel: [2]}
+```
+
+### 2. hub 避免替换有任务的旧 hub（已实现，按 src/cli.rs 回填）
+```yaml
+kind: ops  title: 自动换 hub 时不顶掉有在跑任务的旧 hub  acceptance_state: ok
+goal: 客户端连上本机旧 build 的 hub 时，有活跃任务就延后替换，旧 hub 继续服务
+decisions:
+  - {q: 什么算旧 hub, choice: hub_is_old：hub.json 记录的 exe 与当前 exe 相同且 build（mtime+大小）不同, why: 只换同一安装的旧编译，不碰别的二进制/无 hub.json 的老 hub}
+  - {q: 什么算在跑, choice: job_is_active：phase ∈ queued/inflight/thinking/streaming/pulse/note 且 6 小时内（ACTIVE_WINDOW_MS）有更新, why: 更老的多半是崩掉留下的残行，不该永远挡住换 hub}
+  - {q: 有任务时怎么办, choice: defer_replace 记 HUB_NOTE「有 N 个任务在跑，hub 待空闲后再换」，本次不换, why: 下次连上且空闲时再换；显式 /reload（reload_hub）不走这条}
+scope: src/cli.rs（ensure_hub → replace_stale_hub；仅 loopback 才尝试替换）
+no_go: [不 kill 有任务的 hub, 不改端口约定, 不新增 --force（显式 /reload 即强制路径）]
+acceptance:
+  - {type: test, text: 有活跃任务延后替换、6 小时外残行不算, how: cargo test stale_hub_replace_waits_for_active_jobs}
+  - {type: test, text: 只有同 exe 不同 build 才算旧, how: cargo test hub_is_old_only_for_same_exe_and_different_build}
+  - {type: test, text: 旧 hub.json 无 launch 字段可读, how: cargo test reload_reads_legacy_hub_meta_without_launch}
+steps:
+  - {n: 1, title: 判旧, target: cli.rs hub_is_old + exe_build/build_stamp}
+  - {n: 2, title: 活跃任务计数, target: cli.rs job_is_active/active_jobs（读 jobs::query）, parallel: [1]}
+  - {n: 3, title: 延后替换与提示, target: cli.rs replace_stale_hub/defer_replace/take_hub_note, deps: [1,2]}
+```
+
+### 3. P4 归并
+```yaml
+kind: code  title: P4 同一任务多轮归并  acceptance_state: draft   # 模板补全，待确认
+goal: 连续多轮对话自动归到同一任务卡，判不准时问一句
+decisions:
+  - {q: 判定方式, choice: 规则优先 + 本地模型候选内分类, why: 可测、可解释}
+  - {q: 指针存储, choice: log/task/_current.json, why: hub 重启可恢复}
+scope: 新 jobs/route.rs, jobs/route_model.rs; hub/dispatch.rs 一处调用
+no_go: [模型不得输出候选外 id, 不改聊天留档格式]
+acceptance:
+  - {type: test, text: R1–R6 各有命中用例, how: cargo test route::}
+  - {type: test, text: 模型越界/低置信/坏 JSON 降级为提问, how: cargo test route_model::}
+  - {type: visible, text: 「继续刚才那个」归到当前任务, how: tasks 页该任务步骤/记录出现新轮次}
+steps:
+  - {n: 1, title: 指针读写, target: route.rs Pointer, check: 单测}
+  - {n: 2, title: 规则 R1–R6, target: route.rs classify, deps: [1]}
+  - {n: 3, title: 模型分类契约, target: route_model.rs, deps: [2]}
+  - {n: 4, title: dispatch 接入, target: hub/dispatch.rs, deps: [2,3]}
+```
+
+---
+
+2026-11-02 · 拍板人：永杰
