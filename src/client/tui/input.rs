@@ -242,6 +242,9 @@ pub(super) fn room_key(
 ) -> bool {
     reset_hint(ui);
     if ui.tasks.page == tasks::Page::Tasks {
+        if key.code != KeyCode::Char('q') {
+            tasks::cancel_stop(ui);
+        }
         match key.code {
             KeyCode::Tab | KeyCode::BackTab if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 tasks::toggle(ui);
@@ -251,8 +254,12 @@ pub(super) fn room_key(
                 tasks::begin_compose(ui, false, String::new());
                 return false;
             }
-            KeyCode::Char(c @ ('s' | 'p' | 'r')) if key.modifiers.is_empty() => {
-                tasks::control_key(ui, net_tx, c);
+            KeyCode::Char('q') if key.modifiers.is_empty() => {
+                tasks::stop_key(ui, net_tx, std::time::Instant::now());
+                return false;
+            }
+            KeyCode::Char(' ') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                tasks::toggle_key(ui, net_tx);
                 return false;
             }
             KeyCode::Char('d' | 'D') => {

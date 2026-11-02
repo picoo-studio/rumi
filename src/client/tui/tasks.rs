@@ -22,6 +22,8 @@ pub(super) struct State {
     agent_bar: Rect,
     selected: Option<String>,
     delete_confirm: Option<String>,
+    /// qq 终止：第一次 q 记下任务和时间。
+    stop_confirm: Option<(String, std::time::Instant)>,
     offset: usize,
     list_max: usize,
     detail_scroll: usize,
@@ -649,26 +651,65 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     );
 }
 
-/// 任务页按键 s/p/r：只发给自己发起的选中任务。
-pub(super) fn control_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, key: char) {
+fn send_control(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, id: String, action: TaskAction) {
+    ui.toast = match net {
+        Some(net) if net.try_send(ClientMsg::TaskControl { id, action, from: None }).is_ok() => {
+            format!("已发送{}请求", crate::jobs::control::verb(action))
+        }
+        _ => "任务操作没发出去，请检查连接".into(),
+    };
+}
+
+/// 选中的、自己发起的任务 (id, status)；否则给提示。
+fn own_selected(ui: &mut UiState) -> Option<(String, String)> {
     let Some(task) = ui.tasks.selected_task() else {
         ui.toast = "先选中任务".into();
-        return;
+        return None;
     };
     if task.from != ui.name {
         ui.toast = "只能管理自己发起的任务".into();
+        return None;
+    }
+    Some((task.id.clone(), task.status.clone()))
+}
+
+/// 空格：暂停/继续切换。
+pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    ui.tasks.stop_confirm = None;
+    let Some((id, status)) = own_selected(ui) else { return };
+    match super::task_view::toggle_action(&status) {
+        Ok(action) => send_control(ui, net, id, action),
+        Err(reason) => ui.toast = reason.into(),
+    }
+}
+
+/// q：第一次提示，2 秒内同一任务第二次才终止。
+pub(super) fn stop_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, now: std::time::Instant) {
+    let Some((id, status)) = own_selected(ui) else {
+        ui.tasks.stop_confirm = None;
+        return;
+    };
+    if !super::task_view::can_stop(&status) {
+        ui.tasks.stop_confirm = None;
+        ui.toast = "这个任务不能终止".into();
         return;
     }
-    let id = task.id.clone();
-    ui.toast = match super::task_view::key_action(&task.status, key) {
-        Err(reason) => reason.into(),
-        Ok(action) => match net {
-            Some(net) if net.try_send(ClientMsg::TaskControl { id, action, from: None }).is_ok() => {
-                format!("已发送{}请求", crate::jobs::control::verb(action))
-            }
-            _ => "任务操作没发出去，请检查连接".into(),
-        },
-    };
+    let armed = ui.tasks.stop_confirm.take().is_some_and(|(armed, at)| {
+        armed == id && now.duration_since(at) <= super::task_view::STOP_WINDOW
+    });
+    if armed {
+        send_control(ui, net, id, TaskAction::Stop);
+    } else {
+        ui.tasks.stop_confirm = Some((id, now));
+        ui.toast = "再按 q 终止".into();
+    }
+}
+
+/// 其它键打断 qq 待确认。
+pub(super) fn cancel_stop(ui: &mut UiState) {
+    if ui.tasks.stop_confirm.take().is_some() && ui.toast == "再按 q 终止" {
+        ui.toast.clear();
+    }
 }
 
 pub(super) fn click(
@@ -1056,6 +1097,72 @@ mod tests {
             &mut None,
         );
         assert_eq!(ui.tasks.selected.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn space_toggles_and_qq_stops_with_timeout_and_interrupt() {
+        use std::time::{Duration, Instant};
+        let mut ui = super::super::tests::sample();
+        let mut run = task("run", "inflight");
+        run.from = ui.name.clone();
+        let mut paused = task("paused", "paused");
+        paused.from = ui.name.clone();
+        let mut done = task("done", "accepted");
+        done.from = ui.name.clone();
+        ui.tasks.sync(vec![run, paused, done]);
+        set_page(&mut ui, Page::Tasks);
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut hist = super::super::input::InputHist::default();
+        let mut key = |ui: &mut UiState, c: char| {
+            let ev = Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            let _ = super::super::handle_key(ui, ev, &mut hist, Some(&tx), &mut None);
+        };
+        let sent = |rx: &mut mpsc::Receiver<ClientMsg>| match rx.try_recv() {
+            Ok(ClientMsg::TaskControl { id, action, .. }) => Some((id, action)),
+            _ => None,
+        };
+        // 空格：运行中→暂停，paused→继续，已结束→无动作。
+        ui.tasks.selected = Some("run".into());
+        key(&mut ui, ' ');
+        assert_eq!(sent(&mut rx), Some(("run".into(), TaskAction::Pause)));
+        ui.tasks.selected = Some("paused".into());
+        key(&mut ui, ' ');
+        assert_eq!(sent(&mut rx), Some(("paused".into(), TaskAction::Resume)));
+        ui.tasks.selected = Some("done".into());
+        key(&mut ui, ' ');
+        assert_eq!(sent(&mut rx), None);
+        assert!(ui.toast.contains("已结束"), "{}", ui.toast);
+        // 旧键 s/p/r 不再触发。
+        ui.tasks.selected = Some("run".into());
+        for c in ['s', 'p', 'r'] {
+            key(&mut ui, c);
+        }
+        assert_eq!(sent(&mut rx), None);
+        // qq：第一次只提示，第二次才终止。
+        key(&mut ui, 'q');
+        assert_eq!(ui.toast, "再按 q 终止");
+        assert_eq!(sent(&mut rx), None);
+        key(&mut ui, 'q');
+        assert_eq!(sent(&mut rx), Some(("run".into(), TaskAction::Stop)));
+        // 中间按其它键：取消待确认。
+        key(&mut ui, 'q');
+        key(&mut ui, 'x');
+        key(&mut ui, 'q');
+        assert_eq!(sent(&mut rx), None);
+        assert_eq!(ui.toast, "再按 q 终止");
+        // 超时：第二次 q 只重新提示。
+        let t0 = Instant::now();
+        ui.tasks.stop_confirm = None;
+        stop_key(&mut ui, Some(&tx), t0);
+        stop_key(&mut ui, Some(&tx), t0 + Duration::from_secs(3));
+        assert_eq!(sent(&mut rx), None);
+        stop_key(&mut ui, Some(&tx), t0 + Duration::from_secs(4));
+        assert_eq!(sent(&mut rx), Some(("run".into(), TaskAction::Stop)));
+        // 已结束的任务 q 不终止。
+        ui.tasks.selected = Some("done".into());
+        key(&mut ui, 'q');
+        key(&mut ui, 'q');
+        assert_eq!(sent(&mut rx), None);
     }
 
     #[test]
@@ -1504,12 +1611,12 @@ mod tests {
         println!("{rendered}");
         for needle in [
             "目标", "整理发布流程", "范围与禁区", "不改 CI 配置", "步骤 2/5", "✓ 1. 第1步  worker",
-            "● 3. 第3步", "✗ 4. 第4步", "○ 5. 第5步", "验收", "cargo test 通过", "[暂停]", "[停止]",
+            "● 3. 第3步", "✗ 4. 第4步", "○ 5. 第5步", "验收", "cargo test 通过", "[暂停 空格]", "[终止 qq]",
             "运行中", "来源 slash",
         ] {
             assert!(rendered.contains(needle), "缺 {needle}\n{rendered}");
         }
-        assert!(!rendered.contains("[继续]"));
+        assert!(!rendered.contains("[继续 空格]"));
         // 步骤行配色：✓ dim，● 正文，○ mist，✗ err。
         let buf = terminal.backend().buffer().clone();
         let fg_of = |needle: &str| {
@@ -1545,7 +1652,7 @@ mod tests {
         assert!(rendered.contains("简单目标") && rendered.contains("· 页面能打开"), "{rendered}");
         assert!(!rendered.contains("步骤 ") && !rendered.contains("未设"), "{rendered}");
         assert!(!rendered.contains("范围与禁区"), "{rendered}");
-        assert!(rendered.contains("[继续]") && rendered.contains("[停止]"), "{rendered}");
+        assert!(rendered.contains("[继续 空格]") && rendered.contains("[终止 qq]"), "{rendered}");
         assert!(rendered.contains("暂停·卡住"), "{rendered}");
     }
 
@@ -1571,7 +1678,7 @@ mod tests {
         let rendered = text(&terminal);
         let pos = |n: &str| rendered.find(n).unwrap_or_else(|| panic!("{n}\n{rendered}"));
         assert!(pos("运行中") < pos("待开始") && pos("待开始") < pos("暂停·卡住") && pos("暂停·卡住") < pos("已结束"));
-        assert!(!rendered.contains("[停止]") && !rendered.contains("[继续]"), "{rendered}");
+        assert!(!rendered.contains("[终止") && !rendered.contains("[继续"), "{rendered}");
         let (rows, at) = super::super::task_view::list_rows(&["inflight", "queued", "paused", "accepted"]);
         assert_eq!(at, [1, 4, 7, 10]);
         assert_eq!(rows[2], super::super::task_view::ListRow::Blank);

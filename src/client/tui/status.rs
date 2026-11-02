@@ -48,7 +48,8 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         &[
             ("n", "新任务"),
             ("↑↓", "选择"),
-            ("s/p/r", "停止/暂停/继续"),
+            ("空格", "暂停/继续"),
+            ("qq", "终止"),
             ("dd", "删除"),
             ("tab", "切页"),
         ]

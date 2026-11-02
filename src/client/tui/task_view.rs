@@ -181,36 +181,29 @@ pub(super) fn detail(
 pub(super) fn actions(status: &str) -> Vec<(TaskAction, &'static str)> {
     match status {
         "inflight" | "running" | "tool-wait" => {
-            vec![(TaskAction::Pause, "暂停"), (TaskAction::Stop, "停止")]
+            vec![(TaskAction::Pause, "暂停 空格"), (TaskAction::Stop, "终止 qq")]
         }
-        "paused" | "blocked" => vec![(TaskAction::Resume, "继续"), (TaskAction::Stop, "停止")],
-        "planned" | "queued" => vec![(TaskAction::Start, "启动"), (TaskAction::Stop, "停止")],
+        "paused" | "blocked" => vec![(TaskAction::Resume, "继续 空格"), (TaskAction::Stop, "终止 qq")],
+        "planned" | "queued" => vec![(TaskAction::Start, "启动 空格"), (TaskAction::Stop, "终止 qq")],
         _ => Vec::new(),
     }
 }
 
-/// 任务页按键：s 停止、p 暂停、r 继续/启动。按状态映射，状态不允许时给提示。
-pub(super) fn key_action(status: &str, key: char) -> Result<TaskAction, &'static str> {
-    let action = match key {
-        's' => TaskAction::Stop,
-        'p' => TaskAction::Pause,
-        'r' if matches!(status, "planned" | "queued") => TaskAction::Start,
-        'r' => TaskAction::Resume,
-        _ => return Err("未知按键"),
-    };
-    // r 对 error/failed/done 也允许续跑（hub 再判一次）。
-    if key == 'r' && matches!(status, "error" | "failed" | "done") {
-        return Ok(action);
+/// 空格：暂停/继续切换。运行中→暂停；paused/blocked→继续；planned/queued→启动。
+pub(super) fn toggle_action(status: &str) -> Result<TaskAction, &'static str> {
+    match status {
+        "inflight" | "running" | "tool-wait" => Ok(TaskAction::Pause),
+        "paused" | "blocked" => Ok(TaskAction::Resume),
+        "planned" | "queued" => Ok(TaskAction::Start),
+        _ => Err("任务已结束，没有可暂停或继续的"),
     }
-    if actions(status).iter().any(|(a, _)| *a == action) {
-        Ok(action)
-    } else {
-        Err(match key {
-            's' => "这个任务不能停止",
-            'p' => "只能暂停正在执行的任务",
-            _ => "这个任务不能继续",
-        })
-    }
+}
+
+/// qq 终止：第一次 q 只提示，窗口内第二次才发。
+pub(super) const STOP_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+pub(super) fn can_stop(status: &str) -> bool {
+    actions(status).iter().any(|(a, _)| *a == TaskAction::Stop)
 }
 
 #[cfg(test)]
@@ -218,14 +211,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keys_follow_status() {
-        assert_eq!(key_action("inflight", 'p'), Ok(TaskAction::Pause));
-        assert_eq!(key_action("inflight", 's'), Ok(TaskAction::Stop));
-        assert_eq!(key_action("paused", 'r'), Ok(TaskAction::Resume));
-        assert_eq!(key_action("planned", 'r'), Ok(TaskAction::Start));
-        assert!(key_action("paused", 'p').is_err());
-        assert!(key_action("accepted", 's').is_err());
-        assert!(key_action("cancelled", 'r').is_err());
+    fn space_toggles_by_status() {
+        assert_eq!(toggle_action("inflight"), Ok(TaskAction::Pause));
+        assert_eq!(toggle_action("paused"), Ok(TaskAction::Resume));
+        assert_eq!(toggle_action("blocked"), Ok(TaskAction::Resume));
+        assert_eq!(toggle_action("planned"), Ok(TaskAction::Start));
+        assert_eq!(toggle_action("queued"), Ok(TaskAction::Start));
+        assert!(toggle_action("accepted").is_err());
+        assert!(toggle_action("cancelled").is_err());
+        assert!(can_stop("inflight") && !can_stop("accepted"));
         assert!(actions("accepted").is_empty());
     }
 }
