@@ -662,17 +662,7 @@ fn format_duration(duration: Duration) -> String {
 }
 
 fn check_command(command: &str) -> Option<&'static str> {
-    let mut command = command.trim();
-    if let Some((directory, rest)) = command.strip_prefix("cd ").and_then(|s| s.split_once("&&")) {
-        let directory = directory.trim();
-        if !directory.is_empty()
-            && directory
-                .chars()
-                .all(|c| c.is_alphanumeric() || "/._-~".contains(c))
-        {
-            command = rest.trim_start();
-        }
-    }
+    let command = effective_shell_command(command);
     let starts = |prefix: &str| {
         command == prefix
             || command
@@ -699,6 +689,120 @@ fn check_command(command: &str) -> Option<&'static str> {
     }
 }
 
+fn effective_shell_command(command: &str) -> String {
+    let command = command.trim();
+    let mut fallback = None;
+    for segment in shell_segments(command) {
+        let segment = segment.trim();
+        if segment.is_empty() || is_shell_prefix(segment) {
+            continue;
+        }
+        let first = first_shell_word(segment);
+        if matches!(
+            first,
+            "cargo" | "npm" | "pnpm" | "yarn" | "node" | "git" | "go" | "python" | "pytest" | "make"
+        ) {
+            return segment.to_string();
+        }
+        if fallback.is_none() {
+            fallback = Some(segment.to_string());
+        }
+    }
+    fallback.unwrap_or_else(|| command.to_string())
+}
+
+fn first_shell_word(segment: &str) -> &str {
+    segment
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c| c == '\'' || c == '"')
+}
+
+fn shell_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            current.push(ch);
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            current.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            current.push(ch);
+            i += 1;
+            continue;
+        }
+        if matches!(ch, '&' | ';' | '|') {
+            let pending = &command[i..];
+            if (ch == '&' && pending.starts_with("&&")) || (ch == '|' && pending.starts_with("||")) {
+                let s = current.trim();
+                if !s.is_empty() {
+                    segments.push(s.to_string());
+                }
+                current.clear();
+                i += 2;
+                continue;
+            }
+            if ch == ';' || ch == '|' {
+                let s = current.trim();
+                if !s.is_empty() {
+                    segments.push(s.to_string());
+                }
+                current.clear();
+                i += 1;
+                continue;
+            }
+        }
+        current.push(ch);
+        i += 1;
+    }
+    let s = current.trim();
+    if !s.is_empty() {
+        segments.push(s.to_string());
+    }
+    segments
+}
+
+fn is_shell_prefix(segment: &str) -> bool {
+    let segment = segment.trim();
+    if segment.is_empty() {
+        return true;
+    }
+    let first = segment
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim();
+    match first {
+        "cd" | "pushd" | "popd" | "source" | "." => true,
+        "export" | "unset" | "set" | "alias" | "ulimit" => true,
+        _ if segment.contains('=') && !segment.contains(char::is_whitespace) => true,
+        _ => false,
+    }
+}
+
 fn tool_keyword(data: Option<&Value>, name: &str, command: &str) -> Option<String> {
     for key in ["path", "file", "filePath"] {
         if let Some(path) = arg_str(data, key) {
@@ -715,6 +819,7 @@ fn tool_keyword(data: Option<&Value>, name: &str, command: &str) -> Option<Strin
         }
     }
     if matches!(name, "bash" | "shell" | "powershell") {
+        let command = effective_shell_command(command);
         let mut words = command.split_whitespace();
         let executable = words.next().unwrap_or("");
         let sub = words.next().unwrap_or("");
@@ -2346,6 +2451,22 @@ mod tests {
     fn session_create_uses_the_working_directory() {
         let params = create_params("sid", Path::new("/tmp/max-restaurant"), true);
         assert_eq!(params["workingDirectory"], "/tmp/max-restaurant");
+    }
+
+    #[test]
+    fn shell_checks_look_past_cd_and_chained_commands() {
+        assert_eq!(check_command("cd /tmp && cargo test"), Some("Cargo 检查"));
+        assert_eq!(check_command("cd \"dir with spaces\" && npm run typecheck"), Some("npm 检查"));
+        assert_eq!(check_command("export PATH=$PATH && cargo check"), Some("Cargo 检查"));
+        assert_eq!(check_command("pwd && cargo test"), Some("Cargo 检查"));
+        assert_eq!(check_command("npm test && npm run lint"), Some("npm 检查"));
+    }
+
+    #[test]
+    fn shell_keywords_use_the_first_real_command_after_chaining() {
+        let command = "cd examples/max-tech-design && npm test && npm run typecheck";
+        assert_eq!(tool_keyword(None, "bash", command), Some("npm test".to_string()));
+        assert_eq!(tool_keyword(None, "bash", "pwd && cargo test"), Some("cargo test".to_string()));
     }
 
     #[test]
