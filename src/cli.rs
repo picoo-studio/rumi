@@ -339,6 +339,44 @@ fn publish_hub_meta(data: &Path, launch: HubLaunch) -> Result<(), String> {
     )
 }
 
+static HUB_NOTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// 最近一次因任务在跑而延后换 hub 的提示，取走即清。
+pub(crate) fn take_hub_note() -> Option<String> {
+    HUB_NOTE.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// 只数 6 小时内还在动的；更老的多半是崩掉留下的残行，不该永远挡住换 hub。
+const ACTIVE_WINDOW_MS: u64 = 6 * 3600 * 1000;
+
+fn job_is_active(phase: &str, updated_ms: u64, now_ms: u64) -> bool {
+    matches!(
+        phase,
+        "queued" | "inflight" | "thinking" | "streaming" | "pulse" | "note"
+    ) && now_ms.saturating_sub(updated_ms) < ACTIVE_WINDOW_MS
+}
+
+fn active_jobs(data: &Path) -> usize {
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    crate::jobs::query(
+        data,
+        &crate::jobs::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    )
+    .iter()
+    .filter(|r| job_is_active(&r.phase, r.updated_ms, now))
+    .count()
+}
+
+fn defer_replace(active: usize) -> Option<String> {
+    (active > 0).then(|| format!("有 {active} 个任务在跑，hub 待空闲后再换"))
+}
+
 async fn replace_stale_hub(host: &str, port: u16, token: &str, data: &Path) -> Result<(), String> {
     // 没有 hub.json 的老 hub，或 exe 不是这次的二进制，不动。
     let Some(meta) = read_hub_meta(data) else {
@@ -351,6 +389,11 @@ async fn replace_stale_hub(host: &str, port: u16, token: &str, data: &Path) -> R
         return Ok(());
     };
     if !hub_is_old(&meta.exe, &meta.build, &exe.to_string_lossy(), &build) {
+        return Ok(());
+    }
+    // 有任务在跑就先不换，旧 hub 继续服务；下次连上且空闲时再换。显式 reload/stop 不走这里。
+    if let Some(note) = defer_replace(active_jobs(data)) {
+        *HUB_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
         return Ok(());
     }
     stop_hub(meta.pid, host, port).await;
@@ -606,6 +649,21 @@ mod tests {
         assert!(read_hub_meta(&dir).is_none());
         let _ = std::fs::remove_file(dir.join("hub.json.tmp"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_hub_replace_waits_for_active_jobs() {
+        assert_eq!(defer_replace(0), None);
+        assert_eq!(
+            defer_replace(2).as_deref(),
+            Some("有 2 个任务在跑，hub 待空闲后再换")
+        );
+        let now = 10 * ACTIVE_WINDOW_MS;
+        assert!(job_is_active("inflight", now - 1000, now));
+        assert!(job_is_active("queued", now, now));
+        assert!(!job_is_active("done", now, now));
+        assert!(!job_is_active("blocked", now, now));
+        assert!(!job_is_active("inflight", now - ACTIVE_WINDOW_MS, now));
     }
 
     #[test]

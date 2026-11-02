@@ -348,6 +348,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         }
                         ui.queued = queue.len();
                         note_pump(&mut ui, &pump, again, true);
+                        if let Some(note) = crate::cli::take_hub_note() {
+                            ui.toast = note;
+                        }
                     }
                     Err(e) => {
                         if ui.name.is_empty() {

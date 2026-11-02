@@ -288,6 +288,9 @@ async fn execute(opts: SendOpts) -> i32 {
     if let Err(e) = crate::cli::ensure_hub(&opts.host, opts.port, &opts.token, &data).await {
         return fail(e);
     }
+    if let Some(note) = crate::cli::take_hub_note() {
+        eprintln!("{note}");
+    }
     let mut client = match Client::connect_silent(&opts.host, opts.port, &opts.token).await {
         Ok(client) => client,
         Err(e) => return fail(e),
