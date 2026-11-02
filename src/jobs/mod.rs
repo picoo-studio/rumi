@@ -6,6 +6,7 @@
 //! 没有索引的旧 hist 仍能列出。
 
 pub mod cron;
+pub mod cron_expr;
 mod persist;
 mod plan;
 pub mod control;
