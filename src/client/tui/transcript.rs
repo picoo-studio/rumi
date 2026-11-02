@@ -26,7 +26,6 @@ pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "
 /// 一段定稿的尾巴有 ↩。点了把这段引用进输入框，不发送。
 /// 报错还有 ⚠，点了丢给 rumi。三点菜单要点两次，这里不放。
 const CLUSTER: u64 = 5 * 60 * 1000;
-const AGENT_SEP: &str = " · ";
 
 pub(super) struct AskMark {
     pub line: usize,
@@ -263,10 +262,8 @@ fn push_bubble(
     let own = head.from == ui.name;
     let name = if crate::protocol::is_rumi(&head.from) {
         RUMI.to_string()
-    } else if head.kind == Kind::Copilot && own {
-        "copilot".into()
     } else if head.kind == Kind::Copilot {
-        format!("{}{AGENT_SEP}copilot", head.from)
+        quote_name(head)
     } else if own {
         String::new()
     } else {
@@ -654,46 +651,16 @@ fn remember_names(marks: &mut Vec<NameMark>, lines: &[Line], origin: usize, chip
     }
 }
 
-/// 整段名字一个热区。`名字 · copilot` 拆成两个，点谁补谁。裁切掉的不单独成区。
+/// 整段名字一个热区，裁切后仍指向完整名字。
 fn name_chips(label: &str, shown: &str) -> Vec<NameChip> {
     if shown.is_empty() {
         return Vec::new();
     }
-    let Some((person, agent)) = label.split_once(AGENT_SEP) else {
-        return vec![NameChip {
-            name: label.to_string(),
-            at: 0,
-            w: UnicodeWidthStr::width(shown),
-        }];
-    };
-    let mut chips = Vec::new();
-    let person_w = UnicodeWidthStr::width(person);
-    if shown.starts_with(person) {
-        if person_w > 0 {
-            chips.push(NameChip {
-                name: person.to_string(),
-                at: 0,
-                w: person_w,
-            });
-        }
-        let rest = &shown[person.len()..];
-        if let Some(agent_shown) = rest.strip_prefix(AGENT_SEP) {
-            if agent_shown.starts_with(agent) {
-                chips.push(NameChip {
-                    name: agent.to_string(),
-                    at: person_w + UnicodeWidthStr::width(AGENT_SEP),
-                    w: UnicodeWidthStr::width(agent),
-                });
-            }
-        }
-    } else if person.starts_with(shown.trim_end_matches('…')) {
-        chips.push(NameChip {
-            name: person.to_string(),
-            at: 0,
-            w: UnicodeWidthStr::width(shown),
-        });
-    }
-    chips
+    vec![NameChip {
+        name: label.to_string(),
+        at: 0,
+        w: UnicodeWidthStr::width(shown),
+    }]
 }
 
 fn ask_for(b: &Bubble) -> Option<String> {
@@ -731,12 +698,8 @@ fn quote_name(b: &Bubble) -> String {
     if b.kind == Kind::Sys || crate::protocol::is_rumi(&b.from) {
         return RUMI.to_string();
     }
-    if b.kind == Kind::Copilot {
-        return if b.from.is_empty() {
-            "copilot".into()
-        } else {
-            format!("{}{AGENT_SEP}copilot", b.from)
-        };
+    if b.kind == Kind::Copilot && b.from.is_empty() {
+        return "copilot".into();
     }
     b.from.clone()
 }
@@ -988,10 +951,7 @@ mod tests {
         ui.bubbles[1].status = "正在读文件中".into();
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
-        let head = text
-            .lines()
-            .find(|l| l.contains("bob · copilot"))
-            .unwrap_or("");
+        let head = text.lines().rev().find(|l| l.contains("bob")).unwrap_or("");
         assert!(head.contains("正在读文件中"), "{head}\n{text}");
         assert!(!text.contains("分钟"), "{text}");
         assert!(!head.contains(&hhmm(now)), "{head}");
@@ -1014,7 +974,8 @@ mod tests {
         let (rows, _, _, _, _) = super::lines(&ui, 48);
         assert_eq!(rows.len(), 1);
         let text: String = rows[0].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(text.contains("bob · copilot"), "{text}");
+        assert!(text.contains("bob"), "{text}");
+        assert!(!text.contains("copilot"), "{text}");
         assert!(text.contains("核对响应"), "{text}");
         assert!(text.contains('…'), "{text}");
         assert!(
@@ -1056,10 +1017,7 @@ mod tests {
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
         let clock = hhmm(ts);
-        let head = text
-            .lines()
-            .find(|l| l.contains("bob · copilot"))
-            .unwrap_or("");
+        let head = text.lines().find(|l| l.contains("bob")).unwrap_or("");
         assert!(!head.contains("正在读文件中"), "{head}");
         assert!(!head.contains(&clock), "{head}");
         let body = text
@@ -1067,7 +1025,7 @@ mod tests {
             .find(|l| l.contains("先看输入框"))
             .unwrap_or("");
         assert!(body.contains(&clock), "{body}\n{text}");
-        let name_y = cell_y(&term, "bob · copilot").unwrap();
+        let name_y = cell_y(&term, "bob").unwrap();
         let text_y = text.lines().position(|l| l.contains("先看输入框")).unwrap() as u16;
         let spin_y = text
             .lines()
@@ -1263,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn own_copilot_hides_name_others_keep_it() {
+    fn agents_show_only_their_names_including_own() {
         let backend = TestBackend::new(72, 18);
         let mut term = Terminal::new(backend).unwrap();
         let mut ui = sample();
@@ -1279,9 +1237,10 @@ mod tests {
             ts: 1_700_000_000_000,
         });
         term.draw(|f| draw(f, &mut ui)).unwrap();
-        assert!(cell_x(&term, "alice").is_none());
-        assert!(cell_x(&term, "bob · copilot").is_some());
-        let bot = cell_at(&term, "copilot").unwrap();
+        assert!(cell_x(&term, "alice").is_some());
+        assert!(cell_x(&term, "bob").is_some());
+        assert!(cell_x(&term, "copilot").is_none());
+        let bot = cell_at(&term, "alice").unwrap();
         assert_eq!(fg_at(&term, bot.0, bot.1), Some(ui.palette.mention));
         assert!(cell_x(&term, "✶").is_none());
         assert!(cell_x(&term, "OWNBOT").is_some());
@@ -1585,8 +1544,8 @@ mod tests {
         assert!(!sent.contains("tried"), "{sent}");
         assert!(sent.contains("bob"));
         let quoted = &ui.reply_marks[0].text;
-        assert!(quoted.starts_with("↩ "), "{quoted}");
-        assert!(quoted.contains("bob"), "{quoted}");
+        assert!(quoted.starts_with("↩ bob："), "{quoted}");
+        assert!(!quoted.contains("copilot"), "{quoted}");
         assert!(quoted.contains("tried"), "{quoted}");
         assert!(quoted.contains("src/client/tui.rs"), "{quoted}");
         assert!(!quoted.contains('…'), "{quoted}");
@@ -1649,10 +1608,7 @@ mod tests {
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
         let ts = hhmm(1_700_000_000_000);
-        let head = text
-            .lines()
-            .find(|l| l.contains("bob · copilot"))
-            .unwrap_or("");
+        let head = text.lines().find(|l| l.contains("bob")).unwrap_or("");
         assert!(head.contains("正在读文件中"), "{head}");
         assert!(!head.contains(&ts), "{head}");
         assert!(!text.contains(&ts), "{text}");
@@ -1676,10 +1632,7 @@ mod tests {
         let corner = cell_at(&term, "╯").unwrap();
         assert_eq!(corner.1, body.1 + 1, "corner waits until the reply settles");
         let text = frame_text(&term);
-        let head = text
-            .lines()
-            .find(|l| l.contains("bob · copilot"))
-            .unwrap_or("");
+        let head = text.lines().find(|l| l.contains("bob")).unwrap_or("");
         assert!(head.contains(&ts), "{head}");
         assert!(!head.contains("正在读文件中"), "{head}");
         assert!(!text.contains("HALF"), "{text}");
@@ -1701,27 +1654,20 @@ mod tests {
             .expect("bob");
         assert_eq!(hit.x, bob.0);
         assert_eq!(hit.w, 3);
-        let copilot = cell_at(&term, "copilot").unwrap();
-        let bot = ui
-            .name_marks
-            .iter()
-            .find(|m| m.name == "copilot")
-            .expect("copilot");
-        assert_eq!((bot.x, bot.y, bot.w), (copilot.0, copilot.1, 7));
+        assert!(cell_at(&term, "copilot").is_none());
+        assert!(ui.name_marks.iter().all(|m| m.name != "copilot"));
         let ts = hhmm(1_700_000_000_000);
         let time = cell_at(&term, &ts).unwrap();
         assert!(ui.name_marks.iter().all(|m| m.x != time.0 || m.y != time.1));
     }
 
     #[test]
-    fn copilot_label_splits_into_two_names() {
-        let chips = name_chips("李雷 · copilot", "李雷 · copilot");
-        assert_eq!(chips.len(), 2);
+    fn agent_label_is_one_name_even_when_truncated() {
+        let chips = name_chips("李雷", "李雷");
+        assert_eq!(chips.len(), 1);
         assert_eq!(chips[0].name, "李雷");
         assert_eq!((chips[0].at, chips[0].w), (0, 4));
-        assert_eq!(chips[1].name, "copilot");
-        assert_eq!((chips[1].at, chips[1].w), (7, 7));
-        let cut = name_chips("李雷 · copilot", "李…");
+        let cut = name_chips("李雷", "李…");
         assert_eq!(cut.len(), 1);
         assert_eq!(cut[0].name, "李雷");
         assert_eq!(cut[0].w, UnicodeWidthStr::width("李…"));

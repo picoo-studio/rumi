@@ -549,16 +549,14 @@ mod tests {
         assert!(!text.contains("..."), "{text}");
         assert!(!text.contains('…'), "{text}");
         assert!(SPIN.iter().any(|s| text.contains(s)), "{text}");
-        assert!(text.contains("bob · copilot"), "{text}");
-        let head = text
-            .lines()
-            .find(|l| l.contains("bob · copilot"))
-            .unwrap_or("");
+        assert!(text.contains("bob"), "{text}");
+        assert!(!text.contains("copilot"), "{text}");
+        let head = text.lines().rev().find(|l| l.contains("bob")).unwrap_or("");
         assert!(head.contains("正在思考中"), "{head}");
         assert!(!head.contains(&hhmm(1_700_000_000_000)), "{head}");
         assert!(!text.contains("任务开"), "{text}");
         let col = UnicodeWidthStr::width(PROMPT) as u16;
-        assert_eq!(cell_x(&term, "bob · copilot").unwrap(), col - 1, "{text}");
+        assert_eq!(cell_x(&term, "bob").unwrap(), col - 1, "{text}");
         assert!(!text.contains("人在线"), "{text}");
         assert!(!text.contains('●'), "{text}");
     }

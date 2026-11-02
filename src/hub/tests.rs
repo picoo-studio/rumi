@@ -7,6 +7,27 @@ use std::path::PathBuf;
 use tokio::net::TcpStream;
 use tokio::time::{timeout, Duration};
 
+#[test]
+fn history_answer_uses_runner_name_without_engine_suffix() {
+    let mut entry = Hist::Prog {
+        job_id: "job".into(),
+        scope: Scope::Room,
+        asker: "alice".into(),
+        runner: "bob".into(),
+        to: None,
+        phase: Phase::Done,
+        text: "answer".into(),
+        ts: 0,
+    };
+    let line = hist_line(&entry).unwrap();
+    assert_eq!(line.from, "bob");
+    assert_eq!(line.text, "answer");
+    if let Hist::Prog { phase, .. } = &mut entry {
+        *phase = Phase::Thinking;
+    }
+    assert!(hist_line(&entry).is_none());
+}
+
 struct Conn {
     r: tokio::net::tcp::OwnedReadHalf,
     w: tokio::net::tcp::OwnedWriteHalf,

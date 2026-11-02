@@ -122,7 +122,7 @@ pub(super) fn hist_line(h: &Hist) -> Option<Line> {
             phase,
             ..
         } if *phase == Phase::Done => Some(Line {
-            from: format!("{runner}·copilot"),
+            from: runner.clone(),
             text: text.clone(),
         }),
         _ => None,
@@ -159,4 +159,3 @@ pub(super) fn stored_msg(item: &Hist) -> Option<ServerMsg> {
         _ => None,
     }
 }
-

@@ -1621,7 +1621,8 @@ mod boundary_tests {
             .lines()
             .find(|line| line.contains("检索 · templates"))
             .unwrap();
-        assert!(progress.contains("bob · copilot"), "{text}");
+        assert!(progress.contains("bob"), "{text}");
+        assert!(!progress.contains("copilot"), "{text}");
         assert!(!text.contains("接下来："), "{text}");
         assert_eq!(ui.bubbles.len(), 1);
         assert!(ui.bubbles[0].text.is_empty());
@@ -1633,7 +1634,7 @@ mod boundary_tests {
         apply_server(&mut ui, update("second", Phase::Done, "第二份总结"));
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
-        assert_eq!(text.matches("bob · copilot").count(), 2, "{text}");
+        assert_eq!(text.matches("bob").count(), 2, "{text}");
         assert!(!text.contains("接下来："), "{text}");
         assert!(!text.contains("收到："), "{text}");
         assert_eq!(ui.reply_marks.len(), 2, "每个任务总结单独引用");

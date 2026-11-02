@@ -24,6 +24,8 @@ Editing grants and `permissions.json` still apply. A completed answer is
 published once, without a second copy as a system notice.
 Identity prompts tell agents not to prefix or sign replies with their names;
 the interface already displays the sender.
+Agent headers, reply quotes, and history context show only the agent name,
+without an execution-engine suffix. Clicking the name mentions that agent.
 
 ### 任务报告
 
