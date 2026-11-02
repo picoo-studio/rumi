@@ -447,6 +447,8 @@ pub enum TaskAction {
     Pause,
     /// 启动待开始或已暂停的任务。
     Start,
+    /// 删除已结束或已暂停的任务（链上记 cleared，记录标 deleted）。
+    Delete,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

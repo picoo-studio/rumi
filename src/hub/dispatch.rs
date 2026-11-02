@@ -84,6 +84,8 @@ impl Inner {
             ClientMsg::TaskControl { id, action, .. } => {
                 if let Err(message) = self.control_task(&who, &id, action) {
                     self.send_to(name, &ServerMsg::Err { message });
+                    // 客户端可能已乐观移除（如 dd），按 hub 为准把列表推回去。
+                    self.send_tasks(name);
                 }
             }
             ClientMsg::Plan {

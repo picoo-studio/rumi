@@ -56,6 +56,25 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
                 Err("只能启动待开始或已暂停的任务")
             }
         }
+        TaskAction::Delete => {
+            if alive
+                || !matches!(
+                    status,
+                    "done"
+                        | "accepted"
+                        | "error"
+                        | "cancelled"
+                        | "failed"
+                        | "cleared"
+                        | "paused"
+                        | "blocked"
+                )
+            {
+                Err("先终止（qq）再删除")
+            } else {
+                Ok(())
+            }
+        }
         TaskAction::Resume => {
             if status == "cancelled" {
                 Err("任务已停止，不能续跑")
@@ -153,6 +172,7 @@ pub fn verb(action: TaskAction) -> &'static str {
         TaskAction::Pause => "暂停",
         TaskAction::Start => "启动",
         TaskAction::Resume => "继续",
+        TaskAction::Delete => "删除",
     }
 }
 
@@ -164,6 +184,7 @@ pub fn record(data: &Path, id: &str, action: TaskAction, who: &str, job_id: &str
         TaskAction::Pause => "control:pause",
         TaskAction::Start => "control:start",
         TaskAction::Resume => "control:resume",
+        TaskAction::Delete => "control:delete",
     };
     let cursor = rec.as_ref().map(|r| r.cursor).filter(|c| *c > 0);
     if let Some(rec) = rec.as_mut() {
@@ -179,6 +200,10 @@ pub fn record(data: &Path, id: &str, action: TaskAction, who: &str, job_id: &str
             TaskAction::Start | TaskAction::Resume => {
                 rec.pause_req = false;
                 rec.status = TaskStatus::Queued;
+            }
+            TaskAction::Delete => {
+                rec.pause_req = false;
+                rec.deleted = true;
             }
         }
         rec.updated_ms = crate::protocol::now_ms();

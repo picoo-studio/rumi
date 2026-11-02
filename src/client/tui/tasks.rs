@@ -111,23 +111,6 @@ impl State {
         self.delete_confirm.as_deref() == Some(selected)
     }
 
-    pub(super) fn delete_selected(&mut self) {
-        let Some(id) = self.selected.clone() else {
-            self.delete_confirm = None;
-            return;
-        };
-        match self.delete_confirm.as_deref() {
-            Some(confirm) if confirm == id => {
-                self.records.retain(|task| task.id != id);
-                self.delete_confirm = None;
-                self.selected = self.records.first().map(|task| task.id.clone());
-            }
-            _ => {
-                self.delete_confirm = Some(id);
-            }
-        }
-    }
-
     pub fn plan(
         &mut self,
         job_id: String,
@@ -705,6 +688,39 @@ pub(super) fn stop_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, 
     }
 }
 
+/// d：第一次提示，第二次删除。运行中/排队中不删；要先发给 hub，发不出去就不删。
+pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    let Some(task) = ui.tasks.selected_task() else {
+        ui.tasks.delete_confirm = None;
+        ui.toast = "先选中任务再删除".into();
+        return;
+    };
+    let (id, status, from) = (task.id.clone(), task.status.clone(), task.from.clone());
+    if !ui.tasks.delete_confirm_for(&id) {
+        ui.tasks.delete_confirm = Some(id);
+        ui.toast = "再按一次 d 删除当前任务".into();
+        return;
+    }
+    ui.tasks.delete_confirm = None;
+    if crate::jobs::control::check(TaskAction::Delete, &status, false).is_err() {
+        ui.toast = "运行中，先 qq 终止再删除".into();
+        return;
+    }
+    if from != ui.name {
+        ui.toast = "只能删除自己发起的任务".into();
+        return;
+    }
+    let msg = ClientMsg::TaskControl { id: id.clone(), action: TaskAction::Delete, from: None };
+    if !net.is_some_and(|net| net.try_send(msg).is_ok()) {
+        ui.toast = "还没连上，没删".into();
+        return;
+    }
+    // 乐观移除；hub 拒绝时会回 Err 并重推列表。
+    ui.tasks.records.retain(|task| task.id != id);
+    ui.tasks.selected = ui.tasks.records.first().map(|task| task.id.clone());
+    ui.toast = "已删除任务".into();
+}
+
 /// 其它键打断 qq 待确认。
 pub(super) fn cancel_stop(ui: &mut UiState) {
     if ui.tasks.stop_confirm.take().is_some() && ui.toast == "再按 q 终止" {
@@ -1166,35 +1182,40 @@ mod tests {
     }
 
     #[test]
-    fn task_delete_requires_second_d_key_after_confirmation_hint() {
+    fn task_delete_requires_second_d_key_and_sends_delete_to_hub() {
         let mut ui = super::super::tests::sample();
-        ui.tasks
-            .sync(vec![task("first", "queued"), task("second", "queued")]);
+        let mut first = task("first", "accepted");
+        first.from = ui.name.clone();
+        let mut run = task("run", "inflight");
+        run.from = ui.name.clone();
+        ui.tasks.sync(vec![first, task("second", "queued"), run]);
         set_page(&mut ui, Page::Tasks);
-        ui.tasks.selected = Some("first".into());
         let mut hist = super::super::input::InputHist::default();
-        let event = Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
-        let _ = super::super::handle_key(&mut ui, event, &mut hist, None, &mut None);
-        assert_eq!(ui.tasks.delete_confirm.as_deref(), Some("first"));
+        let d = || Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        // 未连上：不删，提示。
+        ui.tasks.selected = Some("first".into());
+        let _ = super::super::handle_key(&mut ui, d(), &mut hist, None, &mut None);
         assert_eq!(ui.toast, "再按一次 d 删除当前任务");
-        let _ = super::super::handle_key(
-            &mut ui,
-            Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
-            &mut hist,
-            None,
-            &mut None,
-        );
-        assert_eq!(ui.tasks.delete_confirm, None);
-        assert_eq!(ui.tasks.selected.as_deref(), Some("second"));
-        assert_eq!(
-            ui.tasks
-                .records
-                .iter()
-                .map(|task| task.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["second"]
-        );
+        let _ = super::super::handle_key(&mut ui, d(), &mut hist, None, &mut None);
+        assert_eq!(ui.toast, "还没连上，没删");
+        assert!(ui.tasks.records.iter().any(|t| t.id == "first"));
+        // 连上：发 Delete 并本地移除。
+        let (tx, mut rx) = mpsc::channel(4);
+        let _ = super::super::handle_key(&mut ui, d(), &mut hist, Some(&tx), &mut None);
+        let _ = super::super::handle_key(&mut ui, d(), &mut hist, Some(&tx), &mut None);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::TaskControl { id, action: TaskAction::Delete, .. }) if id == "first"
+        ));
         assert_eq!(ui.toast, "已删除任务");
+        assert!(!ui.tasks.records.iter().any(|t| t.id == "first"));
+        // 运行中：不发，提示先终止。
+        ui.tasks.selected = Some("run".into());
+        let _ = super::super::handle_key(&mut ui, d(), &mut hist, Some(&tx), &mut None);
+        let _ = super::super::handle_key(&mut ui, d(), &mut hist, Some(&tx), &mut None);
+        assert_eq!(ui.toast, "运行中，先 qq 终止再删除");
+        assert!(rx.try_recv().is_err());
+        assert!(ui.tasks.records.iter().any(|t| t.id == "run"));
     }
 
     #[test]

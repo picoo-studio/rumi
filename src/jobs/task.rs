@@ -124,6 +124,8 @@ pub struct TaskRecord {
     pub workflow_id: Option<String>,
     /// 用户按了暂停：当前 job 的「已停止」终态记成 paused 而不是 cancelled。
     pub pause_req: bool,
+    /// 用户删除了：tasks 页 / 列表不再显示。
+    pub deleted: bool,
     pub created_ms: u64,
     pub updated_ms: u64,
 }
@@ -167,8 +169,19 @@ pub fn load(data: &Path, id: &str) -> Option<TaskRecord> {
     }
 }
 
-/// 全部可读的任务记录，新的在前。损坏的跳过。
+/// 标了 deleted 的任务 id。
+fn deleted_ids(data: &Path) -> std::collections::HashSet<String> {
+    all(data).into_iter().filter(|r| r.deleted).map(|r| r.id).collect()
+}
+
+/// 全部可读的任务记录（不含已删除），新的在前。损坏的跳过。
 pub fn list(data: &Path) -> Vec<TaskRecord> {
+    let mut out = all(data);
+    out.retain(|r| !r.deleted);
+    out
+}
+
+fn all(data: &Path) -> Vec<TaskRecord> {
     let Ok(entries) = std::fs::read_dir(dir(data)) else {
         return Vec::new();
     };
@@ -504,6 +517,8 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
     let mut tasks = super::task_list(rows, person);
     let recs: HashMap<String, TaskRecord> =
         list(data).into_iter().map(|r| (r.id.clone(), r)).collect();
+    let deleted: HashSet<String> = deleted_ids(data);
+    tasks.retain(|task| !deleted.contains(&task.id));
     for task in &mut tasks {
         if let Some(rec) = recs.get(&task.id) {
             task.kind = kind_str(rec.kind).into();
@@ -525,6 +540,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             || !row.parent.is_empty()
             || !matches!(row.phase.as_str(), "queued" | "inflight")
             || known.contains(&row.id)
+            || deleted.contains(&row.id)
         {
             continue;
         }
@@ -729,6 +745,50 @@ mod tests {
             kind: kind.into(),
             scope: scope.into(),
         }
+    }
+
+    #[test]
+    fn deleted_task_stays_gone_after_reload_and_is_not_revived() {
+        use crate::protocol::TaskAction;
+        let data = tmp("delete");
+        let put = |id: &str, phase: &str, kind: &str, ts: u64| {
+            super::super::persist_meta(
+                &data, id, "bob", "max", phase, "目标", "", ts, "", 1, kind, "room", "",
+            )
+        };
+        put("t-done", "done", "task", 10);
+        put("t-run", "inflight", "task", 11);
+        put("chat-run", "inflight", "", 12);
+        save(&data, &TaskRecord { id: "t-done".into(), ..Default::default() }).unwrap();
+        let load_view = || {
+            let rows = super::super::query(
+                &data,
+                &super::super::JobQuery { id: None, limit: usize::MAX },
+            );
+            view(&data, &rows, "bob").into_iter().map(|t| t.id).collect::<Vec<_>>()
+        };
+        assert_eq!(load_view().len(), 3);
+        // 运行中拒绝；终态 / paused 可删；hub 里还活着也拒绝。
+        assert!(super::super::control::check(TaskAction::Delete, "inflight", false).is_err());
+        assert!(super::super::control::check(TaskAction::Delete, "queued", false).is_err());
+        assert!(super::super::control::check(TaskAction::Delete, "paused", true).is_err());
+        for s in ["done", "accepted", "error", "cancelled", "paused"] {
+            assert!(super::super::control::check(TaskAction::Delete, s, false).is_ok(), "{s}");
+        }
+        // 模拟 hub 删除：链上 cleared + 记录 deleted。
+        put("t-done", "cleared", "", 20);
+        super::super::control::record(&data, "t-done", TaskAction::Delete, "bob", "t-done");
+        // kind 为空的 inflight 普通派发清掉后不被补充循环复活。
+        put("chat-run", "cleared", "", 21);
+        let ids = load_view();
+        assert_eq!(ids, vec!["t-run".to_string()], "{ids:?}");
+        assert!(load(&data, "t-done").unwrap().deleted);
+        assert!(list(&data).iter().all(|r| r.id != "t-done"));
+        // 只有 deleted 标记、链上没 cleared，也不显示。
+        put("t-x", "done", "task", 30);
+        save(&data, &TaskRecord { id: "t-x".into(), deleted: true, ..Default::default() }).unwrap();
+        assert!(!load_view().contains(&"t-x".to_string()));
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

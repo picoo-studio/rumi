@@ -263,17 +263,7 @@ pub(super) fn room_key(
                 return false;
             }
             KeyCode::Char('d' | 'D') => {
-                if let Some(selected) = ui.tasks.selected_id() {
-                    let first_press = !ui.tasks.delete_confirm_for(selected);
-                    ui.tasks.delete_selected();
-                    ui.toast = if first_press {
-                        "再按一次 d 删除当前任务".into()
-                    } else {
-                        "已删除任务".into()
-                    };
-                } else {
-                    ui.toast = "先选中任务再删除".into();
-                }
+                tasks::delete_key(ui, net_tx);
                 return false;
             }
             KeyCode::Up => {

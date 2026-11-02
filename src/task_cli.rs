@@ -76,6 +76,7 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
                 "pause" => TaskAction::Pause,
                 "start" => TaskAction::Start,
                 "resume" => TaskAction::Resume,
+                "delete" => TaskAction::Delete,
                 other => return fail(format!("未知动作 {other}")),
             };
             control(&data, &opts, id, action).await
@@ -225,8 +226,8 @@ fn print_help() {
     println!(
         "rumi task [list] [--limit N]\n\
          rumi task show <id>\n\
-         rumi task stop|pause|start|resume <id> [--from 名字] [--host H --port P --token T]\n\
+         rumi task stop|pause|start|resume|delete <id> [--from 名字] [--host H --port P --token T]\n\
          \n\
-         pause 可续跑；stop 后不能续跑；resume 从上次未完成的步骤接着做。"
+         pause 可续跑；stop 后不能续跑；resume 从上次未完成的步骤接着做；delete 只删已结束或已暂停的任务。"
     );
 }

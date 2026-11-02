@@ -282,9 +282,41 @@ impl Inner {
             .jobs
             .values()
             .any(|job| job.id == task.job_id || job.parent == task.job_id);
-        crate::jobs::control::check(action, &task.status, alive)?;
+        // 与 tasks 页一致：hub 里已没有的排队/执行任务按 paused 算（可删除）。
+        let mut shown = task.clone();
+        crate::jobs::task::pause_orphan(&mut shown, alive);
+        let status = if action == TaskAction::Delete { &shown.status } else { &task.status };
+        crate::jobs::control::check(action, status, alive)?;
         let rec = crate::jobs::task::load(&self.data, &task.id);
         match action {
+            TaskAction::Delete => {
+                // 链上记 cleared（task_list / view / pending_tasks 都认），记录标 deleted；落盘后重启也不回来。
+                let ts = now_ms();
+                let mut ids = vec![task.job_id.clone()];
+                if task.id != task.job_id {
+                    ids.push(task.id.clone());
+                }
+                for job_id in &ids {
+                    crate::jobs::persist_meta(
+                        &self.data, job_id, "", "", "cleared", "", "", ts, "", 0, "", "", "",
+                    );
+                }
+                if rec.is_none() {
+                    crate::jobs::task::save(
+                        &self.data,
+                        &crate::jobs::task::TaskRecord {
+                            id: task.id.clone(),
+                            title: task.title.clone(),
+                            runner: task.runner.clone(),
+                            created_ms: ts,
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|error| format!("删除记录保存失败：{error}"))?;
+                }
+                crate::jobs::control::record(&self.data, &task.id, action, who, &task.job_id);
+                self.publish_tasks();
+            }
             TaskAction::Stop | TaskAction::Pause => {
                 crate::jobs::control::record(&self.data, &task.id, action, who, &task.job_id);
                 let Some(job) = self.jobs.get_mut(&task.job_id) else {
