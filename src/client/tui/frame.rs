@@ -7,7 +7,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::paint::{fit, scrollbar, PROMPT};
+use super::paint::{fit, scrollbar, span_width, PROMPT};
 use super::{composer, status, suggest, sync_comp, tasks, transcript, UiState};
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
@@ -165,6 +165,7 @@ fn active_lines(
         header.push(Span::raw(" ".repeat(indent)));
     }
     header.extend(super::activity::pool_spans(ui));
+    let prefix = span_width(&header) + 2;
     let summary = match hidden {
         [] => None,
         [mark] => Some(format!("正在执行 {}", mark.text)),
@@ -186,7 +187,7 @@ fn active_lines(
     if let Some(summary) = summary {
         header.push(Span::raw("  "));
         header.push(Span::styled(
-            fit(&summary, cols.saturating_sub(indent + 7).max(1)),
+            fit(&summary, cols.saturating_sub(prefix).max(1)),
             style,
         ));
     }
@@ -522,13 +523,68 @@ mod tests {
         ui.bubbles.push(other);
         add_history(&mut ui);
         term.draw(|f| draw(f, &mut ui)).unwrap();
-        assert!(frame_text(&term).contains("正在思考中"));
+        let text = frame_text(&term);
+        assert!(text.contains("正在执行"), "{text}");
         assert!(ui.active_toggle.is_none());
         for height in 0..8 {
             term.resize(ratatui::layout::Rect::new(0, 0, 8, height))
                 .unwrap();
             term.draw(|f| draw(f, &mut ui)).unwrap();
         }
+    }
+
+    #[test]
+    fn pinned_activity_keeps_pool_and_running_text_on_one_aligned_row() {
+        let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
+        let mut ui = sample();
+        let mut other = ui.bubbles[1].clone();
+        other.from = "carol".into();
+        other.job_id = Some("other".into());
+        other.phase = Phase::Streaming;
+        other.status = "正在验证".into();
+        ui.bubbles.push(other);
+        add_history(&mut ui);
+        let mut hist = InputHist {
+            items: Vec::new(),
+            pos: None,
+        };
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let toggle = ui.active_toggle.unwrap();
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            handle_key(
+                &mut ui,
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column: toggle.x,
+                    row: toggle.y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &mut hist,
+                None,
+                &mut None,
+            );
+        }
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let pool_x = cell_x(&term, "◌/◌/◌")
+            .or_else(|| cell_x(&term, "○/○/○"))
+            .or_else(|| cell_x(&term, "●/●/●"))
+            .unwrap();
+        let pool_y = cell_y(&term, "◌/◌/◌")
+            .or_else(|| cell_y(&term, "○/○/○"))
+            .or_else(|| cell_y(&term, "●/●/●"))
+            .unwrap();
+        let text = frame_text(&term);
+        assert!(text.contains("正在执行"), "{text}");
+        let running_y = cell_y(&term, "▼").unwrap();
+        assert_eq!(pool_y, running_y);
+        assert_eq!(
+            pool_x,
+            UnicodeWidthStr::width(PROMPT) as u16 - 1,
+            "pool x={pool_x}"
+        );
     }
 
     #[test]

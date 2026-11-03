@@ -365,4 +365,12 @@ mod tests {
         }
         assert!(actions("accepted").is_empty());
     }
+
+    #[test]
+    fn detail_uses_numeric_priority_value() {
+        let mut task = task();
+        task.priority = 12;
+        let rows = detail(&task, &[], None, "now");
+        assert!(rows.contains(&Detail::Meta("优先级 12（数值越大越先执行）".into())));
+    }
 }

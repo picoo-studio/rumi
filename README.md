@@ -45,7 +45,7 @@ Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可
   待执行数量不设上限，持久化到 `log/queue.json`，重启恢复排队，出队重检冲突，不抢占。
   `/task --priority 10 --resource project-x @agent 内容` 设置优先级和共享资源标识；
   数值越大越优先（默认 0），同优先级按提交顺序，冲突项等待但不挡住独立任务。
-  Tasks 中显示排队序号、优先级和资源；`/task priority 完整任务id 20` 修改优先级，
+  Tasks 中显示排队序号、优先级分级（P0/P1/P2）和资源；`/task priority 完整任务id 20` 修改优先级，
   `/task resources 完整任务id project-x,device-y` 更新资源（`-` 清空，执行中不可修改资源）。
   `/task pause|stop|resume|start|delete 完整任务id` 只控制指定任务；指代不明不执行。
   命令行同样支持 `rumi task update ID --priority 20 --resource project-x`，

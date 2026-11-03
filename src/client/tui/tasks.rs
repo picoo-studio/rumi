@@ -569,7 +569,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             if selected { "›" } else { " " },
             label(&task.status),
             if task.queue_order > 0 {
-                format!("#{} P{} ", task.queue_order, task.priority)
+                format!(
+                    "#{} {} ",
+                    task.queue_order,
+                    task.priority
+                )
             } else {
                 String::new()
             },
@@ -1230,7 +1234,7 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let text = super::super::tests::frame_text(&terminal);
-        assert!(text.contains("#1 P12"));
+        assert!(text.contains("#1 12"));
         assert!(text.contains("计划执行"));
         assert!(text.contains("资源：project"));
     }

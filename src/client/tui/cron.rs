@@ -700,11 +700,28 @@ mod tests {
             cron.name = "same-title".into();
             ui.tasks.sync(vec![Task {
                 id: "same".into(),
+                job_id: "same".into(),
                 title: cron.name.clone(),
                 status: "queued".into(),
                 scope: Scope::Room,
+                peer: None,
+                from: String::new(),
                 runner: "worker".into(),
-                ..Default::default()
+                result: String::new(),
+                updated_ms: 0,
+                priority: 0,
+                resources: Vec::new(),
+                queue_order: 0,
+                todos: Vec::new(),
+                kind: String::new(),
+                source: String::new(),
+                cursor: 0,
+                steps: Vec::new(),
+                goal: String::new(),
+                scope_note: String::new(),
+                no_go: Vec::new(),
+                acceptance: Vec::new(),
+                cron: String::new(),
             }]);
             ui.tasks.sync_crons(vec![cron]);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
