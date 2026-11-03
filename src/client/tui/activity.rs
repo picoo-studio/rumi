@@ -233,12 +233,27 @@ mod tests {
                     let x = rows[y].find(&symbol).unwrap();
                     let current = (x, y, symbol.width(), 1);
                     assert_eq!(*geometry.get_or_insert(current), current);
-                    assert!(rows[y].contains(status), "{output}");
-                    assert!(
-                        rows[y].contains(super::super::transcript::SPIN[spin]),
+                    let prefix = format!(
+                        "{}{symbol}  ",
+                        " ".repeat(
+                            UnicodeWidthStr::width(super::super::paint::PROMPT).saturating_sub(1)
+                        )
+                    );
+                    let summary = format!(
+                        "{}  {} {status}",
+                        ui.bubbles[1].from,
+                        super::super::transcript::SPIN[spin]
+                    );
+                    let expected = super::super::paint::fit(
+                        &summary,
+                        (ui.transcript_size.0 as usize).saturating_sub(prefix.width()),
+                    );
+                    assert_eq!(
+                        rows[y].trim_end(),
+                        format!("{prefix}{expected}"),
                         "{output}"
                     );
-                    assert_eq!(output.matches(status).count(), 1, "{output}");
+                    assert!(!rows[y].contains("正在执行"), "{output}");
                 }
             }
         }
@@ -409,16 +424,16 @@ mod tests {
                 assert!(circle_y >= (ui.transcript_origin.1 + ui.transcript_size.1) as usize);
                 let buffer = term.backend().buffer();
                 let right = ui.transcript_origin.0 + ui.transcript_size.0;
-                let row = (ui.transcript_origin.0..right)
-                    .map(|x| buffer[(x, circle_y as u16)].symbol())
-                    .collect::<String>();
+                let row = output.lines().nth(circle_y).unwrap();
                 let symbol_x = row.find("●/●/○").unwrap();
                 assert!(row.contains("●/●/○"), "pool symbols missing: {row:?}");
                 assert_eq!(
                     symbol_x,
                     UnicodeWidthStr::width(super::super::paint::PROMPT).saturating_sub(1)
                 );
-                assert!(row.contains("正在思考中"), "{row:?}");
+                if width >= 32 {
+                    assert!(row.contains("正在思考中"), "{row:?}");
+                }
                 assert!(row.trim_end().width() <= ui.transcript_size.0 as usize);
                 assert!(buffer[(right, circle_y as u16)].symbol().trim().is_empty());
                 assert!(!row.contains("后台"));

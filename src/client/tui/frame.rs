@@ -7,7 +7,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::paint::{fit, scrollbar, PROMPT};
+use super::paint::{fit, scrollbar, span_width, PROMPT};
 use super::{composer, status, suggest, sync_comp, tasks, transcript, UiState};
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
@@ -167,7 +167,7 @@ fn active_lines(
     header.extend(super::activity::pool_spans(ui));
     let summary = match hidden {
         [] => None,
-        [mark] => Some(format!("正在执行 {}", mark.text)),
+        [mark] => Some(mark.text.clone()),
         _ => Some(format!(
             "{} {} 人正在执行 · {}",
             if ui.active_expanded { "▼" } else { "▶" },
@@ -185,10 +185,10 @@ fn active_lines(
     };
     if let Some(summary) = summary {
         header.push(Span::raw("  "));
-        header.push(Span::styled(
-            fit(&summary, cols.saturating_sub(indent + 7).max(1)),
-            style,
-        ));
+        let remaining = cols.saturating_sub(span_width(&header));
+        if remaining > 0 {
+            header.push(Span::styled(fit(&summary, remaining), style));
+        }
     }
     let mut rows = vec![Line::from(super::paint::clip_spans(header, cols))];
     if hidden.len() > 1 && ui.active_expanded {
@@ -433,6 +433,8 @@ mod tests {
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
         assert!(text.contains("正在思考中"), "{text}");
+        assert!(!text.contains("正在执行"), "{text}");
+        assert!(!text.contains("正在执行 正在"), "{text}");
         let y = cell_y(&term, "bob").unwrap();
         assert_eq!(y, ui.transcript_origin.1 + ui.transcript_size.1, "{text}");
         assert!(y < cell_y(&term, "❯").unwrap(), "{text}");
@@ -441,6 +443,41 @@ mod tests {
         ui.bubbles[1].phase = Phase::Done;
         term.draw(|f| draw(f, &mut ui)).unwrap();
         assert!(!frame_text(&term).contains("正在思考中"));
+    }
+
+    #[test]
+    fn pinned_activity_keeps_pool_and_running_text_on_one_aligned_row() {
+        let mut ui = sample();
+        let name = ui.bubbles[1].from.clone();
+        add_history(&mut ui);
+        for width in [8, 20, 32, 72] {
+            let mut term = Terminal::new(TestBackend::new(width, 18)).unwrap();
+            for status in ["正在思考中", "正在验证", "正在验证较长的执行结果与测试输出"]
+            {
+                ui.bubbles[1].status = status.into();
+                term.draw(|f| draw(f, &mut ui)).unwrap();
+                let output = frame_text(&term);
+                let pool = super::super::activity::pool_line(&ui, width).to_string();
+                let row = output.lines().find(|row| row.contains(&pool)).unwrap();
+                let indent = UnicodeWidthStr::width(PROMPT).saturating_sub(1);
+                let prefix = format!("{}{pool}  ", " ".repeat(indent));
+                let summary = format!("{name}  {} {status}", SPIN[ui.spin % SPIN.len()]);
+                let remaining = (ui.transcript_size.0 as usize)
+                    .saturating_sub(UnicodeWidthStr::width(prefix.as_str()));
+                if remaining > 0 {
+                    let expected = format!("{prefix}{}", super::fit(&summary, remaining));
+                    assert_eq!(row.trim_end(), expected.trim_end(), "{output}");
+                }
+                assert_eq!(cell_x(&term, &pool), Some(indent as u16), "{output}");
+                assert_eq!(
+                    cell_y(&term, &pool),
+                    Some(ui.transcript_origin.1 + ui.transcript_size.1),
+                    "{output}"
+                );
+                assert!(!row.contains("正在执行"), "{row}");
+                assert!(UnicodeWidthStr::width(row.trim_end()) <= ui.transcript_size.0 as usize);
+            }
+        }
     }
 
     #[test]
@@ -515,7 +552,7 @@ mod tests {
 
     #[test]
     fn pinned_activity_deduplicates_people_and_handles_small_windows() {
-        let mut term = Terminal::new(TestBackend::new(20, 8)).unwrap();
+        let mut term = Terminal::new(TestBackend::new(32, 8)).unwrap();
         let mut ui = sample();
         let mut other = ui.bubbles[1].clone();
         other.job_id = Some("second".into());

@@ -1231,8 +1231,27 @@ mod tests {
             .unwrap();
         let text = super::super::tests::frame_text(&terminal);
         assert!(text.contains("#1 P12"));
+        assert!(text.contains("#2 P1"));
+        assert!(text.contains("优先级 P12（数值越大越先执行）"));
         assert!(text.contains("计划执行"));
         assert!(text.contains("资源：project"));
+        for priority in [0, 9, 10, -5, i32::MIN, i32::MAX] {
+            ui.tasks
+                .records
+                .iter_mut()
+                .find(|task| task.id == "high")
+                .unwrap()
+                .priority = priority;
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let text = super::super::tests::frame_text(&terminal);
+            assert!(text.contains(&format!("#1 P{priority}")), "{text}");
+            assert!(
+                text.contains(&format!("优先级 P{priority}（数值越大越先执行）")),
+                "{text}"
+            );
+        }
     }
 
     #[test]

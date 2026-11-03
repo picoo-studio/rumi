@@ -174,7 +174,7 @@ pub(super) fn detail(
     }
     out.push(Detail::Blank);
     out.push(Detail::Meta(format!(
-        "优先级 {}（数值越大越先执行）",
+        "优先级 P{}（数值越大越先执行）",
         task.priority
     )));
     if task.queue_order > 0 {
@@ -260,6 +260,21 @@ mod tests {
                 ..TaskStep::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn priority_shows_literal_scheduler_value() {
+        for priority in [0, 1, 9, 10, 12, -5, i32::MIN, i32::MAX] {
+            let mut task = task();
+            task.priority = priority;
+            let rows = detail(&task, &[], None, "");
+            assert!(rows.contains(&Detail::Meta(format!(
+                "优先级 P{priority}（数值越大越先执行）"
+            ))));
+            assert!(!rows.contains(&Detail::Meta(format!(
+                "优先级 {priority}（数值越大越先执行）"
+            ))));
+        }
     }
 
     #[test]
