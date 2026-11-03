@@ -70,7 +70,7 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
                         | "blocked"
                 )
             {
-                Err("先终止（qq）再删除")
+                Err("先暂停或结束任务再删除")
             } else {
                 Ok(())
             }

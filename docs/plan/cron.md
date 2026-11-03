@@ -12,7 +12,7 @@
 1. **清理 = 归档后移除**：先导出到 `~/.rumi/log/archive/<YYYY-MM-DD>/` 并写索引，再从活跃列表移除；归档有保留期（默认 90 天，到期仅删归档目录，删前同样写索引）。
 2. **改进直接切分支实施并开 draft PR**，不自动合入。
 3. **固定在 Mac Studio 执行**（性能好且常在线）；SMC 不提交代码、不执行 cron。
-4. **沿用任务卡决策**：到点自动建一个 `source=cron` 的普通任务，走任务卡 / 验收闸门 / 过程记录，可在 Tasks 里暂停、终止。
+4. **沿用任务卡决策**：到点自动建一个 `source=cron` 的普通任务，走任务卡 / 验收闸门 / 过程记录，可在 Tasks 里暂停、继续（空格键提示为 `␣`）；Tasks 不再提供 `qq` 终止入口，底层终止接口保留。
 5. **不设硬上限**：不以轮数/时长强停 agent；用落盘引导、阶段进度、连续失败自动暂停等机制约束。
 
 ---
@@ -83,7 +83,7 @@
 3. **防重复触发**：触发前先原子写 `last_due = due_at`（写 json 再 rename），同一 `due_at` 只触发一次；hub 重启后读 `last_due` 去重。
 4. **机器归属**：只在 `machine` 在线时派给它的 runner；不在线记 `skipped(reason=machine_offline)`，按 on_miss 等下次上线补一次。其他机器永不执行。
 5. **重叠**：上次 `task_id` 仍未终态（含 paused/blocked）→ 记 `skipped(reason=overlap)`。
-6. **建任务**：按 `card` 模板生成普通 TaskRecord（source=cron），走现有派发、验收闸门、过程记录；用户可在 Tasks 里暂停 / 终止；用户手动终止不计入连续失败（fail_streak 不变）。
+6. **建任务**：按 `card` 模板生成普通 TaskRecord（source=cron），走现有派发、验收闸门、过程记录；用户可在 Tasks 里暂停 / 继续；通过底层接口手动终止不计入连续失败（fail_streak 不变）。
 7. **结果回写**：任务终态时回写 `last`、`fail_streak`（ok 清零、failed +1）；达 `pause_after` 自动暂停并通知。不重试。
 8. **时区**：只用 `tz` 计算，DST 不影响 Asia/Shanghai；表达式解析纯规则（自研 5 段解析或 `cron` crate，见 G）。
 
@@ -128,7 +128,7 @@
 - **预约行**：Tasks 页「待开始」分组展示只读「预约」行，由各启用 Cron 的 `next_run` 生成，不单独存数据；仅 24 小时内的显示，格式如「今天 03:00 · 每日归档清理」「明天 09:00 · 每周依赖检查」。预约行不可启停/删除/运行，回车跳到 Cron 页并选中该规则，管理操作只走对话命令。
 - **Cron → 任务**：Cron 页每条规则显示上次运行结果；回车跳到该次运行对应的任务详情（`last.task_id`）。
 - **任务 → Cron**：任务详情 `source=cron` 时顶部显示「来自定时：<名称>」，按键（Enter 于该行 / `g`）一键跳到 Cron 页对应规则。
-- 每次运行就是 `source=cron` 的普通任务，Tasks 里的暂停/终止/验收照常。
+- 每次运行就是 `source=cron` 的普通任务，Tasks 里的暂停/继续/验收照常。
 
 **页切换**：`tasks::Page` 新增 `Cron`；`toggle`（Tab / BackTab / `/tasks`）循环 `Current → Tasks → Cron → Current`；新增 `/cron` 直达。标题栏页签 `当前 | 任务 | 定时`。
 

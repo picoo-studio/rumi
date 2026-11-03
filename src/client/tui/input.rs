@@ -265,9 +265,6 @@ pub(super) fn room_key(
         }
     }
     if ui.tasks.page == tasks::Page::Tasks {
-        if key.code != KeyCode::Char('q') {
-            tasks::cancel_stop(ui);
-        }
         match key.code {
             KeyCode::BackTab => {
                 tasks::toggle_back(ui);
@@ -279,10 +276,6 @@ pub(super) fn room_key(
             }
             KeyCode::Char('n' | 'N') => {
                 tasks::begin_compose(ui, false, String::new());
-                return false;
-            }
-            KeyCode::Char('q') if key.modifiers.is_empty() => {
-                tasks::stop_key(ui, net_tx, std::time::Instant::now());
                 return false;
             }
             KeyCode::Char(' ') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
