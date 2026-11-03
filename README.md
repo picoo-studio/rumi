@@ -321,12 +321,13 @@ workspace's independent conversation lane, shared background task pool, and edit
 permissions. Existing `rumi` mount rows migrate to `rumi-bot`.
 `rumi send --to rumi-bot` (also `--to rumi` or `--to copilot`) uses that same pool, not a separate plain-chat
 backend. The hub sends its description with each rumi job, so remote execution
-uses the hub's current description too. The automatic alias is not an extra
-choice for untargeted dispatch when other runners are available.
+uses the hub's current description too. Runner choices list the canonical
+`rumi-bot` target once, not its aliases.
 
 A dead process is noticed without waiting on the next stdout EOF. The next task starts a fresh process for that name only. Warming several names at reconnect does not queue them behind one shared lock.
 
 `rumi send` with no `--to` uses the names that can take a job. A saved name whose owner is away is left out while another backend is up. If the only listed name is away, the hub answers that the owner is away.
+The choices include `rumi-bot` when reachable; `--to` is resolved by the hub (including `rumi` / `copilot` aliases), while `--from` remains a notification label, not a room Join name.
 
 ```sh
 rumi send --to mac "修一下登录"

@@ -2814,7 +2814,8 @@ async fn rumi_mount_and_dispatch_use_the_current_description() {
     std::fs::write(data.join("agents/rumi.md"), &updated).unwrap();
     let mut dispatcher = Conn::ghost(hub.addr).await;
     let ok = until(&mut dispatcher, |m| matches!(m, ServerMsg::Ok { .. })).await;
-    assert!(matches!(ok, ServerMsg::Ok { agents, .. } if agents == vec!["owner"]));
+    assert!(matches!(ok, ServerMsg::Ok { agents, .. }
+        if agents == vec!["owner", RUMI]));
     dispatcher
         .send(&ClientMsg::Assign {
             text: "hello".into(),

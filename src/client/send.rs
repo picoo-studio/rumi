@@ -139,11 +139,6 @@ where
             return Err("名字 1-24，不能有空格或 /".into());
         }
     }
-    if let Some(who) = runner.as_deref() {
-        if !valid_name(who) {
-            return Err("名字 1-24，不能有空格或 /".into());
-        }
-    }
     Ok(Parsed::Send(SendOpts {
         from,
         runner,
@@ -232,7 +227,9 @@ fn watch_msg(watch: &mut Watch, msg: &ServerMsg) -> Step {
         } => {
             if !watch.acked
                 || asker != &watch.from
-                || runner != &watch.runner
+                || !(runner == &watch.runner
+                    || (crate::protocol::is_rumi(runner)
+                        && crate::protocol::is_rumi(&watch.runner)))
                 || !same_column(watch, *scope, to)
             {
                 return Step::Quiet;
@@ -476,6 +473,23 @@ mod tests {
     }
 
     #[test]
+    fn parse_runner_targets_and_source_labels_are_not_join_names() {
+        for alias in [crate::protocol::RUMI, "rumi", "copilot"] {
+            assert!(crate::protocol::is_rumi(alias));
+            for source in ["Fixture Relay", "rumi"] {
+                let opts = parse(&["--from", source, "--to", alias, "--no-wait", "ping"]);
+                assert_eq!(opts.runner.as_deref(), Some(alias));
+                assert_eq!(opts.from, source);
+                assert!(opts.no_wait);
+            }
+        }
+        // Runner lookup belongs to the hub, including rejection of unknown targets.
+        let opts = parse(&["--to", "missing/runner", "ping"]);
+        assert_eq!(opts.runner.as_deref(), Some("missing/runner"));
+        assert!(parse_send_args(args(&["--dm", crate::protocol::RUMI, "ping"])).is_err());
+    }
+
+    #[test]
     fn parse_rejects_bad_input() {
         assert_eq!(parse_send_args(args(&[])).unwrap_err(), "缺少任务文本");
         assert_eq!(parse_send_args(args(&["  "])).unwrap_err(), "缺少任务文本");
@@ -713,13 +727,17 @@ mod tests {
     }
 
     async fn join_agent(port: u16, name: &str) -> Client {
+        join_runner(port, name, false).await
+    }
+
+    async fn join_runner(port: u16, name: &str, editor: bool) -> Client {
         let mut client = Client::connect("127.0.0.1", port).await.unwrap();
         client
             .join(Join {
                 name: name.into(),
                 token: String::new(),
                 agent: true,
-                editor: false,
+                editor,
                 silent: false,
                 device: String::new(),
                 client_kind: ClientKind::Unknown,
@@ -801,6 +819,108 @@ mod tests {
             ServerMsg::Ok { room, .. } => room,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn send_rumi_aliases_wait_for_canonical_results_with_source_labels() {
+        let (hub, port, dir) = boot().await;
+        let mut runner = join_runner(port, "fixture-seat", true).await;
+        for alias in [crate::protocol::RUMI, "rumi", "copilot"] {
+            for (source, no_wait) in [
+                ("Fixture Relay", false),
+                ("rumi", false),
+                ("Fixture Relay", true),
+            ] {
+                let mut opts = parse(&[
+                    "--from",
+                    source,
+                    "--to",
+                    alias,
+                    "--port",
+                    &port.to_string(),
+                    "--data",
+                    dir.to_str().unwrap(),
+                    "--no-loop",
+                    "--timeout",
+                    "2",
+                    "fixture task",
+                ]);
+                opts.no_wait = no_wait;
+                let run = tokio::spawn(async move { execute(opts).await });
+                let ServerMsg::Job {
+                    job_id,
+                    scope,
+                    asker,
+                    to,
+                    rumi,
+                    text,
+                    ..
+                } = until_job(&mut runner).await
+                else {
+                    unreachable!();
+                };
+                assert!(rumi);
+                assert_eq!(asker, source);
+                assert_eq!(text, "fixture task");
+                runner
+                    .send(ClientMsg::Prog {
+                        job_id,
+                        scope,
+                        asker,
+                        to,
+                        phase: Phase::Done,
+                        text: "fixture result".into(),
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(run.await.unwrap(), 0, "alias: {alias}, source: {source}");
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn runner_choices_include_rumi_and_invalid_targets_are_rejected_by_hub() {
+        let (hub, port, dir) = boot().await;
+        let _runner = join_runner(port, "fixture-seat", true).await;
+        let mut dispatcher = Client::connect_silent("127.0.0.1", port, "").await.unwrap();
+        let agents = hello(&mut dispatcher).await.unwrap();
+        assert!(agents.iter().any(|name| name == crate::protocol::RUMI));
+        assert!(agents.iter().any(|name| name == "fixture-seat"));
+        let err = pick_runner(None, &agents).unwrap_err();
+        assert!(err.contains(crate::protocol::RUMI), "{err}");
+        for target in [None, Some("missing/runner"), Some("missing-runner")] {
+            dispatcher
+                .assign(
+                    "fixture task",
+                    "Fixture Relay",
+                    target.map(str::to_string),
+                    None,
+                )
+                .await
+                .unwrap();
+            let msg = tokio::time::timeout(Duration::from_secs(2), dispatcher.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let ServerMsg::Err { message } = msg else {
+                panic!("{msg:?}");
+            };
+            if let Some(target) = target {
+                assert_eq!(message, format!("{target} 不在线"));
+            } else {
+                assert!(message.contains("多个 runner"), "{message}");
+                assert!(message.contains(crate::protocol::RUMI), "{message}");
+            }
+        }
+        assert!(!room(port).await.iter().any(|h| matches!(
+            h,
+            Hist::Sys { text, .. } if text.contains("fixture task")
+        )));
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

@@ -192,11 +192,11 @@ impl Inner {
 
     pub(super) fn dispatch_agents(&self) -> Vec<String> {
         let live = self.reachable_agents();
-        let mut names = if live.is_empty() { self.agents() } else { live };
-        if names.len() > 1 {
-            names.retain(|name| name != RUMI);
+        if live.is_empty() {
+            self.agents()
+        } else {
+            live
         }
-        names
     }
 
     pub(super) fn backend_rows(&self) -> Vec<crate::protocol::Backend> {
