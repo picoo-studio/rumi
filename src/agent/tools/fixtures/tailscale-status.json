@@ -1,0 +1,28 @@
+{
+  "Self": {
+    "HostName": "host-self",
+    "DNSName": "host-self.tail.test.",
+    "TailscaleIPs": ["192.0.2.1"],
+    "Online": true,
+    "OS": "linux",
+    "User": "user-self"
+  },
+  "Peer": {
+    "peer-a": {
+      "HostName": "host-a",
+      "DNSName": "host-a.tail.test.",
+      "TailscaleIPs": ["192.0.2.2", "2001:db8::2"],
+      "Online": true,
+      "OS": "linux",
+      "User": "user-owner"
+    },
+    "peer-b": {
+      "HostName": "host-b.local",
+      "DNSName": "host-b.tail.test.",
+      "TailscaleIPs": ["192.0.2.3"],
+      "Online": false,
+      "OS": "linux",
+      "User": "user-owner"
+    }
+  }
+}

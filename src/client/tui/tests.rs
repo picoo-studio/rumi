@@ -15,6 +15,7 @@ pub(super) fn image() -> Image {
 pub(super) fn job(text: &str) -> JobReq {
     JobReq {
         job_id: text.into(),
+        runner: "worker".into(),
         scope: Scope::Room,
         asker: "ada".into(),
         to: None,

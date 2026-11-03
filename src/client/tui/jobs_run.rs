@@ -648,6 +648,21 @@ pub(super) async fn drive(
     log: Option<Arc<Mutex<RunLog>>>,
 ) -> Result<String, String> {
     opts.images = job.images.clone();
+    if !matches!(opts.kind, "chat" | "steer" | "compact") {
+        if let Some(data) = crate::data_dir() {
+            let store = crate::evidence::Store::new(data);
+            opts.prompt = store
+                .inject(&opts.cwd, &job.runner, opts.prompt)
+                .map_err(|error| format!("证据索引读取失败：{error}"))?;
+            if let Some(logged) = opts.prompt_log.take() {
+                opts.prompt_log = Some(
+                    store
+                        .inject(&opts.cwd, &job.runner, logged)
+                        .map_err(|error| format!("证据索引读取失败：{error}"))?,
+                );
+            }
+        }
+    }
     let (ev_tx, mut ev_rx) = mpsc::channel(32);
     let net2 = net.clone();
     let meta = job.clone();

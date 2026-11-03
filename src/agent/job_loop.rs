@@ -456,13 +456,16 @@ fn recover(iter: u32, max: u32, reason: &str) -> Verdict {
     }
 }
 
-/// 房间里给人看的正文。机器决定那一行拿掉。没有决定时原文不动。
+/// 房间里给人看的正文。移除机器决定与证据上报行。
 pub(crate) fn public_text(text: &str) -> String {
-    if !text.contains(MARK) {
+    if !text.contains(MARK) && !text.contains(crate::evidence::MARK) {
         return text.to_string();
     }
     let mut out = String::new();
     for line in text.lines() {
+        if line.trim().starts_with(crate::evidence::MARK) {
+            continue;
+        }
         let Some(at) = line.find(MARK) else {
             push_line(&mut out, line);
             continue;

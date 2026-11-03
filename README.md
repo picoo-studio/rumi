@@ -172,6 +172,50 @@ Local tools are registered in `src/agent/tools/` and advertised on `session.crea
 
 `rumi_echo` is the demo. `rumi_tailscale` is the built-in tailnet bridge: `action=status` lists current devices, and `action=ssh` runs a command on a target device with `tailscale ssh`. GitHub, Teambition, and DingTalk bridges register on this same hook later; they are not in this tree.
 
+For SSH, pass `{"action":"ssh","target":"user-x@host-a","command":"uname -s"}`.
+Every SSH call reads `tailscale status --json` and matches only its `Peer` list,
+including offline peers. HostName and MagicDNS match case-insensitive prefixes,
+ignoring trailing dots and `.local`; Tailscale IPs match exactly (IPv4 or IPv6).
+There must be exactly one matching peer, even if one of several matches is exact.
+Missing or ambiguous targets fail with candidate details; there is no guessed
+host or OS hostname lookup. SSH uses the matched peer's Tailscale IP, or MagicDNS
+if no valid IP is available.
+
+The SSH user comes only from explicit `user@host`, or an optional
+`~/.rumi/tailscale.json` file (always under HOME, independent of `--data` /
+`RUMI_DATA`). Create it yourself; rumi never writes or seeds it:
+
+```json
+{
+  "ssh_users": {
+    "host-a.tail.test": "user-x",
+    "host-b": "user-y"
+  }
+}
+```
+
+Config keys must match a peer's full HostName, MagicDNS, or IP, not a prefix;
+name comparison ignores case, trailing dots and `.local`. Conflicting aliases,
+invalid usernames, malformed JSON and unreadable files fail explicitly.
+Explicit users bypass the config. Missing users fail with supported target
+syntax; neither the local OS username nor the status owner is an SSH fallback.
+Keep this personal config out of Git (`.rumi/` is ignored in this repository).
+
+Errors distinguish `target_resolution_failed`, `target_ambiguous`,
+`ssh_user_required`, `config_error`, `ssh_user_denied`,
+`tailscale_check_required`, `network_unreachable`, `tailscale_status_failed`,
+and other `ssh_failed` errors. Check authorization errors include the complete
+original stderr: open its authorization URL in a browser once, then retry.
+Unknown SSH failures retain exit code and stderr rather than guessing a cause.
+To verify manually, list peers with `action=status` and `include_offline=true`,
+then run `uname -s` against an explicit fictional-example-style `user@host`
+replaced with your real peer/user. Try an ambiguous prefix, an unknown host,
+and a host without a configured user: all must fail before SSH. With explicit
+user omitted, the config above should select the corresponding user. A denied
+user, a peer requiring check, and an unreachable peer should report their
+respective categories without trying another user.
+Already running hub/TUI processes are not restarted or hot-patched.
+
 Every call goes through `PermissionPolicy` (`src/agent/perm.rs`): the data directory's `permissions.json`, the same allowlist as Copilot tool approvals. No file means allow-all. A name or wildcard in `allow` (for example `rumi_echo` or `rumi_*`) is what puts that tool on `session.create`.
 
 ### Add a tool
