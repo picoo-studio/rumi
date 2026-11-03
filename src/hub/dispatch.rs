@@ -395,6 +395,11 @@ impl Inner {
                 if job_host(job) != name || job.life != Life::Inflight {
                     return name.to_string();
                 }
+                if let Some(reason) = crate::agent::job_loop::guard_reason(&text) {
+                    let job = job.clone();
+                    self.record_guard(&job, &reason);
+                    return name.to_string();
+                }
                 match phase {
                     Phase::Pulse => self.update_execution(&job_id, &text),
                     Phase::Streaming | Phase::Replace => {

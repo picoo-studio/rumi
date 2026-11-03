@@ -158,6 +158,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guard_results_leave_the_runner_live_and_do_not_create_review_work() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let id = submit(&mut inner, "worker-fiction", 0, &[]);
+            let before = crate::jobs::task::load(&data, &id).unwrap();
+            for phase in [Phase::Done, Phase::Error] {
+                inner.finish_inflight("worker-fiction", &id, phase,
+                    "RUMI_LOOP {\"kind\":\"guard\",\"reason\":\"重复派发已忽略\"}".into());
+            }
+            assert_eq!(crate::jobs::task::load(&data, &id).unwrap(), before);
+            assert!(inner.jobs[&id].life == Life::Inflight);
+            assert!(inner.reviews.is_empty());
+            assert!(load_queue(&data).unwrap().is_empty());
+            assert_eq!(crate::jobs::task::read_log(&data, &id).iter().filter(|line| line["event"] == "guard").count(), 1);
+            inner.finish_inflight("worker-fiction", &id, Phase::Done, "真实执行成功".into());
+            let after = crate::jobs::task::load(&data, &id).unwrap();
+            assert_eq!(after.status, crate::jobs::task::TaskStatus::Done);
+            assert_eq!(after.result, "真实执行成功");
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_handoff_guard_preserves_a_successful_result() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let id = submit(&mut inner, "worker-fiction", 0, &[]);
+            let source = inner.jobs[&id].clone();
+            inner.finish_inflight("worker-fiction", &id, Phase::Done, "真实执行成功".into());
+            let before = crate::jobs::task::load(&data, &id).unwrap();
+            inner.reviews.clear();
+            inner.handoff(&source, &source.runner, "重复派发", "真实执行成功");
+            let mut relayed = source.clone();
+            relayed.relay_path.push("other-fiction".into());
+            inner.clients.insert("other-fiction".into(), Outbox::new());
+            inner.agents.insert("other-fiction".into());
+            assert!(inner.relay_answer(&relayed, "@other-fiction 重复派发"));
+            assert_eq!(crate::jobs::task::load(&data, &id).unwrap(), before);
+            assert!(inner.reviews.is_empty());
+            assert!(inner.jobs.is_empty());
+            assert!(load_queue(&data).unwrap().is_empty());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn queue_resolves_executor_and_host_without_substituting_the_asker() {
         let hub = hub().await;
         let data;

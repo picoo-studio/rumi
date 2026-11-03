@@ -90,6 +90,26 @@ pub(crate) fn has_marker(text: &str) -> bool {
     text.contains(MARK)
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ResultNotice {
+    Guard {
+        #[serde(default)]
+        reason: String,
+    },
+}
+
+pub(crate) fn guard_reason(text: &str) -> Option<String> {
+    let value = marked_value(text).ok().flatten()
+        .or_else(|| serde_json::from_str(text).ok())?;
+    let ResultNotice::Guard { reason } = serde_json::from_value(value).ok()?;
+    Some(if reason.trim().is_empty() {
+        "已忽略守卫结果（kind=guard）".into()
+    } else {
+        reason
+    })
+}
+
 pub(crate) fn is_task(text: &str) -> bool {
     marked_value(text)
         .ok()
@@ -427,7 +447,6 @@ pub(crate) fn technical_obstacle(reason: &str) -> bool {
         "执行者不在",
         "交接目标无效",
         "交接目标",
-        "同一链路不重复",
         "没上线",
         "未挂载",
         "未就绪",
@@ -652,6 +671,21 @@ fn field(value: &Value, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_guard_is_independent_of_notice_wording() {
+        assert_eq!(guard_reason(r#"{"kind":"guard","reason":"重复派发"}"#), Some("重复派发".into()));
+        assert_eq!(guard_reason("通知\nRUMI_LOOP {\"kind\":\"guard\",\"reason\":\"链路已处理\"}"), Some("链路已处理".into()));
+        assert!(guard_reason(r#"{"kind":"guard"}"#).is_some());
+    }
+
+    #[test]
+    fn guard_like_prose_and_malformed_metadata_are_not_guards() {
+        assert_eq!(guard_reason("同一链路不重复调用 agent"), None);
+        assert_eq!(guard_reason(r#"{"kind":"task","reason":"重复派发"}"#), None);
+        assert_eq!(guard_reason(r#"{"kind":"guard""#), None);
+        assert_eq!(guard_reason("RUMI_LOOP {\"decision\":\"done\"}"), None);
+    }
 
     fn input(text: &str, loop_on: bool, iter: u32, max: u32, failed: bool) -> Input<'_> {
         Input {

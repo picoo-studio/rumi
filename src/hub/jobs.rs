@@ -768,6 +768,18 @@ impl Inner {
         );
     }
 
+    pub(super) fn record_guard(&mut self, job: &Job, reason: &str) {
+        let id = crate::jobs::task::owner(&self.data, &job.id)
+            .unwrap_or_else(|| job.id.clone());
+        if crate::jobs::task::read_log(&self.data, &id).iter().any(|line| {
+            line["event"] == "guard" && line["job_id"] == job.id && line["note"] == reason
+        }) {
+            return;
+        }
+        crate::jobs::task::append_log(&self.data, &id, "guard", None, &job.id, reason);
+        self.note(&format!("{}：{reason}", shown_runner(job)));
+    }
+
     pub(super) fn assign(
         &mut self,
         runner: &str,
@@ -1134,6 +1146,11 @@ impl Inner {
         if phase == Phase::Done && text.is_empty() {
             text = job.answer.clone();
         }
+        if let Some(reason) = crate::agent::job_loop::guard_reason(&text) {
+            let job = job.clone();
+            self.record_guard(&job, &reason);
+            return;
+        }
         let stop = phase == Phase::Error && text == STOPPED;
         let Some(job) = self.jobs.remove(job_id) else {
             return;
@@ -1149,6 +1166,10 @@ impl Inner {
     }
 
     pub(super) fn settle(&mut self, mut job: Job, phase: Phase, full: String) {
+        if let Some(reason) = crate::agent::job_loop::guard_reason(&full) {
+            self.record_guard(&job, &reason);
+            return;
+        }
         if job.chat {
             self.emit_terminal(&job, phase, crate::agent::job_loop::public_text(&full));
             self.promote(&job.runner);
@@ -1455,8 +1476,7 @@ impl Inner {
             return;
         }
         if target == sender || job.relay_path.iter().any(|name| name == &target) {
-            self.mark_blocked(job, "同一链路不重复调用 agent");
-            self.queue_review(job, Phase::Blocked, "同一链路不重复调用 agent");
+            self.record_guard(job, "同一链路不重复调用 agent");
             return;
         }
         if self.runner_host(&target).is_none() {
@@ -1547,18 +1567,20 @@ impl Inner {
             return false;
         };
         let sender = shown_runner(job);
-        if body.is_empty() || target == sender {
+        if body.is_empty() {
             return false;
+        }
+        if target == sender {
+            self.record_guard(job, "同一链路不重复调用 agent");
+            return true;
         }
         if target == RUMI && !job.rumi && job.task {
             self.queue_review(job, Phase::Done, text);
             return true;
         }
         if job.relay_path.contains(&target) {
-            self.note(&format!(
-                "{sender} → {target} 未派发：同一链路不重复调用 agent。"
-            ));
-            return false;
+            self.record_guard(job, "同一链路不重复调用 agent");
+            return true;
         }
         if self.runner_host(&target).is_none() {
             self.note(&format!(
