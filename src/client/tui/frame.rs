@@ -52,10 +52,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         hidden.reverse();
         hidden_count = hidden.len();
         pinned = active_lines(ui, &hidden, work.width);
-        pinned.truncate(work.height.saturating_sub(1) as usize);
-        if work.height > 0 {
-            pinned.push(super::activity::pool_line(ui, work.width));
-        }
+        pinned.truncate(work.height as usize);
         let next_height = work.height as usize - pinned.len();
         if next_height == height {
             ui.scroll = scroll;
@@ -162,41 +159,52 @@ fn active_lines(
 ) -> Vec<Line<'static>> {
     let indent = UnicodeWidthStr::width(PROMPT).saturating_sub(1);
     let style = Style::default().fg(ui.palette.self_corner);
-    let row = |text: &str| {
-        let mut spans = Vec::new();
-        if indent > 0 {
-            spans.push(Span::raw(" ".repeat(indent)));
-        }
-        spans.push(Span::styled(
-            fit(text, (width as usize).saturating_sub(indent)),
+    let cols = width as usize;
+    let mut header = Vec::new();
+    if indent > 0 {
+        header.push(Span::raw(" ".repeat(indent)));
+    }
+    header.extend(super::activity::pool_spans(ui));
+    let summary = match hidden {
+        [] => None,
+        [mark] => Some(format!("正在执行 {}", mark.text)),
+        _ => Some(format!(
+            "{} {} 人正在执行 · {}",
+            if ui.active_expanded { "▼" } else { "▶" },
+            hidden.len(),
+            if ui.active_expanded {
+                "收起".to_string()
+            } else {
+                hidden
+                    .iter()
+                    .map(|m| m.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、")
+            }
+        )),
+    };
+    if let Some(summary) = summary {
+        header.push(Span::raw("  "));
+        header.push(Span::styled(
+            fit(&summary, cols.saturating_sub(indent + 7).max(1)),
             style,
         ));
-        Line::from(spans)
-    };
-    match hidden {
-        [] => Vec::new(),
-        [mark] => vec![row(&mark.text)],
-        _ => {
-            let mut rows = vec![row(&format!(
-                "{} {} 人处理中 · {}",
-                if ui.active_expanded { "▼" } else { "▶" },
-                hidden.len(),
-                if ui.active_expanded {
-                    "收起".to_string()
-                } else {
-                    hidden
-                        .iter()
-                        .map(|m| m.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("、")
-                }
-            ))];
-            if ui.active_expanded {
-                rows.extend(hidden.iter().map(|m| row(&m.text)));
-            }
-            rows
-        }
     }
+    let mut rows = vec![Line::from(super::paint::clip_spans(header, cols))];
+    if hidden.len() > 1 && ui.active_expanded {
+        rows.extend(hidden.iter().map(|mark| {
+            let mut spans = Vec::new();
+            if indent > 0 {
+                spans.push(Span::raw(" ".repeat(indent)));
+            }
+            spans.push(Span::styled(
+                fit(&mark.text, cols.saturating_sub(indent).max(1)),
+                style,
+            ));
+            Line::from(spans)
+        }));
+    }
+    rows
 }
 
 pub(super) fn click_active(ui: &mut UiState, x: u16, y: u16) -> bool {
@@ -476,7 +484,7 @@ mod tests {
             term.clear().unwrap();
             term.draw(|f| draw(f, &mut ui)).unwrap();
             let text = frame_text(&term);
-            assert!(text.contains("2 人处理中"), "{text}");
+            assert!(text.contains("2 人正在执行"), "{text}");
             assert_eq!(text.contains("正在验证"), expanded, "{text}");
             assert_eq!(text.contains("正在思考中"), expanded, "{text}");
             assert!(ui.input.is_empty());

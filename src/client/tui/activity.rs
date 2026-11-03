@@ -229,17 +229,13 @@ mod tests {
                     let output = frame_text(&term);
                     let rows: Vec<_> = output.lines().collect();
                     let symbol = pool_line(&ui, width).to_string();
-                    let y = rows
-                        .iter()
-                        .position(|row| row.starts_with(&symbol))
-                        .unwrap();
-                    assert_eq!(rows[y].trim_end(), symbol);
-                    let current = (0, y, symbol.width(), 1);
+                    let y = rows.iter().position(|row| row.contains(&symbol)).unwrap();
+                    let x = rows[y].find(&symbol).unwrap();
+                    let current = (x, y, symbol.width(), 1);
                     assert_eq!(*geometry.get_or_insert(current), current);
-                    let progress_y = rows.iter().position(|row| row.contains(status)).unwrap();
-                    assert!(progress_y < y, "{output}");
+                    assert!(rows[y].contains(status), "{output}");
                     assert!(
-                        rows[progress_y].contains(super::super::transcript::SPIN[spin]),
+                        rows[y].contains(super::super::transcript::SPIN[spin]),
                         "{output}"
                     );
                     assert_eq!(output.matches(status).count(), 1, "{output}");
@@ -416,10 +412,13 @@ mod tests {
                 let row = (ui.transcript_origin.0..right)
                     .map(|x| buffer[(x, circle_y as u16)].symbol())
                     .collect::<String>();
-                assert!(
-                    row.starts_with("●/●/○"),
-                    "pool is not left aligned: {row:?}"
+                let symbol_x = row.find("●/●/○").unwrap();
+                assert!(row.contains("●/●/○"), "pool symbols missing: {row:?}");
+                assert_eq!(
+                    symbol_x,
+                    UnicodeWidthStr::width(super::super::paint::PROMPT).saturating_sub(1)
                 );
+                assert!(row.contains("正在思考中"), "{row:?}");
                 assert!(row.trim_end().width() <= ui.transcript_size.0 as usize);
                 assert!(buffer[(right, circle_y as u16)].symbol().trim().is_empty());
                 assert!(!row.contains("后台"));
@@ -452,6 +451,10 @@ pub(super) fn show_process(ui: &UiState, bubble: &Bubble, latest: Option<&Bubble
 
 pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
     let cols = width as usize;
+    Line::from(paint::clip_spans(pool_spans(ui), cols)).left_aligned()
+}
+
+pub(super) fn pool_spans(ui: &UiState) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     for i in 0..BACKGROUND_SLOTS {
         if i > 0 {
@@ -467,5 +470,5 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
         };
         spans.push(Span::styled(symbol, Style::default().fg(color)));
     }
-    Line::from(paint::clip_spans(spans, cols)).left_aligned()
+    spans
 }
