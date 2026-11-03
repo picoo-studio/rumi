@@ -1,4 +1,4 @@
-# 证据缓存：索引骨架与第二刀闭环
+# 证据缓存：索引骨架与增量闭环
 
 状态：hub 强制注入、取证门面、增量游标、事件失效与收尾写回已接线。
 只复用版本可验证的摘要，不代替当前任务验收；不自动抓预览，不改 MCP 工具。
@@ -70,8 +70,15 @@ N 是去重筛选后未展示的条数；即使一条都放不下也显示计数
 - 每条显示“当前版本 X，取于版本 Y”；版本已变的摘要仍可定位旧结论，
   但明确标为“已变，需重取”。文件缺失、远端不可访问、无版本及非 git 对象显示
   “当前版本不可验证，需重取”，不假称命中。
-- AIDE 与其他有 cursor 的条目：显示 cursor 和“仅拉增量”。游标不是远端当前版本，
-  仍需带该游标拉取增量，再用 put 更新摘要/游标；不改 MCP 参数或工具实现。
+- AIDE 与其他有 cursor 的条目：显示 cursor、“仅拉增量”和可直接传入的
+  `incremental_args:{"since":…}`；get 命中也返回同一字段，miss 不返回参数。
+  规范的非负整数字符串转成 JSON 整数（包括零）；其他不透明游标原样保留字符串，
+  不丢前导零、不截断大整数。游标不是远端当前版本，不能据此宣称命中远端现状。
+  已核对现有 MCP `get_aide_session`：对象参数为 `session_id`，增量参数为数值
+  `since`，返回新游标为 `last_seq`（稳定事件时间戳；旧索引称 last_since）。
+  调用时 `session_id` 取条目 object，合并 `incremental_args`；收尾上报新
+  `last_seq` 的字符串到通用 cursor，框架沿现有 done/blocked 写回链路自动更新 index。
+  不新增 AIDE 专属索引字段、不猜会话对象、不改 MCP；非 since 型工具按自身契约映射 cursor。
 - `rumi evidence expire --event EVENT` 批量原子置过期，重复触发计数为零。
   发布后执行 `rumi evidence expire --event publish`，下一次派发不再注入这些预览。
   本刀提供手动事件入口，不声称已接真实发布回调。
@@ -131,6 +138,9 @@ continue、handoff、error、停止、断线、纯聊天不写。写回发生于
 正文格式为 `# <jobid>`、空行、`runner: <runner>`、空行、完整终稿（含上报行）。
 每条报告是独立单行 JSON，不能用 Markdown 代码围栏包住报告行；
 `source/object/summary` 必填，version 可空，cursor/cwd/invalidate_on 可选。
+增量完成后沿用相同 source/object/version，上报新 cursor 和增量摘要；同 key 原子覆盖，
+下一次注入和 get 即使用新游标。若依据版本确实变更则上报新 version，注入仍选最新对象条目。
+没有结构化上报不会从自然语言或日志猜游标；失败/未收尾任务不推进游标。
 基线报告必须包含实际命令范围及失败集合（空集合也明确写出）；关键结论使用 conclusion。
 上报零条时不生成伪正文或伪索引。幂等 upsert 保留其他 key，同 key 后一次覆盖。
 同任务续接（包括 done 后手动 Resume）按任务链根选中上一轮条目，注入时标明
@@ -220,9 +230,10 @@ hub::tests::loop_continues_hands_off_and_stops_at_the_cap
 rule='先用 rumi evidence get 核对当前版本，hit 复用摘要，需重取才采集；有 cursor 仅拉增量，取证后 put 更新。工具脚本统一放数据目录 evidence/tools/ 并直接引用，不复制到临时目录。done/blocked 前按 RUMI_EVIDENCE 单行 JSON 报告基线失败集合与关键结论；预览发布后执行 rumi evidence expire --event publish。'; test -f "${AGENT_FILE:?请先选择本人的 agents 文件}" && { grep -Fqx "$rule" "$AGENT_FILE" || printf '\n%s\n' "$rule" >> "$AGENT_FILE"; }
 ```
 
-## 下一刀（未做）
+## 后续（未做）
 
-- AIDE 真增量：采集真实 last_since、自动更新游标、调用工具时强制带 since。
+- AIDE 真实远端采集与强制工具拦截：已生成 since 参数并接好结构化 cursor 收尾，
+  未实际读取远端会话；agent 仍须执行增量调用并报告返回的 last_seq。
 - 发布回调自动触发通用事件；本刀只提供手动入口与默认 publish 失效声明。
 - 既有外部采集脚本的逐项迁移与真实采集链接入；本刀已创建/引用 evidence/tools/，
   未扫描或修改本机外部脚本、agents。
