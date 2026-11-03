@@ -94,11 +94,15 @@ pub(super) fn handle_cmd(
         } else {
             "还没连上，发不出去".into()
         };
+        restore_draft(ui, text);
         return false;
     }
     if let Some(route) = agent_route(ui, text) {
         match route {
-            AgentRoute::Bad(msg) => ui.toast = msg,
+            AgentRoute::Bad(msg) => {
+                ui.toast = msg;
+                restore_draft(ui, text);
+            }
             AgentRoute::Mine => sent(ui, text, send_ask(net_tx, text, None)),
             AgentRoute::Peer(to) => sent(ui, text, send_ask(net_tx, text, Some(&to))),
             AgentRoute::Rumi => sent(ui, text, send_ask(net_tx, text, Some(RUMI))),
@@ -116,14 +120,18 @@ pub(super) fn handle_cmd(
     false
 }
 
+fn restore_draft(ui: &mut UiState, text: &str) {
+    if ui.input.is_empty() {
+        ui.input = text.to_string();
+        ui.cursor = ui.input.chars().count();
+    }
+}
+
 /// 发送失败不静默：提示并把原文放回输入框。
 fn sent(ui: &mut UiState, text: &str, ok: bool) {
     if !ok {
         ui.toast = "没发出去（还没连上或队列满），消息留在输入框".into();
-        if ui.input.is_empty() {
-            ui.input = text.to_string();
-            ui.cursor = ui.input.chars().count();
-        }
+        restore_draft(ui, text);
     }
 }
 
@@ -492,6 +500,43 @@ mod boundary_tests {
                 assert_eq!(runner.as_deref(), Some(RUMI));
             }
             other => panic!("{other:?}"),
+        }
+        assert!(ui.input.is_empty());
+    }
+
+    #[test]
+    fn enter_rejected_message_restores_draft_with_toast() {
+        for (text, unnamed, busy) in [
+            ("连接中未发出的消息", true, true),
+            ("@unavailable-agent 未发出的消息", false, false),
+        ] {
+            let mut ui = sample();
+            ui.input = text.into();
+            ui.cursor = ui.input.chars().count();
+            if unnamed {
+                ui.name.clear();
+            }
+            ui.busy = busy;
+            let original = ui.input.clone();
+            let mut history = Vec::new();
+            let mut hist_pos = None;
+            let mut inflight = None;
+            let (tx, mut rx) = mpsc::channel(2);
+
+            super::input::room_key(
+                &mut ui,
+                enter(),
+                &mut history,
+                &mut hist_pos,
+                Some(&tx),
+                &mut inflight,
+            );
+
+            assert_eq!(ui.input, original, "{text}");
+            assert_eq!(ui.cursor, original.chars().count(), "{text}");
+            assert!(!ui.toast.is_empty(), "{text}");
+            assert_eq!(history, vec![text], "{text}");
+            assert!(rx.try_recv().is_err(), "{text}");
         }
     }
 
