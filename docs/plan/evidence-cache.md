@@ -80,8 +80,14 @@ N 是去重筛选后未展示的条数；即使一条都放不下也显示计数
   `last_seq` 的字符串到通用 cursor，框架沿现有 done/blocked 写回链路自动更新 index。
   不新增 AIDE 专属索引字段、不猜会话对象、不改 MCP；非 since 型工具按自身契约映射 cursor。
 - `rumi evidence expire --event EVENT` 批量原子置过期，重复触发计数为零。
-  发布后执行 `rumi evidence expire --event publish`，下一次派发不再注入这些预览。
-  本刀提供手动事件入口，不声称已接真实发布回调。
+  通用回调入口 `rumi evidence emit --event "$EVENT"` 复用同一 expire 实现，
+  输出 `{"event":…,"expired":…}`。事件名必须显式提供，匹配大小写、不解释业务语义；
+  一个事件匹配多条时在同一索引锁内批量原子过期，重复/无匹配均返回零。
+  选择 CLI 直接作用于本机数据目录，不新增 hub 协议：发布流程成功回调中执行
+  `rumi evidence --data "$RUMI_DATA" emit --event "$EVENT"`；hub 下次派发重读索引即生效，
+  不需要重启 hub/TUI。不广播到其他机器，不自动寻找 hub，不回收已派发的 prompt；
+  跨机回调须在 hub 所在机器执行，且指定 hub 相同的数据目录。这是各平台一致的
+  本地语义，不是分布式同步或已配置好的远端发布 webhook。
 
 ## 统一取证入口
 
@@ -98,6 +104,7 @@ rumi evidence get --key "$KEY" --version "$CURRENT_VERSION"
 rumi evidence put --json "$ENTRY_JSON"
 rumi evidence expire --key "$KEY"
 rumi evidence expire --event publish
+rumi evidence emit --event "$EVENT"
 rumi evidence --data "$RUMI_DATA" list
 ```
 
@@ -234,7 +241,8 @@ rule='先用 rumi evidence get 核对当前版本，hit 复用摘要，需重取
 
 - AIDE 真实远端采集与强制工具拦截：已生成 since 参数并接好结构化 cursor 收尾，
   未实际读取远端会话；agent 仍须执行增量调用并报告返回的 last_seq。
-- 发布回调自动触发通用事件；本刀只提供手动入口与默认 publish 失效声明。
+- 真实发布系统的回调配置；已提供 emit 通用本地入口，未修改外部发布流程，
+  不将任意工具调用或文字中的“发布”猜为事件。
 - 既有外部采集脚本的逐项迁移与真实采集链接入；本刀已创建/引用 evidence/tools/，
   未扫描或修改本机外部脚本、agents。
 - 工具调用级绕过关联与强制门面执行；本刀只记录门面命中及直接上报计数。

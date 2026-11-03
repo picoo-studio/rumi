@@ -12,6 +12,7 @@ rumi evidence [--data DIR] get --key KEY --version CURRENT_VERSION
 rumi evidence [--data DIR] put --json ENTRY_JSON
 rumi evidence [--data DIR] expire --key KEY
 rumi evidence [--data DIR] expire --event EVENT
+rumi evidence [--data DIR] emit --event EVENT
 put 接受完整索引条目；get 输出 hit 或需重取。list 包含过期条目。";
 
 pub(crate) fn entry(args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -56,6 +57,7 @@ fn execute(
         "get" => &["--key", "--version"],
         "put" => &["--json"],
         "expire" => &["--key", "--event"],
+        "emit" => &["--event"],
         _ => return Err(format!("未知 evidence 操作 {action}").into()),
     };
     for flag in flags.keys() {
@@ -85,6 +87,13 @@ fn execute(
             "expired": store.expire(flags.get("--key").copied(), flags.get("--event").copied())?,
         })
         .to_string()),
+        "emit" => {
+            let event = required("--event")?;
+            Ok(serde_json::json!({
+                "event": event, "expired": store.expire(None, Some(event))?,
+            })
+            .to_string())
+        }
         _ => unreachable!(),
     }
 }
@@ -133,5 +142,71 @@ mod tests {
         assert!(run(&["get", "--key"]).is_err());
         assert!(run(&["unknown"]).is_err());
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn evidence_emit_batch_is_generic_idempotent_and_data_scoped() {
+        let data = std::env::temp_dir().join(format!("rumi-emit-{}", crate::protocol::nid()));
+        let run = |args: &[&str]| {
+            execute(
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                |explicit| data.join(explicit.unwrap_or("selected")),
+            )
+        };
+        for (object, events) in [
+            ("fictional-first", vec!["custom-event"]),
+            ("fictional-second", vec!["custom-event", "other"]),
+            ("fictional-third", vec!["other"]),
+        ] {
+            let json = serde_json::json!({
+                "key":format!("custom:{object}@v"), "source":"custom", "object":object,
+                "version":"v", "fetched_at":1, "summary":"fictional evidence",
+                "invalidate_on":events,
+            })
+            .to_string();
+            run(&["put", "--json", &json]).unwrap();
+        }
+        assert_eq!(
+            run(&["emit", "--event", "custom-event"]).unwrap(),
+            "{\"event\":\"custom-event\",\"expired\":2}"
+        );
+        assert!(run(&["emit", "--event", "custom-event"])
+            .unwrap()
+            .contains("\"expired\":0"));
+        assert!(run(&["emit", "--data", "isolated", "--event", "other"])
+            .unwrap()
+            .contains("\"expired\":0"));
+        assert_eq!(
+            Store::new(&data.join("selected"))
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|e| e.expired == Some(true))
+                .count(),
+            2
+        );
+        assert!(run(&["expire", "--event", "other"])
+            .unwrap()
+            .contains("\"expired\":1"));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn evidence_emit_rejects_missing_blank_or_unrelated_flags() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-emit-invalid-{}", crate::protocol::nid()));
+        for args in [
+            vec!["emit"],
+            vec!["emit", "--event", " "],
+            vec!["emit", "--event", "custom", "--key", "fictional"],
+            vec!["emit", "--event", "custom", "--event", "other"],
+        ] {
+            assert!(execute(
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                |_| data.clone()
+            )
+            .is_err());
+        }
+        assert!(!data.exists());
     }
 }

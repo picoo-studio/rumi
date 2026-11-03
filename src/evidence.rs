@@ -253,7 +253,10 @@ impl Store {
     }
 
     pub fn expire(&self, key: Option<&str>, event: Option<&str>) -> io::Result<usize> {
-        if key.is_some() == event.is_some() || key == Some("") || event == Some("") {
+        if key.is_some() == event.is_some()
+            || key.is_some_and(|s| s.trim().is_empty())
+            || event.is_some_and(|s| s.trim().is_empty())
+        {
             return Err(invalid("expire 需要 key 或 --event，且不可同时指定"));
         }
         let _lock = self.lock()?;
