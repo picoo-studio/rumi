@@ -1,4 +1,4 @@
-//! Cron 只读页与对话命令。数据来自 hub 的 `ServerMsg::Crons`。
+//! Cron 页与对话命令。数据来自 hub 的 `ServerMsg::Crons`。
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -133,6 +133,18 @@ fn status_text(c: &CronItem) -> String {
     }
 }
 
+fn status_style(c: &CronItem, palette: &crate::client::theme::Palette) -> Style {
+    Style::default().fg(if !c.enabled {
+        palette.gold
+    } else {
+        match c.runs.last().map(|r| r.status.as_str()) {
+            Some("await_confirm") => palette.gold,
+            Some("started") => palette.accent,
+            _ => palette.online,
+        }
+    })
+}
+
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -146,7 +158,9 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     st.list = cols[0];
     if st.items.is_empty() {
         frame.render_widget(
-            Paragraph::new("在对话里说：/cron new 每天03:00 做什么").wrap(Wrap { trim: false }),
+            Paragraph::new("在对话里说：/cron new 每天03:00 做什么")
+                .style(Style::default().fg(ui.palette.dim))
+                .wrap(Wrap { trim: false }),
             area,
         );
         return;
@@ -177,83 +191,119 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
             } else {
                 Style::default().fg(ui.palette.dim)
             };
-            Line::from(Span::styled(
-                format!("{mark} {} · {}", c.name, c.human),
-                style,
-            ))
+            Line::from(vec![
+                Span::styled(mark, status_style(c, &ui.palette)),
+                Span::styled(format!(" {}", c.name), style),
+                Span::styled(
+                    format!(" · {}", c.human),
+                    if selected {
+                        style
+                    } else {
+                        Style::default().fg(ui.palette.dim)
+                    },
+                ),
+            ])
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), cols[0]);
     let Some(c) = st.current() else { return };
+    let head = Style::default()
+        .fg(ui.palette.mist)
+        .add_modifier(Modifier::BOLD);
+    let meta = Style::default().fg(ui.palette.dim);
+    let field = |label: &'static str, value: String| {
+        Line::from(vec![
+            Span::styled(label, Style::default().fg(ui.palette.mist)),
+            Span::raw(value),
+        ])
+    };
     let mut out = vec![
-        Line::from(Span::styled(
-            c.name.clone(),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(format!("计划：{}（{}，{}）", c.human, c.expr, c.tz)),
-        Line::from(format!("状态：{}", status_text(c))),
-        Line::from(format!(
-            "下次：{}",
+        Line::from(Span::styled(c.name.clone(), head)),
+        field("计划：", format!("{}（{}，{}）", c.human, c.expr, c.tz)),
+        Line::from(vec![
+            Span::styled("状态：", Style::default().fg(ui.palette.mist)),
+            Span::styled(status_text(c), status_style(c, &ui.palette)),
+        ]),
+        field(
+            "下次：",
             if c.enabled && c.next_run > 0 {
                 hhmm(c.next_run)
             } else {
                 "—".into()
-            }
-        )),
-        Line::from(format!(
-            "机器：{} · 执行：@{} · 创建：{}",
-            c.machine, c.runner, c.owner
+            },
+        ),
+        Line::from(Span::styled(
+            format!(
+                "机器：{} · 执行：@{} · 创建：{}",
+                c.machine, c.runner, c.owner
+            ),
+            meta,
         )),
     ];
     if c.dry_run || c.confirm_first {
-        out.push(Line::from(format!(
-            "{}{}",
-            if c.dry_run { "试跑模式 " } else { "" },
-            if c.confirm_first {
-                "首次运行需对话放行（/cron approve <名称或id>）"
-            } else {
-                ""
-            }
+        out.push(Line::from(Span::styled(
+            format!(
+                "{}{}",
+                if c.dry_run { "试跑模式 " } else { "" },
+                if c.confirm_first {
+                    "首次运行需对话放行（/cron approve <名称或id>）"
+                } else {
+                    ""
+                }
+            ),
+            Style::default().fg(ui.palette.gold),
         )));
     }
     if c.fail_streak > 0 {
-        out.push(Line::from(format!("连续失败：{}", c.fail_streak)));
+        out.push(Line::from(Span::styled(
+            format!("连续失败：{}", c.fail_streak),
+            Style::default().fg(ui.palette.err),
+        )));
     }
     if !c.goal.is_empty() {
         out.push(Line::from(""));
-        out.push(Line::from(format!("目标：{}", c.goal)));
+        out.push(Line::from(Span::styled("目标", head)));
+        out.push(Line::from(c.goal.clone()));
     }
     if !c.steps.is_empty() {
         out.push(Line::from(""));
-        out.push(Line::from("步骤"));
+        out.push(Line::from(Span::styled("步骤", head)));
         out.extend(c.steps.iter().map(|s| Line::from(format!("  {s}"))));
     }
     if !c.runs.is_empty() {
         out.push(Line::from(""));
-        out.push(Line::from("最近运行"));
+        out.push(Line::from(Span::styled("最近运行", head)));
         for r in c.runs.iter().rev() {
-            out.push(Line::from(format!(
-                "  {} {} {}{}{}",
-                hhmm(if r.fired_at > 0 { r.fired_at } else { r.due_at }),
-                r.trigger,
-                r.status,
-                if r.task_id.is_empty() {
-                    String::new()
-                } else {
-                    format!(" #{}", r.task_id)
+            out.push(Line::from(Span::styled(
+                format!(
+                    "  {} {} {}{}{}",
+                    hhmm(if r.fired_at > 0 { r.fired_at } else { r.due_at }),
+                    r.trigger,
+                    r.status,
+                    if r.task_id.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" #{}", r.task_id)
+                    },
+                    if r.reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", r.reason)
+                    }
+                ),
+                match r.status.as_str() {
+                    "failed" => Style::default().fg(ui.palette.err),
+                    "await_confirm" | "skipped" => Style::default().fg(ui.palette.gold),
+                    "started" => Style::default().fg(ui.palette.accent),
+                    _ => meta,
                 },
-                if r.reason.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {}", r.reason)
-                }
             )));
         }
     }
     out.push(Line::from(""));
     out.push(Line::from(Span::styled(
-        "只读 · ↑↓ 选择 · Enter 看任务 · Tab/BackTab 切页 · 创建与管理请用对话 /cron",
-        Style::default().fg(ui.palette.dim),
+        "↑↓ 选择 · ␣ 停用/继续（输入为空时） · Enter 看任务 · Tab/BackTab 切页 · 其他管理请用对话 /cron",
+        meta,
     )));
     frame.render_widget(Paragraph::new(out).wrap(Wrap { trim: false }), cols[2]);
 }
@@ -308,6 +358,20 @@ fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, action: CronAct
     };
 }
 
+pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    let Some(c) = ui.tasks.cron.current() else {
+        ui.toast = "没有选中的定时任务".into();
+        return;
+    };
+    let action = if c.enabled {
+        CronAction::Pause
+    } else {
+        CronAction::Resume
+    };
+    let id = c.id.clone();
+    send(ui, net, action, &id);
+}
+
 /// Cron 页按键。返回 true = 已处理（不再走输入框）。
 pub(super) fn key(ui: &mut UiState, code: crossterm::event::KeyCode) -> bool {
     use crossterm::event::KeyCode;
@@ -343,7 +407,7 @@ pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {
     true
 }
 
-/// `/cron` 打开只读页；`new` / 回答走创建向导；控制命令按名称或 id 查找并校验 owner。
+/// `/cron` 打开定时页；`new` / 回答走创建向导；控制命令按名称或 id 查找并校验 owner。
 pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
     use crate::agent::cron_wizard::{Step, Wizard};
     let arg = arg.trim();
@@ -374,7 +438,7 @@ pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, a
         arg
     };
     let Some(wizard) = ui.tasks.cron.wizard.as_mut() else {
-        ui.toast = "用法：/cron 打开只读页 · /cron new 每天3点 做什么 · /cron pause|resume|run|dry|approve|delete <名称或id>".into();
+        ui.toast = "用法：/cron 打开定时页 · /cron new 每天3点 做什么 · /cron pause|resume|run|dry|approve|delete <名称或id>".into();
         return;
     };
     // 本地模型可缺省：TUI 侧只走规则，抽不出就追问。
@@ -466,6 +530,132 @@ mod tests {
     }
 
     #[test]
+    fn cron_status_colors_survive_selection_and_server_pause_resume() {
+        use crate::client::theme::{ColorLevel, Palette, ThemeKind};
+        use ratatui::{backend::TestBackend, Terminal};
+
+        for theme in [ThemeKind::Color, ThemeKind::Gray] {
+            for level in [
+                ColorLevel::TrueColor,
+                ColorLevel::Ansi256,
+                ColorLevel::Basic,
+                ColorLevel::None,
+            ] {
+                let mut ui = super::super::tests::sample();
+                ui.palette = Palette::resolve(theme, level);
+                let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+                for selected in ["a", "b"] {
+                    for enabled in [true, false, true] {
+                        super::super::apply_server(
+                            &mut ui,
+                            crate::protocol::ServerMsg::Crons {
+                                crons: vec![item("a", 0, enabled), item("b", 0, !enabled)],
+                            },
+                        );
+                        open(&mut ui, Some(selected));
+                        terminal
+                            .draw(|frame| draw(frame, &mut ui, frame.area()))
+                            .unwrap();
+                        let buf = terminal.backend().buffer();
+                        for (row, active) in [(0, enabled), (1, !enabled)] {
+                            assert_eq!(buf[(0, row)].symbol(), if active { "●" } else { "○" });
+                            assert_eq!(
+                                buf[(0, row)].fg,
+                                if active {
+                                    ui.palette.online
+                                } else {
+                                    ui.palette.gold
+                                }
+                            );
+                            assert_eq!(buf[(0, row)].bg, ratatui::style::Color::Reset);
+                        }
+                        let active = if selected == "a" { enabled } else { !enabled };
+                        let status = buf
+                            .content
+                            .iter()
+                            .find(|cell| cell.symbol() == if active { "启" } else { "已" })
+                            .unwrap();
+                        assert_eq!(
+                            status.fg,
+                            if active {
+                                ui.palette.online
+                            } else {
+                                ui.palette.gold
+                            }
+                        );
+                        let row = if selected == "a" { 0 } else { 1 };
+                        assert_eq!(buf[(2, row)].fg, ui.palette.ink);
+                        assert_eq!(buf[(2, row)].bg, ui.palette.accent);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cron_detail_uses_task_detail_text_hierarchy_and_status_warnings() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut ui = super::super::tests::sample();
+        let mut cron = item("a", 0, true);
+        cron.name = "cron-title".into();
+        cron.goal = "goal-body".into();
+        cron.steps = vec!["step-body".into()];
+        cron.machine = "machine-meta".into();
+        cron.fail_streak = 1;
+        cron.confirm_first = true;
+        cron.runs = vec![crate::protocol::CronRunItem {
+            status: "failed".into(),
+            reason: "failure-body".into(),
+            ..Default::default()
+        }];
+        ui.tasks.sync_crons(vec![cron.clone()]);
+        let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut ui, frame.area()))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        for symbol in ["目", "步", "最"] {
+            let cell = buf.content.iter().find(|c| c.symbol() == symbol).unwrap();
+            assert_eq!(cell.fg, ui.palette.mist);
+            assert!(cell.modifier.contains(Modifier::BOLD));
+        }
+        for (text, color) in [
+            ("goal-body", ratatui::style::Color::Reset),
+            ("step-body", ratatui::style::Color::Reset),
+            ("machine-meta", ui.palette.dim),
+            ("failure-body", ui.palette.err),
+        ] {
+            let (x, y) = super::super::tests::cell_at(&terminal, text).unwrap();
+            assert_eq!(buf[(x, y)].fg, color);
+        }
+        for (enabled, run, color) in [
+            (true, "await_confirm", ui.palette.gold),
+            (true, "started", ui.palette.accent),
+            (false, "started", ui.palette.gold),
+        ] {
+            cron.enabled = enabled;
+            cron.runs[0].status = run.into();
+            assert_eq!(status_style(&cron, &ui.palette).fg, Some(color));
+        }
+        for (run, color) in [
+            ("failed", ui.palette.err),
+            ("await_confirm", ui.palette.gold),
+            ("skipped", ui.palette.gold),
+            ("started", ui.palette.accent),
+            ("ok", ui.palette.dim),
+        ] {
+            cron.runs[0].status = run.into();
+            ui.tasks.sync_crons(vec![cron.clone()]);
+            terminal
+                .draw(|frame| draw(frame, &mut ui, frame.area()))
+                .unwrap();
+            let (x, y) = super::super::tests::cell_at(&terminal, "failure-body").unwrap();
+            assert_eq!(terminal.backend().buffer()[(x, y)].fg, color);
+        }
+    }
+
+    #[test]
     fn bookings_only_for_enabled_runs_within_24h_and_are_read_only_waiting_rows() {
         let now = 1_000_000_000_000;
         let rows = bookings(
@@ -554,6 +744,141 @@ mod tests {
         super::super::handle_key(&mut ui, ctrl_u, &mut hist, Some(&tx), &mut None);
         assert!(ui.input.is_empty());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn space_pauses_and_resumes_selected_cron_after_server_update() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks
+            .sync_crons(vec![item("a", 0, true), item("b", 0, true)]);
+        open(&mut ui, Some("b"));
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut hist = super::super::input::InputHist::default();
+        for (enabled, action) in [(true, CronAction::Pause), (false, CronAction::Resume)] {
+            super::super::apply_server(
+                &mut ui,
+                crate::protocol::ServerMsg::Crons {
+                    crons: vec![item("a", 0, true), item("b", 0, enabled)],
+                },
+            );
+            super::super::handle_key(
+                &mut ui,
+                Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+                &mut hist,
+                Some(&tx),
+                &mut None,
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ClientMsg::CronControl { id, action: sent, from: None })
+                    if id == "b" && sent == action
+            ));
+            assert!(ui.input.is_empty());
+            assert_eq!(ui.tasks.cron.selected.as_deref(), Some("b"));
+            assert_eq!(ui.tasks.cron.current().unwrap().enabled, enabled);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn space_does_not_control_cron_while_composing_or_repeating() {
+        use crossterm::event::KeyEventKind;
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync_crons(vec![item("a", 0, true)]);
+        open(&mut ui, None);
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut hist = super::super::input::InputHist::default();
+        for draft in ["草稿", " "] {
+            ui.input = draft.into();
+            ui.cursor = draft.chars().count();
+            super::super::handle_key(
+                &mut ui,
+                Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+                &mut hist,
+                Some(&tx),
+                &mut None,
+            );
+            assert_eq!(ui.input, format!("{draft} "));
+        }
+        ui.input.clear();
+        ui.cursor = 0;
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            super::super::handle_key(
+                &mut ui,
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char(' '),
+                    KeyModifiers::NONE,
+                    kind,
+                )),
+                &mut hist,
+                Some(&tx),
+                &mut None,
+            );
+            assert!(ui.input.is_empty());
+        }
+        ui.images.push(super::super::tests::image());
+        super::super::handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+            &mut hist,
+            Some(&tx),
+            &mut None,
+        );
+        assert_eq!(ui.input, " ");
+        ui.images.clear();
+        ui.input.clear();
+        ui.cursor = 0;
+        ui.tasks.cron.wizard = Some(crate::agent::cron_wizard::Wizard::new());
+        super::super::handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+            &mut hist,
+            Some(&tx),
+            &mut None,
+        );
+        assert_eq!(ui.input, " ");
+        ui.tasks.cron.wizard = None;
+        ui.input.clear();
+        ui.cursor = 0;
+        super::super::handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL)),
+            &mut hist,
+            Some(&tx),
+            &mut None,
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn space_reports_no_selection_foreign_owner_and_send_failure() {
+        let mut ui = super::super::tests::sample();
+        open(&mut ui, None);
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut hist = super::super::input::InputHist::default();
+        for (items, name, hint) in [
+            (vec![], "alice", "没有选中"),
+            (vec![item("a", 0, true)], "bob", "只能管理自己创建"),
+        ] {
+            ui.tasks.sync_crons(items);
+            ui.name = name.into();
+            super::super::handle_key(
+                &mut ui,
+                Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+                &mut hist,
+                Some(&tx),
+                &mut None,
+            );
+            assert!(ui.toast.contains(hint));
+            assert!(rx.try_recv().is_err());
+        }
+        ui.name = "alice".into();
+        key(&mut ui, KeyCode::Char(' '));
+        assert!(ui.toast.contains("操作没发出去"));
+        drop(rx);
+        toggle_key(&mut ui, Some(&tx));
+        assert!(ui.toast.contains("操作没发出去"));
+        assert!(ui.tasks.cron.current().unwrap().enabled);
     }
 
     fn submit(ui: &mut UiState, tx: &mpsc::Sender<ClientMsg>, text: &str) {
@@ -692,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn cron_page_keeps_navigation_mouse_selection_and_read_only_help() {
+    fn cron_page_keeps_navigation_mouse_selection_and_toggle_help() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut ui = super::super::tests::sample();
         let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
@@ -714,9 +1039,9 @@ mod tests {
             .draw(|frame| draw(frame, &mut ui, frame.area()))
             .unwrap();
         let text = super::super::tests::frame_text(&terminal);
-        assert!(text.contains("只读"));
-        assert!(text.contains("创建与管理请用对话 /cron"));
-        for removed in ["空格 启停", "r 立即运行", "dd 删除", "n 新建", "放行(a)"] {
+        assert!(text.contains("␣ 停用/继续（输入为空时）"));
+        assert!(text.contains("其他管理请用对话 /cron"));
+        for removed in ["只读", "r 立即运行", "dd 删除", "n 新建", "放行(a)"] {
             assert!(!text.contains(removed));
         }
         let list = ui.tasks.cron.list;
@@ -727,7 +1052,7 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let text = super::super::tests::frame_text(&terminal);
-        assert!(text.contains("只读 展示"));
+        assert!(text.contains("␣ 停用/继续"));
         assert!(text.contains("/cron 对话管理"));
         ui.input = "/cron new".into();
         ui.cursor = ui.input.chars().count();

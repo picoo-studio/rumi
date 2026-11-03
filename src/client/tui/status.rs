@@ -57,7 +57,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         ]
     } else if ui.tasks.page == super::tasks::Page::Cron {
         &[
-            ("只读", "展示"),
+            ("␣", "停用/继续"),
             ("↑↓", "选择"),
             (
                 "enter",

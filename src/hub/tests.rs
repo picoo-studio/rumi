@@ -5582,6 +5582,22 @@ async fn cron_save_publishes_list_and_control_is_owner_only() {
     alice
         .send(&ClientMsg::CronControl {
             id: "c-s".into(),
+            action: crate::protocol::CronAction::Resume,
+            from: None,
+        })
+        .await;
+    until(
+        &mut alice,
+        |msg| matches!(msg, ServerMsg::Crons { crons } if crons.first().is_some_and(|c| c.enabled)),
+    )
+    .await;
+    let saved = cron::load(&data.join("log"), "c-s").unwrap();
+    assert!(saved.enabled);
+    assert!(saved.paused_reason.is_empty());
+    assert!(saved.next_run > now_ms() as i64);
+    alice
+        .send(&ClientMsg::CronControl {
+            id: "c-s".into(),
             action: crate::protocol::CronAction::Delete,
             from: None,
         })

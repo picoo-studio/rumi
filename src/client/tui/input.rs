@@ -261,6 +261,17 @@ pub(super) fn room_key(
                 cron::key(ui, KeyCode::Enter);
                 return false;
             }
+            KeyCode::Char(' ')
+                if ui.input.is_empty()
+                    && ui.images.is_empty()
+                    && ui.tasks.cron.wizard.is_none()
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+            {
+                if key.kind == KeyEventKind::Press {
+                    cron::toggle_key(ui, net_tx);
+                }
+                return false;
+            }
             _ => {}
         }
     }
