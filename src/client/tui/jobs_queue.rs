@@ -118,7 +118,10 @@ pub(super) fn next_retry(
     if queue.front().is_some_and(|job| job.reissue) {
         return None;
     }
-    queue.pop_front()
+    let i = queue
+        .iter()
+        .position(|job| !job.foreground && !job.reissue)?;
+    queue.remove(i)
 }
 
 pub(super) fn tracked(
@@ -140,20 +143,24 @@ pub(super) enum Admit {
     Skip,
 }
 
-pub(super) fn admit(busy: bool, side_busy: bool, rumi: bool, known: bool) -> Admit {
+pub(super) fn admit(busy: bool, side_busy: bool, foreground: bool, known: bool) -> Admit {
     if known {
         Admit::Skip
+    } else if foreground {
+        if side_busy {
+            Admit::Queue
+        } else {
+            Admit::Side
+        }
     } else if !busy {
         Admit::Start
-    } else if rumi && !side_busy {
-        Admit::Side
     } else {
         Admit::Queue
     }
 }
 
-pub(super) fn take_rumi(queue: &mut VecDeque<JobReq>) -> Option<JobReq> {
-    let i = queue.iter().position(|j| j.rumi && !j.reissue)?;
+pub(super) fn take_foreground(queue: &mut VecDeque<JobReq>) -> Option<JobReq> {
+    let i = queue.iter().position(|j| j.foreground && !j.reissue)?;
     queue.remove(i)
 }
 
@@ -167,15 +174,14 @@ pub(super) fn fill_side(
     cwd: &std::path::Path,
     side_gen: &mut u64,
 ) {
-    if side.is_some() || inflight.is_none() {
+    if side.is_some() {
         return;
     }
-    let Some(main) = inflight.as_ref() else {
-        return;
-    };
-    let cancel = main.cancel.clone();
-    let log = main.log.clone();
-    let Some(job) = take_rumi(queue) else {
+    let log = inflight
+        .as_ref()
+        .map(|main| main.log.clone())
+        .unwrap_or_default();
+    let Some(job) = take_foreground(queue) else {
         return;
     };
     let Some(net) = net.cloned() else {
@@ -189,7 +195,6 @@ pub(super) fn fill_side(
         notes.clone(),
         bin,
         cwd,
-        cancel,
         log,
         *side_gen,
     ));
@@ -443,12 +448,25 @@ mod boundary_tests {
     }
 
     #[test]
-    fn second_rumi_takes_the_side_slot() {
-        assert!(matches!(admit(false, false, true, false), Admit::Start));
+    fn foreground_always_uses_its_own_slot() {
+        assert!(matches!(admit(false, false, true, false), Admit::Side));
         assert!(matches!(admit(true, false, true, false), Admit::Side));
         assert!(matches!(admit(true, true, true, false), Admit::Queue));
+        assert!(matches!(admit(false, true, true, false), Admit::Queue));
+        assert!(matches!(admit(false, true, false, false), Admit::Start));
         assert!(matches!(admit(true, false, false, false), Admit::Queue));
         assert!(matches!(admit(true, false, true, true), Admit::Skip));
+    }
+
+    #[test]
+    fn foreground_queue_never_takes_the_background_slot() {
+        let mut front = job("dialogue");
+        front.foreground = true;
+        let mut queue = VecDeque::from([front, job("work")]);
+        assert_eq!(next_retry(&None, &mut queue, true).unwrap().text, "work");
+        assert!(next_retry(&None, &mut queue, true).is_none());
+        assert_eq!(take_foreground(&mut queue).unwrap().text, "dialogue");
+        assert!(queue.is_empty());
     }
 
     #[test]

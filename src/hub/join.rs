@@ -232,6 +232,7 @@ impl Inner {
             self.fanout(&ServerMsg::Sys { text, ts }, Some(key));
         }
         self.fanout(&self.presence(), None);
+        self.schedule();
         if shadowed {
             self.send_to(
                 key,
@@ -392,6 +393,7 @@ impl Inner {
         });
         self.fanout(&ServerMsg::Sys { text, ts }, None);
         self.fanout(&self.presence(), None);
+        self.schedule();
     }
 
     pub(super) fn is_extra(&self, key: &str) -> bool {

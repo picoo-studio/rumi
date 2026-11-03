@@ -1,5 +1,5 @@
 //! 会话事件循环：键盘、网络、任务完成都是 Note。主循环不 sync 等 Copilot。
-//! Job：普通 ask 同时一个 inflight。rumi 执行中可再接一段，池子两段；第二段判续、改、停，从第一段运行日志汇总用户看不到的进展，日志不进房间。断线把任务标成待重新指派，重连后重新 Say，等新 Job 再跑。
+//! Job：hub 调度三槽后台池，独立前台槽只回答和派发，不中断后台。
 //! 不要对旧 job_id 发 Prog。完成回推：Prog 发回 hub，由房间汇合。/stop 才清队列。
 //! /clear 清空当前这列。hub 丢掉这段历史，下一句没有最近。
 //! 画面在同目录的部位文件里。这里不要加绘制。
@@ -407,6 +407,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     duty,
                     chat,
                     task,
+                    foreground,
                 } = msg
                 {
                     let req = JobReq {
@@ -433,6 +434,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         duty,
                         chat,
                         task,
+                        foreground,
                     };
                     let voiced = req.chat || (!req.voice.is_empty() && req.voice != ui.name);
                     if voiced && (req.scope != Scope::Dm || ui.accept_dm) {
@@ -459,7 +461,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         match admit(
                             inflight.is_some(),
                             side.is_some(),
-                            req.rumi,
+                            req.foreground,
                             tracked(&inflight, &side, &queue, &req.job_id),
                         ) {
                             Admit::Skip => {}
@@ -485,26 +487,21 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             }
                             Admit::Side => {
                                 if let Some(net) = net_tx.clone() {
-                                    if let Some(main) = inflight.as_ref() {
-                                        let cancel = main.cancel.clone();
-                                        let log = main.log.clone();
-                                        reissue_wait = reissue_wait.saturating_sub(1);
-                                        side_gen = side_gen.wrapping_add(1);
-                                        side = Some(start_side(
-                                            req,
-                                            net,
-                                            tx.clone(),
-                                            &bin,
-                                            &cwd,
-                                            cancel,
-                                            log,
-                                            side_gen,
-                                        ));
-                                    } else {
-                                        reissue_wait = reissue_wait.saturating_sub(1);
-                                        queue.push_back(req);
-                                        ui.queued = queue.len();
-                                    }
+                                    let log = inflight
+                                        .as_ref()
+                                        .map(|main| main.log.clone())
+                                        .unwrap_or_default();
+                                    reissue_wait = reissue_wait.saturating_sub(1);
+                                    side_gen = side_gen.wrapping_add(1);
+                                    side = Some(start_side(
+                                        req,
+                                        net,
+                                        tx.clone(),
+                                        &bin,
+                                        &cwd,
+                                        log,
+                                        side_gen,
+                                    ));
                                 }
                             }
                         }

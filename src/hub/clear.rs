@@ -248,7 +248,7 @@ impl Inner {
         let mut ids: Vec<(u64, String)> = self
             .jobs
             .iter()
-            .filter(|(_, job)| job.host == host)
+            .filter(|(_, job)| job.host == host && job.life == Life::Inflight)
             .map(|(id, job)| (job.seq, id.clone()))
             .collect();
         ids.sort_by_key(|(seq, _)| *seq);
@@ -260,13 +260,13 @@ impl Inner {
         }
     }
 
-    /// 断线：删掉这个 runner 的 inflight 和排队，并给房间/私信一个终态。不踢别人。
+    /// Disconnect pauses running work; queued work remains durable.
 
     pub(super) fn cancel_runner(&mut self, name: &str) {
         let mut ids: Vec<(u64, String)> = self
             .jobs
             .iter()
-            .filter(|(_, job)| job.runner == name)
+            .filter(|(_, job)| job.runner == name && job.life == Life::Inflight)
             .map(|(id, job)| (job.seq, id.clone()))
             .collect();
         ids.sort_by_key(|(seq, _)| *seq);
@@ -275,21 +275,6 @@ impl Inner {
                 continue;
             };
             self.end_disconnected(&job);
-        }
-    }
-
-    pub(super) fn drop_queued(&mut self, runner: &str) {
-        let ids: Vec<String> = self
-            .jobs
-            .iter()
-            .filter(|(_, j)| j.runner == runner && j.life == Life::Queued)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            let Some(job) = self.jobs.remove(&id) else {
-                continue;
-            };
-            self.emit_terminal(&job, Phase::Error, STOPPED.into());
         }
     }
 }

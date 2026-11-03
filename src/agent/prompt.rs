@@ -14,7 +14,7 @@
 //! - 上一轮摘录：`log/t/<id>` 的头尾，合计不超过 [`PRIOR_BODY_CHARS`] 字，并提醒不要写出密钥。
 //!
 //! 不带：整份 `log/chat`、更早的轮次、运行事件全文。那些留在盘上，要看再开口。
-//! `steer` 仍是两行判断，不走这个包。
+//! 前台对话只路由和回答，不替用户中断后台执行。
 //!
 //! 闭环契约在 `LOOP`。职责文件只写这个 agent 干什么；每一轮怎么收尾由框架加在身份后面。
 //! 数据目录里的旧描述没有这一节时，用内置的同一段。
@@ -216,31 +216,6 @@ pub(crate) fn voice_lead(name: &str, duty: &str) -> String {
     s
 }
 pub(crate) const CHAN_DM: &str = "频道: 私信\n";
-
-pub(crate) fn steer(agent: &str, asker: &str, prior: &str) -> Result<String, String> {
-    Ok(render(
-        &section_from(agent, "STEER")?,
-        &[("asker", asker), ("prior", prior)],
-    ))
-}
-
-fn render(template: &str, values: &[(&str, &str)]) -> String {
-    let mut out = String::new();
-    let mut rest = template;
-    while let Some(start) = rest.find('{') {
-        out.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let Some(end) = rest.find('}') else { break };
-        let key = &rest[1..end];
-        match values.iter().find(|(name, _)| *name == key) {
-            Some((_, value)) => out.push_str(value),
-            None => out.push_str(&rest[..=end]),
-        }
-        rest = &rest[end + 1..];
-    }
-    out.push_str(rest);
-    out
-}
 
 /// 房间最近最多几条。与 hub 附带的已落定行数对齐。
 pub(crate) const RECENT_LINES: usize = 8;
@@ -479,15 +454,6 @@ mod tests {
         assert!(section_from(&body, "EDIT").unwrap_err().contains("EDIT"));
         assert!(section_from("## EDIT\n \n## CONTEXT\ncontext", "EDIT").is_err());
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn template_values_are_not_expanded_again() {
-        let body = "## STEER\n{asker}: {prior}\n";
-        assert_eq!(
-            steer(body, "{prior}", "{asker}").unwrap(),
-            "{prior}: {asker}\n"
-        );
     }
 
     #[test]

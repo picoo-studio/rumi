@@ -16,7 +16,8 @@ Each room or DM job gets a bounded pack with labeled sections, not the archive d
 `rumi-bot` unifies the former `@rumi` and `@copilot` entry points and is
 automatically mounted on the active editing workspace. Both old names remain
 routing aliases; completion and the mount table use `rumi-bot`. Bare room
-messages use it too. All three names share the same two-turn execution pool.
+messages use it too. All three names share one independent conversation lane
+and the global three-task background pool.
 Authorized tasks use the normal tool-enabled Copilot prompt directly, without
 a mandatory EDIT/CHAT classifier or editor-only scope. Standalone conversation
 can use the conservative no-tool lane described below.
@@ -38,9 +39,19 @@ Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可
 列表、详情及 current 会话在内容溢出时显示竖向滚动条；滚轮按悬停区域滚动。
 
 - `/task [@agent] 内容` 新建独立任务；房间默认交给 `rumi-bot`，私信交给当前对方。
-  同一执行者的独立任务串行排队，任务链合为一项；面板可单独停止、继续或发起对话。
+  后台全局最多 3 项并行，同执行者、同工作区或同资源的任务串行；任务链合为一项。
+  待执行数量不设上限，持久化到 `log/queue.json`，重启恢复排队，出队重检冲突，不抢占。
+  `/task --priority 10 --resource project-x @agent 内容` 设置优先级和共享资源标识；
+  数值越大越优先（默认 0），同优先级按提交顺序，冲突项等待但不挡住独立任务。
+  Tasks 中显示排队序号、优先级和资源；`/task priority 完整任务id 20` 修改优先级，
+  `/task resources 完整任务id project-x,device-y` 更新资源（`-` 清空，执行中不可修改资源）。
+  `/task pause|stop|resume|start|delete 完整任务id` 只控制指定任务；指代不明不执行。
+  命令行同样支持 `rumi task update ID --priority 20 --resource project-x`，
+  `rumi task list/show` 可读取持久化的优先级和资源。
 - `/chat [@agent] 内容` 走独立只读模型通道，执行长任务时也能讨论；
-  不调用工具、不自动修改、恢复或验收任务。要影响原执行，仍使用原有追问／指令入口。
+  不调用工具、不自动修改、恢复或验收任务。要影响原执行，须明确指定任务并操作，普通追问不再中断后台。
+- `@rumi-bot` 使用独立前台槽，只回答与路由；执行需求转入共享三槽后台池。
+  满载或与在途工作冲突时持久排队，不抢占；实际出队时重检执行者、工作目录及资源冲突。
 - `/task` 创建的任务不随 `/clear` 清除或中断。断线／Hub 重启后从任务账本恢复展示，
   不自动重放未知副作用；检查已有工作后手动继续。既有普通 `@` 与清空行为保持不变。
 - 会话 todos 由可选本地工具 `rumi_plan` 结构化上报：顶部显示当前步骤与完成比例，
@@ -155,7 +166,7 @@ Included only when the user message contains 日志 or 留档:
 
 Referring to 上一轮 alone keeps the summary, without adding the raw excerpt.
 
-Not pasted in: the whole of `log/chat`, older turns, and full run events. Those stay on disk under `log/`. The steer prompt stays a two-line judgment and does not use this pack.
+Not pasted in: the whole of `log/chat`, older turns, and full run events. Those stay on disk under `log/`. Foreground conversation cannot cancel or redirect background work.
 
 Turn files use `log/t/<20-digit Unix milliseconds>-<job-id>`, so filename
 sorting follows time and simultaneous jobs do not collide. Reopening a job
@@ -295,7 +306,7 @@ Mounts survive disconnect and a hub restart. A name counts only when `agents.jso
 rumi-bot also has a mount row and description and appears in `/agent`. Its mount
 follows the editing workspace automatically; it cannot be manually mounted or
 removed and does not consume one of the eight custom-agent slots. It keeps the
-workspace's existing two-turn execution pool and editing
+workspace's independent conversation lane, shared background task pool, and editing
 permissions. Existing `rumi` mount rows migrate to `rumi-bot`.
 `rumi send --to rumi-bot` (also `--to rumi` or `--to copilot`) uses that same pool, not a separate plain-chat
 backend. The hub sends its description with each rumi job, so remote execution

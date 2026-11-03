@@ -1,5 +1,5 @@
 //! 会话事件循环：读帧、改房间、回推，不等人把 Copilot 跑完。
-//! Job：单 runner 同时一个 inflight，其余排队。rumi 执行中可再接一段，池子两段。断线取消该 runner 的 Job。
+//! Job：对话独占一槽；后台共享三槽，按优先级非抢占调度，冲突工作持久排队。
 //! 客户端重连后重新 Say，等新 Job 再跑。旧 id 的 Prog 无效。
 //! 完成回推：Done / Error 经 Outbox 进房间或私信。Thinking 只是转圈上的实时状态。
 //! 终态之后看闭环（`job_loop`）：验收、再开一棒、交给别的 agent，或卡住等人。还是这一份 `log/jobs`。
@@ -101,6 +101,13 @@ pub async fn start_hub(
     let (room, dms, contexts, reviews) = load_disk(&data);
     let editors = load_editors(&data);
     let mounts = load_mounts(&data);
+    let jobs = scheduler::load_queue(&data)?;
+    let seq = jobs
+        .values()
+        .map(|job| job.seq)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
     let inner = Arc::new(Mutex::new(Inner {
         token,
         clients: HashMap::new(),
@@ -117,11 +124,11 @@ pub async fn start_hub(
         contexts,
         compacting: HashMap::new(),
         reviews,
-        jobs: HashMap::new(),
+        jobs,
         task_subscribers: HashSet::new(),
         cron_subscribers: HashSet::new(),
         data,
-        seq: 1,
+        seq,
         route_epoch: 0,
         machine: cron::machine_names(),
     }));
@@ -259,6 +266,7 @@ mod join;
 mod mount;
 mod outbox;
 mod presence;
+mod scheduler;
 mod types;
 mod util;
 

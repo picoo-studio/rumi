@@ -19,6 +19,8 @@ struct Opts {
     data: Option<String>,
     from: Option<String>,
     limit: usize,
+    priority: Option<i32>,
+    resources: Option<Vec<String>>,
 }
 
 pub(crate) async fn entry(args: &[String]) -> i32 {
@@ -29,6 +31,8 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
         data: None,
         from: None,
         limit: 20,
+        priority: None,
+        resources: None,
     };
     let mut words = Vec::new();
     let mut it = args.iter();
@@ -51,6 +55,17 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
                 opts.limit = v.parse().map_err(|_| "条数不对".to_string())?;
                 Ok(())
             }),
+            "--priority" => val("--priority").and_then(|v| {
+                opts.priority = Some(v.parse().map_err(|_| "优先级必须是32位整数".to_string())?);
+                Ok(())
+            }),
+            "--resource" => {
+                val("--resource").map(|v| opts.resources.get_or_insert_with(Vec::new).push(v))
+            }
+            "--clear-resources" => {
+                opts.resources = Some(Vec::new());
+                Ok(())
+            }
             other if other.starts_with('-') => Err(format!("未知参数 {other}")),
             other => {
                 words.push(other.to_string());
@@ -70,6 +85,7 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
     {
         [] | ["list"] => list(&data, opts.limit),
         ["show", id] => show(&data, id),
+        ["update", id] => control(&data, &opts, id, None).await,
         [verb, id] => {
             let action = match *verb {
                 "stop" => TaskAction::Stop,
@@ -79,7 +95,7 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
                 "delete" => TaskAction::Delete,
                 other => return fail(format!("未知动作 {other}")),
             };
-            control(&data, &opts, id, action).await
+            control(&data, &opts, id, Some(action)).await
         }
         _ => {
             print_help();
@@ -89,7 +105,20 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
 }
 
 fn list(data: &Path, limit: usize) -> i32 {
-    let recs = task::list(data);
+    let mut recs = task::list(data);
+    recs.sort_by(|a, b| {
+        let queued = |r: &task::TaskRecord| r.status == task::TaskStatus::Queued;
+        queued(b).cmp(&queued(a)).then_with(|| {
+            if queued(a) && queued(b) {
+                b.priority
+                    .cmp(&a.priority)
+                    .then(a.queue_seq.cmp(&b.queue_seq))
+                    .then(a.id.cmp(&b.id))
+            } else {
+                b.updated_ms.cmp(&a.updated_ms)
+            }
+        })
+    });
     if recs.is_empty() {
         println!("没有任务记录");
         return 0;
@@ -106,9 +135,10 @@ fn list(data: &Path, limit: usize) -> i32 {
             format!(" {done}/{}", rec.steps.len())
         };
         println!(
-            "{}  {:<9} {}{}  {}",
+            "{}  {:<9} P{} {}{}  {}",
             rec.id,
             rec.status.as_str(),
+            rec.priority,
             rec.runner,
             progress,
             rec.title
@@ -119,9 +149,11 @@ fn list(data: &Path, limit: usize) -> i32 {
 
 pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
     let mut out = format!(
-        "任务 {}  [{}]\n目标：{}\n",
+        "任务 {}  [{}]\n优先级：{}（数值越大越先执行）\n资源：{}\n目标：{}\n",
         rec.id,
         rec.status.as_str(),
+        rec.priority,
+        rec.resources.join(", "),
         rec.goal.trim()
     );
     if !rec.scope_note.is_empty() {
@@ -177,7 +209,13 @@ fn show(data: &Path, id: &str) -> i32 {
     0
 }
 
-async fn control(data: &Path, opts: &Opts, id: &str, action: TaskAction) -> i32 {
+async fn control(data: &Path, opts: &Opts, id: &str, action: Option<TaskAction>) -> i32 {
+    if action.is_none() && opts.priority.is_none() && opts.resources.is_none() {
+        return fail("update 需要 --priority 或 --resource / --clear-resources");
+    }
+    if action.is_some() && (opts.priority.is_some() || opts.resources.is_some()) {
+        return fail("调度参数请用 update，未执行控制动作");
+    }
     let from = opts
         .from
         .clone()
@@ -196,10 +234,18 @@ async fn control(data: &Path, opts: &Opts, id: &str, action: TaskAction) -> i32 
         Ok(Some(Ok(ServerMsg::Err { message }))) => return fail(format!("进不去: {message}")),
         _ => return fail("登录没有回应"),
     }
-    let msg = ClientMsg::TaskControl {
-        id: id.to_string(),
-        action,
-        from: Some(from),
+    let msg = match action {
+        Some(action) => ClientMsg::TaskControl {
+            id: id.into(),
+            action,
+            from: Some(from),
+        },
+        None => ClientMsg::TaskUpdate {
+            id: id.into(),
+            priority: opts.priority,
+            resources: opts.resources.clone(),
+            from: Some(from),
+        },
     };
     if let Err(e) = client.send(msg).await {
         return fail(e);
@@ -226,6 +272,7 @@ fn print_help() {
     println!(
         "rumi task [list] [--limit N]\n\
          rumi task show <id>\n\
+         rumi task update <id> [--priority N] [--resource KEY ... | --clear-resources] [--from 名字]\n\
          rumi task stop|pause|start|resume|delete <id> [--from 名字] [--host H --port P --token T]\n\
          \n\
          pause 可续跑；stop 后不能续跑；resume 从上次未完成的步骤接着做；delete 只删已结束或已暂停的任务。"

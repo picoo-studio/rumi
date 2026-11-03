@@ -178,7 +178,13 @@ pub fn verb(action: TaskAction) -> &'static str {
 }
 
 /// 记一次控制动作：状态落盘 + 过程记录。pause 只打标记，等 job 终态到来时记成 paused。
-pub fn record(data: &Path, id: &str, action: TaskAction, who: &str, job_id: &str) {
+pub fn record(
+    data: &Path,
+    id: &str,
+    action: TaskAction,
+    who: &str,
+    job_id: &str,
+) -> Result<(), String> {
     let mut rec = task::load(data, id);
     let event = match action {
         TaskAction::Stop => "control:stop",
@@ -210,9 +216,11 @@ pub fn record(data: &Path, id: &str, action: TaskAction, who: &str, job_id: &str
         rec.updated_ms = crate::protocol::now_ms();
         if let Err(error) = task::save(data, rec) {
             crate::log_err(data, &format!("任务记录保存失败 {id}: {error}"));
+            return Err(format!("任务记录保存失败 {id}: {error}"));
         }
     }
     task::append_log(data, id, event, cursor, job_id, who);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -274,7 +282,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("rumi-control-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         task::save(&data, &five(3)).unwrap();
-        record(&data, "t1", TaskAction::Stop, "yj", "j1");
+        record(&data, "t1", TaskAction::Stop, "yj", "j1").unwrap();
         let rec = task::load(&data, "t1").unwrap();
         let status = effective("error", crate::protocol::STOPPED, Some(&rec));
         assert_eq!(status, "cancelled");
@@ -290,7 +298,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("rumi-control-p-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         task::save(&data, &five(3)).unwrap();
-        record(&data, "t1", TaskAction::Pause, "yj", "j1");
+        record(&data, "t1", TaskAction::Pause, "yj", "j1").unwrap();
         let rec = task::load(&data, "t1").unwrap();
         assert_eq!(rec.cursor, 3);
         // job 被取消后旧链是 error/已停止，记录的 paused 优先。
