@@ -37,6 +37,69 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
 }
 
 impl Inner {
+    fn activate_pending(&mut self) {
+        for snapshot in crate::jobs::task::list(&self.data) {
+            let Some(mut record) = crate::jobs::task::load(&self.data, &snapshot.id) else {
+                self.review_error(&snapshot.source.from, "续派任务记录无法读取");
+                continue;
+            };
+            if record.pending.is_empty()
+                || matches!(
+                    record.status,
+                    crate::jobs::task::TaskStatus::Paused
+                        | crate::jobs::task::TaskStatus::Cancelled
+                )
+                || self.jobs.values().any(|job| {
+                    !job.foreground
+                        && !job.chat
+                        && crate::jobs::task::owner(&self.data, &job.id).as_deref()
+                            == Some(&record.id)
+                })
+            {
+                continue;
+            }
+            let pending = record.pending.remove(0);
+            if self.runner_host(&pending.runner).is_none() {
+                continue;
+            }
+            if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                self.review_error(&record.source.from, &format!("续派待办保存失败：{error}"));
+                continue;
+            }
+            let mut flags = AskFlags::task(pending.watch.clone());
+            flags.parent = pending.parent.clone();
+            flags.iter = pending.iter;
+            flags.loop_on = pending.loop_on;
+            flags.loop_max = pending.loop_max;
+            flags.relay_path = pending.relay_path.clone();
+            flags.edit = pending.edit;
+            flags.rumi = pending.rumi;
+            flags.review_of = pending.review_of.clone();
+            flags.submission_id = pending.submission_id.clone();
+            flags.goal = Some(record.goal.clone());
+            flags.task = true;
+            flags.managed = crate::jobs::query(
+                    &self.data,
+                    &crate::jobs::JobQuery { id: Some(record.id.clone()), limit: 1 },
+                ).iter().any(|row| row.kind == "managed_task");
+            flags.priority = record.priority;
+            flags.resources = record.resources.clone();
+            if self.assign(
+                &pending.runner,
+                if record.scope == "room" { Scope::Room } else { Scope::Dm },
+                &record.source.from,
+                pending.to.clone(),
+                pending.text.clone(),
+                flags,
+            ).is_none() {
+                record.pending.insert(0, pending);
+                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                    self.review_error(&record.source.from, &format!("续派待办恢复失败：{error}"));
+                }
+            }
+        }
+    }
+
     pub(super) fn save_queue(&self) -> Result<(), String> {
         let mut jobs: Vec<_> = self
             .jobs
@@ -92,6 +155,66 @@ mod tests {
             .values()
             .filter(|job| job.life == Life::Inflight)
             .count()
+    }
+
+    #[tokio::test]
+    async fn continuation_is_a_persistent_task_todo_until_the_chain_is_idle() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let active = submit(&mut inner, "worker-fiction", 0, &[]);
+            inner.clients.insert("dialogue-fiction".into(), Outbox::new());
+            let mut flags = AskFlags::task(None);
+            flags.foreground = true;
+            let front = inner.assign(
+                "dialogue-fiction", Scope::Room, "owner", None,
+                "新增边界要求".into(), flags,
+            ).unwrap();
+            inner.finish_inflight("dialogue-fiction", &front, Phase::Done, format!(
+                "RUMI_LOOP {{\"decision\":\"continue\",\"task_id\":\"{active}\",\"task\":\"验证新增边界\",\"checkpoint\":{{\"acceptance\":\"边界测试通过\"}}}}"
+            ));
+            assert_eq!(inner.jobs.len(), 1);
+            assert!(inner.jobs[&active].life == Life::Inflight);
+            assert!(load_queue(&data).unwrap().is_empty());
+            let record = crate::jobs::task::load(&data, &active).unwrap();
+            assert_eq!(record.pending.len(), 1);
+            assert!(record.goal.contains("worker-fiction"));
+            assert!(record.goal.contains("新增边界要求"));
+            assert!(record.acceptance.iter().any(|check| check.contains("边界测试通过")));
+            let rows = crate::jobs::query(&data, &crate::jobs::JobQuery { id: None, limit: usize::MAX });
+            let tasks = crate::jobs::task::view(&data, &rows, "owner");
+            assert_eq!(tasks.len(), 1);
+            assert!(tasks[0].goal.contains("新增边界要求"));
+            inner.finish_inflight("worker-fiction", &active, Phase::Done, "执行成功".into());
+            assert!(crate::jobs::task::load(&data, &active).unwrap().pending.is_empty());
+            assert_eq!(inner.jobs.len(), 1);
+            let next = inner.jobs.values().next().unwrap();
+            assert_eq!(crate::jobs::task::owner(&data, &next.id), Some(active));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn continuation_rejects_missing_and_cross_chain_parents() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let first = submit(&mut inner, "worker-fiction", 0, &[]);
+            let second = submit(&mut inner, "other-fiction", 0, &[]);
+            let mut source = inner.jobs[&first].clone();
+            assert!(inner.link_task(&mut source, "missing-fiction").is_err());
+            assert!(inner.link_task(&mut source, &second).is_err());
+            assert_eq!(source.parent, "");
+            assert_eq!(inner.jobs.len(), 2);
+            assert!(crate::jobs::task::load(&data, &second).unwrap().requirement_updates.is_empty());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]
@@ -744,6 +867,7 @@ impl Inner {
     /// Re-evaluate every candidate, rather than blocking independent work behind
     /// a higher-priority job that currently conflicts.
     pub(super) fn schedule(&mut self) {
+        self.activate_pending();
         loop {
             let next = self
                 .jobs

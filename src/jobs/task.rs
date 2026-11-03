@@ -115,10 +115,40 @@ pub struct TaskSource {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct RequirementUpdate {
+    pub source: String,
+    pub round: u32,
+    pub text: String,
+    pub acceptance: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingContinuation {
+    pub parent: String,
+    pub runner: String,
+    pub text: String,
+    pub iter: u32,
+    pub loop_on: bool,
+    pub loop_max: u32,
+    pub watch: Option<String>,
+    pub relay_path: Vec<String>,
+    pub edit: bool,
+    pub rumi: bool,
+    pub review_of: String,
+    pub submission_id: String,
+    pub to: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TaskRecord {
     pub id: String,
     pub title: String,
     pub goal: String,
+    pub original_request: String,
+    pub requirement_updates: Vec<RequirementUpdate>,
+    pub pending: Vec<PendingContinuation>,
     pub source: TaskSource,
     pub status: TaskStatus,
     pub kind: TaskKind,
@@ -324,6 +354,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         id: id.clone(),
         title: crate::agent::prompt::clip_head(ev.text.lines().next().unwrap_or(""), 200),
         goal: ev.text.to_string(),
+        original_request: ev.text.to_string(),
         source: TaskSource {
             kind: source_of(ev),
             from: ev.from.to_string(),
@@ -357,6 +388,48 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     append_log(data, &id, &format!("phase:{}", ev.phase), None, ev.id, "");
     Some(rec)
+}
+
+fn update_check(update: &RequirementUpdate) -> String {
+    format!(
+        "[来源 {} 第 {} 轮] {}",
+        update.source,
+        update.round,
+        if update.acceptance.trim().is_empty() {
+            &update.text
+        } else {
+            &update.acceptance
+        }
+    )
+}
+
+pub fn merge_requirement(
+    data: &Path,
+    task_id: &str,
+    update: RequirementUpdate,
+) -> Result<TaskRecord, String> {
+    let mut rec = load(data, task_id).ok_or("续派任务记录不存在")?;
+    if rec.deleted || rec.status == TaskStatus::Cancelled {
+        return Err("不能续派已删除或停止的任务".into());
+    }
+    if rec.requirement_updates.contains(&update) || update.text.trim().is_empty() {
+        return Ok(rec);
+    }
+    if rec.original_request.is_empty() {
+        rec.original_request = rec.goal.clone();
+    }
+    if !rec.goal.contains(&rec.original_request) {
+        rec.goal = format!("{}\n\n{}", rec.original_request, rec.goal);
+    }
+    rec.goal.push_str(&format!(
+        "\n\n新增要求（来源 {} 第 {} 轮）：\n{}",
+        update.source, update.round, update.text
+    ));
+    rec.acceptance.push(update_check(&update));
+    rec.requirement_updates.push(update);
+    rec.updated_ms = crate::protocol::now_ms();
+    save(data, &rec).map_err(|error| format!("续派要求保存失败：{error}"))?;
+    Ok(rec)
 }
 
 fn step_status(s: TodoStatus) -> StepStatus {
@@ -465,7 +538,7 @@ pub fn on_plan_update(
     let mut rec = load(data, &id)?;
     let now = crate::protocol::now_ms();
     if let Some(meta) = meta {
-        if !meta.goal.trim().is_empty() {
+        if !meta.goal.trim().is_empty() && rec.requirement_updates.is_empty() {
             rec.goal = meta.goal.trim().to_string();
         }
         if !meta.scope.trim().is_empty() {
@@ -476,6 +549,12 @@ pub fn on_plan_update(
         }
         if !meta.acceptance.is_empty() {
             rec.acceptance = meta.acceptance.clone();
+            for update in &rec.requirement_updates {
+                let check = update_check(update);
+                if !rec.acceptance.contains(&check) {
+                    rec.acceptance.push(check);
+                }
+            }
         }
         append_log(
             data,
@@ -757,6 +836,45 @@ mod tests {
         let log = read_log(&data, "p-1");
         assert_eq!(log.last().unwrap()["event"], "plan");
         assert_eq!(log.last().unwrap()["note"], "1/3");
+    }
+
+    #[test]
+    fn merged_requirements_keep_original_and_survive_plan_updates() {
+        let data = tmp("merge-requirements");
+        let initial = on_job(&data, &ev("task-fiction", "", "inflight", "task")).unwrap();
+        let update = RequirementUpdate {
+            source: "round-fiction".into(),
+            round: 2,
+            text: "新增边界要求".into(),
+            acceptance: "边界用例通过".into(),
+        };
+        let merged = merge_requirement(&data, &initial.id, update.clone()).unwrap();
+        assert!(merged.goal.contains(&initial.goal));
+        assert!(merged.goal.contains("新增边界要求"));
+        assert!(merged.acceptance[0].contains("第 2 轮"));
+        let repeated = merge_requirement(&data, &initial.id, update).unwrap();
+        assert_eq!(merged, repeated);
+        let after = on_plan_update(&data, &initial.id, "worker-fiction", None, Some(&crate::protocol::PlanMeta {
+            goal: "不完整摘要".into(),
+            acceptance: vec!["原验收".into()],
+            ..Default::default()
+        })).unwrap();
+        assert_eq!(after.goal, merged.goal);
+        assert_eq!(after.acceptance.len(), 2);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn requirement_merge_rejects_missing_or_deleted_tasks() {
+        let data = tmp("merge-invalid");
+        let update = RequirementUpdate { text: "新增要求".into(), ..Default::default() };
+        assert!(merge_requirement(&data, "missing-fiction", update.clone()).is_err());
+        let mut record = on_job(&data, &ev("task-fiction", "", "done", "task")).unwrap();
+        record.deleted = true;
+        save(&data, &record).unwrap();
+        assert!(merge_requirement(&data, &record.id, update).is_err());
+        assert_eq!(load(&data, &record.id).unwrap(), record);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

@@ -36,11 +36,24 @@ pub(super) fn progress_line(job: &Job) -> String {
     } else {
         "刚开始".into()
     };
-    let what = clip_chars(job.text.trim(), 12);
+    let what = clip_chars(requirement_line(&job.goal), 12);
     if what.is_empty() {
         step
     } else {
         format!("「{what}」{step}")
+    }
+}
+
+fn requirement_line(text: &str) -> &str {
+    let mut text = text.trim();
+    loop {
+        let next = ["原任务：", "原始需求：", "任务需求："]
+            .iter()
+            .find_map(|prefix| text.strip_prefix(prefix));
+        match next {
+            Some(rest) => text = rest.trim_start(),
+            None => return text.lines().next().unwrap_or("").trim(),
+        }
     }
 }
 
@@ -157,5 +170,23 @@ pub(super) fn stored_msg(item: &Hist) -> Option<ServerMsg> {
             ts: *ts,
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+        #[test]
+        fn summary_reads_the_requirement_after_nested_template_prefixes() {
+            assert_eq!(requirement_line("原任务：\n原始需求：\n修复边界\n下一步"), "修复边界");
+            assert_eq!(requirement_line("任务需求：检查状态\n更多要求"), "检查状态");
+        }
+
+        #[test]
+        fn summary_keeps_plain_first_lines_and_handles_empty_templates() {
+            assert_eq!(requirement_line("  检查队列\n第二行"), "检查队列");
+            assert_eq!(requirement_line("原任务：\n"), "");
+            assert_eq!(requirement_line(""), "");
     }
 }

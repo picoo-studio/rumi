@@ -583,6 +583,12 @@ impl Inner {
             .find(|row| row.id == id)
             .ok_or("关联任务不存在")?;
         let origin = crate::jobs::root(&rows, id).ok_or("关联任务链无效")?;
+        if !job.foreground
+            && owner.id != origin.id
+            && matches!(owner.kind.as_str(), "task" | "managed_task" | "review")
+        {
+            return Err("续派 task_id 不属于当前任务链".into());
+        }
         if target.scope != "room"
             || origin.from != owner.from
             || !matches!(target.kind.as_str(), "task" | "review" | "managed_task")
@@ -1177,9 +1183,13 @@ impl Inner {
             }
         }
         let marked = crate::agent::job_loop::has_marker(&full);
-        let verdict = relation_error
-            .map(|reason| crate::agent::job_loop::Verdict::Blocked { reason })
-            .unwrap_or_else(|| {
+        if let Some(message) = relation_error {
+            self.send_person(&job.asker, &ServerMsg::Err { message: message.clone() });
+            self.emit_terminal(&job, Phase::Error, message);
+            self.promote(&job.runner);
+            return;
+        }
+        let verdict =
                 crate::agent::job_loop::review(&crate::agent::job_loop::Input {
                     failed: phase == Phase::Error,
                     text: &full,
@@ -1187,8 +1197,7 @@ impl Inner {
                     iter: job.iter,
                     max: job.loop_max,
                     review: !job.review_of.is_empty(),
-                })
-            });
+                });
         let runner = job.runner.clone();
         job.task |= crate::agent::job_loop::is_task(&full)
             || matches!(
@@ -1335,6 +1344,39 @@ impl Inner {
             self.ack_review(job);
             return;
         }
+        let parent = if job.foreground && !job.parent.is_empty() {
+            job.parent.clone()
+        } else {
+            job.id.clone()
+        };
+        let owner = crate::jobs::task::owner(&self.data, &parent);
+        let mut goal = job.goal.clone();
+        if let Some(id) = &owner {
+            if source.foreground || !task.trim().is_empty() {
+                match crate::jobs::task::merge_requirement(
+                    &self.data,
+                    id,
+                    crate::jobs::task::RequirementUpdate {
+                        source: source.id.clone(),
+                        round: source.iter,
+                        text: if source.foreground {
+                            format!("{}\n{}", source.goal, task)
+                        } else {
+                            task.to_string()
+                        },
+                        acceptance: checkpoint.acceptance.clone(),
+                    },
+                ) {
+                    Ok(record) => goal = record.goal,
+                    Err(message) => {
+                        self.send_person(&source.asker, &ServerMsg::Err { message });
+                        return;
+                    }
+                }
+            } else if let Some(record) = crate::jobs::task::load(&self.data, id) {
+                goal = record.goal;
+            }
+        }
         self.archive(
             source,
             if job.foreground && !job.parent.is_empty() {
@@ -1345,7 +1387,7 @@ impl Inner {
             "",
         );
         let next = crate::agent::job_loop::continuation_task(
-            &job.goal,
+            &goal,
             task,
             full,
             checkpoint,
@@ -1357,20 +1399,49 @@ impl Inner {
         flags.relay_path = job.relay_path.clone();
         flags.loop_on = job.loop_on;
         flags.loop_max = job.loop_max;
-        flags.parent = if job.foreground && !job.parent.is_empty() {
-            job.parent.clone()
-        } else {
-            job.id.clone()
-        };
+        flags.parent = parent.clone();
         flags.submission_id = job.submission_id.clone();
         flags.iter = job.iter.saturating_add(1);
         flags.task = job.task;
         flags.managed = job.managed;
         flags.review_of = job.review_of.clone();
         flags.continue_of = Some(job.id.clone());
-        flags.goal = Some(job.goal.clone());
+        flags.goal = Some(goal);
         flags.priority = job.priority;
         flags.resources = job.resources.clone();
+        if let Some(id) = owner {
+            if self.jobs.values().any(|active| {
+                !active.foreground
+                    && !active.chat
+                    && crate::jobs::task::owner(&self.data, &active.id).as_deref() == Some(&id)
+            }) {
+                let Some(mut record) = crate::jobs::task::load(&self.data, &id) else {
+                    self.review_error(&source.asker, "续派任务记录无法读取");
+                    return;
+                };
+                record.pending.push(crate::jobs::task::PendingContinuation {
+                    parent,
+                    runner: job.runner.clone(),
+                    text: next,
+                    iter: flags.iter,
+                    loop_on: flags.loop_on,
+                    loop_max: flags.loop_max,
+                    watch: flags.watch,
+                    relay_path: flags.relay_path,
+                    edit: flags.edit,
+                    rumi: flags.rumi,
+                    review_of: flags.review_of,
+                    submission_id: flags.submission_id,
+                    to: job.to.clone(),
+                });
+                record.status = crate::jobs::task::TaskStatus::Running;
+                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                    self.review_error(&source.asker, &format!("续派待办保存失败：{error}"));
+                }
+                self.publish_tasks();
+                return;
+            }
+        }
         self.assign(
             &job.runner,
             job.scope,
