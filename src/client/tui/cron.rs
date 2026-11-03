@@ -1,4 +1,4 @@
-//! Cron 页：定时任务列表、详情与按键。数据来自 hub 的 `ServerMsg::Crons`。
+//! Cron 只读页与对话命令。数据来自 hub 的 `ServerMsg::Crons`。
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -20,7 +20,6 @@ pub(super) const BOOKING_PREFIX: &str = "cron:";
 pub(super) struct State {
     pub(super) items: Vec<CronItem>,
     pub(super) selected: Option<String>,
-    delete_confirm: Option<String>,
     /// 对话创建进行中（`/cron new`）。
     pub(super) wizard: Option<crate::agent::cron_wizard::Wizard>,
     offset: usize,
@@ -42,7 +41,6 @@ impl State {
         if self.selected.is_none() {
             self.selected = self.items.first().map(|c| c.id.clone());
         }
-        self.delete_confirm = None;
     }
 
     pub(super) fn name_of(&self, id: &str) -> Option<&str> {
@@ -148,8 +146,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     st.list = cols[0];
     if st.items.is_empty() {
         frame.render_widget(
-            Paragraph::new("还没有定时任务。输入 /cron new 每天03:00 …… 来创建。")
-                .wrap(Wrap { trim: false }),
+            Paragraph::new("在对话里说：/cron new 每天03:00 做什么").wrap(Wrap { trim: false }),
             area,
         );
         return;
@@ -213,7 +210,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
             "{}{}",
             if c.dry_run { "试跑模式 " } else { "" },
             if c.confirm_first {
-                "首次运行需放行(a)"
+                "首次运行需对话放行（/cron approve <名称或id>）"
             } else {
                 ""
             }
@@ -255,11 +252,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     }
     out.push(Line::from(""));
     out.push(Line::from(Span::styled(
-        if st.delete_confirm.as_ref() == Some(&c.id) {
-            "再按 d 删除 · 其它键取消"
-        } else {
-            "↑↓ 选择 · 空格 启停 · r 立即运行 · y 试跑 · a 放行 · n 新建 · dd 删除 · Enter 看任务"
-        },
+        "只读 · ↑↓ 选择 · Enter 看任务 · Tab/BackTab 切页 · 创建与管理请用对话 /cron",
         Style::default().fg(ui.palette.dim),
     )));
     frame.render_widget(Paragraph::new(out).wrap(Wrap { trim: false }), cols[2]);
@@ -267,7 +260,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
 
 pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     let st = &mut ui.tasks.cron;
-    st.delete_confirm = None;
     if st.items.is_empty() {
         st.selected = None;
         return;
@@ -282,10 +274,24 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     st.selected = Some(st.items[next as usize].id.clone());
 }
 
-fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, action: CronAction) {
-    let Some(c) = ui.tasks.cron.current() else {
-        ui.toast = "先选中定时任务".into();
+fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, action: CronAction, target: &str) {
+    if target.is_empty() {
+        ui.toast = "用法：/cron pause|resume|run|dry|approve|delete <名称或id>".into();
         return;
+    }
+    let c = if let Some(c) = ui.tasks.cron.items.iter().find(|c| c.id == target) {
+        c
+    } else {
+        let mut matches = ui.tasks.cron.items.iter().filter(|c| c.name == target);
+        let Some(c) = matches.next() else {
+            ui.toast = format!("找不到定时任务「{target}」");
+            return;
+        };
+        if matches.next().is_some() {
+            ui.toast = "定时任务重名，请用 id 指定".into();
+            return;
+        }
+        c
     };
     if c.owner != ui.name {
         ui.toast = "只能管理自己创建的定时任务".into();
@@ -303,48 +309,11 @@ fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, action: CronAct
 }
 
 /// Cron 页按键。返回 true = 已处理（不再走输入框）。
-pub(super) fn key(
-    ui: &mut UiState,
-    code: crossterm::event::KeyCode,
-    net: Option<&mpsc::Sender<ClientMsg>>,
-) -> bool {
+pub(super) fn key(ui: &mut UiState, code: crossterm::event::KeyCode) -> bool {
     use crossterm::event::KeyCode;
-    if !matches!(code, KeyCode::Char('d' | 'D')) {
-        ui.tasks.cron.delete_confirm = None;
-    }
     match code {
         KeyCode::Up => move_selection(ui, -1),
         KeyCode::Down => move_selection(ui, 1),
-        KeyCode::Char(' ') => {
-            let action = match ui.tasks.cron.current() {
-                Some(c) if c.enabled => CronAction::Pause,
-                Some(_) => CronAction::Resume,
-                None => CronAction::Pause,
-            };
-            send(ui, net, action);
-        }
-        KeyCode::Char('r' | 'R') => send(ui, net, CronAction::Run),
-        KeyCode::Char('y' | 'Y') => send(ui, net, CronAction::Dry),
-        KeyCode::Char('a' | 'A') => send(ui, net, CronAction::Approve),
-        KeyCode::Char('n' | 'N') => {
-            set_page(ui, Page::Current);
-            ui.input = "/cron new ".into();
-            ui.cursor = ui.input.len();
-            ui.toast = "说说要定时做什么，例如：每天03:00 归档清理".into();
-        }
-        KeyCode::Char('d' | 'D') => {
-            let Some(id) = ui.tasks.cron.current().map(|c| c.id.clone()) else {
-                ui.toast = "先选中定时任务".into();
-                return true;
-            };
-            if ui.tasks.cron.delete_confirm.as_ref() == Some(&id) {
-                ui.tasks.cron.delete_confirm = None;
-                send(ui, net, CronAction::Delete);
-            } else {
-                ui.tasks.cron.delete_confirm = Some(id);
-                ui.toast = "再按一次 d 删除这条定时任务".into();
-            }
-        }
         KeyCode::Enter => {
             let task = ui
                 .tasks
@@ -370,26 +339,42 @@ pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {
     let i = st.offset + (y - st.list.y) as usize;
     if let Some(c) = st.items.get(i) {
         st.selected = Some(c.id.clone());
-        st.delete_confirm = None;
     }
     true
 }
 
-/// `/cron`：无参数打开定时页；`/cron new <话>` 开始对话创建；创建中 `/cron <回答>` 继续。
+/// `/cron` 打开只读页；`new` / 回答走创建向导；控制命令按名称或 id 查找并校验 owner。
 pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
     use crate::agent::cron_wizard::{Step, Wizard};
+    let arg = arg.trim();
     if arg.is_empty() {
         open(ui, None);
         return;
     }
-    let text = if let Some(rest) = arg.strip_prefix("new") {
+    let mut parts = arg.splitn(2, char::is_whitespace);
+    let verb = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+    let action = match verb {
+        "pause" => Some(CronAction::Pause),
+        "resume" => Some(CronAction::Resume),
+        "run" => Some(CronAction::Run),
+        "dry" => Some(CronAction::Dry),
+        "approve" => Some(CronAction::Approve),
+        "delete" => Some(CronAction::Delete),
+        _ => None,
+    };
+    if let Some(action) = action {
+        send(ui, net, action, rest);
+        return;
+    }
+    let text = if verb == "new" {
         ui.tasks.cron.wizard = Some(Wizard::new());
-        rest.trim()
+        rest
     } else {
         arg
     };
     let Some(wizard) = ui.tasks.cron.wizard.as_mut() else {
-        ui.toast = "用法：/cron 打开定时页 · /cron new 每天3点 做什么".into();
+        ui.toast = "用法：/cron 打开只读页 · /cron new 每天3点 做什么 · /cron pause|resume|run|dry|approve|delete <名称或id>".into();
         return;
     };
     // 本地模型可缺省：TUI 侧只走规则，抽不出就追问。
@@ -514,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_booking_jumps_to_cron_page_and_cron_keys_send_actions() {
+    fn enter_on_booking_jumps_to_cron_page() {
         let mut ui = super::super::tests::sample();
         ui.name = "alice".into();
         let now = crate::protocol::now_ms() as i64;
@@ -537,45 +522,250 @@ mod tests {
         key(&mut ui, KeyCode::Enter);
         assert!(ui.tasks.page == Page::Cron);
         assert_eq!(ui.tasks.cron.selected.as_deref(), Some(want.as_str()));
-
-        let (tx, mut rx) = mpsc::channel(8);
-        for (code, want) in [
-            (KeyCode::Char(' '), CronAction::Pause),
-            (KeyCode::Char('r'), CronAction::Run),
-            (KeyCode::Char('y'), CronAction::Dry),
-            (KeyCode::Char('a'), CronAction::Approve),
-        ] {
-            assert!(super::key(&mut ui, code, Some(&tx)));
-            let Ok(ClientMsg::CronControl {
-                action, from: None, ..
-            }) = rx.try_recv()
-            else {
-                panic!()
-            };
-            assert_eq!(action, want);
-        }
-        assert!(super::key(&mut ui, KeyCode::Char('d'), Some(&tx)));
-        assert!(rx.try_recv().is_err());
-        assert!(super::key(&mut ui, KeyCode::Char('d'), Some(&tx)));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(ClientMsg::CronControl {
-                action: CronAction::Delete,
-                ..
-            })
-        ));
-        super::key(&mut ui, KeyCode::Char('n'), Some(&tx));
-        assert!(ui.tasks.page == Page::Current && ui.input.starts_with("/cron new"));
     }
 
     #[test]
-    fn others_cron_is_not_controllable() {
+    fn cron_characters_and_editing_go_to_input_without_actions() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync_crons(vec![item("a", 0, true)]);
+        open(&mut ui, None);
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut hist = super::super::input::InputHist::default();
+        for ch in "/cron new r y a n dd R Y A N D 每天03:00 做什么".chars() {
+            assert!(!super::key(&mut ui, KeyCode::Char(ch)));
+            assert!(!super::super::handle_key(
+                &mut ui,
+                Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+                &mut hist,
+                Some(&tx),
+                &mut None,
+            ));
+        }
+        assert_eq!(ui.input, "/cron new r y a n dd R Y A N D 每天03:00 做什么");
+        assert_eq!(ui.cursor, ui.input.chars().count());
+        assert!(ui.tasks.page == Page::Cron);
+        assert!(ui.tasks.cron.wizard.is_none());
+        assert!(rx.try_recv().is_err());
+        key(&mut ui, KeyCode::Left);
+        key(&mut ui, KeyCode::Backspace);
+        key(&mut ui, KeyCode::Delete);
+        assert!(ui.input.ends_with("做"));
+        let ctrl_u = Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        super::super::handle_key(&mut ui, ctrl_u, &mut hist, Some(&tx), &mut None);
+        assert!(ui.input.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn submit(ui: &mut UiState, tx: &mpsc::Sender<ClientMsg>, text: &str) {
+        let mut hist = super::super::input::InputHist::default();
+        ui.input.clear();
+        ui.cursor = 0;
+        super::super::handle_key(
+            ui,
+            Event::Paste(text.into()),
+            &mut hist,
+            Some(tx),
+            &mut None,
+        );
+        assert_eq!(ui.input, text);
+        super::super::handle_key(
+            ui,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut hist,
+            Some(tx),
+            &mut None,
+        );
+    }
+
+    #[test]
+    fn cron_page_submits_wizard_answers_and_saves_only_after_confirmation() {
+        let mut ui = super::super::tests::sample();
+        open(&mut ui, None);
+        let (tx, mut rx) = mpsc::channel(8);
+        submit(&mut ui, &tx, "/cron new");
+        assert!(ui.tasks.cron.wizard.is_some());
+        assert!(rx.try_recv().is_err());
+        submit(&mut ui, &tx, "/cron 每天3点 归档旧任务");
+        assert!(rx.try_recv().is_err());
+        submit(&mut ui, &tx, "/cron 默认");
+        assert!(rx.try_recv().is_err());
+        submit(&mut ui, &tx, "/cron 确认");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::CronSave { from: None, .. })
+        ));
+        assert!(ui.tasks.cron.wizard.is_none());
+        assert!(ui.tasks.page == Page::Cron);
+    }
+
+    const ACTIONS: [(&str, CronAction); 6] = [
+        ("pause", CronAction::Pause),
+        ("resume", CronAction::Resume),
+        ("run", CronAction::Run),
+        ("dry", CronAction::Dry),
+        ("approve", CronAction::Approve),
+        ("delete", CronAction::Delete),
+    ];
+
+    #[test]
+    fn slash_controls_send_all_actions_by_exact_name_or_id_not_selection() {
+        let mut ui = super::super::tests::sample();
+        let mut target = item("b", 0, true);
+        target.name = "每日 归档".into();
+        ui.tasks.sync_crons(vec![item("a", 0, true), target]);
+        open(&mut ui, Some("a"));
+        let (tx, mut rx) = mpsc::channel(16);
+        for (verb, want) in ACTIONS {
+            for target in ["b", "每日 归档"] {
+                submit(&mut ui, &tx, &format!("/cron {verb} {target}"));
+                let Ok(ClientMsg::CronControl {
+                    id,
+                    action,
+                    from: None,
+                }) = rx.try_recv()
+                else {
+                    panic!("missing control for {verb} {target}");
+                };
+                assert_eq!(id, "b");
+                assert_eq!(action, want);
+                assert_eq!(ui.tasks.cron.selected.as_deref(), Some("a"));
+            }
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn others_cron_is_not_controllable_by_any_command() {
         let mut ui = super::super::tests::sample();
         ui.name = "bob".into();
         ui.tasks.sync_crons(vec![item("a", 0, true)]);
         let (tx, mut rx) = mpsc::channel(8);
-        super::key(&mut ui, crossterm::event::KeyCode::Char('r'), Some(&tx));
+        for (verb, _) in ACTIONS {
+            for target in ["a", "名-a"] {
+                submit(&mut ui, &tx, &format!("/cron {verb} {target}"));
+                assert!(rx.try_recv().is_err());
+                assert!(ui.toast.contains("只能管理自己创建"));
+            }
+        }
+    }
+
+    #[test]
+    fn controls_reject_missing_unknown_or_ambiguous_targets_and_report_disconnect() {
+        let mut ui = super::super::tests::sample();
+        let mut other = item("b", 0, true);
+        other.name = "名-a".into();
+        ui.tasks.sync_crons(vec![item("a", 0, true), other]);
+        let (tx, mut rx) = mpsc::channel(8);
+        for (target, hint) in [("", "用法"), ("absent", "找不到"), ("名-a", "重名")] {
+            command(&mut ui, Some(&tx), &format!("delete {target}"));
+            assert!(ui.toast.contains(hint));
+            assert!(rx.try_recv().is_err());
+        }
+        command(&mut ui, None, "run a");
+        assert!(ui.toast.contains("操作没发出去"));
+        drop(rx);
+        command(&mut ui, Some(&tx), "run a");
+        assert!(ui.toast.contains("操作没发出去"));
+    }
+
+    #[test]
+    fn control_commands_do_not_reset_an_active_wizard_and_new_requires_a_word() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync_crons(vec![item("a", 0, true)]);
+        let (tx, mut rx) = mpsc::channel(8);
+        command(&mut ui, Some(&tx), "new 每天3点 归档");
+        let goal = ui.tasks.cron.wizard.as_ref().unwrap().goal.clone();
+        command(&mut ui, Some(&tx), "pause a");
+        assert_eq!(ui.tasks.cron.wizard.as_ref().unwrap().goal, goal);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::CronControl {
+                action: CronAction::Pause,
+                ..
+            })
+        ));
+        ui.tasks.cron.wizard = None;
+        command(&mut ui, Some(&tx), "newspaper");
+        assert!(ui.tasks.cron.wizard.is_none());
         assert!(rx.try_recv().is_err());
-        assert!(ui.toast.contains("自己"));
+        assert!(ui.toast.contains("用法"));
+    }
+
+    #[test]
+    fn cron_page_keeps_navigation_mouse_selection_and_read_only_help() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut ui = super::super::tests::sample();
+        let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut ui, frame.area()))
+            .unwrap();
+        assert!(super::super::tests::frame_text(&terminal)
+            .contains("在对话里说：/cron new 每天03:00 做什么"));
+        ui.tasks
+            .sync_crons(vec![item("a", 0, true), item("b", 0, true)]);
+        open(&mut ui, Some("a"));
+        key(&mut ui, KeyCode::Down);
+        assert_eq!(ui.tasks.cron.selected.as_deref(), Some("b"));
+        key(&mut ui, KeyCode::Up);
+        assert_eq!(ui.tasks.cron.selected.as_deref(), Some("a"));
+        key(&mut ui, KeyCode::Enter);
+        assert!(ui.toast.contains("还没跑出任务"));
+        terminal
+            .draw(|frame| draw(frame, &mut ui, frame.area()))
+            .unwrap();
+        let text = super::super::tests::frame_text(&terminal);
+        assert!(text.contains("只读"));
+        assert!(text.contains("创建与管理请用对话 /cron"));
+        for removed in ["空格 启停", "r 立即运行", "dd 删除", "n 新建", "放行(a)"] {
+            assert!(!text.contains(removed));
+        }
+        let list = ui.tasks.cron.list;
+        assert!(click(&mut ui, list.x, list.y + 1));
+        assert_eq!(ui.tasks.cron.selected.as_deref(), Some("b"));
+        ui.toast.clear();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let text = super::super::tests::frame_text(&terminal);
+        assert!(text.contains("只读 展示"));
+        assert!(text.contains("/cron 对话管理"));
+        ui.input = "/cron new".into();
+        ui.cursor = ui.input.chars().count();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(super::super::tests::frame_text(&terminal).contains("enter 发送"));
+        key(&mut ui, KeyCode::BackTab);
+        assert!(ui.tasks.page == Page::Tasks);
+    }
+
+    #[test]
+    fn empty_enter_opens_latest_run_with_a_task_without_sending_control() {
+        let mut ui = super::super::tests::sample();
+        let mut cron = item("a", 0, true);
+        cron.runs = vec![
+            crate::protocol::CronRunItem {
+                task_id: "old".into(),
+                ..Default::default()
+            },
+            crate::protocol::CronRunItem {
+                task_id: "latest".into(),
+                ..Default::default()
+            },
+            crate::protocol::CronRunItem::default(),
+        ];
+        ui.tasks.sync_crons(vec![cron]);
+        open(&mut ui, None);
+        let (tx, mut rx) = mpsc::channel(8);
+        super::super::handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut super::super::input::InputHist::default(),
+            Some(&tx),
+            &mut None,
+        );
+        assert!(ui.tasks.page == Page::Tasks);
+        assert_eq!(ui.tasks.selected_id(), Some("latest"));
+        assert!(rx.try_recv().is_err());
     }
 }

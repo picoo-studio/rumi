@@ -201,7 +201,7 @@ pub(super) fn handle_key(
             false
         }
         Event::Resize(_, _) => false,
-        Event::Paste(text) if ui.tasks.page == tasks::Page::Current => {
+        Event::Paste(text) if ui.tasks.page != tasks::Page::Tasks => {
             paste_text(ui, &text);
             hist.pos = None;
             false
@@ -251,12 +251,17 @@ pub(super) fn room_key(
                 tasks::toggle(ui);
                 return false;
             }
-            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc => {}
-            code if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
-                cron::key(ui, code, net_tx);
+            code @ (KeyCode::Up | KeyCode::Down)
+                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+            {
+                cron::key(ui, code);
                 return false;
             }
-            _ => return false,
+            KeyCode::Enter if ui.input.trim().is_empty() && ui.images.is_empty() => {
+                cron::key(ui, KeyCode::Enter);
+                return false;
+            }
+            _ => {}
         }
     }
     if ui.tasks.page == tasks::Page::Tasks {
