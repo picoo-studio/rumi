@@ -88,6 +88,7 @@ where
         match a {
             "-h" | "--help" => help = true,
             "--from" => from = next_flag(&mut it, "--from")?,
+            // Runner targets (including rumi aliases) are resolved by the hub, not seat validation.
             "--to" => runner = Some(next_flag(&mut it, "--to")?),
             "--dm" => dm = Some(next_flag(&mut it, "--dm")?),
             "--host" => host = next_flag(&mut it, "--host")?,
@@ -132,11 +133,11 @@ where
     }
     let from = from.trim().to_string();
     if !valid_source(&from) {
-        return Err("来源 1-24，不能有 /".into());
+        return Err("--from 来源须为 1-24 字符，不能含 / 或控制字符".into());
     }
     if let Some(peer) = dm.as_deref() {
         if !valid_name(peer) {
-            return Err("名字 1-24，不能有空格或 /".into());
+            return Err("--dm 座位名须为 1-24 字符，不能含空白、/ 或使用 rumi 别名".into());
         }
     }
     Ok(Parsed::Send(SendOpts {
@@ -490,6 +491,73 @@ mod tests {
     }
 
     #[test]
+    fn parse_no_wait_runner_targets_with_default_and_explicit_sources() {
+        for runner in [crate::protocol::RUMI, "rumi", "copilot", "fixture-runner"] {
+            let opts = parse(&["--to", runner, "--no-wait", "ping"]);
+            assert_eq!(opts.from, DEFAULT_SOURCE);
+            assert!(valid_source(&opts.from));
+            assert_eq!(opts.runner.as_deref(), Some(runner));
+            assert!(opts.dm.is_none());
+            assert!(opts.no_wait);
+            assert_eq!(opts.text, "ping");
+
+            for source in ["FixtureRelay", "Fixture Relay"] {
+                let opts = parse(&["--from", source, "--to", runner, "--no-wait", "ping"]);
+                assert_eq!(opts.from, source);
+                assert_eq!(opts.runner.as_deref(), Some(runner));
+                assert!(opts.dm.is_none());
+                assert!(opts.no_wait);
+                assert_eq!(opts.text, "ping");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_invalid_sources_identify_from_not_seat_names() {
+        for source in [
+            "",
+            "   ",
+            "fixture/relay",
+            "fixture\nrelay",
+            &"x".repeat(25),
+        ] {
+            let err = parse_send_args(args(&[
+                "--from",
+                source,
+                "--to",
+                crate::protocol::RUMI,
+                "--no-wait",
+                "ping",
+            ]))
+            .unwrap_err();
+            assert!(err.contains("--from"), "{err}");
+            assert!(err.contains("来源"), "{err}");
+            assert!(!err.contains("名字"), "{err}");
+        }
+    }
+
+    #[test]
+    fn parse_invalid_dm_targets_identify_seat_validation() {
+        for peer in [
+            crate::protocol::RUMI,
+            "rumi",
+            "copilot",
+            "",
+            "fixture relay",
+            "fixture/relay",
+            &"x".repeat(25),
+        ] {
+            let err = parse_send_args(args(&["--dm", peer, "ping"])).unwrap_err();
+            assert!(err.contains("--dm"), "{err}");
+            assert!(err.contains("座位名"), "{err}");
+        }
+        assert_eq!(
+            parse(&["--dm", "fixture-seat", "ping"]).dm.as_deref(),
+            Some("fixture-seat")
+        );
+    }
+
+    #[test]
     fn parse_rejects_bad_input() {
         assert_eq!(parse_send_args(args(&[])).unwrap_err(), "缺少任务文本");
         assert_eq!(parse_send_args(args(&["  "])).unwrap_err(), "缺少任务文本");
@@ -507,7 +575,7 @@ mod tests {
         );
         assert_eq!(
             parse_send_args(args(&["--from", "a/b", "hi"])).unwrap_err(),
-            "来源 1-24，不能有 /"
+            "--from 来源须为 1-24 字符，不能含 / 或控制字符"
         );
         assert!(parse_send_args(args(&["--as", "pixel", "hi"]))
             .unwrap_err()
