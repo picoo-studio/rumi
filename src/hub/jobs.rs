@@ -898,7 +898,7 @@ impl Inner {
         let scope = job.scope;
         let asker = job.asker.clone();
         let to = job.to.clone();
-        let text = job.text.clone();
+        let mut text = job.text.clone();
         let images = job.images.clone();
         let edit = job.edit;
         let rumi = job.rumi;
@@ -906,6 +906,47 @@ impl Inner {
         let chat = job.chat;
         let task = job.managed;
         let foreground = job.foreground;
+        if !chat {
+            let rows = crate::jobs::query(
+                &self.data,
+                &crate::jobs::JobQuery {
+                    id: None,
+                    limit: usize::MAX,
+                },
+            );
+            let task_id = crate::jobs::root(&rows, id).map(|row| row.id.as_str());
+            let cwd = self
+                .mounts
+                .get(&runner)
+                .filter(|m| !m.cwd.is_empty())
+                .map(|m| Path::new(&m.cwd));
+            match crate::evidence::Store::new(&self.data).inject_for(
+                cwd,
+                &shown_runner(job),
+                task_id,
+                text.clone(),
+            ) {
+                Ok(injected) => text = injected,
+                Err(error) => {
+                    let message = format!("任务 {id} 证据索引读取失败：{error}");
+                    crate::log_err(&self.data, &message);
+                    self.send_person(
+                        &asker,
+                        &ServerMsg::Err {
+                            message: message.clone(),
+                        },
+                    );
+                    if let Some(job) = self.jobs.remove(id) {
+                        self.settle(
+                            job,
+                            Phase::Error,
+                            format!("{}{message}", crate::agent::copilot::STARTUP_FAILED),
+                        );
+                    }
+                    return;
+                }
+            }
+        }
         let mut transcript = self.transcript(scope, &asker, &runner);
         if scope == Scope::Room {
             let rows = crate::jobs::query(
@@ -1159,9 +1200,18 @@ impl Inner {
                     crate::agent::job_loop::Verdict::Pass | crate::agent::job_loop::Verdict::Accept
                 ))
         {
-            if let Err(error) = crate::evidence::Store::new(&self.data).writeback(
+            let rows = crate::jobs::query(
+                &self.data,
+                &crate::jobs::JobQuery {
+                    id: None,
+                    limit: usize::MAX,
+                },
+            );
+            let task_id = crate::jobs::root(&rows, &job.id).map(|row| row.id.as_str());
+            if let Err(error) = crate::evidence::Store::new(&self.data).writeback_task(
                 &job.id,
                 &shown_runner(&job),
+                task_id,
                 &full,
             ) {
                 let message = format!("任务 {} 证据回写失败：{error}", job.id);

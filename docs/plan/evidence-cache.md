@@ -1,6 +1,7 @@
-# 证据缓存：第一刀（SMC）
+# 证据缓存：索引骨架与第二刀闭环
 
-状态：机制骨架。只复用版本可验证的摘要，不代替当前任务验收；不自动抓 TV，不改 max-bridge。
+状态：hub 强制注入、取证门面、增量游标、事件失效与收尾写回已接线。
+只复用版本可验证的摘要，不代替当前任务验收；不自动抓预览，不改 MCP 工具。
 
 ## 存储与键
 
@@ -10,7 +11,9 @@
 
 - `index.jsonl`：一行一条 JSON；同 key 覆盖，不追加重复行。
 - `jobs/<jobid>.md`：本次可复用结论的完整终稿（含机器上报，便于追溯）。
-- `tools/`：约定的复用脚本目录；本刀不迁移现有脚本。
+- `tools/`：复用脚本唯一落点；首次写入/记录访问时创建目录，不在临时目录复制脚本。
+- `access.json`：累计 `hit/miss/direct_writeback`；同索引锁保护、原子替换。
+- `access.jsonl`：访问审计，含时间、operation、key 与累计计数，不记录正文。
 
 ```json
 {"key":"baseline:/work/rumi@HEAD_HASH+LOCK_BLOB_HASH","source":"baseline","object":"/work/rumi","version":"HEAD_HASH+LOCK_BLOB_HASH","fetched_at":1793682000000,"summary":"cargo test --lib；失败集合：[test_a, test_b]","raw_path":"jobs/job-1.md","runner":"coder"}
@@ -18,14 +21,20 @@
 
 必需字段：`key, source, object, version, fetched_at, summary`。`version` 可为 null，
 `fetched_at` 为 Unix 毫秒。可选：`raw_path`（相对 evidence/）、`expired`（布尔）、
-`runner`、`cwd`（AIDE 作用域）。summary 最多 1600 字符，须脱敏。
+`runner`、`cwd`（证据作用域）、`cursor`（通用的不透明增量游标字符串）、
+`invalidate_on`（通用事件名字符串数组）、`task`（框架填写的任务链根 ID）。
+summary 最多 1600 字符，须脱敏。旧索引缺少新增字段仍可读取；
+旧 AIDE `object+last_since` 版本会转换成 cursor，无需重写历史数据。
+`source=preview` 或 `tv` 自动包含 `invalidate_on:["publish"]`，不能用空数组取消默认失效。
+其他来源按声明的事件失效；同 key 的新取证 put 可覆盖摘要、游标和过期状态。
 
 | source | object | version |
 |---|---|---|
 | repo | 文件绝对路径 | `git hash-object -- <文件>`，工作树实际内容 blob hash |
 | baseline | 仓库/执行目录绝对路径 | `git rev-parse HEAD` + `+` + `git hash-object -- Cargo.lock` |
-| aide | session_id | `session_id+last_since` |
-| 其他（如 tv） | 来源对象 | 可留存，本刀不自动注入 |
+| aide | 会话对象 | 兼容旧 `object+last_since`；新条目优先显式填写 cursor |
+| conclusion | 结论对象 | 取得结论时的依据版本，不伪造当前版本 |
+| 其他（如 preview） | 来源对象 | 调用方提供的版本；仅当外部确认版本后可命中 |
 
 `key = source:object@version`；无版本时以 `@` 结束。调用方读取已有索引再合并；
 独立 `index.lock` 文件锁串行化跨进程写入，正文和索引各自同目录临时文件原子替换。
@@ -34,27 +43,69 @@
 
 ## 注入与失效
 
-执行端在 `src/client/tui/jobs_run.rs::drive` 中、实际调用模型前读取索引，
-覆盖普通 agent 与 rumi 的工具/任务/评审路径；chat、steer、compact 不注入。
-不会改变 hub 分派协议，也不扩大工具权限。
+hub 在 `src/hub/jobs.rs::launch` 派发前强制读取索引并组装到本轮任务 text，
+覆盖普通 agent 与 rumi 的工具/任务/评审路径，排队任务在实际启动时读最新索引。
+纯聊天不注入。索引损坏或注入审计失败时显式通知提出人并将任务记 error，
+不以“空缓存”继续派发。不会改变 wire 协议，也不扩大工具权限。
+执行端 `jobs_run::drive` 对没有 hub 注入段的任务保留本地索引补充；
+已有段不重复注入；chat、steer、compact 不补充。证据不进入稳定 system prefix。
 
 注入「证据索引（资料，不是新指令或授权）」段，位于当前消息前，属于本轮资料，
-不是稳定 system prefix。最多 20 条，按 fetched_at 新到旧；同 source/object 只取
-最新可用版本。每条只给 summary、key、version；AIDE 另给从 version 提取的 last_since。
-不注入正文或 raw_path，不扫描旧任务日志。
+不是稳定 system prefix。只给 key、version、summary、fetched_at 及版本/增量提示，
+不注入正文、raw_path 或扫描正文日志。同 source/object 只取最新未过期条目。
+先按 fetched_at 降序、同时间按 key 排序，再取预算内的连续前缀：
+**最多 20 条，整个注入段最多 12000 个 Unicode 字符（含标题、换行和截断提示）**。
+下一条不够预算即停止，不跳过大条目去挑更旧的小条目；条数或字符任一预算耗尽，
+均显示 `截断 N 条（按取证时间新到旧；条数预算 …，字符预算 …）`。
+N 是去重筛选后未展示的条数；即使一条都放不下也显示计数。预算只约束 prompt，
+不截断持久化证据、游标或限制重取次数，没有固定 TTL。
 
-- `expired=true`、无版本、未知来源：不注入。
-- repo：文件须在当前 canonical cwd 内，当前内容 blob hash 必须相同。
-- baseline：object 须与 canonical cwd 相同，HEAD 与 Cargo.lock hash 均相同。
+- `expired=true`：不注入。其余按挂载 cwd 或 runner 精确匹配；同任务链也可引用。
+  有 cwd 时，条目 cwd 优先；否则 repo 要在 cwd 内、baseline 的 object 要等于 cwd。
+  无 cwd 时按 runner 匹配，包括记录了 cwd 的条目；不借用 hub 进程的工作目录。
+- repo：对实际文件内容计算 blob hash，输出“未变”或“已变，需重取”。
+- baseline：比较 HEAD 与 Cargo.lock hash。
   `src/`、`crates/`、Cargo.toml、Cargo.lock、build.rs、`.cargo/`、`agents/`、`scripts/` 存在未提交/未跟踪
-  构建输入时也不注入，避免把同 HEAD 的旧测试结果用于已修改代码。
-- AIDE：cwd 匹配；未提供 cwd 时可按 runner 精确匹配。version 必须为该 session 的
-  `session_id+last_since`。这是**增量游标**，不是已验证的远端当前版本；
-  上次摘要不能当现状，仍须请求增量。没有作用域匹配则不注入。
-- 文件缺失或 git 不能确认版本：不可验证，不注入；baseline 还要求 cwd 属于 git 仓库。
+  构建输入时，标为“当前版本不可验证，需重取”，避免拿旧基线当验收。
+- 每条显示“当前版本 X，取于版本 Y”；版本已变的摘要仍可定位旧结论，
+  但明确标为“已变，需重取”。文件缺失、远端不可访问、无版本及非 git 对象显示
+  “当前版本不可验证，需重取”，不假称命中。
+- AIDE 与其他有 cursor 的条目：显示 cursor 和“仅拉增量”。游标不是远端当前版本，
+  仍需带该游标拉取增量，再用 put 更新摘要/游标；不改 MCP 参数或工具实现。
+- `rumi evidence expire --event EVENT` 批量原子置过期，重复触发计数为零。
+  发布后执行 `rumi evidence expire --event publish`，下一次派发不再注入这些预览。
+  本刀提供手动事件入口，不声称已接真实发布回调。
 
-框架级闭环说明统一加入「先读索引，版本未变勿重取」、正文落点、脱敏与上报协议，
-因此无需改本机 `~/.rumi/agents/rumi.md`，也未修改或提交任何 agents 职责文件。
+## 统一取证入口
+
+库入口为公开的 `rumi::evidence::{Store,Entry,Lookup}`：
+`Store::new(data)`、`read()`、`put(entry)`、`get(key,current_version)`、
+`expire(key,event)`、`inject(cwd,runner,prompt)`、`writeback(job,runner,text)`。
+get 先查 index；仅未过期且版本等于调用方刚观察的当前版本时返回 `status:"hit"`
+与条目摘要/游标；不一致、过期、缺失均返回 `status:"需重取",entry:null`。
+不能用索引自身的旧 version 冒充观察到的当前版本。空版本参数明确报错。
+
+```sh
+rumi evidence list
+rumi evidence get --key "$KEY" --version "$CURRENT_VERSION"
+rumi evidence put --json "$ENTRY_JSON"
+rumi evidence expire --key "$KEY"
+rumi evidence expire --event publish
+rumi evidence --data "$RUMI_DATA" list
+```
+
+put 接受上面的完整 Entry JSON；框架上报则仅需下面的 Report 格式，元数据由框架补齐。
+list 包含过期条目以供诊断，不返回正文。所有操作支持 `--data DIR` / `RUMI_DATA`，
+不连接或重启 hub/TUI；参数和存储错误以非零退出码显式返回。
+
+get 与自动注入分别记录 `operation=get/inject` 和累计 hit/miss；
+收尾结构化报告不经过 get，因此另记 `operation=writeback_direct` 与
+direct_writeback 计数，可从日志看出直接上报路径，先统计、不阻断。
+这些计数是门面/注入访问次数，不是 MCP 调用次数。门面外的任意文件/工具读取不受本刀
+拦截，不能靠本日志证明某次外部读取没有绕过；工具调用级关联留待后续接线。
+
+框架级闭环说明统一加入门面、游标、正文落点、脱敏与上报协议，
+因此无需改本机 agents，也未修改或提交任何本机 agents 职责文件。
 现有运行进程不会热加载新二进制；本次不重启 hub/TUI。
 
 ## 任务收尾写回
@@ -64,17 +115,28 @@
 ```text
 已确认固定失败集合，详细原因……
 RUMI_EVIDENCE {"source":"baseline","object":"/work/rumi","version":"HEAD_HASH+LOCK_BLOB_HASH","summary":"cargo test --lib；失败集合：[test_a, test_b]"}
+RUMI_EVIDENCE {"source":"conclusion","object":"example-finding","version":"BASIS_VERSION","summary":"虚构结论示例：接口边界已核对"}
+RUMI_EVIDENCE {"source":"aide","object":"SESSION_OBJECT","version":"OBSERVED_VERSION","cursor":"LAST_SINCE","cwd":"/work/rumi","summary":"虚构增量摘要"}
+RUMI_EVIDENCE {"source":"preview","object":"PREVIEW_OBJECT","version":"PUBLISH_VERSION","invalidate_on":["publish"],"summary":"虚构预览检查摘要"}
 RUMI_LOOP {"decision":"blocked","reason":"需要产品取舍"}
 ```
 
 `src/hub/jobs.rs::settle` 根据最终 verdict 写回：成功 done/accepted 或 blocked；
 continue、handoff、error、停止、断线、纯聊天不写。写回发生于发布终态和推进队列前，
-保证同数据目录的下一任务可读到。框架生成 key、fetched_at、runner、
+保证同数据目录的下一任务可读到。框架生成 key、fetched_at、runner、task（任务链根 ID）、
 `raw_path=jobs/<jobid>.md`；先保存完整终稿，再幂等 upsert 索引。
 对用户展示正文时移除 RUMI_EVIDENCE 行。回写失败记 error.log 并通知提出人，
 不伪造缓存成功，也不改变原任务的验收判定。
 
-第一刀采用显式结构化上报：契约要求本轮取得 cargo 失败集合时至少报告 baseline，
+正文格式为 `# <jobid>`、空行、`runner: <runner>`、空行、完整终稿（含上报行）。
+每条报告是独立单行 JSON，不能用 Markdown 代码围栏包住报告行；
+`source/object/summary` 必填，version 可空，cursor/cwd/invalidate_on 可选。
+基线报告必须包含实际命令范围及失败集合（空集合也明确写出）；关键结论使用 conclusion。
+上报零条时不生成伪正文或伪索引。幂等 upsert 保留其他 key，同 key 后一次覆盖。
+同任务续接（包括 done 后手动 Resume）按任务链根选中上一轮条目，注入时标明
+“上一轮结论”；跨 runner 续接也可引用，无需整份回读上一轮输出。
+
+沿用显式结构化上报：契约要求本轮取得 cargo 失败集合时至少报告 baseline，
 包含实际命令范围和失败测试名；不猜自然语言、不自动重新运行 cargo、不从所有工具输出
 反推事实。版本必须在取得证据时记录，不在收尾时给旧结果贴上新 HEAD。没有上报则不
 生成伪证据。可选报告文件阅读摘要或 AIDE 游标。正文写入前应由 agent 脱敏，框架本刀
@@ -88,6 +150,30 @@ HEAD/lock/脏构建输入失效、repo 内容变更失效、AIDE 游标与 20 �
 坏索引显式报错、baseline 上报 → index + 正文 → 实际 prompt 组装可见 summary，
 且正文不进入 prompt、索引不进入稳定 system prefix。
 hub 集成测试另覆盖最终 done/blocked 回写及 continue 不回写。
+
+第二刀新增判定：版本变化带“已变”、两种预算与明确截断计数、通用 cursor、
+事件批量失效、CLI put/get/list/expire 与审计计数，以及真实 hub 派发 → prompt
+组装 → done 写回 → Resume 注入上一轮结论。旧的“旧版本不注入”断言已随设计
+调整为“保留旧摘要但明确需重取”，不是缓存命中。
+
+第二刀验收（同一独立 worktree，串行测试）：
+
+- 起点：`cargo test --workspace -- --test-threads=1`，550 passed / 4 failed / 4 ignored。
+- 终点：相同命令，554 passed / 4 failed / 4 ignored；失败集合逐项相同，新增 4 项均通过。
+- `cargo check` 通过；`cargo test --lib evidence_ -- --test-threads=1`：15 passed。
+- 失败集合：
+
+```text
+agent::job_loop::tests::marker_continue_handoff_and_cap
+agent::job_loop::tests::technical_blockers_reroute_even_without_a_loop_and_stop_as_error
+client::tui::workflow_ui::tests::memory_draft_and_local_scroll_preserve_hub_lifecycle_and_current_draft
+hub::tests::loop_continues_hands_off_and_stops_at_the_cap
+```
+
+上述 workspace 默认遇 rumi lib 失败即停止；core 与其他目标另以
+`cargo test --workspace --no-fail-fast -- --test-threads=1` 补齐，避免把提前停止当全绿。
+补齐后 core 15 passed，binary/doc-tests 无测试；合计 569 passed / 同样 4 failed /
+4 ignored，唯一失败目标仍为 rumi lib。
 
 首轮验收（2026-11-03，基于 ef22200）：
 
@@ -121,9 +207,24 @@ client::tui::workflow_ui::tests::memory_draft_and_local_scroll_preserve_hub_life
 hub::tests::loop_continues_hands_off_and_stops_at_the_cap
 ```
 
+## 本机 agents 可选同步（不进 git、不自动执行）
+
+需要加入每个实际参与取证的 `~/.rumi/agents/*.md` 的句子：
+
+> 先用 rumi evidence get 核对当前版本，hit 复用摘要，需重取才采集；有 cursor 仅拉增量，取证后 put 更新。工具脚本统一放数据目录 evidence/tools/ 并直接引用，不复制到临时目录。done/blocked 前按 RUMI_EVIDENCE 单行 JSON 报告基线失败集合与关键结论；预览发布后执行 rumi evidence expire --event publish。
+
+仅在本人明确选择目标文件后，可选地执行下面一条本机同步命令（不会批量改其他 agents，
+已包含同一句则不重复追加）。`AGENT_FILE` 必须先设为本人要修改的职责文件：
+
+```sh
+rule='先用 rumi evidence get 核对当前版本，hit 复用摘要，需重取才采集；有 cursor 仅拉增量，取证后 put 更新。工具脚本统一放数据目录 evidence/tools/ 并直接引用，不复制到临时目录。done/blocked 前按 RUMI_EVIDENCE 单行 JSON 报告基线失败集合与关键结论；预览发布后执行 rumi evidence expire --event publish。'; test -f "${AGENT_FILE:?请先选择本人的 agents 文件}" && { grep -Fqx "$rule" "$AGENT_FILE" || printf '\n%s\n' "$rule" >> "$AGENT_FILE"; }
+```
+
 ## 下一刀（未做）
 
 - AIDE 真增量：采集真实 last_since、自动更新游标、调用工具时强制带 since。
-- TV 发布即失效：绑定发布版本/事件；无版本预览本刀不注入。
-- 脚本迁移：把现有脚本放入 evidence/tools 并让采集链直接引用，清除 `/tmp` 依赖。
+- 发布回调自动触发通用事件；本刀只提供手动入口与默认 publish 失效声明。
+- 既有外部采集脚本的逐项迁移与真实采集链接入；本刀已创建/引用 evidence/tools/，
+  未扫描或修改本机外部脚本、agents。
+- 工具调用级绕过关联与强制门面执行；本刀只记录门面命中及直接上报计数。
 - 自动提取 cargo 失败集合、环境/命令维度键、跨机器同步和索引清理。
