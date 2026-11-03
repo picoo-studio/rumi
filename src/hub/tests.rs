@@ -2370,11 +2370,26 @@ async fn room_agent_relay_ignores_non_addresses_errors_and_dms() {
 #[tokio::test]
 async fn room_agent_relay_reports_unavailable_target() {
     let data = scratch();
+    let target = "relay-unavailable";
+    write_duty(&data, target, "处理交接");
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
         .unwrap();
     let mut runner = Conn::edit(hub.addr, "bob").await;
     until(&mut runner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    runner
+        .send(&ClientMsg::Mount {
+            name: target.into(),
+            on: true,
+            cwd: None,
+            context: None,
+        })
+        .await;
+    until(&mut runner, |m| {
+        matches!(m, ServerMsg::Presence { agents, .. }
+            if agents.iter().any(|name| name == target))
+    })
+    .await;
     let mut asker = Conn::join(hub.addr, "alice").await;
     until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
     asker
@@ -2390,7 +2405,7 @@ async fn room_agent_relay_reports_unavailable_target() {
     else {
         unreachable!()
     };
-    std::fs::remove_file(data.join("agents/rumi.md")).unwrap();
+    std::fs::remove_file(data.join("agents").join(format!("{target}.md"))).unwrap();
     runner
         .send(&ClientMsg::Prog {
             job_id,
@@ -2398,15 +2413,16 @@ async fn room_agent_relay_reports_unavailable_target() {
             asker: "alice".into(),
             to: None,
             phase: Phase::Done,
-            text: "@rumi 请处理".into(),
+            text: format!("@{target} 请处理"),
         })
         .await;
     until(&mut asker, |m| {
         matches!(m, ServerMsg::Sys { text, .. }
-            if text.starts_with(&format!("bob → {RUMI} 未派发：")))
+            if text.starts_with(&format!("bob → {target} 未派发：")))
     })
     .await;
     assert!(!saw_job(&mut runner).await);
+    assert!(!data.join("agents").join(format!("{target}.md")).exists());
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
 }

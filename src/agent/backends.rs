@@ -296,20 +296,25 @@ fn keep_name(name: &str) -> bool {
     name == RUMI || name == "rumi" || valid_name(name)
 }
 
-/// Best-effort pull/check for duty files from the authoritative git repo before
-/// routing a task. The repository root is preferred even when the live data dir
-/// has no `agents/*.md` file.
-pub fn duty(dir: &Path, name: &str) -> Option<String> {
+fn local_duty(dir: &Path, name: &str) -> Option<String> {
     if !keep_name(name) {
         return None;
     }
     let file = if name == RUMI { "rumi" } else { name };
-    let local = dir.join("agents").join(format!("{file}.md"));
-    if let Some(text) = read_duty_file(&local) {
+    read_duty_file(&dir.join("agents").join(format!("{file}.md")))
+}
+
+/// Read the local duty first; restore a missing duty from the authoritative git
+/// repo before routing a task. Pairing alone never restores files.
+pub fn duty(dir: &Path, name: &str) -> Option<String> {
+    if !keep_name(name) {
+        return None;
+    }
+    if let Some(text) = local_duty(dir, name) {
         return Some(text);
     }
     let _ = sync_authority_duty(dir, name);
-    read_duty_file(&local)
+    local_duty(dir, name)
 }
 
 pub fn git_pull(path: &Path) -> Result<String, String> {
@@ -449,11 +454,11 @@ fn sync_authority_duty(dir: &Path, name: &str) -> Result<String, String> {
     read_duty_file(&target).ok_or_else(|| format!("agent {name} 为空"))
 }
 
-/// Mount rows that also have a duty file. An md with no json row is not here.
+/// Mount rows that already have a local duty file. This check is read-only.
 pub fn paired(dir: &Path, mounts: &HashMap<String, Mount>) -> HashMap<String, Mount> {
     mounts
         .iter()
-        .filter(|(name, _)| duty(dir, name).is_some())
+        .filter(|(name, _)| local_duty(dir, name).is_some())
         .map(|(name, mount)| (name.clone(), mount.clone()))
         .collect()
 }
@@ -892,11 +897,19 @@ mod tests {
         );
         let data = repo.join("data");
         std::fs::create_dir_all(data.join("agents")).unwrap();
+        let mounts = HashMap::from([("coder".to_string(), seat("alice"))]);
+        assert!(paired(&data, &mounts).is_empty());
+        assert!(!data.join("agents/coder.md").exists());
         assert_eq!(duty(&data, "coder").as_deref(), Some("修代码"));
+        assert_eq!(paired(&data, &mounts), mounts);
         std::fs::remove_file(data.join("agents").join("coder.md")).unwrap();
+        assert!(paired(&data, &mounts).is_empty());
+        assert!(!data.join("agents/coder.md").exists());
         let restored = sync_authority_duty(&data, "coder").unwrap();
         assert_eq!(restored, "修代码");
         assert_eq!(duty(&data, "coder").as_deref(), Some("修代码"));
+        assert_eq!(paired(&data, &mounts), mounts);
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]

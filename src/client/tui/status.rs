@@ -51,10 +51,24 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         &[
             ("n", "新任务"),
             ("↑↓", "选择"),
-            ("空格", "暂停/继续"),
-            ("qq", "终止"),
+            ("␣", "暂停/继续"),
             ("dd", "删除"),
             ("tab", "切页"),
+        ]
+    } else if ui.tasks.page == super::tasks::Page::Cron {
+        &[
+            ("只读", "展示"),
+            ("↑↓", "选择"),
+            (
+                "enter",
+                if ui.input.trim().is_empty() {
+                    "看任务"
+                } else {
+                    "发送"
+                },
+            ),
+            ("tab", "切页"),
+            ("/cron", "对话管理"),
         ]
     } else if completing {
         &[("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]

@@ -12,7 +12,7 @@
 1. **清理 = 归档后移除**：先导出到 `~/.rumi/log/archive/<YYYY-MM-DD>/` 并写索引，再从活跃列表移除；归档有保留期（默认 90 天，到期仅删归档目录，删前同样写索引）。
 2. **改进直接切分支实施并开 draft PR**，不自动合入。
 3. **固定在 Mac Studio 执行**（性能好且常在线）；SMC 不提交代码、不执行 cron。
-4. **沿用任务卡决策**：到点自动建一个 `source=cron` 的普通任务，走任务卡 / 验收闸门 / 过程记录，可在 Tasks 里暂停、终止。
+4. **沿用任务卡决策**：到点自动建一个 `source=cron` 的普通任务，走任务卡 / 验收闸门 / 过程记录，可在 Tasks 里暂停、继续（空格键提示为 `␣`）；Tasks 不再提供 `qq` 终止入口，底层终止接口保留。
 5. **不设硬上限**：不以轮数/时长强停 agent；用落盘引导、阶段进度、连续失败自动暂停等机制约束。
 
 ---
@@ -20,7 +20,7 @@
 ## A. 需求与非目标
 
 **需求**
-- Tasks 页右侧新增 Cron 页：列出定时任务（名称、人话计划、下次运行、上次结果、启用开关），可立即运行、暂停、dry-run。
+- Tasks 页右侧新增只读 Cron 页：列出定时任务（名称、人话计划、下次运行、上次结果、启用状态）；创建和管理只走对话命令。
 - 对话引导创建：问清做什么 / 何时 / 哪台机器 / 失败怎么办 / 是否通知，最后出确认卡片，确认后才落库。
 - 每次运行 = Tasks 里一条「来源：cron」的任务，复用任务卡全部机制。
 - 首个内置示例「每日归档清理 + 分析 + PR」（F 节）。
@@ -83,7 +83,7 @@
 3. **防重复触发**：触发前先原子写 `last_due = due_at`（写 json 再 rename），同一 `due_at` 只触发一次；hub 重启后读 `last_due` 去重。
 4. **机器归属**：只在 `machine` 在线时派给它的 runner；不在线记 `skipped(reason=machine_offline)`，按 on_miss 等下次上线补一次。其他机器永不执行。
 5. **重叠**：上次 `task_id` 仍未终态（含 paused/blocked）→ 记 `skipped(reason=overlap)`。
-6. **建任务**：按 `card` 模板生成普通 TaskRecord（source=cron），走现有派发、验收闸门、过程记录；用户可在 Tasks 里暂停 / 终止；用户手动终止不计入连续失败（fail_streak 不变）。
+6. **建任务**：按 `card` 模板生成普通 TaskRecord（source=cron），走现有派发、验收闸门、过程记录；用户可在 Tasks 里暂停 / 继续；通过底层接口手动终止不计入连续失败（fail_streak 不变）。
 7. **结果回写**：任务终态时回写 `last`、`fail_streak`（ok 清零、failed +1）；达 `pause_after` 自动暂停并通知。不重试。
 8. **时区**：只用 `tz` 计算，DST 不影响 Asia/Shanghai；表达式解析纯规则（自研 5 段解析或 `cron` crate，见 G）。
 
@@ -93,7 +93,7 @@
 
 ## D. 对话引导创建流程
 
-触发：聊天里说「每天/每周…帮我…」、`/cron new`、Cron 页按 `n`。
+创建入口：对话输入 `/cron new <要做的事>`，创建中用 `/cron <回答>` 继续；确认卡后明确确认才保存。Cron 页没有新建快捷键。
 
 **槽位表**
 
@@ -125,10 +125,10 @@
 ## E. TUI Cron 页布局与按键
 
 **Tasks 与 Cron 联动（已拍板：两个页面，但联动）**
-- **预约行**：Tasks 页「待开始」分组展示只读「预约」行，由各启用 Cron 的 `next_run` 生成，不单独存数据；仅 24 小时内的显示，格式如「今天 03:00 · 每日归档清理」「明天 09:00 · 每周依赖检查」。预约行不可启停/删除/运行，回车跳到 Cron 页并选中该规则，所有操作都在 Cron 页做。
+- **预约行**：Tasks 页「待开始」分组展示只读「预约」行，由各启用 Cron 的 `next_run` 生成，不单独存数据；仅 24 小时内的显示，格式如「今天 03:00 · 每日归档清理」「明天 09:00 · 每周依赖检查」。预约行不可启停/删除/运行，回车跳到 Cron 页并选中该规则，管理操作只走对话命令。
 - **Cron → 任务**：Cron 页每条规则显示上次运行结果；回车跳到该次运行对应的任务详情（`last.task_id`）。
 - **任务 → Cron**：任务详情 `source=cron` 时顶部显示「来自定时：<名称>」，按键（Enter 于该行 / `g`）一键跳到 Cron 页对应规则。
-- 每次运行就是 `source=cron` 的普通任务，Tasks 里的暂停/终止/验收照常。
+- 每次运行就是 `source=cron` 的普通任务，Tasks 里的暂停/继续/验收照常。
 
 **页切换**：`tasks::Page` 新增 `Cron`；`toggle`（Tab / BackTab / `/tasks`）循环 `Current → Tasks → Cron → Current`；新增 `/cron` 直达。标题栏页签 `当前 | 任务 | 定时`。
 
@@ -144,20 +144,20 @@
 ```
 上次结果红色 = failed，黄色 = await_confirm / skipped。
 
-**按键**（与 Tasks 页一致，避免冲突）
+**只读按键**（其余输入交给输入框；输入非空时 Enter 提交对话）
 
 | 键 | 作用 | 备注 |
 |---|---|---|
 | ↑ ↓ | 选择 | 同 Tasks |
-| 空格 | 启用 / 暂停 | 同 Tasks 的 toggle 语义 |
-| `r` | 立即运行（trigger=manual，仍受 overlap 规则） | Tasks 页未占用 `r` |
-| `y` | dry-run 一次 | 未占用 |
-| `n` | 对话引导新建 | 同 Tasks |
-| `dd` | 删除定义（运行记录保留） | 同 Tasks 的 dd 二次确认 |
-| `a` | 放行 await_confirm | 仅该状态可用 |
-| Enter | 跳到上次运行对应的 Tasks 任务 | |
-| Tab | 切页 | |
-| `q` | 不占用（Tasks 页 q 为停止任务，Cron 页无该语义，避免误触） | |
+| Enter | 输入为空时跳到上次运行对应的 Tasks 任务 | |
+| Tab / BackTab | 前后切页 | |
+| 鼠标点选 | 选择规则 | |
+
+**对话管理**：`/cron pause|resume|run|dry|approve|delete <名称或id>`。
+分别暂停、恢复、立即运行、试跑、放行、删除定义（保留运行记录）。
+纯规则解析，不依赖模型；精确 id 优先，其次精确名称（可含空格），重名必须用 id。
+只允许管理自己创建的规则，沿用 owner 检查和 `CronControl`；找不到、重名、非本人或发送失败均 toast。
+空列表提示：「在对话里说：/cron new 每天03:00 做什么」。
 
 ---
 
@@ -230,7 +230,7 @@ S4 改协议字段 → hub 与 TUI 需同步升级重启（由用户择时，不
 - `dry_run_touches_no_data`：dry-run 后 jobs/t/chat 不变、无分支。
 - `archive_index_sha256_matches`；`skips_running_paused_blocked_unaccepted`。
 - `wizard_rule_fills_schedule`；`wizard_confirms_before_persist`。
-- TUI：`cron_page_tab_cycle`、`space_toggles_r_runs_dd_deletes`、`booking_rows_only_within_24h`、`booking_enter_jumps_cron`、`cron_enter_jumps_last_task`、`cron_task_header_jumps_back`。
+- TUI：三页切换、Cron 字符/编辑/粘贴进入输入框且不触发控制、对话六种控制按名称/id 发送和非 owner 拒绝、只读提示和鼠标点选、确认后才保存、24h 预约行与 Enter 联动。
 
 ---
 
@@ -246,4 +246,4 @@ S4 改协议字段 → hub 与 TUI 需同步升级重启（由用户择时，不
 
 ## 待拍板
 
-无。（默认值如保留期 90 天、连续失败 3 次、每日 03:00 均可在 Cron 页或对话中改，不构成产品分叉。）
+无。（默认值如保留期 90 天、连续失败 3 次、每日 03:00 沿用对话引导；Cron 页只读，不构成产品分叉。）

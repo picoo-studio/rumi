@@ -182,45 +182,26 @@ pub(super) fn detail(
     out
 }
 
-/// 详情页按状态可用的操作。运行中：暂停 停止；paused/blocked：继续 停止；
-/// planned/queued：启动 停止；done/accepted：重启。
+/// 详情页按状态可用的操作。运行中：暂停；paused/blocked：继续；
+/// planned/queued：启动；已结束：无。
 pub(super) fn actions(status: &str) -> Vec<(TaskAction, &'static str)> {
     match status {
-        "inflight" | "running" | "tool-wait" => {
-            vec![
-                (TaskAction::Pause, "暂停 空格"),
-                (TaskAction::Stop, "终止 qq"),
-            ]
-        }
-        "paused" | "blocked" => vec![
-            (TaskAction::Resume, "继续 空格"),
-            (TaskAction::Stop, "终止 qq"),
-        ],
-        "planned" | "queued" => vec![
-            (TaskAction::Start, "启动 空格"),
-            (TaskAction::Stop, "终止 qq"),
-        ],
-        "done" | "accepted" => vec![(TaskAction::Resume, "重启 空格")],
+        "inflight" | "running" | "tool-wait" => vec![(TaskAction::Pause, "暂停 ␣")],
+        "paused" | "blocked" => vec![(TaskAction::Resume, "继续 ␣")],
+        "planned" | "queued" => vec![(TaskAction::Start, "启动 ␣")],
         _ => Vec::new(),
     }
 }
 
-/// 空格：暂停/继续切换。运行中→暂停；paused/blocked→继续；planned/queued→启动；done/accepted→重启。
+/// 空格：暂停/继续切换。运行中→暂停；paused/blocked→继续；planned/queued→启动。
 pub(super) fn toggle_action(status: &str) -> Result<TaskAction, &'static str> {
     match status {
         "inflight" | "running" | "tool-wait" => Ok(TaskAction::Pause),
         "paused" | "blocked" => Ok(TaskAction::Resume),
         "planned" | "queued" => Ok(TaskAction::Start),
-        "done" | "accepted" => Ok(TaskAction::Resume),
+        "done" | "accepted" => Err("任务已结束，没有可暂停或继续的"),
         _ => Err("任务已结束，没有可暂停或继续的"),
     }
-}
-
-/// qq 终止：第一次 q 只提示，窗口内第二次才发。
-pub(super) const STOP_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
-
-pub(super) fn can_stop(status: &str) -> bool {
-    actions(status).iter().any(|(a, _)| *a == TaskAction::Stop)
 }
 
 #[cfg(test)]
@@ -325,9 +306,19 @@ mod tests {
         assert_eq!(toggle_action("blocked"), Ok(TaskAction::Resume));
         assert_eq!(toggle_action("planned"), Ok(TaskAction::Start));
         assert_eq!(toggle_action("queued"), Ok(TaskAction::Start));
-        assert_eq!(toggle_action("accepted"), Ok(TaskAction::Resume));
+        assert!(toggle_action("accepted").is_err());
         assert!(toggle_action("cancelled").is_err());
-        assert!(can_stop("inflight") && !can_stop("accepted"));
-        assert_eq!(actions("accepted"), vec![(TaskAction::Resume, "重启 空格")]);
+        for (status, action, label) in [
+            ("inflight", TaskAction::Pause, "暂停 ␣"),
+            ("running", TaskAction::Pause, "暂停 ␣"),
+            ("tool-wait", TaskAction::Pause, "暂停 ␣"),
+            ("paused", TaskAction::Resume, "继续 ␣"),
+            ("blocked", TaskAction::Resume, "继续 ␣"),
+            ("planned", TaskAction::Start, "启动 ␣"),
+            ("queued", TaskAction::Start, "启动 ␣"),
+        ] {
+            assert_eq!(actions(status), vec![(action, label)]);
+        }
+        assert!(actions("accepted").is_empty());
     }
 }
