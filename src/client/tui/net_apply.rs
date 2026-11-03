@@ -108,7 +108,11 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }
             }
         }
-        ServerMsg::Err { message } => ui.toast = message,
+        ServerMsg::Err { message } => {
+            ui.toast = message;
+            // 本地 try_send 已清空输入；hub 拒收时必须回填，否则表现为「吃消息」。
+            restore_pending_send(ui);
+        }
         ServerMsg::Presence {
             peers,
             agents,
@@ -156,6 +160,9 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             text,
             ts,
         } => {
+            if from == ui.name {
+                ui.pending_send = None;
+            }
             let peer = dm_peer(&ui.name, scope, &from, to.as_deref());
             note_unread(ui, scope, peer.as_deref());
             park_above_live(

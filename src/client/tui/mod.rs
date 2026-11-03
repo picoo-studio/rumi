@@ -113,6 +113,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         scroll: 0,
         follow: true,
         toast: String::new(),
+        pending_send: None,
         accept_dm: opts.accept_dm,
         allow_tools: opts.allow_tools,
         queued: 0,
@@ -574,6 +575,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             Note::Down(why) => {
                 ui.task_pool = None;
+                commands::restore_pending_send(&mut ui);
                 if suspend(&mut inflight, &mut side, &mut queue) {
                     reissue_wait = 0;
                 }

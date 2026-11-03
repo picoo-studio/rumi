@@ -116,8 +116,9 @@ pub(super) fn submit_images(
         ui.toast = format!("图片消息未发送: {e}");
         return false;
     }
-    history.push(text);
+    history.push(text.clone());
     *hist_pos = None;
+    ui.pending_send = Some(text);
     ui.input.clear();
     ui.images.clear();
     ui.cursor = 0;

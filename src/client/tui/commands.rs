@@ -94,6 +94,7 @@ pub(super) fn handle_cmd(
         } else {
             "还没连上，发不出去".into()
         };
+        ui.pending_send = None;
         restore_draft(ui, text);
         return false;
     }
@@ -101,6 +102,7 @@ pub(super) fn handle_cmd(
         match route {
             AgentRoute::Bad(msg) => {
                 ui.toast = msg;
+                ui.pending_send = None;
                 restore_draft(ui, text);
             }
             AgentRoute::Mine => sent(ui, text, send_ask(net_tx, text, None)),
@@ -120,16 +122,27 @@ pub(super) fn handle_cmd(
     false
 }
 
-fn restore_draft(ui: &mut UiState, text: &str) {
+pub(super) fn restore_draft(ui: &mut UiState, text: &str) {
     if ui.input.is_empty() {
         ui.input = text.to_string();
         ui.cursor = ui.input.chars().count();
     }
 }
 
+/// hub 拒收或断线时：把尚未确认的原文放回输入框。
+pub(super) fn restore_pending_send(ui: &mut UiState) {
+    if let Some(draft) = ui.pending_send.take() {
+        restore_draft(ui, &draft);
+    }
+}
+
 /// 发送失败不静默：提示并把原文放回输入框。
+/// 本地入队成功则记下 pending，等 Msg 回音或 Err/断线再处理。
 fn sent(ui: &mut UiState, text: &str, ok: bool) {
-    if !ok {
+    if ok {
+        ui.pending_send = Some(text.to_string());
+    } else {
+        ui.pending_send = None;
         ui.toast = "没发出去（还没连上或队列满），消息留在输入框".into();
         restore_draft(ui, text);
     }
@@ -598,4 +611,70 @@ mod boundary_tests {
         assert_eq!(ui.input, "你好");
         assert!(ui.toast.contains("没发出去"));
     }
+
+    #[test]
+    fn hub_err_restores_pending_send_into_empty_input() {
+        let mut ui = sample();
+        ui.pending_send = Some("被 hub 拒收的话".into());
+        ui.input.clear();
+        ui.cursor = 0;
+        apply_server(
+            &mut ui,
+            ServerMsg::Err {
+                message: "对方不在线".into(),
+            },
+        );
+        assert_eq!(ui.input, "被 hub 拒收的话");
+        assert_eq!(ui.cursor, ui.input.chars().count());
+        assert!(ui.pending_send.is_none());
+        assert!(ui.toast.contains("不在线"));
+    }
+
+    #[test]
+    fn hub_err_does_not_clobber_typed_input() {
+        let mut ui = sample();
+        ui.pending_send = Some("旧消息".into());
+        ui.input = "正在改".into();
+        ui.cursor = ui.input.chars().count();
+        apply_server(
+            &mut ui,
+            ServerMsg::Err {
+                message: "对方不在线".into(),
+            },
+        );
+        assert_eq!(ui.input, "正在改");
+        assert!(ui.pending_send.is_none());
+    }
+
+    #[test]
+    fn own_msg_ack_clears_pending_send() {
+        let mut ui = sample();
+        ui.name = "永杰".into();
+        ui.pending_send = Some("已发出".into());
+        apply_server(
+            &mut ui,
+            ServerMsg::Msg {
+                id: "1".into(),
+                scope: Scope::Room,
+                from: "永杰".into(),
+                to: None,
+                text: "已发出".into(),
+                ts: 1,
+            },
+        );
+        assert!(ui.pending_send.is_none());
+        assert!(ui.input.is_empty());
+    }
+
+    #[test]
+    fn local_send_ok_records_pending_send() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut ui = sample();
+        ui.input.clear();
+        handle_cmd(&mut ui, "房间默认问 rumi", Some(&tx), &mut None);
+        assert_eq!(ui.pending_send.as_deref(), Some("房间默认问 rumi"));
+        assert!(ui.input.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(ClientMsg::Say { ask: true, .. })));
+    }
+
 }

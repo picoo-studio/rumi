@@ -122,6 +122,8 @@ pub(super) struct UiState {
     pub(super) scroll: usize,
     pub(super) follow: bool,
     pub(super) toast: String,
+    /// 已交给本地发送队列、尚等 hub 回音的原文；Err/断线时回填。
+    pub(super) pending_send: Option<String>,
     pub(super) accept_dm: bool,
     #[allow(dead_code)] // 只从启动参数写入，任务侧目前固定开工具
     pub(super) allow_tools: bool,
