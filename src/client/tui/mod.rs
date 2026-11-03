@@ -616,8 +616,18 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             Note::Update(result) => match result {
                 Ok(()) => {
+                    match crate::cli::reload_hub(&opts.host, opts.port, &opts.token, &opts.data)
+                        .await
+                    {
+                        Ok(()) => {
+                            ui.toast = "编译、安装完成，hub 和 TUI 重启".into();
+                        }
+                        Err(e) => {
+                            crate::log_err(&opts.data, &format!("/update hub 重启失败: {e}"));
+                            ui.toast = format!("新版本已安装；hub 重启失败: {e}，将重启 TUI");
+                        }
+                    }
                     ui.want_restart = true;
-                    ui.toast = "编译好了，重启".into();
                     break;
                 }
                 Err(e) => ui.toast = e,
