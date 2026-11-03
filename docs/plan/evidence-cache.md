@@ -89,7 +89,7 @@ HEAD/lock/脏构建输入失效、repo 内容变更失效、AIDE 游标与 20 �
 且正文不进入 prompt、索引不进入稳定 system prefix。
 hub 集成测试另覆盖最终 done/blocked 回写及 continue 不回写。
 
-本次验收（2026-11-03）：
+首轮验收（2026-11-03，基于 ef22200）：
 
 - `cargo check` 通过；`cargo test --lib evidence_` 11 passed（其中新增 8 项）。
 - `cargo test -p rumi-core` 15 passed。
@@ -97,7 +97,7 @@ hub 集成测试另覆盖最终 done/blocked 回写及 continue 不回写。
   与改前 `ef22200` 隔离源码实跑的失败集合逐项比较相同；并发全量曾另出现
   review 超时，单测/串行复验通过，未修改无关调度或超时。
 
-原有固定失败集合：
+首轮原有固定失败集合：
 
 ```text
 client::tui::workflow_ui::tests::failed_or_stale_review_is_visible_and_does_not_fake_success
@@ -106,6 +106,19 @@ client::tui::workflow_ui::tests::g2_decisions_are_independent_and_never_send_hub
 client::tui::workflow_ui::tests::memory_draft_and_local_scroll_preserve_hub_lifecycle_and_current_draft
 hub::tests::loop_continues_hands_off_and_stops_at_the_cap
 hub::tests::pending_task_links_only_after_model_selection_and_stops_after_acceptance
+```
+
+推送期间远端 main 推进至 `c7b3226`，本刀已无冲突重放并重新验收：
+`cargo check`、证据筛选 11 项、core 15 项仍通过；串行全量变为
+**526 passed / 4 failed / 4 ignored**。另用独立源码与独立构建目录实跑
+`c7b3226`，结果为 518 passed / 同样 4 failed / 4 ignored；
+新增 8 项全部通过，没有扩大最新 main 的失败集合。最新基线为：
+
+```text
+agent::job_loop::tests::marker_continue_handoff_and_cap
+agent::job_loop::tests::technical_blockers_reroute_even_without_a_loop_and_stop_as_error
+client::tui::workflow_ui::tests::memory_draft_and_local_scroll_preserve_hub_lifecycle_and_current_draft
+hub::tests::loop_continues_hands_off_and_stops_at_the_cap
 ```
 
 ## 下一刀（未做）
