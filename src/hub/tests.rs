@@ -832,7 +832,12 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
         assert!(prior.is_empty());
         let event: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(event["source_id"], worker);
-        assert!(event["goal"].as_str().unwrap().starts_with("deliver and verify"));
+        assert_eq!(event["from"], "coder");
+        assert_eq!(event["runner"], "coder");
+        assert!(event["goal"]
+            .as_str()
+            .unwrap()
+            .starts_with("deliver and verify"));
         assert_eq!(task_state(&transcript)["goal"], event["goal"]);
         reviews.push(review_id.clone());
         if round == 0 {
@@ -2304,7 +2309,10 @@ async fn startup_failure_does_not_retry_or_promote_a_question_to_a_task() {
             assert!(review);
             let event: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(event["status"], "error");
-            assert!(event["goal"].as_str().unwrap().starts_with("完成并验收，不得发布"));
+            assert!(event["goal"]
+                .as_str()
+                .unwrap()
+                .starts_with("完成并验收，不得发布"));
             assert_eq!(event["result"], error);
             owner
                 .send(&ClientMsg::Prog {
@@ -2397,8 +2405,14 @@ async fn loop_continuations_keep_long_goal_and_only_the_latest_checkpoint() {
         assert!(text.contains(&format!("事实{iter}")), "{text}");
         assert!(text.contains(&format!("evidence-{iter}.json")), "{text}");
         assert!(!text.contains("长结果"), "{text}");
-        assert!(task_state(&transcript)["goal"].as_str().unwrap().contains(&goal));
-        assert!(task_state(&transcript)["goal"].as_str().unwrap().contains(&format!("步骤{iter}")));
+        assert!(task_state(&transcript)["goal"]
+            .as_str()
+            .unwrap()
+            .contains(&goal));
+        assert!(task_state(&transcript)["goal"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("步骤{iter}")));
         job_id = next;
     }
     hub.shutdown().await;

@@ -484,18 +484,17 @@ impl Inner {
                     .iter()
                     .find(|row| row.id == task.job_id)
                     .map_or(1, |row| row.iter.saturating_add(1));
-                flags.goal = Some(origin.task.clone());
+                let goal = rec
+                    .as_ref()
+                    .map_or(origin.task.as_str(), |record| record.goal.as_str());
+                flags.goal = Some(goal.to_string());
                 if let Some(record) = &rec {
                     flags.priority = record.priority;
                     flags.resources = record.resources.clone();
                 }
                 flags.edit = crate::protocol::is_rumi(&task.runner) && self.editors.contains(who);
-                let text = crate::jobs::control::resume_prompt(
-                    &task.id,
-                    &origin.task,
-                    &task.result,
-                    rec.as_ref(),
-                );
+                let text =
+                    crate::jobs::control::resume_prompt(&task.id, goal, &task.result, rec.as_ref());
                 let mut text = text;
                 let runner = if reroute {
                     text.push_str(
@@ -626,9 +625,19 @@ impl Inner {
     }
 
     pub(super) fn queue_review(&mut self, job: &Job, phase: Phase, result: &str) {
+        if let Some(reason) = crate::agent::job_loop::guard_reason(result) {
+            self.record_guard(job, &reason);
+            return;
+        }
         if job.scope != Scope::Room || job.rumi || !job.task || self.reviews.contains_key(&job.id) {
             return;
         }
+        let review_id = self
+            .jobs
+            .values()
+            .find(|review| review.review_of == job.id)
+            .map(|review| review.id.clone())
+            .unwrap_or_default();
         let rows = crate::jobs::query(
             &self.data,
             &crate::jobs::JobQuery {
@@ -649,7 +658,7 @@ impl Inner {
                 goal: job.goal.clone(),
                 result: result.to_string(),
                 phase: crate::jobs::phase_name(phase).into(),
-                review_id: String::new(),
+                review_id,
             },
         );
         if let Err(error) = self.try_save() {
@@ -697,6 +706,31 @@ impl Inner {
             },
         );
         for (source, event) in self.reviews.clone() {
+            if let Some(reason) = crate::agent::job_loop::guard_reason(&event.result) {
+                self.record_guard_notice(&source, &event.runner, &reason);
+                self.reviews.remove(&source);
+                if let Err(error) = self.try_save() {
+                    let asker = event.asker.clone();
+                    self.reviews.insert(source, event);
+                    self.review_error(&asker, &format!("守卫回传事件清理失败：{error}"));
+                }
+                continue;
+            }
+            if let Some(review_id) = self
+                .jobs
+                .values()
+                .find(|job| job.review_of == source)
+                .map(|job| job.id.clone())
+            {
+                if event.review_id != review_id {
+                    self.reviews.get_mut(&source).unwrap().review_id = review_id;
+                    if let Err(error) = self.try_save() {
+                        self.reviews.get_mut(&source).unwrap().review_id = event.review_id.clone();
+                        self.review_error(&event.asker, &format!("回传关联保存失败：{error}"));
+                    }
+                }
+                continue;
+            }
             if self.jobs.contains_key(&event.review_id) {
                 continue;
             }
@@ -729,7 +763,8 @@ impl Inner {
                 );
             }
             let text = serde_json::json!({
-                "event": "task_result", "source_id": source, "from": event.asker,
+                "event": "task_result", "source_id": source, "from": event.runner,
+                "asker": event.asker,
                 "runner": event.runner, "goal": event.goal, "status": event.phase,
                 "result": event.result,
             })
@@ -769,15 +804,21 @@ impl Inner {
     }
 
     pub(super) fn record_guard(&mut self, job: &Job, reason: &str) {
-        let id = crate::jobs::task::owner(&self.data, &job.id)
-            .unwrap_or_else(|| job.id.clone());
-        if crate::jobs::task::read_log(&self.data, &id).iter().any(|line| {
-            line["event"] == "guard" && line["job_id"] == job.id && line["note"] == reason
-        }) {
+        self.record_guard_notice(&job.id, &shown_runner(job), reason);
+    }
+
+    fn record_guard_notice(&mut self, source: &str, runner: &str, reason: &str) {
+        let id = crate::jobs::task::owner(&self.data, source).unwrap_or_else(|| source.to_string());
+        if crate::jobs::task::read_log(&self.data, &id)
+            .iter()
+            .any(|line| {
+                line["event"] == "guard" && line["job_id"] == source && line["note"] == reason
+            })
+        {
             return;
         }
-        crate::jobs::task::append_log(&self.data, &id, "guard", None, &job.id, reason);
-        self.note(&format!("{}：{reason}", shown_runner(job)));
+        crate::jobs::task::append_log(&self.data, &id, "guard", None, source, reason);
+        self.note(&format!("{runner}：{reason}"));
     }
 
     pub(super) fn assign(
@@ -796,7 +837,10 @@ impl Inner {
             runner.trim()
         };
         let Some(host) = self.runner_host(runner) else {
-            self.review_error(asker, &format!("无法解析执行 agent 或机器：{runner}；任务未入队"));
+            self.review_error(
+                asker,
+                &format!("无法解析执行 agent 或机器：{runner}；任务未入队"),
+            );
             return None;
         };
         let seq = self.seq;
@@ -1186,7 +1230,10 @@ impl Inner {
         // A conversation answer must not become a terminal update of a live task.
         if !job.foreground {
             if let Ok(id) = crate::agent::job_loop::task_id(&full) {
-                if !id.is_empty() && id != job.parent {
+                if !id.is_empty()
+                    && id != job.parent
+                    && !(id == job.id && crate::agent::job_loop::is_continuation(&full))
+                {
                     if let Err(error) = self.link_task(&mut job, &id) {
                         relation_error = Some(error);
                     }
@@ -1318,7 +1365,11 @@ impl Inner {
         if job.foreground {
             let id = crate::agent::job_loop::task_id(full)?;
             if !id.is_empty() {
-                self.link_task(&mut linked, &id)?;
+                if id == job.id {
+                    linked.task = true;
+                } else {
+                    self.link_task(&mut linked, &id)?;
+                }
                 if let Some(owner) = crate::jobs::task::owner(&self.data, &id) {
                     if let Some(record) = crate::jobs::task::load(&self.data, &owner) {
                         linked.priority = record.priority;
@@ -1368,9 +1419,10 @@ impl Inner {
                     crate::jobs::task::RequirementUpdate {
                         source: source.id.clone(),
                         round: source.iter,
-                        text: if source.foreground || record.as_ref().is_some_and(|record| {
-                            source.iter == 1 && source.goal != record.goal
-                        }) {
+                        text: if source.foreground
+                            || record.as_ref().is_some_and(|record| {
+                                source.iter == 1 && source.goal != record.goal
+                            }) {
                             format!("{}\n{}", source.goal, task)
                         } else {
                             task.to_string()

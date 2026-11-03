@@ -203,6 +203,7 @@ pub fn record(
             TaskAction::Stop => {
                 rec.pause_req = false;
                 rec.status = TaskStatus::Cancelled;
+                rec.pending.clear();
             }
             TaskAction::Start | TaskAction::Resume => {
                 rec.pause_req = false;
@@ -211,6 +212,7 @@ pub fn record(
             TaskAction::Delete => {
                 rec.pause_req = false;
                 rec.deleted = true;
+                rec.pending.clear();
             }
         }
         rec.updated_ms = crate::protocol::now_ms();

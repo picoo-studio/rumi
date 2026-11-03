@@ -341,35 +341,50 @@ fn source_of(ev: &JobEvent) -> SourceKind {
 
 /// 建或更新 job 所属的任务。kind 为空的普通对话不建记录（进行中的由 task_list 现场列出）。
 pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
-    let joined = owner(data, ev.id).or_else(|| {
-        (!ev.parent.is_empty())
-            .then(|| owner(data, ev.parent))
-            .flatten()
-    }).or_else(|| {
-        if ev.parent.is_empty() {
-            return None;
-        }
-        let rows = super::query(data, &super::JobQuery { id: None, limit: usize::MAX });
-        let origin = super::root(&rows, ev.parent)?;
-        if origin.id == ev.id {
-            return None;
-        }
-        let record = on_job(data, &JobEvent {
-            id: &origin.id,
-            from: &origin.from,
-            runner: &origin.runner,
-            phase: &origin.phase,
-            text: &origin.task,
-            result: &origin.result,
-            kind: if origin.kind.is_empty() { ev.kind } else { &origin.kind },
-            scope: &origin.scope,
-            submission_id: &origin.submission_id,
-            ts: origin.created_ms,
-            ..Default::default()
-        })?;
-        link(data, ev.parent, &record.id);
-        Some(record.id)
-    });
+    let joined = owner(data, ev.id)
+        .or_else(|| {
+            (!ev.parent.is_empty())
+                .then(|| owner(data, ev.parent))
+                .flatten()
+        })
+        .or_else(|| {
+            if ev.parent.is_empty() {
+                return None;
+            }
+            let rows = super::query(
+                data,
+                &super::JobQuery {
+                    id: None,
+                    limit: usize::MAX,
+                },
+            );
+            let origin = super::root(&rows, ev.parent)?;
+            if origin.id == ev.id {
+                return None;
+            }
+            let record = on_job(
+                data,
+                &JobEvent {
+                    id: &origin.id,
+                    from: &origin.from,
+                    runner: &origin.runner,
+                    phase: &origin.phase,
+                    text: &origin.task,
+                    result: &origin.result,
+                    kind: if origin.kind.is_empty() {
+                        ev.kind
+                    } else {
+                        &origin.kind
+                    },
+                    scope: &origin.scope,
+                    submission_id: &origin.submission_id,
+                    ts: origin.created_ms,
+                    ..Default::default()
+                },
+            )?;
+            link(data, ev.parent, &record.id);
+            Some(record.id)
+        });
     if joined.is_none() && ev.kind.is_empty() {
         return None;
     }
@@ -402,6 +417,9 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         }
     }
     rec.runner = ev.runner.to_string();
+    if ev.phase == "cleared" {
+        rec.pending.clear();
+    }
     if !ev.result.is_empty() {
         rec.result = ev.result.to_string();
     }
@@ -436,7 +454,10 @@ pub fn merge_requirement(
     if rec.deleted || rec.status == TaskStatus::Cancelled {
         return Err("不能续派已删除或停止的任务".into());
     }
-    if rec.requirement_updates.contains(&update) || update.text.trim().is_empty() {
+    if update.text.trim().is_empty() {
+        return Err("续派新增要求不能为空".into());
+    }
+    if rec.requirement_updates.contains(&update) {
         return Ok(rec);
     }
     if rec.original_request.is_empty() {
@@ -572,7 +593,15 @@ pub fn on_plan_update(
             rec.no_go = meta.no_go.clone();
         }
         if !meta.acceptance.is_empty() {
-            rec.acceptance = meta.acceptance.clone();
+            if rec.requirement_updates.is_empty() {
+                rec.acceptance = meta.acceptance.clone();
+            } else {
+                for check in &meta.acceptance {
+                    if !rec.acceptance.contains(check) {
+                        rec.acceptance.push(check.clone());
+                    }
+                }
+            }
             for update in &rec.requirement_updates {
                 let check = update_check(update);
                 if !rec.acceptance.contains(&check) {
@@ -865,7 +894,9 @@ mod tests {
     #[test]
     fn merged_requirements_keep_original_and_survive_plan_updates() {
         let data = tmp("merge-requirements");
-        let initial = on_job(&data, &ev("task-fiction", "", "inflight", "task")).unwrap();
+        let mut initial = on_job(&data, &ev("task-fiction", "", "inflight", "task")).unwrap();
+        initial.acceptance.push("原验收".into());
+        save(&data, &initial).unwrap();
         let update = RequirementUpdate {
             source: "round-fiction".into(),
             round: 2,
@@ -875,24 +906,36 @@ mod tests {
         let merged = merge_requirement(&data, &initial.id, update.clone()).unwrap();
         assert!(merged.goal.contains(&initial.goal));
         assert!(merged.goal.contains("新增边界要求"));
-        assert!(merged.acceptance[0].contains("第 2 轮"));
+        assert!(merged.acceptance[1].contains("第 2 轮"));
         let repeated = merge_requirement(&data, &initial.id, update).unwrap();
         assert_eq!(merged, repeated);
-        let after = on_plan_update(&data, &initial.id, "worker-fiction", None, Some(&crate::protocol::PlanMeta {
-            goal: "不完整摘要".into(),
-            acceptance: vec!["原验收".into()],
-            ..Default::default()
-        })).unwrap();
+        let after = on_plan_update(
+            &data,
+            &initial.id,
+            "worker-fiction",
+            None,
+            Some(&crate::protocol::PlanMeta {
+                goal: "不完整摘要".into(),
+                acceptance: vec!["后续验收".into()],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
         assert_eq!(after.goal, merged.goal);
-        assert_eq!(after.acceptance.len(), 2);
+        assert_eq!(after.acceptance.len(), 3);
+        assert!(after.acceptance.contains(&"原验收".into()));
         std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
     fn requirement_merge_rejects_missing_or_deleted_tasks() {
         let data = tmp("merge-invalid");
-        let update = RequirementUpdate { text: "新增要求".into(), ..Default::default() };
+        let update = RequirementUpdate {
+            text: "新增要求".into(),
+            ..Default::default()
+        };
         assert!(merge_requirement(&data, "missing-fiction", update.clone()).is_err());
+        assert!(merge_requirement(&data, "missing-fiction", RequirementUpdate::default()).is_err());
         let mut record = on_job(&data, &ev("task-fiction", "", "done", "task")).unwrap();
         record.deleted = true;
         save(&data, &record).unwrap();

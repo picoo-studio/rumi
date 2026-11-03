@@ -95,19 +95,30 @@ pub(crate) fn has_marker(text: &str) -> bool {
 enum ResultNotice {
     Guard {
         #[serde(default)]
-        reason: String,
+        reason: Value,
     },
 }
 
 pub(crate) fn guard_reason(text: &str) -> Option<String> {
-    let value = marked_value(text).ok().flatten()
+    let value = marked_value(text)
+        .ok()
+        .flatten()
         .or_else(|| serde_json::from_str(text).ok())?;
     let ResultNotice::Guard { reason } = serde_json::from_value(value).ok()?;
-    Some(if reason.trim().is_empty() {
-        "已忽略守卫结果（kind=guard）".into()
-    } else {
-        reason
-    })
+    Some(
+        if let Some(reason) = reason.as_str().filter(|reason| !reason.trim().is_empty()) {
+            reason.to_string()
+        } else {
+            "已忽略守卫结果（kind=guard）".into()
+        },
+    )
+}
+
+pub(crate) fn is_continuation(text: &str) -> bool {
+    marked_value(text)
+        .ok()
+        .flatten()
+        .is_some_and(|value| field(&value, "decision") == "continue")
 }
 
 pub(crate) fn is_task(text: &str) -> bool {
@@ -674,9 +685,16 @@ mod tests {
 
     #[test]
     fn structured_guard_is_independent_of_notice_wording() {
-        assert_eq!(guard_reason(r#"{"kind":"guard","reason":"重复派发"}"#), Some("重复派发".into()));
-        assert_eq!(guard_reason("通知\nRUMI_LOOP {\"kind\":\"guard\",\"reason\":\"链路已处理\"}"), Some("链路已处理".into()));
+        assert_eq!(
+            guard_reason(r#"{"kind":"guard","reason":"重复派发"}"#),
+            Some("重复派发".into())
+        );
+        assert_eq!(
+            guard_reason("通知\nRUMI_LOOP {\"kind\":\"guard\",\"reason\":\"链路已处理\"}"),
+            Some("链路已处理".into())
+        );
         assert!(guard_reason(r#"{"kind":"guard"}"#).is_some());
+        assert!(guard_reason(r#"{"kind":"guard","reason":17}"#).is_some());
     }
 
     #[test]

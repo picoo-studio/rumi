@@ -697,14 +697,31 @@ mod tests {
         for (width, height) in [(48, 12), (80, 20), (160, 30)] {
             let mut ui = super::super::tests::sample();
             let mut cron = item("same", 0, true);
-            cron.name = "same-title".into();
+            cron.name = "same".into();
             ui.tasks.sync(vec![Task {
                 id: "same".into(),
                 title: cron.name.clone(),
                 status: "queued".into(),
                 scope: Scope::Room,
                 runner: "worker".into(),
-                ..Default::default()
+                job_id: String::new(),
+                peer: None,
+                from: String::new(),
+                result: String::new(),
+                updated_ms: 0,
+                priority: 0,
+                resources: Vec::new(),
+                queue_order: 0,
+                todos: Vec::new(),
+                kind: String::new(),
+                source: String::new(),
+                cursor: 0,
+                steps: Vec::new(),
+                goal: String::new(),
+                scope_note: String::new(),
+                no_go: Vec::new(),
+                acceptance: Vec::new(),
+                cron: String::new(),
             }]);
             ui.tasks.sync_crons(vec![cron]);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -714,8 +731,12 @@ mod tests {
                     super::super::tasks::layout(frame, &mut ui, frame.area());
                 })
                 .unwrap();
-            let title = super::super::tests::cell_at(&terminal, "same-title").unwrap();
-            let heading = super::super::tests::cell_at(&terminal, "待开始").unwrap();
+            let selected = super::super::tests::cell_at(&terminal, "›").unwrap();
+            let title = (selected.0 + 6, selected.1);
+            assert_eq!(terminal.backend().buffer()[title].symbol(), "s");
+            let heading = super::super::tests::cell_at(&terminal, "待").unwrap();
+            assert!(super::super::tests::frame_text(&terminal)
+                .lines().nth(heading.1 as usize).unwrap().contains("待开始"));
             let task_style = terminal.backend().buffer()[title].style();
             open(&mut ui, None);
             terminal
@@ -723,8 +744,9 @@ mod tests {
                     super::super::tasks::layout(frame, &mut ui, frame.area());
                 })
                 .unwrap();
-            assert_eq!(super::super::tests::cell_at(&terminal, "same-title"), Some(title));
-            assert_eq!(super::super::tests::cell_at(&terminal, "待开始"), Some(heading));
+            assert_eq!(super::super::tests::cell_at(&terminal, "›"), Some(selected));
+            assert_eq!(terminal.backend().buffer()[title].symbol(), "s");
+            assert_eq!(super::super::tests::cell_at(&terminal, "待"), Some(heading));
             assert_eq!(terminal.backend().buffer()[title].style(), task_style);
             let list = ui.tasks.cron.list;
             for y in [list.y - 1, list.bottom()] {
@@ -766,10 +788,10 @@ mod tests {
             let list = ui.tasks.cron.list;
             let hits = ui.tasks.cron.hits.clone();
             assert!(hits.iter().any(|(_, id)| id == selected));
-            let header: String = (list.x..list.right() - 2)
-                .map(|x| terminal.backend().buffer()[(x, list.y)].symbol())
-                .collect();
-            assert!(super::super::task_view::GROUPS.iter().any(|name| header.contains(name)));
+            let rendered = super::super::tests::frame_text(&terminal);
+            let header = rendered.lines().nth(list.y as usize).unwrap();
+            assert!(super::super::task_view::GROUPS.iter()
+                .any(|name| header.trim_start().starts_with(name)));
             let before = ui.tasks.cron.selected.clone();
             assert!(click(&mut ui, list.x, list.y));
             assert_eq!(ui.tasks.cron.selected, before);
@@ -1253,8 +1275,8 @@ mod tests {
         for removed in ["只读", "r 立即运行", "dd 删除", "n 新建", "放行(a)"] {
             assert!(!text.contains(removed));
         }
-        let list = ui.tasks.cron.list;
-        assert!(click(&mut ui, list.x, list.y + 1));
+        let row = ui.tasks.cron.hits.iter().find(|(_, id)| id == "b").unwrap().0;
+        assert!(click(&mut ui, row.x, row.y));
         assert_eq!(ui.tasks.cron.selected.as_deref(), Some("b"));
         ui.toast.clear();
         terminal
