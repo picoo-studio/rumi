@@ -91,11 +91,27 @@ impl Inner {
                 };
                 self.send_to(name, &msg);
             }
-            ClientMsg::Task { text, runner, to } => {
-                self.start_independent(name, &who, text, runner, to, false);
+            ClientMsg::Task {
+                text,
+                runner,
+                to,
+                priority,
+                resources,
+            } => {
+                self.start_independent(name, &who, text, runner, to, false, priority, resources);
             }
             ClientMsg::Talk { text, runner, to } => {
-                self.start_independent(name, &who, text, runner, to, true);
+                self.start_independent(name, &who, text, runner, to, true, 0, Vec::new());
+            }
+            ClientMsg::TaskUpdate {
+                id,
+                priority,
+                resources,
+                ..
+            } => {
+                if let Err(message) = self.update_task(&who, &id, priority, resources) {
+                    self.send_to(name, &ServerMsg::Err { message });
+                }
             }
             ClientMsg::TaskControl { id, action, .. } => {
                 if let Err(message) = self.control_task(&who, &id, action) {
@@ -448,6 +464,7 @@ impl Inner {
         let mut flags = AskFlags::task(None);
         flags.edit = may_edit;
         flags.rumi = true;
+        flags.foreground = true;
         flags.images = images;
         flags.submission_id = submission_id;
         self.assign(RUMI, Scope::Room, asker, None, text, flags);
@@ -556,6 +573,28 @@ impl Inner {
 
     pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {
         match msg {
+            ClientMsg::TaskUpdate {
+                id,
+                priority,
+                resources,
+                from,
+            } => {
+                let who = from.unwrap_or_default().trim().to_string();
+                let reply = if who.is_empty() {
+                    Err("缺少 --from".into())
+                } else {
+                    self.update_task(&who, &id, priority, resources)
+                };
+                let msg = match reply {
+                    Ok(()) => ServerMsg::Sys {
+                        text: format!("任务 {id} 调度信息已更新"),
+                        ts: now_ms(),
+                    },
+                    Err(message) => ServerMsg::Err { message },
+                };
+                self.send_to(name, &msg);
+                name.to_string()
+            }
             ClientMsg::Assign {
                 text,
                 runner,

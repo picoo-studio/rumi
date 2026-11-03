@@ -80,8 +80,7 @@ impl State {
         }
         self.records = records;
         // 按分组排（稳定排序，组内保持 hub 给的新旧顺序）。
-        self.records
-            .sort_by_key(|task| super::task_view::group(&task.status));
+        self.records.sort_by_key(Self::task_order);
         if self
             .selected
             .as_ref()
@@ -118,8 +117,19 @@ impl State {
     /// 列表要画的：真实任务 + 预约行，按分组稳定排序。
     fn shown(&self) -> Vec<Task> {
         let mut all: Vec<Task> = self.records.iter().chain(&self.bookings).cloned().collect();
-        all.sort_by_key(|task| super::task_view::group(&task.status));
+        all.sort_by_key(Self::task_order);
         all
+    }
+
+    fn task_order(task: &Task) -> (usize, u64) {
+        (
+            super::task_view::group(&task.status),
+            if task.queue_order == 0 {
+                u64::MAX
+            } else {
+                task.queue_order
+            },
+        )
     }
 
     pub(super) fn selected_id(&self) -> Option<&str> {
@@ -555,9 +565,14 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         };
         let selected = Some(&task.id) == ui.tasks.selected.as_ref();
         let text = format!(
-            "{} {} {}",
+            "{} {} {}{}",
             if selected { "›" } else { " " },
             label(&task.status),
+            if task.queue_order > 0 {
+                format!("#{} P{} ", task.queue_order, task.priority)
+            } else {
+                String::new()
+            },
             crate::agent::copilot::one_line(&task.title)
         );
         row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
@@ -991,6 +1006,19 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
         if !ui.images.is_empty() {
             return Err("/task 和 /chat 暂不接图片，请使用原来的 @ 图片输入");
         }
+        if !chat {
+            if let Some(msg) = task_command(arg)? {
+                net.ok_or("没有发出去，请检查连接")?
+                    .try_send(msg)
+                    .map_err(|_| "没有发出去，请检查连接")?;
+                return Ok(());
+            }
+        }
+        let (arg, priority, resources) = if chat {
+            (arg, 0, Vec::new())
+        } else {
+            submission_options(arg)?
+        };
         let (runner, text, to) = match &ui.view {
             View::Room => {
                 if let Some(rest) = arg.strip_prefix('@') {
@@ -1015,7 +1043,13 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
         let msg = if chat {
             ClientMsg::Talk { text, runner, to }
         } else {
-            ClientMsg::Task { text, runner, to }
+            ClientMsg::Task {
+                text,
+                runner,
+                to,
+                priority,
+                resources,
+            }
         };
         net.ok_or("没有发出去，请检查连接")?
             .try_send(msg)
@@ -1026,7 +1060,7 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
         Ok(()) => if chat {
             "已发起独立对话"
         } else {
-            "已提交独立任务"
+            "已提交任务请求"
         }
         .into(),
         Err(message) => {
@@ -1037,12 +1071,139 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
     };
 }
 
+fn task_command(arg: &str) -> Result<Option<ClientMsg>, &'static str> {
+    let words: Vec<_> = arg.split_whitespace().collect();
+    let Some(verb) = words.first().copied() else {
+        return Ok(None);
+    };
+    let action = match verb {
+        "pause" => Some(TaskAction::Pause),
+        "stop" => Some(TaskAction::Stop),
+        "resume" => Some(TaskAction::Resume),
+        "start" => Some(TaskAction::Start),
+        "delete" => Some(TaskAction::Delete),
+        _ => None,
+    };
+    if let Some(action) = action {
+        let [_, id] = words.as_slice() else {
+            return Err("用法 /task pause|stop|resume|start|delete 完整任务id");
+        };
+        return Ok(Some(ClientMsg::TaskControl {
+            id: (*id).into(),
+            action,
+            from: None,
+        }));
+    }
+    match verb {
+        "priority" => {
+            let [_, id, value] = words.as_slice() else {
+                return Err("用法 /task priority 完整任务id 数值");
+            };
+            Ok(Some(ClientMsg::TaskUpdate {
+                id: (*id).into(),
+                priority: Some(value.parse().map_err(|_| "优先级必须是32位整数")?),
+                resources: None,
+                from: None,
+            }))
+        }
+        "resources" => {
+            let [_, id, value] = words.as_slice() else {
+                return Err("用法 /task resources 完整任务id 资源1,资源2（- 清空）");
+            };
+            let resources = if *value == "-" {
+                Vec::new()
+            } else {
+                value.split(',').map(str::to_string).collect()
+            };
+            Ok(Some(ClientMsg::TaskUpdate {
+                id: (*id).into(),
+                priority: None,
+                resources: Some(resources),
+                from: None,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn submission_options(mut arg: &str) -> Result<(&str, i32, Vec<String>), &'static str> {
+    let mut priority = 0;
+    let mut resources = Vec::new();
+    arg = arg.trim_start();
+    while arg.starts_with("--") {
+        let (flag, rest) = arg
+            .split_once(char::is_whitespace)
+            .ok_or("任务选项缺少值")?;
+        let rest = rest.trim_start();
+        let (value, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        match flag {
+            "--priority" => priority = value.parse().map_err(|_| "优先级必须是32位整数")?,
+            "--resource" if !value.is_empty() => resources.push(value.into()),
+            _ => return Err("任务选项仅支持 --priority 数值、--resource 资源"),
+        }
+        arg = rest.trim_start();
+    }
+    Ok((arg, priority, resources))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{Backend, ClientKind, Device, TodoStatus};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn task_submission_options_and_exact_commands_do_not_control_by_inference() {
+        let mut ui = super::super::tests::sample();
+        let (tx, mut rx) = mpsc::channel(8);
+        send(
+            &mut ui,
+            Some(&tx),
+            "--priority 12 --resource project @worker change this",
+            false,
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::Task { text, runner, priority: 12, resources, .. }
+            if text == "change this" && runner == "worker" && resources == ["project"])
+        );
+        send(&mut ui, Some(&tx), "priority full-id -5", false);
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskUpdate { id, priority: Some(-5), resources: None, .. } if id == "full-id")
+        );
+        send(&mut ui, Some(&tx), "pause full-id", false);
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskControl { id, action: TaskAction::Pause, .. } if id == "full-id")
+        );
+        send(&mut ui, Some(&tx), "pause", false);
+        assert!(rx.try_recv().is_err());
+        send(&mut ui, Some(&tx), "--priority wrong 内容", false);
+        assert!(rx.try_recv().is_err());
+        assert!(task_command("暂停它").unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_tasks_show_hub_order_priority_and_resources() {
+        let mut ui = super::super::tests::sample();
+        let mut first = task("first", "queued");
+        first.queue_order = 2;
+        first.priority = 1;
+        let mut high = task("high", "queued");
+        high.queue_order = 1;
+        high.priority = 12;
+        high.resources = vec!["project".into()];
+        ui.tasks.sync(vec![first, high]);
+        assert_eq!(ui.tasks.shown()[0].id, "high");
+        set_page(&mut ui, Page::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let text = super::super::tests::frame_text(&terminal);
+        assert!(text.contains("#1 P12"));
+        assert!(text.contains("计划执行"));
+        assert!(text.contains("资源：project"));
+    }
 
     fn task(id: &str, status: &str) -> Task {
         Task {
@@ -1056,6 +1217,9 @@ mod tests {
             status: status.into(),
             result: String::new(),
             updated_ms: 1,
+            priority: 0,
+            resources: Vec::new(),
+            queue_order: 0,
             todos: Vec::new(),
             kind: String::new(),
             source: String::new(),

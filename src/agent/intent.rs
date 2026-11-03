@@ -124,53 +124,6 @@ pub fn steer_local(text: &str) -> Option<Steer> {
     None
 }
 
-pub fn parse_steer(raw: &str) -> Steer {
-    let first = raw
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    let token = first
-        .split(|c: char| c.is_whitespace() || c == '：' || c == ':')
-        .next()
-        .unwrap_or("");
-    let token = token.trim_matches(|c: char| c == '。' || c == '，' || c == ',');
-    match token.to_ascii_lowercase().as_str() {
-        "halt" | "stop" => Steer::Halt,
-        "alter" | "change" => Steer::Alter,
-        "follow" | "continue" => Steer::Follow,
-        _ => match token {
-            "停" => Steer::Halt,
-            "改" => Steer::Alter,
-            "续" => Steer::Follow,
-            _ => Steer::Follow,
-        },
-    }
-}
-
-pub fn halt_notice(asker: &str, prior: &str) -> String {
-    address(asker, &format!("停了。前一段走到：{}。", where_at(prior)))
-}
-
-pub fn hold_notice(asker: &str, prior: &str) -> String {
-    address(
-        asker,
-        &format!(
-            "这句想改前一段，你没有修改权限，前一段继续。走到：{}。",
-            where_at(prior)
-        ),
-    )
-}
-
-fn where_at(prior: &str) -> String {
-    let prior = prior.trim();
-    if prior.is_empty() {
-        "刚开始".into()
-    } else {
-        clip(prior, 32)
-    }
-}
-
 fn address(asker: &str, reply: &str) -> String {
     let reply = reply.trim();
     if asker.is_empty() || reply.starts_with(asker) {
@@ -178,18 +131,6 @@ fn address(asker: &str, reply: &str) -> String {
     } else {
         format!("{asker}，{reply}")
     }
-}
-
-fn clip(s: &str, n: usize) -> String {
-    let mut out = String::new();
-    for (i, ch) in s.chars().enumerate() {
-        if i >= n {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
 }
 
 fn agent_ask(t: &str) -> Option<Intent> {
@@ -492,18 +433,12 @@ mod tests {
     }
 
     #[test]
-    fn second_line_is_follow_alter_or_halt() {
+    fn ambiguous_control_text_is_not_smalltalk() {
         assert_eq!(steer_local("停"), Some(Steer::Halt));
         assert_eq!(steer_local("别做了"), Some(Steer::Halt));
         assert_eq!(steer_local("改成块状"), Some(Steer::Alter));
         assert_eq!(steer_local("继续"), Some(Steer::Follow));
         assert_eq!(steer_local("改一下别的"), None);
-        assert_eq!(parse_steer("ALTER\n按这句改"), Steer::Alter);
-        assert_eq!(parse_steer("HALT"), Steer::Halt);
-        assert_eq!(parse_steer("随便说说"), Steer::Follow);
-        let n = halt_notice("奇犽", "正在改编辑器中");
-        assert!(n.contains("停了"), "{n}");
-        assert!(n.contains("正在改编辑器中"), "{n}");
     }
 
     #[test]

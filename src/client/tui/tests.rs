@@ -31,6 +31,7 @@ pub(super) fn job(text: &str) -> JobReq {
         duty: String::new(),
         chat: false,
         task: false,
+        foreground: false,
     }
 }
 

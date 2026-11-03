@@ -124,6 +124,9 @@ pub struct TaskRecord {
     pub kind: TaskKind,
     pub scope: String,
     pub runner: String,
+    pub priority: i32,
+    pub resources: Vec<String>,
+    pub queue_seq: u64,
     pub result: String,
     /// 范围与落点（rumi_plan.scope）。`scope` 字段是 room/dm。
     pub scope_note: String,
@@ -557,6 +560,8 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             task.scope_note = rec.scope_note.clone();
             task.no_go = rec.no_go.clone();
             task.acceptance = rec.acceptance.clone();
+            task.priority = rec.priority;
+            task.resources = rec.resources.clone();
             task.status = super::control::effective(&task.status, &task.result, Some(rec));
         } else {
             task.status = super::control::effective(&task.status, &task.result, None);
@@ -589,6 +594,9 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             status: row.phase.clone(),
             result: crate::agent::prompt::clip_ends(&row.result, 2000),
             updated_ms: row.updated_ms,
+            priority: 0,
+            resources: Vec::new(),
+            queue_order: 0,
             todos: Vec::new(),
             kind: "simple".into(),
             source: "chat".into(),
@@ -837,7 +845,8 @@ mod tests {
         }
         // 模拟 hub 删除：链上 cleared + 记录 deleted。
         put("t-done", "cleared", "", 20);
-        super::super::control::record(&data, "t-done", TaskAction::Delete, "bob", "t-done");
+        super::super::control::record(&data, "t-done", TaskAction::Delete, "bob", "t-done")
+            .unwrap();
         // kind 为空的 inflight 普通派发清掉后不被补充循环复活。
         put("chat-run", "cleared", "", 21);
         let ids = load_view();

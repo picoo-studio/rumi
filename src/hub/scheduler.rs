@@ -1,0 +1,770 @@
+//! One conversation lane and three non-preemptive background lanes.
+
+use super::*;
+
+const BACKGROUND_LIMIT: usize = 3;
+
+pub(super) fn normalize_resources(resources: Vec<String>) -> Result<Vec<String>, String> {
+    let mut keys = Vec::new();
+    for key in resources {
+        let key = key.trim();
+        if key.is_empty() || key.chars().any(char::is_control) {
+            return Err("资源标识不能为空或包含控制字符".into());
+        }
+        keys.push(key.to_string());
+    }
+    keys.sort();
+    keys.dedup();
+    Ok(keys)
+}
+
+pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
+    let path = data.join("log/queue.json");
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error),
+    };
+    let jobs: Vec<Job> = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+    let mut queue = HashMap::new();
+    for job in jobs {
+        if job.life != Life::Queued || job.foreground || job.chat || queue.contains_key(&job.id) {
+            return Err(std::io::Error::other("待处理队列快照无效"));
+        }
+        queue.insert(job.id.clone(), job);
+    }
+    Ok(queue)
+}
+
+impl Inner {
+    pub(super) fn save_queue(&self) -> Result<(), String> {
+        let mut jobs: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| job.life == Life::Queued && !job.foreground && !job.chat)
+            .collect();
+        jobs.sort_by_key(|job| job.seq);
+        let write = || -> std::io::Result<()> {
+            let dir = self.data.join("log");
+            std::fs::create_dir_all(&dir)?;
+            let bytes = serde_json::to_vec(&jobs).map_err(std::io::Error::other)?;
+            let tmp = dir.join("queue.json.tmp");
+            std::fs::write(&tmp, bytes)?;
+            std::fs::rename(tmp, dir.join("queue.json"))
+        };
+        write().map_err(|error| {
+            let message = format!("待处理队列保存失败：{error}");
+            crate::log_err(&self.data, &message);
+            message
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn hub() -> Hub {
+        let data = std::env::temp_dir().join(format!("rumi-scheduler-{}", nid()));
+        start_hub("127.0.0.1", 0, String::new(), data)
+            .await
+            .unwrap()
+    }
+
+    fn submit(inner: &mut Inner, runner: &str, priority: i32, resources: &[&str]) -> String {
+        inner
+            .clients
+            .entry(runner.into())
+            .or_insert_with(Outbox::new);
+        let mut flags = AskFlags::task(None);
+        flags.managed = true;
+        flags.loop_on = false;
+        flags.priority = priority;
+        flags.resources = resources.iter().map(|value| value.to_string()).collect();
+        inner
+            .assign(runner, Scope::Room, "owner", None, runner.into(), flags)
+            .unwrap()
+    }
+
+    fn running(inner: &Inner) -> usize {
+        inner
+            .jobs
+            .values()
+            .filter(|job| job.life == Life::Inflight)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn three_background_slots_leave_one_independent_conversation_slot() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            for name in ["a", "b", "c"] {
+                submit(&mut inner, name, 0, &[]);
+            }
+            let pending = submit(&mut inner, "d", 100, &[]);
+            assert_eq!(running(&inner), 3);
+            assert!(inner.jobs[&pending].life == Life::Queued);
+            inner.clients.insert("dialogue".into(), Outbox::new());
+            let mut flags = AskFlags::task(None);
+            flags.foreground = true;
+            let front = inner
+                .assign("dialogue", Scope::Room, "owner", None, "进度".into(), flags)
+                .unwrap();
+            assert_eq!(running(&inner), 4);
+            assert!(inner.jobs[&front].life == Life::Inflight);
+            assert!(inner.jobs[&pending].life == Life::Queued);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn priority_is_stable_non_preemptive_and_rechecks_conflicts() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = submit(&mut inner, "a", 0, &["project"]);
+            let b = submit(&mut inner, "b", 0, &[]);
+            submit(&mut inner, "c", 0, &[]);
+            let conflicting = submit(&mut inner, "other", 100, &["project"]);
+            let low = submit(&mut inner, "d", -1, &[]);
+            let first = submit(&mut inner, "e", 10, &[]);
+            let second = submit(&mut inner, "f", 10, &[]);
+            assert!(inner.jobs[&a].life == Life::Inflight);
+            inner.jobs.remove(&b);
+            inner.promote("b");
+            assert!(inner.jobs[&first].life == Life::Inflight);
+            assert!(inner.jobs[&second].life == Life::Queued);
+            assert!(inner.jobs[&low].life == Life::Queued);
+            assert!(inner.jobs[&conflicting].life == Life::Queued);
+            inner.jobs.remove(&a);
+            inner.promote("a");
+            assert!(inner.jobs[&conflicting].life == Life::Inflight);
+            assert_eq!(running(&inner), 3);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn foreground_answers_cannot_settle_live_tasks_and_execution_is_deferred() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let active = submit(&mut inner, "a", 0, &[]);
+            submit(&mut inner, "b", 0, &[]);
+            submit(&mut inner, "c", 0, &[]);
+            inner.clients.insert("dialogue".into(), Outbox::new());
+            let mut flags = AskFlags::task(None);
+            flags.foreground = true;
+            let front = inner
+                .assign("dialogue", Scope::Room, "owner", None, "进度".into(), flags)
+                .unwrap();
+            inner.finish_inflight(
+                "dialogue",
+                &front,
+                Phase::Done,
+                format!("仍在运行\nRUMI_LOOP {{\"decision\":\"done\",\"task_id\":\"{active}\"}}"),
+            );
+            assert!(inner.jobs[&active].life == Life::Inflight);
+            let rows = crate::jobs::query(
+                &data,
+                &crate::jobs::JobQuery {
+                    id: Some(front),
+                    limit: 1,
+                },
+            );
+            assert!(
+                rows[0].parent.is_empty(),
+                "a progress answer cannot join the execution chain"
+            );
+            let mut flags = AskFlags::task(None);
+            flags.foreground = true;
+            let front = inner
+                .assign(
+                    "dialogue",
+                    Scope::Room,
+                    "owner",
+                    None,
+                    "新需求".into(),
+                    flags,
+                )
+                .unwrap();
+            inner.finish_inflight(
+                    "dialogue", &front, Phase::Done,
+                    "RUMI_LOOP {\"decision\":\"continue\",\"kind\":\"task\",\"task\":\"执行新需求并验证\"}".into(),
+                );
+            assert_eq!(running(&inner), 3);
+            let deferred = inner.jobs.values().find(|job| job.parent == front).unwrap();
+            assert!(!deferred.foreground);
+            assert!(deferred.life == Life::Queued);
+            assert!(deferred.text.contains("执行新需求并验证"));
+            assert!(load_queue(&data).unwrap().contains_key(&deferred.id));
+            assert!(inner.jobs[&active].life == Life::Inflight);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_one_task_preserves_and_starts_its_queued_successor() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let first = submit(&mut inner, "a", 0, &[]);
+            let next = submit(&mut inner, "a", 0, &[]);
+            inner.finish_inflight("a", &first, Phase::Error, STOPPED.into());
+            assert!(inner.jobs[&next].life == Life::Inflight);
+            assert!(!inner.jobs.contains_key(&first));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_survives_disconnect_and_restart_without_replaying_running_work() {
+        let hub = hub().await;
+        let data;
+        let pending;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let active = submit(&mut inner, "a", 0, &[]);
+            pending = submit(&mut inner, "a", 7, &["shared"]);
+            inner.cancel_host("a");
+            assert!(!inner.jobs.contains_key(&active));
+            assert!(inner.jobs.contains_key(&pending));
+            let saved = load_queue(&data).unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[&pending].priority, 7);
+            assert_eq!(saved[&pending].resources, ["shared"]);
+        }
+        hub.shutdown().await;
+        let restored = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = restored.inner.lock().await;
+            assert_eq!(inner.jobs.len(), 1);
+            assert!(inner.seq > inner.jobs[&pending].seq);
+            inner.clients.insert("a".into(), Outbox::new());
+            inner.schedule();
+            assert!(inner.jobs[&pending].life == Life::Inflight);
+            assert!(load_queue(&data).unwrap().is_empty());
+        }
+        restored.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_has_no_count_limit_and_write_failure_rejects_submission() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            for _ in 0..130 {
+                submit(&mut inner, "a", 0, &[]);
+            }
+            assert_eq!(running(&inner), 1);
+            assert_eq!(load_queue(&data).unwrap().len(), 129);
+            std::fs::create_dir(data.join("log/queue.json.tmp")).unwrap();
+            let failed = inner.assign(
+                "a",
+                Scope::Room,
+                "owner",
+                None,
+                "must fail".into(),
+                AskFlags::task(None),
+            );
+            assert!(failed.is_none());
+            assert_eq!(inner.jobs.len(), 130);
+            assert_eq!(load_queue(&data).unwrap().len(), 129);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn scheduling_updates_are_persistent_stable_and_rollback_on_write_failure() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let active = submit(&mut inner, "a", 0, &["locked"]);
+            let first = submit(&mut inner, "a", 5, &[]);
+            let second = submit(&mut inner, "a", 0, &[]);
+            assert_eq!(inner.queue_order(&first), 1);
+            inner
+                .update_task(
+                    "owner",
+                    &second,
+                    Some(10),
+                    Some(vec![" shared ".into(), "shared".into()]),
+                )
+                .unwrap();
+            assert_eq!(inner.queue_order(&second), 1);
+            assert_eq!(inner.queue_order(&first), 2);
+            assert_eq!(load_queue(&data).unwrap()[&second].resources, ["shared"]);
+            let rec = crate::jobs::task::load(&data, &second).unwrap();
+            assert_eq!(rec.priority, 10);
+            assert_eq!(rec.resources, ["shared"]);
+            inner.update_task("owner", &second, Some(5), None).unwrap();
+            assert_eq!(
+                inner.queue_order(&first),
+                1,
+                "equal priority retains submission order"
+            );
+            assert!(inner
+                .update_task("owner", &active, None, Some(vec!["changed".into()]))
+                .is_err());
+            assert!(inner.update_task("other", &second, Some(20), None).is_err());
+            assert!(inner
+                .update_task("owner", &second[..4], Some(20), None)
+                .is_err());
+            std::fs::create_dir(data.join("log/queue.json.tmp")).unwrap();
+            assert!(inner.update_task("owner", &second, Some(99), None).is_err());
+            assert_eq!(inner.jobs[&second].priority, 5);
+            assert_eq!(load_queue(&data).unwrap()[&second].priority, 5);
+            assert_eq!(crate::jobs::task::load(&data, &second).unwrap().priority, 5);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_controls_touch_only_one_task_and_resume_keeps_scheduling_fields() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let active = submit(&mut inner, "a", 0, &[]);
+            let queued = submit(&mut inner, "a", 7, &["shared"]);
+            let other = submit(&mut inner, "b", 0, &[]);
+            assert!(inner
+                .control_task("owner", "a", crate::protocol::TaskAction::Stop)
+                .is_err());
+            inner
+                .control_task("owner", &queued, crate::protocol::TaskAction::Pause)
+                .unwrap();
+            assert!(inner.jobs[&active].life == Life::Inflight);
+            assert!(inner.jobs[&other].life == Life::Inflight);
+            assert!(!inner.jobs.contains_key(&queued));
+            assert_eq!(
+                crate::jobs::task::load(&data, &queued).unwrap().status,
+                crate::jobs::task::TaskStatus::Paused
+            );
+            inner
+                .control_task("owner", &queued, crate::protocol::TaskAction::Resume)
+                .unwrap();
+            let resumed = inner
+                .jobs
+                .values()
+                .find(|job| job.parent == queued)
+                .unwrap();
+            assert_eq!(resumed.priority, 7);
+            assert_eq!(resumed.resources, ["shared"]);
+            assert!(resumed.life == Life::Queued);
+            assert_eq!(running(&inner), 2);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn foreground_condition_update_waits_without_changing_live_execution() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let active = submit(&mut inner, "a", 8, &["shared"]);
+            inner.clients.insert("dialogue".into(), Outbox::new());
+            let mut flags = AskFlags::task(None);
+            flags.foreground = true;
+            let front = inner
+                .assign(
+                    "dialogue",
+                    Scope::Room,
+                    "owner",
+                    None,
+                    "条件更新".into(),
+                    flags,
+                )
+                .unwrap();
+            inner.finish_inflight("dialogue", &front, Phase::Done, format!(
+                "已记录条件更新\nRUMI_LOOP {{\"decision\":\"continue\",\"kind\":\"task\",\"task_id\":\"{active}\",\"task\":\"应用更新后按原验收标准验证\"}}"
+            ));
+            assert!(inner.jobs[&active].life == Life::Inflight);
+            assert!(!inner.jobs[&active].isolated_stop);
+            let deferred = inner
+                .jobs
+                .values()
+                .find(|job| job.parent == active)
+                .unwrap();
+            let deferred_id = deferred.id.clone();
+            assert!(deferred.life == Life::Queued);
+            assert_eq!(deferred.priority, 8);
+            assert_eq!(deferred.resources, ["shared"]);
+            assert!(deferred.goal.contains("条件更新"));
+            assert_eq!(
+                crate::jobs::task::load(&data, &active).unwrap().status,
+                crate::jobs::task::TaskStatus::Running
+            );
+            assert_eq!(
+                inner.task_job(&active).unwrap().as_deref(),
+                Some(active.as_str())
+            );
+            inner.finish_inflight("a", &active, Phase::Done, "原步骤完成".into());
+            assert!(inner.jobs[&deferred_id].life == Life::Inflight);
+            assert_eq!(running(&inner), 1);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_pause_holds_linked_updates_until_resume_and_stop_only_clears_that_chain() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let active = submit(&mut inner, "a", 0, &[]);
+            let unrelated = submit(&mut inner, "other", 0, &[]);
+            let mut updates = Vec::new();
+            for runner in ["b", "c"] {
+                inner.clients.insert(runner.into(), Outbox::new());
+                let mut flags = AskFlags::task(None);
+                flags.managed = true;
+                flags.parent = active.clone();
+                flags.loop_on = false;
+                let id = inner
+                    .assign(runner, Scope::Room, "owner", None, "条件更新".into(), flags)
+                    .unwrap();
+                assert!(inner.jobs[&id].life == Life::Queued);
+                updates.push(id);
+            }
+            inner
+                .control_task("owner", &active, crate::protocol::TaskAction::Pause)
+                .unwrap();
+            assert!(updates.iter().all(|id| inner.jobs[id].held));
+            let saved = load_queue(&data).unwrap();
+            assert!(updates.iter().all(|id| saved[id].held));
+            inner.finish_inflight("a", &active, Phase::Error, STOPPED.into());
+            assert_eq!(running(&inner), 1);
+            assert!(inner.jobs[&unrelated].life == Life::Inflight);
+            inner
+                .update_task(
+                    "owner",
+                    &active,
+                    Some(12),
+                    Some(vec!["new-resource".into()]),
+                )
+                .unwrap();
+            assert!(updates
+                .iter()
+                .all(|id| inner.jobs[id].priority == 12
+                    && inner.jobs[id].resources == ["new-resource"]));
+            inner
+                .control_task("owner", &active, crate::protocol::TaskAction::Resume)
+                .unwrap();
+            assert!(inner.jobs[&updates[0]].life == Life::Inflight);
+            assert!(inner.jobs[&updates[1]].life == Life::Queued);
+            inner
+                .control_task("owner", &active, crate::protocol::TaskAction::Stop)
+                .unwrap();
+            assert!(!inner.jobs.contains_key(&updates[1]));
+            inner.finish_inflight("b", &updates[0], Phase::Error, STOPPED.into());
+            assert_eq!(running(&inner), 1);
+            assert!(inner.jobs[&unrelated].life == Life::Inflight);
+            assert!(load_queue(&data).unwrap().is_empty());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn foreground_handoff_keeps_task_link_and_waits_for_conflicting_work() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let active = submit(&mut inner, "a", 9, &["project"]);
+            for name in ["dialogue", "next"] {
+                inner.clients.insert(name.into(), Outbox::new());
+            }
+            let mut flags = AskFlags::task(None);
+            flags.foreground = true;
+            let front = inner
+                .assign(
+                    "dialogue",
+                    Scope::Room,
+                    "owner",
+                    None,
+                    "交接条件更新".into(),
+                    flags,
+                )
+                .unwrap();
+            inner.finish_inflight("dialogue", &front, Phase::Done, format!(
+                "交给 next 排队处理\nRUMI_LOOP {{\"decision\":\"handoff\",\"task_id\":\"{active}\",\"to\":\"next\",\"task\":\"应用更新并按原验收标准验证\"}}"
+            ));
+            let deferred = inner
+                .jobs
+                .values()
+                .find(|job| job.parent == active)
+                .unwrap();
+            assert!(deferred.life == Life::Queued);
+            assert!(deferred.task && deferred.managed);
+            assert_eq!(deferred.priority, 9);
+            assert_eq!(deferred.resources, ["project"]);
+            assert!(deferred.goal.contains("交接条件更新"));
+            assert!(inner.jobs[&active].life == Life::Inflight);
+            assert!(!inner.jobs[&active].isolated_stop);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+impl Inner {
+    pub(super) fn queue_order(&self, id: &str) -> u64 {
+        let mut pending: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| job.life == Life::Queued && !job.foreground && !job.chat && !job.held)
+            .collect();
+        pending.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then(a.seq.cmp(&b.seq))
+                .then(a.id.cmp(&b.id))
+        });
+        pending
+            .iter()
+            .position(|job| job.id == id)
+            .map_or(0, |i| i as u64 + 1)
+    }
+
+    pub(super) fn update_task(
+        &mut self,
+        who: &str,
+        id: &str,
+        priority: Option<i32>,
+        resources: Option<Vec<String>>,
+    ) -> Result<(), String> {
+        if priority.is_none() && resources.is_none() {
+            return Err("缺少优先级或资源更新".into());
+        }
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let task = crate::jobs::task::view(&self.data, &rows, who)
+            .into_iter()
+            .find(|task| task.id == id || task.job_id == id)
+            .ok_or("任务不存在或不可见；请指定完整任务 id")?;
+        let mut record = crate::jobs::task::load(&self.data, &task.id).ok_or("任务记录不存在")?;
+        if record.source.from != who {
+            return Err("只能更新自己提出的任务".into());
+        }
+        let live = self.task_job(if self.jobs.contains_key(id) {
+            id
+        } else {
+            &task.id
+        })?;
+        let old_job = live.as_ref().and_then(|id| self.jobs.get(id)).cloned();
+        if resources.is_some()
+            && old_job
+                .as_ref()
+                .is_some_and(|job| job.life == Life::Inflight)
+        {
+            return Err("执行中的资源不能修改；请明确暂停该任务后再更新".into());
+        }
+        if let Some(priority) = priority {
+            record.priority = priority;
+        }
+        if let Some(resources) = resources {
+            record.resources = normalize_resources(resources)?;
+        }
+        let originals: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                if id == task.id {
+                    job.id == task.id
+                        || crate::jobs::task::owner(&self.data, &job.id).as_deref()
+                            == Some(&task.id)
+                } else {
+                    live.as_deref() == Some(&job.id)
+                }
+            })
+            .cloned()
+            .collect();
+        for original in &originals {
+            let job = self.jobs.get_mut(&original.id).unwrap();
+            job.priority = record.priority;
+            job.resources = record.resources.clone();
+        }
+        if let Err(error) = self.save_queue() {
+            for job in originals {
+                self.jobs.insert(job.id.clone(), job);
+            }
+            return Err(error);
+        }
+        if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+            for job in originals {
+                self.jobs.insert(job.id.clone(), job);
+            }
+            self.save_queue()?;
+            return Err(format!("任务调度信息保存失败：{error}"));
+        }
+        crate::jobs::task::append_log(
+            &self.data,
+            &task.id,
+            "schedule:update",
+            None,
+            &task.job_id,
+            who,
+        );
+        self.schedule();
+        self.publish_tasks();
+        Ok(())
+    }
+
+    pub(super) fn task_job(&self, id: &str) -> Result<Option<String>, String> {
+        if self
+            .jobs
+            .get(id)
+            .is_some_and(|job| !job.foreground && !job.chat)
+        {
+            return Ok(Some(id.into()));
+        }
+        let mut jobs = self.jobs.values().filter(|job| {
+            !job.foreground
+                && !job.chat
+                && (job.id == id
+                    || crate::jobs::task::owner(&self.data, &job.id).as_deref() == Some(id))
+        });
+        let candidates: Vec<_> = jobs.by_ref().collect();
+        let active: Vec<_> = candidates
+            .iter()
+            .filter(|job| job.life == Life::Inflight)
+            .collect();
+        if let [job] = active.as_slice() {
+            return Ok(Some(job.id.clone()));
+        }
+        let first = candidates
+            .iter()
+            .min_by_key(|job| job.seq)
+            .map(|job| job.id.clone());
+        if candidates.iter().all(|job| job.held) {
+            return Ok(first);
+        }
+        if candidates.len() > 1 {
+            return Err("任务链有多个待执行项；请先明确具体任务，未改变任何状态".into());
+        }
+        Ok(first)
+    }
+
+    fn workspace(&self, job: &Job) -> Option<PathBuf> {
+        let mount = self.mounts.get(&shown_runner(job))?;
+        if mount.cwd.is_empty() {
+            return None;
+        }
+
+        let path = PathBuf::from(&mount.cwd);
+        // Existing paths use their canonical form, including symlink aliases.
+        Some(std::fs::canonicalize(&path).unwrap_or(path))
+    }
+
+    fn conflicts(&self, left: &Job, right: &Job) -> bool {
+        if left.runner == right.runner {
+            return true;
+        }
+        let root = |job: &Job| crate::jobs::task::owner(&self.data, &job.id);
+        if let (Some(a), Some(b)) = (root(left), root(right)) {
+            if a == b {
+                return true;
+            }
+        }
+        if left
+            .resources
+            .iter()
+            .any(|key| right.resources.contains(key))
+        {
+            return true;
+        }
+        match (self.workspace(left), self.workspace(right)) {
+            (Some(a), Some(b)) => a.starts_with(&b) || b.starts_with(&a),
+            _ => false,
+        }
+    }
+
+    pub(super) fn eligible(&self, job: &Job) -> bool {
+        if job.held {
+            return false;
+        }
+        let runner = if job.rumi { RUMI } else { &job.runner };
+        if self.runner_host(runner).is_none() {
+            return false;
+        }
+        let foreground = job.foreground || job.chat;
+        let active: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|other| other.id != job.id && other.life == Life::Inflight)
+            .collect();
+        if foreground {
+            return !active.iter().any(|other| other.foreground || other.chat);
+        }
+        let background: Vec<_> = active
+            .into_iter()
+            .filter(|other| !other.foreground && !other.chat)
+            .collect();
+        background.len() < BACKGROUND_LIMIT
+            && !background.iter().any(|other| self.conflicts(job, other))
+    }
+
+    /// Re-evaluate every candidate, rather than blocking independent work behind
+    /// a higher-priority job that currently conflicts.
+    pub(super) fn schedule(&mut self) {
+        loop {
+            let next = self
+                .jobs
+                .values()
+                .filter(|job| job.life == Life::Queued && self.eligible(job))
+                .max_by(|a, b| {
+                    a.priority
+                        .cmp(&b.priority)
+                        .then_with(|| b.seq.cmp(&a.seq))
+                        .then_with(|| b.id.cmp(&a.id))
+                })
+                .map(|job| job.id.clone());
+            let Some(id) = next else { break };
+            self.launch(&id);
+            if self
+                .jobs
+                .get(&id)
+                .is_some_and(|job| job.life == Life::Queued)
+            {
+                break;
+            }
+        }
+    }
+}

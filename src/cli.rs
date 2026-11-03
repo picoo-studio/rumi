@@ -28,6 +28,9 @@ struct Args {
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("evidence") {
+        return crate::evidence_cli::entry(&raw[1..]);
+    }
     if raw.first().map(String::as_str) == Some("send") {
         let code = crate::client::send::entry(&raw[1..]).await;
         std::process::exit(code);
@@ -228,6 +231,7 @@ rumi — 聊天室，本机 copilot 子进程回填
   rumi send TEXT        系统通知派任务，等 runner 跑完
   rumi jobs             最近派发。rumi jobs ID 看一条。rumi log 相同
   rumi device sync      从 tailscale 同步设备到 rumi 配置
+  rumi evidence         证据 get/put/list/expire，--help 查看参数
 
   --name NAME           用这个名字。没有就进房间后 /name 起名
   --host HOST           默认 127.0.0.1

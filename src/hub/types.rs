@@ -2,7 +2,7 @@
 
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Life {
     Queued,
     Inflight,
@@ -28,6 +28,9 @@ pub(super) struct AskFlags {
     pub(super) chat: bool,
     pub(super) managed: bool,
     pub(super) submission_id: String,
+    pub(super) foreground: bool,
+    pub(super) priority: i32,
+    pub(super) resources: Vec<String>,
 }
 
 impl AskFlags {
@@ -49,10 +52,14 @@ impl AskFlags {
             chat: false,
             managed: false,
             submission_id: String::new(),
+            foreground: false,
+            priority: 0,
+            resources: Vec::new(),
         }
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Job {
     pub(super) id: String,
     pub(super) scope: Scope,
@@ -83,6 +90,14 @@ pub(super) struct Job {
     pub(super) isolated_stop: bool,
     pub(super) managed: bool,
     pub(super) submission_id: String,
+    #[serde(default)]
+    pub(super) foreground: bool,
+    #[serde(default)]
+    pub(super) priority: i32,
+    #[serde(default)]
+    pub(super) resources: Vec<String>,
+    #[serde(default)]
+    pub(super) held: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

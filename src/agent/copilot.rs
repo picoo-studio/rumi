@@ -335,28 +335,6 @@ fn recent_lines(transcript: &[Line]) -> Vec<(&str, &str)> {
         .collect()
 }
 
-pub fn steer_prompt(
-    agent: &str,
-    asker: &str,
-    text: &str,
-    prior: &str,
-    log: &str,
-) -> Result<String, String> {
-    let mut s = crate::agent::prompt::SAFETY_CONTRACT.to_string();
-    s.push_str(&crate::agent::prompt::steer(agent, asker, prior)?);
-    s.push_str(&crate::agent::prompt::section_from(agent, "CONTEXT")?);
-    let log = log.trim();
-    if !log.is_empty() {
-        s.push_str("前一段运行日志：\n");
-        s.push_str(log);
-        s.push('\n');
-    }
-    s.push_str("原话：");
-    s.push_str(text);
-    s.push('\n');
-    Ok(s)
-}
-
 pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
     let line = line.trim();
     if line.is_empty() {
@@ -1218,18 +1196,19 @@ pub async fn run(
     engine.turn(&opts, &tx, &mut cancel, started).await
 }
 
-/// Second rumi turn. Does not take the main engine's ask lock.
+/// Independent conversation engine. Never shares the task engine's ask lock or tools.
 pub async fn run_side(
-    opts: Opts,
+    mut opts: Opts,
     tx: mpsc::Sender<Ev>,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<String, String> {
     if *cancel.borrow() {
         return Err(STOPPED.into());
     }
+    opts.allow_tools = false;
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
     let started = Instant::now();
-    let engine = engine_for_key(&side_key(&opts.bin), &opts.bin, true, None)
+    let engine = engine_for_key(&side_key(&opts.bin), &opts.bin, false, None)
         .await
         .map_err(|error| startup_error(&opts, started, error))?;
     let _slot = engine.ask.lock().await;
@@ -1481,9 +1460,12 @@ async fn engine_for_key(
 }
 
 #[cfg(test)]
-fn stop_bin(bin: &Path) {
+pub(crate) fn stop_bin(bin: &Path) {
     for full in [false, true] {
         if let Some(engine) = pool().lock().unwrap().remove(&bin_key(bin, full)) {
+            engine.kill();
+        }
+        if let Some(engine) = pool().lock().unwrap().remove(&side_key(bin)) {
             engine.kill();
         }
     }
@@ -2844,16 +2826,7 @@ custom-context
             );
             assert!(!prompt.contains("你是 rumi"), "{prompt}");
         }
-        let steer = steer_prompt(body, "ada", "ask", "progress", "log").unwrap();
-        assert!(steer.contains("custom-steer ada progress"), "{steer}");
-        assert!(steer.contains("log"), "{steer}");
-        assert_eq!(
-            steer.matches(crate::agent::prompt::SAFETY_CONTRACT).count(),
-            1,
-            "{steer}"
-        );
         assert!(prompt_for("", Scope::Room, "ada", "ask", &[], true, true).is_err());
-        assert!(steer_prompt("", "ada", "ask", "", "").is_err());
     }
 
     #[test]

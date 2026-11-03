@@ -138,6 +138,10 @@ pub enum ClientMsg {
         text: String,
         runner: String,
         to: Option<String>,
+        #[serde(default)]
+        priority: i32,
+        #[serde(default)]
+        resources: Vec<String>,
     },
     Talk {
         text: String,
@@ -149,6 +153,15 @@ pub enum ClientMsg {
         action: TaskAction,
         /// 只给静默连接（`rumi task`）用：以谁的身份操作。
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    TaskUpdate {
+        id: String,
+        #[serde(default)]
+        priority: Option<i32>,
+        #[serde(default)]
+        resources: Option<Vec<String>>,
+        #[serde(default)]
         from: Option<String>,
     },
     Plan {
@@ -429,6 +442,9 @@ pub enum ServerMsg {
         chat: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         task: bool,
+        /// Independent conversation lane; execution must be deferred to the task pool.
+        #[serde(default, skip_serializing_if = "is_false")]
+        foreground: bool,
     },
     Prog {
         job_id: String,
@@ -563,6 +579,13 @@ pub struct Task {
     pub result: String,
     pub updated_ms: u64,
     #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub resources: Vec<String>,
+    /// Global pending order; zero means not queued.
+    #[serde(default)]
+    pub queue_order: u64,
+    #[serde(default)]
     pub todos: Vec<Todo>,
     /// simple / planned；旧 hub 不发时为空。
     #[serde(default)]
@@ -681,6 +704,32 @@ pub fn now_ms() -> u64 {
 pub fn nid() -> String {
     static N: AtomicU64 = AtomicU64::new(1);
     format!("{:x}-{:x}", now_ms(), N.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod task_scheduling_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_task_defaults_and_scheduling_updates_round_trip() {
+        let old: ClientMsg =
+            serde_json::from_str(r#"{"t":"task","text":"work","runner":"a","to":null}"#).unwrap();
+        assert!(
+            matches!(old, ClientMsg::Task { priority: 0, resources, .. } if resources.is_empty())
+        );
+        let msg = ClientMsg::TaskUpdate {
+            id: "exact".into(),
+            priority: Some(-3),
+            resources: Some(vec!["shared".into()]),
+            from: None,
+        };
+        let decoded: ClientMsg =
+            serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
+        assert!(
+            matches!(decoded, ClientMsg::TaskUpdate { id, priority: Some(-3), resources: Some(resources), .. }
+            if id == "exact" && resources == ["shared"])
+        );
+    }
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -836,7 +885,23 @@ mod tests {
             r#"{"t":"job","job_id":"j","scope":"room","asker":"a","to":null,"text":"hi","transcript":[]}"#,
         )
         .unwrap();
-        assert!(matches!(msg, ServerMsg::Job { images, .. } if images.is_empty()));
+        assert!(
+            matches!(msg, ServerMsg::Job { images, foreground: false, .. } if images.is_empty())
+        );
+    }
+
+    #[test]
+    fn foreground_lane_round_trips() {
+        let json = r#"{"t":"job","job_id":"j","scope":"room","asker":"a","to":null,"text":"hi","transcript":[],"foreground":true}"#;
+        let msg: ServerMsg = serde_json::from_str(json).unwrap();
+        let back: ServerMsg = serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
+        assert!(matches!(
+            back,
+            ServerMsg::Job {
+                foreground: true,
+                ..
+            }
+        ));
     }
 
     #[test]

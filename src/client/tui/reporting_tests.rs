@@ -30,6 +30,7 @@ struct Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         copilot::drop_voice(&self.voice);
+        copilot::stop_bin(&self.dir.join("copilot.js"));
         if let Some(http) = &self.http {
             http.abort();
         }
@@ -124,6 +125,34 @@ process.stdin.on("data", chunk => {
         "plain",
         None,
     );
+    let mut extra_fixtures = Vec::new();
+    let mut extra_work = Vec::new();
+    for index in 0..2 {
+        let dir = fixture.dir.join(format!("worker-{index}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let voice = format!("{}-{index}", fixture.voice);
+        let guard = Fixture {
+            dir: dir.clone(),
+            voice: voice.clone(),
+            http: None,
+        };
+        let opts = packed(bin.clone(), dir, "work".into(), "plain", None);
+        let (events, mut rx) = mpsc::channel(32);
+        let (cancel, cancelled) = watch::channel(false);
+        let work =
+            tokio::spawn(async move { copilot::run_voice(&voice, opts, events, cancelled).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(rx.recv().await, Some(Ev::Plan(_))) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("background task did not start");
+        extra_fixtures.push(guard);
+        extra_work.push((work, cancel));
+    }
     let voice = fixture.voice.clone();
     let work =
         tokio::spawn(async move { copilot::run_voice(&voice, work_opts, events, cancel).await });
@@ -138,6 +167,53 @@ process.stdin.on("data", chunk => {
     .await
     .expect("structured plan did not traverse the SDK callback");
     assert!(!work.is_finished());
+    // All three task engines are waiting on a tool. Follow-ups still finish in
+    // the independent foreground engine, including ambiguous stop/change text.
+    for (gen, text) in ["好了没", "改成另一个", "停"].iter().enumerate() {
+        let mut req = super::tests::job(text);
+        req.rumi = true;
+        req.edit = true;
+        req.foreground = true;
+        req.duty = crate::agent::prompt::DEFAULT_AGENT.into();
+        let (net, mut messages) = mpsc::channel(32);
+        let (notes, mut idle) = mpsc::unbounded_channel();
+        let _front = start_side(
+            req,
+            net,
+            notes,
+            &bin,
+            &fixture.dir,
+            Arc::default(),
+            gen as u64,
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(ClientMsg::Prog {
+                    phase: Phase::Done,
+                    text,
+                    ..
+                }) = messages.recv().await
+                {
+                    assert_eq!(crate::agent::job_loop::public_text(&text), "chat-done");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("foreground blocked behind background tasks");
+        assert!(matches!(idle.recv().await, Some(Note::SideIdle(_))));
+        assert!(!work.is_finished(), "follow-up stopped the first task");
+        for (running, cancel) in &extra_work {
+            assert!(
+                !running.is_finished(),
+                "follow-up stopped a background task"
+            );
+            assert!(
+                !*cancel.borrow(),
+                "foreground changed a background cancellation channel"
+            );
+        }
+    }
     let chat_opts = packed(bin, fixture.dir.clone(), "chat".into(), "chat", None);
     let (events, _rx) = mpsc::channel(32);
     let (_cancel, cancel) = watch::channel(false);
@@ -151,6 +227,19 @@ process.stdin.on("data", chunk => {
     assert_eq!(crate::agent::job_loop::public_text(&reply), "chat-done");
     assert!(!work.is_finished(), "chat must not end the working task");
     std::fs::write(fixture.dir.join("release"), "").unwrap();
+    for guard in &extra_fixtures {
+        std::fs::write(guard.dir.join("release"), "").unwrap();
+    }
+    for (work, _cancel) in extra_work {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), work)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            "work-done"
+        );
+    }
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), work)
             .await
@@ -406,6 +495,7 @@ process.stdin.on("end", () => process.exit(0));
             duty,
             chat,
             task,
+            foreground,
         } = recv(&mut runner).await
         {
             break JobReq {
@@ -425,6 +515,7 @@ process.stdin.on("end", () => process.exit(0));
                 duty,
                 chat,
                 task,
+                foreground,
                 reissue: false,
             };
         }

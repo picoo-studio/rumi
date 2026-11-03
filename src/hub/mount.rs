@@ -98,6 +98,7 @@ impl Inner {
         save_mounts(&self.data, &self.mounts);
         self.note(&note);
         self.fanout(&self.presence(), None);
+        self.schedule();
         who.to_string()
     }
 

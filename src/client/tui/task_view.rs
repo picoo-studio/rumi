@@ -170,6 +170,19 @@ pub(super) fn detail(
         out.push(Detail::Body(task.result.clone()));
     }
     out.push(Detail::Blank);
+    out.push(Detail::Meta(format!(
+        "优先级 {}（数值越大越先执行）",
+        task.priority
+    )));
+    if task.queue_order > 0 {
+        out.push(Detail::Meta(format!(
+            "计划执行 · 排队 #{}（出队时重检冲突，不抢占）",
+            task.queue_order
+        )));
+    }
+    if !task.resources.is_empty() {
+        out.push(Detail::Meta(format!("资源：{}", task.resources.join(", "))));
+    }
     let source = if task.source.is_empty() {
         String::new()
     } else {
@@ -220,6 +233,9 @@ mod tests {
             status: "inflight".into(),
             result: String::new(),
             updated_ms: 0,
+            priority: 0,
+            resources: Vec::new(),
+            queue_order: 0,
             todos: Vec::new(),
             kind: String::new(),
             source: String::new(),
