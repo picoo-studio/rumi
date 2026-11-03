@@ -85,6 +85,7 @@ pub(super) fn sample() -> UiState {
         unread: HashSet::new(),
         login: String::new(),
         host_name: "mbp".into(),
+        linked_device_count: 0,
         busy: false,
         want_join: None,
         view_h: 10,

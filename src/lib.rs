@@ -2,6 +2,7 @@ mod agent;
 mod cli;
 mod client;
 mod cron_cli;
+mod device_cli;
 pub mod evidence;
 mod evidence_cli;
 mod hub;

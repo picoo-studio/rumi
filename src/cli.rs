@@ -43,6 +43,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let code = crate::task_cli::entry(&raw[1..]).await;
         std::process::exit(code);
     }
+    if raw.first().map(String::as_str) == Some("device") {
+        let code = crate::device_cli::entry(&raw[1..]);
+        std::process::exit(code);
+    }
     if matches!(raw.first().map(String::as_str), Some("jobs" | "log")) {
         let code = crate::jobs_cli::entry(&raw[1..]);
         std::process::exit(code);
@@ -226,6 +230,7 @@ rumi — 聊天室，本机 copilot 子进程回填
   rumi serve            前台 hub
   rumi send TEXT        系统通知派任务，等 runner 跑完
   rumi jobs             最近派发。rumi jobs ID 看一条。rumi log 相同
+  rumi device sync      从 tailscale 同步设备到 rumi 配置
   rumi evidence         证据 get/put/list/expire，--help 查看参数
 
   --name NAME           用这个名字。没有就进房间后 /name 起名
@@ -241,6 +246,7 @@ rumi — 聊天室，本机 copilot 子进程回填
 
 rumi send：--from SOURCE（默认 Grok Bot，只写在通知里，不进房间）、--to RUNNER（不给且只有一个在线 agent 就用它，否则列出）、--dm PEER（改发私信，不看 --to）、--no-wait（派出去就退出）、--timeout SECS（默认 600）、--loop / --no-loop（默认开闭环）、--loop-max N（一条链最多几轮，默认 4，1 到 32）。房间留一行「从 SOURCE 收到：…」，过长会截断，完整任务进 Job。不写进入/离开。进度打在 stdout。闭环会等到验收、交接或卡住，不再停在第一轮。退出码 0 完成或已交接，1 失败或卡住，2 超时。
 rumi jobs：列出数据目录里的派发，默认最近 20 条。rumi jobs ID 看一条，id 写开头且唯一即可。记录在 log/jobs，不改 log/chat，不改 hist.json。rumi log 相同。
+rumi device sync：读取 tailscale status --json，把当前 tailnet 设备名写入 {{data}}/linked-devices.json（默认 ~/.rumi）。可加 --data DIR。
 
 --http-port 开启后只绑 127.0.0.1。POST /assign 的 JSON：text、from（默认 HTTP）、runner、to（私信对方）、wait（默认 false）。鉴权 Authorization: Bearer 口令，或 X-Rumi-Token，或 ?token=，口令与 --token 相同。不等待时 202，有 job id 就带上；wait 为 true 则等到完成、失败或超时（600 秒）。POST /webhook 把 text、message、content 或纯文本转成同样的派发，from 默认 Webhook。
 

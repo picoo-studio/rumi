@@ -4,6 +4,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Tabs};
 use ratatui::Frame;
+use std::collections::BTreeSet;
 use tokio::sync::mpsc;
 
 use crate::protocol::{ClientMsg, Scope, StepStatus, Task, TaskAction, Todo, RUMI};
@@ -320,11 +321,15 @@ fn row_hit(ui: &mut UiState, area: Rect, row: u16, action: Action) {
 }
 
 fn runner_machine<'a>(ui: &'a UiState, runner: &str) -> Option<&'a str> {
-    if ui.devices.len() <= 1 {
+    if !device_dimension_enabled(ui) {
         return None;
     }
     let mut machine: Option<&str> = None;
-    for seat in ui.devices.iter().filter(|d| d.name == runner) {
+    for seat in ui
+        .devices
+        .iter()
+        .filter(|d| d.name == runner_owner(ui, runner))
+    {
         let current = seat.device.trim();
         if current.is_empty() {
             continue;
@@ -336,6 +341,28 @@ fn runner_machine<'a>(ui: &'a UiState, runner: &str) -> Option<&'a str> {
         }
     }
     machine
+}
+
+fn runner_owner<'a>(ui: &'a UiState, runner: &'a str) -> &'a str {
+    ui.backends
+        .iter()
+        .find(|backend| backend.name == runner)
+        .map(|backend| backend.owner.trim())
+        .filter(|owner| !owner.is_empty())
+        .unwrap_or(runner)
+}
+
+fn device_dimension_enabled(ui: &UiState) -> bool {
+    if ui.linked_device_count > 1 {
+        return true;
+    }
+    let live: BTreeSet<&str> = ui
+        .devices
+        .iter()
+        .map(|d| d.device.trim())
+        .filter(|label| !label.is_empty())
+        .collect();
+    live.len() > 1
 }
 
 fn runner_label(ui: &UiState, runner: &str) -> String {
@@ -1122,7 +1149,7 @@ fn submission_options(mut arg: &str) -> Result<(&str, i32, Vec<String>), &'stati
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{ClientKind, Device, TodoStatus};
+    use crate::protocol::{Backend, ClientKind, Device, TodoStatus};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{backend::TestBackend, Terminal};
 
@@ -2226,6 +2253,36 @@ mod tests {
         assert!(rendered.contains("helper@SMC20502"), "{rendered}");
         assert!(rendered.contains("agent: @helper@SMC20502"), "{rendered}");
     }
+
+    #[test]
+    fn executor_agent_uses_owner_machine_when_runner_name_differs() {
+        let mut ui = super::super::tests::sample();
+        ui.linked_device_count = 2;
+        let mut t = task("t2", "inflight");
+        t.runner = "helper".into();
+        ui.backends = vec![Backend {
+            name: "helper".into(),
+            owner: "alice".into(),
+            state: "ready".into(),
+            cwd: String::new(),
+            context: String::new(),
+        }];
+        ui.devices = vec![Device {
+            name: "alice".into(),
+            device: "Studio".into(),
+            kind: ClientKind::Desktop,
+        }];
+        ui.tasks.sync(vec![t]);
+        set_page(&mut ui, Page::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = text(&terminal);
+        assert!(rendered.contains("helper@Studio"), "{rendered}");
+        assert!(rendered.contains("agent: @helper@Studio"), "{rendered}");
+    }
+
     fn five_step(status: &str) -> Task {
         use crate::protocol::TaskStep;
         let mut t = task("t5", status);

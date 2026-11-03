@@ -27,9 +27,10 @@
 //!   (the desktop), preferring the one that holds the name.
 //! - Silent joins ignore the label and stay out of presence.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::protocol::ClientKind;
+use serde::{Deserialize, Serialize};
 
 const MAX_CHARS: usize = 32;
 
@@ -128,6 +129,55 @@ fn hostname_label() -> String {
     normalize_device(&text)
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct LinkedDevices {
+    pub synced_ms: u64,
+    pub devices: Vec<String>,
+}
+
+pub(crate) fn linked_devices_path(data: &Path) -> PathBuf {
+    data.join("linked-devices.json")
+}
+
+pub(crate) fn linked_device_count(data: &Path) -> usize {
+    load_linked_devices(data).devices.len()
+}
+
+pub(crate) fn load_linked_devices(data: &Path) -> LinkedDevices {
+    let path = linked_devices_path(data);
+    let Ok(bytes) = std::fs::read(path) else {
+        return LinkedDevices::default();
+    };
+    serde_json::from_slice::<LinkedDevices>(&bytes).unwrap_or_default()
+}
+
+pub(crate) fn save_linked_devices(data: &Path, devices: Vec<String>) -> Result<usize, String> {
+    let mut list: Vec<String> = devices
+        .into_iter()
+        .map(|raw| normalize_device(&raw))
+        .filter(|label| !label.is_empty())
+        .collect();
+    list.sort();
+    list.dedup();
+
+    let payload = LinkedDevices {
+        synced_ms: crate::protocol::now_ms(),
+        devices: list,
+    };
+    let bytes =
+        serde_json::to_vec(&payload).map_err(|e| format!("序列化 linked-devices 失败: {e}"))?;
+    std::fs::create_dir_all(data).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    let path = linked_devices_path(data);
+    let tmp = data.join("linked-devices.json.tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("写入配置失败: {e}")
+    })?;
+    Ok(payload.devices.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +216,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("device"), "Pixel\n").unwrap();
         assert_eq!(stable_device(&dir), "Pixel");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linked_devices_roundtrip_keeps_unique_labels() {
+        let dir = std::env::temp_dir().join(format!("rumi-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let count = save_linked_devices(
+            &dir,
+            vec![
+                " Mac Studio ".into(),
+                "Mac Studio".into(),
+                "SMC/20502".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        let saved = load_linked_devices(&dir);
+        assert_eq!(saved.devices, vec!["Mac Studio", "SMC20502"]);
+        assert_eq!(linked_device_count(&dir), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
