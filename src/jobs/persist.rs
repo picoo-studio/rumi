@@ -37,7 +37,19 @@ pub fn persist_meta(
     submission_id: &str,
 ) {
     archive::append_job_submission(
-        data, ts, id, from, runner, phase, task, result, parent, iter, kind, scope, submission_id,
+        data,
+        ts,
+        id,
+        from,
+        runner,
+        phase,
+        task,
+        result,
+        parent,
+        iter,
+        kind,
+        scope,
+        submission_id,
     );
 }
 

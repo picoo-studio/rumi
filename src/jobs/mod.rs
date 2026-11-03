@@ -6,11 +6,11 @@
 //! 没有索引的旧 hist 仍能列出。
 
 pub mod archive_clean;
+pub mod control;
 pub mod cron;
 pub mod cron_expr;
 mod persist;
 mod plan;
-pub mod control;
 pub mod task;
 
 #[cfg(test)]

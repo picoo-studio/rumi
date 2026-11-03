@@ -313,12 +313,8 @@ pub fn duty(dir: &Path, name: &str) -> Option<String> {
 }
 
 pub fn git_pull(path: &Path) -> Result<String, String> {
-    let root = git_root(path).ok_or_else(|| {
-        format!(
-            "当前目录没有可用的 git 权威源：{}",
-            crate::short_path(path)
-        )
-    })?;
+    let root = git_root(path)
+        .ok_or_else(|| format!("当前目录没有可用的 git 权威源：{}", crate::short_path(path)))?;
     let has_upstream = std::process::Command::new("git")
         .arg("-C")
         .arg(&root)
@@ -352,12 +348,8 @@ pub fn git_pull(path: &Path) -> Result<String, String> {
 }
 
 pub fn git_publish(path: &Path, name: &str) -> Result<String, String> {
-    let root = git_root(path).ok_or_else(|| {
-        format!(
-            "当前目录没有可用的 git 权威源：{}",
-            crate::short_path(path)
-        )
-    })?;
+    let root = git_root(path)
+        .ok_or_else(|| format!("当前目录没有可用的 git 权威源：{}", crate::short_path(path)))?;
     let file = if name == RUMI { "rumi" } else { name };
     let agent = root.join("agents").join(format!("{file}.md"));
     let slug = agent
@@ -410,38 +402,32 @@ fn read_duty_file(path: &Path) -> Option<String> {
 }
 
 fn git_root(path: &Path) -> Option<PathBuf> {
-    let mut probes = Vec::new();
-    if !path.as_os_str().is_empty() {
-        probes.push(path.to_path_buf());
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        probes.push(cwd);
-    }
-    for candidate in probes {
-        let mut cur = candidate;
-        loop {
-            if cur.join(".git").exists() {
-                return Some(cur);
-            }
-            if !cur.pop() {
-                break;
-            }
+    let mut cur = if path.as_os_str().is_empty() {
+        std::env::current_dir().ok()?
+    } else {
+        path.to_path_buf()
+    };
+    loop {
+        if cur.join(".git").exists() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            break;
         }
     }
     None
 }
 
 fn sync_authority_duty(dir: &Path, name: &str) -> Result<String, String> {
-    let root = git_root(dir).ok_or_else(|| {
-        format!(
-            "当前目录没有可用的 git 权威源：{}",
-            crate::short_path(dir)
-        )
-    })?;
+    let root = git_root(dir)
+        .ok_or_else(|| format!("当前目录没有可用的 git 权威源：{}", crate::short_path(dir)))?;
     let file = if name == RUMI { "rumi" } else { name };
     let source = root.join("agents").join(format!("{file}.md"));
     if !source.exists() {
-        return Err(format!("git 权威源缺少 agent {name}：{}", crate::short_path(&source)));
+        return Err(format!(
+            "git 权威源缺少 agent {name}：{}",
+            crate::short_path(&source)
+        ));
     }
     let _ = git_pull(&root).ok();
     let source = root.join("agents").join(format!("{file}.md"));
@@ -900,7 +886,10 @@ mod tests {
             .unwrap();
         assert!(mail.success());
         let commit = git_publish(&repo, "coder").unwrap();
-        assert!(commit.contains("已发布") || commit.contains("已是最新"), "{commit}");
+        assert!(
+            commit.contains("已发布") || commit.contains("已是最新"),
+            "{commit}"
+        );
         let data = repo.join("data");
         std::fs::create_dir_all(data.join("agents")).unwrap();
         assert_eq!(duty(&data, "coder").as_deref(), Some("修代码"));

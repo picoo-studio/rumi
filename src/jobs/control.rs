@@ -80,7 +80,7 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
                 Err("任务已停止，不能续跑")
             } else if alive {
                 Err("任务已经在执行或排队")
-            } else if ended && status != "done" {
+            } else if ended && !matches!(status, "done" | "accepted") {
                 Err("任务已结束")
             } else if matches!(
                 status,
@@ -89,6 +89,7 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
                     | "error"
                     | "failed"
                     | "done"
+                    | "accepted"
                     | "inflight"
                     | "queued"
                     | "planned"
@@ -306,6 +307,7 @@ mod tests {
         assert!(check(TaskAction::Pause, "inflight", true).is_ok());
         assert!(check(TaskAction::Start, "queued", true).is_err());
         assert!(check(TaskAction::Start, "planned", false).is_ok());
+        assert!(check(TaskAction::Resume, "accepted", false).is_ok());
         assert!(check(TaskAction::Stop, "accepted", false).is_err());
     }
 }

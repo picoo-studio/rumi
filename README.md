@@ -170,7 +170,7 @@ A frame is a 4-byte little-endian length prefix plus one JSON object tagged with
 
 Local tools are registered in `src/agent/tools/` and advertised on `session.create` (`tools`). The Copilot CLI stays unchanged. When it asks the client to run a tool (`external_tool.requested`, or the older `tool.call`), rumi runs the registered handler and answers with `session.tools.handlePendingToolCall` (v2: the `tool.call` result).
 
-`rumi_echo` is the demo. It takes a string argument `text` and returns that string. GitHub, Teambition, and DingTalk bridges register on this same hook later; they are not in this tree.
+`rumi_echo` is the demo. `rumi_tailscale` is the built-in tailnet bridge: `action=status` lists current devices, and `action=ssh` runs a command on a target device with `tailscale ssh`. GitHub, Teambition, and DingTalk bridges register on this same hook later; they are not in this tree.
 
 Every call goes through `PermissionPolicy` (`src/agent/perm.rs`): the data directory's `permissions.json`, the same allowlist as Copilot tool approvals. No file means allow-all. A name or wildcard in `allow` (for example `rumi_echo` or `rumi_*`) is what puts that tool on `session.create`.
 

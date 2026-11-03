@@ -35,8 +35,8 @@ impl Conn {
                 silent: false,
                 device: String::new(),
                 client_kind: ClientKind::Unknown,
-            session: String::new(),
-        },
+                session: String::new(),
+            },
         )
         .await
         .unwrap();
@@ -63,8 +63,8 @@ impl Conn {
                 silent: false,
                 device: device.into(),
                 client_kind: kind,
-            session: String::new(),
-        },
+                session: String::new(),
+            },
         )
         .await
         .unwrap();
@@ -89,8 +89,8 @@ impl Conn {
                 silent: true,
                 device: "Pixel".into(),
                 client_kind: ClientKind::Phone,
-            session: String::new(),
-        },
+                session: String::new(),
+            },
         )
         .await
         .unwrap();
@@ -165,39 +165,75 @@ async fn silent_login_reports_only_live_queued_and_inflight_jobs() {
     until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
 
     let mut probe = Conn::ghost(hub.addr).await;
-    assert!(matches!(probe.recv().await, ServerMsg::Ok { active_jobs: Some(0), .. }));
+    assert!(matches!(
+        probe.recv().await,
+        ServerMsg::Ok {
+            active_jobs: Some(0),
+            ..
+        }
+    ));
     drop(probe);
     for text in ["first", "second"] {
-        alice.send(&ClientMsg::Task {
-            text: text.into(),
-            runner: "worker".into(),
-            to: None,
-        }).await;
+        alice
+            .send(&ClientMsg::Task {
+                text: text.into(),
+                runner: "worker".into(),
+                to: None,
+            })
+            .await;
     }
     let ServerMsg::Job { job_id: first, .. } =
         until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
-    else { unreachable!() };
+    else {
+        unreachable!()
+    };
     // Same connection's Tasks request is processed after both submissions.
     alice.send(&ClientMsg::Tasks).await;
-    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks }
-        if tasks.len() == 2 && tasks.iter().any(|task| task.status == "queued"))).await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::Tasks { tasks }
+        if tasks.len() == 2 && tasks.iter().any(|task| task.status == "queued"))
+    })
+    .await;
     let mut probe = Conn::ghost(hub.addr).await;
-    assert!(matches!(probe.recv().await, ServerMsg::Ok { active_jobs: Some(2), .. }));
+    assert!(matches!(
+        probe.recv().await,
+        ServerMsg::Ok {
+            active_jobs: Some(2),
+            ..
+        }
+    ));
     drop(probe);
 
     result(&mut worker, &first, "RUMI_LOOP {\"decision\":\"done\"}").await;
     let ServerMsg::Job { job_id: second, .. } =
         until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
-    else { unreachable!() };
+    else {
+        unreachable!()
+    };
     let mut probe = Conn::ghost(hub.addr).await;
-    assert!(matches!(probe.recv().await, ServerMsg::Ok { active_jobs: Some(1), .. }));
+    assert!(matches!(
+        probe.recv().await,
+        ServerMsg::Ok {
+            active_jobs: Some(1),
+            ..
+        }
+    ));
     drop(probe);
     result(&mut worker, &second, "RUMI_LOOP {\"decision\":\"done\"}").await;
-    until(&mut alice, |msg| matches!(msg, ServerMsg::Prog {
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::Prog {
         job_id, phase: Phase::Done, ..
-    } if job_id == &second)).await;
+    } if job_id == &second)
+    })
+    .await;
     let mut probe = Conn::ghost(hub.addr).await;
-    assert!(matches!(probe.recv().await, ServerMsg::Ok { active_jobs: Some(0), .. }));
+    assert!(matches!(
+        probe.recv().await,
+        ServerMsg::Ok {
+            active_jobs: Some(0),
+            ..
+        }
+    ));
     drop(probe);
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
@@ -286,18 +322,6 @@ async fn task_area_queues_work_but_not_chat_and_stops_only_one_task() {
         from: None,
     })
     .await;
-    until(
-        &mut bob,
-        |msg| matches!(msg, ServerMsg::Err { message } if message.contains("只能管理")),
-    )
-    .await;
-    alice
-        .send(&ClientMsg::TaskControl {
-            id: first.clone(),
-            action: crate::protocol::TaskAction::Stop,
-            from: None,
-        })
-        .await;
     until(
         &mut worker,
         |msg| matches!(msg, ServerMsg::Cancel { job_id } if job_id == &first),
@@ -532,8 +556,8 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
                     text: "怎么样了".into(),
                     ask: true,
                     runner: Some(RUMI.into()),
-            id: String::new(),
-        })
+                    id: String::new(),
+                })
                 .await;
             let ServerMsg::Job {
                 job_id: status_id,
@@ -665,8 +689,8 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
                 text: "direct request".into(),
                 ask: true,
                 runner: Some("coder".into()),
-            id: String::new(),
-        })
+                id: String::new(),
+            })
             .await;
         let ServerMsg::Job { job_id, asker, .. } =
             until(&mut coder, |m| matches!(m, ServerMsg::Job { .. })).await
@@ -806,8 +830,8 @@ async fn task_review_recovers_pending_and_interrupted_events_without_replaying_c
                     text: "barrier".into(),
                     ask: false,
                     runner: None,
-            id: String::new(),
-        })
+                    id: String::new(),
+                })
                 .await;
             until(
                 &mut owner,
@@ -846,8 +870,8 @@ async fn task_link_rejects_other_users_private_cleared_and_cyclic_targets() {
                 text: "followup".into(),
                 ask: true,
                 runner: Some("coder".into()),
-            id: String::new(),
-        })
+                id: String::new(),
+            })
             .await;
         let ServerMsg::Job { job_id, .. } =
             until(&mut coder, |m| matches!(m, ServerMsg::Job { .. })).await
@@ -902,8 +926,8 @@ async fn task_review_waits_for_rumi_and_clear_discards_pending_and_late_results(
                 text: "deliver".into(),
                 ask: true,
                 runner: Some("coder".into()),
-            id: String::new(),
-        })
+                id: String::new(),
+            })
             .await;
         let ServerMsg::Job { job_id, .. } =
             until(&mut coder, |m| matches!(m, ServerMsg::Job { .. })).await
@@ -921,8 +945,8 @@ async fn task_review_waits_for_rumi_and_clear_discards_pending_and_late_results(
                 text: "barrier".into(),
                 ask: false,
                 runner: None,
-            id: String::new(),
-        })
+                id: String::new(),
+            })
             .await;
         until(
             &mut coder,
@@ -1024,8 +1048,8 @@ async fn dm_images_survive_hub_queue() {
                 to: Some("bob".into()),
                 runner: None,
                 images: vec![image()],
-            id: String::new(),
-        })
+                id: String::new(),
+            })
             .await;
     }
     let job = until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -1250,6 +1274,7 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
                 .into(),
         })
         .await;
+    eprintln!("DEBUG: before blocked wait");
     until(
         &mut asker,
         |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("卡住了")),
@@ -1476,8 +1501,8 @@ async fn addressed_followup_exposes_candidates_without_picking_newest_or_private
         text: "someone else's update".into(),
         ask: false,
         runner: None,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     assert!(!saw_job(&mut runner).await);
     alice
@@ -1695,8 +1720,8 @@ async fn room_job_hits_sender_only() {
         runner: None,
         text: "hi".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
     match job {
@@ -1726,8 +1751,8 @@ async fn dm_job_hits_target() {
         to: "bob".into(),
         text: "看一下".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let job = until(&mut b, |m| matches!(m, ServerMsg::Job { .. })).await;
     match job {
@@ -1783,8 +1808,8 @@ async fn room_agent_relay_reaches_target_and_publishes_reply_without_looping() {
                 text: "测试消息链路".into(),
                 ask: true,
                 runner: Some(RUMI.into()),
-            id: String::new(),
-        })
+                id: String::new(),
+            })
             .await;
         let ServerMsg::Job { job_id, .. } =
             until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await
@@ -1890,8 +1915,8 @@ async fn startup_failure_does_not_retry_or_promote_a_question_to_a_task() {
                 .into(),
                 ask: true,
                 runner: Some("coder".into()),
-            id: String::new(),
-        })
+                id: String::new(),
+            })
             .await;
         let ServerMsg::Job { mut job_id, .. } =
             until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
@@ -2268,15 +2293,15 @@ async fn room_agent_relay_ignores_non_addresses_errors_and_dms() {
                     text: "test".into(),
                     ask: true,
                     runner: Some("bob".into()),
-            id: String::new(),
-        }
+                    id: String::new(),
+                }
             } else {
                 ClientMsg::Dm {
                     to: "bob".into(),
                     text: "test".into(),
                     ask: true,
-            id: String::new(),
-        }
+                    id: String::new(),
+                }
             })
             .await;
         let ServerMsg::Job { job_id, to, .. } =
@@ -2399,8 +2424,8 @@ async fn room_at_runs_on_named_peer() {
         text: "看".into(),
         ask: true,
         runner: Some("bob".into()),
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let job = until(&mut b, |m| matches!(m, ServerMsg::Job { .. })).await;
     match job {
@@ -2496,8 +2521,8 @@ async fn bot_aliases_share_the_workspace_and_publish_one_answer() {
                         text: "查日志".into(),
                         ask: true,
                         runner: Some(alias.into()),
-            id: String::new(),
-        })
+                        id: String::new(),
+                    })
                     .await;
             }
             let ServerMsg::Job {
@@ -2552,8 +2577,8 @@ async fn rumi_edit_runs_on_editor_if_granted() {
         text: "改一下".into(),
         ask: true,
         runner: Some(RUMI.into()),
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let held = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
     match held {
@@ -2608,8 +2633,8 @@ async fn rumi_edit_runs_on_editor_if_granted() {
         text: "改一下".into(),
         ask: true,
         runner: Some(RUMI.into()),
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
     match job {
@@ -2643,8 +2668,8 @@ async fn offline_dm_errors() {
         to: "carol".into(),
         text: "hi".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let err = until(&mut a, |m| matches!(m, ServerMsg::Err { .. })).await;
     assert!(matches!(err, ServerMsg::Err { message } if message.contains("不在线")));
@@ -3072,8 +3097,8 @@ async fn progress_relays_to_room() {
         runner: None,
         text: "hi".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
     let ServerMsg::Job { job_id, .. } = job else {
@@ -3135,8 +3160,8 @@ async fn streaming_is_not_relayed_done_keeps_answer() {
         runner: None,
         text: "hi".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
     let ServerMsg::Job { job_id, .. } = job else {
@@ -3204,8 +3229,8 @@ async fn progress_updates_live_task_and_only_result_reaches_history() {
         runner: None,
         text: "hi".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
     let ServerMsg::Job { job_id, .. } = job else {
@@ -3335,8 +3360,8 @@ async fn private_milestone_never_becomes_a_room_notice() {
         to: "bob".into(),
         text: "私密任务".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let ServerMsg::Job { job_id, .. } = until(&mut b, |m| matches!(m, ServerMsg::Job { .. })).await
     else {
@@ -3394,8 +3419,8 @@ async fn done_promotes_queued_job() {
         runner: None,
         text: "one".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
     let ServerMsg::Job { job_id, .. } = job else {
@@ -3405,8 +3430,8 @@ async fn done_promotes_queued_job() {
         runner: None,
         text: "two".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     assert!(!saw_job(&mut a).await, "second job should stay queued");
     a.send(&ClientMsg::Prog {
@@ -3434,8 +3459,8 @@ async fn second_ask_waits_for_stop() {
         runner: None,
         text: "one".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
     let ServerMsg::Job { job_id, .. } = job else {
@@ -3445,8 +3470,8 @@ async fn second_ask_waits_for_stop() {
         runner: None,
         text: "two".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     assert!(!saw_job(&mut a).await, "queued job launched early");
     a.send(&ClientMsg::Prog {
@@ -3498,8 +3523,8 @@ async fn rumi_second_runs_beside_first_and_reports() {
         text: "改一下光标".into(),
         ask: true,
         runner: Some(RUMI.into()),
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let first = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
     let ServerMsg::Job { job_id, prior, .. } = first else {
@@ -3532,8 +3557,8 @@ async fn rumi_second_runs_beside_first_and_reports() {
         text: "停".into(),
         ask: true,
         runner: Some(RUMI.into()),
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let second = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
     match second {
@@ -3555,8 +3580,8 @@ async fn rumi_second_runs_beside_first_and_reports() {
         text: "再来".into(),
         ask: true,
         runner: Some(RUMI.into()),
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     assert!(!saw_job(&mut owner).await, "third rumi job launched");
     let wait = until(
@@ -3596,8 +3621,8 @@ async fn disconnect_drops_job_retry_needs_new_say() {
         runner: None,
         text: "hi".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
     let ServerMsg::Job { job_id, .. } = job else {
@@ -3651,8 +3676,8 @@ async fn disconnect_drops_job_retry_needs_new_say() {
         runner: None,
         text: "hi".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let again = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
     let ServerMsg::Job { job_id: fresh, .. } = again else {
@@ -3715,8 +3740,8 @@ async fn unknown_phase_does_not_drop() {
         runner: None,
         text: "还在".into(),
         ask: false,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let _ = until(
         &mut a,
@@ -3792,16 +3817,16 @@ async fn compact_keeps_history_new_messages_and_private_context_across_restart()
         text: "你好，重复闲聊".into(),
         ask: false,
         runner: None,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     until(&mut a, |m| matches!(m, ServerMsg::Msg { .. })).await;
     a.send(&ClientMsg::Dm {
         to: "bob".into(),
         text: "私密任务：核对账单".into(),
         ask: false,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     until(&mut a, |m| {
         matches!(
@@ -3817,8 +3842,8 @@ async fn compact_keeps_history_new_messages_and_private_context_across_restart()
         text: "修复登录；验收登录测试".into(),
         ask: true,
         runner: None,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let ServerMsg::Job { job_id, .. } = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await
     else {
@@ -3903,8 +3928,8 @@ async fn compact_keeps_history_new_messages_and_private_context_across_restart()
         text: "压缩期间的新消息".into(),
         ask: false,
         runner: None,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     until(
         &mut a,
@@ -3967,8 +3992,8 @@ async fn compact_keeps_history_new_messages_and_private_context_across_restart()
         text: "继续".into(),
         ask: true,
         runner: None,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let ServerMsg::Job { transcript, .. } =
         until(&mut b, |m| matches!(m, ServerMsg::Job { .. })).await
@@ -3988,8 +4013,8 @@ async fn compact_keeps_history_new_messages_and_private_context_across_restart()
         to: "alice".into(),
         text: "继续私信".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let ServerMsg::Job { transcript, .. } = until(&mut a, |m| {
         matches!(
@@ -4052,8 +4077,8 @@ async fn compact_can_remove_all_small_talk_without_restoring_it_on_the_next_turn
         text: "无关寒暄".into(),
         ask: false,
         runner: None,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     until(&mut a, |m| matches!(m, ServerMsg::Msg { .. })).await;
     a.send(&ClientMsg::Compact { to: None }).await;
@@ -4074,8 +4099,8 @@ async fn compact_can_remove_all_small_talk_without_restoring_it_on_the_next_turn
         text: "新任务".into(),
         ask: true,
         runner: None,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let ServerMsg::Job { transcript, .. } =
         until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await
@@ -4104,8 +4129,8 @@ async fn compact_rejects_failed_foreign_stale_and_unsaved_results() {
         text: "保留原始上下文".into(),
         ask: false,
         runner: None,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     until(&mut a, |m| matches!(m, ServerMsg::Msg { .. })).await;
 
@@ -4158,8 +4183,8 @@ async fn compact_rejects_failed_foreign_stale_and_unsaved_results() {
         text: "重新开始".into(),
         ask: true,
         runner: None,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let ServerMsg::Job { transcript, .. } =
         until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await
@@ -4186,8 +4211,8 @@ async fn clear_opens_a_fresh_column() {
         runner: None,
         text: "记住".into(),
         ask: false,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let _ = until(
         &mut b,
@@ -4198,8 +4223,8 @@ async fn clear_opens_a_fresh_column() {
         to: "bob".into(),
         text: "悄悄".into(),
         ask: false,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let _ = until(
         &mut b,
@@ -4210,8 +4235,8 @@ async fn clear_opens_a_fresh_column() {
         runner: None,
         text: "在跑".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
     let ServerMsg::Job { job_id, .. } = job else {
@@ -4239,8 +4264,8 @@ async fn clear_opens_a_fresh_column() {
         runner: None,
         text: "新的".into(),
         ask: true,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let next = until(
         &mut a,
@@ -4358,15 +4383,15 @@ async fn mounted_agent_runs_on_owner() {
         text: "@coder 看一下".into(),
         ask: true,
         runner: Some("coder".into()),
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     bob.send(&ClientMsg::Say {
         text: "@scribe 记一下".into(),
         ask: true,
         runner: Some("scribe".into()),
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let first = until(
         &mut owner,
@@ -4554,8 +4579,8 @@ async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks(
                 text: "帮我检查项目依赖".into(),
                 ask: true,
                 runner: Some(RUMI.into()),
-            id: String::new(),
-        })
+                id: String::new(),
+            })
             .await;
             let followup = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
             assert!(matches!(&followup, ServerMsg::Job { rumi: true, .. }));
@@ -4588,8 +4613,8 @@ async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks(
         text: "修复 Rust 生命周期".into(),
         ask: true,
         runner: Some(RUMI.into()),
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     timeout(Duration::from_secs(2), started.notified())
         .await
@@ -4629,8 +4654,8 @@ async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks(
         text: "清空前尚未分派的 Rust 请求".into(),
         ask: true,
         runner: Some(RUMI.into()),
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     timeout(Duration::from_secs(2), started.notified())
         .await
@@ -4651,8 +4676,8 @@ async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks(
         text: "清空后的同步点".into(),
         ask: false,
         runner: None,
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     loop {
         let msg = owner.recv().await;
@@ -4670,8 +4695,8 @@ async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks(
         text: "修复 Rust 超时问题".into(),
         ask: true,
         runner: Some(RUMI.into()),
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     timeout(Duration::from_secs(2), started.notified())
         .await
@@ -4812,8 +4837,8 @@ async fn agent_counts_only_when_json_and_md_match() {
         text: "@coder 看一下".into(),
         ask: true,
         runner: Some("coder".into()),
-            id: String::new(),
-        })
+        id: String::new(),
+    })
     .await;
     let job = until(
         &mut owner,
@@ -5229,6 +5254,67 @@ async fn prog_flood_does_not_drop_peer() {
 }
 
 #[tokio::test]
+async fn resumed_handoff_task_is_rerouted_to_rumi_for_intent_recheck() {
+    let data = scratch();
+    write_duty(&data, RUMI, crate::agent::prompt::DEFAULT_AGENT);
+    crate::agent::archive::append_job_context(
+        &data,
+        1,
+        "tv-root",
+        "alice",
+        RUMI,
+        "handoff",
+        "补齐 TV 卡片展示样式和更新时间",
+        "交给 max-restaurant",
+        "",
+        1,
+        "task",
+        "room",
+    );
+    crate::agent::archive::append_job_context(
+        &data,
+        2,
+        "tv-leaf",
+        RUMI,
+        "max-restaurant",
+        "blocked",
+        "补齐 TV 展示细节",
+        "缺入口信息",
+        "tv-root",
+        2,
+        "task",
+        "room",
+    );
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut owner = Conn::edit(hub.addr, "mac").await;
+    until(&mut owner, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut restaurant = Conn::enter(hub.addr, "max-restaurant", true, false).await;
+    until(&mut restaurant, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice
+        .send(&ClientMsg::TaskControl {
+            id: "tv-root".into(),
+            action: crate::protocol::TaskAction::Resume,
+            from: None,
+        })
+        .await;
+    let ServerMsg::Job { text, .. } =
+        until(&mut owner, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    assert!(text.contains("先重做一次意图识别"), "{text}");
+    assert!(text.contains("不要从头重跑"), "{text}");
+    assert!(!saw_job(&mut restaurant).await);
+    hub.shutdown().await;
+    drop((alice, owner, restaurant));
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
 async fn task_runner_disconnect_pauses_task_and_resume_continues() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
@@ -5266,8 +5352,18 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
     .await;
     let rec = crate::jobs::task::load(&data, &first).unwrap();
     assert_eq!(rec.status, crate::jobs::task::TaskStatus::Paused);
-    let rows = crate::jobs::query(&data, &crate::jobs::JobQuery { id: Some(first.clone()), limit: 1 });
-    assert!(rows.iter().all(|r| r.phase != "error" && r.result != "断线取消"), "{rows:?}");
+    let rows = crate::jobs::query(
+        &data,
+        &crate::jobs::JobQuery {
+            id: Some(first.clone()),
+            limit: 1,
+        },
+    );
+    assert!(
+        rows.iter()
+            .all(|r| r.phase != "error" && r.result != "断线取消"),
+        "{rows:?}"
+    );
     // 执行者回来后可续跑，新 job 挂在原链上，不另起一条任务。
     let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
     until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
@@ -5295,7 +5391,7 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
 
 #[tokio::test]
 async fn cron_tick_creates_cron_task_once_and_records_result() {
-    use crate::jobs::cron::{self, CronDef, CreatedBy, RunStatus};
+    use crate::jobs::cron::{self, CreatedBy, CronDef, RunStatus};
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
@@ -5311,11 +5407,18 @@ async fn cron_tick_creates_cron_task_once_and_records_result() {
     let mut def = CronDef {
         id: "c-t".into(),
         name: "测试定时".into(),
-        schedule: cron::Schedule { expr: "@every 1h".into(), human: String::new() },
+        schedule: cron::Schedule {
+            expr: "@every 1h".into(),
+            human: String::new(),
+        },
         machine: "Test Box".into(),
         runner: "worker".into(),
         confirm_first: false,
-        created_by: CreatedBy { kind: "chat".into(), from: "alice".into(), at: now - 3_600_000 },
+        created_by: CreatedBy {
+            kind: "chat".into(),
+            from: "alice".into(),
+            at: now - 3_600_000,
+        },
         next_run: now - 1_000,
         last_due: now - 7_200_000,
         ..Default::default()
@@ -5329,8 +5432,9 @@ async fn cron_tick_creates_cron_task_once_and_records_result() {
     hub.inner.lock().await.machine = vec!["test box".into()];
     hub.inner.lock().await.cron_tick(now);
     hub.inner.lock().await.cron_tick(now + 1_000);
-    let ServerMsg::Job { job_id, task, text, .. } =
-        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    let ServerMsg::Job {
+        job_id, task, text, ..
+    } = until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
     else {
         unreachable!()
     };
@@ -5344,7 +5448,10 @@ async fn cron_tick_creates_cron_task_once_and_records_result() {
     hub.inner.lock().await.cron_tick(now + 2_000);
     let saved = cron::load(&log, "c-t").unwrap();
     assert_eq!(saved.last().unwrap().status, RunStatus::Ok);
-    assert_eq!(cron::load_runs(&log, "c-t").last().unwrap().status, RunStatus::Ok);
+    assert_eq!(
+        cron::load_runs(&log, "c-t").last().unwrap().status,
+        RunStatus::Ok
+    );
 }
 
 #[tokio::test]

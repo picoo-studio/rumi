@@ -12,7 +12,8 @@ impl Inner {
             text,
             ask: true,
             runner: Some(runner),
-            .. } = msg
+            ..
+        } = msg
         else {
             return None;
         };

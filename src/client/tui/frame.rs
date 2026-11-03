@@ -5,9 +5,9 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::paint::{fit, scrollbar};
+use super::paint::{fit, scrollbar, PROMPT};
 use super::{composer, status, suggest, sync_comp, tasks, transcript, UiState};
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
@@ -157,8 +157,19 @@ fn active_lines(
     hidden: &[&transcript::ActiveMark],
     width: u16,
 ) -> Vec<Line<'static>> {
-    let style = Style::default().fg(ui.palette.mist);
-    let row = |text: &str| Line::from(Span::styled(fit(text, width as usize), style));
+    let indent = UnicodeWidthStr::width(PROMPT).saturating_sub(1);
+    let style = Style::default().fg(ui.palette.self_corner);
+    let row = |text: &str| {
+        let mut spans = Vec::new();
+        if indent > 0 {
+            spans.push(Span::raw(" ".repeat(indent)));
+        }
+        spans.push(Span::styled(
+            fit(text, (width as usize).saturating_sub(indent)),
+            style,
+        ));
+        Line::from(spans)
+    };
     match hidden {
         [] => Vec::new(),
         [mark] => vec![row(&mark.text)],

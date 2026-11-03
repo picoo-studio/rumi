@@ -476,9 +476,11 @@ impl Inner {
         if origin.from != who || source.kind == "managed_task" || source.kind == "review" {
             return Err("不能重放他人任务或独立任务".into());
         }
-        if let Some(live) = self.jobs.values().find(|job| {
-            crate::jobs::root(&rows, &job.id).is_some_and(|root| root.id == origin.id)
-        }) {
+        if let Some(live) = self
+            .jobs
+            .values()
+            .find(|job| crate::jobs::root(&rows, &job.id).is_some_and(|root| root.id == origin.id))
+        {
             let live_id = live.id.clone();
             if job_host(live) == name {
                 self.launch(&live_id);

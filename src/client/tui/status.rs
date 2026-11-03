@@ -21,7 +21,10 @@ pub(super) fn online(ui: &UiState, cols: usize) -> Line<'static> {
 pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     let tasks = ui.tasks.page == super::tasks::Page::Tasks;
     let delete_confirm = tasks
-        && ui.tasks.selected_id().is_some_and(|id| ui.tasks.delete_confirm_for(id));
+        && ui
+            .tasks
+            .selected_id()
+            .is_some_and(|id| ui.tasks.delete_confirm_for(id));
     if !ui.toast.is_empty() && !delete_confirm {
         return Line::from(Span::styled(
             format!(" {}", fit(&ui.toast, cols.saturating_sub(1))),
@@ -104,7 +107,10 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         }
         if *key == "dd"
             && tasks
-            && ui.tasks.selected_id().is_some_and(|id| ui.tasks.delete_confirm_for(id))
+            && ui
+                .tasks
+                .selected_id()
+                .is_some_and(|id| ui.tasks.delete_confirm_for(id))
         {
             spans.push(Span::styled(
                 "d".to_string(),

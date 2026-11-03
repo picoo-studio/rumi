@@ -260,6 +260,8 @@ pub fn server_args(full: bool) -> Vec<String> {
         "--headless".into(),
         "--stdio".into(),
         "--no-auto-update".into(),
+        "--model".into(),
+        "auto".into(), // Copilot Fusion 路由
         "--log-level".into(),
         "none".into(),
     ];
@@ -2020,10 +2022,11 @@ fn worker_params(
     voice: Option<&str>,
 ) -> Result<Value, String> {
     let mut params = turn_params(sid, opts);
-    if opts.kind != "plain" || !opts.allow_tools {
+    // plain=具名 worker；bot=rumi 工作区任务（hub 空 voice）。其余保留 CLI 默认。
+    if !matches!(opts.kind, "plain" | "bot") || !opts.allow_tools {
         return Ok(params);
     }
-    let (Some(dir), Some(voice)) = (dir, voice) else {
+    let Some(dir) = dir else {
         return Ok(params);
     };
     let path = dir.join("agent-models.json");
@@ -2034,13 +2037,26 @@ fn worker_params(
     };
     let models: HashMap<String, String> = serde_json::from_str(&text)
         .map_err(|error| format!("agent-models.json 格式不对：{error}"))?;
-    if let Some(model) = models.get(voice) {
+    // rumi 工作区任务 hub 传空 voice；回退 rumi-bot / default，否则钉死模型不生效。
+    let key = voice
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("rumi-bot");
+    let model = models
+        .get(key)
+        .or_else(|| models.get("default"))
+        .or_else(|| {
+            (key != "rumi-bot")
+                .then(|| models.get("rumi-bot"))
+                .flatten()
+        });
+    if let Some(model) = model {
         if model.is_empty()
             || !model
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_./".contains(&byte))
         {
-            return Err(format!("agent-models.json 中 {voice} 的模型 id 不对"));
+            return Err(format!("agent-models.json 中 {key} 的模型 id 不对"));
         }
         params["model"] = json!(model);
     }
@@ -2694,6 +2710,25 @@ mod tests {
                 .get("model")
                 .is_none());
         }
+        std::fs::write(&path, r#"{"rumi-bot":"auto","worker":"fast-model"}"#).unwrap();
+        assert_eq!(
+            worker_params("sid", &opts, Some(&dir), None).unwrap()["model"],
+            "auto"
+        );
+        assert_eq!(
+            worker_params("sid", &opts, Some(&dir), Some("")).unwrap()["model"],
+            "auto"
+        );
+        assert_eq!(
+            worker_params("sid", &opts, Some(&dir), Some("worker")).unwrap()["model"],
+            "fast-model"
+        );
+        opts.kind = "bot";
+        assert_eq!(
+            worker_params("sid", &opts, Some(&dir), None).unwrap()["model"],
+            "auto"
+        );
+        opts.kind = "plain";
         for config in [
             r#"{"worker":42}"#,
             r#"{"worker":""}"#,
@@ -2701,7 +2736,7 @@ mod tests {
         ] {
             std::fs::write(&path, config).unwrap();
             assert!(worker_params("sid", &opts, Some(&dir), Some("worker")).is_err());
-            for kind in ["bot", "edit", "review", "chat", "compact", "steer"] {
+            for kind in ["edit", "review", "chat", "compact", "steer"] {
                 opts.kind = kind;
                 assert!(worker_params("sid", &opts, Some(&dir), Some("worker"))
                     .unwrap()

@@ -10,6 +10,7 @@
 
 mod echo;
 pub(crate) mod plan;
+mod tailscale;
 pub(crate) mod workflow;
 
 use serde_json::{json, Value};
@@ -72,6 +73,7 @@ pub fn builtin() -> Registry {
     let mut reg = Registry::new();
     reg.register(echo::Echo);
     reg.register(plan::Plan);
+    reg.register(tailscale::Tailscale);
     reg
 }
 
@@ -174,10 +176,16 @@ pub fn handle_event(sid: &str, event: &Value) -> Result<Option<Value>, String> {
         return Err("Missing sessionId in session.tools.handlePendingToolCall".into());
     }
     let data = event.get("data").ok_or("external_tool.requested 缺 data")?;
-    let request_id = data.get("requestId").and_then(Value::as_str)
-        .filter(|id| !id.trim().is_empty()).ok_or("external_tool.requested 缺 requestId")?;
-    let name = data.get("toolName").and_then(Value::as_str)
-        .filter(|name| !name.is_empty()).ok_or("external_tool.requested 缺 toolName")?;
+    let request_id = data
+        .get("requestId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or("external_tool.requested 缺 requestId")?;
+    let name = data
+        .get("toolName")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or("external_tool.requested 缺 toolName")?;
     let args = data.get("arguments").cloned().unwrap_or(Value::Null);
     Ok(Some(json!({
         "sessionId": sid,
@@ -288,6 +296,25 @@ mod tests {
     }
 
     #[test]
+    fn advertised_includes_tailscale_tool() {
+        let tools = advertised();
+        let tailscale = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "rumi_tailscale")
+            .unwrap();
+        assert!(tailscale["description"]
+            .as_str()
+            .unwrap()
+            .contains("tailnet"));
+        assert_eq!(
+            tailscale["parameters"]["properties"]["action"]["enum"],
+            json!(["status", "ssh"])
+        );
+    }
+
+    #[test]
     fn dotted_name_is_not_advertised() {
         let mut reg = Registry::new();
         assert!(reg.register(Named("rumi.echo")));
@@ -337,7 +364,9 @@ mod tests {
         });
         let body = handle_event("session-1", &event).unwrap().unwrap();
         assert_eq!(body["sessionId"], "session-1");
-        assert!(handle_event("", &event).unwrap_err().contains("Missing sessionId"));
+        assert!(handle_event("", &event)
+            .unwrap_err()
+            .contains("Missing sessionId"));
         assert_eq!(body["requestId"], "req-1");
         assert_eq!(body["result"]["textResultForLlm"], "pong");
         assert_eq!(body["result"]["resultType"], "success");
@@ -346,11 +375,16 @@ mod tests {
 
     #[test]
     fn other_events_are_ignored() {
-        assert!(handle_event("s", &json!({"type": "assistant.message"})).unwrap().is_none());
-        assert!(handle_event("s", &json!({
-            "type": "external_tool.requested",
-            "data": {"toolName": "rumi_echo"}
-        }))
+        assert!(handle_event("s", &json!({"type": "assistant.message"}))
+            .unwrap()
+            .is_none());
+        assert!(handle_event(
+            "s",
+            &json!({
+                "type": "external_tool.requested",
+                "data": {"toolName": "rumi_echo"}
+            })
+        )
         .is_err());
     }
 

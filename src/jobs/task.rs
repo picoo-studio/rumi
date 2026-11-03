@@ -186,7 +186,11 @@ pub fn load(data: &Path, id: &str) -> Option<TaskRecord> {
 
 /// 标了 deleted 的任务 id。
 fn deleted_ids(data: &Path) -> std::collections::HashSet<String> {
-    all(data).into_iter().filter(|r| r.deleted).map(|r| r.id).collect()
+    all(data)
+        .into_iter()
+        .filter(|r| r.deleted)
+        .map(|r| r.id)
+        .collect()
 }
 
 /// 全部可读的任务记录（不含已删除），新的在前。损坏的跳过。
@@ -222,14 +226,7 @@ struct LogLine<'a> {
     note: &'a str,
 }
 
-pub fn append_log(
-    data: &Path,
-    id: &str,
-    event: &str,
-    step: Option<u32>,
-    job_id: &str,
-    note: &str,
-) {
+pub fn append_log(data: &Path, id: &str, event: &str, step: Option<u32>, job_id: &str, note: &str) {
     if !safe(id) {
         return;
     }
@@ -477,7 +474,14 @@ pub fn on_plan_update(
         if !meta.acceptance.is_empty() {
             rec.acceptance = meta.acceptance.clone();
         }
-        append_log(data, &id, "meta", None, job_id, &format!("验收 {} 项", rec.acceptance.len()));
+        append_log(
+            data,
+            &id,
+            "meta",
+            None,
+            job_id,
+            &format!("验收 {} 项", rec.acceptance.len()),
+        );
     }
     let mut kept = Vec::new();
     if let Some(items) = items {
@@ -514,7 +518,10 @@ pub fn on_plan_update(
             "keep_done",
             None,
             job_id,
-            &format!("新计划把已完成的第 {} 步标成未完成或漏掉，保留完成（要重做请标 redo）", list.join("、")),
+            &format!(
+                "新计划把已完成的第 {} 步标成未完成或漏掉，保留完成（要重做请标 redo）",
+                list.join("、")
+            ),
         );
     }
     Some(rec)
@@ -594,7 +601,11 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             cron: String::new(),
         });
     }
-    tasks.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.id.cmp(&b.id)));
+    tasks.sort_by(|a, b| {
+        b.updated_ms
+            .cmp(&a.updated_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     tasks
 }
 
@@ -742,13 +753,22 @@ mod tests {
 
     #[test]
     fn phase_mapping_separates_pause_and_cancel() {
-        assert_eq!(TaskStatus::from_phase("error", "断线取消"), Some(TaskStatus::Paused));
+        assert_eq!(
+            TaskStatus::from_phase("error", "断线取消"),
+            Some(TaskStatus::Paused)
+        );
         assert_eq!(
             TaskStatus::from_phase("error", crate::protocol::STOPPED),
             Some(TaskStatus::Cancelled)
         );
-        assert_eq!(TaskStatus::from_phase("error", "x"), Some(TaskStatus::Failed));
-        assert_eq!(TaskStatus::from_phase("accepted", ""), Some(TaskStatus::Done));
+        assert_eq!(
+            TaskStatus::from_phase("error", "x"),
+            Some(TaskStatus::Failed)
+        );
+        assert_eq!(
+            TaskStatus::from_phase("accepted", ""),
+            Some(TaskStatus::Done)
+        );
         assert_eq!(TaskStatus::from_phase("cleared", ""), None);
     }
 
@@ -783,13 +803,26 @@ mod tests {
         put("t-done", "done", "task", 10);
         put("t-run", "inflight", "task", 11);
         put("chat-run", "inflight", "", 12);
-        save(&data, &TaskRecord { id: "t-done".into(), ..Default::default() }).unwrap();
+        save(
+            &data,
+            &TaskRecord {
+                id: "t-done".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let load_view = || {
             let rows = super::super::query(
                 &data,
-                &super::super::JobQuery { id: None, limit: usize::MAX },
+                &super::super::JobQuery {
+                    id: None,
+                    limit: usize::MAX,
+                },
             );
-            view(&data, &rows, "bob").into_iter().map(|t| t.id).collect::<Vec<_>>()
+            view(&data, &rows, "bob")
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
         };
         assert_eq!(load_view().len(), 3);
         // 运行中拒绝；终态 / paused 可删；hub 里还活着也拒绝。
@@ -797,7 +830,10 @@ mod tests {
         assert!(super::super::control::check(TaskAction::Delete, "queued", false).is_err());
         assert!(super::super::control::check(TaskAction::Delete, "paused", true).is_err());
         for s in ["done", "accepted", "error", "cancelled", "paused"] {
-            assert!(super::super::control::check(TaskAction::Delete, s, false).is_ok(), "{s}");
+            assert!(
+                super::super::control::check(TaskAction::Delete, s, false).is_ok(),
+                "{s}"
+            );
         }
         // 模拟 hub 删除：链上 cleared + 记录 deleted。
         put("t-done", "cleared", "", 20);
@@ -810,7 +846,15 @@ mod tests {
         assert!(list(&data).iter().all(|r| r.id != "t-done"));
         // 只有 deleted 标记、链上没 cleared，也不显示。
         put("t-x", "done", "task", 30);
-        save(&data, &TaskRecord { id: "t-x".into(), deleted: true, ..Default::default() }).unwrap();
+        save(
+            &data,
+            &TaskRecord {
+                id: "t-x".into(),
+                deleted: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(!load_view().contains(&"t-x".to_string()));
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -843,7 +887,10 @@ mod tests {
         assert!(!ids.contains(&"chat-done"));
         assert!(!ids.contains(&"dm-other"));
         let t = tasks.iter().find(|t| t.id == "t-1").unwrap();
-        assert_eq!((t.kind.as_str(), t.cursor, t.steps.len()), ("planned", 1, 1));
+        assert_eq!(
+            (t.kind.as_str(), t.cursor, t.steps.len()),
+            ("planned", 1, 1)
+        );
         let c = tasks.iter().find(|t| t.id == "chat-run").unwrap();
         assert_eq!(c.source, "chat");
     }
@@ -879,7 +926,10 @@ mod tests {
         };
         // 简单任务：只写内容，不出步骤。
         let rec = on_plan_update(&data, "m-1", "w", None, Some(&meta)).unwrap();
-        assert_eq!((rec.goal.as_str(), rec.scope_note.as_str()), ("目标G", "src/jobs"));
+        assert_eq!(
+            (rec.goal.as_str(), rec.scope_note.as_str()),
+            ("目标G", "src/jobs")
+        );
         assert_eq!(rec.acceptance, vec!["测试通过".to_string()]);
         assert!(rec.steps.is_empty() && rec.kind == TaskKind::Simple);
         let step = |n: u32, s: TodoStatus, redo: bool| Todo {
@@ -887,7 +937,11 @@ mod tests {
             n: Some(n),
             title: format!("步{n}"),
             status: s,
-            summary: if s == TodoStatus::Completed { format!("完成{n}") } else { String::new() },
+            summary: if s == TodoStatus::Completed {
+                format!("完成{n}")
+            } else {
+                String::new()
+            },
             redo,
             ..Default::default()
         };
@@ -898,17 +952,31 @@ mod tests {
         ];
         on_plan(&data, "m-1", "w", &first).unwrap();
         // 续跑后 agent 重写：1 标 pending、2 漏掉、3 运行中。
-        let again = [step(1, TodoStatus::Pending, false), step(3, TodoStatus::InProgress, false)];
+        let again = [
+            step(1, TodoStatus::Pending, false),
+            step(3, TodoStatus::InProgress, false),
+        ];
         let rec = on_plan(&data, "m-1", "w", &again).unwrap();
         let st: Vec<_> = rec.steps.iter().map(|s| (s.n, s.status)).collect();
-        assert_eq!(st, [(1, StepStatus::Done), (2, StepStatus::Done), (3, StepStatus::Running)]);
+        assert_eq!(
+            st,
+            [
+                (1, StepStatus::Done),
+                (2, StepStatus::Done),
+                (3, StepStatus::Running)
+            ]
+        );
         assert_eq!(rec.steps[0].summary, "完成1");
         assert_eq!(rec.cursor, 3);
         let log = read_log(&data, "m-1");
-        assert!(log.iter().any(|l| l["event"] == "keep_done"
-            && l["note"].as_str().unwrap().contains("1、2")));
+        assert!(log
+            .iter()
+            .any(|l| l["event"] == "keep_done" && l["note"].as_str().unwrap().contains("1、2")));
         // 明确 redo 才回退。
-        let redo = [step(1, TodoStatus::Pending, true), step(2, TodoStatus::Completed, false)];
+        let redo = [
+            step(1, TodoStatus::Pending, true),
+            step(2, TodoStatus::Completed, false),
+        ];
         let rec = on_plan(&data, "m-1", "w", &redo).unwrap();
         assert_eq!(rec.steps[0].status, StepStatus::Pending);
         assert_eq!(rec.cursor, 1);

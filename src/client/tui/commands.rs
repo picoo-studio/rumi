@@ -484,8 +484,9 @@ mod boundary_tests {
             &mut inflight,
         );
         match rx.try_recv().unwrap() {
-            ClientMsg::Say { text, ask, runner, ..
-        } => {
+            ClientMsg::Say {
+                text, ask, runner, ..
+            } => {
                 assert_eq!(text, "你好");
                 assert!(ask);
                 assert_eq!(runner.as_deref(), Some(RUMI));
@@ -518,7 +519,14 @@ mod boundary_tests {
         let mut hist = Vec::new();
         let mut pos = None;
         let mut inflight = None;
-        room_key(&mut ui, enter(), &mut hist, &mut pos, Some(&tx), &mut inflight);
+        room_key(
+            &mut ui,
+            enter(),
+            &mut hist,
+            &mut pos,
+            Some(&tx),
+            &mut inflight,
+        );
         assert_eq!(ui.input, "你好");
         assert!(hist.is_empty());
         assert!(ui.toast.contains("没连上"));
@@ -534,7 +542,14 @@ mod boundary_tests {
         let mut hist = Vec::new();
         let mut pos = None;
         let mut inflight = None;
-        room_key(&mut ui, enter(), &mut hist, &mut pos, Some(&tx), &mut inflight);
+        room_key(
+            &mut ui,
+            enter(),
+            &mut hist,
+            &mut pos,
+            Some(&tx),
+            &mut inflight,
+        );
         assert_eq!(ui.input, "你好");
         assert!(ui.toast.contains("没发出去"));
     }

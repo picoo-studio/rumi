@@ -6,7 +6,7 @@ use ratatui::widgets::{Paragraph, Tabs};
 use ratatui::Frame;
 use tokio::sync::mpsc;
 
-use crate::protocol::{ClientMsg, Scope, StepStatus, Task, TaskAction, Todo, TodoStatus, RUMI};
+use crate::protocol::{ClientMsg, Scope, StepStatus, Task, TaskAction, Todo, RUMI};
 
 use super::workflow_ui;
 use super::{paint, UiState, View};
@@ -48,9 +48,6 @@ pub(super) enum Page {
 
 struct Plan {
     job_id: String,
-    scope: Scope,
-    peer: Option<String>,
-    runner: String,
     items: Vec<Todo>,
 }
 
@@ -137,9 +134,9 @@ impl State {
     pub fn plan(
         &mut self,
         job_id: String,
-        scope: Scope,
-        peer: Option<String>,
-        runner: String,
+        _scope: Scope,
+        _peer: Option<String>,
+        _runner: String,
         items: Vec<Todo>,
     ) {
         self.plans.retain(|plan| plan.job_id != job_id);
@@ -149,13 +146,7 @@ impl State {
             }
         }
         if !items.is_empty() {
-            self.plans.push(Plan {
-                job_id,
-                scope,
-                peer,
-                runner,
-                items,
-            });
+            self.plans.push(Plan { job_id, items });
         }
     }
 }
@@ -193,7 +184,6 @@ fn row_style(palette: &crate::client::theme::Palette, selected: bool, status: &s
         Style::default().fg(palette.mist)
     }
 }
-
 
 pub(super) fn set_page(ui: &mut UiState, page: Page) {
     ui.tasks.page = page;
@@ -291,6 +281,10 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
         return None;
     }
     if ui.tasks.page == Page::Tasks {
+        if !ui.tasks.workflow.records.is_empty() || ui.tasks.workflow.detail.is_some() {
+            workflow_ui::draw(frame, ui, areas[2]);
+            return None;
+        }
         ui.tasks.refresh_bookings(crate::protocol::now_ms() as i64);
         let records: Vec<_> = ui
             .tasks
@@ -300,41 +294,6 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
             .collect();
         draw_tasks(frame, ui, areas[2], &records);
         return None;
-    }
-    let plan = ui
-        .tasks
-        .plans
-        .iter()
-        .rev()
-        .find(|plan| visible(&ui.view, plan.scope, plan.peer.as_deref()));
-    if let Some(plan) = plan {
-        let current = plan
-            .items
-            .iter()
-            .find(|item| item.status == TodoStatus::InProgress)
-            .or_else(|| {
-                plan.items
-                    .iter()
-                    .find(|item| item.status == TodoStatus::Pending)
-            });
-        let areas = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(0)])
-            .split(areas[2]);
-        frame.render_widget(
-            Paragraph::new(format!(
-                " {} · {}/{} · {}",
-                plan.runner,
-                plan.items
-                    .iter()
-                    .filter(|item| item.status == TodoStatus::Completed)
-                    .count(),
-                plan.items.len(),
-                current.map(|item| item.title.as_str()).unwrap_or("完成")
-            )),
-            areas[0],
-        );
-        return Some(areas[1]);
     }
     Some(areas[2])
 }
@@ -563,13 +522,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             ..list_area
         },
     );
-    paint::scrollbar(
-        frame,
-        list_area,
-        list_len,
-        ui.tasks.offset,
-        &ui.palette,
-    );
+    paint::scrollbar(frame, list_area, list_len, ui.tasks.offset, &ui.palette);
     let Some(task) = records
         .iter()
         .find(|task| Some(&task.id) == ui.tasks.selected.as_ref())
@@ -616,7 +569,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         width: parts[2].width.saturating_sub(1),
         ..parts[2]
     };
-    let manageable = task.from == ui.name;
     let buttons = super::task_view::actions(&task.status);
     let agent_line = Line::from(vec![
         Span::raw("agent: "),
@@ -645,7 +597,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         Action::Compose(true, task.runner.clone()),
     ));
     let mut x = agent_width.min(parts[1].width);
-    for (action, name) in buttons.into_iter().filter(|_| manageable) {
+    for (action, name) in buttons {
         let label = format!("  [{name}]");
         let w = Line::raw(label.as_str()).width() as u16;
         controls.push(Span::raw(label));
@@ -672,7 +624,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 Detail::Step(status, t) => (
                     t,
                     match status {
-                        StepStatus::Done | StepStatus::Skipped => Style::default().fg(ui.palette.dim),
+                        StepStatus::Done | StepStatus::Skipped => {
+                            Style::default().fg(ui.palette.dim)
+                        }
                         StepStatus::Running => Style::default(),
                         StepStatus::Pending => Style::default().fg(ui.palette.mist),
                         StepStatus::Failed => Style::default().fg(ui.palette.err),
@@ -715,17 +669,30 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     );
 }
 
-fn send_control(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, id: String, action: TaskAction) {
+fn send_control(
+    ui: &mut UiState,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    id: String,
+    action: TaskAction,
+) {
     ui.toast = match net {
-        Some(net) if net.try_send(ClientMsg::TaskControl { id, action, from: None }).is_ok() => {
+        Some(net)
+            if net
+                .try_send(ClientMsg::TaskControl {
+                    id,
+                    action,
+                    from: None,
+                })
+                .is_ok() =>
+        {
             format!("已发送{}请求", crate::jobs::control::verb(action))
         }
         _ => "任务操作没发出去，请检查连接".into(),
     };
 }
 
-/// 选中的、自己发起的任务 (id, status)；否则给提示。
-fn own_selected(ui: &mut UiState) -> Option<(String, String)> {
+/// 选中的任务 (id, status)；否则给提示。
+fn selected_task_control(ui: &mut UiState) -> Option<(String, String)> {
     let Some(task) = ui.tasks.selected_task() else {
         ui.toast = "先选中任务".into();
         return None;
@@ -734,17 +701,15 @@ fn own_selected(ui: &mut UiState) -> Option<(String, String)> {
         ui.toast = "预约行只读，Enter 打开定时页".into();
         return None;
     }
-    if task.from != ui.name {
-        ui.toast = "只能管理自己发起的任务".into();
-        return None;
-    }
     Some((task.id.clone(), task.status.clone()))
 }
 
 /// 空格：暂停/继续切换。
 pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
     ui.tasks.stop_confirm = None;
-    let Some((id, status)) = own_selected(ui) else { return };
+    let Some((id, status)) = selected_task_control(ui) else {
+        return;
+    };
     match super::task_view::toggle_action(&status) {
         Ok(action) => send_control(ui, net, id, action),
         Err(reason) => ui.toast = reason.into(),
@@ -752,8 +717,12 @@ pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
 }
 
 /// q：第一次提示，2 秒内同一任务第二次才终止。
-pub(super) fn stop_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, now: std::time::Instant) {
-    let Some((id, status)) = own_selected(ui) else {
+pub(super) fn stop_key(
+    ui: &mut UiState,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    now: std::time::Instant,
+) {
+    let Some((id, status)) = selected_task_control(ui) else {
         ui.tasks.stop_confirm = None;
         return;
     };
@@ -780,7 +749,7 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
         ui.toast = "先选中任务再删除".into();
         return;
     };
-    let (id, status, from) = (task.id.clone(), task.status.clone(), task.from.clone());
+    let (id, status) = (task.id.clone(), task.status.clone());
     if super::cron::is_booking(&id) {
         ui.tasks.delete_confirm = None;
         ui.toast = "预约行只读，到定时页删除".into();
@@ -796,11 +765,11 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
         ui.toast = "运行中，先 qq 终止再删除".into();
         return;
     }
-    if from != ui.name {
-        ui.toast = "只能删除自己发起的任务".into();
-        return;
-    }
-    let msg = ClientMsg::TaskControl { id: id.clone(), action: TaskAction::Delete, from: None };
+    let msg = ClientMsg::TaskControl {
+        id: id.clone(),
+        action: TaskAction::Delete,
+        from: None,
+    };
     if !net.is_some_and(|net| net.try_send(msg).is_ok()) {
         ui.toast = "还没连上，没删".into();
         return;
@@ -883,7 +852,15 @@ pub(super) fn click(
         Some(Action::Compose(chat, runner)) => begin_compose(ui, chat, runner),
         Some(Action::Control(id, action)) => {
             ui.toast = match net {
-                Some(net) if net.try_send(ClientMsg::TaskControl { id, action, from: None }).is_ok() => {
+                Some(net)
+                    if net
+                        .try_send(ClientMsg::TaskControl {
+                            id,
+                            action,
+                            from: None,
+                        })
+                        .is_ok() =>
+                {
                     "已发送任务操作请求".into()
                 }
                 _ => "任务操作没发出去，请检查连接".into(),
@@ -1046,6 +1023,7 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::TodoStatus;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{backend::TestBackend, Terminal};
 
@@ -1255,7 +1233,7 @@ mod tests {
             Ok(ClientMsg::TaskControl { id, action, .. }) => Some((id, action)),
             _ => None,
         };
-        // 空格：运行中→暂停，paused→继续，已结束→无动作。
+        // 空格：运行中→暂停，paused→继续，已结束→重启。
         ui.tasks.selected = Some("run".into());
         key(&mut ui, ' ');
         assert_eq!(sent(&mut rx), Some(("run".into(), TaskAction::Pause)));
@@ -1264,8 +1242,7 @@ mod tests {
         assert_eq!(sent(&mut rx), Some(("paused".into(), TaskAction::Resume)));
         ui.tasks.selected = Some("done".into());
         key(&mut ui, ' ');
-        assert_eq!(sent(&mut rx), None);
-        assert!(ui.toast.contains("已结束"), "{}", ui.toast);
+        assert_eq!(sent(&mut rx), Some(("done".into(), TaskAction::Resume)));
         // 旧键 s/p/r 不再触发。
         ui.tasks.selected = Some("run".into());
         for c in ['s', 'p', 'r'] {
@@ -1655,9 +1632,7 @@ mod tests {
         ui.tasks.sync(
             ["inflight", "queued", "blocked", "accepted"]
                 .iter()
-                .flat_map(|status| {
-                    (0..24).map(move |id| task(&format!("{status}-{id}"), status))
-                })
+                .flat_map(|status| (0..24).map(move |id| task(&format!("{status}-{id}"), status)))
                 .collect(),
         );
         set_page(&mut ui, Page::Tasks);
@@ -1752,9 +1727,7 @@ mod tests {
         ui.tasks.sync(
             ["inflight", "queued", "blocked", "accepted"]
                 .iter()
-                .flat_map(|status| {
-                    (0..8).map(move |id| task(&format!("{status}-{id}"), status))
-                })
+                .flat_map(|status| (0..8).map(move |id| task(&format!("{status}-{id}"), status)))
                 .collect(),
         );
         set_page(&mut ui, Page::Tasks);
@@ -1963,10 +1936,18 @@ mod tests {
         assert!(!rendered.contains("基础信息"), "{rendered}");
         assert_eq!(rendered.matches("@helper").count(), 1, "{rendered}");
         let rows: Vec<&str> = rendered.lines().map(str::trim_end).collect();
-        let col = |row: &str| row.split_once("  ").map(|x| x.1.trim()).unwrap_or("").to_string();
+        let col = |row: &str| {
+            row.split_once("  ")
+                .map(|x| x.1.trim())
+                .unwrap_or("")
+                .to_string()
+        };
         let at = |needle: &str| rows.iter().position(|r| r.ends_with(needle)).unwrap();
         let result = at("最近结果");
-        assert!(col(rows[result - 1]).is_empty() || rows[result - 1].trim().is_empty(), "{rendered}");
+        assert!(
+            col(rows[result - 1]).is_empty() || rows[result - 1].trim().is_empty(),
+            "{rendered}"
+        );
         assert!(rendered.contains("done · 发起"), "{rendered}");
     }
     fn five_step(status: &str) -> Task {
@@ -2008,9 +1989,21 @@ mod tests {
         let rendered = text(&terminal);
         println!("{rendered}");
         for needle in [
-            "目标", "整理发布流程", "范围与禁区", "不改 CI 配置", "步骤 2/5", "✓ 1. 第1步  worker",
-            "● 3. 第3步", "✗ 4. 第4步", "○ 5. 第5步", "验收", "cargo test 通过", "[暂停 空格]", "[终止 qq]",
-            "运行中", "来源 slash",
+            "目标",
+            "整理发布流程",
+            "范围与禁区",
+            "不改 CI 配置",
+            "步骤 2/5",
+            "✓ 1. 第1步  worker",
+            "● 3. 第3步",
+            "✗ 4. 第4步",
+            "○ 5. 第5步",
+            "验收",
+            "cargo test 通过",
+            "[暂停 空格]",
+            "[终止 qq]",
+            "运行中",
+            "来源 slash",
         ] {
             assert!(rendered.contains(needle), "缺 {needle}\n{rendered}");
         }
@@ -2019,9 +2012,15 @@ mod tests {
         let buf = terminal.backend().buffer().clone();
         let fg_of = |needle: &str| {
             for y in 0..buf.area.height {
-                let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                let row: String = (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect();
                 if row.contains(needle) {
-                    let x = (0..buf.area.width).find(|x| buf[(*x, y)].symbol() == needle.chars().next().unwrap().to_string()).unwrap();
+                    let x = (0..buf.area.width)
+                        .find(|x| {
+                            buf[(*x, y)].symbol() == needle.chars().next().unwrap().to_string()
+                        })
+                        .unwrap();
                     return buf[(x, y)].fg;
                 }
             }
@@ -2047,15 +2046,24 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("简单目标") && rendered.contains("· 页面能打开"), "{rendered}");
-        assert!(!rendered.contains("步骤 ") && !rendered.contains("未设"), "{rendered}");
+        assert!(
+            rendered.contains("简单目标") && rendered.contains("· 页面能打开"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("步骤 ") && !rendered.contains("未设"),
+            "{rendered}"
+        );
         assert!(!rendered.contains("范围与禁区"), "{rendered}");
-        assert!(rendered.contains("[继续 空格]") && rendered.contains("[终止 qq]"), "{rendered}");
+        assert!(
+            rendered.contains("[继续 空格]") && rendered.contains("[终止 qq]"),
+            "{rendered}"
+        );
         assert!(rendered.contains("暂停·卡住"), "{rendered}");
     }
 
     #[test]
-    fn list_groups_in_order_with_dim_headers_and_ended_has_no_buttons() {
+    fn list_groups_in_order_with_dim_headers_and_ended_can_restart() {
         let mut ui = super::super::tests::sample();
         let mut done = task("d", "accepted");
         done.from = ui.name.clone();
@@ -2074,10 +2082,20 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        let pos = |n: &str| rendered.find(n).unwrap_or_else(|| panic!("{n}\n{rendered}"));
-        assert!(pos("运行中") < pos("待开始") && pos("待开始") < pos("暂停·卡住") && pos("暂停·卡住") < pos("已结束"));
-        assert!(!rendered.contains("[终止") && !rendered.contains("[继续"), "{rendered}");
-        let (rows, at) = super::super::task_view::list_rows(&["inflight", "queued", "paused", "accepted"]);
+        let pos = |n: &str| {
+            rendered
+                .find(n)
+                .unwrap_or_else(|| panic!("{n}\n{rendered}"))
+        };
+        assert!(
+            pos("运行中") < pos("待开始")
+                && pos("待开始") < pos("暂停·卡住")
+                && pos("暂停·卡住") < pos("已结束")
+        );
+        assert!(rendered.contains("[重启 空格]"), "{rendered}");
+        assert!(!rendered.contains("[终止"), "{rendered}");
+        let (rows, at) =
+            super::super::task_view::list_rows(&["inflight", "queued", "paused", "accepted"]);
         assert_eq!(at, [1, 4, 7, 10]);
         assert_eq!(rows[2], super::super::task_view::ListRow::Blank);
     }

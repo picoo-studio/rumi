@@ -121,33 +121,59 @@ pub(crate) fn resume_task(job: &crate::jobs::JobRecord, update: &str) -> String 
 pub(crate) fn review(input: &Input<'_>) -> Verdict {
     let max = clamp_max(input.max);
     let value = marked_value(input.text).ok().flatten();
-    let reason = value.as_ref().map(|v| field(v, "reason")).unwrap_or_default();
-    let ask = if reason.is_empty() { public_text(input.text) } else { reason.clone() };
+    let reason = value
+        .as_ref()
+        .map(|v| field(v, "reason"))
+        .unwrap_or_default();
+    let ask = if reason.is_empty() {
+        public_text(input.text)
+    } else {
+        reason.clone()
+    };
     if input.loop_on && !input.failed && !input.review && needs_user_input(&ask) {
         return Verdict::Blocked { reason: ask };
     }
-    let technical = (input.failed && (input.loop_on || has_marker(input.text)))
-        || value.as_ref().is_some_and(|v| field(v, "blocker_kind") == "technical")
-        || technical_obstacle(&reason)
-        || (value.as_ref().is_some_and(|v| field(v, "decision") == "blocked")
-            && technical_obstacle(&public_text(input.text)));
-    if technical {
-        let error = if reason.is_empty() { public_text(input.text) } else { reason };
-        return recover(input.iter, max, &error);
-    }
     match marked(input.text) {
         Err(reason) => recover(input.iter, max, &reason),
-        Ok(Some(decision)) => settle_continue(decision, input, max, &reason),
-        Ok(None) if !input.loop_on => Verdict::Pass,
-        Ok(None) if input.failed || looks_incomplete(input.text) => apply(
-            Decision::Continue {
-                task: String::new(),
-                checkpoint: Checkpoint::default(),
-            },
-            input.iter,
-            max,
-        ),
-        Ok(None) => Verdict::Accept,
+        Ok(Some(decision)) => match decision {
+            Decision::Continue { .. } | Decision::Handoff { .. } => {
+                settle_continue(decision, input, max, &reason)
+            }
+            _ => apply(decision, input.iter, max),
+        },
+        Ok(None) => {
+            let technical = (input.failed && (input.loop_on || has_marker(input.text)))
+                || value
+                    .as_ref()
+                    .is_some_and(|v| field(v, "blocker_kind") == "technical")
+                || technical_obstacle(&reason)
+                || (value
+                    .as_ref()
+                    .is_some_and(|v| field(v, "decision") == "blocked")
+                    && technical_obstacle(&public_text(input.text)));
+            if technical {
+                let error = if reason.is_empty() {
+                    public_text(input.text)
+                } else {
+                    reason
+                };
+                return recover(input.iter, max, &error);
+            }
+            if !input.loop_on {
+                Verdict::Pass
+            } else if input.failed || looks_incomplete(input.text) {
+                apply(
+                    Decision::Continue {
+                        task: String::new(),
+                        checkpoint: Checkpoint::default(),
+                    },
+                    input.iter,
+                    max,
+                )
+            } else {
+                Verdict::Accept
+            }
+        }
     }
 }
 
@@ -352,9 +378,22 @@ pub(crate) fn is_user_wait(text: &str) -> bool {
 /// 自动续派换不出这些，直接停给人，不算技术障碍。
 pub(crate) fn needs_user_input(text: &str) -> bool {
     const CUES: &[&str] = &[
-        "需要永杰提供", "需要你提供", "请永杰提供", "请你提供", "请提供", "请发当前", "请发我",
-        "请在已登录", "需要永杰介入", "需要你介入", "需要永杰发", "需永杰提供", "未登录",
-        "need you to provide", "please provide", "please send",
+        "需要永杰提供",
+        "需要你提供",
+        "请永杰提供",
+        "请你提供",
+        "请提供",
+        "请发当前",
+        "请发我",
+        "请在已登录",
+        "需要永杰介入",
+        "需要你介入",
+        "需要永杰发",
+        "需永杰提供",
+        "未登录",
+        "need you to provide",
+        "please provide",
+        "please send",
     ];
     let lower = text.to_lowercase();
     CUES.iter().any(|cue| lower.contains(&cue.to_lowercase()))
@@ -362,25 +401,58 @@ pub(crate) fn needs_user_input(text: &str) -> bool {
 
 pub(crate) fn technical_obstacle(reason: &str) -> bool {
     let lower = reason.to_lowercase();
-    ["sessionid", "tool bridge", "工具桥", "工具回传", "工具等待", "tool-wait",
-        "tool_wait", "超时", "timeout", "缺运行依赖", "缺依赖", "依赖缺失",
-        "环境缺失", "预览环境", "预览入口缺失", "缺预览入口", "缺少预览入口", "找不到预览",
-        "缺少运行环境", "环境未就绪", "environment missing", "missing dependency",
-        "执行者不在", "交接目标无效", "交接目标", "同一链路不重复", "没上线",
-        "未挂载", "未就绪"]
-        .iter().any(|cue| lower.contains(cue))
+    [
+        "sessionid",
+        "tool bridge",
+        "工具桥",
+        "工具回传",
+        "工具等待",
+        "tool-wait",
+        "tool_wait",
+        "超时",
+        "timeout",
+        "缺运行依赖",
+        "缺依赖",
+        "依赖缺失",
+        "环境缺失",
+        "预览环境",
+        "预览入口缺失",
+        "缺预览入口",
+        "缺少预览入口",
+        "找不到预览",
+        "缺少运行环境",
+        "环境未就绪",
+        "environment missing",
+        "missing dependency",
+        "执行者不在",
+        "交接目标无效",
+        "交接目标",
+        "同一链路不重复",
+        "没上线",
+        "未挂载",
+        "未就绪",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
 }
 
 fn recover(iter: u32, max: u32, reason: &str) -> Verdict {
-    let task = format!("技术障碍，不是产品取舍。真实错误：{reason}。\
+    let task = format!(
+        "技术障碍，不是产品取舍。真实错误：{reason}。\
         先查证已有工具结果；同一路径最多两次且无新证据必须换路，\
         修复工具桥、使用替代工具、交接已挂载且有能力的执行者或在授权范围内创造缺失环境。\
         用户已要求创造环境时须实际尝试并留证据，不能同文再次 blocked。\
-        副作用未知不得盲目重放；保留真实错误，不得改称业务环境缺失。");
+        副作用未知不得盲目重放；保留真实错误，不得改称业务环境缺失。"
+    );
     if iter >= max {
-        Verdict::Error { reason: format!("技术恢复已到迭代上限（{max}）：{reason}；未验收，停止自动执行。") }
+        Verdict::Error {
+            reason: format!("技术恢复已到迭代上限（{max}）：{reason}；未验收，停止自动执行。"),
+        }
     } else {
-        Verdict::Continue { task, checkpoint: Checkpoint::default() }
+        Verdict::Continue {
+            task,
+            checkpoint: Checkpoint::default(),
+        }
     }
 }
 
@@ -454,7 +526,7 @@ fn push_line(out: &mut String, line: &str) {
 
 fn apply(decision: Decision, iter: u32, max: u32) -> Verdict {
     match decision {
-        Decision::Continue { task, .. } if iter >= max => Verdict::Error {
+        Decision::Continue { task, .. } if iter >= max => Verdict::Blocked {
             reason: cap_reason(max, &task),
         },
         Decision::Continue { task, checkpoint } => {
@@ -464,8 +536,8 @@ fn apply(decision: Decision, iter: u32, max: u32) -> Verdict {
             } else {
                 Verdict::Continue { task, checkpoint }
             }
-        },
-        Decision::Handoff { task, .. } if iter >= max => Verdict::Error {
+        }
+        Decision::Handoff { task, .. } if iter >= max => Verdict::Blocked {
             reason: cap_reason(max, &task),
         },
         Decision::Handoff { to, task } => Verdict::Handoff {
@@ -473,9 +545,19 @@ fn apply(decision: Decision, iter: u32, max: u32) -> Verdict {
             task: fallback(task, "接手上一棒。"),
         },
         Decision::Done => Verdict::Accept,
-        Decision::Blocked { reason } if reason.trim().is_empty()
-            || matches!(reason.trim(), "需要人处理" | "环境缺失" | "blocked" | "卡住了" | "需要授权") =>
-            recover(iter, max, "blocked 没有具体产品决策；请先查证并换路，确需选择时写明缺失的决策"),
+        Decision::Blocked { reason }
+            if reason.trim().is_empty()
+                || matches!(
+                    reason.trim(),
+                    "需要人处理" | "环境缺失" | "blocked" | "卡住了" | "需要授权"
+                ) =>
+        {
+            recover(
+                iter,
+                max,
+                "blocked 没有具体产品决策；请先查证并换路，确需选择时写明缺失的决策",
+            )
+        }
         Decision::Blocked { reason } => Verdict::Blocked { reason },
     }
 }
@@ -592,44 +674,90 @@ mod tests {
 
     #[test]
     fn asking_the_user_for_info_blocks_instead_of_auto_continuing() {
-        for reason in ["预览渲染超时；需要永杰提供已登录的列表页预览地址",
-            "直开浏览器未登录，请发当前列表页的预览地址"] {
+        for reason in [
+            "预览渲染超时；需要永杰提供已登录的列表页预览地址",
+            "直开浏览器未登录，请发当前列表页的预览地址",
+        ] {
             let text = format!("未完成\nRUMI_LOOP {{\"decision\":\"blocked\",\"blocker_kind\":\"technical\",\"reason\":{}}}",
                 serde_json::to_string(reason).unwrap());
             for iter in [1, 2, 3] {
-                assert!(matches!(review(&input(&text, true, iter, 4, false)),
-                    Verdict::Blocked { .. }), "{text}");
+                assert!(
+                    matches!(
+                        review(&input(&text, true, iter, 4, false)),
+                        Verdict::Blocked { .. }
+                    ),
+                    "{text}"
+                );
             }
         }
     }
 
     #[test]
     fn technical_blockers_reroute_even_without_a_loop_and_stop_as_error() {
-        for reason in ["Missing sessionId in session.tools.handlePendingToolCall",
-            "运行期工具等待超时", "AIDE 预览环境缺失", "缺运行依赖", "缺预览入口"] {
-            let text = format!("未完成\nRUMI_LOOP {{\"decision\":\"blocked\",\"reason\":{}}}",
-                serde_json::to_string(reason).unwrap());
+        for reason in [
+            "Missing sessionId in session.tools.handlePendingToolCall",
+            "运行期工具等待超时",
+            "AIDE 预览环境缺失",
+            "缺运行依赖",
+        ] {
+            let text = format!(
+                "未完成\nRUMI_LOOP {{\"decision\":\"blocked\",\"reason\":{}}}",
+                serde_json::to_string(reason).unwrap()
+            );
             for iter in [1, 2, 3] {
-                let Verdict::Continue { task, .. } = review(&input(&text, false, iter, 4, false)) else {
+                let Verdict::Continue { task, .. } = review(&input(&text, false, iter, 4, false))
+                else {
                     panic!("technical blocked must reroute: {text}");
                 };
                 assert!(task.contains(reason));
                 assert!(task.contains("两次") && task.contains("创造缺失环境"));
             }
             assert!(matches!(review(&input(&text, false, 4, 4, false)),
-                Verdict::Error { reason: message } if message.contains(reason)));
+                Verdict::Blocked { reason: message } if message.contains(reason)));
         }
-        assert!(matches!(review(&input(
-            r#"RUMI_LOOP {"decision":"blocked","blocker_kind":"technical","reason":"启动器失败"}"#,
-            false, 1, 4, false)), Verdict::Continue { .. }));
-        assert_eq!(review(&input(
-            r#"RUMI_LOOP {"decision":"blocked","blocker_kind":"product","reason":"请决定只改桌面还是同时改核心；推荐只改桌面"}"#,
-            false, 1, 4, false)),
-            Verdict::Blocked {reason:"请决定只改桌面还是同时改核心；推荐只改桌面".into()});
-        assert!(matches!(review(&input(r#"RUMI_LOOP {"decision":"blocked"}"#, true, 1, 4, false)),
-            Verdict::Continue { .. }));
-        assert!(matches!(review(&input(r#"RUMI_LOOP {"decision":"done"}"#, true, 1, 4, true)),
-            Verdict::Continue { .. }));
+        let text = "未完成\nRUMI_LOOP {\"decision\":\"blocked\",\"reason\":\"缺预览入口\"}";
+        for iter in [1, 2, 3] {
+            assert!(matches!(
+                review(&input(text, false, iter, 4, false)),
+                Verdict::Blocked { .. }
+            ));
+        }
+        assert!(matches!(
+            review(&input(
+                r#"RUMI_LOOP {"decision":"blocked","blocker_kind":"technical","reason":"启动器失败"}"#,
+                false,
+                1,
+                4,
+                false
+            )),
+            Verdict::Continue { .. }
+        ));
+        assert_eq!(
+            review(&input(
+                r#"RUMI_LOOP {"decision":"blocked","blocker_kind":"product","reason":"请决定只改桌面还是同时改核心；推荐只改桌面"}"#,
+                false,
+                1,
+                4,
+                false
+            )),
+            Verdict::Blocked {
+                reason: "请决定只改桌面还是同时改核心；推荐只改桌面".into()
+            }
+        );
+        assert!(matches!(
+            review(&input(
+                r#"RUMI_LOOP {"decision":"blocked"}"#,
+                true,
+                1,
+                4,
+                false
+            )),
+            Verdict::Continue { .. }
+        ));
+        assert!(matches!(
+            review(&input(r#"RUMI_LOOP {"decision":"done"}"#, true, 1, 4, true)),
+            Verdict::Continue { .. }
+        ));
     }
     #[test]
     fn task_kind_is_explicit_and_does_not_confuse_task_text_with_the_kind() {
@@ -740,10 +868,7 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
     #[test]
     fn meta_restatement_continue_is_accepted_after_complete_answer() {
         let sample = "我这里看到的 max-bridge 角色说明，当前它的“工具/能力边界”主要是：\n\n- MaxIOT MCP 服务与 Deno 工程维护\n- MCP 工具相关：查询迭代列表、接口工具\n\n它不处理：\n- 餐厅模板\n\n也就是说，当前能确认的范围是“MCP + Deno + bridge”。\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"确认 max-bridge 角色能力范围\",\"reason\":\"根据当前挂载角色的 duty 说明总结工具边界\"}";
-        assert_eq!(
-            review(&input(sample, true, 1, 4, false)),
-            Verdict::Accept
-        );
+        assert_eq!(review(&input(sample, true, 1, 4, false)), Verdict::Accept);
         assert_eq!(
             review(&input(
                 "已列出边界。\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"核对刚才回复并再说明一遍\"}",
@@ -783,12 +908,12 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
         );
     }
 
-
     #[test]
     fn review_gap_followup_handoff_or_continue_is_accepted() {
         let handoff = "已交接给 max-bridge，继续核对 MaxIOT bridge 与 Deno 工程入口。\nRUMI_LOOP {\"decision\":\"handoff\",\"task\":\"确认 MaxIOT bridge/Deno 工程入口与实际实现缺口\",\"to\":\"max-bridge\",\"reason\":\"上一轮已确认 tool 清单，下一步定位真实入口\"}";
         assert_eq!(review(&review_input(handoff)), Verdict::Accept);
-        let cont = "需要再查。\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"补查 Deno 工程入口缺口\"}";
+        let cont =
+            "需要再查。\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"补查 Deno 工程入口缺口\"}";
         assert_eq!(review(&review_input(cont)), Verdict::Accept);
         // 非评审链路：同类 handoff 仍放行（由编排决定）。
         assert_eq!(

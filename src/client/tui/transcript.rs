@@ -922,14 +922,14 @@ fn push_live(lines: &mut Vec<Line<'static>>, ui: &UiState, live: &str, cols: usi
     if live.is_empty() {
         return;
     }
-    let indent = UnicodeWidthStr::width(PROMPT);
+    let indent = UnicodeWidthStr::width(PROMPT).saturating_sub(1);
     let mut spans = Vec::new();
     if indent > 0 {
         spans.push(Span::raw(" ".repeat(indent)));
     }
     spans.push(Span::styled(
         live.to_string(),
-        Style::default().fg(ui.palette.mist),
+        Style::default().fg(ui.palette.self_corner),
     ));
     push_side(lines, spans, cols, false);
 }
@@ -1077,6 +1077,16 @@ mod tests {
         assert!(spin_y > text_y, "{text}");
         assert!(!text.contains("分钟"), "{text}");
         assert!(!text.contains('╯'), "{text}");
+    }
+
+    #[test]
+    fn live_status_aligns_with_name_column_not_body() {
+        let ui = sample();
+        let mut rows = Vec::new();
+        super::push_live(&mut rows, &ui, "正在读文件中", 24);
+        let text: String = rows[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text.chars().take_while(|c| *c == ' ').count(), 1, "{text}");
+        assert!(text.contains("正在读文件中"), "{text}");
     }
 
     #[test]

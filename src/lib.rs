@@ -5,9 +5,9 @@ mod cron_cli;
 mod hub;
 mod jobs;
 mod jobs_cli;
-mod task_cli;
 pub(crate) mod offline;
 mod protocol;
+mod task_cli;
 mod wire;
 pub(crate) mod workflow;
 

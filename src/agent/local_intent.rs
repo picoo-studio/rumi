@@ -134,7 +134,6 @@ async fn request(config: &Config, text: &str) -> Result<Label, String> {
     Ok(result.intent)
 }
 
-
 /// 用户明确点名唯一已挂载 agent 时，框架直派（`Destination::Agent`）。
 /// 覆盖：`@X`、`让/你让/请/叫/交给/派/找/给 X`、以及点名查工具/MCP/能力清单。
 /// 不含历史，不解「它/他」；多命中或未明确指派时返回 None，交回模型或 rumi。
@@ -163,7 +162,11 @@ fn unique_named_agent(text: &str, agents: &[Agent]) -> Option<String> {
     // 短名是长名子串时只保留长名，避免 max 与 max-bridge 双命中。
     let hits: Vec<String> = hits
         .iter()
-        .filter(|name| !hits.iter().any(|other| other != *name && other.contains(name.as_str())))
+        .filter(|name| {
+            !hits
+                .iter()
+                .any(|other| other != *name && other.contains(name.as_str()))
+        })
         .cloned()
         .collect();
     (hits.len() == 1).then(|| hits.into_iter().next().unwrap())
@@ -235,9 +238,19 @@ fn asks_capability_inventory(text: &str) -> bool {
     {
         return true;
     }
-    let wants_list = ["看看", "查一下", "查下", "查查", "列一下", "列出", "清单", "列表", "list"]
-        .iter()
-        .any(|cue| text.contains(cue) || lower.contains(cue));
+    let wants_list = [
+        "看看",
+        "查一下",
+        "查下",
+        "查查",
+        "列一下",
+        "列出",
+        "清单",
+        "列表",
+        "list",
+    ]
+    .iter()
+    .any(|cue| text.contains(cue) || lower.contains(cue));
     let about_tools = text.contains("工具")
         || lower.contains("mcp")
         || text.contains("能力")
@@ -532,7 +545,6 @@ mod tests {
             .is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
-
 
     #[test]
     fn named_capability_target_picks_unique_agent() {

@@ -106,8 +106,8 @@ pub(super) fn submit_images(
         to,
         runner,
         images: ui.images.clone(),
-            id: String::new(),
-        };
+        id: String::new(),
+    };
     if let Err(e) = crate::wire::frame_of(&msg) {
         ui.toast = format!("图片消息无法发送: {e}");
         return false;
@@ -704,8 +704,9 @@ mod boundary_tests {
                 to,
                 runner,
                 images,
-                text: sent, ..
-        } = rx.try_recv().unwrap()
+                text: sent,
+                ..
+            } = rx.try_recv().unwrap()
             else {
                 panic!("expected image request");
             };
@@ -928,8 +929,9 @@ mod boundary_tests {
         let (tx, mut rx) = mpsc::channel(1);
         hand_error(&mut ui, Some(&tx), 5, 2);
         match rx.try_recv().unwrap() {
-            ClientMsg::Say { text, ask, runner, ..
-        } => {
+            ClientMsg::Say {
+                text, ask, runner, ..
+            } => {
                 assert!(ask);
                 assert_eq!(runner.as_deref(), Some(RUMI));
                 assert!(text.contains("error: boom"));

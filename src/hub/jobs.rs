@@ -95,7 +95,11 @@ impl Inner {
         } else {
             ""
         };
-        let scope = if job.scope == Scope::Room { "room" } else { "dm" };
+        let scope = if job.scope == Scope::Room {
+            "room"
+        } else {
+            "dm"
+        };
         let runner = shown_runner(job);
         crate::jobs::task::on_job(
             &self.data,
@@ -276,9 +280,6 @@ impl Inner {
             .iter()
             .find(|task| task.id == id)
             .ok_or("任务不存在或不可见")?;
-        if task.from != who {
-            return Err("只能管理自己发起的任务".into());
-        }
         let alive = self
             .jobs
             .values()
@@ -286,7 +287,11 @@ impl Inner {
         // 与 tasks 页一致：hub 里已没有的排队/执行任务按 paused 算（可删除）。
         let mut shown = task.clone();
         crate::jobs::task::pause_orphan(&mut shown, alive);
-        let status = if action == TaskAction::Delete { &shown.status } else { &task.status };
+        let status = if action == TaskAction::Delete {
+            &shown.status
+        } else {
+            &task.status
+        };
         crate::jobs::control::check(action, status, alive)?;
         let rec = crate::jobs::task::load(&self.data, &task.id);
         match action {
@@ -338,6 +343,10 @@ impl Inner {
             }
             TaskAction::Resume | TaskAction::Start => {
                 let origin = crate::jobs::root(&rows, &task.job_id).ok_or("任务链不完整")?;
+                let reroute = rows
+                    .iter()
+                    .find(|row| row.id == task.job_id)
+                    .is_some_and(|row| !row.from.is_empty() && row.from != origin.from);
                 let mut flags = AskFlags::task(None);
                 flags.task = true;
                 flags.managed = true;
@@ -354,10 +363,21 @@ impl Inner {
                     &task.result,
                     rec.as_ref(),
                 );
-                let (runner, scope, peer, job_id) =
-                    (task.runner.clone(), task.scope, task.peer.clone(), task.job_id.clone());
+                let mut text = text;
+                let runner = if reroute {
+                    text.push_str(
+                        "\n\n这条任务来自交接链。先重做一次意图识别，再交给最合适的执行者；按上面的续跑信息接着做，不要从头重跑。",
+                    );
+                    RUMI.to_string()
+                } else {
+                    task.runner.clone()
+                };
+                let (scope, peer, job_id) = (task.scope, task.peer.clone(), task.job_id.clone());
                 let id = task.id.clone();
-                if self.assign(&runner, scope, who, peer, text, flags).is_none() {
+                if self
+                    .assign(&runner, scope, who, peer, text, flags)
+                    .is_none()
+                {
                     return Err("执行者不在线，任务未恢复".into());
                 }
                 crate::jobs::control::record(&self.data, &id, action, who, &job_id);
@@ -1315,7 +1335,12 @@ impl Inner {
 }
 
 /// 转交给下一棒的完整 prompt：交接说明 + 来源引用 + 原任务全文。不截断。
-pub(super) fn handoff_prompt(source_id: &str, sender: &str, source_text: &str, task: &str) -> String {
+pub(super) fn handoff_prompt(
+    source_id: &str,
+    sender: &str,
+    source_text: &str,
+    task: &str,
+) -> String {
     let mut out = task.trim().to_string();
     out.push_str(&format!(
         "\n\n---\n来源任务：{source_id}（来自 {sender}）\n回溯全文：rumi jobs show {source_id}"

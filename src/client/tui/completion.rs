@@ -513,8 +513,9 @@ mod boundary_tests {
             &mut inflight,
         );
         match rx.try_recv().unwrap() {
-            ClientMsg::Say { text, ask, runner, ..
-        } => {
+            ClientMsg::Say {
+                text, ask, runner, ..
+            } => {
                 assert_eq!(text, "@copilot 看一下");
                 assert_eq!(prompt_text(&text), "看一下");
                 assert!(ask);
@@ -534,8 +535,9 @@ mod boundary_tests {
             &mut inflight,
         );
         match rx.try_recv().unwrap() {
-            ClientMsg::Say { text, ask, runner, ..
-        } => {
+            ClientMsg::Say {
+                text, ask, runner, ..
+            } => {
                 assert_eq!(text, "@bob 看");
                 assert_eq!(prompt_text(&text), "看");
                 assert!(ask);
@@ -582,8 +584,9 @@ mod boundary_tests {
                 ClientMsg::Say {
                     text: got,
                     ask,
-                    runner: got_runner, ..
-        } => {
+                    runner: got_runner,
+                    ..
+                } => {
                     assert_eq!(got, input, "{input}");
                     assert_eq!(prompt_text(&got), text, "{input}");
                     assert!(ask, "{input}");
@@ -604,8 +607,9 @@ mod boundary_tests {
             &mut inflight,
         );
         match rx.try_recv().unwrap() {
-            ClientMsg::Say { text, ask, runner, ..
-        } => {
+            ClientMsg::Say {
+                text, ask, runner, ..
+            } => {
                 assert_eq!(text, "user@bob.com");
                 assert!(ask);
                 assert_eq!(runner.as_deref(), Some(RUMI));

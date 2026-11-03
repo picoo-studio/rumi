@@ -159,4 +159,3 @@ pub(super) fn stored_msg(item: &Hist) -> Option<ServerMsg> {
         _ => None,
     }
 }
-

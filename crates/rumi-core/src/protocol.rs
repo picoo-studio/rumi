@@ -1061,16 +1061,21 @@ mod tests {
         assert!(matches!(legacy, ClientMsg::Join { ref session, .. } if session.is_empty()));
     }
 }
-    #[test]
-    fn retry_caption_is_not_task_text_and_retry_keeps_job_identity() {
-        assert_eq!(replayed_text("↩ briefguo的MacStudio：建一个餐厅预览"), Some("建一个餐厅预览"));
-        assert_eq!(replayed_text("↩ bob：旧问题\n继续验收"), Some("继续验收"));
-        assert_eq!(replayed_text("↩ bob: legacy"), Some("legacy"));
-        assert_eq!(replayed_text("用户正常重复提交"), None);
-        assert_eq!(replayed_text("↩ 没有分隔符"), None);
-        let msg: ClientMsg = serde_json::from_str(r#"{"t":"retry","job_id":"run-1"}"#).unwrap();
-        assert!(matches!(msg, ClientMsg::Retry { job_id, images } if job_id == "run-1" && images.is_empty()));
-    }
+#[test]
+fn retry_caption_is_not_task_text_and_retry_keeps_job_identity() {
+    assert_eq!(
+        replayed_text("↩ briefguo的MacStudio：建一个餐厅预览"),
+        Some("建一个餐厅预览")
+    );
+    assert_eq!(replayed_text("↩ bob：旧问题\n继续验收"), Some("继续验收"));
+    assert_eq!(replayed_text("↩ bob: legacy"), Some("legacy"));
+    assert_eq!(replayed_text("用户正常重复提交"), None);
+    assert_eq!(replayed_text("↩ 没有分隔符"), None);
+    let msg: ClientMsg = serde_json::from_str(r#"{"t":"retry","job_id":"run-1"}"#).unwrap();
+    assert!(
+        matches!(msg, ClientMsg::Retry { job_id, images } if job_id == "run-1" && images.is_empty())
+    );
+}
 
 #[cfg(test)]
 mod cron_wire_tests {

@@ -176,7 +176,9 @@ fn agent_entry(args: &[String]) -> i32 {
     let action = it.next().map(String::as_str).unwrap_or("help");
     let name = it.next().map(String::as_str);
     match action {
-        "pull" => match crate::agent::backends::git_pull(&std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))) {
+        "pull" => match crate::agent::backends::git_pull(
+            &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        ) {
             Ok(root) => {
                 println!("已从 git 拉取 agent 规则：{root}");
                 0
@@ -187,7 +189,10 @@ fn agent_entry(args: &[String]) -> i32 {
             }
         },
         "publish" => match name {
-            Some(name) => match crate::agent::backends::git_publish(&std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")), name) {
+            Some(name) => match crate::agent::backends::git_publish(
+                &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+                name,
+            ) {
                 Ok(text) => {
                     println!("{text}");
                     0
@@ -729,7 +734,13 @@ mod tests {
     async fn stale_hub_live_count_ignores_archive_and_checks_token() {
         let dir = scratch();
         crate::jobs::persist(
-            &dir, "orphan", "alice", "worker", "inflight", "old task", "",
+            &dir,
+            "orphan",
+            "alice",
+            "worker",
+            "inflight",
+            "old task",
+            "",
             crate::protocol::now_ms(),
         );
         let archived = std::fs::read(dir.join("log/jobs")).unwrap();
@@ -737,7 +748,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            active_jobs("127.0.0.1", hub.addr.port(), "secret").await.unwrap(),
+            active_jobs("127.0.0.1", hub.addr.port(), "secret")
+                .await
+                .unwrap(),
             Some(0)
         );
         assert!(active_jobs("127.0.0.1", hub.addr.port(), "wrong")
@@ -784,7 +797,12 @@ mod tests {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 assert!(matches!(
                     read_msg::<ClientMsg>(&mut sock).await.unwrap(),
-                    ClientMsg::Join { silent: true, agent: false, editor: false, .. }
+                    ClientMsg::Join {
+                        silent: true,
+                        agent: false,
+                        editor: false,
+                        ..
+                    }
                 ));
                 if let Some(reply) = reply {
                     write_msg(&mut sock, &reply).await.unwrap();
@@ -794,8 +812,11 @@ mod tests {
             }
         });
         for active in [None, None, None, Some(2), None] {
-            replace_stale_hub("127.0.0.1", port, "", &dir).await.unwrap();
-            let expected_note = active.map(|count| format!("有 {count} 个任务在跑，hub 待空闲后再换"));
+            replace_stale_hub("127.0.0.1", port, "", &dir)
+                .await
+                .unwrap();
+            let expected_note =
+                active.map(|count| format!("有 {count} 个任务在跑，hub 待空闲后再换"));
             assert_eq!(take_hub_note(), expected_note);
             assert_eq!(read_hub_meta(&dir), Some(meta.clone()));
         }

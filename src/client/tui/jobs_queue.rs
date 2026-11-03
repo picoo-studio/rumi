@@ -317,8 +317,8 @@ pub(super) fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String>
                 to,
                 text: job.text.clone(),
                 ask: true,
-            id: String::new(),
-        })
+                id: String::new(),
+            })
         }
     }
 }
@@ -341,8 +341,9 @@ mod boundary_tests {
                 to,
                 runner,
                 images,
-                text, ..
-        } = msg
+                text,
+                ..
+            } = msg
             else {
                 panic!("expected image request");
             };
@@ -483,8 +484,9 @@ mod boundary_tests {
         assert_eq!(queue[0].text, "wait");
         let msg = rx.try_recv().expect("re-ask");
         match msg {
-            ClientMsg::Say { text, ask, runner, ..
-        } => {
+            ClientMsg::Say {
+                text, ask, runner, ..
+            } => {
                 assert!(ask);
                 assert_eq!(text, "run");
                 assert!(runner.is_none());
