@@ -309,6 +309,32 @@ fn row_hit(ui: &mut UiState, area: Rect, row: u16, action: Action) {
     }
 }
 
+fn runner_machine<'a>(ui: &'a UiState, runner: &str) -> Option<&'a str> {
+    if ui.devices.len() <= 1 {
+        return None;
+    }
+    let mut machine: Option<&str> = None;
+    for seat in ui.devices.iter().filter(|d| d.name == runner) {
+        let current = seat.device.trim();
+        if current.is_empty() {
+            continue;
+        }
+        match machine {
+            None => machine = Some(current),
+            Some(found) if found == current => {}
+            Some(_) => return None,
+        }
+    }
+    machine
+}
+
+fn runner_label(ui: &UiState, runner: &str) -> String {
+    match runner_machine(ui, runner) {
+        Some(machine) => format!("{runner}@{machine}"),
+        None => runner.to_string(),
+    }
+}
+
 fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     ui.tasks.agent_bar = area;
     if area.is_empty() {
@@ -337,9 +363,10 @@ fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         Paragraph::new(label).style(Style::default().fg(ui.palette.dim)),
         label_area,
     );
-    let titles: Vec<_> = std::iter::once("全部")
-        .chain(ui.tasks.agents.iter().map(String::as_str))
+    let labels: Vec<String> = std::iter::once("全部".to_string())
+        .chain(ui.tasks.agents.iter().map(|agent| runner_label(ui, agent)))
         .collect();
+    let titles: Vec<&str> = labels.iter().map(String::as_str).collect();
     let selected = ui
         .tasks
         .agents
@@ -571,7 +598,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let agent_line = Line::from(vec![
         Span::raw("agent: "),
         Span::styled(
-            format!("@{}", task.runner),
+            format!("@{}", runner_label(ui, &task.runner)),
             Style::default()
                 .fg(ui.palette.accent)
                 .add_modifier(Modifier::BOLD),
@@ -581,7 +608,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let mut controls = vec![
         Span::raw("agent: "),
         Span::styled(
-            format!("@{}", task.runner),
+            format!("@{}", runner_label(ui, &task.runner)),
             Style::default()
                 .fg(ui.palette.accent)
                 .add_modifier(Modifier::BOLD),
@@ -986,7 +1013,7 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::TodoStatus;
+    use crate::protocol::{ClientKind, Device, TodoStatus};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{backend::TestBackend, Terminal};
 
@@ -1913,6 +1940,34 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("done · 发起"), "{rendered}");
+    }
+
+    #[test]
+    fn executor_agent_appends_machine_when_multi_device() {
+        let mut ui = super::super::tests::sample();
+        let mut t = task("t1", "inflight");
+        t.runner = "helper".into();
+        ui.devices = vec![
+            Device {
+                name: "helper".into(),
+                device: "SMC20502".into(),
+                kind: ClientKind::Desktop,
+            },
+            Device {
+                name: "other".into(),
+                device: "Studio".into(),
+                kind: ClientKind::Desktop,
+            },
+        ];
+        ui.tasks.sync(vec![t]);
+        set_page(&mut ui, Page::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = text(&terminal);
+        assert!(rendered.contains("helper@SMC20502"), "{rendered}");
+        assert!(rendered.contains("agent: @helper@SMC20502"), "{rendered}");
     }
     fn five_step(status: &str) -> Task {
         use crate::protocol::TaskStep;
