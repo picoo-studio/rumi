@@ -23,6 +23,16 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         frame.render_widget(Paragraph::new(foot), chunks[1]);
         return;
     };
+    let pool_area = Rect {
+        y: work.y.saturating_sub(1),
+        height: work.height.min(1),
+        width: work.width.saturating_sub(1),
+        ..work
+    };
+    frame.render_widget(
+        Paragraph::new(super::activity::pool_line(ui, pool_area.width)),
+        pool_area,
+    );
     let scrollbar_area = work;
     let work = Rect {
         width: work.width.saturating_sub(1),
@@ -164,7 +174,6 @@ fn active_lines(
     if indent > 0 {
         header.push(Span::raw(" ".repeat(indent)));
     }
-    header.extend(super::activity::pool_spans(ui));
     let summary = match hidden {
         [] => None,
         [mark] => Some(mark.text.clone()),
@@ -446,9 +455,8 @@ mod tests {
     }
 
     #[test]
-    fn pinned_activity_keeps_pool_and_running_text_on_one_aligned_row() {
+    fn pinned_activity_keeps_running_text_without_redrawing_pool_circles() {
         let mut ui = sample();
-        let name = ui.bubbles[1].from.clone();
         add_history(&mut ui);
         for width in [8, 20, 32, 72] {
             let mut term = Terminal::new(TestBackend::new(width, 18)).unwrap();
@@ -458,25 +466,83 @@ mod tests {
                 term.draw(|f| draw(f, &mut ui)).unwrap();
                 let output = frame_text(&term);
                 let pool = super::super::activity::pool_line(&ui, width).to_string();
-                let row = output.lines().find(|row| row.contains(&pool)).unwrap();
                 let indent = UnicodeWidthStr::width(PROMPT).saturating_sub(1);
-                let prefix = format!("{}{pool}  ", " ".repeat(indent));
-                let summary = format!("{name}  {} {status}", SPIN[ui.spin % SPIN.len()]);
-                let remaining = (ui.transcript_size.0 as usize)
-                    .saturating_sub(UnicodeWidthStr::width(prefix.as_str()));
-                if remaining > 0 {
-                    let expected = format!("{prefix}{}", super::fit(&summary, remaining));
-                    assert_eq!(row.trim_end(), expected.trim_end(), "{output}");
+                let pool_row = output.lines().find(|row| row.contains(&pool)).unwrap();
+                assert_eq!(output.matches(&pool).count(), 1, "{output}");
+                if width >= 32 && status == "正在思考中" {
+                    assert!(output.contains(status), "{output}");
                 }
-                assert_eq!(cell_x(&term, &pool), Some(indent as u16), "{output}");
+                assert_eq!(cell_x(&term, "○/○/○"), Some(indent as u16), "{output}");
                 assert_eq!(
                     cell_y(&term, &pool),
-                    Some(ui.transcript_origin.1 + ui.transcript_size.1),
+                    Some(ui.transcript_origin.1 - 1),
                     "{output}"
                 );
-                assert!(!row.contains("正在执行"), "{row}");
-                assert!(UnicodeWidthStr::width(row.trim_end()) <= ui.transcript_size.0 as usize);
+                assert_eq!(pool_row.trim_end(), pool.trim_end(), "{output}");
+                assert!(
+                    UnicodeWidthStr::width(pool_row.trim_end()) <= ui.transcript_size.0 as usize
+                );
+                assert!(!output.contains("正在执行 正在"), "{output}");
             }
+        }
+    }
+
+    #[test]
+    fn pool_aligns_with_names_and_only_its_row_changes_with_execution_state() {
+        use crate::protocol::{ExecutionState, TaskPool};
+
+        let mut ui = sample();
+        ui.bubbles.truncate(1);
+        let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let baseline = term.backend().buffer().clone();
+        let y = ui.transcript_origin.1 - 1;
+        let name_x = ui
+            .name_marks
+            .iter()
+            .find(|mark| mark.name == "bob")
+            .unwrap()
+            .x;
+        assert_eq!(y, 1, "circle uses the gap just below the page tabs");
+        assert_eq!(baseline[(name_x, y)].symbol(), "○");
+        let geometry = (ui.transcript_origin, ui.transcript_size);
+        for state in [
+            None,
+            Some(ExecutionState::Running),
+            Some(ExecutionState::ToolWait {
+                tool: "view".into(),
+                started_ms: 0,
+            }),
+        ] {
+            ui.task_pool = Some(TaskPool {
+                slots: [state.clone(), None, None],
+                queued: 123,
+                turns: Vec::new(),
+            });
+            for spin in 0..SPIN.len() {
+                ui.spin = spin;
+                term.draw(|f| draw(f, &mut ui)).unwrap();
+                let buffer = term.backend().buffer();
+                assert_eq!((ui.transcript_origin, ui.transcript_size), geometry);
+                assert_eq!(
+                    buffer[(name_x, y)].symbol(),
+                    if state.is_some() { "●" } else { "○" }
+                );
+                assert!(!super::in_transcript(&ui, name_x, y));
+                for row in 0..18 {
+                    if row != y {
+                        for col in 0..72 {
+                            assert_eq!(buffer[(col, row)], baseline[(col, row)]);
+                        }
+                    }
+                }
+            }
+        }
+        for input in ["@", "多行\n输入\n保持顶部位置", ""] {
+            ui.input = input.into();
+            ui.cursor = input.len();
+            term.draw(|f| draw(f, &mut ui)).unwrap();
+            assert_eq!(term.backend().buffer()[(name_x, y)].symbol(), "●");
         }
     }
 

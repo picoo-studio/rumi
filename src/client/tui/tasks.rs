@@ -1338,7 +1338,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Current", "Tasks", "Cron"]
         );
-        assert!(text(&terminal).lines().nth(1).unwrap().trim().is_empty());
+        assert_eq!(text(&terminal).lines().nth(1).unwrap().trim(), "○/○/○");
         assert!(!click(&mut ui, None, 1, 1));
         assert!(!text(&terminal).contains("goal-first"));
         let tab = ui.tasks.tabs[1];

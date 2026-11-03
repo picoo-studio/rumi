@@ -1,7 +1,7 @@
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::protocol::{ExecutionState, Phase, BACKGROUND_SLOTS};
+use crate::protocol::{Phase, BACKGROUND_SLOTS};
 
 use super::{paint, visible, Bubble, Kind, UiState};
 
@@ -27,7 +27,7 @@ mod tests {
     use super::*;
     use crate::client::tui::tests::{frame_text, sample};
     use crate::client::tui::{apply_server, frame, View};
-    use crate::protocol::{now_ms, LiveTurn, Scope, ServerMsg, TaskPool};
+    use crate::protocol::{now_ms, ExecutionState, LiveTurn, Scope, ServerMsg, TaskPool};
     use ratatui::{backend::TestBackend, Terminal};
     use unicode_width::UnicodeWidthStr;
 
@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn pool_circles_keep_fixed_width_for_unknown_idle_execution_wait_and_queue() {
         let mut ui = sample();
-        assert_eq!(pool_line(&ui, 80).to_string(), "◌/◌/◌");
+        assert_eq!(pool_line(&ui, 80).to_string(), " ○/○/○");
         snapshot(&mut ui, &[]);
         let pool = ui.task_pool.as_mut().unwrap();
         pool.slots = [
@@ -152,7 +152,7 @@ mod tests {
         ];
         pool.queued = 7;
         let line = pool_line(&ui, 80).to_string();
-        assert_eq!(line, "●/◉/○");
+        assert_eq!(line, " ●/●/○");
         assert!(!line.contains("后台"), "{line}");
         for width in 0..30 {
             let row = pool_line(&ui, width);
@@ -160,16 +160,16 @@ mod tests {
             let line = row.to_string();
             assert!(UnicodeWidthStr::width(line.as_str()) <= width as usize);
             assert!(!line.contains("后台"), "{line}");
-            if width >= 5 {
+            if width >= 6 {
                 assert!(
-                    line.starts_with("●/◉/○"),
+                    line.starts_with(" ●/●/○"),
                     "lost slots at width {width}: {line}"
                 );
             }
         }
         ui.task_pool.as_mut().unwrap().slots = [None, None, None];
         let line = pool_line(&ui, 80).to_string();
-        assert_eq!(line, "○/○/○");
+        assert_eq!(line, " ○/○/○");
         assert!(!line.contains("后台"), "{line}");
         let states = [
             None,
@@ -186,11 +186,24 @@ mod tests {
                     pool.slots = [first.clone(), second.clone(), third.clone()];
                     pool.queued = usize::MAX;
                     let line = pool_line(&ui, 80).to_string();
-                    assert_eq!(line.width(), 5, "{line}");
-                    assert_eq!(line.chars().count(), 5, "{line}");
+                    assert_eq!(line.width(), 6, "{line}");
+                    assert_eq!(line.chars().count(), 6, "{line}");
+                    assert!(line.chars().all(|c| matches!(c, ' ' | '/' | '○' | '●')));
                 }
             }
         }
+        let pool = ui.task_pool.as_mut().unwrap();
+        pool.slots = [Some(ExecutionState::Running), None, None];
+        let running = pool_line(&ui, 80);
+        ui.task_pool.as_mut().unwrap().slots[0] = Some(ExecutionState::ToolWait {
+            tool: "view".into(),
+            started_ms: 0,
+        });
+        assert_eq!(
+            pool_line(&ui, 80),
+            running,
+            "waiting must not change the circle"
+        );
     }
 
     #[test]
@@ -233,27 +246,17 @@ mod tests {
                     let x = rows[y].find(&symbol).unwrap();
                     let current = (x, y, symbol.width(), 1);
                     assert_eq!(*geometry.get_or_insert(current), current);
-                    let prefix = format!(
-                        "{}{symbol}  ",
-                        " ".repeat(
-                            UnicodeWidthStr::width(super::super::paint::PROMPT).saturating_sub(1)
-                        )
-                    );
-                    let summary = format!(
-                        "{}  {} {status}",
-                        ui.bubbles[1].from,
-                        super::super::transcript::SPIN[spin]
-                    );
-                    let expected = super::super::paint::fit(
-                        &summary,
-                        (ui.transcript_size.0 as usize).saturating_sub(prefix.width()),
-                    );
-                    assert_eq!(
-                        rows[y].trim_end(),
-                        format!("{prefix}{expected}"),
-                        "{output}"
-                    );
-                    assert!(!rows[y].contains("正在执行"), "{output}");
+                    assert_eq!(y + 1, ui.transcript_origin.1 as usize);
+                    let progress_y = rows
+                        .iter()
+                        .position(|row| row.contains(super::super::transcript::SPIN[spin]));
+                    if width >= 20 {
+                        assert!(progress_y.is_some_and(|row| row != y), "{output}");
+                    }
+                    if width >= 40 {
+                        assert!(output.contains(status), "{output}");
+                    }
+                    assert!(!output.contains("正在执行 正在"), "{output}");
                 }
             }
         }
@@ -421,7 +424,7 @@ mod tests {
                     .lines()
                     .position(|row| row.contains("●/●/○"))
                     .unwrap();
-                assert!(circle_y >= (ui.transcript_origin.1 + ui.transcript_size.1) as usize);
+                assert_eq!(circle_y + 1, ui.transcript_origin.1 as usize);
                 let buffer = term.backend().buffer();
                 let right = ui.transcript_origin.0 + ui.transcript_size.0;
                 let row = output.lines().nth(circle_y).unwrap();
@@ -432,7 +435,11 @@ mod tests {
                     UnicodeWidthStr::width(super::super::paint::PROMPT).saturating_sub(1)
                 );
                 if width >= 32 {
-                    assert!(row.contains("正在思考中"), "{row:?}");
+                    let progress_y = output
+                        .lines()
+                        .position(|row| row.contains("正在思考中"))
+                        .unwrap();
+                    assert!(progress_y > circle_y, "{output}");
                 }
                 assert!(row.trim_end().width() <= ui.transcript_size.0 as usize);
                 assert!(buffer[(right, circle_y as u16)].symbol().trim().is_empty());
@@ -466,7 +473,10 @@ pub(super) fn show_process(ui: &UiState, bubble: &Bubble, latest: Option<&Bubble
 
 pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
     let cols = width as usize;
-    Line::from(paint::clip_spans(pool_spans(ui), cols)).left_aligned()
+    let indent = unicode_width::UnicodeWidthStr::width(paint::PROMPT).saturating_sub(1);
+    let mut spans = vec![Span::raw(" ".repeat(indent))];
+    spans.extend(pool_spans(ui));
+    Line::from(paint::clip_spans(spans, cols)).left_aligned()
 }
 
 pub(super) fn pool_spans(ui: &UiState) -> Vec<Span<'static>> {
@@ -475,13 +485,14 @@ pub(super) fn pool_spans(ui: &UiState) -> Vec<Span<'static>> {
         if i > 0 {
             spans.push(Span::styled("/", Style::default().fg(ui.palette.dim)));
         }
-        let (symbol, color) = match &ui.task_pool {
-            None => ("◌", ui.palette.dim),
-            Some(pool) => match &pool.slots[i] {
-                None => ("○", ui.palette.dim),
-                Some(ExecutionState::Running) => ("●", ui.palette.accent),
-                Some(ExecutionState::ToolWait { .. }) => ("◉", ui.palette.gold),
-            },
+        let (symbol, color) = if ui
+            .task_pool
+            .as_ref()
+            .is_some_and(|pool| pool.slots[i].is_some())
+        {
+            ("●", ui.palette.accent)
+        } else {
+            ("○", ui.palette.dim)
         };
         spans.push(Span::styled(symbol, Style::default().fg(color)));
     }

@@ -212,6 +212,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spare_slots_skip_runner_workspace_and_resource_conflicts() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            inner.clients.insert("owner".into(), Outbox::new());
+            std::fs::create_dir_all(data.join("agents")).unwrap();
+            for (name, cwd) in [
+                ("a", "project"),
+                ("b", "project/subdir"),
+                ("c", "independent"),
+                ("d", "service"),
+            ] {
+                let cwd = data.join(cwd);
+                std::fs::create_dir_all(&cwd).unwrap();
+                std::fs::write(data.join(format!("agents/{name}.md")), "worker").unwrap();
+                inner.mounts.insert(
+                    name.into(),
+                    crate::agent::backends::Mount {
+                        owner: "owner".into(),
+                        cwd: cwd.to_str().unwrap().into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            let active = submit(&mut inner, "a", 0, &["api"]);
+            let same_runner = submit(&mut inner, "a", 200, &["api"]);
+            let same_workspace = submit(&mut inner, "b", 100, &[]);
+            let same_resource = submit(&mut inner, "d", 90, &["api"]);
+            assert_eq!(running(&inner), 1);
+            let independent = submit(&mut inner, "c", -1, &[]);
+            assert!(inner.jobs[&independent].life == Life::Inflight);
+            assert_eq!(running(&inner), 2);
+            for id in [&same_runner, &same_workspace, &same_resource] {
+                assert!(inner.jobs[id].life == Life::Queued);
+            }
+            inner.jobs.remove(&active);
+            inner.promote("a");
+            assert!(inner.jobs[&same_runner].life == Life::Inflight);
+            assert!(inner.jobs[&same_workspace].life == Life::Queued);
+            assert!(inner.jobs[&same_resource].life == Life::Queued);
+            assert_eq!(running(&inner), 2);
+            inner.jobs.remove(&same_runner);
+            inner.promote("a");
+            for id in [&independent, &same_workspace, &same_resource] {
+                assert!(inner.jobs[id].life == Life::Inflight);
+            }
+            assert_eq!(running(&inner), 3);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn pending_ack_recovery_does_not_enqueue_the_same_continuation_twice() {
         let hub = hub().await;
         let data;
