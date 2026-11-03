@@ -411,6 +411,13 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 {
                     let req = JobReq {
                         job_id,
+                        runner: if rumi {
+                            RUMI.into()
+                        } else if voice.is_empty() {
+                            ui.name.clone()
+                        } else {
+                            voice.clone()
+                        },
                         scope,
                         asker,
                         to,

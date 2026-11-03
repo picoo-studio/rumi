@@ -1060,6 +1060,22 @@ impl Inner {
                     | crate::agent::job_loop::Verdict::Handoff { .. }
                     | crate::agent::job_loop::Verdict::Blocked { .. }
             );
+        if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
+            || (phase == Phase::Done
+                && matches!(
+                    verdict,
+                    crate::agent::job_loop::Verdict::Pass
+                        | crate::agent::job_loop::Verdict::Accept
+                ))
+        {
+            if let Err(error) = crate::evidence::Store::new(&self.data)
+                .writeback(&job.id, &shown_runner(&job), &full)
+            {
+                let message = format!("任务 {} 证据回写失败：{error}", job.id);
+                crate::log_err(&self.data, &message);
+                self.send_person(&job.asker, &ServerMsg::Err { message });
+            }
+        }
         match verdict {
             crate::agent::job_loop::Verdict::Pass => {
                 let shown = terminal_line(&job, &full, "已完成");

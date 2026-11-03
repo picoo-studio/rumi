@@ -154,6 +154,55 @@ async fn result(conn: &mut Conn, id: &str, text: &str) {
 }
 
 #[tokio::test]
+async fn evidence_terminal_writeback_only_for_done_and_blocked() {
+    for (decision, expected) in [("done", true), ("blocked", true), ("continue", false)] {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        let mut alice = Conn::join(hub.addr, "alice").await;
+        until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        alice.send(&ClientMsg::Task {
+            text: "实现证据复用".into(),
+            runner: "worker".into(),
+            to: None,
+        }).await;
+        let ServerMsg::Job { job_id, .. } =
+            until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+        else { unreachable!() };
+        let report = serde_json::json!({
+            "source": "baseline", "object": data, "version": "head+lock",
+            "summary": "cargo test: failures = [known_failure]",
+        });
+        let verdict = serde_json::json!({
+            "decision": decision,
+            "reason": if decision == "blocked" { "需要选择产品方向" } else { "" },
+            "task": if decision == "continue" { "实现下一验收点" } else { "" },
+            "checkpoint": {"acceptance":"下一切片通过","pending":["实现下一切片"]},
+        });
+        result(&mut worker, &job_id, &format!(
+            "当前切片已核验\n{}{}\nRUMI_LOOP {verdict}",
+            crate::evidence::MARK, report,
+        )).await;
+        let terminal = until(&mut alice, |msg| matches!(msg, ServerMsg::Prog {
+            job_id: id, phase: Phase::Done, ..
+        } if id == &job_id)).await;
+        let ServerMsg::Prog { text, .. } = terminal else { unreachable!() };
+        assert!(!text.contains(crate::evidence::MARK));
+        let entries = crate::evidence::Store::new(&data).read().unwrap();
+        assert_eq!(!entries.is_empty(), expected, "{decision}");
+        if expected {
+            assert_eq!(entries[0].runner.as_deref(), Some("worker"));
+            assert!(data.join("evidence/jobs").join(format!("{job_id}.md")).is_file());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn silent_login_reports_only_live_queued_and_inflight_jobs() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())

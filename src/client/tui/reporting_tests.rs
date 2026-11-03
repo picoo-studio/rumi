@@ -410,6 +410,7 @@ process.stdin.on("end", () => process.exit(0));
         {
             break JobReq {
                 job_id,
+                runner: "mac".into(),
                 scope,
                 asker,
                 to,

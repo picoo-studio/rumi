@@ -57,6 +57,7 @@ pub(super) struct Inflight {
 #[derive(Clone)]
 pub(super) struct JobReq {
     pub(super) job_id: String,
+    pub(super) runner: String,
     pub(super) scope: Scope,
     pub(super) asker: String,
     pub(super) to: Option<String>,
