@@ -1,6 +1,7 @@
 # 证据缓存：索引骨架与增量闭环
 
-状态：hub 强制注入、取证门面、增量游标、事件失效与收尾写回已接线。
+状态：hub 强制注入、取证门面、增量参数与游标收尾、通用事件入口、
+离线重复取证审计、脚本落点校验已接线。
 只复用版本可验证的摘要，不代替当前任务验收；不自动抓预览，不改 MCP 工具。
 
 ## 存储与键
@@ -12,6 +13,7 @@
 - `index.jsonl`：一行一条 JSON；同 key 覆盖，不追加重复行。
 - `jobs/<jobid>.md`：本次可复用结论的完整终稿（含机器上报，便于追溯）。
 - `tools/`：复用脚本唯一落点；首次写入/记录访问时创建目录，不在临时目录复制脚本。
+- `tools/manifest.json`：可选脚本引用清单（见下文），用于检查尚不存在的引用；不执行。
 - `access.json`：累计 `hit/miss/direct_writeback`；同索引锁保护、原子替换。
 - `access.jsonl`：访问审计，含时间、operation、key 与累计计数，不记录正文。
 
@@ -143,6 +145,43 @@ rumi evidence --data "$RUMI_DATA" audit --job "$JOB_ID"
 不同参数/别名/不同 job 的读取不会合并。门面 access.jsonl 尚无 job 级关联，
 因此不能证明是否先 get 过；即使先经门面，也可能因合理复查而重复，本清单仅供人工判断。
 
+### 脚本落点与引用校验
+
+```sh
+rumi evidence tools
+rumi evidence --data "$RUMI_DATA" tools
+```
+
+使用现有数据目录解析（`--data` / `RUMI_DATA` / 默认数据目录），输出 JSON
+`directory` 为本次实际 tools 目录；`scripts` 每项为 `path/warnings`，
+另有顶层 `warnings`。只列出和校验，不创建目录、不执行脚本、不移动文件。
+tools 下文件递归列出；evidence 内 tools 外的常见脚本扩展名或 Unix 可执行文件标为
+“散落”，不扫描 `jobs/` 正文、不跟随目录符号链接。普通文件检查 UTF-8 内容中的
+字面 `/tmp` / `/tmp/…`（包含 `/private/tmp`），不会重写引用或尝试理解脚本语言。
+符号链接检查实际目标：不存在、临时目录、tools 外、非普通文件均警告；
+不读取 evidence 外的目标内容。不可读、坏清单等错误非零退出，不静默忽略。
+
+可选 `tools/manifest.json` 使用相对 tools/ 的路径，重复项去重；所有已存在 tools 文件
+仍自动列出，不要求登记。清单自身必须为普通文件。示例为虚构脚本名：
+
+```json
+{"scripts":["collect.sh","inspect.py"]}
+```
+
+引用不存在也显示警告；绝对路径或 `..` 逃出 tools/ 会在实际目标校验中警告，
+绝对临时路径会直接警告。此清单是显式引用契约，不是自动解析任意文档/脚本中的命令：
+外部 agents 或脚本引用应登记到清单，或由操作者先核对。动态变量拼接的临时路径、
+未知脚本扩展名、脚本依赖关系和非 UTF-8 内容无法保证覆盖，均不宣称已迁移完成。
+没有真实脚本可替换时不生成假采集器；调用者应从 `directory` 解析脚本路径，不写固定机器路径。
+
+迁移时先校验旧脚本、选定 `EVIDENCE_SCRIPT`、确认所有引用方，再显式移动到命令返回的目录。
+下面是可选本机迁移命令（依赖 jq；不会自动执行，`mv -n` 不覆盖同名脚本）；
+迁移后手动更新清单与调用引用，重新运行 tools 核对：
+
+```sh
+tools_dir=$(rumi evidence tools | jq -er .directory) && mkdir -p "$tools_dir" && mv -n "${EVIDENCE_SCRIPT:?请先选择待迁移脚本}" "$tools_dir/"
+```
+
 框架级闭环说明统一加入门面、游标、正文落点、脱敏与上报协议，
 因此无需改本机 agents，也未修改或提交任何本机 agents 职责文件。
 现有运行进程不会热加载新二进制；本次不重启 hub/TUI。
@@ -197,6 +236,25 @@ hub 集成测试另覆盖最终 done/blocked 回写及 continue 不回写。
 事件批量失效、CLI put/get/list/expire 与审计计数，以及真实 hub 派发 → prompt
 组装 → done 写回 → Resume 注入上一轮结论。旧的“旧版本不注入”断言已随设计
 调整为“保留旧摘要但明确需重取”，不是缓存命中。
+
+第三刀验收（基于第二刀终点 `0989d03`，同一独立 worktree）：
+
+- 起点先实跑 `cargo test --workspace --no-fail-fast -- --test-threads=1`：
+  rumi lib 554 passed，core 15 passed，合计 **569 passed / 4 failed / 4 ignored**。
+- 终点相同命令：rumi lib 565 passed，core 15 passed，合计
+  **580 passed / 4 failed / 4 ignored**；失败集合逐项比较完全相同，见下列四项。
+- `cargo check` 通过；`cargo test --lib evidence_ -- --test-threads=1`：26 passed。
+  新增 11 项：cursor 2、事件入口 2（含批量过期与隔离）、审计 3（含虚构日志夹具与 CLI）、
+  tools 4（含缺失/临时引用、清单边界、符号链接与 CLI）；各项均含边界测试。
+- binary/doc-tests 无测试；没有修改四项固定失败涉及的无关实现。
+  没有重启 hub/TUI，没有修改 Cron、Tailscale、本机 agents 或 mobile。
+
+```text
+agent::job_loop::tests::marker_continue_handoff_and_cap
+agent::job_loop::tests::technical_blockers_reroute_even_without_a_loop_and_stop_as_error
+client::tui::workflow_ui::tests::memory_draft_and_local_scroll_preserve_hub_lifecycle_and_current_draft
+hub::tests::loop_continues_hands_off_and_stops_at_the_cap
+```
 
 第二刀验收（同一独立 worktree，串行测试）：
 
@@ -253,13 +311,13 @@ hub::tests::loop_continues_hands_off_and_stops_at_the_cap
 
 需要加入每个实际参与取证的 `~/.rumi/agents/*.md` 的句子：
 
-> 先用 rumi evidence get 核对当前版本，hit 复用摘要，需重取才采集；有 cursor 仅拉增量，取证后 put 更新。工具脚本统一放数据目录 evidence/tools/ 并直接引用，不复制到临时目录。done/blocked 前按 RUMI_EVIDENCE 单行 JSON 报告基线失败集合与关键结论；预览发布后执行 rumi evidence expire --event publish。
+> 先用 rumi evidence get 核对当前版本，hit 复用摘要，需重取才采集；有 cursor 使用 incremental_args 仅拉增量，收尾报告新 cursor。工具脚本统一放数据目录 evidence/tools/，用 rumi evidence tools 解析目录并校验，外部引用登记 tools/manifest.json，不复制到临时目录。done/blocked 前按 RUMI_EVIDENCE 单行 JSON 报告基线失败集合与关键结论；发布回调按声明的事件执行 rumi evidence emit --event "$EVENT"；需要排查重复取证时用 rumi evidence audit。
 
 仅在本人明确选择目标文件后，可选地执行下面一条本机同步命令（不会批量改其他 agents，
 已包含同一句则不重复追加）。`AGENT_FILE` 必须先设为本人要修改的职责文件：
 
 ```sh
-rule='先用 rumi evidence get 核对当前版本，hit 复用摘要，需重取才采集；有 cursor 仅拉增量，取证后 put 更新。工具脚本统一放数据目录 evidence/tools/ 并直接引用，不复制到临时目录。done/blocked 前按 RUMI_EVIDENCE 单行 JSON 报告基线失败集合与关键结论；预览发布后执行 rumi evidence expire --event publish。'; test -f "${AGENT_FILE:?请先选择本人的 agents 文件}" && { grep -Fqx "$rule" "$AGENT_FILE" || printf '\n%s\n' "$rule" >> "$AGENT_FILE"; }
+rule='先用 rumi evidence get 核对当前版本，hit 复用摘要，需重取才采集；有 cursor 使用 incremental_args 仅拉增量，收尾报告新 cursor。工具脚本统一放数据目录 evidence/tools/，用 rumi evidence tools 解析目录并校验，外部引用登记 tools/manifest.json，不复制到临时目录。done/blocked 前按 RUMI_EVIDENCE 单行 JSON 报告基线失败集合与关键结论；发布回调按声明的事件执行 rumi evidence emit --event "$EVENT"；需要排查重复取证时用 rumi evidence audit。'; test -f "${AGENT_FILE:?请先选择本人的 agents 文件}" && { grep -Fqx "$rule" "$AGENT_FILE" || printf '\n%s\n' "$rule" >> "$AGENT_FILE"; }
 ```
 
 ## 后续（未做）
@@ -268,8 +326,8 @@ rule='先用 rumi evidence get 核对当前版本，hit 复用摘要，需重取
   未实际读取远端会话；agent 仍须执行增量调用并报告返回的 last_seq。
 - 真实发布系统的回调配置；已提供 emit 通用本地入口，未修改外部发布流程，
   不将任意工具调用或文字中的“发布”猜为事件。
-- 既有外部采集脚本的逐项迁移与真实采集链接入；本刀已创建/引用 evidence/tools/，
-  未扫描或修改本机外部脚本、agents。
+- 既有外部采集脚本的实际逐项迁移与真实采集链接入；已有 tools 清单校验及可选迁移命令，
+  未替操作者移动本机外部脚本或修改 agents。
 - 门面访问与工具读取的精确 job 级因果关联、任意 shell 解析与强制门面执行；
   已有离线疑似重复读取审计，不声称证明绕过或完全覆盖。
 - 自动提取 cargo 失败集合、环境/命令维度键、跨机器同步和索引清理。

@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 mod audit;
 pub use audit::{audit_jobs, Audit, RepeatedRead};
+mod tools;
+pub use tools::{Tool, ToolsReport};
 
 pub(crate) const MARK: &str = "RUMI_EVIDENCE ";
 const LIMIT: usize = 20;
@@ -165,6 +167,10 @@ impl Store {
         Self {
             root: data.join("evidence"),
         }
+    }
+
+    pub fn tools(&self) -> io::Result<ToolsReport> {
+        tools::list(&self.root)
     }
 
     pub fn read(&self) -> io::Result<Vec<Entry>> {

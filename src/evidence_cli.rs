@@ -14,6 +14,7 @@ rumi evidence [--data DIR] expire --key KEY
 rumi evidence [--data DIR] expire --event EVENT
 rumi evidence [--data DIR] emit --event EVENT
 rumi evidence [--data DIR] audit [--job JOB_ID]
+rumi evidence [--data DIR] tools
 put 接受完整索引条目；get 输出 hit 或需重取。list 包含过期条目。";
 
 pub(crate) fn entry(args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -54,7 +55,7 @@ fn execute(
     }
     let action = action.ok_or("缺少 evidence 操作")?;
     let allowed: &[&str] = match action {
-        "list" => &[],
+        "list" | "tools" => &[],
         "get" => &["--key", "--version"],
         "put" => &["--json"],
         "expire" => &["--key", "--event"],
@@ -77,6 +78,7 @@ fn execute(
     let store = Store::new(Path::new(&data));
     match action {
         "list" => Ok(serde_json::to_string(&store.read()?)?),
+        "tools" => Ok(serde_json::to_string(&store.tools()?)?),
         "audit" => Ok(serde_json::to_string(&crate::evidence::audit_jobs(
             &data,
             flags.get("--job").copied(),
@@ -241,5 +243,30 @@ mod tests {
         assert_eq!(report["suspected_bypass"][0]["count"], 2);
         assert!(run(&["audit", "--event", "unused"]).is_err());
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn evidence_cli_tools_resolves_data_without_creating_directories() {
+        let data = std::env::temp_dir().join(format!("rumi-cli-tools-{}", crate::protocol::nid()));
+        let output = execute(
+            &["tools".into(), "--data".into(), "selected".into()],
+            |explicit| {
+                assert_eq!(explicit, Some("selected"));
+                data.clone()
+            },
+        )
+        .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(
+            report["directory"],
+            data.join("evidence/tools").to_string_lossy().as_ref()
+        );
+        assert!(!report["warnings"].as_array().unwrap().is_empty());
+        assert!(!data.exists());
+        assert!(execute(
+            &["tools".into(), "--job".into(), "fictional".into()],
+            |_| data.clone()
+        )
+        .is_err());
     }
 }
