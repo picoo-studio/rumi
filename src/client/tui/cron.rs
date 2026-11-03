@@ -217,12 +217,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     }
     st.offset = st.offset.min(rows.len().saturating_sub(height));
     let mut lines = Vec::new();
-    for (i, row) in rows
-        .iter()
-        .skip(st.offset)
-        .take(height)
-        .enumerate()
-    {
+    for (i, row) in rows.iter().skip(st.offset).take(height).enumerate() {
         let row = if i == 0 {
             rows[..=st.offset]
                 .iter()
@@ -486,7 +481,11 @@ pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {
     if !st.list.contains((x, y).into()) {
         return false;
     }
-    if let Some((_, id)) = st.hits.iter().find(|(rect, _)| rect.contains((x, y).into())) {
+    if let Some((_, id)) = st
+        .hits
+        .iter()
+        .find(|(rect, _)| rect.contains((x, y).into()))
+    {
         st.selected = Some(id.clone());
     }
     true
@@ -668,7 +667,10 @@ mod tests {
                             );
                             assert_eq!(name.modifier.contains(Modifier::BOLD), id == selected);
                             assert_eq!(name.bg, ratatui::style::Color::Reset);
-                            assert_eq!(buf[(rect.x, rect.y)].symbol(), if id == selected { "›" } else { " " });
+                            assert_eq!(
+                                buf[(rect.x, rect.y)].symbol(),
+                                if id == selected { "›" } else { " " }
+                            );
                         }
                         let active = if selected == "a" { enabled } else { !enabled };
                         let status = buf
@@ -697,15 +699,13 @@ mod tests {
         for (width, height) in [(48, 12), (80, 20), (160, 30)] {
             let mut ui = super::super::tests::sample();
             let mut cron = item("same", 0, true);
-            cron.name = "same-title".into();
-            ui.tasks.sync(vec![Task {
-                id: "same".into(),
-                title: cron.name.clone(),
-                status: "queued".into(),
-                scope: Scope::Room,
-                runner: "worker".into(),
-                ..Default::default()
-            }]);
+            cron.name = "item".into();
+            let mut task = bookings(&[item("same", 60_000, true)], 0).remove(0);
+            task.id = "same".into();
+            task.title = cron.name.clone();
+            task.status = "queued".into();
+            task.cron.clear();
+            ui.tasks.sync(vec![task]);
             ui.tasks.sync_crons(vec![cron]);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             set_page(&mut ui, Page::Tasks);
@@ -714,8 +714,8 @@ mod tests {
                     super::super::tasks::layout(frame, &mut ui, frame.area());
                 })
                 .unwrap();
-            let title = super::super::tests::cell_at(&terminal, "same-title").unwrap();
-            let heading = super::super::tests::cell_at(&terminal, "待开始").unwrap();
+            let title = super::super::tests::cell_at(&terminal, "item").unwrap();
+            let heading = super::super::tests::cell_at(&terminal, "待").unwrap();
             let task_style = terminal.backend().buffer()[title].style();
             open(&mut ui, None);
             terminal
@@ -723,8 +723,22 @@ mod tests {
                     super::super::tasks::layout(frame, &mut ui, frame.area());
                 })
                 .unwrap();
-            assert_eq!(super::super::tests::cell_at(&terminal, "same-title"), Some(title));
-            assert_eq!(super::super::tests::cell_at(&terminal, "待开始"), Some(heading));
+            let rect = ui
+                .tasks
+                .cron
+                .hits
+                .iter()
+                .find(|(_, id)| id == "same")
+                .unwrap()
+                .0;
+            assert_eq!((rect.x + 6, rect.y), title);
+            for (i, ch) in "item".chars().enumerate() {
+                assert_eq!(
+                    terminal.backend().buffer()[(title.0 + i as u16, title.1)].symbol(),
+                    ch.to_string()
+                );
+            }
+            assert_eq!(super::super::tests::cell_at(&terminal, "待"), Some(heading));
             assert_eq!(terminal.backend().buffer()[title].style(), task_style);
             let list = ui.tasks.cron.list;
             for y in [list.y - 1, list.bottom()] {
@@ -762,14 +776,17 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
         for selected in ["00", "12", "01", "29", "00"] {
             open(&mut ui, Some(selected));
-            terminal.draw(|frame| draw(frame, &mut ui, frame.area())).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &mut ui, frame.area()))
+                .unwrap();
             let list = ui.tasks.cron.list;
             let hits = ui.tasks.cron.hits.clone();
             assert!(hits.iter().any(|(_, id)| id == selected));
-            let header: String = (list.x..list.right() - 2)
-                .map(|x| terminal.backend().buffer()[(x, list.y)].symbol())
-                .collect();
-            assert!(super::super::task_view::GROUPS.iter().any(|name| header.contains(name)));
+            let text = super::super::tests::frame_text(&terminal);
+            let header = text.lines().nth(list.y as usize).unwrap();
+            assert!(super::super::task_view::GROUPS
+                .iter()
+                .any(|name| header.contains(name)));
             let before = ui.tasks.cron.selected.clone();
             assert!(click(&mut ui, list.x, list.y));
             assert_eq!(ui.tasks.cron.selected, before);
@@ -782,17 +799,26 @@ mod tests {
                 assert_eq!(ui.tasks.cron.selected.as_ref(), Some(&id));
             }
             for y in list.y..list.bottom() {
-                assert_eq!(terminal.backend().buffer()[(list.right() - 2, y)].symbol(), " ");
+                assert_eq!(
+                    terminal.backend().buffer()[(list.right() - 2, y)].symbol(),
+                    " "
+                );
             }
-            assert!(ui.tasks.cron.offset <= 36);
+            let statuses: Vec<_> = ui.tasks.cron.items.iter().map(list_status).collect();
+            let (rows, _) = super::super::task_view::list_rows(&statuses);
+            assert!(ui.tasks.cron.offset <= rows.len().saturating_sub(list.height as usize));
         }
         // Resizing and clearing must not leave clickable rows from the previous frame.
         terminal.backend_mut().resize(3, 3);
         terminal.autoresize().unwrap();
-        terminal.draw(|frame| draw(frame, &mut ui, frame.area())).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut ui, frame.area()))
+            .unwrap();
         assert!(ui.tasks.cron.hits.is_empty());
         ui.tasks.sync_crons(Vec::new());
-        terminal.draw(|frame| draw(frame, &mut ui, frame.area())).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut ui, frame.area()))
+            .unwrap();
         assert!(ui.tasks.cron.hits.is_empty());
         assert_eq!(ui.tasks.cron.offset, 0);
     }
@@ -1253,8 +1279,15 @@ mod tests {
         for removed in ["只读", "r 立即运行", "dd 删除", "n 新建", "放行(a)"] {
             assert!(!text.contains(removed));
         }
-        let list = ui.tasks.cron.list;
-        assert!(click(&mut ui, list.x, list.y + 1));
+        let rect = ui
+            .tasks
+            .cron
+            .hits
+            .iter()
+            .find(|(_, id)| id == "b")
+            .unwrap()
+            .0;
+        assert!(click(&mut ui, rect.x, rect.y));
         assert_eq!(ui.tasks.cron.selected.as_deref(), Some("b"));
         ui.toast.clear();
         terminal

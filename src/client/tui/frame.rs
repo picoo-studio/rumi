@@ -23,6 +23,20 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         frame.render_widget(Paragraph::new(foot), chunks[1]);
         return;
     };
+    let pool_area = Rect {
+        height: work.height.min(1),
+        width: work.width.saturating_sub(1),
+        ..work
+    };
+    frame.render_widget(
+        Paragraph::new(super::activity::pool_line(ui, pool_area.width)),
+        pool_area,
+    );
+    let work = Rect {
+        y: work.y + pool_area.height,
+        height: work.height.saturating_sub(pool_area.height),
+        ..work
+    };
     let scrollbar_area = work;
     let work = Rect {
         width: work.width.saturating_sub(1),
@@ -52,10 +66,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         hidden.reverse();
         hidden_count = hidden.len();
         pinned = active_lines(ui, &hidden, work.width);
-        pinned.truncate(work.height.saturating_sub(1) as usize);
-        if work.height > 0 {
-            pinned.push(super::activity::pool_line(ui, work.width));
-        }
+        pinned.truncate(work.height as usize);
         let next_height = work.height as usize - pinned.len();
         if next_height == height {
             ui.scroll = scroll;
