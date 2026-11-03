@@ -13,6 +13,7 @@ rumi evidence [--data DIR] put --json ENTRY_JSON
 rumi evidence [--data DIR] expire --key KEY
 rumi evidence [--data DIR] expire --event EVENT
 rumi evidence [--data DIR] emit --event EVENT
+rumi evidence [--data DIR] audit [--job JOB_ID]
 put 接受完整索引条目；get 输出 hit 或需重取。list 包含过期条目。";
 
 pub(crate) fn entry(args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -36,7 +37,7 @@ fn execute(
         if arg.starts_with("--") {
             if !matches!(
                 arg.as_str(),
-                "--data" | "--key" | "--version" | "--json" | "--event"
+                "--data" | "--key" | "--version" | "--json" | "--event" | "--job"
             ) {
                 return Err(format!("未知参数 {arg}").into());
             }
@@ -58,6 +59,7 @@ fn execute(
         "put" => &["--json"],
         "expire" => &["--key", "--event"],
         "emit" => &["--event"],
+        "audit" => &["--job"],
         _ => return Err(format!("未知 evidence 操作 {action}").into()),
     };
     for flag in flags.keys() {
@@ -75,6 +77,10 @@ fn execute(
     let store = Store::new(Path::new(&data));
     match action {
         "list" => Ok(serde_json::to_string(&store.read()?)?),
+        "audit" => Ok(serde_json::to_string(&crate::evidence::audit_jobs(
+            &data,
+            flags.get("--job").copied(),
+        )?)?),
         "get" => Ok(serde_json::to_string(
             &store.get(required("--key")?, required("--version")?)?,
         )?),
@@ -208,5 +214,32 @@ mod tests {
             .is_err());
         }
         assert!(!data.exists());
+    }
+
+    #[test]
+    fn evidence_cli_audit_uses_selected_data_and_exact_job() {
+        let data = std::env::temp_dir().join(format!("rumi-cli-audit-{}", crate::protocol::nid()));
+        std::fs::create_dir_all(data.join("log/t")).unwrap();
+        std::fs::write(
+            data.join("log/t/fictional-job"),
+            include_str!("evidence/fixtures/repeated.log"),
+        )
+        .unwrap();
+        let run = |args: &[&str]| {
+            execute(
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                |explicit| {
+                    assert_eq!(explicit, Some("selected"));
+                    data.clone()
+                },
+            )
+        };
+        let report: serde_json::Value = serde_json::from_str(
+            &run(&["audit", "--data", "selected", "--job", "fictional-job"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["suspected_bypass"][0]["count"], 2);
+        assert!(run(&["audit", "--event", "unused"]).is_err());
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

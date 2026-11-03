@@ -8,6 +8,9 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+mod audit;
+pub use audit::{audit_jobs, Audit, RepeatedRead};
+
 pub(crate) const MARK: &str = "RUMI_EVIDENCE ";
 const LIMIT: usize = 20;
 const CHAR_LIMIT: usize = 12_000;

@@ -116,7 +116,32 @@ get 与自动注入分别记录 `operation=get/inject` 和累计 hit/miss；
 收尾结构化报告不经过 get，因此另记 `operation=writeback_direct` 与
 direct_writeback 计数，可从日志看出直接上报路径，先统计、不阻断。
 这些计数是门面/注入访问次数，不是 MCP 调用次数。门面外的任意文件/工具读取不受本刀
-拦截，不能靠本日志证明某次外部读取没有绕过；工具调用级关联留待后续接线。
+拦截，不能靠本日志证明某次外部读取没有绕过。
+
+### 离线重复取证审计
+
+```sh
+rumi evidence audit
+rumi evidence --data "$RUMI_DATA" audit --job "$JOB_ID"
+```
+
+只读扫描数据目录 `log/t/`（当前时间戳文件名及旧 job 文件名），不扫 mobile、
+提示正文、工具结果或远端记录。按完整 job ID 分组，仅解析 `--- events` 段；
+也支持无分节的独立 JSONL 工具记录。识别 Copilot `tool.execution_start` /
+`external_tool.requested` 及 `tool_use`，相同 job/session/call ID 的重放只算一次。
+读取工具为 view/rg/grep/glob/web_fetch 及 get_/read_/list_/query_/search_ 前缀
+（支持 MCP 命名空间）；编辑、写入等不统计。参数去掉 description/toolTitle/tool_title，
+递归排序 JSON 对象键，保留其余所有参数（包含范围、since），按“同 job + 同工具 +
+同参数”出现至少两次列入 `suspected_bypass`。
+
+输出 JSON：`files_scanned`、`calls_scanned`、`suspected_bypass`、`warnings`；
+每条疑似项包含 `job/tool/arguments/count/locations`（相对日志路径及行号）。
+重复门槛来自重复定义，没有固定扫描条数/大小上限；逐行读日志，只报告不拦截、不写索引。
+坏事件、缺参数、外置大事件、无匹配日志显式给 warnings；文件读取失败则命令失败。
+输出包含原关键参数，分享前仍需脱敏。没有疑似项不表示不存在绕过：
+不解析 shell 命令语义、不解析外置 spill、不猜未知工具是否只读，不归一化路径别名。
+不同参数/别名/不同 job 的读取不会合并。门面 access.jsonl 尚无 job 级关联，
+因此不能证明是否先 get 过；即使先经门面，也可能因合理复查而重复，本清单仅供人工判断。
 
 框架级闭环说明统一加入门面、游标、正文落点、脱敏与上报协议，
 因此无需改本机 agents，也未修改或提交任何本机 agents 职责文件。
@@ -245,5 +270,6 @@ rule='先用 rumi evidence get 核对当前版本，hit 复用摘要，需重取
   不将任意工具调用或文字中的“发布”猜为事件。
 - 既有外部采集脚本的逐项迁移与真实采集链接入；本刀已创建/引用 evidence/tools/，
   未扫描或修改本机外部脚本、agents。
-- 工具调用级绕过关联与强制门面执行；本刀只记录门面命中及直接上报计数。
+- 门面访问与工具读取的精确 job 级因果关联、任意 shell 解析与强制门面执行；
+  已有离线疑似重复读取审计，不声称证明绕过或完全覆盖。
 - 自动提取 cargo 失败集合、环境/命令维度键、跨机器同步和索引清理。

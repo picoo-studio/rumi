@@ -1,0 +1,13 @@
+fictional archive header
+
+--- prompt
+{"type":"tool.execution_start","data":{"toolName":"view","arguments":{"path":"/fictional/spec","view_range":[1,8]}}}
+--- events
+{"type":"tool.execution_start","data":{"toolCallId":"fictional-first","toolName":"view","arguments":{"path":"/fictional/spec","view_range":[1,8],"description":"first read"}}}
+{"type":"external_tool.requested","data":{"toolCallId":"fictional-first","toolName":"view","arguments":{"path":"/fictional/spec","view_range":[1,8]}}}
+{"type":"tool.execution_complete","data":{"toolCallId":"fictional-first","result":"not inspected"}}
+{"type":"tool.execution_start","data":{"toolCallId":"fictional-second","toolName":"view","arguments":{"view_range":[1,8],"description":"read again","path":"/fictional/spec"}}}
+{"type":"tool.execution_start","data":{"toolCallId":"fictional-write","toolName":"edit","arguments":{"path":"/fictional/spec"}}}
+{"type":"tool.execution_start","data":{"toolCallId":"fictional-other","toolName":"view","arguments":{"path":"/fictional/different"}}}
+--- result
+{"type":"tool.execution_start","data":{"toolName":"view","arguments":{"path":"/fictional/spec","view_range":[1,8]}}}
