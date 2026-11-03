@@ -832,8 +832,8 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
         assert!(prior.is_empty());
         let event: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(event["source_id"], worker);
-        assert_eq!(event["goal"], "deliver and verify");
-        assert_eq!(task_state(&transcript)["goal"], "deliver and verify");
+        assert!(event["goal"].as_str().unwrap().starts_with("deliver and verify"));
+        assert_eq!(task_state(&transcript)["goal"], event["goal"]);
         reviews.push(review_id.clone());
         if round == 0 {
             result(
@@ -2028,7 +2028,7 @@ async fn room_job_hits_sender_only() {
     let mut b = Conn::join(hub.addr, "bob").await;
     let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
     a.send(&ClientMsg::Say {
-        runner: None,
+        runner: Some("alice".into()),
         text: "hi".into(),
         ask: true,
         id: String::new(),
@@ -2304,7 +2304,7 @@ async fn startup_failure_does_not_retry_or_promote_a_question_to_a_task() {
             assert!(review);
             let event: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(event["status"], "error");
-            assert_eq!(event["goal"], "完成并验收，不得发布");
+            assert!(event["goal"].as_str().unwrap().starts_with("完成并验收，不得发布"));
             assert_eq!(event["result"], error);
             owner
                 .send(&ClientMsg::Prog {
@@ -3421,7 +3421,7 @@ async fn progress_relays_to_room() {
     let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
     let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
     a.send(&ClientMsg::Say {
-        runner: None,
+        runner: Some("alice".into()),
         text: "hi".into(),
         ask: true,
         id: String::new(),
@@ -3484,7 +3484,7 @@ async fn streaming_is_not_relayed_done_keeps_answer() {
     let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
     let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
     a.send(&ClientMsg::Say {
-        runner: None,
+        runner: Some("alice".into()),
         text: "hi".into(),
         ask: true,
         id: String::new(),
@@ -3553,7 +3553,7 @@ async fn progress_updates_live_task_and_only_result_reaches_history() {
     let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
     let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
     a.send(&ClientMsg::Say {
-        runner: None,
+        runner: Some("alice".into()),
         text: "hi".into(),
         ask: true,
         id: String::new(),
@@ -3743,7 +3743,7 @@ async fn done_promotes_queued_job() {
     let mut a = Conn::join(hub.addr, "alice").await;
     let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
     a.send(&ClientMsg::Say {
-        runner: None,
+        runner: Some("alice".into()),
         text: "one".into(),
         ask: true,
         id: String::new(),
@@ -3754,7 +3754,7 @@ async fn done_promotes_queued_job() {
         unreachable!()
     };
     a.send(&ClientMsg::Say {
-        runner: None,
+        runner: Some("alice".into()),
         text: "two".into(),
         ask: true,
         id: String::new(),
@@ -3783,7 +3783,7 @@ async fn second_ask_waits_for_stop() {
     let mut a = Conn::join(hub.addr, "alice").await;
     let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
     a.send(&ClientMsg::Say {
-        runner: None,
+        runner: Some("alice".into()),
         text: "one".into(),
         ask: true,
         id: String::new(),
@@ -3794,7 +3794,7 @@ async fn second_ask_waits_for_stop() {
         unreachable!()
     };
     a.send(&ClientMsg::Say {
-        runner: None,
+        runner: Some("alice".into()),
         text: "two".into(),
         ask: true,
         id: String::new(),
@@ -3968,7 +3968,7 @@ async fn disconnect_drops_job_retry_needs_new_say() {
     let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
     let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
     a.send(&ClientMsg::Say {
-        runner: None,
+        runner: Some("alice".into()),
         text: "hi".into(),
         ask: true,
         id: String::new(),
@@ -4023,7 +4023,7 @@ async fn disconnect_drops_job_retry_needs_new_say() {
     .await;
     assert!(no_done(&mut b).await, "old job id must not complete");
     a.send(&ClientMsg::Say {
-        runner: None,
+        runner: Some("alice".into()),
         text: "hi".into(),
         ask: true,
         id: String::new(),
@@ -4191,7 +4191,7 @@ async fn compact_keeps_history_new_messages_and_private_context_across_restart()
     a.send(&ClientMsg::Say {
         text: "修复登录；验收登录测试".into(),
         ask: true,
-        runner: None,
+        runner: Some("alice".into()),
         id: String::new(),
     })
     .await;
@@ -4341,7 +4341,7 @@ async fn compact_keeps_history_new_messages_and_private_context_across_restart()
     b.send(&ClientMsg::Say {
         text: "继续".into(),
         ask: true,
-        runner: None,
+        runner: Some("bob".into()),
         id: String::new(),
     })
     .await;
@@ -4448,7 +4448,7 @@ async fn compact_can_remove_all_small_talk_without_restoring_it_on_the_next_turn
     a.send(&ClientMsg::Say {
         text: "新任务".into(),
         ask: true,
-        runner: None,
+        runner: Some("alice".into()),
         id: String::new(),
     })
     .await;
@@ -4532,7 +4532,7 @@ async fn compact_rejects_failed_foreign_stale_and_unsaved_results() {
     a.send(&ClientMsg::Say {
         text: "重新开始".into(),
         ask: true,
-        runner: None,
+        runner: Some("alice".into()),
         id: String::new(),
     })
     .await;
@@ -4582,7 +4582,7 @@ async fn clear_opens_a_fresh_column() {
     )
     .await;
     a.send(&ClientMsg::Say {
-        runner: None,
+        runner: Some("alice".into()),
         text: "在跑".into(),
         ask: true,
         id: String::new(),
@@ -4611,7 +4611,7 @@ async fn clear_opens_a_fresh_column() {
     })
     .await;
     a.send(&ClientMsg::Say {
-        runner: None,
+        runner: Some("alice".into()),
         text: "新的".into(),
         ask: true,
         id: String::new(),
@@ -5549,7 +5549,7 @@ async fn prog_flood_does_not_drop_peer() {
     let _ = until(&mut bob, |m| matches!(m, ServerMsg::Ok { .. })).await;
     alice
         .send(&ClientMsg::Say {
-            runner: None,
+            runner: Some("alice".into()),
             text: "hi".into(),
             ask: true,
             id: String::new(),

@@ -233,11 +233,17 @@ impl Inner {
                 if self.replay_line(name, &id) {
                     return name.to_string();
                 }
-                let expected_runner = runner.clone().unwrap_or_else(|| who.clone());
-                let expected_runner = if crate::protocol::is_rumi(&expected_runner) {
-                    RUMI.to_string()
+                let raw = runner.filter(|r| !r.trim().is_empty());
+                let runner = if ask {
+                    match self.resolve_runner(raw.as_deref()) {
+                        Ok(runner) => runner,
+                        Err(message) => {
+                            self.send_to(name, &ServerMsg::Err { message });
+                            return name.to_string();
+                        }
+                    }
                 } else {
-                    expected_runner
+                    raw.unwrap_or_default()
                 };
                 if ask
                     && legacy_replay.is_some()
@@ -247,7 +253,7 @@ impl Inner {
                             && job.asker == who
                             && job.text == text
                             && job.images == images
-                            && shown_runner(job) == expected_runner
+                            && shown_runner(job) == runner
                     })
                 {
                     self.send_to(
@@ -263,13 +269,7 @@ impl Inner {
                     );
                     return name.to_string();
                 }
-                let raw = runner.filter(|r| !r.is_empty());
-                let rumi_edit = ask && raw.as_deref().is_some_and(crate::protocol::is_rumi);
-                let runner = if rumi_edit {
-                    who.clone()
-                } else {
-                    raw.unwrap_or_else(|| who.clone())
-                };
+                let rumi_edit = ask && crate::protocol::is_rumi(&runner);
                 if ask && !rumi_edit && self.runner_host(&runner).is_none() {
                     self.send_to(
                         name,

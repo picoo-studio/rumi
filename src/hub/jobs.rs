@@ -777,24 +777,14 @@ impl Inner {
         text: String,
         mut flags: AskFlags,
     ) -> Option<String> {
-        let editor;
-        let runner = if crate::protocol::is_rumi(runner) {
-            let Some(name) = self.runner_host(RUMI) else {
-                self.send_to(
-                    asker,
-                    &ServerMsg::Err {
-                        message: "rumi 的工作空间或 agent 描述不在线".into(),
-                    },
-                );
-                return None;
-            };
-            editor = name;
+        let runner = if flags.rumi || crate::protocol::is_rumi(runner) {
             flags.rumi = true;
-            &editor
+            RUMI
         } else {
-            runner
+            runner.trim()
         };
         let Some(host) = self.runner_host(runner) else {
+            self.review_error(asker, &format!("无法解析执行 agent 或机器：{runner}；任务未入队"));
             return None;
         };
         let seq = self.seq;
@@ -1183,13 +1173,9 @@ impl Inner {
             }
         }
         let marked = crate::agent::job_loop::has_marker(&full);
-        if let Some(message) = relation_error {
-            self.send_person(&job.asker, &ServerMsg::Err { message: message.clone() });
-            self.emit_terminal(&job, Phase::Error, message);
-            self.promote(&job.runner);
-            return;
-        }
-        let verdict =
+        let verdict = relation_error
+            .map(|reason| crate::agent::job_loop::Verdict::Blocked { reason })
+            .unwrap_or_else(|| {
                 crate::agent::job_loop::review(&crate::agent::job_loop::Input {
                     failed: phase == Phase::Error,
                     text: &full,
@@ -1197,7 +1183,8 @@ impl Inner {
                     iter: job.iter,
                     max: job.loop_max,
                     review: !job.review_of.is_empty(),
-                });
+                })
+            });
         let runner = job.runner.clone();
         job.task |= crate::agent::job_loop::is_task(&full)
             || matches!(
@@ -1352,6 +1339,7 @@ impl Inner {
         let owner = crate::jobs::task::owner(&self.data, &parent);
         let mut goal = job.goal.clone();
         if let Some(id) = &owner {
+            let record = crate::jobs::task::load(&self.data, id);
             if source.foreground || !task.trim().is_empty() {
                 match crate::jobs::task::merge_requirement(
                     &self.data,
@@ -1359,7 +1347,9 @@ impl Inner {
                     crate::jobs::task::RequirementUpdate {
                         source: source.id.clone(),
                         round: source.iter,
-                        text: if source.foreground {
+                        text: if source.foreground || record.as_ref().is_some_and(|record| {
+                            source.iter == 1 && source.goal != record.goal
+                        }) {
                             format!("{}\n{}", source.goal, task)
                         } else {
                             task.to_string()

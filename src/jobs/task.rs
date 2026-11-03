@@ -345,6 +345,30 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         (!ev.parent.is_empty())
             .then(|| owner(data, ev.parent))
             .flatten()
+    }).or_else(|| {
+        if ev.parent.is_empty() {
+            return None;
+        }
+        let rows = super::query(data, &super::JobQuery { id: None, limit: usize::MAX });
+        let origin = super::root(&rows, ev.parent)?;
+        if origin.id == ev.id {
+            return None;
+        }
+        let record = on_job(data, &JobEvent {
+            id: &origin.id,
+            from: &origin.from,
+            runner: &origin.runner,
+            phase: &origin.phase,
+            text: &origin.task,
+            result: &origin.result,
+            kind: if origin.kind.is_empty() { ev.kind } else { &origin.kind },
+            scope: &origin.scope,
+            submission_id: &origin.submission_id,
+            ts: origin.created_ms,
+            ..Default::default()
+        })?;
+        link(data, ev.parent, &record.id);
+        Some(record.id)
     });
     if joined.is_none() && ev.kind.is_empty() {
         return None;

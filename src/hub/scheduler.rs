@@ -158,6 +158,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queue_resolves_executor_and_host_without_substituting_the_asker() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            for name in ["slot-fiction-a", "slot-fiction-b", "slot-fiction-c"] {
+                submit(&mut inner, name, 0, &[]);
+            }
+            inner.clients.insert("host-fiction".into(), Outbox::new());
+            inner.editor = Some("host-fiction".into());
+            for review in [false, true] {
+                let mut flags = AskFlags::task(None);
+                flags.task = true;
+                if review {
+                    flags.review_of = "source-fiction".into();
+                }
+                let id = inner.assign(RUMI, Scope::Room, "asker-fiction", None, "检查任务".into(), flags).unwrap();
+                let saved = load_queue(&data).unwrap();
+                assert_eq!(saved[&id].runner, RUMI);
+                assert_eq!(saved[&id].host, "host-fiction");
+                assert_eq!(saved[&id].asker, "asker-fiction");
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_rejects_unresolved_executors_even_when_the_asker_is_online() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            inner.clients.insert("asker-fiction".into(), Outbox::new());
+            for runner in ["missing-fiction", RUMI, ""] {
+                assert!(inner.assign(runner, Scope::Room, "asker-fiction", None, "检查任务".into(), AskFlags::task(None)).is_none());
+            }
+            assert!(inner.jobs.is_empty());
+            assert!(!data.join("log/queue.json").exists());
+            assert!(inner.resolve_runner(None).is_err());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn continuation_is_a_persistent_task_todo_until_the_chain_is_idle() {
         let hub = hub().await;
         let data;
@@ -531,16 +579,11 @@ mod tests {
             ));
             assert!(inner.jobs[&active].life == Life::Inflight);
             assert!(!inner.jobs[&active].isolated_stop);
-            let deferred = inner
-                .jobs
-                .values()
-                .find(|job| job.parent == active)
-                .unwrap();
-            let deferred_id = deferred.id.clone();
-            assert!(deferred.life == Life::Queued);
-            assert_eq!(deferred.priority, 8);
-            assert_eq!(deferred.resources, ["shared"]);
-            assert!(deferred.goal.contains("条件更新"));
+            let record = crate::jobs::task::load(&data, &active).unwrap();
+            assert_eq!(record.pending.len(), 1);
+            assert_eq!(record.priority, 8);
+            assert_eq!(record.resources, ["shared"]);
+            assert!(record.goal.contains("条件更新"));
             assert_eq!(
                 crate::jobs::task::load(&data, &active).unwrap().status,
                 crate::jobs::task::TaskStatus::Running
@@ -550,7 +593,8 @@ mod tests {
                 Some(active.as_str())
             );
             inner.finish_inflight("a", &active, Phase::Done, "原步骤完成".into());
-            assert!(inner.jobs[&deferred_id].life == Life::Inflight);
+            let deferred = inner.jobs.values().find(|job| job.parent == active).unwrap();
+            assert!(deferred.life == Life::Inflight);
             assert_eq!(running(&inner), 1);
         }
         hub.shutdown().await;
