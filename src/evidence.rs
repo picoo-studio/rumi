@@ -8,6 +8,11 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+mod audit;
+pub use audit::{audit_jobs, Audit, RepeatedRead};
+mod tools;
+pub use tools::{Tool, ToolsReport};
+
 pub(crate) const MARK: &str = "RUMI_EVIDENCE ";
 const LIMIT: usize = 20;
 const CHAR_LIMIT: usize = 12_000;
@@ -18,8 +23,8 @@ pub(crate) const CONTRACT: &str = "\
 任务 done/blocked 时若有可复用结论，在最后的 RUMI_LOOP 前逐行输出 RUMI_EVIDENCE 加单行 JSON：\
 {\"source\":\"baseline\",\"object\":\"仓库绝对路径\",\"version\":\"HEAD哈希+Cargo.lock内容哈希\",\"summary\":\"实际 cargo 命令、失败测试名集合和结论\"}。\
 至少报告本轮实际取得的 cargo 失败集合基线；没跑过不得编造。version 必须来自该次取证时的 git rev-parse HEAD 和 git hash-object Cargo.lock，用 + 连接；代码、命令范围或环境改变后不能拿旧基线当验收。\
-可选 source=repo（object=文件绝对路径，version=git hash-object 文件）、source=aide（object=session_id，version=session_id+last_since，cwd=工作目录绝对路径）；AIDE 索引只证明增量游标，必须用 last_since 获取增量，不能把旧摘要当远端现状。\
-统一通过 rumi evidence get/put/list/expire 取证；get 返回需重取才重新采集。cursor 为通用增量游标，有 cursor 时仅拉增量；预览类 source=preview/tv 默认 publish 事件失效。关键结论可报告 source=conclusion，version 为取得结论时的依据版本。\n\
+可选 source=repo（object=文件绝对路径，version=git hash-object 文件）、source=aide（object=session_id，cursor=返回的 last_seq 字符串，cwd=工作目录绝对路径）；AIDE 索引只证明增量游标，不能把旧摘要当远端现状。\
+统一通过 rumi evidence get/put/list/expire 取证；get 返回需重取才重新采集。有 cursor 时使用 incremental_args 仅拉增量；AIDE 调用 get_aide_session，session_id 取 object，since 取 incremental_args.since；收尾 RUMI_EVIDENCE 报告保留 source/object/version 并将新 last_seq 转成 cursor 字符串，框架自动回填索引。其他工具按其参数契约映射通用 cursor，不猜远端版本。预览类 source=preview/tv 默认 publish 事件失效。关键结论可报告 source=conclusion，version 为取得结论时的依据版本。\n\
 无版本或版本已变的摘要仅供定位，标注需重取，不得当缓存命中。summary 简短且脱敏，正文保留可回查结论，不写密钥。框架负责 key、fetched_at、raw_path 和收尾写盘，不必另写索引或复制日志。\n";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -68,6 +73,16 @@ pub struct Store {
 pub struct Lookup {
     pub status: &'static str,
     pub entry: Option<Entry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incremental_args: Option<serde_json::Value>,
+}
+
+fn incremental_args(cursor: &str) -> serde_json::Value {
+    let since = match cursor.parse::<u64>() {
+        Ok(number) if number.to_string() == cursor => serde_json::json!(number),
+        _ => serde_json::json!(cursor),
+    };
+    serde_json::json!({ "since": since })
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -154,6 +169,10 @@ impl Store {
         }
     }
 
+    pub fn tools(&self) -> io::Result<ToolsReport> {
+        tools::list(&self.root)
+    }
+
     pub fn read(&self) -> io::Result<Vec<Entry>> {
         let text = match fs::read_to_string(self.root.join("index.jsonl")) {
             Ok(text) => text,
@@ -203,6 +222,11 @@ impl Store {
         self.audit("get", key, hit)?;
         Ok(Lookup {
             status: if hit { "hit" } else { "需重取" },
+            incremental_args: entry
+                .as_ref()
+                .filter(|_| hit)
+                .and_then(|entry| entry.cursor.as_deref())
+                .map(incremental_args),
             entry: if hit { entry } else { None },
         })
     }
@@ -238,7 +262,10 @@ impl Store {
     }
 
     pub fn expire(&self, key: Option<&str>, event: Option<&str>) -> io::Result<usize> {
-        if key.is_some() == event.is_some() || key == Some("") || event == Some("") {
+        if key.is_some() == event.is_some()
+            || key.is_some_and(|s| s.trim().is_empty())
+            || event.is_some_and(|s| s.trim().is_empty())
+        {
             return Err(invalid("expire 需要 key 或 --event，且不可同时指定"));
         }
         let _lock = self.lock()?;
@@ -394,13 +421,15 @@ impl Store {
             let current = entry.current_version();
             let matched = current.is_some() && current == entry.version;
             let mut row = serde_json::json!({
-                "key": entry.key, "version": entry.version, "summary": entry.summary,
+                "key": entry.key, "source": entry.source, "object": entry.object,
+                "version": entry.version, "summary": entry.summary,
                 "fetched_at": entry.fetched_at,
                 "version_status": if matched { "未变" } else if current.is_some() { "已变，需重取" } else { "当前版本不可验证，需重取" },
                 "comparison": format!("当前版本 {}，取于版本 {}", current.as_deref().unwrap_or("未知"), entry.version.as_deref().unwrap_or("无")),
             });
             if let Some(cursor) = &entry.cursor {
                 row["cursor"] = serde_json::json!(cursor);
+                row["incremental_args"] = incremental_args(cursor);
                 row["hint"] = serde_json::json!("仅拉增量");
             }
             if entry.task.is_some() && entry.task.as_deref() == task {
@@ -916,5 +945,67 @@ mod tests {
         assert!(fs::read_to_string(store.root.join("access.jsonl"))
             .unwrap()
             .contains("\"operation\":\"get\""));
+    }
+
+    #[test]
+    fn evidence_cursor_report_roundtrip_updates_incremental_arguments() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let report = |cursor: &str| {
+            format!(
+                "{MARK}{}",
+                serde_json::json!({
+                    "source": "aide", "object": "fictional-session", "version": "observed",
+                    "summary": "fictional incremental result", "cursor": cursor,
+                })
+            )
+        };
+        store.writeback("first", "worker", &report("123")).unwrap();
+        let key = "aide:fictional-session@observed";
+        assert_eq!(
+            store.get(key, "observed").unwrap().incremental_args,
+            Some(serde_json::json!({"since":123}))
+        );
+        store.writeback("next", "worker", &report("456")).unwrap();
+        let rows = store.read().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cursor.as_deref(), Some("456"));
+        assert_eq!(rows[0].raw_path.as_deref(), Some("jobs/next.md"));
+        let injected = store
+            .inject_for(None, "worker", None, String::new())
+            .unwrap();
+        assert!(injected.contains("\"incremental_args\":{\"since\":456}"));
+        assert!(!injected.contains("\"since\":123"));
+        assert!(store
+            .get(key, "changed")
+            .unwrap()
+            .incremental_args
+            .is_none());
+    }
+
+    #[test]
+    fn evidence_cursor_is_opaque_and_invalid_report_preserves_index() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        for token in ["opaque-token", "001", "18446744073709551616"] {
+            assert_eq!(incremental_args(token), serde_json::json!({"since":token}));
+        }
+        assert_eq!(incremental_args("0"), serde_json::json!({"since":0}));
+        let report = |cursor| {
+            format!(
+                "{MARK}{}",
+                serde_json::json!({
+                    "source":"custom", "object":"fictional-object", "version":"v",
+                    "summary":"fictional result", "cursor":cursor,
+                })
+            )
+        };
+        store
+            .writeback("valid", "worker", &report("opaque-token"))
+            .unwrap();
+        let before = fs::read(store.root.join("index.jsonl")).unwrap();
+        assert!(store.writeback("invalid", "worker", &report(" ")).is_err());
+        assert_eq!(fs::read(store.root.join("index.jsonl")).unwrap(), before);
+        assert!(!store.root.join("jobs/invalid.md").exists());
     }
 }
