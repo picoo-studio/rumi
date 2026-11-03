@@ -396,7 +396,7 @@ impl Inner {
                     return name.to_string();
                 }
                 match phase {
-                    Phase::Pulse => {}
+                    Phase::Pulse => self.update_execution(&job_id, &text),
                     Phase::Streaming | Phase::Replace => {
                         // 不扇出。仍记下全文，空 Done 和前一段进度还能用。
                         if let Some(job) = self.jobs.get_mut(&job_id) {

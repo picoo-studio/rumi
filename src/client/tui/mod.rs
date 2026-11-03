@@ -36,6 +36,7 @@ use crate::protocol::{
 };
 use crate::wire::{read_msg, skippable_frame, write_msg};
 
+mod activity;
 mod clipboard;
 mod composer;
 mod frame;
@@ -105,6 +106,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         rewarm: None,
         view: View::Room,
         bubbles: Vec::new(),
+        task_pool: None,
         input: String::new(),
         images: Vec::new(),
         cursor: 0,
@@ -570,6 +572,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 }
             }
             Note::Down(why) => {
+                ui.task_pool = None;
                 if suspend(&mut inflight, &mut side, &mut queue) {
                     reissue_wait = 0;
                 }

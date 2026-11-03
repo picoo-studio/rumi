@@ -632,6 +632,26 @@ process.stdin.on("end", () => process.exit(0));
         dispatch.await.unwrap();
     }
     let sent = sent.lock().unwrap();
+    let execution: Vec<crate::protocol::ExecutionState> = sent
+        .iter()
+        .filter_map(|msg| match msg {
+            ClientMsg::Prog {
+                phase: Phase::Pulse,
+                text,
+                ..
+            } => Some(serde_json::from_str(text).expect("structured execution pulse")),
+            _ => None,
+        })
+        .collect();
+    assert!(execution.contains(&crate::protocol::ExecutionState::Running));
+    if entry != "short" {
+        assert!(
+            execution
+                .iter()
+                .any(|state| matches!(state, crate::protocol::ExecutionState::ToolWait { .. })),
+            "real tool events did not reach the hub channel"
+        );
+    }
     if entry == "short" {
         assert!(sent.iter().all(|m| !matches!(
             m,

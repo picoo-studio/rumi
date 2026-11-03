@@ -78,7 +78,7 @@ impl State {
             );
         }
         self.records = records;
-        // 按分组排（稳定排序，组内保持 hub 给的新旧顺序）。
+        // 卡住待确认置顶；组内按 hub 排队顺序，其余保持原顺序。
         self.records.sort_by_key(Self::task_order);
         if self
             .selected
@@ -1165,10 +1165,40 @@ mod tests {
         high.queue_order = 1;
         high.priority = 12;
         high.resources = vec!["project".into()];
-        ui.tasks.sync(vec![first, high]);
-        assert_eq!(ui.tasks.shown()[0].id, "high");
+        ui.tasks.sync(vec![
+            task("running", "inflight"),
+            task("paused", "paused"),
+            first,
+            task("done", "accepted"),
+            task("planned", "planned"),
+            high,
+            task("tool", "tool-wait"),
+            task("blocked", "blocked"),
+        ]);
+        ui.tasks.bookings = vec![task("booking", "scheduled")];
+        let shown = ui.tasks.shown();
+        assert_eq!(
+            shown
+                .iter()
+                .map(|task| task.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "blocked", "high", "first", "planned", "booking", "running", "tool", "paused",
+                "done"
+            ]
+        );
+        assert_eq!(shown[1].priority, 12);
+        assert_eq!(shown[2].priority, 1);
         set_page(&mut ui, Page::Tasks);
         let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let text = super::super::tests::frame_text(&terminal);
+        assert_eq!(ui.tasks.selected.as_deref(), Some("blocked"));
+        assert!(text.find("待确认·卡住").unwrap() < text.find("待开始").unwrap());
+        assert!(text.find("待开始").unwrap() < text.find("运行中").unwrap());
+        ui.tasks.selected = Some("high".into());
         terminal
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
@@ -1176,6 +1206,38 @@ mod tests {
         assert!(text.contains("#1 P12"));
         assert!(text.contains("计划执行"));
         assert!(text.contains("资源：project"));
+    }
+
+    #[test]
+    fn blocked_tasks_stay_first_without_changing_group_order_or_queue_metadata() {
+        let mut state = State::default();
+        let mut queued = task("queued", "queued");
+        queued.queue_order = 1;
+        queued.priority = 12;
+        queued.resources = vec!["project".into()];
+        let records = vec![
+            task("running-first", "inflight"),
+            task("blocked-first", "blocked"),
+            queued,
+            task("paused", "paused"),
+            task("blocked-second", "blocked"),
+            task("running-second", "tool-wait"),
+        ];
+        let expected = [1, 4, 2, 0, 5, 3]
+            .map(|index| records[index].clone())
+            .to_vec();
+        for _ in 0..2 {
+            state.sync(records.clone());
+            assert_eq!(state.records, expected);
+            assert_eq!(state.shown(), expected);
+        }
+        let mut resumed = records;
+        resumed[1].status = "inflight".into();
+        state.sync(resumed.clone());
+        let expected = [4, 2, 0, 1, 5, 3]
+            .map(|index| resumed[index].clone())
+            .to_vec();
+        assert_eq!(state.shown(), expected);
     }
 
     fn task(id: &str, status: &str) -> Task {
@@ -1258,6 +1320,18 @@ mod tests {
             .any(|(_, action)| { matches!(action, Action::Control(_, TaskAction::Stop)) }));
         assert!(text(&terminal).contains("tab 切页"));
         assert!(!text(&terminal).contains("登录态用什么存"));
+        assert_eq!(ui.tasks.selected.as_deref(), Some("second"));
+        let (rect, _) = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Action::Select(id) if id == "first"))
+            .unwrap()
+            .clone();
+        assert!(click(&mut ui, None, rect.x, rect.y));
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
         let (rect, _) = ui
             .tasks
             .hits
@@ -1535,7 +1609,24 @@ mod tests {
                 .unwrap();
             assert!(!text(&terminal).contains("PRIVATE-CONTENT"));
         }
-        assert_eq!(ui.tasks.records[0].status, "inflight");
+        assert_eq!(
+            ui.tasks
+                .records
+                .iter()
+                .find(|task| task.id == "room")
+                .unwrap()
+                .status,
+            "inflight"
+        );
+        assert_eq!(
+            ui.tasks
+                .records
+                .iter()
+                .find(|task| task.id == "private")
+                .unwrap()
+                .status,
+            "blocked"
+        );
         ui.view = View::Dm("bob".into());
         let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
         terminal
@@ -1787,7 +1878,7 @@ mod tests {
 
         let mut ui = super::super::tests::sample();
         ui.tasks.sync(
-            ["inflight", "queued", "blocked", "accepted"]
+            ["inflight", "queued", "blocked", "paused", "accepted"]
                 .iter()
                 .flat_map(|status| (0..24).map(move |id| task(&format!("{status}-{id}"), status)))
                 .collect(),
@@ -2243,7 +2334,7 @@ mod tests {
         assert!(!rendered.contains("范围与禁区"), "{rendered}");
         assert!(rendered.contains("[继续 ␣]"), "{rendered}");
         assert!(!rendered.contains("[终止"));
-        assert!(rendered.contains("暂停·卡住"), "{rendered}");
+        assert!(rendered.contains("暂停"), "{rendered}");
     }
 
     #[test]
@@ -2256,9 +2347,10 @@ mod tests {
             task("q", "queued"),
             task("p", "paused"),
             task("r", "inflight"),
+            task("b", "blocked"),
         ]);
         let order: Vec<_> = ui.tasks.records.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(order, ["r", "q", "p", "d"]);
+        assert_eq!(order, ["b", "q", "r", "p", "d"]);
         set_page(&mut ui, Page::Tasks);
         ui.tasks.selected = Some("d".into());
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
@@ -2272,15 +2364,17 @@ mod tests {
                 .unwrap_or_else(|| panic!("{n}\n{rendered}"))
         };
         assert!(
-            pos("运行中") < pos("待开始")
-                && pos("待开始") < pos("暂停·卡住")
-                && pos("暂停·卡住") < pos("已结束")
+            pos("待确认·卡住") < pos("待开始")
+                && pos("待开始") < pos("运行中")
+                && pos("运行中") < pos("暂停")
+                && pos("暂停") < pos("已结束")
         );
         assert!(!rendered.contains("[重启"), "{rendered}");
         assert!(!rendered.contains("[终止"), "{rendered}");
-        let (rows, at) =
-            super::super::task_view::list_rows(&["inflight", "queued", "paused", "accepted"]);
-        assert_eq!(at, [1, 4, 7, 10]);
+        let (rows, at) = super::super::task_view::list_rows(&[
+            "blocked", "queued", "inflight", "paused", "accepted",
+        ]);
+        assert_eq!(at, [1, 4, 7, 10, 13]);
         assert_eq!(rows[2], super::super::task_view::ListRow::Blank);
     }
 }

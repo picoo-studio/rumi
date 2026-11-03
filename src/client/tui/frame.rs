@@ -53,6 +53,9 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         hidden_count = hidden.len();
         pinned = active_lines(ui, &hidden, work.width);
         pinned.truncate(work.height.saturating_sub(1) as usize);
+        if work.height > 0 {
+            pinned.push(super::activity::pool_line(ui, work.width));
+        }
         let next_height = work.height as usize - pinned.len();
         if next_height == height {
             ui.scroll = scroll;
@@ -60,7 +63,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         }
         height = next_height;
     }
-    if pinned.is_empty() {
+    if hidden_count <= 1 {
         ui.active_expanded = false;
     }
     let transcript_area = Rect {

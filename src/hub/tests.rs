@@ -385,7 +385,7 @@ async fn silent_login_reports_only_live_queued_and_inflight_jobs() {
     // Same connection's Tasks request is processed after both submissions.
     alice.send(&ClientMsg::Tasks).await;
     until(&mut alice, |msg| {
-        matches!(msg, ServerMsg::Tasks { tasks }
+        matches!(msg, ServerMsg::Tasks { tasks, .. }
         if tasks.len() == 2 && tasks.iter().any(|task| task.status == "queued"))
     })
     .await;
@@ -447,7 +447,7 @@ async fn task_area_queues_work_but_not_chat_and_stops_only_one_task() {
     alice.send(&ClientMsg::Tasks).await;
     until(
         &mut alice,
-        |msg| matches!(msg, ServerMsg::Tasks { tasks } if tasks.is_empty()),
+        |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.is_empty()),
     )
     .await;
     alice
@@ -470,7 +470,7 @@ async fn task_area_queues_work_but_not_chat_and_stops_only_one_task() {
     assert!(task);
     until(
         &mut alice,
-        |msg| matches!(msg, ServerMsg::Tasks { tasks } if tasks.len() == 1),
+        |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.len() == 1),
     )
     .await;
     alice
@@ -482,7 +482,7 @@ async fn task_area_queues_work_but_not_chat_and_stops_only_one_task() {
             resources: Vec::new(),
         })
         .await;
-    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks } if tasks.len() == 2 && tasks.iter().any(|task| task.status == "queued"))).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.len() == 2 && tasks.iter().any(|task| task.status == "queued"))).await;
     alice
         .send(&ClientMsg::Talk {
             text: "discuss without stopping".into(),
@@ -512,7 +512,7 @@ async fn task_area_queues_work_but_not_chat_and_stops_only_one_task() {
     alice.send(&ClientMsg::Clear { to: None }).await;
     until(&mut alice, |msg| matches!(msg, ServerMsg::Cleared { .. })).await;
     alice.send(&ClientMsg::Tasks).await;
-    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks } if tasks.len() == 2 && tasks.iter().any(|task| task.job_id == first && task.status == "inflight"))).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.len() == 2 && tasks.iter().any(|task| task.job_id == first && task.status == "inflight"))).await;
     let mut bob = Conn::join(hub.addr, "bob").await;
     until(&mut bob, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
     bob.send(&ClientMsg::TaskControl {
@@ -578,7 +578,7 @@ async fn task_area_restores_interrupted_work_and_todos_without_replaying() {
     let mut alice = Conn::join(hub.addr, "alice").await;
     until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
     alice.send(&ClientMsg::Tasks).await;
-    let ServerMsg::Tasks { tasks } =
+    let ServerMsg::Tasks { tasks, .. } =
         until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { .. })).await
     else {
         unreachable!()
@@ -605,7 +605,7 @@ async fn task_area_restores_interrupted_work_and_todos_without_replaying() {
     };
     assert_eq!(task_state(&transcript)["goal"], "original acceptance");
     assert_ne!(job_id, "seed");
-    let ServerMsg::Tasks { tasks } = until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks } if tasks.iter().any(|task| task.job_id == job_id))).await else { unreachable!() };
+    let ServerMsg::Tasks { tasks, .. } = until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|task| task.job_id == job_id))).await else { unreachable!() };
     assert_eq!(tasks.len(), 1, "continuations are one durable task");
     assert_eq!(tasks[0].id, "seed");
     hub.shutdown().await;
@@ -658,7 +658,7 @@ async fn task_area_private_tasks_and_plans_stay_private_and_require_the_host() {
     until(&mut alice, |msg| matches!(msg, ServerMsg::Plan { scope: Scope::Dm, runner, items: plan, .. } if runner == "bob" && plan == &items)).await;
     for (person, peer) in [(&mut alice, "bob"), (&mut bob, "alice")] {
         person.send(&ClientMsg::Tasks).await;
-        let ServerMsg::Tasks { tasks } =
+        let ServerMsg::Tasks { tasks, .. } =
             until(person, |msg| matches!(msg, ServerMsg::Tasks { .. })).await
         else {
             unreachable!()
@@ -691,7 +691,7 @@ async fn task_area_private_tasks_and_plans_stay_private_and_require_the_host() {
                     ..
                 }
         ));
-        if let ServerMsg::Tasks { tasks } = msg {
+        if let ServerMsg::Tasks { tasks, .. } = msg {
             assert!(tasks.is_empty());
             break;
         }
@@ -1884,9 +1884,9 @@ async fn task_scheduling_input_update_and_order_are_published_over_the_wire() {
             })
             .await;
     }
-    let ServerMsg::Tasks { tasks } = until(
+    let ServerMsg::Tasks { tasks, .. } = until(
         &mut alice,
-        |m| matches!(m, ServerMsg::Tasks { tasks } if tasks.len() == 3),
+        |m| matches!(m, ServerMsg::Tasks { tasks, .. } if tasks.len() == 3),
     )
     .await
     else {
@@ -1918,8 +1918,8 @@ async fn task_scheduling_input_update_and_order_are_published_over_the_wire() {
             from: None,
         })
         .await;
-    let ServerMsg::Tasks { tasks } = until(&mut alice, |m| {
-        matches!(m, ServerMsg::Tasks { tasks }
+    let ServerMsg::Tasks { tasks, .. } = until(&mut alice, |m| {
+        matches!(m, ServerMsg::Tasks { tasks, .. }
         if tasks.iter().any(|t| t.id == second && t.priority == 20))
     })
     .await
@@ -5699,7 +5699,7 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
     .await;
     alice.send(&ClientMsg::Tasks).await;
     until(&mut alice, |msg| {
-        matches!(msg, ServerMsg::Tasks { tasks } if tasks.iter().any(|t| t.job_id == first && t.status == "paused" && t.result == crate::jobs::task::DISCONNECT_NOTE))
+        matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|t| t.job_id == first && t.status == "paused" && t.result == crate::jobs::task::DISCONNECT_NOTE))
     })
     .await;
     let rec = crate::jobs::task::load(&data, &first).unwrap();
@@ -5736,7 +5736,7 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
     assert_ne!(second, first);
     alice.send(&ClientMsg::Tasks).await;
     until(&mut alice, |msg| {
-        matches!(msg, ServerMsg::Tasks { tasks } if tasks.len() == 1 && tasks[0].id == first && tasks[0].job_id == second)
+        matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.len() == 1 && tasks[0].id == first && tasks[0].job_id == second)
     })
     .await;
 }
@@ -5791,12 +5791,12 @@ async fn cron_tick_creates_cron_task_once_and_records_result() {
         unreachable!()
     };
     assert!(task && text.starts_with("定时标题"));
-    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks } if tasks.iter().any(|t| t.job_id == job_id && t.source == "cron"))).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|t| t.job_id == job_id && t.source == "cron"))).await;
     let saved = cron::load(&log, "c-t").unwrap();
     assert_eq!(saved.runs.len(), 1, "同一应运行时刻只触发一次");
     assert_eq!(saved.runs[0].task_id, job_id);
     result(&mut worker, &job_id, "完成").await;
-    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks } if tasks.iter().any(|t| t.job_id == job_id && t.status == "done"))).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|t| t.job_id == job_id && t.status == "done"))).await;
     hub.inner.lock().await.cron_tick(now + 2_000);
     let saved = cron::load(&log, "c-t").unwrap();
     assert_eq!(saved.last().unwrap().status, RunStatus::Ok);

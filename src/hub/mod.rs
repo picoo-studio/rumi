@@ -267,6 +267,7 @@ mod mount;
 mod outbox;
 mod presence;
 mod scheduler;
+mod task_pool;
 mod types;
 mod util;
 

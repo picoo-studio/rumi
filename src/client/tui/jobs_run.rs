@@ -577,6 +577,11 @@ pub(super) async fn drive(
     let forward = async move {
         let mut draft = String::new();
         while let Some(ev) = ev_rx.recv().await {
+            if let Ev::Execution(state) = &ev {
+                let text = serde_json::to_string(state).expect("execution state serializes");
+                let _ = net2.send(prog(&meta, Phase::Pulse, text)).await;
+                continue;
+            }
             if let Ev::Plan(update) = &ev {
                 let _ = net2
                     .send(ClientMsg::Plan {

@@ -2,7 +2,7 @@
 
 use super::*;
 
-const BACKGROUND_LIMIT: usize = 3;
+const BACKGROUND_LIMIT: usize = crate::protocol::BACKGROUND_SLOTS;
 
 pub(super) fn normalize_resources(resources: Vec<String>) -> Result<Vec<String>, String> {
     let mut keys = Vec::new();

@@ -56,7 +56,11 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
 
 pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
     match msg {
-        ServerMsg::Tasks { tasks: records } => {
+        ServerMsg::Tasks {
+            tasks: records,
+            pool,
+        } => {
+            ui.task_pool = pool;
             ui.tasks.sync(records);
         }
         ServerMsg::Crons { crons } => {
@@ -85,6 +89,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             backends,
             ..
         } => {
+            ui.task_pool = None;
             ui.name = name;
             ui.peers = peers;
             ui.devices = devices;

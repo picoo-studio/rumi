@@ -73,6 +73,8 @@ pub(super) struct Job {
     pub(super) images: Vec<Image>,
     pub(super) answer: String,
     pub(super) status: String,
+    #[serde(skip)]
+    pub(super) execution: crate::protocol::ExecutionState,
     pub(super) life: Life,
     pub(super) seq: u64,
     pub(super) edit: bool,

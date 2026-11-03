@@ -80,7 +80,12 @@ pub(super) fn lines(
     let mut replies = Vec::new();
     let mut names = Vec::new();
     let mut active = Vec::new();
-    let shown: Vec<&Bubble> = ui.bubbles.iter().filter(|b| visible(b, ui)).collect();
+    let latest = super::activity::latest_dialogue(ui);
+    let shown: Vec<&Bubble> = ui
+        .bubbles
+        .iter()
+        .filter(|b| visible(b, ui) && super::activity::show_process(ui, b, latest))
+        .collect();
     let mut i = 0;
     let mut prev_record = false;
     while i < shown.len() {

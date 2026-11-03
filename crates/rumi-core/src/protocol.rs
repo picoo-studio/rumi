@@ -356,6 +356,8 @@ pub enum ServerMsg {
     },
     Tasks {
         tasks: Vec<Task>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pool: Option<TaskPool>,
     },
     Cancel {
         job_id: String,
@@ -611,6 +613,33 @@ pub struct Task {
     pub cron: String,
 }
 
+pub const BACKGROUND_SLOTS: usize = 3;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ExecutionState {
+    #[default]
+    Running,
+    ToolWait {
+        tool: String,
+        started_ms: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveTurn {
+    pub job_id: String,
+    pub submission_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPool {
+    pub slots: [Option<ExecutionState>; BACKGROUND_SLOTS],
+    pub queued: usize,
+    /// Only jobs visible to this subscriber; slot occupancy is global.
+    pub turns: Vec<LiveTurn>,
+}
+
 /// Cron 页一条定时任务（hub 下发；全部字段可缺省）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -709,6 +738,34 @@ pub fn nid() -> String {
 #[cfg(test)]
 mod task_scheduling_tests {
     use super::*;
+
+    #[test]
+    fn task_pool_extension_accepts_legacy_snapshots_and_round_trips() {
+        let legacy: ServerMsg = serde_json::from_str(r#"{"t":"tasks","tasks":[]}"#).unwrap();
+        assert!(matches!(legacy, ServerMsg::Tasks { pool: None, .. }));
+        let pool = TaskPool {
+            slots: [
+                Some(ExecutionState::Running),
+                Some(ExecutionState::ToolWait {
+                    tool: "view".into(),
+                    started_ms: 42,
+                }),
+                None,
+            ],
+            queued: 4,
+            turns: vec![LiveTurn {
+                job_id: "continued".into(),
+                submission_id: "request".into(),
+            }],
+        };
+        let msg = ServerMsg::Tasks {
+            tasks: vec![],
+            pool: Some(pool.clone()),
+        };
+        let decoded: ServerMsg =
+            serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
+        assert!(matches!(decoded, ServerMsg::Tasks { pool: Some(actual), .. } if actual == pool));
+    }
 
     #[test]
     fn legacy_task_defaults_and_scheduling_updates_round_trip() {

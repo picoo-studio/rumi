@@ -187,7 +187,13 @@ impl Inner {
                     crate::jobs::task::mark_paused(&self.data, &task.id);
                 }
             }
-            let _ = deliver(tx, &ServerMsg::Tasks { tasks });
+            let _ = deliver(
+                tx,
+                &ServerMsg::Tasks {
+                    tasks,
+                    pool: Some(self.task_pool(&self.person_of(name))),
+                },
+            );
         }
     }
 
@@ -805,6 +811,7 @@ impl Inner {
                 images: flags.images,
                 answer: String::new(),
                 status: String::new(),
+                execution: crate::protocol::ExecutionState::Running,
                 life: Life::Queued,
                 seq,
                 edit: flags.edit,

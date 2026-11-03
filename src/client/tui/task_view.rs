@@ -2,17 +2,18 @@
 
 use crate::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo, TodoStatus};
 
-/// 列表分组：运行中 / 待开始 / 暂停·卡住 / 已结束。
+/// 列表分组：待确认·卡住 / 待开始 / 运行中 / 暂停 / 已结束。
 pub(super) fn group(status: &str) -> usize {
     match status {
-        "inflight" | "running" | "tool-wait" => 0,
+        "blocked" => 0,
         "queued" | "planned" | "scheduled" => 1,
-        "paused" | "blocked" => 2,
-        _ => 3,
+        "inflight" | "running" | "tool-wait" => 2,
+        "paused" => 3,
+        _ => 4,
     }
 }
 
-pub(super) const GROUPS: [&str; 4] = ["运行中", "待开始", "暂停·卡住", "已结束"];
+pub(super) const GROUPS: [&str; 5] = ["待确认·卡住", "待开始", "运行中", "暂停", "已结束"];
 
 /// 列表里的一行。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,7 +165,9 @@ pub(super) fn detail(
                 .map(|x| Detail::Body(format!("· {x}"))),
         );
     }
-    if !task.result.is_empty() && group(&task.status) != 0 {
+    if !task.result.is_empty()
+        && !matches!(task.status.as_str(), "inflight" | "running" | "tool-wait")
+    {
         out.push(Detail::Blank);
         out.push(Detail::Head("最近结果".into()));
         out.push(Detail::Body(task.result.clone()));
@@ -257,6 +260,31 @@ mod tests {
                 ..TaskStep::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn recent_result_visibility_does_not_depend_on_list_group_order() {
+        for status in [
+            "inflight",
+            "running",
+            "tool-wait",
+            "queued",
+            "planned",
+            "scheduled",
+            "paused",
+            "blocked",
+            "accepted",
+        ] {
+            let mut task = task();
+            task.status = status.into();
+            task.result = "previous result".into();
+            let details = detail(&task, &[], None, "");
+            assert_eq!(
+                details.contains(&Detail::Head("最近结果".into())),
+                !matches!(status, "inflight" | "running" | "tool-wait"),
+                "{status}"
+            );
+        }
     }
 
     #[test]

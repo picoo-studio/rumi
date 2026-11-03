@@ -72,6 +72,7 @@ pub(super) fn sample() -> UiState {
             },
         ],
         input: String::new(),
+        task_pool: None,
         images: Vec::new(),
         cursor: 0,
         scroll: 0,

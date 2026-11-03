@@ -27,6 +27,8 @@ pub enum Ev {
     Milestone(String),
     /// 固定词表的公开工具状态；不携带参数、输出或推理。
     Activity(String),
+    /// Structured tool lifecycle, separate from model-authored status text.
+    Execution(crate::protocol::ExecutionState),
     /// Hidden run log. Never a chat line, never sent to the room.
     Trace(String),
     Plan(crate::agent::tools::plan::PlanUpdate),
@@ -194,6 +196,17 @@ impl TurnClock {
                 }
             }
             None => "正在等模型（inflight）".into(),
+        }
+    }
+
+    fn execution(&self) -> crate::protocol::ExecutionState {
+        match self.active.values().min_by_key(|(started, _)| *started) {
+            Some((started, tool)) => crate::protocol::ExecutionState::ToolWait {
+                tool: tool.clone(),
+                started_ms: crate::protocol::now_ms()
+                    .saturating_sub(started.elapsed().as_millis() as u64),
+            },
+            None => crate::protocol::ExecutionState::Running,
         }
     }
 
@@ -1786,6 +1799,7 @@ impl Engine {
             )
             .await?;
             clock.begin();
+            let _ = tx.send(Ev::Execution(clock.execution())).await;
             let mut pulse = tokio::time::interval(Duration::from_secs(1));
             pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -1820,6 +1834,7 @@ impl Engine {
                         }
                         clock.observe(&ev);
                         if matches!(kind, "tool.execution_start" | "tool.execution_complete" | "external_tool.requested") {
+                            let _ = tx.send(Ev::Execution(clock.execution())).await;
                             let _ = tx.send(Ev::Status(clock.status())).await;
                         }
                         let mut out = Vec::new();
@@ -2481,6 +2496,35 @@ pub fn session_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_pool_execution_tracks_overlapping_tools_without_private_arguments() {
+        let mut clock = TurnClock::new(Instant::now());
+        clock.begin();
+        assert_eq!(clock.execution(), crate::protocol::ExecutionState::Running);
+        for (id, name) in [("slow", "view"), ("fast", "bash")] {
+            clock.observe(&json!({
+                "type": "tool.execution_start",
+                "data": { "toolCallId": id, "toolName": name,
+                    "arguments": {"command": "PRIVATE"}, "description": "PRIVATE" }
+            }));
+        }
+        clock.observe(&json!({
+            "type": "tool.execution_complete",
+            "data": {"toolCallId": "fast"}
+        }));
+        let state = clock.execution();
+        assert!(
+            matches!(&state, crate::protocol::ExecutionState::ToolWait { tool, started_ms }
+            if tool == "view" && *started_ms <= crate::protocol::now_ms())
+        );
+        assert!(!serde_json::to_string(&state).unwrap().contains("PRIVATE"));
+        clock.observe(&json!({
+            "type": "tool.execution_complete",
+            "data": {"toolCallId": "slow"}
+        }));
+        assert_eq!(clock.execution(), crate::protocol::ExecutionState::Running);
+    }
 
     #[test]
     fn session_create_uses_the_working_directory() {
@@ -3258,7 +3302,7 @@ custom-context
                 !s.contains("先看输入框")
             }
             Ev::Milestone(s) => s == "先看输入框",
-            Ev::Activity(_) | Ev::Plan(_) => true,
+            Ev::Activity(_) | Ev::Execution(_) | Ev::Plan(_) => true,
         }));
         assert_eq!(
             out.iter().filter(|e| matches!(e, Ev::Milestone(_))).count(),
@@ -3368,7 +3412,8 @@ custom-context
         );
         assert!(out.iter().all(|e| match e {
             Ev::Delta(s) | Ev::Replace(s) | Ev::Trace(s) => !s.contains("输入框还是单行"),
-            Ev::Status(_) | Ev::Milestone(_) | Ev::Activity(_) | Ev::Plan(_) => true,
+            Ev::Status(_) | Ev::Milestone(_) | Ev::Activity(_) | Ev::Execution(_) | Ev::Plan(_) =>
+                true,
         }));
         assert_eq!(finish(&acc).unwrap(), "改好了");
     }

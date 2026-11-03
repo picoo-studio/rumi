@@ -1,0 +1,214 @@
+use super::*;
+use crate::protocol::{ExecutionState, LiveTurn, TaskPool};
+
+impl Inner {
+    pub(super) fn task_pool(&self, person: &str) -> TaskPool {
+        let visible = |job: &Job| {
+            job.scope == Scope::Room
+                || job.asker == person
+                || shown_runner(job) == person
+                || job.to.as_deref() == Some(person)
+        };
+        let mut active: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| job.life == Life::Inflight)
+            .collect();
+        active.sort_by_key(|job| job.seq);
+        let mut background = active
+            .iter()
+            .filter(|job| !job.foreground && !job.chat)
+            .map(|job| match &job.execution {
+                ExecutionState::ToolWait { started_ms, .. } if !visible(job) => {
+                    ExecutionState::ToolWait {
+                        tool: "工具".into(),
+                        started_ms: *started_ms,
+                    }
+                }
+                state => state.clone(),
+            });
+        TaskPool {
+            slots: std::array::from_fn(|_| background.next()),
+            queued: self
+                .jobs
+                .values()
+                .filter(|job| job.life == Life::Queued && !job.foreground && !job.chat)
+                .count(),
+            turns: active
+                .into_iter()
+                .filter(|job| visible(job))
+                .map(|job| LiveTurn {
+                    job_id: job.id.clone(),
+                    submission_id: job.submission_id.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn update_execution(&mut self, job_id: &str, text: &str) {
+        // Empty pulses from older clients remain ordinary heartbeats.
+        if text.is_empty() {
+            return;
+        }
+        let state = match serde_json::from_str::<ExecutionState>(text) {
+            Ok(state) => state,
+            Err(error) => {
+                crate::log_err(&self.data, &format!("执行状态格式无效：{error}"));
+                return;
+            }
+        };
+        if let Some(job) = self.jobs.get_mut(job_id) {
+            if job.execution != state {
+                job.execution = state;
+                self.publish_tasks();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn submit(inner: &mut Inner, runner: &str, foreground: bool) -> String {
+        inner
+            .clients
+            .entry(runner.into())
+            .or_insert_with(Outbox::new);
+        let mut flags = AskFlags::task(None);
+        flags.managed = !foreground;
+        flags.foreground = foreground;
+        flags.loop_on = false;
+        flags.submission_id = format!("request-{runner}");
+        inner
+            .assign(runner, Scope::Room, "alice", None, runner.into(), flags)
+            .unwrap()
+    }
+
+    fn pulse(inner: &mut Inner, runner: &str, id: &str, state: &ExecutionState) {
+        inner.on_client(
+            runner,
+            ClientMsg::Prog {
+                job_id: id.into(),
+                scope: Scope::Room,
+                asker: "alice".into(),
+                to: None,
+                phase: Phase::Pulse,
+                text: serde_json::to_string(state).unwrap(),
+            },
+        );
+    }
+
+    fn published(inner: &Inner) -> TaskPool {
+        inner.clients["observer"]
+            .inner
+            .lock()
+            .unwrap()
+            .q
+            .iter()
+            .rev()
+            .find_map(
+                |item| match serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap() {
+                    ServerMsg::Tasks { pool, .. } => pool,
+                    _ => None,
+                },
+            )
+            .expect("subscriber did not receive a pool snapshot")
+    }
+
+    #[tokio::test]
+    async fn task_pool_tracks_three_slots_queue_tool_lifecycle_and_release() {
+        let data = std::env::temp_dir().join(format!("rumi-pool-{}", nid()));
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = hub.inner.lock().await;
+            inner.clients.insert("observer".into(), Outbox::new());
+            inner.on_client("observer", ClientMsg::Tasks);
+            assert!(published(&inner).slots.iter().all(Option::is_none));
+            let a = submit(&mut inner, "a", false);
+            let b = submit(&mut inner, "b", false);
+            let c = submit(&mut inner, "c", false);
+            let d = submit(&mut inner, "d", false);
+            let background_ids = [a.clone(), b.clone(), c.clone(), d.clone()];
+            let front = submit(&mut inner, "dialogue", true);
+            let pool = published(&inner);
+            assert_eq!(
+                pool.slots,
+                std::array::from_fn(|_| Some(ExecutionState::Running))
+            );
+            assert_eq!(pool.queued, 1);
+            assert_eq!(pool.turns.len(), 4);
+            assert!(!pool.turns.iter().any(|turn| turn.job_id == d));
+            let wait = ExecutionState::ToolWait {
+                tool: "view".into(),
+                started_ms: now_ms(),
+            };
+            pulse(&mut inner, "outsider", &a, &wait);
+            assert_eq!(published(&inner), pool, "wrong host changed slot state");
+            pulse(&mut inner, "a", &a, &wait);
+            assert_eq!(published(&inner).slots[0], Some(wait));
+            pulse(&mut inner, "a", &a, &ExecutionState::Running);
+            assert_eq!(published(&inner).slots[0], Some(ExecutionState::Running));
+            inner.finish_inflight("a", &a, Phase::Done, "完成".into());
+            assert_eq!(published(&inner).queued, 0);
+            assert_eq!(published(&inner).slots.iter().flatten().count(), 3);
+            assert!(inner.jobs[&d].life == Life::Inflight);
+            for (runner, id) in [("b", b), ("c", c), ("d", d)] {
+                inner.finish_inflight(runner, &id, Phase::Done, "完成".into());
+            }
+            assert!(published(&inner).slots.iter().all(Option::is_none));
+            assert!(inner.jobs[&front].life == Life::Inflight);
+            for id in background_ids {
+                assert!(
+                    crate::jobs::task::load(&data, &id).is_some(),
+                    "finished background task {id} must remain persisted"
+                );
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_pool_redacts_private_tools_and_excludes_held_jobs_from_slots() {
+        let data = std::env::temp_dir().join(format!("rumi-pool-private-{}", nid()));
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = hub.inner.lock().await;
+            let id = submit(&mut inner, "worker", false);
+            let job = inner.jobs.get_mut(&id).unwrap();
+            job.scope = Scope::Dm;
+            job.to = Some("worker".into());
+            job.execution = ExecutionState::ToolWait {
+                tool: "private-tool".into(),
+                started_ms: 12,
+            };
+            let wait = submit(&mut inner, "worker", false);
+            inner.jobs.get_mut(&wait).unwrap().held = true;
+            let outsider = inner.task_pool("outsider");
+            assert!(outsider.turns.is_empty());
+            assert_eq!(outsider.queued, 1);
+            assert_eq!(outsider.slots.iter().flatten().count(), 1);
+            assert_eq!(
+                outsider.slots[0],
+                Some(ExecutionState::ToolWait {
+                    tool: "工具".into(),
+                    started_ms: 12
+                })
+            );
+            for person in ["alice", "worker"] {
+                let pool = inner.task_pool(person);
+                assert_eq!(pool.turns.len(), 1);
+                assert_eq!(pool.turns[0].submission_id, "request-worker");
+                assert!(matches!(&pool.slots[0],
+                    Some(ExecutionState::ToolWait { tool, .. }) if tool == "private-tool"));
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
