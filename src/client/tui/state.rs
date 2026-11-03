@@ -128,6 +128,7 @@ pub(super) struct UiState {
     pub(super) unread: HashSet<String>,
     pub(super) login: String,
     pub(super) host_name: String,
+    pub(super) linked_device_count: usize,
     pub(super) busy: bool,
     pub(super) want_join: Option<String>,
     pub(super) view_h: u16,

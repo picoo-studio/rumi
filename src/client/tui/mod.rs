@@ -118,6 +118,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         unread: HashSet::new(),
         login,
         host_name,
+        linked_device_count: crate::client::device::linked_device_count(&opts.data),
         busy: false,
         want_join: None,
         view_h: 1,
