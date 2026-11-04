@@ -677,8 +677,14 @@ pub fn on_plan_update(
     let mut rec = load(data, &id)?;
     let now = crate::protocol::now_ms();
     if let Some(meta) = meta {
-        if !meta.goal.trim().is_empty() && rec.requirement_updates.is_empty() {
-            rec.goal = meta.goal.trim().to_string();
+        if !meta.goal.trim().is_empty() {
+            rec.title = crate::agent::prompt::clip_head(
+                meta.goal.trim().lines().next().unwrap_or_default(),
+                200,
+            );
+            if rec.requirement_updates.is_empty() {
+                rec.goal = meta.goal.trim().to_string();
+            }
         }
         if !meta.scope.trim().is_empty() {
             rec.scope_note = meta.scope.trim().to_string();
@@ -775,6 +781,21 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
     tasks.retain(|task| !deleted.contains(&task.id));
     for task in &mut tasks {
         if let Some(rec) = recs.get(&task.id) {
+            // 旧记录的 goal 可能已更新，而 title 仍是最初请求；续派记录则保留完整 goal。
+            let title = if rec.requirement_updates.is_empty() || rec.title.trim().is_empty() {
+                rec.goal.trim()
+            } else {
+                rec.title.trim()
+            };
+            let title = if title.is_empty() {
+                rec.title.trim()
+            } else {
+                title
+            };
+            if !title.is_empty() {
+                task.title =
+                    crate::agent::prompt::clip_head(title.lines().next().unwrap_or_default(), 200);
+            }
             task.kind = kind_str(rec.kind).into();
             task.source = rec.source.kind.as_str().into();
             task.cron = cron_of(&rec.source.submission_id)
@@ -1123,8 +1144,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(after.goal, merged.goal);
+        assert_eq!(after.title, "不完整摘要");
+        assert_eq!(after.original_request, initial.original_request);
+        assert_eq!(after.requirement_updates, merged.requirement_updates);
+        assert_eq!(
+            view(
+                &data,
+                &[row(&initial.id, "task", "inflight", "room")],
+                "alice"
+            )[0]
+            .title,
+            after.title
+        );
         assert_eq!(after.acceptance.len(), 3);
         assert!(after.acceptance.contains(&"原验收".into()));
+        for title in ["二次摘要", "连续摘要"] {
+            let after = on_plan_update(
+                &data,
+                &initial.id,
+                "worker-fiction",
+                None,
+                Some(&crate::protocol::PlanMeta {
+                    goal: format!("{title}\n仅供展示"),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            assert_eq!(after.title, title);
+            assert_eq!(after.goal, merged.goal);
+            assert_eq!(after.original_request, initial.original_request);
+            assert_eq!(after.requirement_updates, merged.requirement_updates);
+            assert_eq!(after.acceptance.len(), 3);
+            assert_eq!(
+                view(
+                    &data,
+                    &[row(&initial.id, "task", "inflight", "room")],
+                    "alice"
+                )[0]
+                .title,
+                title
+            );
+        }
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -1302,6 +1362,75 @@ mod tests {
         );
         let c = tasks.iter().find(|t| t.id == "chat-run").unwrap();
         assert_eq!(c.source, "chat");
+    }
+
+    #[test]
+    fn titles_follow_repeated_plan_updates_and_survive_step_and_job_updates() {
+        let data = tmp("titles");
+        let initial = on_job(&data, &ev("titles", "", "inflight", "task")).unwrap();
+        let rows = [row("titles", "task", "inflight", "room")];
+        for title in ["A", "B", "C"] {
+            let goal = format!("\n {title}\n完整目标 ");
+            let rec = on_plan_update(
+                &data,
+                "titles",
+                "worker",
+                None,
+                Some(&crate::protocol::PlanMeta {
+                    goal,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            assert_eq!(rec.title, title);
+            assert_eq!(rec.goal, format!("{title}\n完整目标"));
+            assert_eq!(rec.original_request, initial.original_request);
+            assert_eq!(load(&data, "titles").unwrap(), rec);
+            let shown = view(&data, &rows, "alice").remove(0);
+            assert_eq!(shown.title, title);
+            assert_eq!(shown.goal, rec.goal);
+        }
+        on_plan(&data, "titles", "worker", &[]).unwrap();
+        on_plan_update(
+            &data,
+            "titles",
+            "worker",
+            None,
+            Some(&crate::protocol::PlanMeta {
+                goal: " \n ".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let rec = on_job(&data, &ev("child", "titles", "done", "task")).unwrap();
+        assert_eq!(rec.title, "C");
+        assert_eq!(rec.goal, "C\n完整目标");
+        assert_eq!(view(&data, &rows, "alice")[0].title, "C");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn legacy_titles_fall_back_without_rewriting_records() {
+        let data = tmp("legacy-title");
+        let rows = [row("legacy", "task", "inflight", "room")];
+        assert_eq!(view(&data, &rows, "alice")[0].title, "做 legacy");
+        for (title, goal, expected) in [
+            ("旧标题", "\n 新目标\n完整正文", "新目标"),
+            ("", "新目标", "新目标"),
+            ("已存标题", "", "已存标题"),
+            ("", "", "做 legacy"),
+        ] {
+            let rec = TaskRecord {
+                id: "legacy".into(),
+                title: title.into(),
+                goal: goal.into(),
+                ..Default::default()
+            };
+            save(&data, &rec).unwrap();
+            assert_eq!(view(&data, &rows, "alice")[0].title, expected);
+            assert_eq!(load(&data, "legacy").unwrap(), rec);
+        }
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

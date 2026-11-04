@@ -255,7 +255,7 @@ rumi device sync：读取 tailscale status --json，把当前 tailnet 设备名�
 /agent 列出挂载。/agent 名字 在这台机器挂一个独立 copilot，写入 agents.json，断线、重启都还在。agents/名字.md 有正文才算这个 agent，正文是职责，缺一边不算。/agent 名字 --cwd 目录 --context 文件 给它单独的工作目录和角色文件（都要存在，~ 会展开）。角色正文不进房间，列表只显示目录和有没有上下文。/agent -名字 卸下。就绪是进程已起来，在线是主人在、进程还在拉起，已挂是主人不在。对 rumi 说「建一个叫名字的 agent」同样挂上，没名字会问。
 /update 编译、安装到 PATH/当前落点，并重启本机 hub 和 TUI；hub 重启失败仍会重启 TUI并提示原因。/restart 只重启 TUI。/reload 重启本机 hub 和当前 TUI，不编译；其他客户端会断线重连，执行中的任务会中断。/stop 停下。/clear 清空当前这列，重开一列。/compact 过滤闲聊、归并同类 task 摘要并压缩当前列上下文；保留聊天展示和原始任务记录。
 / 和 @ 用 Tab 补全。自己的话在右边。
-没名字时，输入 /name 起名，Tab 补本机名。记住之后下次直接进。/name 可改。本机连不上 hub 时，会在后台拉起一个。本机 hub 比当前二进制旧时，只在确认实时任务为空后自动重启；有任务或旧 hub 无法报告状态时保留，不从历史记录猜数量。
+没名字时，输入 /name 起名，Tab 补本机名。记住之后下次直接进。/name 可改。本机连不上 hub 时，会在后台拉起一个。本机 hub 比当前二进制旧时只提示，不自动替换或重启；需要更新时由用户显式执行 /reload 或 /update。
 同一台机器上再开一个客户端是另一个座位，不会把先开的踢掉。已提交还没入账的话会留到重连后补发，同一句不会记两次。
 断线原因写在 error.log，房间里留一行。对话在 log/chat，每轮 copilot 全文在 log/t/。断了会重连，未完成的任务会重新向 hub 申请。/reconnect 手动重连。/stop 才清队列。"
     );
@@ -281,7 +281,7 @@ pub fn data_dir(flag: Option<&str>) -> PathBuf {
 pub async fn ensure_hub(host: &str, port: u16, token: &str, data: &Path) -> Result<(), String> {
     if can_connect(host, port).await {
         if is_loopback(host) {
-            replace_stale_hub(host, port, token, data).await?;
+            note_stale_hub(data);
         }
         return Ok(());
     }
@@ -406,85 +406,27 @@ fn publish_hub_meta(data: &Path, launch: HubLaunch) -> Result<(), String> {
 
 static HUB_NOTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// 最近一次延后换 hub 的提示，取走即清。
+/// 最近一次旧 hub 的手动更新提示，取走即清。
 pub(crate) fn take_hub_note() -> Option<String> {
     HUB_NOTE.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-async fn active_jobs(host: &str, port: u16, token: &str) -> Result<Option<usize>, String> {
-    use crate::protocol::{ClientKind, ClientMsg, ServerMsg};
-    use crate::wire::{read_msg, write_msg};
-
-    timeout(Duration::from_secs(2), async {
-        let mut sock = TcpStream::connect((host, port)).await?;
-        write_msg(
-            &mut sock,
-            &ClientMsg::Join {
-                name: "hub-status".into(),
-                token: token.into(),
-                agent: false,
-                editor: false,
-                silent: true,
-                device: String::new(),
-                client_kind: ClientKind::Unknown,
-                session: String::new(),
-            },
-        )
-        .await?;
-        match read_msg::<ServerMsg>(&mut sock).await? {
-            ServerMsg::Ok { active_jobs, .. } => Ok(active_jobs),
-            ServerMsg::Err { message } => Err(std::io::Error::other(message)),
-            _ => Err(std::io::Error::other("hub 状态没有回应")),
-        }
-    })
-    .await
-    .map_err(|_| "查询 hub 实时任务超时".to_string())?
-    .map_err(|e| format!("查询 hub 实时任务失败: {e}"))
-}
-
-fn deferred_hub_note(active: Option<usize>) -> Option<String> {
-    match active {
-        Some(0) | None => None,
-        Some(active) => Some(format!("有 {active} 个任务在跑，hub 待空闲后再换")),
-    }
-}
-
-async fn replace_stale_hub(host: &str, port: u16, token: &str, data: &Path) -> Result<(), String> {
+fn note_stale_hub(data: &Path) {
     // 没有 hub.json 的老 hub，或 exe 不是这次的二进制，不动。
     let Some(meta) = read_hub_meta(data) else {
-        return Ok(());
+        return;
     };
     let Ok(exe) = current_exe_path() else {
-        return Ok(());
+        return;
     };
     let Some(build) = exe_build(&exe) else {
-        return Ok(());
+        return;
     };
     if !hub_is_old(&meta.exe, &meta.build, &exe.to_string_lossy(), &build) {
-        return Ok(());
+        return;
     }
-    // 只信 hub 内存中的执行状态；旧版本或查询失败不猜数量，也不冒险中断任务。
-    let active = match active_jobs(host, port, token).await {
-        Ok(active) => active,
-        Err(error) => {
-            crate::log_err(data, &error);
-            None
-        }
-    };
-    if active != Some(0) {
-        *HUB_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = deferred_hub_note(active);
-        return Ok(());
-    }
-    stop_hub(meta.pid, host, port).await;
-    if can_connect(host, port).await {
-        return Err("旧 hub 停不掉".into());
-    }
-    let launch = meta.launch.unwrap_or_else(|| HubLaunch {
-        host: host.into(),
-        port,
-        http_port: 0,
-    });
-    start_and_wait(host, token, data, &launch).await
+    *HUB_NOTE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some("本机 hub 版本较旧，未自动重启；需要更新时请手动执行 /reload 或 /update".into());
 }
 
 pub(crate) async fn reload_hub(
@@ -730,110 +672,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn stale_hub_note_only_reports_confirmed_active_jobs() {
-        assert_eq!(deferred_hub_note(Some(0)), None);
-        assert_eq!(
-            deferred_hub_note(Some(2)).as_deref(),
-            Some("有 2 个任务在跑，hub 待空闲后再换")
-        );
-        assert_eq!(deferred_hub_note(None), None);
-    }
-
     #[tokio::test]
-    async fn stale_hub_live_count_ignores_archive_and_checks_token() {
-        let dir = scratch();
-        crate::jobs::persist(
-            &dir,
-            "orphan",
-            "alice",
-            "worker",
-            "inflight",
-            "old task",
-            "",
-            crate::protocol::now_ms(),
-        );
-        let archived = std::fs::read(dir.join("log/jobs")).unwrap();
-        let hub = start_hub("127.0.0.1", 0, "secret".into(), dir.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            active_jobs("127.0.0.1", hub.addr.port(), "secret")
-                .await
-                .unwrap(),
-            Some(0)
-        );
-        assert!(active_jobs("127.0.0.1", hub.addr.port(), "wrong")
-            .await
-            .unwrap_err()
-            .contains("token 不对"));
-        assert_eq!(std::fs::read(dir.join("log/jobs")).unwrap(), archived);
-        assert!(!dir.join("log/chat").exists());
-        assert!(!dir.join("hist.json").exists());
-        hub.shutdown().await;
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn stale_hub_legacy_or_failed_query_never_restarts_or_invents_count() {
+    async fn connecting_and_reconnecting_never_replace_running_hub() {
         use crate::protocol::ClientMsg;
         use crate::wire::{read_msg, write_msg};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
         use tokio::net::TcpListener;
 
         let dir = scratch();
         let exe = current_exe_path().unwrap();
-        let meta = HubMeta {
-            pid: 2_000_000_000,
+        let mut meta = HubMeta {
+            pid: std::process::id(),
             exe: exe.to_string_lossy().into_owned(),
             build: "old".into(),
             launch: None,
         };
-        write_hub_meta(&dir, &meta).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            for reply in [
-                Some(serde_json::json!({
-                    "t": "ok", "name": "~legacy", "peers": [], "room": [], "dm": []
-                })),
-                Some(serde_json::json!({"t": "err", "message": "unavailable"})),
-                Some(serde_json::json!({"t": "ok", "active_jobs": "invalid"})),
-                Some(serde_json::json!({
-                    "t": "ok", "name": "~busy", "peers": [], "room": [], "dm": [],
-                    "active_jobs": 2
-                })),
-                None,
-            ] {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                assert!(matches!(
-                    read_msg::<ClientMsg>(&mut sock).await.unwrap(),
-                    ClientMsg::Join {
-                        silent: true,
-                        agent: false,
-                        editor: false,
-                        ..
+        let _ = take_hub_note();
+        for reply in [
+            serde_json::json!({
+                "t": "ok", "name": "~idle", "peers": [], "room": [], "dm": [],
+                "active_jobs": 0
+            }),
+            serde_json::json!({
+                "t": "ok", "name": "~busy", "peers": [], "room": [], "dm": [],
+                "active_jobs": 2
+            }),
+            serde_json::json!({
+                "t": "ok", "name": "~legacy", "peers": [], "room": [], "dm": []
+            }),
+            serde_json::json!({"t": "err", "message": "unavailable"}),
+            serde_json::json!({"t": "ok", "active_jobs": "invalid"}),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let queries = Arc::new(AtomicUsize::new(0));
+            let observed = queries.clone();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    if read_msg::<ClientMsg>(&mut sock).await.is_ok() {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        write_msg(&mut sock, &reply).await.unwrap();
                     }
-                ));
-                if let Some(reply) = reply {
-                    write_msg(&mut sock, &reply).await.unwrap();
+                }
+            });
+            for state in ["old", "current", "other-exe", "missing"] {
+                meta.build = if state == "current" {
+                    exe_build(&exe).unwrap()
                 } else {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    "old".into()
+                };
+                meta.exe = if state == "other-exe" {
+                    "/other/rumi".into()
+                } else {
+                    exe.to_string_lossy().into_owned()
+                };
+                write_hub_meta(&dir, &meta).unwrap();
+                if state == "missing" {
+                    std::fs::remove_file(hub_meta_path(&dir)).unwrap();
+                }
+                let before = std::fs::read(hub_meta_path(&dir)).ok();
+                for _ in 0..2 {
+                    timeout(
+                        Duration::from_secs(1),
+                        ensure_hub("127.0.0.1", port, "secret", &dir),
+                    )
+                    .await
+                    .expect("connecting must not wait for a task query or restart")
+                    .unwrap();
+                    let note = take_hub_note();
+                    if state == "old" {
+                        assert!(note.unwrap().contains("未自动重启"));
+                    } else {
+                        assert_eq!(note, None);
+                    }
+                    assert_eq!(std::fs::read(hub_meta_path(&dir)).ok(), before);
+                    assert!(can_connect("127.0.0.1", port).await);
+                    assert_eq!(queries.load(Ordering::SeqCst), 0);
+                    assert!(!server.is_finished());
                 }
             }
-        });
-        for active in [None, None, None, Some(2), None] {
-            replace_stale_hub("127.0.0.1", port, "", &dir)
-                .await
-                .unwrap();
-            let expected_note =
-                active.map(|count| format!("有 {count} 个任务在跑，hub 待空闲后再换"));
-            assert_eq!(take_hub_note(), expected_note);
-            assert_eq!(read_hub_meta(&dir), Some(meta.clone()));
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
         }
-        server.await.unwrap();
-        let errors = std::fs::read_to_string(dir.join("error.log")).unwrap();
-        assert!(errors.contains("查询 hub 实时任务失败"));
-        assert!(errors.contains("查询 hub 实时任务超时"));
+        assert!(!dir.join("error.log").exists());
+        assert!(!dir.join("log").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

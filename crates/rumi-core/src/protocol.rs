@@ -905,7 +905,8 @@ mod task_scheduling_tests {
         let old: ClientMsg =
             serde_json::from_str(r#"{"t":"task","text":"work","runner":"a","to":null}"#).unwrap();
         assert!(
-            matches!(old, ClientMsg::Task { priority: 0, resources, .. } if resources.is_empty())
+            matches!(old, ClientMsg::Task { priority: 0, resources, depends_on, .. }
+                if resources.is_empty() && depends_on.is_empty())
         );
         let msg = ClientMsg::TaskUpdate {
             id: "exact".into(),
@@ -917,10 +918,32 @@ mod task_scheduling_tests {
         let decoded: ClientMsg =
             serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
         assert!(
-            matches!(decoded, ClientMsg::TaskUpdate { id, priority: Some(-3), resources: Some(resources), .. }
-            if id == "exact" && resources == ["shared"])
+            matches!(decoded, ClientMsg::TaskUpdate { id, priority: Some(-3), resources: Some(resources), depends_on: Some(dependencies), .. }
+            if id == "exact" && resources == ["shared"] && dependencies == ["upstream"])
+        );
+        for (json, expected) in [
+            (r#"{"t":"task_update","id":"exact","priority":1}"#, None),
+            (
+                r#"{"t":"task_update","id":"exact","depends_on":[]}"#,
+                Some(Vec::<String>::new()),
+            ),
+        ] {
+            let decoded: ClientMsg = serde_json::from_str(json).unwrap();
+            assert!(
+                matches!(decoded, ClientMsg::TaskUpdate { depends_on, .. } if depends_on == expected)
+            );
+        }
+        let submitted: ClientMsg = serde_json::from_str(
+            r#"{"t":"task","text":"work","runner":"a","resources":["file:/repo/src/lib.rs"],"depends_on":["upstream"]}"#,
+        ).unwrap();
+        let decoded: ClientMsg =
+            serde_json::from_str(&serde_json::to_string(&submitted).unwrap()).unwrap();
+        assert!(
+            matches!(decoded, ClientMsg::Task { resources, depends_on, .. }
+            if resources == ["file:/repo/src/lib.rs"] && depends_on == ["upstream"])
         );
     }
+
 }
 
 pub fn valid_name(name: &str) -> bool {

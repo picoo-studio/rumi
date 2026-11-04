@@ -89,7 +89,7 @@ pub(super) fn steps_or_plan(task: &Task, plan: Option<&[Todo]>) -> Vec<TaskStep>
         .collect()
 }
 
-/// 详情「内容」：目标 / 范围与禁区 / 步骤 N/M / 验收 / 底部 dim 元信息。
+/// 详情「内容」：标题 / 完整目标 / 范围与禁区 / 步骤 N/M / 验收 / 底部 dim 元信息。
 /// 实时进展紧跟运行步骤；没有运行步骤时保留任务级展示。
 pub(super) fn detail(
     task: &Task,
@@ -99,16 +99,16 @@ pub(super) fn detail(
 ) -> Vec<Detail> {
     let paused = task.status == "paused";
     let mut live = live.filter(|x| !x.is_empty() && !paused);
-    let goal = if task.goal.trim().is_empty() {
-        &task.title
-    } else {
-        &task.goal
-    };
     let mut out = vec![
         Detail::Blank,
-        Detail::Head("目标".into()),
-        Detail::Body(goal.trim().to_string()),
+        Detail::Head("标题".into()),
+        Detail::Body(task.title.trim().to_string()),
     ];
+    if !task.goal.trim().is_empty() && task.goal.trim() != task.title.trim() {
+        out.push(Detail::Blank);
+        out.push(Detail::Head("目标".into()));
+        out.push(Detail::Body(task.goal.trim().to_string()));
+    }
     if (!task.no_go.is_empty() || !task.scope_note.is_empty()) && !steps.is_empty() {
         out.push(Detail::Blank);
         out.push(Detail::Head("范围与禁区".into()));
@@ -282,6 +282,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn scheduling_resources_and_dependencies_survive_snapshot_and_render() {
+        let mut task = task();
+        task.resources = vec!["file:/repo/src/lib.rs".into(), "device:fixture".into()];
+        task.depends_on = vec!["upstream".into()];
+        let mut json = serde_json::to_value(&task).unwrap();
+        let decoded: Task = serde_json::from_value(json.clone()).unwrap();
+        let details = detail(&decoded, &[], None, "");
+        assert!(details.iter().any(|line| matches!(line, Detail::Meta(text)
+            if text == "资源：file:/repo/src/lib.rs, device:fixture")));
+        assert!(details.iter().any(|line| matches!(line, Detail::Meta(text)
+            if text == "依赖：upstream")));
+        json.as_object_mut().unwrap().remove("depends_on");
+        let legacy: Task = serde_json::from_value(json).unwrap();
+        assert!(legacy.depends_on.is_empty());
+    }
+
     fn steps() -> Vec<TaskStep> {
         (1..=3)
             .map(|n| TaskStep {
@@ -290,6 +307,27 @@ mod tests {
                 ..TaskStep::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn detail_uses_shared_title_and_keeps_complete_goal() {
+        let mut task = task();
+        for title in ["A", "B", "C"] {
+            task.title = title.into();
+            task.goal = "原始需求\n\n追加要求".into();
+            let rows = detail(&task, &[], None, "");
+            assert_eq!(rows[1], Detail::Head("标题".into()));
+            assert_eq!(rows[2], Detail::Body(title.into()));
+            assert!(rows.windows(2).any(|pair| {
+                pair == [Detail::Head("目标".into()), Detail::Body(task.goal.clone())]
+            }));
+        }
+        for goal in ["", "C", " C \n"] {
+            task.goal = goal.into();
+            let rows = detail(&task, &[], None, "");
+            assert_eq!(rows[2], Detail::Body("C".into()));
+            assert!(!rows.contains(&Detail::Head("目标".into())));
+        }
     }
 
     #[test]

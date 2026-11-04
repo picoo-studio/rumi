@@ -287,8 +287,331 @@ mod tests {
             .count()
     }
 
+    #[test]
+    fn resource_keys_are_explicit_normalized_and_reject_invalid_values() {
+        assert_eq!(
+            normalize_resources(vec![
+                " file:/repo/src/lib.rs ".into(),
+                "device:fixture".into(),
+                "file:/repo/src/lib.rs".into(),
+            ])
+            .unwrap(),
+            ["device:fixture", "file:/repo/src/lib.rs"]
+        );
+        for key in ["", "  ", "file:\n/repo"] {
+            assert!(normalize_resources(vec![key.into()]).is_err());
+        }
+    }
+
     #[tokio::test]
-    async fn spare_slots_skip_runner_workspace_and_resource_conflicts() {
+    async fn dependency_validation_rejects_cycles_missing_private_and_partial_ids() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            submit(&mut inner, "worker", 0, &["shared"]);
+            let a = submit(&mut inner, "worker", 0, &["shared"]);
+            let b = submit(&mut inner, "worker", 0, &["shared"]);
+            let c = submit(&mut inner, "worker", 0, &["shared"]);
+            inner
+                .update_task("owner", &b, None, None, Some(vec![a.clone()]))
+                .unwrap();
+            inner
+                .update_task(
+                    "owner",
+                    &c,
+                    None,
+                    None,
+                    Some(vec![b.clone(), a.clone(), b.clone()]),
+                )
+                .unwrap();
+            let mut expected = vec![a.clone(), b.clone()];
+            expected.sort();
+            assert_eq!(
+                crate::jobs::task::load(&data, &c).unwrap().depends_on,
+                expected
+            );
+            for dependencies in [
+                vec![a.clone()],
+                vec![c.clone()],
+                vec!["missing".into()],
+                vec![b[..4].into()],
+            ] {
+                assert!(inner
+                    .update_task("owner", &a, Some(99), None, Some(dependencies))
+                    .is_err());
+                assert_eq!(inner.jobs[&a].priority, 0);
+                assert!(inner.jobs[&a].depends_on.is_empty());
+                assert!(crate::jobs::task::load(&data, &a)
+                    .unwrap()
+                    .depends_on
+                    .is_empty());
+                assert!(load_queue(&data).unwrap()[&a].depends_on.is_empty());
+            }
+            assert!(inner
+                .update_task("other", &c, None, None, Some(vec![]))
+                .is_err());
+
+            let mut flags = AskFlags::task(None);
+            flags.managed = true;
+            flags.loop_on = false;
+            let private = inner
+                .assign(
+                    "worker",
+                    Scope::Dm,
+                    "other",
+                    Some("worker".into()),
+                    "private".into(),
+                    flags,
+                )
+                .unwrap();
+            assert!(inner
+                .validate_dependencies("owner", "", vec![private.clone()])
+                .is_err());
+            assert_eq!(
+                inner
+                    .validate_dependencies("other", "", vec![private.clone()])
+                    .unwrap(),
+                [private]
+            );
+
+            let mut record = crate::jobs::task::load(&data, &b).unwrap();
+            record.depends_on = vec![c.clone()];
+            crate::jobs::task::save(&data, &record).unwrap();
+            assert!(inner.validate_dependencies("owner", "", vec![c]).is_err());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dependencies_wait_for_the_whole_chain_without_blocking_independent_work() {
+        use crate::jobs::task::{PendingContinuation, TaskStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let upstream = submit(&mut inner, "worker", 0, &[]);
+            let mut flags = AskFlags::task(None);
+            flags.managed = true;
+            flags.loop_on = false;
+            flags.priority = 99;
+            flags.depends_on = vec![upstream.clone()];
+            let dependent = inner
+                .assign(
+                    "worker",
+                    Scope::Room,
+                    "owner",
+                    None,
+                    "dependent".into(),
+                    flags,
+                )
+                .unwrap();
+            assert!(inner.jobs[&dependent].life == Life::Queued);
+            let independent = submit(&mut inner, "worker", -1, &[]);
+            assert!(inner.jobs[&independent].life == Life::Inflight);
+            inner.jobs.remove(&upstream);
+            let mut record = crate::jobs::task::load(&data, &upstream).unwrap();
+            for status in [
+                TaskStatus::Queued,
+                TaskStatus::Running,
+                TaskStatus::Paused,
+                TaskStatus::Blocked,
+                TaskStatus::Failed,
+                TaskStatus::Cancelled,
+            ] {
+                record.status = status;
+                crate::jobs::task::save(&data, &record).unwrap();
+                assert!(!inner.eligible(&inner.jobs[&dependent]), "{status:?}");
+            }
+            record.status = TaskStatus::Done;
+            record.pending.push(PendingContinuation {
+                runner: "offline".into(),
+                ..Default::default()
+            });
+            crate::jobs::task::save(&data, &record).unwrap();
+            assert!(!inner.eligible(&inner.jobs[&dependent]));
+            record.pending.clear();
+            record.deleted = true;
+            crate::jobs::task::save(&data, &record).unwrap();
+            assert!(!inner.eligible(&inner.jobs[&dependent]));
+            std::fs::remove_file(data.join(format!("log/task/{upstream}.json"))).unwrap();
+            assert!(!inner.eligible(&inner.jobs[&dependent]));
+            record.deleted = false;
+            crate::jobs::task::save(&data, &record).unwrap();
+
+            let mut flags = AskFlags::task(None);
+            flags.managed = true;
+            flags.loop_on = false;
+            flags.parent = upstream.clone();
+            flags.resources = vec!["shared".into()];
+            let child = inner
+                .assign(
+                    "worker",
+                    Scope::Room,
+                    "owner",
+                    None,
+                    "continuation".into(),
+                    flags,
+                )
+                .unwrap();
+            assert_eq!(
+                crate::jobs::task::owner(&data, &child),
+                Some(upstream.clone())
+            );
+            assert!(inner
+                .validate_dependencies("owner", "", vec![child.clone()])
+                .is_err());
+            assert_eq!(
+                inner
+                    .validate_dependencies("owner", "", vec![upstream.clone()])
+                    .unwrap(),
+                [upstream.clone()]
+            );
+            let mut record = crate::jobs::task::load(&data, &upstream).unwrap();
+            record.status = TaskStatus::Done;
+            crate::jobs::task::save(&data, &record).unwrap();
+            assert!(!inner.eligible(&inner.jobs[&dependent]));
+            inner.jobs.remove(&child);
+            inner.schedule();
+            assert!(inner.jobs[&dependent].life == Life::Inflight);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dependency_updates_rollback_both_stores_and_clear_explicitly() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let upstream = submit(&mut inner, "worker", 0, &["shared"]);
+            let dependent = submit(&mut inner, "worker", 0, &["shared"]);
+            let dependencies = vec![upstream.clone()];
+            assert!(inner
+                .update_task("owner", &upstream, None, None, Some(vec![]))
+                .is_err());
+            inner
+                .update_task("owner", &dependent, None, None, Some(dependencies.clone()))
+                .unwrap();
+            inner
+                .update_task("owner", &dependent, Some(3), None, None)
+                .unwrap();
+            for path in [
+                "log/queue.json.tmp".to_string(),
+                format!("log/task/{dependent}.json.tmp"),
+            ] {
+                std::fs::create_dir(data.join(&path)).unwrap();
+                assert!(inner
+                    .update_task("owner", &dependent, None, None, Some(vec![]))
+                    .is_err());
+                assert_eq!(inner.jobs[&dependent].depends_on, dependencies);
+                assert_eq!(
+                    load_queue(&data).unwrap()[&dependent].depends_on,
+                    dependencies
+                );
+                assert_eq!(
+                    crate::jobs::task::load(&data, &dependent)
+                        .unwrap()
+                        .depends_on,
+                    dependencies
+                );
+                std::fs::remove_dir(data.join(&path)).unwrap();
+            }
+            inner
+                .update_task("owner", &dependent, None, None, Some(vec![]))
+                .unwrap();
+            assert!(inner.jobs[&dependent].depends_on.is_empty());
+            assert!(load_queue(&data).unwrap()[&dependent].depends_on.is_empty());
+            assert!(crate::jobs::task::load(&data, &dependent)
+                .unwrap()
+                .depends_on
+                .is_empty());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dependencies_survive_resume_and_restart_and_legacy_data_defaults_empty() {
+        let hub = hub().await;
+        let data;
+        let dependent;
+        let upstream;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            upstream = submit(&mut inner, "worker", 0, &["file:/repo/src/lib.rs"]);
+            let root = submit(&mut inner, "worker", 0, &["file:/repo/src/lib.rs"]);
+            inner
+                .update_task("owner", &root, None, None, Some(vec![upstream.clone()]))
+                .unwrap();
+            inner
+                .control_task("owner", &root, crate::protocol::TaskAction::Pause)
+                .unwrap();
+            inner
+                .control_task("owner", &root, crate::protocol::TaskAction::Resume)
+                .unwrap();
+            dependent = inner
+                .jobs
+                .values()
+                .find(|job| job.parent == root)
+                .unwrap()
+                .id
+                .clone();
+            assert_eq!(inner.jobs[&dependent].depends_on, [upstream.clone()]);
+            assert_eq!(inner.jobs[&dependent].resources, ["file:/repo/src/lib.rs"]);
+            assert_eq!(
+                load_queue(&data).unwrap()[&dependent].depends_on,
+                [upstream.clone()]
+            );
+
+            let mut legacy = serde_json::to_value(&inner.jobs[&dependent]).unwrap();
+            legacy.as_object_mut().unwrap().remove("depends_on");
+            let legacy_data = data.join("legacy");
+            std::fs::create_dir_all(legacy_data.join("log/task")).unwrap();
+            std::fs::write(
+                legacy_data.join("log/queue.json"),
+                serde_json::to_vec(&vec![legacy]).unwrap(),
+            )
+            .unwrap();
+            assert!(load_queue(&legacy_data).unwrap()[&dependent]
+                .depends_on
+                .is_empty());
+            let mut legacy =
+                serde_json::to_value(crate::jobs::task::load(&data, &root).unwrap()).unwrap();
+            legacy.as_object_mut().unwrap().remove("depends_on");
+            std::fs::write(
+                legacy_data.join(format!("log/task/{root}.json")),
+                serde_json::to_vec(&legacy).unwrap(),
+            )
+            .unwrap();
+            assert!(crate::jobs::task::load(&legacy_data, &root)
+                .unwrap()
+                .depends_on
+                .is_empty());
+        }
+        hub.shutdown().await;
+        let restored = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = restored.inner.lock().await;
+            assert_eq!(inner.jobs[&dependent].depends_on, [upstream]);
+            inner.clients.insert("worker".into(), Outbox::new());
+            inner.schedule();
+            assert!(inner.jobs[&dependent].life == Life::Queued);
+        }
+        restored.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn overlapping_workspaces_run_in_parallel_but_shared_resources_wait() {
         let hub = hub().await;
         let data;
         {
@@ -318,19 +641,20 @@ mod tests {
             let same_runner = submit(&mut inner, "a", 200, &["api"]);
             let same_workspace = submit(&mut inner, "b", 100, &[]);
             let same_resource = submit(&mut inner, "d", 90, &["api"]);
-            assert_eq!(running(&inner), 1);
+            assert!(inner.jobs[&same_workspace].life == Life::Inflight);
+            assert_eq!(running(&inner), 2);
             let independent = submit(&mut inner, "c", -1, &[]);
             assert!(inner.jobs[&independent].life == Life::Inflight);
-            assert_eq!(running(&inner), 2);
-            for id in [&same_runner, &same_workspace, &same_resource] {
+            assert_eq!(running(&inner), 3);
+            for id in [&same_runner, &same_resource] {
                 assert!(inner.jobs[id].life == Life::Queued);
             }
             inner.jobs.remove(&active);
             inner.promote("a");
             assert!(inner.jobs[&same_runner].life == Life::Inflight);
-            assert!(inner.jobs[&same_workspace].life == Life::Queued);
+            assert!(inner.jobs[&same_workspace].life == Life::Inflight);
             assert!(inner.jobs[&same_resource].life == Life::Queued);
-            assert_eq!(running(&inner), 2);
+            assert_eq!(running(&inner), 3);
             inner.jobs.remove(&same_runner);
             inner.promote("a");
             for id in [&independent, &same_workspace, &same_resource] {
@@ -349,6 +673,17 @@ mod tests {
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
+            inner.clients.insert("owner".into(), Outbox::new());
+            std::fs::create_dir_all(data.join("agents")).unwrap();
+            std::fs::write(data.join("agents/worker-fiction.md"), "worker").unwrap();
+            inner.mounts.insert(
+                "worker-fiction".into(),
+                crate::agent::backends::Mount {
+                    owner: "owner".into(),
+                    cwd: data.to_str().unwrap().into(),
+                    ..Default::default()
+                },
+            );
             let jobs: Vec<_> = (0..4)
                 .map(|_| submit(&mut inner, "worker-fiction", 0, &[]))
                 .collect();
@@ -357,6 +692,10 @@ mod tests {
                 assert!(inner.jobs[id].life == Life::Inflight);
             }
             assert!(inner.jobs[&jobs[BACKGROUND_LIMIT]].life == Life::Queued);
+            inner.jobs.remove(&jobs[0]);
+            inner.promote("worker-fiction");
+            assert!(inner.jobs[&jobs[BACKGROUND_LIMIT]].life == Life::Inflight);
+            assert_eq!(running(&inner), BACKGROUND_LIMIT);
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -1619,17 +1958,6 @@ impl Inner {
         Ok(first)
     }
 
-    fn workspace(&self, job: &Job) -> Option<PathBuf> {
-        let mount = self.mounts.get(&shown_runner(job))?;
-        if mount.cwd.is_empty() {
-            return None;
-        }
-
-        let path = PathBuf::from(&mount.cwd);
-        // Existing paths use their canonical form, including symlink aliases.
-        Some(std::fs::canonicalize(&path).unwrap_or(path))
-    }
-
     fn conflicts(&self, left: &Job, right: &Job) -> bool {
         let root = |job: &Job| crate::jobs::task::owner(&self.data, &job.id);
         if let (Some(a), Some(b)) = (root(left), root(right)) {
@@ -1637,17 +1965,10 @@ impl Inner {
                 return true;
             }
         }
-        if left
+        left
             .resources
             .iter()
             .any(|key| right.resources.contains(key))
-        {
-            return true;
-        }
-        match (self.workspace(left), self.workspace(right)) {
-            (Some(a), Some(b)) => a.starts_with(&b) || b.starts_with(&a),
-            _ => false,
-        }
     }
 
     pub(super) fn eligible(&self, job: &Job) -> bool {

@@ -858,6 +858,77 @@ async fn task_area_restores_interrupted_work_and_todos_without_replaying() {
 }
 
 #[tokio::test]
+async fn task_titles_publish_repeated_plan_updates_and_reload_on_reconnect() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice.send(&ClientMsg::Tasks).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { .. })).await;
+    alice
+        .send(&ClientMsg::Task {
+            text: "original request".into(),
+            runner: "worker".into(),
+            to: None,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+        })
+        .await;
+    let ServerMsg::Job { job_id, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    for (title, meta_only) in [("A", true), ("B", false), ("C", true)] {
+        let goal = format!("{title}\ncomplete goal");
+        worker
+            .send(&ClientMsg::Plan {
+                job_id: job_id.clone(),
+                items: Vec::new(),
+                meta: Some(crate::protocol::PlanMeta {
+                    goal: goal.clone(),
+                    ..Default::default()
+                }),
+                meta_only,
+            })
+            .await;
+        let ServerMsg::Tasks { tasks, .. } = until(&mut alice, |msg| {
+            matches!(msg, ServerMsg::Tasks { tasks, .. }
+                if tasks.iter().any(|task| task.title == title))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].goal, goal);
+        let rec = crate::jobs::task::load(&data, &tasks[0].id).unwrap();
+        assert_eq!(rec.title, title);
+        assert_eq!(rec.original_request, "original request");
+    }
+    drop(alice);
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice.send(&ClientMsg::Tasks).await;
+    let ServerMsg::Tasks { tasks, .. } =
+        until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].title, "C");
+    assert_eq!(tasks[0].goal, "C\ncomplete goal");
+    hub.shutdown().await;
+    drop((alice, worker));
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
 async fn task_area_private_tasks_and_plans_stay_private_and_require_the_host() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
@@ -2213,6 +2284,170 @@ async fn task_scheduling_input_update_and_order_are_published_over_the_wire() {
     );
     hub.shutdown().await;
     drop((alice, worker, ghost));
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn task_dependencies_submit_update_clear_and_cli_use_the_same_contract() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    alice.send(&ClientMsg::Tasks).await;
+    until(&mut alice, |m| matches!(m, ServerMsg::Tasks { .. })).await;
+    alice
+        .send(&ClientMsg::Task {
+            text: "upstream".into(),
+            runner: "worker".into(),
+            to: None,
+            priority: 0,
+            resources: vec!["device:fixture".into()],
+            depends_on: vec![],
+        })
+        .await;
+    let ServerMsg::Tasks { tasks, .. } = until(
+        &mut alice,
+        |m| matches!(m, ServerMsg::Tasks { tasks, .. } if tasks.len() == 1),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    let upstream = tasks[0].id.clone();
+    alice
+        .send(&ClientMsg::Task {
+            text: "dependent".into(),
+            runner: "worker".into(),
+            to: None,
+            priority: 10,
+            resources: vec![],
+            depends_on: vec![upstream.clone()],
+        })
+        .await;
+    let ServerMsg::Tasks { tasks, .. } = until(
+        &mut alice,
+        |m| matches!(m, ServerMsg::Tasks { tasks, .. } if tasks.len() == 2),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    let dependent = tasks.iter().find(|task| task.id != upstream).unwrap();
+    assert_eq!(dependent.depends_on, [upstream.clone()]);
+    assert_eq!(dependent.status, "queued");
+    let id = dependent.id.clone();
+    alice
+        .send(&ClientMsg::Task {
+            text: "must not create a task".into(),
+            runner: "worker".into(),
+            to: None,
+            priority: 0,
+            resources: vec![],
+            depends_on: vec!["missing".into()],
+        })
+        .await;
+    until(
+        &mut alice,
+        |m| matches!(m, ServerMsg::Err { message } if message.contains("完整任务")),
+    )
+    .await;
+    assert_eq!(crate::jobs::task::list(&data).len(), 2);
+
+    alice
+        .send(&ClientMsg::TaskUpdate {
+            id: id.clone(),
+            priority: None,
+            resources: None,
+            depends_on: Some(vec![]),
+            from: None,
+        })
+        .await;
+    until(&mut alice, |m| {
+        matches!(m, ServerMsg::Tasks { tasks, .. }
+        if tasks.iter().any(|task| task.id == id && task.depends_on.is_empty()
+            && task.status == "inflight"))
+    })
+    .await;
+    let args: Vec<String> = vec![
+        "update".into(),
+        id.clone(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        hub.addr.port().to_string(),
+        "--from".into(),
+        "alice".into(),
+        "--depends-on".into(),
+        upstream.clone(),
+    ];
+    assert_eq!(
+        crate::task_cli::entry(&args).await,
+        1,
+        "inflight dependency edits must fail"
+    );
+
+    let pause: Vec<String> = vec![
+        "pause".into(),
+        id.clone(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        hub.addr.port().to_string(),
+        "--from".into(),
+        "alice".into(),
+    ];
+    assert_eq!(crate::task_cli::entry(&pause).await, 0);
+    assert_eq!(
+        crate::task_cli::entry(&args).await,
+        1,
+        "pause must await cancellation acknowledgement"
+    );
+    until(
+        &mut worker,
+        |m| matches!(m, ServerMsg::Cancel { job_id } if job_id == &id),
+    )
+    .await;
+    worker
+        .send(&ClientMsg::Prog {
+            job_id: id.clone(),
+            scope: Scope::Room,
+            asker: "alice".into(),
+            to: None,
+            phase: Phase::Error,
+            text: STOPPED.into(),
+        })
+        .await;
+    until(&mut alice, |m| {
+        matches!(m, ServerMsg::Prog { job_id, phase: Phase::Error, .. }
+        if job_id == &id)
+    })
+    .await;
+    assert_eq!(crate::task_cli::entry(&args).await, 0);
+    assert_eq!(
+        crate::jobs::task::load(&data, &id).unwrap().depends_on,
+        [upstream]
+    );
+    let mut clear = args[..args.len() - 2].to_vec();
+    clear.push("--clear-depends-on".into());
+    assert_eq!(crate::task_cli::entry(&clear).await, 0);
+    assert!(crate::jobs::task::load(&data, &id)
+        .unwrap()
+        .depends_on
+        .is_empty());
+    let mut invalid = clear;
+    invalid.pop();
+    invalid.extend(["--depends-on".into(), "missing".into()]);
+    assert_eq!(crate::task_cli::entry(&invalid).await, 1);
+    assert!(crate::jobs::task::load(&data, &id)
+        .unwrap()
+        .depends_on
+        .is_empty());
+    hub.shutdown().await;
+    drop((alice, worker));
     std::fs::remove_dir_all(data).unwrap();
 }
 

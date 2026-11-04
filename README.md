@@ -41,14 +41,17 @@ Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可
 列表、详情及 current 会话在内容溢出时显示竖向滚动条；滚轮按悬停区域滚动。
 
 - `/task [@agent] 内容` 新建独立任务；房间默认交给 `rumi-bot`，私信交给当前对方。
-  后台全局最多 3 项并行；仅同任务链、工作区路径重叠或共享资源的任务互斥，执行者相同也可并行。
+  后台全局最多 3 项并行；仅同任务链、显式共享资源冲突或前置依赖未完成时等待，执行者相同、工作区相同或路径重叠本身不互斥。
   相似的新任务会并入同提出人、同执行者的未终态任务（排队/执行/暂停），追加为新增要求并提示「已并入 <task id>」；判不准不并。
   自动认不出时可手动指定：在任务里写「并入 <task id>」，执行者结果带该 `task_id` 即走显式合并：
   同一提出人、目标为房间内未结束任务时放行，本任务按完成收尾、不再续跑；目标已是本任务后代按成功处理；
   跨提出人、私信、已清空/停止/结束的任务或链数据成环仍拒绝。
-  工作区／资源冲突项不阻塞独立任务，也不会把任务转交给无关的空闲执行者。
+  依赖／资源冲突项不阻塞独立任务，也不会把任务转交给无关的空闲执行者。
   待执行数量不设上限，持久化到 `log/queue.json`，重启恢复排队，出队重检冲突，不抢占。
   `/task --priority 10 --resource project-x @agent 内容` 设置优先级和共享资源标识；
+  实际文件和共享设备等继续用 `--resource` 显式声明，例如 `file:/repo/src/lib.rs`、
+  `device:fixture`；资源键去首尾空白、去重后按精确字符串互斥，不自动推测文件归属或父子路径，
+  协作任务须使用一致的键。
   数值越大越优先（默认 P0），同优先级按提交顺序，冲突项等待但不挡住独立任务。
   Tasks 中优先级统一显示为 `P{n}`，即字面 `P` 加调度整数（如 P0、P12、P-5），不做分档映射；
   列表显示 `#排队序号 Pn`（如 `#1 P12`），详情显示「优先级 Pn（数值越大越先执行）」及资源。
@@ -57,6 +60,14 @@ Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可
   `/task pause|stop|resume|start|delete 完整任务id` 只控制指定任务；指代不明不执行。
   命令行同样支持 `rumi task update ID --priority 20 --resource project-x`，
   `rumi task list/show` 可读取持久化的优先级和资源。
+  `/task --depends-on 完整前置任务id @agent 内容` 声明跨任务依赖，可重复指定多个；
+  `/task depends_on 完整任务id 依赖id1,依赖id2` 更新，`-` 清空。
+  命令行使用 `rumi task update ID --depends-on 前置id`（可重复）或 `--clear-depends-on`；
+  未传依赖更新表示保留，空列表表示清空；旧协议、任务记录和队列默认无依赖。
+  只接受可见的完整正式 task ID，不接受 job ID、无效引用、自依赖或间接循环；
+  仅提出人可更新，执行中须先显式暂停并等执行者取消回执才能改资源或依赖，保存失败不留下半更新。
+  所有前置任务整链完成、无待续派或活动 job 才放行；暂停、失败、取消、删除或记录缺失均不满足，
+  等待不挡住其他独立任务。依赖随任务／队列落盘，重启、续跑保留，详情与 `rumi task show` 可查看。
 - Tasks 列表按「待确认·卡住 → 待开始 → 运行中 → 暂停 → 已结束」展示；
   `blocked` 任务优先置顶等待用户确认，组内沿用原排序；待执行任务仍按 Hub 的
   优先级排队顺序展示，其余任务保持原相对顺序。仅改变展示，不改变调度。
@@ -65,7 +76,7 @@ Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可
 - `/chat [@agent] 内容` 走独立只读模型通道，执行长任务时也能讨论；
   不调用工具、不自动修改、恢复或验收任务。要影响原执行，须明确指定任务并操作，普通追问不再中断后台。
 - `@rumi-bot` 使用独立前台槽，只回答与路由；执行需求转入共享三槽后台池。
-  满载或与在途工作冲突时持久排队，不抢占；实际出队时重检执行者、工作目录及资源冲突。
+  满载或与在途工作冲突时持久排队，不抢占；实际出队时重检执行者在线状态、任务链、前置依赖及显式资源冲突。
 - `/task` 创建的任务不随 `/clear` 清除或中断。断线／Hub 重启后从任务账本恢复展示，
   不自动重放未知副作用；检查已有工作后手动继续。既有普通 `@` 与清空行为保持不变。
   暂停任务的详情「进展」显示具体原因：手动暂停注明操作者，断线和 Hub 重启分别说明；
@@ -74,6 +85,8 @@ Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可
 - 会话 todos 由可选本地工具 `rumi_plan` 结构化上报：顶部显示当前步骤与完成比例，
   面板显示清单。不解析任意 SQL 或正文猜状态，不自动把清单完成当作任务验收。
   该工具同样遵守 `permissions.json`；使用工具白名单时需允许 `rumi_plan` 或 `rumi_*`。
+  最新非空 `goal` 的首行作为任务标题，连续更新后列表与详情同步；仅更新步骤不改名。
+  详情另保留完整目标；续派任务只更新展示标题，不覆盖原始需求、追加要求和验收。
 
 任务复用 `log/jobs`，todo 快照存于 `log/plan/<job-id>.json`，不挤进聊天正文。
 私信任务、结果和 todos 只向双方发送；仅发起人可操作任务。此任务面板仅实现桌面端。
@@ -292,11 +305,12 @@ location, then restarts the local hub and TUI (as with `/reload`, running jobs
 are interrupted). If hub reload fails, the TUI still restarts and the failure
 is logged. `/reload` is also available in Ctrl-Space completion and `/help`.
 
-When a newer local binary connects, automatic hub replacement checks the hub's
-live queued/inflight count, not archived job records. Busy hubs stay running.
-If an older hub cannot report that count, or the check fails, the client quietly
-keeps the hub without guessing a task count or showing a startup warning.
-Query failures are still recorded in `error.log`.
+Connecting or reconnecting with a newer local binary never replaces a running
+hub, even when it is idle. A same-installation build mismatch only shows a
+manual-update notice; no live task-count query is needed. Starting a missing
+local hub is unchanged. Task completion, builds, tests, and acceptance checks
+must not restart the hub or TUI, including through scripts. The user must
+explicitly request `/reload`, `/restart`, or `/update`.
 
 `rumi send` does not join the room. It posts one system line and starts a job on an online agent. The default source is `Grok Bot` (`--from`); that label is not a peer. The room shows `从 Grok Bot 收到：…` (long text is truncated; the job keeps the full task). The dispatcher never appears in presence and never writes enter/leave.
 

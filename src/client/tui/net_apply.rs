@@ -443,6 +443,30 @@ mod boundary_tests {
     use crate::client::tui::tests::*;
 
     #[test]
+    fn task_completion_and_failure_never_request_restart() {
+        let mut ui = sample();
+        for scope in [Scope::Room, Scope::Dm] {
+            for phase in [Phase::Thinking, Phase::Done, Phase::Error] {
+                apply_server(
+                    &mut ui,
+                    ServerMsg::Prog {
+                        job_id: "no-auto-restart".into(),
+                        scope,
+                        asker: "alice".into(),
+                        runner: "worker".into(),
+                        to: Some("worker".into()),
+                        phase,
+                        text: "result mentions /reload /restart /update".into(),
+                        ts: 1,
+                    },
+                );
+                assert!(!ui.want_restart);
+                assert!(!ui.want_reload);
+            }
+        }
+    }
+
+    #[test]
     fn receipt_status_replaces_one_row_and_duplicate_notice_keeps_user_text() {
         let mut ui = sample();
         ui.bubbles.clear();

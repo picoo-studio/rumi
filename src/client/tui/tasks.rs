@@ -1650,7 +1650,7 @@ fn submission_options(mut arg: &str) -> Result<(&str, i32, Vec<String>, Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Backend, ClientKind, Device, TodoStatus};
+    use crate::protocol::{Backend, ClientKind, Device, ServerMsg, TodoStatus};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{backend::TestBackend, Terminal};
 
@@ -1661,12 +1661,13 @@ mod tests {
         send(
             &mut ui,
             Some(&tx),
-            "--priority 12 --resource project @worker change this",
+            "--priority 12 --resource project --depends-on upstream --depends-on second @worker change this",
             false,
         );
         assert!(
-            matches!(rx.try_recv().unwrap(), ClientMsg::Task { text, runner, priority: 12, resources, .. }
-            if text == "change this" && runner == "worker" && resources == ["project"])
+            matches!(rx.try_recv().unwrap(), ClientMsg::Task { text, runner, priority: 12, resources, depends_on, .. }
+            if text == "change this" && runner == "worker" && resources == ["project"]
+                && depends_on == ["upstream", "second"])
         );
         send(&mut ui, Some(&tx), "priority full-id -5", false);
         assert!(
@@ -1679,6 +1680,23 @@ mod tests {
         send(&mut ui, Some(&tx), "pause", false);
         assert!(rx.try_recv().is_err());
         send(&mut ui, Some(&tx), "--priority wrong 内容", false);
+        assert!(rx.try_recv().is_err());
+        send(&mut ui, Some(&tx), "--depends-on", false);
+        assert!(rx.try_recv().is_err());
+        send(
+            &mut ui,
+            Some(&tx),
+            "depends_on full-id upstream,second",
+            false,
+        );
+        assert!(matches!(rx.try_recv().unwrap(), ClientMsg::TaskUpdate {
+            id, resources: None, depends_on: Some(dependencies), ..
+        } if id == "full-id" && dependencies == ["upstream", "second"]));
+        send(&mut ui, Some(&tx), "depends_on full-id -", false);
+        assert!(matches!(rx.try_recv().unwrap(), ClientMsg::TaskUpdate {
+            depends_on: Some(dependencies), ..
+        } if dependencies.is_empty()));
+        send(&mut ui, Some(&tx), "depends_on full-id", false);
         assert!(rx.try_recv().is_err());
         assert!(task_command("暂停它").unwrap().is_none());
     }
@@ -1707,6 +1725,51 @@ mod tests {
         let rendered = super::super::tests::frame_text(&terminal);
         assert!(rendered.contains("draft goal"));
         assert!(!rendered.contains("[WIP]"));
+    }
+
+    #[test]
+    fn title_snapshots_refresh_both_panes_and_reconnect_without_losing_selection() {
+        let mut ui = super::super::tests::sample();
+        let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+        for title in ["title-A", "title-B", "title-C"] {
+            let mut record = task("renamed", "inflight");
+            record.title = title.into();
+            record.goal = "original request\nadditional requirement".into();
+            let snapshot = ServerMsg::Tasks {
+                tasks: vec![record],
+                pool: None,
+            };
+            let encoded = serde_json::to_string(&snapshot).unwrap();
+            super::super::net_apply::apply_server(&mut ui, serde_json::from_str(&encoded).unwrap());
+            set_page(&mut ui, Page::Tasks);
+            if title == "title-A" {
+                ui.tasks.selected = Some("renamed".into());
+            }
+            assert_eq!(ui.tasks.selected_id(), Some("renamed"));
+            assert_eq!(ui.tasks.selected_task().unwrap().title, title);
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let rendered = text(&terminal);
+            assert_eq!(rendered.matches(title).count(), 2, "{rendered}");
+            assert!(!rendered.contains("goal-renamed"));
+            assert!(rendered.contains("additional requirement"));
+
+            let mut reconnected = super::super::tests::sample();
+            super::super::net_apply::apply_server(
+                &mut reconnected,
+                serde_json::from_str(&encoded).unwrap(),
+            );
+            set_page(&mut reconnected, Page::Tasks);
+            reconnected.tasks.selected = Some("renamed".into());
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut reconnected))
+                .unwrap();
+            let rendered = text(&terminal);
+            assert_eq!(rendered.matches(title).count(), 2, "{rendered}");
+            assert!(rendered.contains("additional requirement"));
+            assert!(!ui.want_restart && !ui.want_reload);
+        }
     }
 
     #[test]
