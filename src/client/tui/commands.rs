@@ -445,10 +445,12 @@ mod boundary_tests {
         dm.asker = "bob".into();
         dm.to = Some("alice".into());
         let mut queue = VecDeque::from([dm]);
+        let mut backgrounds = HashMap::new();
         let mut voices = HashMap::new();
         drop_cleared_work(
             &mut running,
             &mut None,
+            &mut backgrounds,
             &mut queue,
             &mut voices,
             Scope::Room,
@@ -674,7 +676,9 @@ mod boundary_tests {
         handle_cmd(&mut ui, "房间默认问 rumi", Some(&tx), &mut None);
         assert_eq!(ui.pending_send.as_deref(), Some("房间默认问 rumi"));
         assert!(ui.input.is_empty());
-        assert!(matches!(rx.try_recv(), Ok(ClientMsg::Say { ask: true, .. })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::Say { ask: true, .. })
+        ));
     }
-
 }

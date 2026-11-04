@@ -154,6 +154,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut reissue_wait: u32 = 0;
     let mut queue: VecDeque<JobReq> = VecDeque::new();
     let mut inflight: Option<Inflight> = None;
+    let mut backgrounds: HashMap<String, Inflight> = HashMap::new();
     let mut side: Option<Inflight> = None;
     let mut side_gen = 0u64;
     let mut voices: HashMap<String, (u64, JobReq, watch::Sender<bool>)> = HashMap::new();
@@ -260,6 +261,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     if let Some(job) = side.take() {
                         let _ = job.cancel.send(true);
                     }
+                    for (_, job) in backgrounds.drain() {
+                        let _ = job.cancel.send(true);
+                    }
                     for (_, (_, _, cancel)) in voices.drain() {
                         let _ = cancel.send(true);
                     }
@@ -352,6 +356,18 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         if pump.reissued {
                             reissue_wait = reissue_wait.saturating_add(1);
                         }
+                        pump_backgrounds(
+                            &inflight,
+                            &mut backgrounds,
+                            &mut queue,
+                            net_tx.as_ref(),
+                            &tx,
+                            CopilotLoc {
+                                bin: &bin,
+                                cwd: &cwd,
+                            },
+                            &mut job_gen,
+                        );
                         ui.queued = queue.len();
                         note_pump(&mut ui, &pump, again, true);
                         if let Some(note) = crate::cli::take_hub_note() {
@@ -461,12 +477,31 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         if let Some(net) = &net_tx {
                             let _ = net.try_send(prog(&req, Phase::Error, "未接受私信任务".into()));
                         }
+                    } else if !req.foreground {
+                        if tracked(&inflight, &side, &backgrounds, &queue, &req.job_id) {
+                            continue;
+                        }
+                        if background_count(&inflight, &backgrounds)
+                            < crate::protocol::BACKGROUND_SLOTS
+                        {
+                            if let Some(net) = net_tx.clone() {
+                                reissue_wait = reissue_wait.saturating_sub(1);
+                                job_gen = job_gen.wrapping_add(1);
+                                let id = req.job_id.clone();
+                                let running =
+                                    start_job(req, net, tx.clone(), &bin, &cwd, true, job_gen);
+                                backgrounds.insert(id, running);
+                            }
+                        } else {
+                            queue.push_back(req);
+                            ui.queued = queue.len();
+                        }
                     } else {
                         match admit(
                             inflight.is_some(),
                             side.is_some(),
                             req.foreground,
-                            tracked(&inflight, &side, &queue, &req.job_id),
+                            tracked(&inflight, &side, &backgrounds, &queue, &req.job_id),
                         ) {
                             Admit::Skip => {}
                             Admit::Queue => {
@@ -529,6 +564,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 let _ = cancel.send(true);
                             }
                         }
+                        if let Some(job) = backgrounds.get(job_id) {
+                            let _ = job.cancel.send(true);
+                        }
                     }
                     if let ServerMsg::Cleared {
                         scope,
@@ -539,6 +577,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         drop_cleared_work(
                             &mut inflight,
                             &mut side,
+                            &mut backgrounds,
                             &mut queue,
                             &mut voices,
                             scope,
@@ -576,11 +615,14 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             Note::Down(why) => {
                 ui.task_pool = None;
                 commands::restore_pending_send(&mut ui);
-                if suspend(&mut inflight, &mut side, &mut queue) {
+                let had_voices = !voices.is_empty();
+                if suspend(&mut inflight, &mut side, &mut backgrounds, &mut queue) || had_voices {
                     reissue_wait = 0;
                 }
-                for (_, (_, _, cancel)) in voices.drain() {
+                for (_, (_, mut job, cancel)) in voices.drain() {
                     let _ = cancel.send(true);
+                    mark_reissue(&mut job);
+                    queue.push_back(job);
                 }
                 ui.queued = queue.len();
                 let path = crate::log_err(&opts.data, &format!("连接断了: {why}"));
@@ -635,9 +677,16 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 Err(e) => ui.toast = e,
             },
             Note::JobIdle(gen) => {
-                let stale = inflight.as_ref().is_some_and(|j| j.gen != gen);
+                let bg_id = backgrounds
+                    .iter()
+                    .find_map(|(id, job)| (job.gen == gen).then(|| id.clone()));
+                let inflight_done = inflight.as_ref().is_some_and(|job| job.gen == gen);
+                let stale = !inflight_done && bg_id.is_none();
                 if inflight.as_ref().is_some_and(|j| j.gen == gen) {
                     inflight = None;
+                }
+                if let Some(id) = bg_id {
+                    backgrounds.remove(&id);
                 }
                 if !stale {
                     let pump = pump_job(
@@ -657,6 +706,18 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     }
                     note_pump(&mut ui, &pump, false, false);
                 }
+                pump_backgrounds(
+                    &inflight,
+                    &mut backgrounds,
+                    &mut queue,
+                    net_tx.as_ref(),
+                    &tx,
+                    CopilotLoc {
+                        bin: &bin,
+                        cwd: &cwd,
+                    },
+                    &mut job_gen,
+                );
                 fill_side(
                     &mut side,
                     &mut inflight,
@@ -691,6 +752,18 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     }
                     note_pump(&mut ui, &pump, false, false);
                 }
+                pump_backgrounds(
+                    &inflight,
+                    &mut backgrounds,
+                    &mut queue,
+                    net_tx.as_ref(),
+                    &tx,
+                    CopilotLoc {
+                        bin: &bin,
+                        cwd: &cwd,
+                    },
+                    &mut job_gen,
+                );
                 fill_side(
                     &mut side,
                     &mut inflight,

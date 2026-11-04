@@ -214,8 +214,8 @@ async fn receipt_precedes_backend_events_and_queue_has_correlated_status() {
             assert!(log.contains(&job.text), "receipt is not persistent");
             assert!(job.status.contains("runner-fiction 正在处理"));
             if index == 1 {
-                assert!(job.life == Life::Queued);
-                assert!(job.status.contains("排队中"));
+                // 同 runner 不再互斥：无资源/任务链冲突时直接占空闲槽。
+                assert!(job.life == Life::Inflight);
             }
             let pool = inner.task_pool("observer-fiction");
             assert!(pool
@@ -341,7 +341,6 @@ async fn receipt_duplicate_is_visible_without_dispatch_or_merging() {
             2,
             "expired warning blocked intentional submission"
         );
-        assert!(inner.jobs.values().any(|job| job.life == Life::Queued));
     }
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
@@ -611,7 +610,7 @@ async fn silent_login_reports_only_live_queued_and_inflight_jobs() {
                 runner: "worker".into(),
                 to: None,
                 priority: 0,
-                resources: Vec::new(),
+                resources: vec!["shared-fiction".into()],
             })
             .await;
     }
@@ -694,7 +693,7 @@ async fn task_area_queues_work_but_not_chat_and_stops_only_one_task() {
             runner: "worker".into(),
             to: None,
             priority: 0,
-            resources: Vec::new(),
+            resources: vec!["shared-fiction".into()],
         })
         .await;
     let ServerMsg::Job {
@@ -717,7 +716,7 @@ async fn task_area_queues_work_but_not_chat_and_stops_only_one_task() {
             runner: "worker".into(),
             to: None,
             priority: 0,
-            resources: Vec::new(),
+            resources: vec!["shared-fiction".into()],
         })
         .await;
     until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.len() == 2 && tasks.iter().any(|task| task.status == "queued"))).await;
@@ -3989,7 +3988,7 @@ async fn rename_updates_presence() {
 }
 
 #[tokio::test]
-async fn done_promotes_queued_job() {
+async fn same_runner_second_ask_runs_without_waiting_for_done() {
     let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
         .await
         .unwrap();
@@ -4013,7 +4012,9 @@ async fn done_promotes_queued_job() {
         id: String::new(),
     })
     .await;
-    assert!(!saw_job(&mut a).await, "second job should stay queued");
+    // 同 runner 不再互斥：第二条无需等第一条结束即派发。
+    let next = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
+    assert!(matches!(next, ServerMsg::Job { text, .. } if text == "two"));
     a.send(&ClientMsg::Prog {
         job_id,
         scope: Scope::Room,
@@ -4023,13 +4024,11 @@ async fn done_promotes_queued_job() {
         text: "pong".into(),
     })
     .await;
-    let next = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
-    assert!(matches!(next, ServerMsg::Job { text, .. } if text == "two"));
     hub.shutdown().await;
 }
 
 #[tokio::test]
-async fn second_ask_waits_for_stop() {
+async fn same_runner_second_ask_runs_without_waiting_for_stop() {
     let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
         .await
         .unwrap();
@@ -4053,7 +4052,9 @@ async fn second_ask_waits_for_stop() {
         id: String::new(),
     })
     .await;
-    assert!(!saw_job(&mut a).await, "queued job launched early");
+    // 同 runner 不再互斥：第二条无需等第一条结束即派发。
+    let next = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
+    assert!(matches!(next, ServerMsg::Job { text, .. } if text == "two"));
     a.send(&ClientMsg::Prog {
         job_id,
         scope: Scope::Room,
@@ -4074,8 +4075,6 @@ async fn second_ask_waits_for_stop() {
     })
     .await;
     assert!(matches!(err, ServerMsg::Prog { text, .. } if text == STOPPED));
-    let next = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
-    assert!(matches!(next, ServerMsg::Job { text, .. } if text == "two"));
     hub.shutdown().await;
 }
 

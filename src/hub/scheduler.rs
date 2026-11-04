@@ -290,6 +290,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_runner_uses_all_background_slots() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let jobs: Vec<_> = (0..4)
+                .map(|_| submit(&mut inner, "worker-fiction", 0, &[]))
+                .collect();
+            assert_eq!(running(&inner), BACKGROUND_LIMIT);
+            for id in &jobs[..BACKGROUND_LIMIT] {
+                assert!(inner.jobs[id].life == Life::Inflight);
+            }
+            assert!(inner.jobs[&jobs[BACKGROUND_LIMIT]].life == Life::Queued);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn pending_ack_recovery_does_not_enqueue_the_same_continuation_twice() {
         let hub = hub().await;
         let data;
@@ -509,7 +529,10 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             inner.clients.insert("host-fiction".into(), Outbox::new());
             inner.editor = Some("host-fiction".into());
             submit(&mut inner, RUMI, 0, &[]);
+            submit(&mut inner, "filler-fiction", 0, &[]);
             let id = submit(&mut inner, "worker-fiction", 0, &[]);
+            // 槽满时排队的更早任务先占空出的槽，复核留在队列里。
+            submit(&mut inner, "waiting-fiction", 0, &[]);
             inner.jobs.get_mut(&id).unwrap().task = true;
             let source = inner.jobs[&id].clone();
             inner.finish_inflight("worker-fiction", &id, Phase::Done, "真实执行成功".into());
@@ -914,7 +937,7 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
-            let active = submit(&mut inner, "a", 0, &[]);
+            let active = submit(&mut inner, "a", 0, &["shared"]);
             pending = submit(&mut inner, "a", 7, &["shared"]);
             inner.cancel_host("a");
             assert!(!inner.jobs.contains_key(&active));
@@ -951,8 +974,8 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             for _ in 0..130 {
                 submit(&mut inner, "a", 0, &[]);
             }
-            assert_eq!(running(&inner), 1);
-            assert_eq!(load_queue(&data).unwrap().len(), 129);
+            assert_eq!(running(&inner), BACKGROUND_LIMIT);
+            assert_eq!(load_queue(&data).unwrap().len(), 130 - BACKGROUND_LIMIT);
             std::fs::create_dir(data.join("log/queue.json.tmp")).unwrap();
             let failed = inner.assign(
                 "a",
@@ -964,7 +987,10 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             );
             assert!(failed.is_none());
             assert_eq!(inner.jobs.len(), 130);
-            assert_eq!(load_queue(&data).unwrap().len(), 129);
+            assert_eq!(
+                load_queue(&data).unwrap().len(),
+                130 - BACKGROUND_LIMIT
+            );
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -977,9 +1003,9 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
-            let active = submit(&mut inner, "a", 0, &["locked"]);
-            let first = submit(&mut inner, "a", 5, &[]);
-            let second = submit(&mut inner, "a", 0, &[]);
+            let active = submit(&mut inner, "a", 0, &["shared"]);
+            let first = submit(&mut inner, "a", 5, &["shared"]);
+            let second = submit(&mut inner, "a", 0, &["shared"]);
             assert_eq!(inner.queue_order(&first), 1);
             inner
                 .update_task(
@@ -1025,7 +1051,7 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
-            let active = submit(&mut inner, "a", 0, &[]);
+            let active = submit(&mut inner, "a", 0, &["shared"]);
             let queued = submit(&mut inner, "a", 7, &["shared"]);
             let other = submit(&mut inner, "b", 0, &[]);
             assert!(inner
@@ -1370,9 +1396,6 @@ impl Inner {
     }
 
     fn conflicts(&self, left: &Job, right: &Job) -> bool {
-        if left.runner == right.runner {
-            return true;
-        }
         let root = |job: &Job| crate::jobs::task::owner(&self.data, &job.id);
         if let (Some(a), Some(b)) = (root(left), root(right)) {
             if a == b {

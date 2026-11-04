@@ -343,6 +343,11 @@ impl Inner {
     ) {
         let text = text.trim().to_string();
         let runner = runner.trim();
+        let runner = if crate::protocol::is_rumi(runner) {
+            RUMI
+        } else {
+            runner
+        };
         let resources = match super::scheduler::normalize_resources(resources) {
             Ok(resources) => resources,
             Err(message) => {
@@ -1346,12 +1351,27 @@ impl Inner {
     }
 
     pub(super) fn peer_progress(&self, id: &str, runner: &str) -> String {
-        self.jobs
+        let Some(current) = self.jobs.get(id) else {
+            return String::new();
+        };
+        let peers: Vec<_> = self
+            .jobs
             .values()
-            .filter(|j| j.id != id && j.runner == runner && j.rumi && j.life == Life::Inflight)
-            .min_by_key(|j| j.seq)
-            .map(progress_line)
-            .unwrap_or_default()
+            .filter(|job| {
+                job.id != id
+                    && job.runner == runner
+                    && job.rumi
+                    && job.life == Life::Inflight
+                    && job.asker == current.asker
+                    && job.scope == current.scope
+                    && job.to == current.to
+            })
+            .collect();
+        if peers.len() == 1 {
+            progress_line(peers[0])
+        } else {
+            String::new()
+        }
     }
 
     pub(super) fn promote(&mut self, _runner: &str) {

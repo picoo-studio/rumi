@@ -146,7 +146,12 @@ pub(super) fn handle_key(
                 return false;
             }
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                if inflight.is_some() || ui.queued > 0 {
+                if inflight.is_some()
+                    || ui.queued > 0
+                    || ui.task_pool.as_ref().is_some_and(|pool| {
+                        pool.slots.iter().any(Option::is_some)
+                    })
+                {
                     stop_job(inflight);
                     ui.stop_queued = true;
                     ui.toast = "Ctrl-C 已停".into();

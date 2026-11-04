@@ -1205,7 +1205,6 @@ pub async fn run(
     let engine = engine_for(&opts.bin, opts.kind != "chat")
         .await
         .map_err(|error| startup_error(&opts, started, error))?;
-    let _slot = engine.ask.lock().await;
     engine.turn(&opts, &tx, &mut cancel, started).await
 }
 
@@ -1224,7 +1223,6 @@ pub async fn run_side(
     let engine = engine_for_key(&side_key(&opts.bin), &opts.bin, false, None)
         .await
         .map_err(|error| startup_error(&opts, started, error))?;
-    let _slot = engine.ask.lock().await;
     engine.turn(&opts, &tx, &mut cancel, started).await
 }
 
@@ -1245,7 +1243,6 @@ pub(crate) async fn compact(bin: PathBuf, cwd: PathBuf, prompt: String) -> Resul
         let started = Instant::now();
         let key = format!("compact\0{}", opts.bin.display());
         let engine = engine_for_key(&key, &opts.bin, false, None).await?;
-        let _slot = engine.ask.lock().await;
         engine.turn(&opts, &tx, &mut cancelled, started).await
     };
     let drain = async { while rx.recv().await.is_some() {} };
@@ -1284,7 +1281,6 @@ pub async fn run_voice(
     let engine = engine_for_key(&key, &opts.bin, opts.kind != "chat", Some(&opts.cwd))
         .await
         .map_err(|error| startup_error(&opts, started, error))?;
-    let _slot = engine.ask.lock().await;
     engine.turn(&opts, &tx, &mut cancel, started).await
 }
 
@@ -1488,7 +1484,6 @@ struct Engine {
     pid: Option<u32>,
     child: Mutex<Option<Child>>,
     rpc: Arc<Rpc>,
-    ask: tokio::sync::Mutex<()>,
     stderr: Arc<Mutex<String>>,
     voice: Option<String>,
     epoch: u64,
@@ -1585,7 +1580,6 @@ impl Engine {
             pid,
             child: Mutex::new(Some(child)),
             rpc: rpc.clone(),
-            ask: tokio::sync::Mutex::new(()),
             stderr: stderr_buf,
             voice,
             epoch,

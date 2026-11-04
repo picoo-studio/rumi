@@ -192,7 +192,9 @@ mod tests {
                 started_ms: 12,
             };
             let wait = submit(&mut inner, "worker", false);
-            inner.jobs.get_mut(&wait).unwrap().held = true;
+            let held = inner.jobs.get_mut(&wait).unwrap();
+            held.held = true;
+            held.life = Life::Queued;
             let outsider = inner.task_pool("outsider");
             assert_eq!(outsider.turns.len(), 1);
             assert_eq!(outsider.turns[0].job_id, wait);
