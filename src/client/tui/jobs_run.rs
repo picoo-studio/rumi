@@ -7,6 +7,40 @@ pub(super) struct CopilotLoc<'a> {
     pub(super) cwd: &'a std::path::Path,
 }
 
+pub(super) fn background_count(
+    inflight: &Option<Inflight>,
+    backgrounds: &HashMap<String, Inflight>,
+) -> usize {
+    backgrounds.len() + usize::from(inflight.as_ref().is_some_and(|job| !job.job.foreground))
+}
+
+pub(super) fn pump_backgrounds(
+    inflight: &Option<Inflight>,
+    backgrounds: &mut HashMap<String, Inflight>,
+    queue: &mut VecDeque<JobReq>,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    notes: &mpsc::UnboundedSender<Note>,
+    loc: CopilotLoc<'_>,
+    job_gen: &mut u64,
+) {
+    let Some(net) = net.cloned() else {
+        return;
+    };
+    while background_count(inflight, backgrounds) < crate::protocol::BACKGROUND_SLOTS {
+        let Some(index) = queue.iter().position(|job| !job.foreground && !job.reissue) else {
+            return;
+        };
+        let Some(job) = queue.remove(index) else {
+            return;
+        };
+        *job_gen = job_gen.wrapping_add(1);
+        let gen = *job_gen;
+        let id = job.job_id.clone();
+        let running = start_job(job, net.clone(), notes.clone(), loc.bin, loc.cwd, true, gen);
+        backgrounds.insert(id, running);
+    }
+}
+
 pub(super) fn pump_job(
     inflight: &mut Option<Inflight>,
     queue: &mut VecDeque<JobReq>,
@@ -148,11 +182,7 @@ pub(super) fn start_voice(
 }
 
 pub(super) fn voice_job_key(job: &JobReq) -> String {
-    if job.chat {
-        format!("chat:{}", job.job_id)
-    } else {
-        job.voice.clone()
-    }
+    job.job_id.clone()
 }
 
 pub(super) async fn run_plain(

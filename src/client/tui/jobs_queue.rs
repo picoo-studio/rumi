@@ -11,6 +11,7 @@ pub(super) fn stop_job(inflight: &mut Option<Inflight>) {
 pub(super) fn drop_cleared_work(
     inflight: &mut Option<Inflight>,
     side: &mut Option<Inflight>,
+    backgrounds: &mut HashMap<String, Inflight>,
     queue: &mut VecDeque<JobReq>,
     voices: &mut HashMap<String, (u64, JobReq, watch::Sender<bool>)>,
     scope: Scope,
@@ -21,6 +22,14 @@ pub(super) fn drop_cleared_work(
     let hit = |job: &JobReq| !job.task && job_in_clear(job, scope, a, b, me);
     cancel_if(inflight, &hit);
     cancel_if(side, &hit);
+    backgrounds.retain(|_, job| {
+        if hit(&job.job) {
+            let _ = job.cancel.send(true);
+            false
+        } else {
+            true
+        }
+    });
     queue.retain(|job| !hit(job));
     voices.retain(|_, (_, job, cancel)| {
         if hit(job) {
@@ -90,10 +99,16 @@ pub(super) fn park_job(inflight: &mut Option<Inflight>, queue: &mut VecDeque<Job
 pub(super) fn suspend(
     inflight: &mut Option<Inflight>,
     side: &mut Option<Inflight>,
+    backgrounds: &mut HashMap<String, Inflight>,
     queue: &mut VecDeque<JobReq>,
 ) -> bool {
     let parked = park_job(inflight, queue);
     let parked_side = park_job(side, queue);
+    for (_, mut job) in backgrounds.drain() {
+        let _ = job.cancel.send(true);
+        mark_reissue(&mut job.job);
+        queue.push_back(job.job);
+    }
     let pending = queue.iter().any(|job| !job.reissue);
     for job in queue.iter_mut() {
         mark_reissue(job);
@@ -127,12 +142,14 @@ pub(super) fn next_retry(
 pub(super) fn tracked(
     inflight: &Option<Inflight>,
     side: &Option<Inflight>,
+    backgrounds: &HashMap<String, Inflight>,
     queue: &VecDeque<JobReq>,
     id: &str,
 ) -> bool {
     let live = |job: &JobReq| !job.reissue && !job.job_id.is_empty() && job.job_id == id;
     inflight.as_ref().is_some_and(|j| live(&j.job))
         || side.as_ref().is_some_and(|j| live(&j.job))
+        || backgrounds.values().any(|j| live(&j.job))
         || queue.iter().any(live)
 }
 
@@ -372,10 +389,12 @@ mod boundary_tests {
         });
         let mut queued = VecDeque::from([req.clone()]);
         let mut side = None;
+        let mut backgrounds = HashMap::new();
         let mut voices = HashMap::new();
         drop_cleared_work(
             &mut active,
             &mut side,
+            &mut backgrounds,
             &mut queued,
             &mut voices,
             Scope::Room,
@@ -412,7 +431,8 @@ mod boundary_tests {
     #[test]
     fn suspend_marks_queued_for_reissue() {
         let mut queue = VecDeque::from([job("wait")]);
-        assert!(suspend(&mut None, &mut None, &mut queue));
+        let mut backgrounds = HashMap::new();
+        assert!(suspend(&mut None, &mut None, &mut backgrounds, &mut queue));
         assert!(queue[0].reissue);
         assert!(queue[0].job_id.is_empty());
         assert_eq!(queue[0].text, "wait");
@@ -439,12 +459,12 @@ mod boundary_tests {
             log: Arc::new(Mutex::new(RunLog::default())),
         });
         let queue = VecDeque::from([job("wait")]);
-        assert!(tracked(&inflight, &None, &queue, "run"));
-        assert!(tracked(&inflight, &None, &queue, "wait"));
-        assert!(!tracked(&inflight, &None, &queue, "other"));
+        assert!(tracked(&inflight, &None, &HashMap::new(), &queue, "run"));
+        assert!(tracked(&inflight, &None, &HashMap::new(), &queue, "wait"));
+        assert!(!tracked(&inflight, &None, &HashMap::new(), &queue, "other"));
         let mut parked = VecDeque::from([job("old")]);
         mark_reissue(&mut parked[0]);
-        assert!(!tracked(&None, &None, &parked, "old"));
+        assert!(!tracked(&None, &None, &HashMap::new(), &parked, "old"));
     }
 
     #[test]
@@ -481,7 +501,13 @@ mod boundary_tests {
             log: Arc::new(Mutex::new(RunLog::default())),
         });
         let mut queue = VecDeque::from([job("wait")]);
-        assert!(suspend(&mut inflight, &mut None, &mut queue));
+        let mut backgrounds = HashMap::new();
+        assert!(suspend(
+            &mut inflight,
+            &mut None,
+            &mut backgrounds,
+            &mut queue
+        ));
         let mut gen = 1u64;
         let pump = pump_job(
             &mut inflight,

@@ -560,7 +560,7 @@ mod boundary_tests {
         room.send(ClientMsg::Tasks).await.unwrap();
         for (request, text, expected) in [
             ("first-fiction", "fictional work", "正在处理"),
-            ("queued-fiction", "different fictional work", "排队中"),
+            ("parallel-fiction", "unrelated chore", "正在处理"),
             ("duplicate-fiction", "fictional work", "已有相同任务在处理"),
         ] {
             tokio::time::timeout(std::time::Duration::from_secs(1), async {

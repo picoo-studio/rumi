@@ -493,6 +493,83 @@ pub fn merge_requirement(
     Ok(rec)
 }
 
+/// 轻量相似判断：ASCII 单词按整词、其余（中文等）按单字作为比较单元；
+/// 判不准时返回 false（宁可多开任务）。
+pub fn similar_request(left: &str, right: &str) -> bool {
+    let normalize = |text: &str| {
+        let mut units: Vec<String> = Vec::new();
+        let mut word = String::new();
+        for ch in text.chars().flat_map(char::to_lowercase) {
+            if ch.is_ascii_alphanumeric() {
+                word.push(ch);
+                continue;
+            }
+            if !word.is_empty() {
+                units.push(std::mem::take(&mut word));
+            }
+            if ch.is_alphanumeric() {
+                units.push(ch.to_string());
+            }
+        }
+        if !word.is_empty() {
+            units.push(word);
+        }
+        units
+    };
+    let left = normalize(left);
+    let right = normalize(right);
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    if left == right {
+        return true;
+    }
+    let (short, long) = if left.len() <= right.len() {
+        (&left, &right)
+    } else {
+        (&right, &left)
+    };
+    if short.len() >= 3 && long.windows(short.len()).any(|part| part == short.as_slice()) {
+        return true;
+    }
+
+    let longest = left.len().max(right.len());
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    for (i, a) in left.iter().enumerate() {
+        let mut current = Vec::with_capacity(right.len() + 1);
+        current.push(i + 1);
+        for (j, b) in right.iter().enumerate() {
+            current.push(
+                (previous[j + 1] + 1)
+                    .min(current[j] + 1)
+                    .min(previous[j] + usize::from(a != b)),
+            );
+        }
+        previous = current;
+    }
+    if previous[right.len()] * 4 <= longest {
+        return true;
+    }
+
+    let (shorter, longer) = if left.len() <= right.len() {
+        (&left, &right)
+    } else {
+        (&right, &left)
+    };
+    if shorter.len() < 3 {
+        return false;
+    }
+    let mut covered = vec![false; shorter.len()];
+    for (index, pair) in shorter.windows(2).enumerate() {
+        if longer.windows(2).any(|other| other == pair) {
+            covered[index] = true;
+            covered[index + 1] = true;
+        }
+    }
+    let shared = covered.into_iter().filter(|covered| *covered).count();
+    shared >= 3 && shared * 3 >= shorter.len()
+}
+
 fn step_status(s: TodoStatus) -> StepStatus {
     match s {
         TodoStatus::Pending => StepStatus::Pending,
@@ -1046,6 +1123,20 @@ mod tests {
         assert_eq!(after.acceptance.len(), 3);
         assert!(after.acceptance.contains(&"原验收".into()));
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn similar_requests_match_related_chinese_tasks_only() {
+        assert!(similar_request(
+            "Current 页面三个点下方要空一行",
+            "三个点上下都应该要一行"
+        ));
+        assert!(!similar_request(
+            "Current 页面三个点下方要空一行",
+            "修复登录接口超时并补充重试"
+        ));
+        assert!(!similar_request("first fictional job", "second unrelated work"));
+        assert!(!similar_request("one", "two"));
     }
 
     #[test]
