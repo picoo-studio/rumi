@@ -3,6 +3,17 @@
 const DISCONNECTED: &str = "断线取消";
 use super::*;
 
+/// `link_task` 的关联结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Link {
+    /// 挂到目标链上（同链续派或前台关联）。
+    Linked,
+    /// 目标已是本任务后代，链关系不变。
+    SameChain,
+    /// 同一提出人跨链显式并入：本任务收尾，不再续跑。
+    Merged,
+}
+
 impl Inner {
     pub(super) fn status_event(job: &Job) -> ServerMsg {
         ServerMsg::Prog {
@@ -960,7 +971,9 @@ impl Inner {
         crate::agent::job_loop::resume_task(&pending, &text)
     }
 
-    pub(super) fn link_task(&self, job: &mut Job, id: &str) -> Result<(), String> {
+    /// 关联续派/合并目标。返回值区分：普通挂链、目标已在本链内（无需改动）、
+    /// 同一提出人跨链显式并入（本任务收尾，不再续跑）。
+    pub(super) fn link_task(&self, job: &mut Job, id: &str) -> Result<Link, String> {
         if job.scope != Scope::Room {
             return Err("私信不能关联房间任务".into());
         }
@@ -977,12 +990,6 @@ impl Inner {
             .find(|row| row.id == id)
             .ok_or("关联任务不存在")?;
         let origin = crate::jobs::root(&rows, id).ok_or("关联任务链无效")?;
-        if !job.foreground
-            && owner.id != origin.id
-            && matches!(owner.kind.as_str(), "task" | "managed_task" | "review")
-        {
-            return Err("续派 task_id 不属于当前任务链".into());
-        }
         if target.scope != "room"
             || origin.from != owner.from
             || !matches!(target.kind.as_str(), "task" | "review" | "managed_task")
@@ -997,7 +1004,8 @@ impl Inner {
                 return Err("不能关联已清空的任务链".into());
             }
             if cursor.id == job.id {
-                return Err("任务关联不能形成环".into());
+                // 目标是自己的后代（追加要求挂成了子任务）：已在同一链内，按成功收尾。
+                return Ok(Link::SameChain);
             }
             if cursor.parent.is_empty() {
                 break;
@@ -1007,16 +1015,33 @@ impl Inner {
                 .find(|row| row.id == cursor.parent)
                 .ok_or("关联任务链无效")?;
         }
+        let cross = owner.id != origin.id;
+        let explicit = cross
+            && !job.foreground
+            && matches!(owner.kind.as_str(), "task" | "managed_task" | "review");
+        if explicit {
+            // 跨链只允许同一提出人显式并入未终态任务。
+            use crate::jobs::task::TaskStatus;
+            if crate::jobs::task::load(&self.data, &origin.id).is_some_and(|record| {
+                record.deleted
+                    || matches!(
+                        record.status,
+                        TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled
+                    )
+            }) {
+                return Err("不能并入已结束的任务".into());
+            }
+        }
         job.parent = id.to_string();
         job.task = true;
         job.managed |= origin.kind == "managed_task" || target.kind == "managed_task";
-        if owner.id != origin.id {
+        if cross {
             job.goal = format!(
                 "{}\n\n本次请求（不替代原验收标准）：\n{}",
                 origin.task, job.goal,
             );
         }
-        Ok(())
+        Ok(if explicit { Link::Merged } else { Link::Linked })
     }
 
     pub(super) fn queue_review(&mut self, job: &Job, phase: Phase, result: &str) {
@@ -1635,6 +1660,7 @@ impl Inner {
             return;
         }
         let mut relation_error = None;
+        let mut merged_into = None;
         // A conversation answer must not become a terminal update of a live task.
         if !job.foreground {
             if let Ok(id) = crate::agent::job_loop::task_id(&full) {
@@ -1642,8 +1668,10 @@ impl Inner {
                     && id != job.parent
                     && !(id == job.id && crate::agent::job_loop::is_continuation(&full))
                 {
-                    if let Err(error) = self.link_task(&mut job, &id) {
-                        relation_error = Some(error);
+                    match self.link_task(&mut job, &id) {
+                        Ok(Link::Merged) => merged_into = Some(id),
+                        Ok(Link::Linked | Link::SameChain) => {}
+                        Err(error) => relation_error = Some(error),
                     }
                 }
             }
@@ -1668,6 +1696,19 @@ impl Inner {
                     source_status,
                 })
             });
+        // 显式并入后本任务到此收尾：不续跑、不转交，也不因关联标 blocked。
+        let verdict = match (&merged_into, verdict) {
+            (
+                Some(_),
+                crate::agent::job_loop::Verdict::Continue { .. }
+                | crate::agent::job_loop::Verdict::Handoff { .. }
+                | crate::agent::job_loop::Verdict::Blocked { .. },
+            ) => crate::agent::job_loop::Verdict::Pass,
+            (_, verdict) => verdict,
+        };
+        if let Some(id) = &merged_into {
+            self.note(&format!("{} 已并入 {id}", job.id));
+        }
         let runner = job.runner.clone();
         job.task |= crate::agent::job_loop::is_task(&full)
             || matches!(

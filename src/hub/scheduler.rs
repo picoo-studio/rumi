@@ -840,7 +840,43 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
     }
 
     #[tokio::test]
-    async fn continuation_rejects_missing_and_cross_chain_parents() {
+    async fn continuation_rejects_missing_and_cross_asker_parents() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let first = submit(&mut inner, "worker-fiction", 0, &[]);
+            inner.clients.insert("other-fiction".into(), Outbox::new());
+            let mut flags = AskFlags::task(None);
+            flags.managed = true;
+            flags.loop_on = false;
+            let foreign = inner
+                .assign(
+                    "other-fiction",
+                    Scope::Room,
+                    "stranger-fiction",
+                    None,
+                    "别人的任务".into(),
+                    flags,
+                )
+                .unwrap();
+            let mut source = inner.jobs[&first].clone();
+            assert!(inner.link_task(&mut source, "missing-fiction").is_err());
+            assert!(inner.link_task(&mut source, &foreign).is_err());
+            assert_eq!(source.parent, "");
+            assert!(crate::jobs::task::load(&data, &foreign)
+                .unwrap()
+                .requirement_updates
+                .is_empty());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_merge_allows_same_asker_and_own_descendants_but_not_cycles() {
+        use super::super::jobs::Link;
         let hub = hub().await;
         let data;
         {
@@ -848,15 +884,83 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             data = inner.data.clone();
             let first = submit(&mut inner, "worker-fiction", 0, &[]);
             let second = submit(&mut inner, "other-fiction", 0, &[]);
+            // a) 同一提出人跨链：显式并入放行。
             let mut source = inner.jobs[&first].clone();
-            assert!(inner.link_task(&mut source, "missing-fiction").is_err());
-            assert!(inner.link_task(&mut source, &second).is_err());
+            assert_eq!(inner.link_task(&mut source, &second), Ok(Link::Merged));
+            assert_eq!(source.parent, second);
+
+            // b) 目标是自己的后代：已在同链，按成功处理，链关系不变。
+            let mut flags = AskFlags::task(None);
+            flags.managed = true;
+            flags.loop_on = false;
+            flags.task = true;
+            flags.parent = first.clone();
+            let child = inner
+                .assign(
+                    "worker-fiction",
+                    Scope::Room,
+                    "owner",
+                    None,
+                    "追加要求".into(),
+                    flags,
+                )
+                .unwrap();
+            let mut source = inner.jobs[&first].clone();
+            assert_eq!(inner.link_task(&mut source, &child), Ok(Link::SameChain));
             assert_eq!(source.parent, "");
-            assert_eq!(inner.jobs.len(), 2);
-            assert!(crate::jobs::task::load(&data, &second)
-                .unwrap()
-                .requirement_updates
-                .is_empty());
+
+            // 真环（数据里 A→B→A）仍拒绝。
+            for (id, parent) in [("cycle-a-fiction", "cycle-b-fiction"), ("cycle-b-fiction", "cycle-a-fiction")] {
+                crate::jobs::persist_meta(
+                    &data, id, "owner", "worker-fiction", "inflight", "环", "", 1, parent, 1,
+                    "managed_task", "room", "",
+                );
+            }
+            let mut source = inner.jobs[&second].clone();
+            assert!(inner.link_task(&mut source, "cycle-a-fiction").is_err());
+
+            // 已结束的任务不能并入。
+            let mut record = crate::jobs::task::load(&data, &second).unwrap();
+            record.status = crate::jobs::task::TaskStatus::Done;
+            crate::jobs::task::save(&data, &record).unwrap();
+            let mut source = inner.jobs[&first].clone();
+            assert!(inner.link_task(&mut source, &second).is_err());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn merged_result_settles_without_blocking_or_continuing() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let target = submit(&mut inner, "other-fiction", 0, &[]);
+            let id = submit(&mut inner, "worker-fiction", 0, &[]);
+            inner.finish_inflight(
+                "worker-fiction",
+                &id,
+                Phase::Done,
+                format!("已绑定原任务并完成\nRUMI_LOOP {{\"decision\":\"continue\",\"task_id\":\"{target}\",\"task\":\"再看一遍\"}}"),
+            );
+            assert!(!inner.jobs.contains_key(&id));
+            assert!(!inner
+                .jobs
+                .values()
+                .any(|job| job.parent == id || job.parent == target && job.id != target));
+            let rows = crate::jobs::query(
+                &data,
+                &crate::jobs::JobQuery {
+                    id: None,
+                    limit: usize::MAX,
+                },
+            );
+            let row = rows.iter().rev().find(|row| row.id == id).unwrap();
+            assert_ne!(row.phase, "blocked", "{row:?}");
+            assert!(!row.result.contains("不属于当前任务链"));
+            assert!(!row.result.contains("形成环"));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
