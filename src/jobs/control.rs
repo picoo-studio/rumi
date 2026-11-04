@@ -31,29 +31,42 @@ pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String
     }
 }
 
-/// 回答与续接待办一起原子保存；重试只有完全相同的提交可复用回执。
-pub fn answer(
-    data: &Path,
+/// 返回 true 表示同一提交已接收；纯校验供 Hub 和原子保存入口共用。
+pub fn check_answer(
+    rec: &TaskRecord,
     who: &str,
     answer: &crate::protocol::TaskAnswer,
-    continuation: task::PendingContinuation,
-) -> Result<bool, String> {
-    let mut rec = task::load(data, &answer.task_id).ok_or("任务不存在")?;
-    if rec.source.from != who {
+) -> Result<bool, crate::protocol::TaskAnswerError> {
+    use crate::protocol::{TaskAnswerError, TaskAnswerRejection};
+    if rec.id != answer.task_id || rec.source.from != who {
         return Err("只能由原任务提出人回答".into());
     }
     if rec.deleted || rec.status == TaskStatus::Cancelled {
-        return Err("任务已删除或停止".into());
+        return Err(TaskAnswerError {
+            kind: TaskAnswerRejection::Processed,
+            message: "该问题已处理，任务已删除或停止".into(),
+        });
     }
-    let confirmation = rec.confirmation.as_mut().ok_or("任务没有待确认问题")?;
-    if confirmation.question.id != answer.question_id {
-        return Err("确认问题已过期，请刷新任务".into());
+    let confirmation = rec.confirmation.as_ref().ok_or_else(|| TaskAnswerError {
+        kind: TaskAnswerRejection::Processed,
+        message: "该问题已处理，任务没有待确认问题".into(),
+    })?;
+    if confirmation.question.id != answer.question_id
+        || confirmation.question.version != answer.version
+    {
+        return Err(TaskAnswerError {
+            kind: TaskAnswerRejection::Updated,
+            message: "问题已更新，旧链接已过期，请刷新任务".into(),
+        });
     }
     if let Some(previous) = &confirmation.answer {
         return if previous == answer {
-            Ok(false)
+            Ok(true)
         } else {
-            Err("本次问题已经提交，不能重复回答".into())
+            Err(TaskAnswerError {
+                kind: TaskAnswerRejection::Processed,
+                message: "该问题已处理，本次问题已经提交，不能重复回答".into(),
+            })
         };
     }
     if rec.status != TaskStatus::Blocked || !rec.pending.is_empty() {
@@ -75,7 +88,22 @@ pub fn answer(
     {
         return Err("回答须选择有效选项或填写允许的文本（最多16000字节）".into());
     }
-    confirmation.answer = Some(answer.clone());
+    Ok(false)
+}
+
+/// 回答与续接待办一起原子保存；重试只有完全相同的提交可复用回执。
+pub fn answer(
+    data: &Path,
+    who: &str,
+    answer: &crate::protocol::TaskAnswer,
+    continuation: task::PendingContinuation,
+) -> Result<bool, crate::protocol::TaskAnswerError> {
+    let mut rec = task::load(data, &answer.task_id).ok_or("任务不存在")?;
+    if check_answer(&rec, who, answer)? {
+        return Ok(false);
+    }
+    rec.confirmation.as_mut().unwrap().answer = Some(answer.clone());
+    task::archive_confirmation(&mut rec);
     rec.pending.push(continuation);
     rec.status = TaskStatus::Queued;
     rec.updated_ms = crate::protocol::now_ms();
@@ -175,7 +203,8 @@ pub fn resume_prompt(task_id: &str, goal: &str, last: &str, rec: Option<&TaskRec
     let steps = rec.map(|r| r.steps.as_slice()).unwrap_or_default();
     if steps.is_empty() {
         return format!(
-            "继续这项任务，先检查已完成的工作，不要盲目重复操作。\n目标：{goal}\n上次结果：{last}"
+            "继续这项任务，先检查已完成的工作，不要盲目重复操作。\n目标：{goal}\n上次结果：{last}{}",
+            iteration_context(rec)
         );
     }
     let cursor = rec.map_or(0, |r| r.cursor);
@@ -221,9 +250,29 @@ pub fn resume_prompt(task_id: &str, goal: &str, last: &str, rec: Option<&TaskRec
     if !last.is_empty() {
         out.push_str(&format!("\n上次结果：{last}"));
     }
+    out.push_str(&iteration_context(rec));
     out
 }
 
+fn iteration_context(rec: Option<&TaskRecord>) -> String {
+    let Some(rec) = rec else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if let Some(progress) = rec.iteration {
+        out.push_str(&format!(
+            "\n持久迭代进度：{}；总数和预算不得扩大。",
+            progress.label()
+        ));
+    }
+    if rec.checkpoint != Default::default() {
+        out.push_str(&format!(
+            "\n持久检查点（非验收）：{}",
+            serde_json::to_string(&rec.checkpoint).expect("checkpoint serializes")
+        ));
+    }
+    out
+}
 /// 步骤标记：✓ 完成 ● 运行中 ○ 待跑 ✗ 失败 – 跳过。
 pub fn mark(status: StepStatus) -> &'static str {
     match status {
@@ -306,6 +355,7 @@ mod tests {
         rec.original_request = rec.goal.clone();
         rec.acceptance = vec!["原验收不变".into()];
         rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            step: 0,
             question: crate::protocol::TaskQuestion {
                 id: "q1".into(),
                 prompt: "选范围".into(),
@@ -313,7 +363,9 @@ mod tests {
                 options: vec![crate::protocol::TaskOption {
                     id: "1".into(),
                     label: "桌面".into(),
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
             answer: None,
         });
@@ -321,6 +373,7 @@ mod tests {
         crate::protocol::TaskAnswer {
             task_id: "t1".into(),
             question_id: "q1".into(),
+            version: String::new(),
             submission_id: "s1".into(),
             choice: Some("1".into()),
             text: "保留原范围".into(),
@@ -372,7 +425,14 @@ mod tests {
         assert_eq!(answer(&data, "alice", &reply, pending.clone()), Ok(false));
         let after = task::load(&data, "t1").unwrap();
         assert_eq!(after.pending.len(), 1);
-        assert_eq!(after.steps, before.steps);
+        assert_eq!(after.steps[2].confirmations.len(), 1);
+        assert_eq!(
+            after.steps[2].confirmations[0].answer.as_ref(),
+            Some(&reply)
+        );
+        let mut expected = before.steps.clone();
+        expected[2].confirmations = after.steps[2].confirmations.clone();
+        assert_eq!(after.steps, expected);
         assert_eq!(after.goal, before.goal);
         assert_eq!(after.original_request, before.original_request);
         assert_eq!(after.acceptance, before.acceptance);
@@ -381,6 +441,58 @@ mod tests {
         assert!(answer(&data, "alice", &invalid, pending.clone()).is_err());
         record(&data, "t1", TaskAction::Stop, "alice", "j1").unwrap();
         assert!(answer(&data, "alice", &reply, pending).is_err());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn confirmation_explicit_version_rejects_stale_links_without_writes() {
+        use crate::protocol::TaskAnswerRejection;
+        let data =
+            std::env::temp_dir().join(format!("rumi-confirm-version-{}", crate::protocol::nid()));
+        let mut reply = confirmation_fixture(&data);
+        let mut rec = task::load(&data, "t1").unwrap();
+        rec.confirmation.as_mut().unwrap().question.version = "v2".into();
+        task::save(&data, &rec).unwrap();
+        let path = data.join("log/task/t1.json");
+        let before = std::fs::read(&path).unwrap();
+        for version in ["", "v1", "other-task-v2"] {
+            reply.version = version.into();
+            let error = answer(&data, "alice", &reply, Default::default()).unwrap_err();
+            assert_eq!(error.kind, TaskAnswerRejection::Updated);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        reply.version = "v2".into();
+        let mut wrong_task = rec.clone();
+        wrong_task.id = "another-task".into();
+        assert_eq!(
+            check_answer(&wrong_task, "alice", &reply).unwrap_err().kind,
+            TaskAnswerRejection::Rejected
+        );
+        assert_eq!(answer(&data, "alice", &reply, Default::default()), Ok(true));
+        let accepted = std::fs::read(&path).unwrap();
+        assert_eq!(
+            answer(&data, "alice", &reply, Default::default()),
+            Ok(false)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), accepted);
+        reply.submission_id = "another-submission".into();
+        assert_eq!(
+            answer(&data, "alice", &reply, Default::default())
+                .unwrap_err()
+                .kind,
+            TaskAnswerRejection::Processed
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), accepted);
+        rec.confirmation = None;
+        task::save(&data, &rec).unwrap();
+        let processed = std::fs::read(&path).unwrap();
+        assert_eq!(
+            answer(&data, "alice", &reply, Default::default())
+                .unwrap_err()
+                .kind,
+            TaskAnswerRejection::Processed
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), processed);
         std::fs::remove_dir_all(data).unwrap();
     }
 

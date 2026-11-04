@@ -359,6 +359,8 @@ pub enum ServerMsg {
         submission_id: String,
         accepted: bool,
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rejection: Option<TaskAnswerRejection>,
     },
     Plan {
         job_id: String,
@@ -580,25 +582,71 @@ pub struct TaskStep {
     pub ended_ms: u64,
     pub summary: String,
     pub job_id: String,
+    pub confirmations: Vec<TaskConfirmation>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskQuestion {
     pub id: String,
+    pub version: String,
+    pub title: String,
     pub prompt: String,
     pub options: Vec<TaskOption>,
+    pub default_option: Option<String>,
+    pub explanations: Vec<TaskExplanation>,
     pub allow_input: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TaskOption {
     pub id: String,
     pub label: String,
+    pub cost: String,
+    pub explanation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskExplanation {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub kind: TaskExplanationKind,
+    pub what: String,
+    pub why: String,
+    pub impact: String,
+    pub related: Vec<TaskReference>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskExplanationKind {
+    #[default]
+    Explanation,
+    Exception,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReference {
+    pub label: String,
+    pub target: TaskReferenceTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskReferenceTarget {
+    Explanation { id: String },
+    File { path: String },
+    Command { command: String },
+    Message { job_id: String },
 }
 
 impl TaskQuestion {
     pub fn validate(&self) -> Result<(), &'static str> {
+        fn short_line(value: &str, max: usize) -> bool {
+            !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+        }
         if self.prompt.trim().is_empty() || self.prompt.len() > 16_000 {
             return Err("确认问题不能为空或超过16000字节");
         }
@@ -616,21 +664,132 @@ impl TaskQuestion {
                 return Err("确认选项ID须非空且唯一，标签不能为空或过长");
             }
         }
+        // 旧问题仍可读取；一旦声明词条元数据，就必须完整提供可判断的代价。
+        let terms = !self.title.is_empty()
+            || self.default_option.is_some()
+            || !self.explanations.is_empty()
+            || self
+                .options
+                .iter()
+                .any(|o| !o.cost.is_empty() || o.explanation.is_some());
+        if terms {
+            if !short_line(&self.title, 256)
+                || !short_line(&self.prompt, 16_000)
+                || self.options.iter().any(|o| {
+                    !short_line(&o.id, 128)
+                        || !short_line(&o.label, 4_000)
+                        || !short_line(&o.cost, 1_000)
+                })
+            {
+                return Err("词条问题须提供单行标题、问题及每项独立代价");
+            }
+            if (!self.options.is_empty() && self.default_option.is_none())
+                || self
+                    .default_option
+                    .as_ref()
+                    .is_some_and(|id| !ids.contains(id))
+            {
+                return Err("默认选项必须属于当前问题");
+            }
+        }
+        if self.explanations.len() > 32 {
+            return Err("问题说明最多32项");
+        }
+        let mut explanation_ids = std::collections::HashSet::new();
+        for explanation in &self.explanations {
+            if !short_line(&explanation.id, 128)
+                || !short_line(&explanation.label, 256)
+                || !explanation_ids.insert(&explanation.id)
+                || [&explanation.what, &explanation.why, &explanation.impact]
+                    .iter()
+                    .any(|text| !short_line(text, 4_000))
+                || explanation.related.is_empty()
+                || explanation.related.len() > 16
+            {
+                return Err("说明须有唯一ID、标签及四段内容，相关位置为1至16项");
+            }
+        }
+        for option in &self.options {
+            if option
+                .explanation
+                .as_ref()
+                .is_some_and(|id| !explanation_ids.contains(id))
+            {
+                return Err("选项引用的说明不存在");
+            }
+        }
+        for explanation in &self.explanations {
+            for reference in &explanation.related {
+                if !short_line(&reference.label, 256) {
+                    return Err("相关位置须提供单行标签");
+                }
+                let valid = match &reference.target {
+                    TaskReferenceTarget::Explanation { id } => explanation_ids.contains(id),
+                    TaskReferenceTarget::File { path } => short_line(path, 4_000),
+                    TaskReferenceTarget::Command { command } => short_line(command, 4_000),
+                    TaskReferenceTarget::Message { job_id } => short_line(job_id, 128),
+                };
+                if !valid {
+                    return Err("相关位置无效或引用的说明不存在");
+                }
+            }
+        }
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskAnswer {
     pub task_id: String,
     pub question_id: String,
+    #[serde(default)]
+    pub version: String,
     pub submission_id: String,
     pub choice: Option<String>,
     pub text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAnswerRejection {
+    Updated,
+    Processed,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskAnswerError {
+    pub kind: TaskAnswerRejection,
+    pub message: String,
+}
+
+impl From<String> for TaskAnswerError {
+    fn from(message: String) -> Self {
+        Self {
+            kind: TaskAnswerRejection::Rejected,
+            message,
+        }
+    }
+}
+
+impl From<&str> for TaskAnswerError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl std::fmt::Display for TaskAnswerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TaskAnswerError {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskConfirmation {
+    #[serde(default)]
+    pub step: u32,
     pub question: TaskQuestion,
     pub answer: Option<TaskAnswer>,
 }
@@ -683,6 +842,45 @@ pub struct Task {
     pub cron: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<TaskConfirmation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iteration: Option<TaskIteration>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskIteration {
+    pub current: u32,
+    pub total: Option<u32>,
+    pub budget: u32,
+}
+
+impl Default for TaskIteration {
+    fn default() -> Self {
+        Self {
+            current: 1,
+            total: None,
+            budget: 4,
+        }
+    }
+}
+
+impl TaskIteration {
+    pub fn limit(self) -> u32 {
+        self.total.unwrap_or(self.budget).max(1)
+    }
+
+    pub fn label(self) -> String {
+        format!(
+            "第 {}/{} 轮{}",
+            self.current,
+            self.limit(),
+            if self.total.is_some() {
+                ""
+            } else {
+                "（预算）"
+            }
+        )
+    }
 }
 
 pub const BACKGROUND_SLOTS: usize = 3;
@@ -812,6 +1010,34 @@ mod task_scheduling_tests {
     use super::*;
 
     #[test]
+    fn iteration_labels_and_snapshots_keep_plan_and_budget_distinct() {
+        for (progress, label) in [
+            (
+                TaskIteration {
+                    current: 5,
+                    total: Some(6),
+                    budget: 4,
+                },
+                "第 5/6 轮",
+            ),
+            (
+                TaskIteration {
+                    current: 4,
+                    ..Default::default()
+                },
+                "第 4/4 轮（预算）",
+            ),
+        ] {
+            assert_eq!(progress.label(), label);
+            assert_eq!(
+                serde_json::from_str::<TaskIteration>(&serde_json::to_string(&progress).unwrap())
+                    .unwrap(),
+                progress
+            );
+        }
+    }
+
+    #[test]
     fn confirmation_protocol_is_optional_and_answers_round_trip() {
         let old: Task = serde_json::from_value(serde_json::json!({
             "id":"root", "job_id":"leaf", "scope":"room", "peer":null,
@@ -820,9 +1046,18 @@ mod task_scheduling_tests {
         }))
         .unwrap();
         assert!(old.confirmation.is_none());
+        assert!(old.iteration.is_none());
+        let step: TaskStep = serde_json::from_str(r#"{"n":1,"title":"legacy"}"#).unwrap();
+        assert!(step.confirmations.is_empty());
+        let confirmation: TaskConfirmation = serde_json::from_str(
+            r#"{"question":{"id":"q","prompt":"legacy","allow_input":true},"answer":null}"#,
+        )
+        .unwrap();
+        assert_eq!(confirmation.step, 0);
         let answer = TaskAnswer {
             task_id: "root".into(),
             question_id: "leaf".into(),
+            version: "generation-2".into(),
             submission_id: "request".into(),
             choice: Some("1".into()),
             text: "补充".into(),
@@ -835,6 +1070,11 @@ mod task_scheduling_tests {
         )
         .unwrap();
         assert!(matches!(decoded, ClientMsg::TaskAnswer { answer: actual } if actual == answer));
+        let legacy: TaskAnswer = serde_json::from_str(
+            r#"{"task_id":"root","question_id":"q","submission_id":"s","choice":"1","text":""}"#,
+        )
+        .unwrap();
+        assert!(legacy.version.is_empty());
         let receipt: ServerMsg = serde_json::from_str(
             r#"{"t":"task_answer_receipt","task_id":"root","question_id":"leaf","submission_id":"request","accepted":false,"error":"过期"}"#,
         ).unwrap();
@@ -842,6 +1082,7 @@ mod task_scheduling_tests {
             receipt,
             ServerMsg::TaskAnswerReceipt {
                 accepted: false,
+                rejection: None,
                 ..
             }
         ));
@@ -861,15 +1102,106 @@ mod task_scheduling_tests {
             TaskOption {
                 id: "1".into(),
                 label: "最小范围".into(),
+                ..Default::default()
             },
             TaskOption {
                 id: "1".into(),
                 label: "完整范围".into(),
+                ..Default::default()
             },
         ];
         assert!(question.validate().is_err());
         question.options[1].id = "2".into();
         assert!(question.validate().is_ok());
+    }
+
+    #[test]
+    fn confirmation_terms_require_cost_default_and_valid_four_part_explanations() {
+        let question: TaskQuestion = serde_json::from_value(serde_json::json!({
+            "title": "计划确认",
+            "prompt": "选择改造范围",
+            "default_option": "small",
+            "options": [
+                {"id":"small", "label":"拆分模块", "cost":"多花约10分钟，改动面小", "explanation":"coupling"},
+                {"id":"large", "label":"直接改入口", "cost":"快，但会动到3个调用方"}
+            ],
+            "explanations": [{
+                "id":"coupling", "label":"模块耦合度", "kind":"explanation",
+                "what":"三个入口共用调度器。",
+                "why":"本次需要隔离修改范围。",
+                "impact":"拆分可减小回归范围，不拆分则影响三个入口。",
+                "related":[
+                    {"label":"调度入口", "target":{"kind":"file","path":"src/hub/scheduler.rs"}},
+                    {"label":"验证命令", "target":{"kind":"command","command":"cargo test confirmation"}},
+                    {"label":"原问题", "target":{"kind":"message","job_id":"origin"}},
+                    {"label":"风险", "target":{"kind":"explanation","id":"risk"}}
+                ]
+            }, {
+                "id":"risk", "label":"上次回归失败", "kind":"exception",
+                "what":"之前的改造出现回归。",
+                "why":"这次修改相同入口。",
+                "impact":"先隔离模块可减少受影响范围。",
+                "related":[{"label":"失败位置","target":{"kind":"file","path":"src/hub/tests.rs"}}]
+            }]
+        })).unwrap();
+        assert!(question.validate().is_ok());
+        let round_trip: TaskQuestion =
+            serde_json::from_str(&serde_json::to_string(&question).unwrap()).unwrap();
+        assert_eq!(round_trip, question);
+        assert_eq!(
+            question.explanations[1].kind,
+            TaskExplanationKind::Exception
+        );
+
+        let mut invalid = question.clone();
+        invalid.options[0].cost.clear();
+        assert!(invalid.validate().is_err(), "代价不能缺失");
+        invalid = question.clone();
+        invalid.default_option = None;
+        assert!(invalid.validate().is_err(), "默认项须明确");
+        invalid.default_option = Some("missing".into());
+        assert!(invalid.validate().is_err());
+        invalid = question.clone();
+        invalid.options[0].explanation = Some("missing".into());
+        assert!(invalid.validate().is_err());
+        invalid = question.clone();
+        invalid.explanations[1].id = "coupling".into();
+        assert!(invalid.validate().is_err(), "说明ID不能重复");
+        invalid = question.clone();
+        invalid.explanations[0].related.clear();
+        assert!(invalid.validate().is_err(), "第四段不能缺失");
+        invalid = question.clone();
+        invalid.explanations[0].related[0].target = TaskReferenceTarget::Explanation {
+            id: "missing".into(),
+        };
+        assert!(invalid.validate().is_err());
+        for text in ["两行\n代价", "\u{1b}]8;;unsafe", ""] {
+            invalid = question.clone();
+            invalid.options[0].cost = text.into();
+            assert!(invalid.validate().is_err(), "布局及终端控制符须拒绝");
+        }
+    }
+
+    #[test]
+    fn confirmation_rejection_round_trips_without_relying_on_error_text() {
+        for rejection in [
+            TaskAnswerRejection::Updated,
+            TaskAnswerRejection::Processed,
+            TaskAnswerRejection::Rejected,
+        ] {
+            let receipt = ServerMsg::TaskAnswerReceipt {
+                task_id: "root".into(),
+                question_id: "q".into(),
+                submission_id: "s".into(),
+                accepted: false,
+                error: Some("说明".into()),
+                rejection: Some(rejection),
+            };
+            let decoded: ServerMsg =
+                serde_json::from_str(&serde_json::to_string(&receipt).unwrap()).unwrap();
+            assert!(matches!(decoded,
+                ServerMsg::TaskAnswerReceipt { rejection: Some(actual), .. } if actual == rejection));
+        }
     }
 
     #[test]
@@ -943,7 +1275,6 @@ mod task_scheduling_tests {
             if resources == ["file:/repo/src/lib.rs"] && depends_on == ["upstream"])
         );
     }
-
 }
 
 pub fn valid_name(name: &str) -> bool {

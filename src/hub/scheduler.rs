@@ -179,6 +179,7 @@ impl Inner {
             flags.iter = pending.iter;
             flags.loop_on = pending.loop_on;
             flags.loop_max = pending.loop_max;
+            flags.loop_total = pending.loop_total;
             flags.relay_path = pending.relay_path.clone();
             flags.edit = pending.edit;
             flags.rumi = pending.rumi;
@@ -839,6 +840,7 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
                     &crate::protocol::TaskAnswer {
                         task_id: root.clone(),
                         question_id: root.clone(),
+                        version: root.clone(),
                         submission_id: "confirmed".into(),
                         choice: None,
                         text: "只改桌面".into(),
@@ -1303,10 +1305,24 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             assert_eq!(source.parent, "");
 
             // 真环（数据里 A→B→A）仍拒绝。
-            for (id, parent) in [("cycle-a-fiction", "cycle-b-fiction"), ("cycle-b-fiction", "cycle-a-fiction")] {
+            for (id, parent) in [
+                ("cycle-a-fiction", "cycle-b-fiction"),
+                ("cycle-b-fiction", "cycle-a-fiction"),
+            ] {
                 crate::jobs::persist_meta(
-                    &data, id, "owner", "worker-fiction", "inflight", "环", "", 1, parent, 1,
-                    "managed_task", "room", "",
+                    &data,
+                    id,
+                    "owner",
+                    "worker-fiction",
+                    "inflight",
+                    "环",
+                    "",
+                    1,
+                    parent,
+                    1,
+                    "managed_task",
+                    "room",
+                    "",
                 );
             }
             let mut source = inner.jobs[&second].clone();
@@ -1553,10 +1569,7 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             );
             assert!(failed.is_none());
             assert_eq!(inner.jobs.len(), 130);
-            assert_eq!(
-                load_queue(&data).unwrap().len(),
-                130 - BACKGROUND_LIMIT
-            );
+            assert_eq!(load_queue(&data).unwrap().len(), 130 - BACKGROUND_LIMIT);
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -1588,7 +1601,9 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             let rec = crate::jobs::task::load(&data, &second).unwrap();
             assert_eq!(rec.priority, 10);
             assert_eq!(rec.resources, ["shared"]);
-            inner.update_task("owner", &second, Some(5), None, None).unwrap();
+            inner
+                .update_task("owner", &second, Some(5), None, None)
+                .unwrap();
             assert_eq!(
                 inner.queue_order(&first),
                 1,
@@ -1597,12 +1612,16 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             assert!(inner
                 .update_task("owner", &active, None, Some(vec!["changed".into()]), None)
                 .is_err());
-            assert!(inner.update_task("other", &second, Some(20), None, None).is_err());
+            assert!(inner
+                .update_task("other", &second, Some(20), None, None)
+                .is_err());
             assert!(inner
                 .update_task("owner", &second[..4], Some(20), None, None)
                 .is_err());
             std::fs::create_dir(data.join("log/queue.json.tmp")).unwrap();
-            assert!(inner.update_task("owner", &second, Some(99), None, None).is_err());
+            assert!(inner
+                .update_task("owner", &second, Some(99), None, None)
+                .is_err());
             assert_eq!(inner.jobs[&second].priority, 5);
             assert_eq!(load_queue(&data).unwrap()[&second].priority, 5);
             assert_eq!(crate::jobs::task::load(&data, &second).unwrap().priority, 5);
@@ -1874,8 +1893,7 @@ impl Inner {
             record.resources = normalize_resources(resources)?;
         }
         if let Some(dependencies) = depends_on {
-            record.depends_on =
-                self.validate_dependencies(who, &task.id, dependencies)?;
+            record.depends_on = self.validate_dependencies(who, &task.id, dependencies)?;
         }
         let originals: Vec<_> = self
             .jobs
@@ -1965,8 +1983,7 @@ impl Inner {
                 return true;
             }
         }
-        left
-            .resources
+        left.resources
             .iter()
             .any(|key| right.resources.contains(key))
     }

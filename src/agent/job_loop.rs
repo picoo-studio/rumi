@@ -18,14 +18,14 @@
 //! 没开闭环又没有这一行，保持原来的 done / error。
 //! 停（`已停止`）和断线取消不进这里。继续到 `max` 次仍要继续，就改成卡住。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(crate) const MARK: &str = "RUMI_LOOP";
 pub(crate) const DEFAULT_MAX: u32 = 4;
 pub(crate) const MAX_CAP: u32 = 32;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Checkpoint {
     pub acceptance: String,
@@ -41,6 +41,7 @@ pub(crate) struct Input<'a> {
     pub loop_on: bool,
     pub iter: u32,
     pub max: u32,
+    pub total: Option<u32>,
     /// 他人 agent 的 task_result 回传评审；禁止借机编造补查/缺口再派。
     pub review: bool,
     /// 评审信封上的源阶段（blocked/error/done…）；来自派给评审的 task_result。
@@ -87,6 +88,48 @@ enum Decision {
 
 pub(crate) fn clamp_max(n: u32) -> u32 {
     n.clamp(1, MAX_CAP)
+}
+
+/// Only the first execution may declare a finite plan; later rounds cannot expand it.
+pub(crate) fn planned_total(
+    text: &str,
+    iter: u32,
+    locked: Option<u32>,
+) -> Result<Option<u32>, String> {
+    let Ok(Some(value)) = marked_value(text) else {
+        return Ok(locked);
+    };
+    let Some(iteration) = value.get("iteration") else {
+        return Ok(locked);
+    };
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Plan {
+        total: u32,
+    }
+    let plan: Plan = serde_json::from_value(iteration.clone())
+        .map_err(|error| format!("迭代计划格式错误：{error}"))?;
+    if plan.total == 0 {
+        return Err("迭代计划总数必须大于0".into());
+    }
+    match locked {
+        Some(total) if total == plan.total => Ok(locked),
+        Some(_) => Err("迭代计划总数已固定，不能修改或扩大".into()),
+        None if iter == 1 => Ok(Some(plan.total)),
+        None => Err("未知总数的预算已锁定，不能在续跑时改为计划总数".into()),
+    }
+}
+
+pub(crate) fn checkpoint(text: &str) -> Result<Option<Checkpoint>, String> {
+    let Ok(Some(value)) = marked_value(text) else {
+        return Ok(None);
+    };
+    let Some(value) = value.get("checkpoint") else {
+        return Ok(None);
+    };
+    serde_json::from_value(value.clone())
+        .map(Some)
+        .map_err(|error| format!("迭代检查点格式错误：{error}"))
 }
 
 pub(crate) fn has_marker(text: &str) -> bool {
@@ -187,7 +230,7 @@ pub(crate) fn resume_task(job: &crate::jobs::JobRecord, update: &str) -> String 
 }
 
 pub(crate) fn review(input: &Input<'_>) -> Verdict {
-    let max = clamp_max(input.max);
+    let max = input.total.unwrap_or_else(|| clamp_max(input.max));
     let value = marked_value(input.text).ok().flatten();
     let reason = value
         .as_ref()
@@ -217,38 +260,40 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                 return recover(input.iter, max, &error);
             }
             match decision {
-            Decision::Continue { .. } | Decision::Handoff { .. } => {
-                settle_continue(decision, input, max, &reason)
-            }
-            Decision::Blocked { reason: ref blocked_reason } => {
-                let public = public_text(input.text);
-                if external_blocker(blocked_reason)
-                    || external_blocker(&reason)
-                    || external_blocker(&public)
-                {
-                    apply(decision, input.iter, max)
-                } else if value
-                    .as_ref()
-                    .is_some_and(|v| field(v, "blocker_kind") == "technical")
-                    || technical_obstacle(blocked_reason)
-                    || technical_obstacle(&reason)
-                    || technical_obstacle(&public)
-                {
-                    let error = if blocked_reason.trim().is_empty() {
-                        if reason.is_empty() {
-                            public
-                        } else {
-                            reason.clone()
-                        }
-                    } else {
-                        blocked_reason.clone()
-                    };
-                    recover(input.iter, max, &error)
-                } else {
-                    apply(decision, input.iter, max)
+                Decision::Continue { .. } | Decision::Handoff { .. } => {
+                    settle_continue(decision, input, max, &reason)
                 }
-            }
-            _ => apply(decision, input.iter, max),
+                Decision::Blocked {
+                    reason: ref blocked_reason,
+                } => {
+                    let public = public_text(input.text);
+                    if external_blocker(blocked_reason)
+                        || external_blocker(&reason)
+                        || external_blocker(&public)
+                    {
+                        apply(decision, input.iter, max)
+                    } else if value
+                        .as_ref()
+                        .is_some_and(|v| field(v, "blocker_kind") == "technical")
+                        || technical_obstacle(blocked_reason)
+                        || technical_obstacle(&reason)
+                        || technical_obstacle(&public)
+                    {
+                        let error = if blocked_reason.trim().is_empty() {
+                            if reason.is_empty() {
+                                public
+                            } else {
+                                reason.clone()
+                            }
+                        } else {
+                            blocked_reason.clone()
+                        };
+                        recover(input.iter, max, &error)
+                    } else {
+                        apply(decision, input.iter, max)
+                    }
+                }
+                _ => apply(decision, input.iter, max),
             }
         }
         Ok(None) => {
@@ -911,9 +956,73 @@ mod tests {
             loop_on,
             iter,
             max,
+            total: None,
             review: false,
             source_status: None,
         }
+    }
+
+    #[test]
+    fn iteration_total_is_positive_and_immutable_after_first_round() {
+        let plan = |total| {
+            format!(
+                r#"RUMI_LOOP {{"decision":"continue","task":"实施","iteration":{{"total":{total}}}}}"#
+            )
+        };
+        assert_eq!(planned_total(&plan(40), 1, None), Ok(Some(40)));
+        assert_eq!(planned_total(&plan(40), 5, Some(40)), Ok(Some(40)));
+        assert_eq!(
+            planned_total(r#"RUMI_LOOP {"decision":"continue"}"#, 5, Some(40)),
+            Ok(Some(40))
+        );
+        for total in [0, 39, 41] {
+            assert!(planned_total(&plan(total), 5, Some(40)).is_err());
+        }
+        assert!(planned_total(&plan(0), 1, None).is_err());
+        assert!(planned_total(&plan(40), 2, None).is_err());
+        for invalid in [
+            "null",
+            r#"{"total":-1}"#,
+            r#"{"total":"6"}"#,
+            r#"{"total":1.5}"#,
+        ] {
+            assert!(planned_total(
+                &format!("RUMI_LOOP {{\"decision\":\"continue\",\"iteration\":{invalid}}}"),
+                1,
+                None
+            )
+            .is_err());
+        }
+        // Malformed decisions still use the existing technical recovery path.
+        assert_eq!(
+            planned_total("RUMI_LOOP invalid", 2, Some(40)),
+            Ok(Some(40))
+        );
+    }
+
+    #[test]
+    fn iteration_plan_exempts_default_budget_but_exhaustion_never_accepts() {
+        let text = r#"未完成
+RUMI_LOOP {"decision":"continue","task":"实施下一片","checkpoint":{"acceptance":"验证下一片","pending":["未完成"],"evidence":["check.json"]}}"#;
+        for current in [4, 5, 33, 39] {
+            let mut planned = input(text, true, current, 4, false);
+            planned.total = Some(40);
+            assert!(matches!(review(&planned), Verdict::Continue { .. }));
+        }
+        let mut planned = input(text, true, 40, 4, false);
+        planned.total = Some(40);
+        assert!(matches!(review(&planned), Verdict::Blocked { .. }));
+        assert!(matches!(
+            review(&input(text, true, 4, 4, false)),
+            Verdict::Blocked { .. }
+        ));
+        assert_eq!(checkpoint(text).unwrap().unwrap().evidence, ["check.json"]);
+        assert!(
+            checkpoint(r#"RUMI_LOOP {"decision":"continue","checkpoint":{"evidence":42}}"#)
+                .is_err()
+        );
+        planned.text = r#"RUMI_LOOP {"decision":"done"}"#;
+        assert_eq!(review(&planned), Verdict::Accept);
     }
 
     fn review_input<'a>(text: &'a str) -> Input<'a> {
@@ -923,6 +1032,7 @@ mod tests {
             loop_on: true,
             iter: 1,
             max: 4,
+            total: None,
             review: true,
             source_status: None,
         }
@@ -935,6 +1045,7 @@ mod tests {
             loop_on: true,
             iter: 1,
             max: 4,
+            total: None,
             review: true,
             source_status: Some(status),
         }
@@ -1041,8 +1152,6 @@ mod tests {
         ));
         assert!(!is_task("RUMI_LOOP invalid"));
     }
-
-
 
     #[test]
     fn marker_continue_handoff_and_cap() {

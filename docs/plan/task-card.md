@@ -77,6 +77,14 @@ steps:
 - 发送失败/拒绝保留草稿；未收到回执时不允许改写结果未知的载荷，15秒后可重试同一提交。重连后的权威任务快照也可确认已接收。旧问题的回执不会修改新问题草稿。
 - 本地编译与隔离 Hub/TUI 回归不需要重启运行中的 Hub。安装替换、部署及实际窗口验收不在源码实施权限内。
 
+### B0.2 终端词条第一阶段（实施中）
+
+- 协议骨架增加 `TaskQuestion.version/title/default_option/explanations`、`TaskOption.cost/explanation`；旧数据字段默认空，仍可读取和回答。声明词条元数据的新问题必须提供单行标题、每项独立代价及有效默认项；不从标签猜测代价。
+- 说明采用 `what/why/impact/related` 四段，相关位置为类型化的说明、文件、命令、消息引用。引用的说明必须存在；命令引用只供查看，不代表执行授权。词条单行字段拒绝控制字符，不能通过内容注入终端转义。
+- 新问题的 `id` 和独立 `version` 均由 Hub 使用阻塞源 job ID 分配，忽略生成者提供的值。`TaskAnswer.version` 必须与当前问题完全一致；旧落盘问题的空版本只接受空版本回答，不能用于回答新问题。
+- Hub 与保存入口共用归属、版本、状态和载荷校验；旧版本拒绝发生在续接构造之前，不写入、不派发。`TaskAnswerReceipt.rejection` 区分 `updated/processed/rejected`，保留原有 `error` 文案和旧回执兼容。相同提交重复送达仍仅接收一次。
+- 本节当前仅说明已接入的协议与权威校验；正文词条、括号非链接命中、说明抽屉和 OSC 8 仍须按第一阶段继续集成验收。第二、三阶段未在本次授权范围内。
+
 ### B1 当前任务指针
 - 每个会话（person × scope × peer）一个 `current_task: Option<id>`，存在 `log/task/_current.json`（hub 持有，重启可恢复）。
 - 显式设置：任务详情页回车、`/task <id>` → 绑定；`/task new` → 清空并下一句建新任务；任务 done/accepted/deleted → 自动清空。

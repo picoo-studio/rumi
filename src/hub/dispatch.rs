@@ -80,7 +80,8 @@ impl Inner {
                         question_id: answer.question_id,
                         submission_id: answer.submission_id,
                         accepted: reply.is_ok(),
-                        error: reply.err(),
+                        rejection: reply.as_ref().err().map(|error| error.kind),
+                        error: reply.err().map(|error| error.message),
                     },
                 );
             }
@@ -112,10 +113,22 @@ impl Inner {
                 resources,
                 depends_on,
             } => {
-                self.start_independent(name, &who, text, runner, to, false, priority, resources, depends_on);
+                self.start_independent(
+                    name, &who, text, runner, to, false, priority, resources, depends_on,
+                );
             }
             ClientMsg::Talk { text, runner, to } => {
-                self.start_independent(name, &who, text, runner, to, true, 0, Vec::new(), Vec::new());
+                self.start_independent(
+                    name,
+                    &who,
+                    text,
+                    runner,
+                    to,
+                    true,
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                );
             }
             ClientMsg::TaskUpdate {
                 id,
@@ -573,18 +586,34 @@ impl Inner {
         } else {
             Scope::Dm
         };
-        let text = crate::protocol::replayed_text(&origin.task)
+        let mut text = crate::protocol::replayed_text(&origin.task)
             .unwrap_or(&origin.task)
             .to_string();
         let mut flags = AskFlags::task(None);
         flags.parent = source.id.clone();
         flags.goal = Some(origin.task.clone());
-        flags.iter = source.iter.saturating_add(1);
+        flags.iter = source.iter.max(1);
         flags.images = images;
         flags.edit = crate::protocol::is_rumi(&source.runner) && self.editors.contains(who);
         flags.rumi = crate::protocol::is_rumi(&source.runner);
         flags.submission_id = origin.submission_id.clone();
-        if flags.iter > flags.loop_max {
+        if let Some(record) = crate::jobs::task::load(&self.data, &origin.id) {
+            if let Some(progress) = record.iteration {
+                flags.loop_total = progress.total;
+                flags.loop_max = progress.budget;
+                // Replaying an interrupted execution does not consume another round.
+                flags.iter = progress.current;
+            }
+            if record.checkpoint != Default::default() {
+                text = crate::jobs::control::resume_prompt(
+                    &origin.id,
+                    &record.goal,
+                    &record.result,
+                    Some(&record),
+                );
+            }
+        }
+        if flags.iter > flags.loop_total.unwrap_or(flags.loop_max) {
             return Err("重连恢复已到迭代上限；先核对已有工作".into());
         }
         self.assign(

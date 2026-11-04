@@ -70,7 +70,6 @@ enum Action {
     Filter(Option<String>),
     Select(String),
     Control(String, TaskAction),
-    Compose(bool, String),
     AnswerChoice(usize),
     AnswerInput,
     AnswerSubmit,
@@ -90,6 +89,24 @@ impl State {
     pub fn sync(&mut self, records: Vec<Task>) {
         for task in &records {
             if let Some(confirmation) = &task.confirmation {
+                let key = (task.id.clone(), confirmation.question.id.clone());
+                let replaced = self.records.iter().any(|previous| {
+                    previous.id == task.id
+                        && previous.confirmation.as_ref().is_some_and(|previous| {
+                            previous.question.id == confirmation.question.id
+                                && previous.question.version != confirmation.question.version
+                        })
+                });
+                if replaced {
+                    self.answers.remove(&key);
+                    if self
+                        .answer_focus
+                        .as_ref()
+                        .is_some_and(|(id, question, _)| id == &key.0 && question == &key.1)
+                    {
+                        self.answer_focus = None;
+                    }
+                }
                 if let Some(answer) = &confirmation.answer {
                     let draft = self
                         .answers
@@ -110,10 +127,10 @@ impl State {
             .is_some_and(|(id, question_id, _)| {
                 !records.iter().any(|task| {
                     &task.id == id
-                        && task
-                            .confirmation
-                            .as_ref()
-                            .is_some_and(|confirmation| &confirmation.question.id == question_id)
+                        && task.confirmation.as_ref().is_some_and(|confirmation| {
+                            &confirmation.question.id == question_id
+                                && confirmation.answer.is_none()
+                        })
                 })
             })
         {
@@ -194,7 +211,8 @@ impl State {
         accepted: bool,
         error: Option<String>,
     ) {
-        let Some(draft) = self.answers.get_mut(&(task_id, question_id)) else {
+        let key = (task_id, question_id);
+        let Some(draft) = self.answers.get_mut(&key) else {
             return;
         };
         if !draft
@@ -211,6 +229,14 @@ impl State {
         draft.sent_ms = None;
         draft.accepted = accepted;
         draft.error = error.unwrap_or_default();
+        if accepted
+            && self
+                .answer_focus
+                .as_ref()
+                .is_some_and(|(id, question_id, _)| id == &key.0 && question_id == &key.1)
+        {
+            self.answer_focus = None;
+        }
         if !accepted {
             draft.submission = None;
             if draft.error.is_empty() {
@@ -397,7 +423,10 @@ fn task_live_status(ui: &UiState, job_id: &str) -> Option<String> {
         .find(|bubble| {
             bubble.kind == Kind::Copilot
                 && bubble.job_id.as_deref() == Some(job_id)
-                && matches!(bubble.phase, Phase::Thinking | Phase::Streaming | Phase::Note)
+                && matches!(
+                    bubble.phase,
+                    Phase::Thinking | Phase::Streaming | Phase::Note
+                )
                 && !bubble.status.trim().is_empty()
         })
         .map(|bubble| bubble.status.clone())
@@ -662,7 +691,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         };
         let selected = Some(&task.id) == ui.tasks.selected.as_ref();
         let text = format!(
-            "{} {} {}{}",
+            "{} {} {}{}{}",
             if selected { "›" } else { " " },
             label(&task.status),
             if task.queue_order > 0 {
@@ -670,6 +699,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             } else {
                 String::new()
             },
+            task.iteration
+                .map(|progress| format!("{} ", progress.label()))
+                .unwrap_or_default(),
             crate::agent::copilot::one_line(&task.title)
         );
         row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
@@ -703,8 +735,19 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .iter()
         .find(|plan| plan.job_id == task.job_id)
         .map(|plan| plan.items.as_slice());
-    let steps = super::task_view::steps_or_plan(task, plan);
-    let mut detail = super::task_view::detail(task, &steps, live.as_deref(), &updated);
+    let mut task_display = (*task).clone();
+    if let Some(confirmation) = &mut task_display.confirmation {
+        if let Some(draft) = ui
+            .tasks
+            .answers
+            .get(&(task.id.clone(), confirmation.question.id.clone()))
+            .filter(|draft| draft.accepted)
+        {
+            confirmation.answer = draft.submission.clone();
+        }
+    }
+    let steps = super::task_view::steps_or_plan(&task_display, plan);
+    let mut detail = super::task_view::detail(&task_display, &steps, live.as_deref(), &updated);
     if !task.cron.is_empty() && !super::cron::is_booking(&task.id) {
         let name = ui
             .tasks
@@ -713,22 +756,18 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             .unwrap_or(&task.cron)
             .to_string();
         detail.insert(
-            1.min(detail.len()),
+            detail.len(),
             super::task_view::Detail::Meta(format!("来自定时：{name}（Enter 打开定时页）")),
         );
     }
 
     let parts = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
+        .constraints([Constraint::Min(0), Constraint::Length(1)])
         .split(columns[2]);
     let detail_area = Rect {
-        width: parts[2].width.saturating_sub(1),
-        ..parts[2]
+        width: parts[0].width.saturating_sub(1),
+        ..parts[0]
     };
     let buttons = if task
         .confirmation
@@ -739,33 +778,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     } else {
         super::task_view::actions(&task.status)
     };
-    let agent_line = Line::from(vec![
-        Span::raw("agent: "),
-        Span::styled(
-            format!("@{}", runner_label(ui, &task.runner)),
-            Style::default()
-                .fg(ui.palette.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
-    let agent_width = agent_line.width() as u16;
-    let mut controls = vec![
-        Span::raw("agent: "),
-        Span::styled(
-            format!("@{}", runner_label(ui, &task.runner)),
-            Style::default()
-                .fg(ui.palette.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
-    ui.tasks.hits.push((
-        Rect {
-            width: agent_width.min(parts[1].width),
-            ..parts[1]
-        },
-        Action::Compose(true, task.runner.clone()),
-    ));
-    let mut x = agent_width.min(parts[1].width);
+    let mut controls = Vec::new();
+    let mut x = 0u16;
     for (action, name) in buttons {
         let label = format!("  [{name}]");
         let w = Line::raw(label.as_str()).width() as u16;
@@ -963,7 +977,17 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
 fn answer_key(ui: &UiState) -> Option<(String, String)> {
     let task = ui.tasks.selected_task()?;
     let confirmation = task.confirmation.as_ref()?;
-    Some((task.id.clone(), confirmation.question.id.clone()))
+    let key = (task.id.clone(), confirmation.question.id.clone());
+    if confirmation.answer.is_some()
+        || ui
+            .tasks
+            .answers
+            .get(&key)
+            .is_some_and(|draft| draft.accepted)
+    {
+        return None;
+    }
+    Some(key)
 }
 
 fn focus_answer(ui: &mut UiState, index: usize) {
@@ -1041,6 +1065,7 @@ fn submit_answer(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
         draft.submission = Some(crate::protocol::TaskAnswer {
             task_id: key.0,
             question_id: key.1,
+            version: question.version,
             submission_id: crate::protocol::nid(),
             choice: draft.choice.clone(),
             text: draft.text.clone(),
@@ -1069,6 +1094,7 @@ pub(super) fn answer_paste(ui: &mut UiState, text: &str) {
         .and_then(|task| task.confirmation.as_ref())
         .is_some_and(|confirmation| {
             confirmation.question.id == question_id
+                && confirmation.answer.is_none()
                 && confirmation.question.allow_input
                 && index == confirmation.question.options.len()
         });
@@ -1236,7 +1262,7 @@ pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
         .and_then(|task| task.confirmation.as_ref())
         .is_some_and(|confirmation| confirmation.answer.is_none())
     {
-        ui.toast = "请先回答进展区的待确认问题（i 编辑）".into();
+        ui.toast = "请先回答步骤中的待决策（i 编辑）".into();
         return;
     }
     let Some((id, status)) = selected_task_control(ui) else {
@@ -1348,7 +1374,6 @@ pub(super) fn click(
             ui.tasks.delete_confirm = None;
             ui.tasks.detail_scroll = 0;
         }
-        Some(Action::Compose(chat, runner)) => begin_compose(ui, chat, runner),
         Some(Action::AnswerChoice(index)) => {
             focus_answer(ui, index);
             choose_answer(ui, index);
@@ -1625,7 +1650,9 @@ fn task_command(arg: &str) -> Result<Option<ClientMsg>, &'static str> {
     }
 }
 
-fn submission_options(mut arg: &str) -> Result<(&str, i32, Vec<String>, Vec<String>), &'static str> {
+fn submission_options(
+    mut arg: &str,
+) -> Result<(&str, i32, Vec<String>, Vec<String>), &'static str> {
     let mut priority = 0;
     let mut resources = Vec::new();
     let mut depends_on = Vec::new();
@@ -1640,7 +1667,11 @@ fn submission_options(mut arg: &str) -> Result<(&str, i32, Vec<String>, Vec<Stri
             "--priority" => priority = value.parse().map_err(|_| "优先级必须是32位整数")?,
             "--resource" if !value.is_empty() => resources.push(value.into()),
             "--depends-on" if !value.is_empty() => depends_on.push(value.into()),
-            _ => return Err("任务选项仅支持 --priority 数值、--resource 资源、--depends-on 完整任务id"),
+            _ => {
+                return Err(
+                    "任务选项仅支持 --priority 数值、--resource 资源、--depends-on 完整任务id",
+                )
+            }
         }
         arg = rest.trim_start();
     }
@@ -1769,6 +1800,45 @@ mod tests {
             assert_eq!(rendered.matches(title).count(), 2, "{rendered}");
             assert!(rendered.contains("additional requirement"));
             assert!(!ui.want_restart && !ui.want_reload);
+        }
+    }
+
+    #[test]
+    fn iteration_snapshots_render_same_counter_in_list_and_detail_after_reconnect() {
+        for progress in [
+            crate::protocol::TaskIteration {
+                current: 5,
+                total: Some(6),
+                budget: 4,
+            },
+            crate::protocol::TaskIteration {
+                current: 4,
+                ..Default::default()
+            },
+        ] {
+            let mut record = task("counter", "blocked");
+            record.iteration = Some(progress);
+            let encoded = serde_json::to_string(&ServerMsg::Tasks {
+                tasks: vec![record],
+                pool: None,
+            })
+            .unwrap();
+            for _ in 0..2 {
+                let mut ui = super::super::tests::sample();
+                let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+                super::super::net_apply::apply_server(
+                    &mut ui,
+                    serde_json::from_str(&encoded).unwrap(),
+                );
+                set_page(&mut ui, Page::Tasks);
+                ui.tasks.selected = Some("counter".into());
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let rendered = text(&terminal);
+                assert_eq!(rendered.matches(&progress.label()).count(), 2, "{rendered}");
+                assert!(!ui.want_restart && !ui.want_reload);
+            }
         }
     }
 
@@ -1903,6 +1973,7 @@ mod tests {
             acceptance: Vec::new(),
             cron: String::new(),
             confirmation: None,
+            iteration: None,
         }
     }
 
@@ -1913,6 +1984,7 @@ mod tests {
     fn confirmation_task(id: &str, question_id: &str) -> Task {
         let mut task = task(id, "blocked");
         task.confirmation = Some(crate::protocol::TaskConfirmation {
+            step: 0,
             question: crate::protocol::TaskQuestion {
                 id: question_id.into(),
                 prompt: "确认范围和代价".into(),
@@ -1921,16 +1993,52 @@ mod tests {
                     crate::protocol::TaskOption {
                         id: "1".into(),
                         label: "仅桌面（推荐）".into(),
+                        ..Default::default()
                     },
                     crate::protocol::TaskOption {
                         id: "2".into(),
                         label: "其他范围".into(),
+                        ..Default::default()
                     },
                 ],
+                ..Default::default()
             },
             answer: None,
         });
         task
+    }
+
+    #[test]
+    fn confirmation_new_version_discards_old_draft_and_ignores_old_receipt() {
+        let mut ui = super::super::tests::sample();
+        ui.name = "alice".into();
+        ui.tasks.sync(vec![confirmation_task("a", "qa")]);
+        ui.tasks.selected = Some("a".into());
+        choose_answer(&mut ui, 0);
+        let (tx, mut rx) = mpsc::channel(4);
+        submit_answer(&mut ui, Some(&tx));
+        let ClientMsg::TaskAnswer { answer: old } = rx.try_recv().unwrap() else {
+            panic!("expected bound answer");
+        };
+        focus_answer(&mut ui, 0);
+        let mut updated = confirmation_task("a", "qa");
+        updated.confirmation.as_mut().unwrap().question.version = "new-version".into();
+        ui.tasks.sync(vec![updated]);
+        assert!(ui.tasks.answer_focus.is_none());
+        assert!(!ui.tasks.answers.contains_key(&("a".into(), "qa".into())));
+        choose_answer(&mut ui, 1);
+        submit_answer(&mut ui, Some(&tx));
+        let ClientMsg::TaskAnswer { answer: new } = rx.try_recv().unwrap() else {
+            panic!("expected new bound answer");
+        };
+        assert_eq!(new.version, "new-version");
+        assert_eq!(new.choice.as_deref(), Some("2"));
+        assert_ne!(new.submission_id, old.submission_id);
+        ui.tasks
+            .answer_receipt(old.task_id, old.question_id, old.submission_id, true, None);
+        let draft = &ui.tasks.answers[&("a".into(), "qa".into())];
+        assert!(!draft.accepted);
+        assert_eq!(draft.submission.as_ref(), Some(&new));
     }
 
     #[test]
@@ -2034,7 +2142,7 @@ mod tests {
         terminal
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
-        assert!(text(&terminal).contains("进展 · 人工确认"));
+        assert!(text(&terminal).contains("待决策"));
         let hit = ui
             .tasks
             .hits
@@ -2079,15 +2187,61 @@ mod tests {
         assert!(
             matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer } if answer == original)
         );
+        ui.tasks.answer_receipt(
+            "a".into(),
+            "qa".into(),
+            original.submission_id.clone(),
+            true,
+            None,
+        );
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = text(&terminal);
+        assert!(rendered.contains("决策 · 已提交"), "{rendered}");
+        assert!(rendered.contains("已选：其他范围"), "{rendered}");
+        assert!(rendered.contains("回答：额外输入"), "{rendered}");
+        assert!(!rendered.contains("输入："), "{rendered}");
+        assert!(ui.tasks.answer_focus.is_none());
+        assert!(!ui.tasks.hits.iter().any(|(_, action)| matches!(
+            action,
+            Action::AnswerChoice(_) | Action::AnswerInput | Action::AnswerSubmit
+        )));
+        focus_answer(&mut ui, 0);
+        assert!(ui.tasks.answer_focus.is_none());
+        choose_answer(&mut ui, 0);
+        submit_answer(&mut ui, Some(&tx));
+        assert!(rx.try_recv().is_err());
         let mut snapshot = confirmation_task("a", "qa");
-        snapshot.confirmation.as_mut().unwrap().answer = Some(original);
+        snapshot.confirmation.as_mut().unwrap().answer = Some(original.clone());
         snapshot.status = "queued".into();
-        ui.tasks.sync(vec![snapshot]);
+        ui.tasks.sync(vec![snapshot.clone()]);
         terminal
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         assert!(text(&terminal).contains("已提交"));
         assert!(ui.tasks.answers[&("a".into(), "qa".into())].accepted);
+        for width in [90, 140, 200] {
+            ui.tasks = State::default();
+            let decoded = serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+            ui.tasks.sync(vec![decoded]);
+            open_task(&mut ui, "a");
+            let mut terminal = Terminal::new(TestBackend::new(width, 45)).unwrap();
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let rendered = text(&terminal);
+            assert!(rendered.contains("目标"), "{rendered}");
+            assert!(!rendered.contains("agent:"), "{rendered}");
+            assert!(!rendered.contains("标题"), "{rendered}");
+            assert!(rendered.contains("已选：其他范围"), "{rendered}");
+            assert!(rendered.contains("回答：额外输入"), "{rendered}");
+            assert!(!rendered.contains("待决策"), "{rendered}");
+            assert!(!ui.tasks.hits.iter().any(|(_, action)| matches!(
+                action,
+                Action::AnswerChoice(_) | Action::AnswerInput | Action::AnswerSubmit
+            )));
+        }
     }
 
     #[test]
@@ -2137,6 +2291,7 @@ mod tests {
                 submission_id: answer.submission_id,
                 accepted: false,
                 error: Some("保存失败".into()),
+                rejection: None,
             },
         );
         let draft = &ui.tasks.answers[&("a".into(), "qa".into())];
@@ -2251,16 +2406,7 @@ mod tests {
                 .draw(|frame| super::super::frame::draw(frame, &mut ui))
                 .unwrap();
             if chat {
-                let (button, _) = ui
-                    .tasks
-                    .hits
-                    .iter()
-                    .find(
-                        |(_, action)| matches!(action, Action::Compose(value, _) if *value == chat),
-                    )
-                    .unwrap()
-                    .clone();
-                assert!(click(&mut ui, None, button.x, button.y));
+                begin_compose(&mut ui, true, "worker".into());
             } else {
                 let event = Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
                 let _ = super::super::handle_key(&mut ui, event, &mut hist, None, &mut None);
@@ -2664,7 +2810,7 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         assert!(rendered.contains("[x] goal-accepted"));
-        assert!(rendered.contains("agent: @helper"), "{rendered}");
+        assert!(!rendered.contains("agent:"), "{rendered}");
         assert!(!rendered.contains("goal-queued"));
         assert!(!rendered.contains("goal-stopped"));
         assert_eq!(ui.tasks.selected.as_deref(), Some("accepted"));
@@ -2749,7 +2895,8 @@ mod tests {
     fn task_secondary_tabs_leave_one_blank_row_before_list_and_hits_align() {
         for (width, height) in [(45, 12), (80, 20), (120, 26)] {
             let mut ui = super::super::tests::sample();
-            ui.tasks.sync(vec![task("a", "queued"), task("b", "queued")]);
+            ui.tasks
+                .sync(vec![task("a", "queued"), task("b", "queued")]);
             set_page(&mut ui, Page::Tasks);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
@@ -3231,7 +3378,9 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         assert!(!rendered.contains("基础信息"), "{rendered}");
-        assert_eq!(rendered.matches("@helper").count(), 1, "{rendered}");
+        assert_eq!(rendered.matches("@helper").count(), 0, "{rendered}");
+        assert!(rendered.contains("目标"), "{rendered}");
+        assert!(!rendered.contains("标题"), "{rendered}");
         let rows: Vec<&str> = rendered.lines().map(str::trim_end).collect();
         let col = |row: &str| {
             row.split_once("  ")
@@ -3273,7 +3422,7 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         assert!(rendered.contains("helper@SMC20502"), "{rendered}");
-        assert!(rendered.contains("agent: @helper@SMC20502"), "{rendered}");
+        assert!(!rendered.contains("agent:"), "{rendered}");
     }
 
     #[test]
@@ -3302,7 +3451,7 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         assert!(rendered.contains("helper@Studio"), "{rendered}");
-        assert!(rendered.contains("agent: @helper@Studio"), "{rendered}");
+        assert!(!rendered.contains("agent:"), "{rendered}");
     }
 
     fn five_step(status: &str) -> Task {

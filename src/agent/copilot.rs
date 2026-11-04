@@ -4372,6 +4372,7 @@ else if (msg.method === "session.create") {
                     loop_on: true,
                     iter: 1,
                     max: 4,
+                    total: None,
                     review: false,
                     source_status: None,
                 }),

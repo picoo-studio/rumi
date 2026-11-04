@@ -62,6 +62,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             submission_id,
             accepted,
             error,
+            ..
         } => {
             ui.tasks
                 .answer_receipt(task_id, question_id, submission_id, accepted, error);

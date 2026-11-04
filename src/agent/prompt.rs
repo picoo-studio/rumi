@@ -161,6 +161,7 @@ pub(crate) const TOOL_EFFICIENCY: &str = "\
 pub(crate) const LOOP_FALLBACK: &str = "\
 先计划，再做，再按成功标准验收。最后一行必须是闭环决定，且这一行以 RUMI_LOOP 开头：\n\
 RUMI_LOOP {\"decision\":\"continue|handoff|done|blocked\",\"task\":\"\",\"to\":\"\",\"reason\":\"\"}\n\
+迭代计数：总数明确时仅首轮可加 \"iteration\":{\"total\":N}（正整数），固定后按第 i/N 轮放行，不受默认4轮预算限制；不得改大N。未知总数按第 i/B 轮（预算）限次。到限不是业务验收，未完成保留检查点。cron 每次调度独立计数，同一次触发去重，内部重试不新增调度次数。\n\
 decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。handoff/continue 的 task 用一段写全，依次含：动作与目标；沿用的决定、约束与落点；先从来源任务记录恢复完整上下文、不猜截断内容；依据（需求、设计或证据）；产出；验收（写入后回读核验覆盖范围、内容与落点）。明确指派且目标已挂载时框架直派优先；handoff 留给目标不清、编排/多人或评审，以及「它/他」需上下文；禁止先自答再 handoff或用角色说明代答。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。答复已完成、上下文已清空、或仅在等待用户给出新目标时必须 done；禁止 continue 且 task/reason 写成“等待新目标/无待办”，也禁止无下一步的空 continue 复读同一答复。\n\
 任务卡：rumi_plan 可用时，建任务或接手 handoff/continue 先记 goal（动作与目标）、scope（沿用决定与落点）、no_go（禁区）、acceptance（验收项）。简单任务只填目标+验收，不要列步骤；需要分多阶段才列步骤 1..N（n、title、status、summary），随进展更新每步状态（running/done/failed/skipped），同一时刻最多一个 running；已完成步骤不改回 pending，确需重做标 redo。\n";
 
@@ -343,6 +344,24 @@ fn render_task_state(text: &str) -> String {
     if let Some(goal) = state["goal"].as_str().map(str::trim).filter(|goal| !goal.is_empty()) {
         lines.push(format!("原任务: {}", clip_ends(goal, 120)));
     }
+    if let Ok(progress) = serde_json::from_value::<crate::protocol::TaskIteration>(state["iteration"].clone()) {
+        lines.push(format!(
+            "迭代进度：{}。{}到限只停止续跑，不代表业务验收成功；未完成须保存 checkpoint，不能标 done。",
+            progress.label(),
+            if progress.total.is_some() {
+                "计划总数已固定，不得修改。"
+            } else if progress.current == 1 {
+                "总数明确时可在本轮 RUMI_LOOP 声明 \"iteration\":{\"total\":N}（N为正整数），随后固定；否则按预算限次。"
+            } else {
+                "未知总数的预算已固定，不能在续跑时改为计划总数。"
+            }
+        ));
+    }
+    if let Ok(checkpoint) = serde_json::from_value::<crate::agent::job_loop::Checkpoint>(state["checkpoint"].clone()) {
+        if checkpoint != Default::default() {
+            lines.push(format!("持久检查点（非验收）：{}", serde_json::to_string(&checkpoint).expect("checkpoint serializes")));
+        }
+    }
     if tasks.is_empty() {
         lines.push("任务池概述: 无".into());
         return lines.join("\n");
@@ -508,6 +527,23 @@ fn flatten(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iteration_state_renders_plan_and_budget_without_changing_user_text() {
+        for (current, total, expected) in [(1, None, "第 1/4 轮（预算）"), (5, Some(6), "第 5/6 轮"), (4, None, "第 4/4 轮（预算）")] {
+            let state = serde_json::json!({"iteration":{"current":current,"total":total,"budget":4},"tasks":[]});
+            let rendered = render_task_state(&state.to_string());
+            assert!(rendered.contains(expected), "{rendered}");
+            assert!(rendered.contains("不代表业务验收成功"));
+            if total.is_some() {
+                assert!(rendered.contains("计划总数已固定"));
+            } else if current == 1 {
+                assert!(rendered.contains("\"iteration\":{\"total\":N}"));
+            } else {
+                assert!(rendered.contains("不能在续跑时改为计划总数"));
+            }
+        }
+    }
 
     #[test]
     fn agent_description_is_seeded_once_and_sections_are_required() {

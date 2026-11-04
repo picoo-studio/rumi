@@ -89,8 +89,35 @@ pub(super) fn steps_or_plan(task: &Task, plan: Option<&[Todo]>) -> Vec<TaskStep>
         .collect()
 }
 
-/// 详情「内容」：标题 / 完整目标 / 范围与禁区 / 步骤 N/M / 验收 / 底部 dim 元信息。
-/// 实时进展紧跟运行步骤；没有运行步骤时保留任务级展示。
+fn decision(out: &mut Vec<Detail>, confirmation: &crate::protocol::TaskConfirmation) {
+    if let Some(answer) = &confirmation.answer {
+        out.push(Detail::Meta("  决策 · 已提交".into()));
+        out.push(Detail::Body(format!("  {}", confirmation.question.prompt)));
+        if let Some(option) = confirmation
+            .question
+            .options
+            .iter()
+            .find(|option| answer.choice.as_ref() == Some(&option.id))
+        {
+            out.push(Detail::Body(format!("  已选：{}", option.label)));
+        }
+        if !answer.text.is_empty() {
+            out.push(Detail::Body(format!("  回答：{}", answer.text)));
+        }
+    } else {
+        out.push(Detail::Meta("  待决策（i 编辑，Esc 返回）".into()));
+        out.push(Detail::Body(format!("  {}", confirmation.question.prompt)));
+        for (index, option) in confirmation.question.options.iter().enumerate() {
+            out.push(Detail::Choice(index, option.label.clone()));
+        }
+        if confirmation.question.allow_input {
+            out.push(Detail::AnswerInput);
+        }
+        out.push(Detail::AnswerSubmit);
+    }
+}
+
+/// 目标置顶，进展和决策归入步骤；旧问题无步骤归属时仍可展示。
 pub(super) fn detail(
     task: &Task,
     steps: &[TaskStep],
@@ -98,16 +125,51 @@ pub(super) fn detail(
     updated: &str,
 ) -> Vec<Detail> {
     let paused = task.status == "paused";
-    let mut live = live.filter(|x| !x.is_empty() && !paused);
+    let pause_note = paused.then(|| {
+        format!(
+            "已暂停：{}",
+            match task.result.trim() {
+                "" | crate::protocol::STOPPED => "原因未记录",
+                reason => reason,
+            }
+        )
+    });
+    let mut live = pause_note.as_deref().or(live.filter(|x| !x.is_empty()));
+    let target = task
+        .confirmation
+        .as_ref()
+        .map(|c| c.step)
+        .filter(|n| *n > 0)
+        .or_else(|| steps.iter().find(|s| s.n == task.cursor).map(|s| s.n))
+        .or_else(|| {
+            steps
+                .iter()
+                .find(|s| s.status == StepStatus::Running)
+                .map(|s| s.n)
+        })
+        .or_else(|| {
+            steps
+                .iter()
+                .find(|s| s.status == StepStatus::Pending)
+                .map(|s| s.n)
+        })
+        .or_else(|| steps.last().map(|s| s.n));
+    let title = task.title.trim();
+    let goal = task.goal.trim();
     let mut out = vec![
-        Detail::Blank,
-        Detail::Head("标题".into()),
-        Detail::Body(task.title.trim().to_string()),
+        Detail::Head("目标".into()),
+        Detail::Body(if !goal.is_empty() && goal.starts_with(title) {
+            goal.to_string()
+        } else {
+            title.to_string()
+        }),
     ];
-    if !task.goal.trim().is_empty() && task.goal.trim() != task.title.trim() {
+    if !goal.is_empty() && !goal.starts_with(title) {
         out.push(Detail::Blank);
-        out.push(Detail::Head("目标".into()));
-        out.push(Detail::Body(task.goal.trim().to_string()));
+        out.push(Detail::Body(goal.to_string()));
+    }
+    if let Some(iteration) = task.iteration {
+        out.push(Detail::Body(iteration.label()));
     }
     if (!task.no_go.is_empty() || !task.scope_note.is_empty()) && !steps.is_empty() {
         out.push(Detail::Blank);
@@ -121,13 +183,17 @@ pub(super) fn detail(
                 .map(|x| Detail::Body(format!("· 不做：{x}"))),
         );
     }
-    if !steps.is_empty() {
+    if !steps.is_empty() || live.is_some() || task.confirmation.is_some() {
         let done = steps
             .iter()
             .filter(|s| s.status == StepStatus::Done)
             .count();
         out.push(Detail::Blank);
-        out.push(Detail::Head(format!("步骤 {done}/{}", steps.len())));
+        out.push(Detail::Head(if steps.is_empty() {
+            "步骤与进展".into()
+        } else {
+            format!("步骤 {done}/{}", steps.len())
+        }));
         for s in steps {
             let agent = if s.agent.is_empty() {
                 task.runner.as_str()
@@ -144,40 +210,37 @@ pub(super) fn detail(
                     span(s)
                 ),
             ));
+            if !s.summary.is_empty() && live != Some(s.summary.as_str()) {
+                out.push(Detail::Meta(format!("  {}", s.summary)));
+            }
             if s.status == StepStatus::Running {
                 if let Some(live) = live.take() {
                     out.push(Detail::Meta(format!("  {live}")));
+                }
+            }
+            for confirmation in &s.confirmations {
+                if !task
+                    .confirmation
+                    .as_ref()
+                    .is_some_and(|active| active.question.id == confirmation.question.id)
+                {
+                    decision(&mut out, confirmation);
+                }
+            }
+            if target == Some(s.n) {
+                if let Some(confirmation) = &task.confirmation {
+                    decision(&mut out, confirmation);
                 }
             }
         }
         if let Some(live) = live {
             out.push(Detail::Meta(format!("  {live}")));
         }
-    } else if let Some(live) = live {
-        out.push(Detail::Blank);
-        out.push(Detail::Head("进展".into()));
-        out.push(Detail::Body(live.to_string()));
     }
-    if paused {
-        let reason = match task.result.trim() {
-            "" | crate::protocol::STOPPED => "原因未记录",
-            reason => reason,
-        };
-        out.push(Detail::Blank);
-        out.push(Detail::Head("进展".into()));
-        out.push(Detail::Body(format!("已暂停：{reason}")));
-    }
-    if let Some(confirmation) = &task.confirmation {
-        out.push(Detail::Blank);
-        out.push(Detail::Head("进展 · 人工确认（i 编辑，Esc 返回）".into()));
-        out.push(Detail::Body(confirmation.question.prompt.clone()));
-        for (index, option) in confirmation.question.options.iter().enumerate() {
-            out.push(Detail::Choice(index, option.label.clone()));
+    if !steps.iter().any(|s| Some(s.n) == target) {
+        if let Some(confirmation) = &task.confirmation {
+            decision(&mut out, confirmation);
         }
-        if confirmation.question.allow_input {
-            out.push(Detail::AnswerInput);
-        }
-        out.push(Detail::AnswerSubmit);
     }
     out.push(Detail::Blank);
     out.push(Detail::Head("验收".into()));
@@ -212,7 +275,10 @@ pub(super) fn detail(
         out.push(Detail::Meta(format!("资源：{}", task.resources.join(", "))));
     }
     if !task.depends_on.is_empty() {
-        out.push(Detail::Meta(format!("依赖：{}", task.depends_on.join(", "))));
+        out.push(Detail::Meta(format!(
+            "依赖：{}",
+            task.depends_on.join(", ")
+        )));
     }
     let source = if task.source.is_empty() {
         String::new()
@@ -279,6 +345,7 @@ mod tests {
             acceptance: Vec::new(),
             cron: String::new(),
             confirmation: None,
+            iteration: None,
         }
     }
 
@@ -316,17 +383,22 @@ mod tests {
             task.title = title.into();
             task.goal = "原始需求\n\n追加要求".into();
             let rows = detail(&task, &[], None, "");
-            assert_eq!(rows[1], Detail::Head("标题".into()));
-            assert_eq!(rows[2], Detail::Body(title.into()));
-            assert!(rows.windows(2).any(|pair| {
-                pair == [Detail::Head("目标".into()), Detail::Body(task.goal.clone())]
-            }));
+            assert_eq!(rows[0], Detail::Head("目标".into()));
+            assert_eq!(rows[1], Detail::Body(title.into()));
+            assert!(rows.contains(&Detail::Body(task.goal.clone())));
+            assert_eq!(
+                rows.iter()
+                    .filter(|r| **r == Detail::Head("目标".into()))
+                    .count(),
+                1
+            );
+            assert!(!rows.contains(&Detail::Head("标题".into())));
         }
         for goal in ["", "C", " C \n"] {
             task.goal = goal.into();
             let rows = detail(&task, &[], None, "");
-            assert_eq!(rows[2], Detail::Body("C".into()));
-            assert!(!rows.contains(&Detail::Head("目标".into())));
+            assert_eq!(rows[1], Detail::Body("C".into()));
+            assert_eq!(rows[0], Detail::Head("目标".into()));
         }
     }
 
@@ -342,6 +414,65 @@ mod tests {
             assert!(!rows.contains(&Detail::Meta(format!(
                 "优先级 {priority}（数值越大越先执行）"
             ))));
+        }
+    }
+
+    #[test]
+    fn decisions_render_inside_origin_step_without_duplicate_or_editable_answer() {
+        let mut task = task();
+        task.cursor = 3;
+        let confirmation = crate::protocol::TaskConfirmation {
+            step: 2,
+            question: crate::protocol::TaskQuestion {
+                id: "q".into(),
+                prompt: "范围？".into(),
+                allow_input: true,
+                options: vec![crate::protocol::TaskOption {
+                    id: "1".into(),
+                    label: "桌面".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            answer: Some(crate::protocol::TaskAnswer {
+                task_id: task.id.clone(),
+                question_id: "q".into(),
+                version: String::new(),
+                submission_id: "s".into(),
+                choice: Some("1".into()),
+                text: "不动移动端".into(),
+            }),
+        };
+        let mut steps = steps();
+        steps[1].confirmations.push(confirmation.clone());
+        task.confirmation = Some(confirmation.clone());
+        for active in [Some(confirmation), None] {
+            task.confirmation = active;
+            let rows = detail(&task, &steps, None, "");
+            let origin = rows
+                .iter()
+                .position(|row| {
+                    matches!(row,
+                    Detail::Step(_, text) if text.contains("step-2"))
+                })
+                .unwrap();
+            let next = rows
+                .iter()
+                .position(|row| {
+                    matches!(row,
+                    Detail::Step(_, text) if text.contains("step-3"))
+                })
+                .unwrap();
+            let question = Detail::Body("  范围？".into());
+            let at = rows.iter().position(|row| row == &question).unwrap();
+            assert!(origin < at && at < next);
+            assert_eq!(rows.iter().filter(|row| **row == question).count(), 1);
+            assert!(rows.contains(&Detail::Body("  已选：桌面".into())));
+            assert!(rows.contains(&Detail::Body("  回答：不动移动端".into())));
+            assert!(!rows.iter().any(|row| matches!(
+                row,
+                Detail::Choice(..) | Detail::AnswerInput | Detail::AnswerSubmit
+            )));
         }
     }
 
@@ -410,7 +541,10 @@ mod tests {
 
         let rows = detail(&task, &[], Some("waiting"), "now");
         assert!(rows.windows(2).any(|pair| {
-            pair == [Detail::Head("进展".into()), Detail::Body("waiting".into())]
+            pair == [
+                Detail::Head("步骤与进展".into()),
+                Detail::Meta("  waiting".into()),
+            ]
         }));
     }
 
@@ -447,10 +581,9 @@ mod tests {
                     "" | crate::protocol::STOPPED => "原因未记录",
                     reason => reason,
                 };
-                let progress = Detail::Body(format!("已暂停：{reason}"));
-                assert!(rows
-                    .windows(2)
-                    .any(|pair| { pair == [Detail::Head("进展".into()), progress.clone()] }));
+                let progress = Detail::Meta(format!("  已暂停：{reason}"));
+                assert!(rows.contains(&progress));
+                assert!(!rows.contains(&Detail::Head("进展".into())));
                 assert!(!rows.contains(&Detail::Meta("  正在执行".into())));
                 assert!(!rows.contains(&Detail::Body("正在执行".into())));
                 assert_eq!(detail(&task, steps, None, "now"), rows);

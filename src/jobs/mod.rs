@@ -190,6 +190,10 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
                 acceptance: Vec::new(),
                 cron: String::new(),
                 confirmation: None,
+                iteration: Some(crate::protocol::TaskIteration {
+                    current: row.iter.max(1),
+                    ..Default::default()
+                }),
             },
         );
     }

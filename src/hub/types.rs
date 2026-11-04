@@ -18,6 +18,7 @@ pub(super) struct AskFlags {
     /// 失败或没做完就再派。房间任务默认开。`rumi send` 用派发字段决定。
     pub(super) loop_on: bool,
     pub(super) loop_max: u32,
+    pub(super) loop_total: Option<u32>,
     pub(super) parent: String,
     pub(super) iter: u32,
     /// 设了的话，启动前先告诉这个上游的等待方：下一棒的 id。
@@ -44,6 +45,7 @@ impl AskFlags {
             relay_path: Vec::new(),
             loop_on: true,
             loop_max: crate::agent::job_loop::DEFAULT_MAX,
+            loop_total: None,
             parent: String::new(),
             iter: 1,
             continue_of: None,
@@ -86,6 +88,8 @@ pub(super) struct Job {
     pub(super) relay_path: Vec<String>,
     pub(super) loop_on: bool,
     pub(super) loop_max: u32,
+    #[serde(default)]
+    pub(super) loop_total: Option<u32>,
     pub(super) parent: String,
     pub(super) iter: u32,
     pub(super) task: bool,

@@ -326,7 +326,11 @@ async fn receipt_duplicate_is_visible_without_dispatch_or_merging() {
             },
         ] {
             inner.on_client("sender-fiction", msg);
-            assert_eq!(inner.jobs.len(), 1, "independent entry dispatched a duplicate");
+            assert_eq!(
+                inner.jobs.len(),
+                1,
+                "independent entry dispatched a duplicate"
+            );
         }
         let plan = crate::protocol::Todo {
             id: "step-fiction".into(),
@@ -2092,7 +2096,7 @@ async fn dispatch_resumes_only_explicitly_identified_pending_tasks_with_the_loop
         "original acceptance",
         "missing address",
         "",
-        4,
+        1,
         "task",
         "room",
     );
@@ -2126,6 +2130,12 @@ async fn dispatch_resumes_only_explicitly_identified_pending_tasks_with_the_loop
             unreachable!()
         };
         if linked {
+            let progress = crate::jobs::task::load(&data, "prior")
+                .unwrap()
+                .iteration
+                .unwrap();
+            assert_eq!(progress.current, 2);
+            assert_eq!(progress.total, None);
             assert!(text.contains("original acceptance"), "{text}");
             assert!(text.contains("missing address"), "{text}");
             assert!(text.contains("new address"), "{text}");
@@ -2826,6 +2836,327 @@ async fn startup_failure_does_not_retry_or_promote_a_question_to_a_task() {
 }
 
 #[tokio::test]
+async fn iteration_legacy_exhausted_budget_cannot_reset_through_explicit_dispatch() {
+    let data = scratch();
+    crate::agent::archive::append_job_context(
+        &data,
+        1,
+        "legacy-budget",
+        "alice",
+        "worker",
+        "blocked",
+        "旧任务",
+        "未完成",
+        "",
+        4,
+        "task",
+        "room",
+    );
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut ghost = Conn::ghost(hub.addr).await;
+    until(&mut ghost, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    ghost
+        .send(&ClientMsg::Assign {
+            text: "legacy-budget 新入口".into(),
+            runner: Some("worker".into()),
+            from: Some("alice".into()),
+            to: None,
+            loop_on: Some(true),
+            loop_max: Some(32),
+        })
+        .await;
+    until(
+        &mut ghost,
+        |msg| matches!(msg, ServerMsg::Err { message } if message.contains("额度已用尽")),
+    )
+    .await;
+    assert!(!saw_job(&mut worker).await);
+    hub.shutdown().await;
+    drop((ghost, worker));
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn iteration_plans_over_four_and_unknown_budgets_persist_exhaustion() {
+    for total in [Some(6), None] {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        let mut alice = Conn::join(hub.addr, "alice").await;
+        until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        alice.send(&ClientMsg::Tasks).await;
+        until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { .. })).await;
+        alice
+            .send(&ClientMsg::Task {
+                text: "逐片实施并验证".into(),
+                runner: "worker".into(),
+                to: None,
+                priority: 0,
+                resources: Vec::new(),
+                depends_on: Vec::new(),
+            })
+            .await;
+        let ServerMsg::Job {
+            mut job_id,
+            transcript,
+            ..
+        } = until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            task_state(&transcript)["iteration"],
+            serde_json::json!({"current":1,"total":null,"budget":4})
+        );
+        let root = job_id.clone();
+        let limit = total.unwrap_or(4);
+        for current in 1..=limit {
+            until(&mut alice, |msg| {
+                matches!(msg, ServerMsg::Tasks { tasks, .. }
+                if tasks.iter().any(|task| task.id == root && task.status == "inflight"
+                    && task.iteration.is_some_and(|p| p.current == current)))
+            })
+            .await;
+            let plan = if current == 1 {
+                total
+                    .map(|n| format!(",\"iteration\":{{\"total\":{n}}}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            result(&mut worker, &job_id, &format!(
+                "尚未验收\nRUMI_LOOP {{\"decision\":\"continue\",\"task\":\"实施下一片\"{plan},\"checkpoint\":{{\"acceptance\":\"片段{current}\",\"pending\":[\"业务未完成\"],\"evidence\":[\"slice-{current}.json\"]}}}}"
+            )).await;
+            if current < limit {
+                let ServerMsg::Job {
+                    job_id: next,
+                    transcript,
+                    ..
+                } = until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+                else {
+                    unreachable!()
+                };
+                let progress = crate::protocol::TaskIteration {
+                    current: current + 1,
+                    total,
+                    budget: 4,
+                };
+                assert_eq!(
+                    task_state(&transcript)["iteration"],
+                    serde_json::to_value(progress).unwrap()
+                );
+                let record = crate::jobs::task::load(&data, &root).unwrap();
+                assert_eq!(record.iteration, Some(progress));
+                assert_eq!(record.checkpoint.acceptance, format!("片段{current}"));
+                job_id = next;
+            }
+        }
+        until(&mut alice, |msg| {
+            matches!(msg, ServerMsg::Tasks { tasks, .. }
+            if tasks.iter().any(|task| task.id == root && task.status == "blocked"))
+        })
+        .await;
+        let record = crate::jobs::task::load(&data, &root).unwrap();
+        assert_eq!(record.iteration.unwrap().current, limit);
+        assert_eq!(record.iteration.unwrap().total, total);
+        assert_eq!(record.checkpoint.acceptance, format!("片段{limit}"));
+        assert_eq!(record.status, crate::jobs::task::TaskStatus::Blocked);
+        assert!(record.pending.is_empty());
+        assert!(hub
+            .inner
+            .lock()
+            .await
+            .control_task("alice", &root, crate::protocol::TaskAction::Resume)
+            .unwrap_err()
+            .contains("额度已用尽"));
+        assert!(!saw_job(&mut worker).await);
+        hub.shutdown().await;
+        drop((alice, worker));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn iteration_plan_cannot_expand_on_later_round() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice.send(&ClientMsg::Tasks).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { .. })).await;
+    alice
+        .send(&ClientMsg::Task {
+            text: "固定计划".into(),
+            runner: "worker".into(),
+            to: None,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+        })
+        .await;
+    let ServerMsg::Job { job_id: root, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    result(
+        &mut worker,
+        &root,
+        r#"未完成
+RUMI_LOOP {"decision":"continue","task":"实施","iteration":{"total":6}}"#,
+    )
+    .await;
+    let ServerMsg::Job { job_id: next, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::Tasks { tasks, .. }
+        if tasks.iter().any(|task| task.iteration.is_some_and(|p| p.current == 2)))
+    })
+    .await;
+    result(
+        &mut worker,
+        &next,
+        r#"未完成
+RUMI_LOOP {"decision":"continue","task":"实施","iteration":{"total":7}}"#,
+    )
+    .await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::Tasks { tasks, .. }
+        if tasks.iter().any(|task| task.status == "blocked"))
+    })
+    .await;
+    let record = crate::jobs::task::load(&data, &root).unwrap();
+    assert_eq!(record.iteration.unwrap().total, Some(6));
+    assert!(record.result.contains("总数已固定"));
+    assert!(!saw_job(&mut worker).await);
+    hub.shutdown().await;
+    drop((alice, worker));
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn iteration_plan_and_checkpoint_survive_durable_pause_and_pending_restore() {
+    use crate::jobs::task::{self, TaskStatus};
+    for queued in [false, true] {
+        let data = scratch();
+        crate::agent::archive::append_job_context(
+            &data,
+            1,
+            "iteration-root",
+            "alice",
+            "worker",
+            "paused",
+            "逐片实施",
+            "未完成",
+            "",
+            5,
+            "managed_task",
+            "room",
+        );
+        let mut record = task::on_job(
+            &data,
+            &task::JobEvent {
+                id: "iteration-root",
+                from: "alice",
+                runner: "worker",
+                phase: "paused",
+                text: "逐片实施",
+                result: "未完成",
+                kind: "managed_task",
+                scope: "room",
+                ts: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        record.iteration = Some(crate::protocol::TaskIteration {
+            current: 5,
+            total: Some(6),
+            budget: 4,
+        });
+        record.checkpoint.acceptance = "验收剩余片段".into();
+        record.checkpoint.evidence = vec!["persisted-slice.json".into()];
+        record.status = if queued {
+            TaskStatus::Queued
+        } else {
+            TaskStatus::Paused
+        };
+        if queued {
+            record.pending.push(task::PendingContinuation {
+                parent: record.id.clone(),
+                runner: "worker".into(),
+                text: "继续第六片".into(),
+                iter: 6,
+                loop_on: true,
+                loop_max: 4,
+                loop_total: Some(6),
+                ..Default::default()
+            });
+        }
+        task::save(&data, &record).unwrap();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        if !queued {
+            worker.send(&ClientMsg::Tasks).await;
+            until(&mut worker, |msg| matches!(msg, ServerMsg::Tasks { .. })).await;
+            hub.inner
+                .lock()
+                .await
+                .control_task("alice", &record.id, crate::protocol::TaskAction::Resume)
+                .unwrap();
+        }
+        let ServerMsg::Job {
+            job_id,
+            text,
+            transcript,
+            ..
+        } = until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        let current = if queued { 6 } else { 5 };
+        assert_eq!(
+            task_state(&transcript)["iteration"],
+            serde_json::json!({"current":current,"total":6,"budget":4})
+        );
+        if !queued {
+            assert!(text.contains("persisted-slice.json"), "{text}");
+            assert!(text.contains("验收剩余片段"), "{text}");
+        }
+        let restored = task::load(&data, &record.id).unwrap();
+        assert_eq!(restored.iteration.unwrap().current, current);
+        assert_eq!(restored.checkpoint, record.checkpoint);
+        assert_eq!(
+            task_state(&transcript)["checkpoint"],
+            serde_json::to_value(&record.checkpoint).unwrap()
+        );
+        assert!(restored.pending.is_empty());
+        assert_eq!(task::owner(&data, &job_id), Some(record.id.clone()));
+        assert!(!saw_job(&mut worker).await);
+        hub.shutdown().await;
+        drop(worker);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn loop_continuations_keep_long_goal_and_only_the_latest_checkpoint() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
@@ -2936,7 +3267,7 @@ async fn loop_continues_hands_off_and_stops_at_the_cap() {
             from: Some("Grok Bot".into()),
             to: None,
             loop_on: Some(true),
-            loop_max: Some(2),
+            loop_max: Some(4),
         })
         .await;
     let ServerMsg::Job {
@@ -3009,7 +3340,8 @@ async fn loop_continues_hands_off_and_stops_at_the_cap() {
         unreachable!()
     };
     assert_eq!(asker, "coder");
-    assert_eq!(text, "把结论记下");
+    assert!(text.starts_with("把结论记下\n\n---\n来源任务："), "{text}");
+    assert!(text.contains(&format!("rumi jobs show {second}")), "{text}");
     owner
         .send(&ClientMsg::Prog {
             job_id: scribe.clone(),
@@ -3031,7 +3363,7 @@ async fn loop_continues_hands_off_and_stops_at_the_cap() {
     };
     assert_eq!(voice, "scribe");
     assert_ne!(scribe2, scribe);
-    assert!(text.contains("第 2 次"), "{text}");
+    assert!(text.contains("第 4 次"), "{text}");
     assert!(text.contains("原任务：\n修登录"), "{text}");
     assert!(!text.contains("原任务：\n把结论记下"), "{text}");
     owner
@@ -3067,11 +3399,12 @@ async fn loop_continues_hands_off_and_stops_at_the_cap() {
     let child = by_id(&scribe);
     assert_eq!(child.parent, second);
     assert_eq!(child.phase, "continue");
+    assert_eq!(child.iter, 3);
     assert_eq!(child.from, "coder");
     assert_eq!(child.runner, "scribe");
     let last = by_id(&scribe2);
     assert_eq!(last.phase, "blocked");
-    assert_eq!(last.iter, 2);
+    assert_eq!(last.iter, 4);
     assert!(last.result.contains("迭代上限"), "{}", last.result);
     hub.shutdown().await;
     let _ = std::fs::remove_dir_all(&data);
@@ -6137,7 +6470,7 @@ async fn confirmation_answer_resumes_original_task_once_and_rejects_stale_answer
     };
     result(&mut worker, &root,
         r#"需要决定范围
-RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"id":"untrusted-version","prompt":"范围及代价","options":[{"id":"1","label":"只改桌面（推荐）"}],"allow_input":true}}"#,
+RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"id":"untrusted-id","version":"untrusted-version","title":"范围确认","prompt":"范围及代价","default_option":"1","options":[{"id":"1","label":"只改桌面","cost":"不涉及移动端，不重启"}],"allow_input":true}}"#,
     ).await;
     until(&mut alice, |msg| {
         matches!(msg, ServerMsg::Tasks { tasks, .. }
@@ -6159,11 +6492,24 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"id":"unt
 RUMI_LOOP {"decision":"blocked","reason":"请原提出人决定"}"#,
     )
     .await;
+    timeout(Duration::from_secs(2), async {
+        while hub.inner.lock().await.jobs.contains_key(&review) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("评审回传须完成后再采集零副作用基线");
     let before = crate::jobs::task::load(&data, &root).unwrap();
     assert_eq!(before.confirmation.as_ref().unwrap().question.id, root);
+    assert_eq!(before.confirmation.as_ref().unwrap().question.version, root);
+    assert_eq!(
+        before.confirmation.as_ref().unwrap().question.options[0].cost,
+        "不涉及移动端，不重启"
+    );
     let answer = TaskAnswer {
         task_id: root.clone(),
         question_id: root.clone(),
+        version: root.clone(),
         submission_id: "confirmed-1".into(),
         choice: Some("1".into()),
         text: "保留原验收".into(),
@@ -6190,6 +6536,24 @@ RUMI_LOOP {"decision":"blocked","reason":"请原提出人决定"}"#,
         )
     })
     .await;
+    for version in ["", "untrusted-version"] {
+        let mut stale = answer.clone();
+        stale.version = version.into();
+        alice.send(&ClientMsg::TaskAnswer { answer: stale }).await;
+        until(&mut alice, |msg| {
+            matches!(
+                msg,
+                ServerMsg::TaskAnswerReceipt {
+                    accepted: false,
+                    rejection: Some(crate::protocol::TaskAnswerRejection::Updated),
+                    ..
+                }
+            )
+        })
+        .await;
+        assert_eq!(crate::jobs::task::load(&data, &root).unwrap(), before);
+        assert!(!saw_job(&mut worker).await, "旧版本不得派发任务");
+    }
     alice
         .send(&ClientMsg::TaskControl {
             id: root.clone(),
@@ -6220,6 +6584,7 @@ RUMI_LOOP {"decision":"blocked","reason":"请原提出人决定"}"#,
     else {
         unreachable!()
     };
+    assert!(text.contains("已确认代价：不涉及移动端，不重启"));
     assert_ne!(second, root);
     assert!(text.contains("原任务目标：只改桌面，不重启") && text.contains("选择：1 — 只改桌面"));
     assert!(text.contains("保留原验收") && text.contains("不代表任务完成"));
@@ -6238,6 +6603,17 @@ RUMI_LOOP {"decision":"blocked","reason":"请原提出人决定"}"#,
     assert_eq!(resumed.original_request, before.original_request);
     assert_eq!(resumed.priority, 7);
     assert_eq!(resumed.resources, vec!["workspace"]);
+    assert_eq!(
+        resumed
+            .steps
+            .iter()
+            .flat_map(|s| &s.confirmations)
+            .find(|c| c.question.id == root)
+            .unwrap()
+            .answer
+            .as_ref(),
+        Some(&answer)
+    );
     assert_eq!(
         crate::jobs::task::owner(&data, &second).as_deref(),
         Some(root.as_str())
@@ -6270,6 +6646,7 @@ RUMI_LOOP {"decision":"blocked","reason":"请原提出人决定"}"#,
         .send(&ClientMsg::TaskAnswer {
             answer: TaskAnswer {
                 task_id: root.clone(),
+                version: second.clone(),
                 question_id: second,
                 submission_id: "confirmed-2".into(),
                 choice: None,
@@ -6290,6 +6667,11 @@ RUMI_LOOP {"decision":"blocked","reason":"请原提出人决定"}"#,
         unreachable!()
     };
     assert!(text.contains("输入：仅本地验证"));
+    let record = crate::jobs::task::load(&data, &root).unwrap();
+    assert_eq!(
+        record.steps.iter().flat_map(|s| &s.confirmations).count(),
+        2
+    );
     assert_eq!(
         crate::jobs::task::owner(&data, &third).as_deref(),
         Some(root.as_str())
@@ -6343,6 +6725,7 @@ async fn confirmation_offline_answer_is_durable_and_reconnect_resumes_once() {
     assert_eq!(rows.len(), 1);
     let mut rec = crate::jobs::task::load(&data, "confirm-root").unwrap();
     rec.confirmation = Some(TaskConfirmation {
+        step: 0,
         question: TaskQuestion {
             id: "confirm-root".into(),
             prompt: "请填写范围".into(),
@@ -6355,6 +6738,7 @@ async fn confirmation_offline_answer_is_durable_and_reconnect_resumes_once() {
     let answer = TaskAnswer {
         task_id: rec.id.clone(),
         question_id: "confirm-root".into(),
+        version: String::new(),
         submission_id: "durable-confirm".into(),
         choice: None,
         text: "仅本地".into(),
@@ -6379,6 +6763,10 @@ async fn confirmation_offline_answer_is_durable_and_reconnect_resumes_once() {
     assert_eq!(pending.pending.len(), 1);
     assert_eq!(pending.status, crate::jobs::task::TaskStatus::Queued);
     assert!(pending.confirmation.as_ref().unwrap().answer.is_some());
+    assert_eq!(
+        pending.steps[0].confirmations[0].answer.as_ref(),
+        Some(&answer)
+    );
     alice
         .send(&ClientMsg::TaskControl {
             id: rec.id.clone(),
@@ -6412,6 +6800,12 @@ async fn confirmation_offline_answer_is_durable_and_reconnect_resumes_once() {
         unreachable!()
     };
     assert!(text.contains("输入：仅本地"));
+    let restored = crate::jobs::task::load(&data, &rec.id).unwrap();
+    assert_eq!(restored.steps, pending.steps);
+    assert_eq!(
+        restored.steps[0].confirmations[0].answer.as_ref(),
+        Some(&answer)
+    );
     let mut alice = Conn::join(hub.addr, "alice").await;
     until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
     alice.send(&ClientMsg::TaskAnswer { answer }).await;
@@ -6635,6 +7029,58 @@ async fn cron_tick_creates_cron_task_once_and_records_result() {
         cron::load_runs(&log, "c-t").last().unwrap().status,
         RunStatus::Ok
     );
+    // A later cron period is a new task; internal continuation is not another run.
+    hub.inner.lock().await.cron_tick(now + 3_600_000);
+    let ServerMsg::Job {
+        job_id: second,
+        transcript,
+        ..
+    } = until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_ne!(second, job_id);
+    assert_eq!(
+        task_state(&transcript)["iteration"],
+        serde_json::json!({"current":1,"total":null,"budget":4})
+    );
+    let retry = r#"未完成
+RUMI_LOOP {"decision":"continue","task":"实施下一片","iteration":{"total":6}}"#;
+    result(&mut worker, &second, retry).await;
+    let ServerMsg::Job {
+        job_id: child,
+        transcript,
+        ..
+    } = until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        task_state(&transcript)["iteration"],
+        serde_json::json!({"current":2,"total":6,"budget":4})
+    );
+    result(&mut worker, &second, retry).await;
+    worker.send(&ClientMsg::Tasks).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Tasks { .. })).await;
+    hub.inner.lock().await.cron_tick(now + 3_601_000);
+    let saved = cron::load(&log, "c-t").unwrap();
+    assert_eq!(saved.runs.len(), 2);
+    assert_eq!(saved.last().unwrap().task_id, second);
+    let record = crate::jobs::task::load(&data, &second).unwrap();
+    assert_eq!(record.iteration.unwrap().current, 2);
+    assert_eq!(record.iteration.unwrap().total, Some(6));
+    assert_eq!(record.source.kind, crate::jobs::task::SourceKind::Cron);
+    assert!(!saw_job(&mut worker).await);
+    result(&mut worker, &child, r#"RUMI_LOOP {"decision":"done"}"#).await;
+    worker.send(&ClientMsg::Tasks).await;
+    until(&mut worker, |msg| {
+        matches!(msg, ServerMsg::Tasks { tasks, .. }
+        if tasks.iter().any(|task| task.id == second && task.status == "accepted"))
+    })
+    .await;
+    hub.shutdown().await;
+    drop((alice, worker));
+    std::fs::remove_dir_all(data).unwrap();
 }
 
 #[tokio::test]

@@ -111,6 +111,7 @@ pub(super) fn bookings(items: &[CronItem], now: i64) -> Vec<Task> {
             acceptance: Vec::new(),
             cron: c.id.clone(),
             confirmation: None,
+            iteration: None,
         })
         .collect()
 }
@@ -728,6 +729,7 @@ mod tests {
                 acceptance: Vec::new(),
                 cron: String::new(),
                 confirmation: None,
+                iteration: None,
             }]);
             ui.tasks.sync_crons(vec![cron]);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();

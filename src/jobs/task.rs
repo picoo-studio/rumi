@@ -131,6 +131,7 @@ pub struct PendingContinuation {
     pub iter: u32,
     pub loop_on: bool,
     pub loop_max: u32,
+    pub loop_total: Option<u32>,
     pub watch: Option<String>,
     pub relay_path: Vec<String>,
     pub edit: bool,
@@ -150,6 +151,8 @@ pub struct TaskRecord {
     pub requirement_updates: Vec<RequirementUpdate>,
     pub pending: Vec<PendingContinuation>,
     pub confirmation: Option<crate::protocol::TaskConfirmation>,
+    pub iteration: Option<crate::protocol::TaskIteration>,
+    pub(crate) checkpoint: crate::agent::job_loop::Checkpoint,
     pub source: TaskSource,
     pub status: TaskStatus,
     pub kind: TaskKind,
@@ -178,6 +181,64 @@ pub struct TaskRecord {
     pub archived: String,
     pub created_ms: u64,
     pub updated_ms: u64,
+}
+
+pub fn confirmation_step(rec: &TaskRecord) -> u32 {
+    rec.steps
+        .iter()
+        .find(|step| step.n == rec.cursor)
+        .or_else(|| {
+            rec.steps
+                .iter()
+                .find(|step| step.status == StepStatus::Running)
+        })
+        .or_else(|| {
+            rec.steps
+                .iter()
+                .find(|step| step.status == StepStatus::Pending)
+        })
+        .or_else(|| rec.steps.last())
+        .map_or(1, |step| step.n)
+}
+
+pub fn bind_confirmation(rec: &mut TaskRecord) {
+    let step = confirmation_step(rec);
+    if rec.steps.is_empty() {
+        rec.steps.push(TaskStep {
+            n: step,
+            title: "执行任务".into(),
+            status: StepStatus::Running,
+            ..Default::default()
+        });
+        rec.cursor = step;
+    }
+    if let Some(confirmation) = &mut rec.confirmation {
+        if confirmation.step == 0 {
+            confirmation.step = step;
+        }
+    }
+}
+
+/// 与回答、续接待办在同一快照提交，后续问题不能覆盖原步骤的决策。
+pub fn archive_confirmation(rec: &mut TaskRecord) {
+    if !rec
+        .confirmation
+        .as_ref()
+        .is_some_and(|c| c.answer.is_some())
+    {
+        return;
+    }
+    bind_confirmation(rec);
+    let confirmation = rec.confirmation.as_ref().unwrap();
+    if let Some(step) = rec.steps.iter_mut().find(|s| s.n == confirmation.step) {
+        if !step
+            .confirmations
+            .iter()
+            .any(|c| c.question.id == confirmation.question.id)
+        {
+            step.confirmations.push(confirmation.clone());
+        }
+    }
 }
 
 fn dir(data: &Path) -> PathBuf {
@@ -428,6 +489,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
             (status == TaskStatus::Blocked && confirmation.question.id != ev.id)
                 || (status != TaskStatus::Blocked && confirmation.answer.is_none())
         }) {
+            archive_confirmation(&mut rec);
             rec.confirmation = None;
         }
     }
@@ -530,7 +592,11 @@ pub fn similar_request(left: &str, right: &str) -> bool {
     } else {
         (&right, &left)
     };
-    if short.len() >= 3 && long.windows(short.len()).any(|part| part == short.as_slice()) {
+    if short.len() >= 3
+        && long
+            .windows(short.len())
+            .any(|part| part == short.as_slice())
+    {
         return true;
     }
 
@@ -644,19 +710,34 @@ pub fn steps_from_plan(
                 } else {
                     job_id.to_string()
                 },
+                confirmations: prev
+                    .filter(|s| s.n == n)
+                    .map(|s| s.confirmations.clone())
+                    .unwrap_or_default(),
             }
         })
         .collect();
     for prev in old {
-        if prev.status == StepStatus::Done && !steps.iter().any(|s| s.n == prev.n) {
+        if (prev.status == StepStatus::Done || !prev.confirmations.is_empty())
+            && !steps.iter().any(|s| s.n == prev.n)
+        {
             steps.push(prev.clone());
-            kept.push(prev.n);
+            if prev.status == StepStatus::Done {
+                kept.push(prev.n);
+            }
         }
     }
     steps.sort_by_key(|s| s.n);
     let cursor = steps
         .iter()
-        .find(|s| s.status != StepStatus::Done && s.status != StepStatus::Skipped)
+        .find(|s| {
+            s.status != StepStatus::Done
+                && s.status != StepStatus::Skipped
+                && items
+                    .iter()
+                    .enumerate()
+                    .any(|(i, item)| item.n.unwrap_or(i as u32 + 1) == s.n)
+        })
         .map_or(0, |s| s.n);
     (steps, cursor, kept)
 }
@@ -720,7 +801,16 @@ pub fn on_plan_update(
     }
     let mut kept = Vec::new();
     if let Some(items) = items {
-        let (steps, cursor, k) = steps_from_plan(&rec.steps, items, job_id, agent, now);
+        let (mut steps, cursor, k) = steps_from_plan(&rec.steps, items, job_id, agent, now);
+        if let Some(step) = rec
+            .confirmation
+            .as_ref()
+            .and_then(|c| rec.steps.iter().find(|s| s.n == c.step))
+            .filter(|s| !steps.iter().any(|next| next.n == s.n))
+        {
+            steps.push(step.clone());
+            steps.sort_by_key(|s| s.n);
+        }
         kept = k;
         rec.steps = steps;
         rec.cursor = cursor;
@@ -808,6 +898,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             task.no_go = rec.no_go.clone();
             task.acceptance = rec.acceptance.clone();
             task.confirmation = rec.confirmation.clone();
+            task.iteration = rec.iteration.or(task.iteration);
             if rec.confirmation.is_some() {
                 task.runner = rec.runner.clone();
                 task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
@@ -870,6 +961,10 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             acceptance: Vec::new(),
             cron: String::new(),
             confirmation: None,
+            iteration: Some(crate::protocol::TaskIteration {
+                current: row.iter.max(1),
+                ..Default::default()
+            }),
         });
     }
     tasks.sort_by(|a, b| {
@@ -968,6 +1063,7 @@ mod tests {
         let data = tmp("confirmation-review");
         let mut rec = on_job(&data, &ev("root", "", "blocked", "task")).unwrap();
         rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            step: 0,
             question: crate::protocol::TaskQuestion {
                 id: "root".into(),
                 prompt: "仅桌面？".into(),
@@ -993,6 +1089,7 @@ mod tests {
         let answer = crate::protocol::TaskAnswer {
             task_id: "root".into(),
             question_id: "root".into(),
+            version: String::new(),
             submission_id: "s".into(),
             choice: None,
             text: "仅桌面".into(),
@@ -1004,6 +1101,85 @@ mod tests {
         assert_eq!(after.confirmation, queued.confirmation);
         let after = on_job(&data, &ev("next", "root", "blocked", "task")).unwrap();
         assert!(after.confirmation.is_none(), "新一轮卡点必须先失效旧问题");
+        assert_eq!(
+            after.steps[0].confirmations[0].answer.as_ref(),
+            Some(&answer)
+        );
+        let (steps, _, _) = steps_from_plan(&after.steps, &[], "next", "worker", 10);
+        assert_eq!(steps[0].confirmations, after.steps[0].confirmations);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn confirmation_stays_on_origin_step_across_cursor_changes_and_multiple_questions() {
+        let data = tmp("decision-steps");
+        let mut rec = on_job(&data, &ev("root", "", "blocked", "task")).unwrap();
+        rec.steps = (1..=3)
+            .map(|n| TaskStep {
+                n,
+                title: format!("step-{n}"),
+                ..Default::default()
+            })
+            .collect();
+        rec.cursor = 2;
+        rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            step: 0,
+            question: crate::protocol::TaskQuestion {
+                id: "q1".into(),
+                prompt: "范围？".into(),
+                allow_input: true,
+                ..Default::default()
+            },
+            answer: None,
+        });
+        bind_confirmation(&mut rec);
+        assert_eq!(rec.confirmation.as_ref().unwrap().step, 2);
+        rec.cursor = 3;
+        save(&data, &rec).unwrap();
+        let answer = crate::protocol::TaskAnswer {
+            task_id: rec.id.clone(),
+            question_id: "q1".into(),
+            version: String::new(),
+            submission_id: "s1".into(),
+            choice: None,
+            text: "桌面".into(),
+        };
+        super::super::control::answer(&data, "永杰", &answer, Default::default()).unwrap();
+        let mut rec = load(&data, &rec.id).unwrap();
+        assert!(rec.steps[2].confirmations.is_empty());
+        assert_eq!(rec.steps[1].confirmations[0].answer.as_ref(), Some(&answer));
+        rec.pending.clear();
+        save(&data, &rec).unwrap();
+        let mut rec = on_job(&data, &ev("next", "root", "blocked", "task")).unwrap();
+        rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            step: 0,
+            question: crate::protocol::TaskQuestion {
+                id: "q2".into(),
+                prompt: "验收？".into(),
+                allow_input: true,
+                ..Default::default()
+            },
+            answer: None,
+        });
+        bind_confirmation(&mut rec);
+        save(&data, &rec).unwrap();
+        let second = crate::protocol::TaskAnswer {
+            question_id: "q2".into(),
+            submission_id: "s2".into(),
+            text: "回归".into(),
+            ..answer.clone()
+        };
+        super::super::control::answer(&data, "永杰", &second, Default::default()).unwrap();
+        let rec = load(&data, &rec.id).unwrap();
+        assert_eq!(rec.steps[1].confirmations[0].answer.as_ref(), Some(&answer));
+        assert_eq!(rec.steps[2].confirmations[0].answer.as_ref(), Some(&second));
+        assert!(super::super::control::answer(&data, "永杰", &answer, Default::default()).is_err());
+        let updated = on_plan_update(&data, "next", "worker", Some(&[]), None).unwrap();
+        assert_eq!(updated.steps.len(), 2);
+        assert_eq!(updated.cursor, 0, "历史决策不重新加入执行游标");
+        assert_eq!(updated.steps[0].n, 2);
+        assert_eq!(updated.steps[0].confirmations, rec.steps[1].confirmations);
+        assert_eq!(updated.steps[1].confirmations, rec.steps[2].confirmations);
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -1198,7 +1374,10 @@ mod tests {
             "Current 页面三个点下方要空一行",
             "修复登录接口超时并补充重试"
         ));
-        assert!(!similar_request("first fictional job", "second unrelated work"));
+        assert!(!similar_request(
+            "first fictional job",
+            "second unrelated work"
+        ));
         assert!(!similar_request("one", "two"));
     }
 
