@@ -221,10 +221,18 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     ui.want_reload = false;
                     ui.toast = "重启 hub 和 TUI".into();
                     term.draw(|f| draw(f, &mut ui))?;
-                    match crate::cli::reload_hub(&opts.host, opts.port, &opts.token, &opts.data)
-                        .await
+                    match crate::cli::reload_hub_force(
+                        &opts.host,
+                        opts.port,
+                        &opts.token,
+                        &opts.data,
+                    )
+                    .await
                     {
                         Ok(()) => {
+                            if let Some(note) = crate::cli::take_hub_note() {
+                                ui.toast = format!("重启 hub 和 TUI · {note}");
+                            }
                             ui.want_restart = true;
                             break;
                         }
@@ -662,11 +670,21 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             Note::Update(result) => match result {
                 Ok(()) => {
-                    match crate::cli::reload_hub(&opts.host, opts.port, &opts.token, &opts.data)
-                        .await
+                    match crate::cli::reload_hub_force(
+                        &opts.host,
+                        opts.port,
+                        &opts.token,
+                        &opts.data,
+                    )
+                    .await
                     {
                         Ok(()) => {
-                            ui.toast = "编译、安装完成，hub 和 TUI 重启".into();
+                            ui.toast = match crate::cli::take_hub_note() {
+                                Some(note) => {
+                                    format!("编译、安装完成，hub 和 TUI 重启 · {note}")
+                                }
+                                None => "编译、安装完成，hub 和 TUI 重启".into(),
+                            };
                         }
                         Err(e) => {
                             crate::log_err(&opts.data, &format!("/update hub 重启失败: {e}"));

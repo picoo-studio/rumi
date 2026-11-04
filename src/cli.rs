@@ -296,28 +296,69 @@ pub async fn ensure_hub(host: &str, port: u16, token: &str, data: &Path) -> Resu
     start_and_wait(host, token, data, &launch).await
 }
 
+fn spawn_stderr_path(data: &Path) -> PathBuf {
+    data.join(format!("hub-spawn-{}.stderr", std::process::id()))
+}
+
+fn read_spawn_stderr_tail(path: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    const MAX: usize = 2048;
+    if trimmed.len() <= MAX {
+        return trimmed.to_string();
+    }
+    let mut start = trimmed.len() - MAX;
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &trimmed[start..])
+}
+
+fn hub_start_fail_msg(status: impl std::fmt::Display, stderr_path: &Path) -> String {
+    let detail = read_spawn_stderr_tail(stderr_path);
+    let _ = std::fs::remove_file(stderr_path);
+    if detail.is_empty() {
+        format!("hub 启动失败: {status}")
+    } else {
+        format!("hub 启动失败: {status}: {detail}")
+    }
+}
+
 async fn start_and_wait(
     host: &str,
     token: &str,
     data: &Path,
     launch: &HubLaunch,
 ) -> Result<(), String> {
-    let mut child = spawn_serve(token, data, launch)?;
+    let stderr_path = spawn_stderr_path(data);
+    let mut child = spawn_serve(token, data, launch, &stderr_path)?;
     for _ in 0..40 {
         if let Some(status) = child
             .try_wait()
             .map_err(|e| format!("检查 hub 失败: {e}"))?
         {
-            return Err(format!("hub 启动失败: {status}"));
+            return Err(hub_start_fail_msg(status, &stderr_path));
         }
         if read_hub_meta(data).is_some_and(|meta| meta.pid == child.id())
             && can_connect(host, launch.port).await
         {
+            let _ = std::fs::remove_file(&stderr_path);
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Err("hub 起不来".into())
+    let detail = read_spawn_stderr_tail(&stderr_path);
+    let _ = std::fs::remove_file(&stderr_path);
+    if detail.is_empty() {
+        Err("hub 起不来".into())
+    } else {
+        Err(format!("hub 起不来: {detail}"))
+    }
 }
 
 const SIGTERM: i32 = 15;
@@ -435,17 +476,47 @@ pub(crate) async fn reload_hub(
     token: &str,
     data: &Path,
 ) -> Result<(), String> {
+    reload_hub_ex(host, port, token, data, false).await
+}
+
+/// `/update` 用：本机 hub.json 有 pid/launch 时，即使 exe 路径与当前二进制不同也停旧起新。
+pub(crate) async fn reload_hub_force(
+    host: &str,
+    port: u16,
+    token: &str,
+    data: &Path,
+) -> Result<(), String> {
+    reload_hub_ex(host, port, token, data, true).await
+}
+
+async fn reload_hub_ex(
+    host: &str,
+    port: u16,
+    token: &str,
+    data: &Path,
+    force_exe: bool,
+) -> Result<(), String> {
     if !is_loopback(host) {
         return Err("/reload 只支持本机 hub".into());
     }
+    // 清掉延后提示，避免成功 toast 误带旧文案。
+    let _ = take_hub_note();
     let meta = read_hub_meta(data).ok_or("读不到 hub.json，无法确认本机 hub")?;
     let exe = current_exe_path()?;
-    if meta.exe != exe.to_string_lossy() {
+    let exe_s = exe.to_string_lossy();
+    let path_changed = meta.exe != exe_s.as_ref();
+    if path_changed && !force_exe {
         return Err("hub 不是当前安装的二进制，未重启".into());
     }
-    let launch = meta
-        .launch
-        .ok_or("hub 缺少启动配置，先用新版重启 hub 一次")?;
+    let launch = match meta.launch.clone() {
+        Some(launch) => launch,
+        None if force_exe => HubLaunch {
+            host: host.into(),
+            port,
+            http_port: 0,
+        },
+        None => return Err("hub 缺少启动配置，先用新版重启 hub 一次".into()),
+    };
     if launch.port != port {
         return Err("hub.json 端口与当前连接不符，未重启".into());
     }
@@ -453,7 +524,12 @@ pub(crate) async fn reload_hub(
     if can_connect(host, port).await {
         return Err("hub 停不掉，未重启 TUI".into());
     }
-    start_and_wait(host, token, data, &launch).await
+    start_and_wait(host, token, data, &launch).await?;
+    if path_changed {
+        *HUB_NOTE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(format!("hub 已切换到当前二进制（原: {}）", meta.exe));
+    }
+    Ok(())
 }
 
 async fn stop_hub(pid: u32, host: &str, port: u16) {
@@ -529,12 +605,28 @@ async fn can_connect(host: &str, port: u16) -> bool {
         .is_some()
 }
 
+fn hub_spawn_exe() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    {
+        if let Some(p) = std::env::var_os("RUMI_TEST_HUB_EXE") {
+            if !p.is_empty() {
+                return Ok(PathBuf::from(p));
+            }
+        }
+    }
+    std::env::current_exe().map_err(|e| e.to_string())
+}
+
 fn spawn_serve(
     token: &str,
     data: &Path,
     launch: &HubLaunch,
+    stderr_path: &Path,
 ) -> Result<std::process::Child, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = hub_spawn_exe()?;
+    let _ = std::fs::create_dir_all(data);
+    let stderr_file = std::fs::File::create(stderr_path)
+        .map_err(|e| format!("起 hub 失败: 打不开 stderr 日志: {e}"))?;
     let mut cmd = Command::new(exe);
     cmd.arg("serve")
         .arg("--port")
@@ -550,7 +642,7 @@ fn spawn_serve(
     }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(stderr_file);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -820,5 +912,103 @@ mod tests {
             .unwrap_err()
             .contains("端口与当前连接不符"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_force_replaces_mismatched_exe_and_rewrites_hub_json() {
+        let hub_exe = std::env::var_os("RUMI_TEST_HUB_EXE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/rumi");
+                p.is_file().then_some(p)
+            })
+            .expect("need a rumi binary: cargo build then retest, or set RUMI_TEST_HUB_EXE");
+        std::env::set_var("RUMI_TEST_HUB_EXE", &hub_exe);
+        let hub_exe = std::fs::canonicalize(&hub_exe).unwrap_or(hub_exe);
+
+        let dir = scratch();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut child = Command::new(&hub_exe)
+            .arg("serve")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--data")
+            .arg(&dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let mut up = false;
+        for _ in 0..80 {
+            if can_connect("127.0.0.1", port).await {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(up, "test hub failed to start on {}", hub_exe.display());
+
+        let old_pid = child.id();
+        write_hub_meta(
+            &dir,
+            &HubMeta {
+                pid: old_pid,
+                exe: "/tmp/rumi-fake-debug".into(),
+                build: "1+1".into(),
+                launch: Some(HubLaunch {
+                    host: "127.0.0.1".into(),
+                    port,
+                    http_port: 0,
+                }),
+            },
+        )
+        .unwrap();
+
+        assert!(reload_hub("127.0.0.1", port, "", &dir)
+            .await
+            .unwrap_err()
+            .contains("不是当前安装"));
+
+        reload_hub_force("127.0.0.1", port, "", &dir)
+            .await
+            .expect("force reload should replace mismatched exe");
+
+        let status = child.try_wait().unwrap();
+        assert!(
+            status.is_some(),
+            "old hub pid should exit after force reload"
+        );
+
+        let meta = read_hub_meta(&dir).expect("hub.json rewritten");
+        assert_eq!(meta.exe, hub_exe.to_string_lossy());
+        assert_ne!(meta.pid, old_pid);
+        assert!(can_connect("127.0.0.1", port).await);
+        assert_eq!(
+            take_hub_note().as_deref(),
+            Some("hub 已切换到当前二进制（原: /tmp/rumi-fake-debug）")
+        );
+
+        stop_hub(meta.pid, "127.0.0.1", port).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_serve_surfaces_stderr_on_immediate_exit() {
+        let dir = scratch();
+        let path = spawn_stderr_path(&dir);
+        std::fs::write(&path, "Error: Address already in use (os error 48)\n").unwrap();
+        let msg = hub_start_fail_msg("exit status: 1", &path);
+        assert!(msg.contains("exit status: 1"));
+        assert!(msg.contains("Address already in use"));
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
