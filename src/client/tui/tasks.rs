@@ -79,8 +79,8 @@ impl State {
             );
         }
         self.records = records;
-        // 卡住待确认置顶；组内按 hub 排队顺序，其余保持原顺序。
-        self.records.sort_by_key(Self::task_order);
+        // 卡住待确认置顶；组内按状态优先级和稳定次序排序。
+        self.records.sort_by(Self::task_order);
         if self
             .selected
             .as_ref()
@@ -117,23 +117,70 @@ impl State {
     /// 列表要画的：真实任务 + 预约行，按分组稳定排序。
     fn shown(&self) -> Vec<Task> {
         let mut all: Vec<Task> = self.records.iter().chain(&self.bookings).cloned().collect();
-        all.sort_by_key(Self::task_order);
+        all.sort_by(Self::task_order);
         all
     }
 
-    fn task_order(task: &Task) -> (usize, u64) {
-        (
-            super::task_view::group(&task.status),
-            if task.queue_order == 0 {
+    fn task_order(a: &Task, b: &Task) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let ga = super::task_view::group(&a.status);
+        let gb = super::task_view::group(&b.status);
+        match ga.cmp(&gb) {
+            Ordering::Equal => {}
+            order => return order,
+        }
+        match Self::status_order(&a.status, ga).cmp(&Self::status_order(&b.status, gb)) {
+            Ordering::Equal => {}
+            order => return order,
+        }
+        if ga == 1 {
+            let qa = if a.queue_order == 0 {
                 u64::MAX
             } else {
-                task.queue_order
-            },
-        )
+                a.queue_order
+            };
+            let qb = if b.queue_order == 0 {
+                u64::MAX
+            } else {
+                b.queue_order
+            };
+            match qa.cmp(&qb) {
+                Ordering::Equal => {}
+                order => return order,
+            }
+            match b.priority.cmp(&a.priority) {
+                Ordering::Equal => {}
+                order => return order,
+            }
+        }
+        match b.updated_ms.cmp(&a.updated_ms) {
+            Ordering::Equal => a.id.cmp(&b.id),
+            order => order,
+        }
     }
 
     pub(super) fn selected_id(&self) -> Option<&str> {
         self.selected.as_deref()
+    }
+
+    fn status_order(status: &str, group: usize) -> usize {
+        match group {
+            0 => 0, // blocked
+            1 => match status {
+                "queued" => 0,
+                "planned" => 1,
+                "scheduled" => 2,
+                _ => 3,
+            },
+            2 => match status {
+                "inflight" => 0,
+                "running" => 1,
+                "tool-wait" => 2,
+                _ => 3,
+            },
+            3 => 0, // paused
+            _ => 0, // ended
+        }
     }
 
     pub(super) fn delete_confirm_for(&self, selected: &str) -> bool {
@@ -1280,10 +1327,58 @@ mod tests {
         let mut resumed = records;
         resumed[1].status = "inflight".into();
         state.sync(resumed.clone());
-        let expected = [4, 2, 0, 1, 5, 3]
+        let expected = [4, 2, 1, 0, 5, 3]
             .map(|index| resumed[index].clone())
             .to_vec();
         assert_eq!(state.shown(), expected);
+    }
+
+    #[test]
+    fn same_group_status_priority_and_tiebreakers_are_stable() {
+        let mut state = State::default();
+        let mut queued = task("queued", "queued");
+        queued.queue_order = 2;
+        queued.priority = 1;
+        queued.updated_ms = 10;
+        let mut queued_first = task("queued-first", "queued");
+        queued_first.queue_order = 1;
+        queued_first.priority = 1;
+        queued_first.updated_ms = 9;
+        let mut planned = task("planned", "planned");
+        planned.updated_ms = 100;
+        let mut booking = task("booking", "scheduled");
+        booking.updated_ms = 101;
+        let mut running = task("running", "running");
+        running.updated_ms = 99;
+        let mut inflight = task("inflight", "inflight");
+        inflight.updated_ms = 98;
+        let mut wait = task("wait", "tool-wait");
+        wait.updated_ms = 200;
+        state.sync(vec![
+            wait,
+            running,
+            booking,
+            planned,
+            queued,
+            inflight,
+            queued_first,
+        ]);
+        assert_eq!(
+            state
+                .shown()
+                .into_iter()
+                .map(|task| task.id)
+                .collect::<Vec<_>>(),
+            [
+                "queued-first",
+                "queued",
+                "planned",
+                "booking",
+                "inflight",
+                "running",
+                "wait"
+            ]
+        );
     }
 
     fn task(id: &str, status: &str) -> Task {

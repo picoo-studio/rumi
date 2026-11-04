@@ -14,7 +14,22 @@ use crate::protocol::TaskAction;
 
 /// 合并旧链状态与记录状态：记录里的 paused / cancelled 优先。
 pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String {
-    match rec.map(|r| r.status) {
+    let rec_status = rec.map(|r| r.status);
+    if matches!(status, "done" | "accepted") {
+        if let Some(state) = rec_status {
+            return match state {
+                TaskStatus::Planned => "planned".into(),
+                TaskStatus::Queued => "queued".into(),
+                TaskStatus::Running => "inflight".into(),
+                TaskStatus::Paused => "paused".into(),
+                TaskStatus::Blocked => "blocked".into(),
+                TaskStatus::Done => status.to_string(),
+                TaskStatus::Failed => "error".into(),
+                TaskStatus::Cancelled => "cancelled".into(),
+            };
+        }
+    }
+    match rec_status {
         Some(TaskStatus::Paused)
             if matches!(status, "error" | "queued" | "inflight" | "paused") =>
         {
@@ -319,5 +334,25 @@ mod tests {
         assert!(check(TaskAction::Start, "planned", false).is_ok());
         assert!(check(TaskAction::Resume, "accepted", false).is_ok());
         assert!(check(TaskAction::Stop, "accepted", false).is_err());
+    }
+
+    #[test]
+    fn review_done_status_cannot_override_running_record() {
+        let rec = TaskRecord {
+            status: TaskStatus::Running,
+            ..TaskRecord::default()
+        };
+        assert_eq!(effective("done", "", Some(&rec)), "inflight");
+        assert_eq!(effective("accepted", "", Some(&rec)), "inflight");
+    }
+
+    #[test]
+    fn terminal_done_status_stays_terminal_when_record_is_done() {
+        let rec = TaskRecord {
+            status: TaskStatus::Done,
+            ..TaskRecord::default()
+        };
+        assert_eq!(effective("done", "", Some(&rec)), "done");
+        assert_eq!(effective("accepted", "", Some(&rec)), "accepted");
     }
 }

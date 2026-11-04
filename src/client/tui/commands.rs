@@ -674,7 +674,9 @@ mod boundary_tests {
         handle_cmd(&mut ui, "房间默认问 rumi", Some(&tx), &mut None);
         assert_eq!(ui.pending_send.as_deref(), Some("房间默认问 rumi"));
         assert!(ui.input.is_empty());
-        assert!(matches!(rx.try_recv(), Ok(ClientMsg::Say { ask: true, .. })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::Say { ask: true, .. })
+        ));
     }
-
 }

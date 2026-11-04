@@ -408,12 +408,16 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         link(data, ev.id, &id);
     }
     if let Some(status) = TaskStatus::from_phase(ev.phase, ev.result) {
-        rec.status = match status {
-            TaskStatus::Cancelled if rec.pause_req => TaskStatus::Paused,
-            other => other,
-        };
-        if !matches!(status, TaskStatus::Queued) {
-            rec.pause_req = false;
+        let apply_status = !matches!(status, TaskStatus::Done)
+            || matches!(ev.kind, "task" | "managed_task");
+        if apply_status {
+            rec.status = match status {
+                TaskStatus::Cancelled if rec.pause_req => TaskStatus::Paused,
+                other => other,
+            };
+            if !matches!(status, TaskStatus::Queued) {
+                rec.pause_req = false;
+            }
         }
     }
     rec.runner = ev.runner.to_string();
@@ -857,6 +861,21 @@ mod tests {
         assert_eq!(rec.jobs, vec!["a-1", "a-2"]);
         assert_eq!(rec.status, TaskStatus::Cancelled);
         assert_eq!(read_log(&data, "a-1").len(), 2);
+    }
+
+    #[test]
+    fn review_or_plain_done_events_do_not_close_unfinished_parent_task() {
+        let data = tmp("status-done-guard");
+        on_job(&data, &ev("root-1", "", "inflight", "task")).unwrap();
+
+        let review_done = on_job(&data, &ev("review-1", "root-1", "done", "review")).unwrap();
+        assert_eq!(review_done.status, TaskStatus::Running);
+
+        let plain_done = on_job(&data, &ev("status-1", "root-1", "done", "")).unwrap();
+        assert_eq!(plain_done.status, TaskStatus::Running);
+
+        let blocked = on_job(&data, &ev("review-2", "root-1", "blocked", "review")).unwrap();
+        assert_eq!(blocked.status, TaskStatus::Blocked);
     }
 
     #[test]

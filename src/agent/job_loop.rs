@@ -466,7 +466,7 @@ pub(crate) fn technical_obstacle(reason: &str) -> bool {
     .any(|cue| lower.contains(cue))
 }
 
-fn recover(iter: u32, max: u32, reason: &str) -> Verdict {
+fn recover(_iter: u32, _max: u32, reason: &str) -> Verdict {
     let task = format!(
         "技术障碍，不是产品取舍。真实错误：{reason}。\
         先查证已有工具结果；同一路径最多两次且无新证据必须换路，\
@@ -474,15 +474,9 @@ fn recover(iter: u32, max: u32, reason: &str) -> Verdict {
         用户已要求创造环境时须实际尝试并留证据，不能同文再次 blocked。\
         副作用未知不得盲目重放；保留真实错误，不得改称业务环境缺失。"
     );
-    if iter >= max {
-        Verdict::Error {
-            reason: format!("技术恢复已到迭代上限（{max}）：{reason}；未验收，停止自动执行。"),
-        }
-    } else {
-        Verdict::Continue {
-            task,
-            checkpoint: Checkpoint::default(),
-        }
+    Verdict::Continue {
+        task,
+        checkpoint: Checkpoint::default(),
     }
 }
 
@@ -516,10 +510,25 @@ pub(crate) fn continuation_task(
     checkpoint: &Checkpoint,
     iter: u32,
 ) -> String {
+    let step = step.trim();
+    let blocker = checkpoint
+        .pending
+        .iter()
+        .find(|item| !item.trim().is_empty())
+        .map(|item| crate::agent::prompt::clip_head(item.trim(), 240))
+        .unwrap_or_else(|| "无（继续执行）".to_string());
+    let waited = if blocker.contains("等待") {
+        "已进入等待（时长由执行日志累计）"
+    } else {
+        "0秒"
+    };
     let mut text = format!(
-        "原任务：\n{}\n\n闭环继续（第 {iter} 次）。验收标准仍是原任务；检查点不是新授权，不替代原验收标准。\n下一步：{}\n",
+        "原任务：\n{}\n\n闭环继续（第 {iter} 次）。验收标准仍是原任务；检查点不是新授权，不替代原验收标准。\n下一步：{}\n\n运行态：\n- 正在做什么：{}\n- 卡点或等待对象：{}\n- 已等待时长：{}\n",
         origin.trim(),
-        step.trim(),
+        step,
+        crate::agent::prompt::clip_head(step, 240),
+        blocker,
+        waited,
     );
     if !checkpoint.acceptance.trim().is_empty() {
         text.push_str("\n本轮验收点：\n");
@@ -558,10 +567,8 @@ fn push_line(out: &mut String, line: &str) {
 }
 
 fn apply(decision: Decision, iter: u32, max: u32) -> Verdict {
+    let _ = (iter, max);
     match decision {
-        Decision::Continue { task, .. } if iter >= max => Verdict::Blocked {
-            reason: cap_reason(max, &task),
-        },
         Decision::Continue { task, checkpoint } => {
             let task = fallback(task, "按原任务把没做完的做完。");
             if is_user_wait(&task) {
@@ -570,9 +577,6 @@ fn apply(decision: Decision, iter: u32, max: u32) -> Verdict {
                 Verdict::Continue { task, checkpoint }
             }
         }
-        Decision::Handoff { task, .. } if iter >= max => Verdict::Blocked {
-            reason: cap_reason(max, &task),
-        },
         Decision::Handoff { to, task } => Verdict::Handoff {
             to,
             task: fallback(task, "接手上一棒。"),
@@ -601,15 +605,6 @@ fn fallback(text: String, default: &str) -> String {
         default.to_string()
     } else {
         text.to_string()
-    }
-}
-
-fn cap_reason(max: u32, task: &str) -> String {
-    let task = task.trim();
-    if task.is_empty() {
-        format!("已到迭代上限（{max}），不再自动继续。")
-    } else {
-        format!("已到迭代上限（{max}），不再自动继续。还想做：{task}")
     }
 }
 
@@ -830,7 +825,7 @@ mod tests {
     }
 
     #[test]
-    fn marker_continue_handoff_and_cap() {
+    fn marker_continue_and_handoff_do_not_stop_at_cap() {
         let go = r#"先改了一半。
 RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试"}"#;
         assert_eq!(
@@ -856,20 +851,19 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
         let again = r#"RUMI_LOOP {"decision":"continue","task":"再试一次"}"#;
         assert_eq!(
             review(&input(again, true, 4, 4, false)),
-            Verdict::Error {
-                reason: "已到迭代上限（4），不再自动继续。还想做：再试一次".into()
+            Verdict::Continue {
+                task: "再试一次".into(),
+                checkpoint: Checkpoint::default(),
             }
         );
-        assert!(matches!(
-            review(&input(
-                r#"RUMI_LOOP {"decision":"continue"}"#,
-                true,
-                2,
-                2,
-                true
-            )),
-            Verdict::Error { reason } if reason.contains("已到迭代上限")
-        ));
+        let hand = r#"RUMI_LOOP {"decision":"handoff","to":"scribe","task":"接着写"}"#;
+        assert_eq!(
+            review(&input(hand, true, 8, 4, false)),
+            Verdict::Handoff {
+                to: "scribe".into(),
+                task: "接着写".into(),
+            }
+        );
     }
 
     #[test]
@@ -1083,6 +1077,10 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
             panic!("expected continuation");
         };
         let next = continuation_task("原成功标准", &task, "不复制长结果", &checkpoint, 2);
+        assert!(next.contains("运行态："), "{next}");
+        assert!(next.contains("正在做什么：远端复验"), "{next}");
+        assert!(next.contains("卡点或等待对象：远端读回"), "{next}");
+        assert!(next.contains("已等待时长：0秒"), "{next}");
         assert!(
             next.contains("本轮验收点：\n远端读回与已验证产物一致"),
             "{next}"
@@ -1099,7 +1097,7 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
             ..Checkpoint::default()
         };
         let bounded = continuation_task("目标", "继续", "", &checkpoint, 3);
-        assert_eq!(bounded.matches("- ").count(), 6);
+        assert_eq!(bounded.matches("\n- ").count(), 9);
         assert!(!bounded.contains(&"x".repeat(241)), "{bounded}");
         assert!(!bounded.contains(&"验".repeat(241)), "{bounded}");
 

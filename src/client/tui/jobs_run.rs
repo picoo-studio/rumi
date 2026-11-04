@@ -276,15 +276,16 @@ pub(super) async fn run_rumi(
         job.duty.clone()
     };
     let asked = prompt_text(&job.text);
+    let asked_intent = intent_subject(&asked);
     let prior = job.prior.clone();
     let rec = turn_rec(&job);
     match if job.review || job.foreground {
         Intent::Chat
     } else {
-        intent::parse(&asked)
+        intent::parse(asked_intent)
     } {
         Intent::Spawn => {
-            if let Some(name) = intent::spawn_name(&asked) {
+            if let Some(name) = intent::spawn_name(asked_intent) {
                 hang_agent(&net, &name).await;
                 finish(&net, &job, Ok(intent::spawn_notice(&job.asker, &name))).await;
                 return;
@@ -300,6 +301,21 @@ pub(super) async fn run_rumi(
         &agent, &job, &net, bin, cwd, cancel, side, &asked, &prior, false, &log, rec,
     )
     .await;
+}
+
+pub(super) fn intent_subject(text: &str) -> &str {
+    const MARK: &str = "当前消息（来自 ";
+    let text = text.trim();
+    if let Some(at) = text.rfind(MARK) {
+        let tail = &text[at + MARK.len()..];
+        if let Some(nl) = tail.find('\n') {
+            let body = tail[nl + 1..].trim();
+            if !body.is_empty() {
+                return body;
+            }
+        }
+    }
+    text
 }
 
 pub(super) fn pin_prior(prompt: String, prior: &str, stopped: bool, log: &str) -> String {
@@ -924,5 +940,21 @@ mod boundary_tests {
         assert!(!prompt.contains(crate::agent::prompt::TOOL_ACCESS_CONTRACT));
         assert!(prompt.contains("普通追问不得暂停、取消、改向"));
         assert!(prompt.contains("后台任务池"));
+    }
+
+    #[test]
+    fn intent_subject_prefers_current_message_block_for_spawn_detection() {
+        let wrapped = "\
+房间最近:
+rumi-bot: 创建一个 agent
+当前消息（来自 永杰）:
+修一下任务机制，不要误触发挂载提示";
+        assert_eq!(intent::parse(wrapped), Intent::NeedName);
+        assert_eq!(
+            intent_subject(wrapped),
+            "修一下任务机制，不要误触发挂载提示"
+        );
+        assert_eq!(intent::parse(intent_subject(wrapped)), Intent::Edit);
+        assert_eq!(intent_subject("修一下任务机制"), "修一下任务机制");
     }
 }

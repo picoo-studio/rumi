@@ -2420,7 +2420,7 @@ async fn loop_continuations_keep_long_goal_and_only_the_latest_checkpoint() {
 }
 
 #[tokio::test]
-async fn loop_continues_hands_off_and_stops_at_the_cap() {
+async fn loop_continues_hands_off_without_stopping_at_loop_max() {
     let data = scratch();
     write_duty(&data, "coder", "改代码");
     write_duty(&data, "scribe", "记一下");
@@ -2526,7 +2526,7 @@ async fn loop_continues_hands_off_and_stops_at_the_cap() {
         unreachable!()
     };
     assert_eq!(asker, "coder");
-    assert_eq!(text, "把结论记下");
+    assert!(text.contains("把结论记下"), "{text}");
     owner
         .send(&ClientMsg::Prog {
             job_id: scribe.clone(),
@@ -2561,11 +2561,20 @@ async fn loop_continues_hands_off_and_stops_at_the_cap() {
             text: "RUMI_LOOP {\"decision\":\"continue\",\"task\":\"还要\"}".into(),
         })
         .await;
-    until(&mut owner, |m| {
-            matches!(m, ServerMsg::Sys { text, .. } if text.contains("卡住了") && text.contains("迭代上限"))
-        })
-        .await;
-    assert!(!saw_job(&mut owner).await);
+    let ServerMsg::Job {
+        job_id: scribe3,
+        voice,
+        text,
+        ..
+    } = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(voice, "scribe");
+    assert_ne!(scribe3, scribe2);
+    assert!(text.contains("闭环继续"), "{text}");
+    assert!(text.contains("第 3 次"), "{text}");
+    assert!(text.contains("还要"), "{text}");
     let rows = crate::jobs::query(
         &data,
         &crate::jobs::JobQuery {
@@ -2587,9 +2596,11 @@ async fn loop_continues_hands_off_and_stops_at_the_cap() {
     assert_eq!(child.from, "coder");
     assert_eq!(child.runner, "scribe");
     let last = by_id(&scribe2);
-    assert_eq!(last.phase, "blocked");
+    assert_eq!(last.phase, "continue");
     assert_eq!(last.iter, 2);
-    assert!(last.result.contains("迭代上限"), "{}", last.result);
+    let tail = by_id(&scribe3);
+    assert_eq!(tail.phase, "inflight");
+    assert_eq!(tail.iter, 3);
     hub.shutdown().await;
     let _ = std::fs::remove_dir_all(&data);
 }

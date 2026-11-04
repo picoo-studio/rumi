@@ -543,9 +543,6 @@ impl Inner {
         flags.edit = crate::protocol::is_rumi(&source.runner) && self.editors.contains(who);
         flags.rumi = crate::protocol::is_rumi(&source.runner);
         flags.submission_id = origin.submission_id.clone();
-        if flags.iter > flags.loop_max {
-            return Err("重连恢复已到迭代上限；先核对已有工作".into());
-        }
         self.assign(
             &source.runner,
             scope,
