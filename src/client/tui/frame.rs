@@ -193,7 +193,6 @@ fn active_lines(
         )),
     };
     if let Some(summary) = summary {
-        header.push(Span::raw("  "));
         let remaining = cols.saturating_sub(span_width(&header));
         if remaining > 0 {
             header.push(Span::styled(fit(&summary, remaining), style));
@@ -631,6 +630,46 @@ mod tests {
             term.resize(ratatui::layout::Rect::new(0, 0, 8, height))
                 .unwrap();
             term.draw(|f| draw(f, &mut ui)).unwrap();
+        }
+    }
+
+    #[test]
+    fn pinned_activity_rows_align_with_name_column_for_multi_and_long_names() {
+        fn first_non_space_x(term: &Terminal<TestBackend>, y: u16) -> u16 {
+            (0..96u16)
+                .find(|&x| term.backend().buffer()[(x, y)].symbol() != " ")
+                .unwrap_or(0)
+        }
+
+        let mut term = Terminal::new(TestBackend::new(96, 22)).unwrap();
+        let mut ui = sample();
+        let mut other = ui.bubbles[1].clone();
+        other.from = "very_very_long_agent_name_for_alignment_check".into();
+        other.job_id = Some("other".into());
+        other.phase = Phase::Streaming;
+        other.status = "正在执行很长很长的校验步骤".into();
+        ui.bubbles.push(other);
+        add_history(&mut ui);
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let name_x =
+            ui.transcript_origin.0 + UnicodeWidthStr::width(PROMPT).saturating_sub(1) as u16;
+        let pinned_y = ui.transcript_origin.1 + ui.transcript_size.1;
+        assert_eq!(
+            first_non_space_x(&term, pinned_y),
+            name_x,
+            "collapsed pinned summary must align with name column"
+        );
+        assert!(frame_text(&term).contains("2 人正在执行"));
+
+        ui.active_expanded = true;
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let pinned_y = ui.transcript_origin.1 + ui.transcript_size.1;
+        for row in [pinned_y, pinned_y + 1, pinned_y + 2] {
+            assert_eq!(
+                first_non_space_x(&term, row),
+                name_x,
+                "expanded pinned row {row} must align with name column"
+            );
         }
     }
 

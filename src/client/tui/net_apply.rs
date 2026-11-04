@@ -211,12 +211,13 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 return;
             }
             note_unread(ui, scope, peer.as_deref());
-            if let Some(b) = ui
+            if let Some(i) = ui
                 .bubbles
-                .iter_mut()
-                .rev()
-                .find(|b| b.job_id.as_deref() == Some(job_id.as_str()))
+                .iter()
+                .rposition(|b| b.job_id.as_deref() == Some(job_id.as_str()))
             {
+                let mut settled = false;
+                let b = &mut ui.bubbles[i];
                 match phase {
                     Phase::Thinking | Phase::Note
                         if matches!(b.phase, Phase::Thinking | Phase::Streaming) =>
@@ -238,11 +239,15 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                             b.text = text;
                         }
                         b.status.clear();
+                        b.ts = ts;
+                        settled = true;
                     }
                     Phase::Error => {
                         b.phase = Phase::Error;
                         b.text = text;
                         b.status.clear();
+                        b.ts = ts;
+                        settled = true;
                     }
                     Phase::Thinking
                     | Phase::Note
@@ -252,6 +257,10 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                     | Phase::Blocked
                     | Phase::Handoff
                     | Phase::Continue => {}
+                }
+                if settled {
+                    let bubble = ui.bubbles.remove(i);
+                    park_above_live(ui, bubble);
                 }
             } else {
                 let bubble = Bubble {
@@ -278,7 +287,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                     ts,
                 };
                 if phase == Phase::Done {
-                    place_bubble(ui, bubble);
+                    park_above_live(ui, bubble);
                 } else {
                     ui.bubbles.push(bubble);
                 }
@@ -330,20 +339,6 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
 
 pub(super) fn park_above_live(ui: &mut UiState, bubble: Bubble) {
     if let Some(i) = transcript::insert_at_before_live(&ui.bubbles, bubble.scope) {
-        ui.bubbles.insert(i, bubble);
-    } else {
-        ui.bubbles.push(bubble);
-    }
-}
-
-pub(super) fn place_bubble(ui: &mut UiState, bubble: Bubble) {
-    let live = ui.bubbles.iter().rposition(|b| {
-        b.kind == Kind::Copilot
-            && b.scope == bubble.scope
-            && b.from == bubble.from
-            && matches!(b.phase, Phase::Thinking | Phase::Streaming)
-    });
-    if let Some(i) = live {
         ui.bubbles.insert(i, bubble);
     } else {
         ui.bubbles.push(bubble);
@@ -529,5 +524,38 @@ mod boundary_tests {
         assert!(sys < spin, "system message should sit above the spinner");
         assert!(msg < spin, "history should not land under the spinner");
         assert!(sys < msg);
+    }
+
+    #[test]
+    fn done_backfill_follows_result_time_order() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        let mut send = |job_id: &str, phase: Phase, text: &str, ts| {
+            apply_server(
+                &mut ui,
+                ServerMsg::Prog {
+                    job_id: job_id.into(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    runner: "bob".into(),
+                    to: None,
+                    phase,
+                    text: text.into(),
+                    ts,
+                },
+            );
+        };
+        send("older", Phase::Thinking, "旧问题进行中", 10);
+        send("newer", Phase::Thinking, "新问题进行中", 20);
+        send("newer", Phase::Done, "新问题终稿", 30);
+        send("older", Phase::Done, "旧问题终稿", 40);
+
+        let finals: Vec<_> = ui
+            .bubbles
+            .iter()
+            .filter(|b| b.kind == Kind::Copilot && b.phase == Phase::Done)
+            .map(|b| (b.text.as_str(), b.ts))
+            .collect();
+        assert_eq!(finals, vec![("新问题终稿", 30), ("旧问题终稿", 40)]);
     }
 }
