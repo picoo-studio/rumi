@@ -191,7 +191,8 @@ pub(super) fn handle_key(
                     }
                     if !moved
                         && (tasks::click(ui, net_tx, mouse.column, mouse.row)
-                            || frame::click_active(ui, mouse.column, mouse.row))
+                            || frame::click_active(ui, mouse.column, mouse.row)
+                            || term_links::click(ui, net_tx, mouse.column, mouse.row))
                     {
                         return false;
                     }
@@ -255,6 +256,10 @@ pub(super) fn room_key(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     inflight: &mut Option<Inflight>,
 ) -> bool {
+    if term_links::key(ui, key, net_tx) {
+        return false;
+    }
+
     reset_hint(ui);
     if ui.tasks.page == tasks::Page::Cron {
         match key.code {

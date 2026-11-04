@@ -8,7 +8,7 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::paint::{fit, scrollbar, span_width, PROMPT};
-use super::{composer, status, suggest, sync_comp, tasks, transcript, UiState};
+use super::{composer, status, suggest, sync_comp, tasks, term_links, transcript, UiState};
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     sync_comp(ui);
@@ -42,7 +42,8 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         width: work.width.saturating_sub(1),
         ..work
     };
-    let (lines, marks, replies, names, active) = transcript::lines(ui, work.width);
+    let (mut lines, marks, replies, names, active) = transcript::lines(ui, work.width);
+    term_links::append_cards(ui, &mut lines, work.width as usize);
     if ui.follow {
         ui.scroll = 0;
     }
@@ -135,6 +136,8 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
             })
         })
         .collect();
+
+    term_links::publish_hits(ui, start, height, (work.x, work.y));
     let content_length = lines.len();
     let window: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
     ui.selectable_lines = window
@@ -164,6 +167,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         &ui.palette,
     );
     frame.render_widget(Paragraph::new(foot), chunks[1]);
+    term_links::draw_drawer(frame, ui);
 }
 
 fn active_lines(
@@ -349,6 +353,9 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
         lines.extend(suggest);
     }
     lines.push(rule.clone());
+    if let Some(banner) = term_links::banner_line(ui, cols) {
+        lines.push(banner);
+    }
     lines.extend(composer::lines(ui, cols));
     lines.push(rule);
     lines.push(status::hint(ui, cols));

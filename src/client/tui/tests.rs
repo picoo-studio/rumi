@@ -150,6 +150,7 @@ pub(super) fn sample() -> UiState {
         active_expanded: false,
         active_toggle: None,
         tasks: tasks::State::default(),
+        term_links: term_links::State::default(),
     }
 }
 

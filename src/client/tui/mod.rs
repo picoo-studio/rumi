@@ -45,6 +45,7 @@ mod status;
 mod suggest;
 mod task_view;
 mod tasks;
+mod term_links;
 mod transcript;
 mod workflow_ui;
 
@@ -145,6 +146,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         active_expanded: false,
         active_toggle: None,
         tasks: tasks::State::default(),
+        term_links: term_links::State::default(),
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
     let mut recon_fails: u32 = 0;
