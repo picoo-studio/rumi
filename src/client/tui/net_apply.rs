@@ -163,6 +163,11 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             if from == ui.name {
                 ui.pending_send = None;
             }
+            if ui.bubbles.iter().any(|bubble| {
+                bubble.kind == Kind::Human && bubble.job_id.as_deref() == Some(id.as_str())
+            }) {
+                return;
+            }
             let peer = dm_peer(&ui.name, scope, &from, to.as_deref());
             note_unread(ui, scope, peer.as_deref());
             park_above_live(
@@ -211,11 +216,9 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 return;
             }
             note_unread(ui, scope, peer.as_deref());
-            if let Some(i) = ui
-                .bubbles
-                .iter()
-                .rposition(|b| b.job_id.as_deref() == Some(job_id.as_str()))
-            {
+            if let Some(i) = ui.bubbles.iter().rposition(|b| {
+                b.kind == Kind::Copilot && b.job_id.as_deref() == Some(job_id.as_str())
+            }) {
                 let mut settled = false;
                 let b = &mut ui.bubbles[i];
                 match phase {
@@ -428,6 +431,203 @@ pub(super) fn visible(b: &Bubble, ui: &UiState) -> bool {
 mod boundary_tests {
     use super::*;
     use crate::client::tui::tests::*;
+
+    #[test]
+    fn receipt_status_replaces_one_row_and_duplicate_notice_keeps_user_text() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        ui.name = "sender-fiction".into();
+        let receipt = |id: &str| ServerMsg::Msg {
+            id: id.into(),
+            scope: Scope::Room,
+            from: "sender-fiction".into(),
+            to: None,
+            text: "fictional request".into(),
+            ts: 1,
+        };
+        let progress = |id: &str, phase, text: &str| ServerMsg::Prog {
+            job_id: id.into(),
+            scope: Scope::Room,
+            asker: "sender-fiction".into(),
+            runner: "runner-fiction".into(),
+            to: None,
+            phase,
+            text: text.into(),
+            ts: 2,
+        };
+        apply_server(&mut ui, receipt("request-fiction"));
+        for text in [
+            "runner-fiction 正在处理（排队中）",
+            "冷启动中：加载 MCP 与索引",
+            "正在运行中",
+            "读取文件 · fictional.rs",
+        ] {
+            apply_server(&mut ui, progress("job-fiction", Phase::Thinking, text));
+            assert_eq!(ui.bubbles.len(), 2);
+            assert_eq!(ui.bubbles[1].status, format!("当前：{text}"));
+        }
+        apply_server(
+            &mut ui,
+            progress("job-fiction", Phase::Note, "核对虚构计划"),
+        );
+        assert_eq!(ui.bubbles.len(), 2);
+        assert!(ui.bubbles[1].status.contains("核对虚构计划"));
+        apply_server(&mut ui, receipt("duplicate-fiction"));
+        apply_server(
+            &mut ui,
+            progress(
+                "duplicate-fiction",
+                Phase::Done,
+                "runner-fiction 已有相同任务在处理（本句未派发）",
+            ),
+        );
+        apply_server(&mut ui, receipt("duplicate-fiction"));
+        assert_eq!(
+            ui.bubbles.iter().filter(|b| b.kind == Kind::Human).count(),
+            2
+        );
+        assert!(ui
+            .bubbles
+            .iter()
+            .any(|b| b.text.contains("已有相同任务在处理")));
+        apply_server(
+            &mut ui,
+            progress("job-fiction", Phase::Done, "fictional result"),
+        );
+        let job = ui
+            .bubbles
+            .iter()
+            .filter(|b| b.kind == Kind::Copilot && b.job_id.as_deref() == Some("job-fiction"))
+            .collect::<Vec<_>>();
+        assert_eq!(job.len(), 1);
+        assert_eq!(job[0].text, "fictional result");
+        assert!(job[0].status.is_empty());
+        apply_server(
+            &mut ui,
+            progress("failed-fiction", Phase::Thinking, "正在处理"),
+        );
+        apply_server(
+            &mut ui,
+            progress("failed-fiction", Phase::Error, "fictional error"),
+        );
+        assert_eq!(
+            ui.bubbles
+                .iter()
+                .filter(|b| b.job_id.as_deref() == Some("failed-fiction"))
+                .count(),
+            1
+        );
+        assert!(ui
+            .bubbles
+            .iter()
+            .any(|b| b.phase == Phase::Error && b.text == "fictional error"));
+    }
+
+    #[tokio::test]
+    async fn receipt_tcp_is_rendered_under_one_second_before_first_backend_event() {
+        use rumi_core::client::{Client, Join};
+        let data = std::env::temp_dir().join(format!("rumi-receipt-{}", crate::protocol::nid()));
+        let host = std::net::Ipv4Addr::LOCALHOST.to_string();
+        let hub = crate::hub::start_hub(&host, 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut worker = Client::connect(&host, hub.addr.port()).await.unwrap();
+        worker
+            .join(Join {
+                agent: true,
+                ..Join::chat("runner-fiction", "")
+            })
+            .await
+            .unwrap();
+        while !matches!(worker.recv().await.unwrap().unwrap(), ServerMsg::Ok { .. }) {}
+        let mut room = Client::connect_chat(&host, hub.addr.port(), "sender-fiction", "")
+            .await
+            .unwrap();
+        let mut ui = sample();
+        ui.bubbles.clear();
+        ui.name = "sender-fiction".into();
+        while !matches!(room.recv().await.unwrap().unwrap(), ServerMsg::Ok { .. }) {}
+        room.send(ClientMsg::Tasks).await.unwrap();
+        for (request, text, expected) in [
+            ("first-fiction", "fictional work", "正在处理"),
+            ("queued-fiction", "different fictional work", "排队中"),
+            ("duplicate-fiction", "fictional work", "已有相同任务在处理"),
+        ] {
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                room.send(ClientMsg::Say {
+                    text: text.into(),
+                    ask: true,
+                    runner: Some("runner-fiction".into()),
+                    id: request.into(),
+                })
+                .await
+                .unwrap();
+                loop {
+                    apply_server(&mut ui, room.recv().await.unwrap().unwrap());
+                    let rendered = transcript::lines(&ui, 100)
+                        .0
+                        .iter()
+                        .map(|row| row.to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if rendered.contains(text) && rendered.contains(expected) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("receipt/status not rendered within one second");
+            let log = std::fs::read_to_string(data.join("log/chat")).unwrap();
+            assert!(log.contains(text));
+        }
+        // The worker has sent no progress at all: all visible feedback originated at acceptance.
+        let id = loop {
+            if let ServerMsg::Job { job_id, .. } = worker.recv().await.unwrap().unwrap() {
+                break job_id;
+            }
+        };
+        let progress = |phase, text: &str| ClientMsg::Prog {
+            job_id: id.clone(),
+            scope: Scope::Room,
+            asker: "sender-fiction".into(),
+            to: None,
+            phase,
+            text: text.into(),
+        };
+        worker
+            .send(progress(Phase::Thinking, "读取文件 · fictional.rs"))
+            .await
+            .unwrap();
+        worker
+            .send(progress(Phase::Done, "fictional final result"))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                apply_server(&mut ui, room.recv().await.unwrap().unwrap());
+                if ui
+                    .bubbles
+                    .iter()
+                    .any(|b| b.text == "fictional final result")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            ui.bubbles
+                .iter()
+                .filter(|b| b.kind == Kind::Copilot && b.job_id.as_deref() == Some(id.as_str()))
+                .count(),
+            1
+        );
+        hub.shutdown().await;
+        drop(room);
+        drop(worker);
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     #[test]
     fn work_status_limits_the_plan_and_can_clear_it() {

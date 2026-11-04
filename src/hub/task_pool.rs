@@ -34,14 +34,18 @@ impl Inner {
                 .values()
                 .filter(|job| job.life == Life::Queued && !job.foreground && !job.chat)
                 .count(),
-            turns: active
-                .into_iter()
-                .filter(|job| visible(job))
-                .map(|job| LiveTurn {
-                    job_id: job.id.clone(),
-                    submission_id: job.submission_id.clone(),
-                })
-                .collect(),
+            turns: {
+                let mut turns: Vec<_> = self.jobs.values().collect();
+                turns.sort_by_key(|job| job.seq);
+                turns
+                    .into_iter()
+                    .filter(|job| visible(job))
+                    .map(|job| LiveTurn {
+                        job_id: job.id.clone(),
+                        submission_id: job.submission_id.clone(),
+                    })
+                    .collect()
+            },
         }
     }
 
@@ -139,8 +143,8 @@ mod tests {
                 std::array::from_fn(|_| Some(ExecutionState::Running))
             );
             assert_eq!(pool.queued, 1);
-            assert_eq!(pool.turns.len(), 4);
-            assert!(!pool.turns.iter().any(|turn| turn.job_id == d));
+            assert_eq!(pool.turns.len(), 5);
+            assert!(pool.turns.iter().any(|turn| turn.job_id == d));
             let wait = ExecutionState::ToolWait {
                 tool: "view".into(),
                 started_ms: now_ms(),
@@ -190,7 +194,8 @@ mod tests {
             let wait = submit(&mut inner, "worker", false);
             inner.jobs.get_mut(&wait).unwrap().held = true;
             let outsider = inner.task_pool("outsider");
-            assert!(outsider.turns.is_empty());
+            assert_eq!(outsider.turns.len(), 1);
+            assert_eq!(outsider.turns[0].job_id, wait);
             assert_eq!(outsider.queued, 1);
             assert_eq!(outsider.slots.iter().flatten().count(), 1);
             assert_eq!(
@@ -202,7 +207,7 @@ mod tests {
             );
             for person in ["alice", "worker"] {
                 let pool = inner.task_pool(person);
-                assert_eq!(pool.turns.len(), 1);
+                assert_eq!(pool.turns.len(), 2);
                 assert_eq!(pool.turns[0].submission_id, "request-worker");
                 assert!(matches!(&pool.slots[0],
                     Some(ExecutionState::ToolWait { tool, .. }) if tool == "private-tool"));

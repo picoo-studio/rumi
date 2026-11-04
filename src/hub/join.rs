@@ -260,6 +260,32 @@ impl Inner {
         } else {
             Vec::new()
         };
+        let mut room: Vec<_> = self.room.iter().cloned().collect();
+        let mut jobs: Vec<_> = self.jobs.values().collect();
+        jobs.sort_by_key(|job| job.seq);
+        for job in jobs {
+            if job.status.is_empty() || !job.review_of.is_empty() {
+                continue;
+            }
+            let event = Hist::Prog {
+                job_id: job.id.clone(),
+                scope: job.scope,
+                asker: job.asker.clone(),
+                runner: shown_runner(job),
+                to: job.to.clone(),
+                phase: Phase::Thinking,
+                text: job.status.clone(),
+                ts: now_ms(),
+            };
+            if job.scope == Scope::Room {
+                room.push(event);
+            } else if job.asker == person
+                || shown_runner(job) == person
+                || job.to.as_deref() == Some(person)
+            {
+                dm.push(event);
+            }
+        }
         let _ = deliver(
             tx,
             &ServerMsg::Ok {
@@ -267,7 +293,7 @@ impl Inner {
                 active_jobs: Some(self.jobs.len()),
                 peers: self.peers(),
                 agents: self.agents(),
-                room: self.room.iter().cloned().collect(),
+                room,
                 dm,
                 owned,
                 devices: self.device_list(),

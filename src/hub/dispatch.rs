@@ -304,6 +304,19 @@ impl Inner {
                     },
                     None,
                 );
+                if ask
+                    && self.duplicate_submission(
+                        &runner,
+                        Scope::Room,
+                        &who,
+                        None,
+                        &text,
+                        &images,
+                        &id,
+                    )
+                {
+                    return name.to_string();
+                }
                 if rumi_edit {
                     self.start_rumi(&who, text, images, id);
                 } else if ask {
@@ -371,6 +384,19 @@ impl Inner {
                 };
                 self.send_person(&who, &msg);
                 self.send_person(&to, &msg);
+                if ask
+                    && self.duplicate_submission(
+                        &to,
+                        Scope::Dm,
+                        &who,
+                        Some(&to),
+                        &text,
+                        &images,
+                        &id,
+                    )
+                {
+                    return name.to_string();
+                }
                 if ask {
                     let mut flags = AskFlags::task(None);
                     flags.images = images;

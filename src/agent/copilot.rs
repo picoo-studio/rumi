@@ -1770,6 +1770,7 @@ impl Engine {
         };
         let mut abort = false;
         let result = async {
+            let _ = tx.send(Ev::Status("冷启动中：加载 MCP 与索引".into())).await;
             let created = self.session_request(
                 "session.create",
                 worker_params(&sid, opts, crate::data_dir(), self.voice.as_deref())?,

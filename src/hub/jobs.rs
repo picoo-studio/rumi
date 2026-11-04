@@ -4,6 +4,69 @@ const DISCONNECTED: &str = "断线取消";
 use super::*;
 
 impl Inner {
+    pub(super) fn status_event(job: &Job) -> ServerMsg {
+        ServerMsg::Prog {
+            job_id: job.id.clone(),
+            scope: job.scope,
+            asker: job.asker.clone(),
+            runner: shown_runner(job),
+            to: job.to.clone(),
+            phase: Phase::Thinking,
+            text: job.status.clone(),
+            ts: now_ms(),
+        }
+    }
+
+    pub(super) fn update_status(&mut self, id: &str, text: String) {
+        let Some(job) = self.jobs.get_mut(id) else {
+            return;
+        };
+        job.status = text;
+        let msg = Self::status_event(job);
+        let watch = job.watch.clone();
+        self.relay_prog(&msg, watch.as_deref());
+    }
+
+    pub(super) fn duplicate_submission(
+        &mut self,
+        runner: &str,
+        scope: Scope,
+        asker: &str,
+        to: Option<&str>,
+        text: &str,
+        images: &[Image],
+        submission_id: &str,
+    ) -> bool {
+        const RECENT_MS: u64 = 60_000;
+        let duplicate = self.jobs.values().any(|job| {
+            job.life == Life::Inflight
+                && shown_runner(job) == runner
+                && job.scope == scope
+                && (scope == Scope::Room || (job.asker == asker && job.to.as_deref() == to))
+                && job.text == text
+                && job.images == images
+                && job.accepted_ms != 0
+                && now_ms().saturating_sub(job.accepted_ms) < RECENT_MS
+        });
+        if duplicate {
+            // A rejected submission is not an alias or continuation of the existing job.
+            self.publish(
+                &ServerMsg::Prog {
+                    job_id: submission_id.into(),
+                    scope,
+                    asker: asker.into(),
+                    runner: runner.into(),
+                    to: to.map(str::to_string),
+                    phase: Phase::Done,
+                    text: format!("{runner} 已有相同任务在处理（本句未派发）"),
+                    ts: now_ms(),
+                },
+                None,
+            );
+        }
+        duplicate
+    }
+
     pub(super) fn relay_prog(&mut self, msg: &ServerMsg, watch: Option<&str>) {
         if matches!(msg, ServerMsg::Prog { job_id, .. }
             if self.jobs.get(job_id).is_some_and(|job| !job.review_of.is_empty()))
@@ -55,7 +118,7 @@ impl Inner {
 
     pub(super) fn replay_line(&mut self, name: &str, id: &str) -> bool {
         if let Some(job) = self.jobs.values().find(|job| job.submission_id == id) {
-            let msg = ServerMsg::Msg {
+            let fallback = ServerMsg::Msg {
                 id: id.into(),
                 scope: job.scope,
                 from: job.asker.clone(),
@@ -63,7 +126,17 @@ impl Inner {
                 text: image_caption(&job.text, &job.images),
                 ts: now_ms(),
             };
+            let msg = self
+                .find_line(id)
+                .as_ref()
+                .and_then(stored_msg)
+                .unwrap_or(fallback);
+            let status = (!job.status.is_empty() && job.review_of.is_empty())
+                .then(|| Self::status_event(job));
             self.send_to(name, &msg);
+            if let Some(status) = status {
+                self.send_to(name, &status);
+            }
             return true;
         }
         let Some(item) = self.find_line(id) else {
@@ -210,6 +283,10 @@ impl Inner {
             return;
         };
         let (scope, asker, to) = (job.scope, job.asker.clone(), job.to.clone());
+        let step = items
+            .iter()
+            .find(|item| item.status == crate::protocol::TodoStatus::InProgress)
+            .map(|item| item.title.clone());
         let event = ServerMsg::Plan {
             job_id: job_id.into(),
             scope,
@@ -225,6 +302,9 @@ impl Inner {
             if let Some(to) = to {
                 self.send_person(&to, &event);
             }
+        }
+        if let Some(step) = step {
+            self.update_status(job_id, step);
         }
     }
 
@@ -292,6 +372,7 @@ impl Inner {
             ts,
         } = &line
         {
+            flags.submission_id = id.clone();
             let hist = Hist::Msg {
                 id: id.clone(),
                 scope: *scope,
@@ -308,6 +389,17 @@ impl Inner {
                 self.send_person(who, &line);
                 self.send_person(peer, &line);
             }
+        }
+        if self.duplicate_submission(
+            runner,
+            scope,
+            who,
+            to.as_deref(),
+            &text,
+            &[],
+            &flags.submission_id,
+        ) {
+            return;
         }
         self.assign(runner, scope, who, to, text, flags);
     }
@@ -880,6 +972,7 @@ impl Inner {
                 isolated_stop: false,
                 managed: flags.managed,
                 submission_id: flags.submission_id,
+                accepted_ms: now_ms(),
                 foreground: flags.foreground,
                 priority: flags.priority,
                 resources: flags.resources,
@@ -905,6 +998,8 @@ impl Inner {
             }
         }
         self.remember_job(&job_id, "queued", "");
+        let runner = shown_runner(self.jobs.get(&job_id).unwrap());
+        self.update_status(&job_id, format!("{runner} 正在处理（排队中）"));
         if let Some(parent) = continue_parent {
             if let Some(watch) = continue_watch {
                 let (scope, asker, runner_name, to) = {
@@ -1072,19 +1167,14 @@ impl Inner {
         if !prior.is_empty() {
             self.note(&format!("{asker}，前一段走到：{prior}。"));
         }
-        let job = self.jobs.get(id).unwrap();
-        let opening = ServerMsg::Prog {
-            job_id: id.to_string(),
-            scope,
-            asker: asker.clone(),
-            runner: shown_runner(job),
-            to: to.clone(),
-            phase: Phase::Thinking,
-            text: format!("当前：准备处理 {}", crate::agent::copilot::one_line(&text)),
-            ts: now_ms(),
-        };
-        let watch = job.watch.clone();
-        self.relay_prog(&opening, watch.as_deref());
+        self.update_status(
+            id,
+            format!(
+                "{} 正在处理（准备处理 {}；等待接通）",
+                shown_runner(self.jobs.get(id).unwrap()),
+                crate::agent::copilot::one_line(&text)
+            ),
+        );
         self.send_to(
             &host,
             &ServerMsg::Job {

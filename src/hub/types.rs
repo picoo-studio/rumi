@@ -93,6 +93,8 @@ pub(super) struct Job {
     pub(super) managed: bool,
     pub(super) submission_id: String,
     #[serde(default)]
+    pub(super) accepted_ms: u64,
+    #[serde(default)]
     pub(super) foreground: bool,
     #[serde(default)]
     pub(super) priority: i32,

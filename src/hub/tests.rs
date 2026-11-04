@@ -153,6 +153,244 @@ async fn result(conn: &mut Conn, id: &str, text: &str) {
     .await;
 }
 
+fn queued_frames(inner: &Inner, name: &str) -> Vec<ServerMsg> {
+    inner.clients[name]
+        .inner
+        .lock()
+        .unwrap()
+        .q
+        .iter()
+        .map(|item| serde_json::from_slice(&item.frame[4..]).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn receipt_precedes_backend_events_and_queue_has_correlated_status() {
+    let data = scratch();
+    let hub = start_hub(
+        &std::net::Ipv4Addr::LOCALHOST.to_string(),
+        0,
+        String::new(),
+        data.clone(),
+    )
+    .await
+    .unwrap();
+    {
+        let mut inner = hub.inner.lock().await;
+        for name in ["sender-fiction", "runner-fiction", "observer-fiction"] {
+            inner.clients.insert(name.into(), Outbox::new());
+        }
+        inner.on_client("observer-fiction", ClientMsg::Tasks);
+        for (index, msg) in [
+            ClientMsg::Say {
+                text: "first fictional request".into(),
+                ask: true,
+                runner: Some("runner-fiction".into()),
+                id: "request-fiction".into(),
+            },
+            ClientMsg::Task {
+                text: "queued fictional request".into(),
+                runner: "runner-fiction".into(),
+                to: None,
+                priority: 0,
+                resources: Vec::new(),
+            },
+            ClientMsg::Talk {
+                text: "chat fictional request".into(),
+                runner: "runner-fiction".into(),
+                to: None,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let started = std::time::Instant::now();
+            inner.on_client("sender-fiction", msg);
+            let job = inner.jobs.values().max_by_key(|job| job.seq).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert!(!job.submission_id.is_empty());
+            assert!(inner.find_line(&job.submission_id).is_some());
+            let log = std::fs::read_to_string(data.join("log/chat")).unwrap();
+            assert!(log.contains(&job.text), "receipt is not persistent");
+            assert!(job.status.contains("runner-fiction 正在处理"));
+            if index == 1 {
+                assert!(job.life == Life::Queued);
+                assert!(job.status.contains("排队中"));
+            }
+            let pool = inner.task_pool("observer-fiction");
+            assert!(pool
+                .turns
+                .iter()
+                .any(|turn| { turn.job_id == job.id && turn.submission_id == job.submission_id }));
+            for client in ["sender-fiction", "runner-fiction", "observer-fiction"] {
+                let frames = queued_frames(&inner, client);
+                let receipt = frames
+                    .iter()
+                    .position(
+                        |msg| matches!(msg, ServerMsg::Msg { id, .. } if id == &job.submission_id),
+                    )
+                    .unwrap();
+                let status = frames
+                    .iter()
+                    .position(|msg| {
+                        matches!(msg, ServerMsg::Prog { job_id, phase: Phase::Thinking, .. }
+                        if job_id == &job.id)
+                    })
+                    .unwrap();
+                assert!(receipt < status);
+                if let Some(dispatch) = frames.iter().position(
+                    |msg| matches!(msg, ServerMsg::Job { job_id, .. } if job_id == &job.id),
+                ) {
+                    assert!(status < dispatch);
+                }
+            }
+        }
+        let reconnect = Outbox::new();
+        inner.deliver_ok(&reconnect, "observer-fiction", "observer-fiction");
+        let frame = reconnect.next_frame().await.unwrap();
+        let ServerMsg::Ok { room, .. } = serde_json::from_slice(&frame[4..]).unwrap() else {
+            panic!("missing reconnect history")
+        };
+        for job in inner.jobs.values() {
+            assert_eq!(
+                room.iter()
+                    .filter(|item| {
+                        matches!(item, Hist::Prog { job_id, phase: Phase::Thinking, text, .. }
+                    if job_id == &job.id && text == &job.status)
+                    })
+                    .count(),
+                1
+            );
+        }
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn receipt_duplicate_is_visible_without_dispatch_or_merging() {
+    let data = scratch();
+    let hub = start_hub(
+        &std::net::Ipv4Addr::LOCALHOST.to_string(),
+        0,
+        String::new(),
+        data.clone(),
+    )
+    .await
+    .unwrap();
+    {
+        let mut inner = hub.inner.lock().await;
+        for name in ["sender-fiction", "runner-fiction", "observer-fiction"] {
+            inner.clients.insert(name.into(), Outbox::new());
+        }
+        let say = |id: &str| ClientMsg::Say {
+            text: "identical fictional request".into(),
+            ask: true,
+            runner: Some("runner-fiction".into()),
+            id: id.into(),
+        };
+        inner.on_client("sender-fiction", say("original-fiction"));
+        let id = inner.jobs.keys().next().unwrap().clone();
+        inner.on_client("sender-fiction", say("duplicate-fiction"));
+        assert_eq!(inner.jobs.len(), 1);
+        assert_eq!(inner.jobs[&id].submission_id, "original-fiction");
+        assert!(inner.find_line("duplicate-fiction").is_some());
+        let frames = queued_frames(&inner, "sender-fiction");
+        assert!(frames.iter().any(|msg| {
+            matches!(msg, ServerMsg::Prog { job_id, phase: Phase::Done, text, .. }
+                if job_id == "duplicate-fiction" && text.contains("已有相同任务在处理"))
+        }));
+        assert_eq!(
+            queued_frames(&inner, "runner-fiction")
+                .iter()
+                .filter(|msg| matches!(msg, ServerMsg::Job { .. }))
+                .count(),
+            1
+        );
+        inner.on_client("sender-fiction", say("original-fiction"));
+        assert_eq!(inner.jobs.len(), 1, "transport replay dispatched again");
+        for msg in [
+            ClientMsg::Talk {
+                text: "identical fictional request".into(),
+                runner: "runner-fiction".into(),
+                to: None,
+            },
+            ClientMsg::Task {
+                text: "identical fictional request".into(),
+                runner: "runner-fiction".into(),
+                to: None,
+                priority: 0,
+                resources: Vec::new(),
+            },
+        ] {
+            inner.on_client("sender-fiction", msg);
+            assert_eq!(inner.jobs.len(), 1, "independent entry dispatched a duplicate");
+        }
+        let plan = crate::protocol::Todo {
+            id: "step-fiction".into(),
+            title: "核对虚构计划".into(),
+            status: crate::protocol::TodoStatus::InProgress,
+            ..Default::default()
+        };
+        inner.relay_plan(&id, vec![plan]);
+        assert_eq!(inner.jobs[&id].status, "核对虚构计划");
+        inner.jobs.get_mut(&id).unwrap().accepted_ms = now_ms().saturating_sub(60_001);
+        inner.on_client("sender-fiction", say("later-fiction"));
+        assert_eq!(
+            inner.jobs.len(),
+            2,
+            "expired warning blocked intentional submission"
+        );
+        assert!(inner.jobs.values().any(|job| job.life == Life::Queued));
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn receipt_private_status_and_duplicates_stay_between_participants() {
+    let data = scratch();
+    let hub = start_hub(
+        &std::net::Ipv4Addr::LOCALHOST.to_string(),
+        0,
+        String::new(),
+        data.clone(),
+    )
+    .await
+    .unwrap();
+    {
+        let mut inner = hub.inner.lock().await;
+        for name in ["sender-fiction", "runner-fiction", "observer-fiction"] {
+            inner.clients.insert(name.into(), Outbox::new());
+        }
+        for id in ["private-original", "private-duplicate"] {
+            inner.on_client(
+                "sender-fiction",
+                ClientMsg::Dm {
+                    to: "runner-fiction".into(),
+                    text: "fictional private text".into(),
+                    ask: true,
+                    id: id.into(),
+                },
+            );
+        }
+        assert_eq!(inner.jobs.len(), 1);
+        assert!(queued_frames(&inner, "observer-fiction").is_empty());
+        assert!(queued_frames(&inner, "sender-fiction").iter().any(|msg| {
+            matches!(msg, ServerMsg::Prog { text, .. } if text.contains("已有相同任务在处理"))
+        }));
+        let reconnect = Outbox::new();
+        inner.deliver_ok(&reconnect, "observer-fiction", "observer-fiction");
+        let frame = reconnect.next_frame().await.unwrap();
+        let ServerMsg::Ok { room, dm, .. } = serde_json::from_slice(&frame[4..]).unwrap() else {
+            panic!("missing reconnect history")
+        };
+        assert!(room.is_empty() && dm.is_empty());
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 #[tokio::test]
 async fn evidence_hub_prompt_and_done_resume_include_previous_round() {
     let data = scratch();
