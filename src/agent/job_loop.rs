@@ -43,9 +43,12 @@ pub(crate) struct Input<'a> {
     pub max: u32,
     /// 他人 agent 的 task_result 回传评审；禁止借机编造补查/缺口再派。
     pub review: bool,
+    /// 评审信封上的源阶段（blocked/error/done…）；来自派给评审的 task_result。
+    pub source_status: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum Verdict {
     /// 没有闭环。阶段停在 done / error。
     Pass,
@@ -166,12 +169,54 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
     }
     match marked(input.text) {
         Err(reason) => recover(input.iter, max, &reason),
-        Ok(Some(decision)) => match decision {
+        Ok(Some(decision)) => {
+            // 跑失败却写 done：不可当验收，走技术恢复（外部环境除外）。
+            if input.failed && matches!(decision, Decision::Done) {
+                let error = if reason.is_empty() {
+                    public_text(input.text)
+                } else {
+                    reason.clone()
+                };
+                if external_blocker(&error) {
+                    return Verdict::Blocked { reason: error };
+                }
+                return recover(input.iter, max, &error);
+            }
+            match decision {
             Decision::Continue { .. } | Decision::Handoff { .. } => {
                 settle_continue(decision, input, max, &reason)
             }
+            Decision::Blocked { reason: ref blocked_reason } => {
+                let public = public_text(input.text);
+                if external_blocker(blocked_reason)
+                    || external_blocker(&reason)
+                    || external_blocker(&public)
+                {
+                    apply(decision, input.iter, max)
+                } else if value
+                    .as_ref()
+                    .is_some_and(|v| field(v, "blocker_kind") == "technical")
+                    || technical_obstacle(blocked_reason)
+                    || technical_obstacle(&reason)
+                    || technical_obstacle(&public)
+                {
+                    let error = if blocked_reason.trim().is_empty() {
+                        if reason.is_empty() {
+                            public
+                        } else {
+                            reason.clone()
+                        }
+                    } else {
+                        blocked_reason.clone()
+                    };
+                    recover(input.iter, max, &error)
+                } else {
+                    apply(decision, input.iter, max)
+                }
+            }
             _ => apply(decision, input.iter, max),
-        },
+            }
+        }
         Ok(None) => {
             let technical = (input.failed && (input.loop_on || has_marker(input.text)))
                 || value
@@ -188,6 +233,9 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                 } else {
                     reason
                 };
+                if external_blocker(&error) || external_blocker(&public_text(input.text)) {
+                    return Verdict::Blocked { reason: error };
+                }
                 return recover(input.iter, max, &error);
             }
             if !input.loop_on {
@@ -212,6 +260,18 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
 /// 评审回流若再 handoff/continue「补查缺口」，也会连发近似回复，同样停掉。
 fn settle_continue(decision: Decision, input: &Input<'_>, max: u32, reason: &str) -> Verdict {
     if input.review {
+        // 源任务已终态（卡住/失败/验收），评审不得再 continue/handoff 拉开新链。
+        if input
+            .source_status
+            .is_some_and(|s| terminal_failure_status(s))
+        {
+            return match &decision {
+                Decision::Blocked { reason } if !reason.trim().is_empty() => Verdict::Blocked {
+                    reason: reason.clone(),
+                },
+                _ => Verdict::Accept,
+            };
+        }
         let step = match &decision {
             Decision::Continue { task, .. } | Decision::Handoff { task, .. } => task.trim(),
             _ => "",
@@ -230,6 +290,24 @@ fn settle_continue(decision: Decision, input: &Input<'_>, max: u32, reason: &str
     } else {
         task.trim().to_string()
     };
+    if external_blocker(reason) || external_blocker(&public) || external_blocker(&step) {
+        let why = [reason, public.as_str(), step.as_str()]
+            .into_iter()
+            .find(|s| external_blocker(s))
+            .unwrap_or(reason);
+        return Verdict::Blocked {
+            reason: if why.trim().is_empty() {
+                "外部环境未就绪，停止自动续派".into()
+            } else {
+                why.trim().to_string()
+            },
+        };
+    }
+    if is_idle_wait(&step) {
+        return Verdict::Blocked {
+            reason: format!("无新证据，只是等待既有任务回执：{step}"),
+        };
+    }
     if is_user_wait(&step) {
         return Verdict::Accept;
     }
@@ -431,6 +509,9 @@ pub(crate) fn needs_user_input(text: &str) -> bool {
 }
 
 pub(crate) fn technical_obstacle(reason: &str) -> bool {
+    if external_blocker(reason) {
+        return false;
+    }
     let lower = reason.to_lowercase();
     [
         "sessionid",
@@ -447,10 +528,6 @@ pub(crate) fn technical_obstacle(reason: &str) -> bool {
         "依赖缺失",
         "环境缺失",
         "预览环境",
-        "预览入口缺失",
-        "缺预览入口",
-        "缺少预览入口",
-        "找不到预览",
         "缺少运行环境",
         "环境未就绪",
         "environment missing",
@@ -466,7 +543,95 @@ pub(crate) fn technical_obstacle(reason: &str) -> bool {
     .any(|cue| lower.contains(cue))
 }
 
+/// 外人/外部环境才能解开的卡点：自动续派换不出，必须停给人或等环境恢复。
+pub(crate) fn external_blocker(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if lower.contains("blocker_kind")
+        && (lower.contains("\"external\"") || lower.contains("\"environment\""))
+    {
+        return true;
+    }
+    const CUES: &[&str] = &[
+        "sandbox not running",
+        "sandbox 未运行",
+        "sandbox未运行",
+        "sandbox 没运行",
+        "sandbox没运行",
+        "唤醒到 running",
+        "唤醒 sandbox",
+        "唤醒sandbox",
+        "工作区的 sandbox",
+        "云端 sandbox",
+        "环境未运行",
+        "需要人工唤醒",
+        "等人唤醒",
+        "外部依赖未就绪",
+        "外部 blocker",
+    ];
+    CUES.iter().any(|cue| lower.contains(&cue.to_lowercase()))
+}
+
+/// 下一步只是干等已派任务/结果回来，没有新动作 → 不得当成有效 continue。
+pub(crate) fn is_idle_wait(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || looks_like_work_step(text) {
+        return false;
+    }
+    const CUES: &[&str] = &[
+        "等待已发出",
+        "等待已派",
+        "等待返回",
+        "等待回收",
+        "等回收",
+        "等待结果返回",
+        "等待任务返回",
+        "等任务返回",
+        "等待回执",
+        "等回执",
+        "waiting for result",
+        "waiting for return",
+        "wait for result",
+        "wait for return",
+    ];
+    let lower = text.to_lowercase();
+    if CUES
+        .iter()
+        .any(|cue| text.contains(cue) || lower.contains(&cue.to_lowercase()))
+    {
+        return true;
+    }
+    let waiting = text.contains("等待") || text.starts_with('等');
+    let returning = text.contains("返回") || text.contains("回收") || text.contains("回执");
+    waiting && returning
+}
+
+/// task_result 评审信封上的源阶段（blocked/error/done…）。
+pub(crate) fn task_result_status(text: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(text.trim()).ok()?;
+    if value.get("event")?.as_str()? != "task_result" {
+        return None;
+    }
+    let status = value.get("status")?.as_str()?.trim();
+    if status.is_empty() {
+        None
+    } else {
+        Some(status.to_string())
+    }
+}
+
+fn terminal_failure_status(status: &str) -> bool {
+    matches!(
+        status,
+        "blocked" | "error" | "accepted" | "cleared" | "cancelled" | "canceled" | "stopped"
+    )
+}
+
 fn recover(iter: u32, max: u32, reason: &str) -> Verdict {
+    if external_blocker(reason) {
+        return Verdict::Blocked {
+            reason: reason.trim().to_string(),
+        };
+    }
     let task = format!(
         "技术障碍，不是产品取舍。真实错误：{reason}。\
         先查证已有工具结果；同一路径最多两次且无新证据必须换路，\
@@ -475,7 +640,7 @@ fn recover(iter: u32, max: u32, reason: &str) -> Verdict {
         副作用未知不得盲目重放；保留真实错误，不得改称业务环境缺失。"
     );
     if iter >= max {
-        Verdict::Error {
+        Verdict::Blocked {
             reason: format!("技术恢复已到迭代上限（{max}）：{reason}；未验收，停止自动执行。"),
         }
     } else {
@@ -713,6 +878,7 @@ mod tests {
             iter,
             max,
             review: false,
+            source_status: None,
         }
     }
 
@@ -724,6 +890,19 @@ mod tests {
             iter: 1,
             max: 4,
             review: true,
+            source_status: None,
+        }
+    }
+
+    fn review_of<'a>(text: &'a str, status: &'a str) -> Input<'a> {
+        Input {
+            failed: false,
+            text,
+            loop_on: true,
+            iter: 1,
+            max: 4,
+            review: true,
+            source_status: Some(status),
         }
     }
 
@@ -829,6 +1008,8 @@ mod tests {
         assert!(!is_task("RUMI_LOOP invalid"));
     }
 
+
+
     #[test]
     fn marker_continue_handoff_and_cap() {
         let go = r#"先改了一半。
@@ -856,7 +1037,7 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
         let again = r#"RUMI_LOOP {"decision":"continue","task":"再试一次"}"#;
         assert_eq!(
             review(&input(again, true, 4, 4, false)),
-            Verdict::Error {
+            Verdict::Blocked {
                 reason: "已到迭代上限（4），不再自动继续。还想做：再试一次".into()
             }
         );
@@ -868,7 +1049,7 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
                 2,
                 true
             )),
-            Verdict::Error { reason } if reason.contains("已到迭代上限")
+            Verdict::Blocked { reason } if reason.contains("已到迭代上限")
         ));
     }
 
@@ -959,6 +1140,56 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
             Verdict::Continue {
                 task: "补测试".into(),
                 checkpoint: Checkpoint::default(),
+            }
+        );
+    }
+
+    #[test]
+    fn review_of_blocked_source_cannot_continue_or_handoff() {
+        let cont = "未完成\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"等待已发出的单轮复测任务返回并回收三项结果\",\"reason\":\"超时/排队\"}";
+        assert_eq!(review(&review_of(cont, "blocked")), Verdict::Accept);
+        assert_eq!(
+            review(&review_of(
+                "失败\nRUMI_LOOP {\"decision\":\"handoff\",\"to\":\"coder\",\"task\":\"verify\"}",
+                "error"
+            )),
+            Verdict::Accept
+        );
+        assert!(matches!(
+            review(&review_of(
+                "RUMI_LOOP {\"decision\":\"continue\",\"task\":\"check evidence\"}",
+                "done"
+            )),
+            Verdict::Continue { .. }
+        ));
+    }
+
+    #[test]
+    fn idle_wait_and_external_blocker_stop_continue() {
+        let wait = "未完成\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"等待已发出的单轮复测任务返回并回收三项结果\",\"reason\":\"排队中\"}";
+        assert!(matches!(
+            review(&input(wait, true, 1, 4, false)),
+            Verdict::Blocked { .. }
+        ));
+
+        let sandbox = "卡在环境\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"再试一次 send\",\"reason\":\"AIDE sandbox not running\"}";
+        assert!(matches!(
+            review(&input(sandbox, true, 1, 4, false)),
+            Verdict::Blocked { reason } if reason.to_lowercase().contains("sandbox")
+        ));
+
+        let blocked = r#"RUMI_LOOP {"decision":"blocked","blocker_kind":"external","reason":"sandbox not running，请唤醒后再试"}"#;
+        assert_eq!(
+            review(&input(blocked, true, 1, 4, false)),
+            Verdict::Blocked {
+                reason: "sandbox not running，请唤醒后再试".into()
+            }
+        );
+
+        assert_eq!(
+            review(&input("失败：sandbox not running", true, 1, 4, true)),
+            Verdict::Blocked {
+                reason: "失败：sandbox not running".into()
             }
         );
     }

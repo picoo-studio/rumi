@@ -1244,14 +1244,23 @@ impl Inner {
         let verdict = relation_error
             .map(|reason| crate::agent::job_loop::Verdict::Blocked { reason })
             .unwrap_or_else(|| {
-                crate::agent::job_loop::review(&crate::agent::job_loop::Input {
-                    failed: phase == Phase::Error,
-                    text: &full,
-                    loop_on: job.loop_on,
-                    iter: job.iter,
-                    max: job.loop_max,
-                    review: !job.review_of.is_empty(),
-                })
+                {
+                    let source_status = if job.review_of.is_empty() {
+                        None
+                    } else {
+                        crate::agent::job_loop::task_result_status(&job.text)
+                    };
+                    let source_status = source_status.as_deref();
+                    crate::agent::job_loop::review(&crate::agent::job_loop::Input {
+                        failed: phase == Phase::Error,
+                        text: &full,
+                        loop_on: job.loop_on,
+                        iter: job.iter,
+                        max: job.loop_max,
+                        review: !job.review_of.is_empty(),
+                        source_status,
+                    })
+                }
             });
         let runner = job.runner.clone();
         job.task |= crate::agent::job_loop::is_task(&full)
@@ -1349,7 +1358,10 @@ impl Inner {
                 let shown = room_line(&full, &reason);
                 self.emit_terminal(&job, phase, shown);
                 self.mark_blocked(&job, &reason);
-                self.queue_review(&job, Phase::Blocked, &full);
+                // 评审自身卡住不再二次 queue_review，避免 review→blocked→review 闭环。
+                if job.review_of.is_empty() {
+                    self.queue_review(&job, Phase::Blocked, &full);
+                }
                 self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Error { reason } => {
@@ -1408,6 +1420,14 @@ impl Inner {
         } else {
             job.id.clone()
         };
+        // 同一源任务已有未完成续派时不再叠加（防双 continue），不挡兄弟链/评审真续派。
+        if self.jobs.values().any(|active| {
+            active.parent == source.id && matches!(active.life, Life::Queued | Life::Inflight)
+        }) {
+            self.mark_blocked(source, "同链已有未完成续派，不再叠加");
+            self.ack_review(source);
+            return;
+        }
         let owner = crate::jobs::task::owner(&self.data, &parent);
         let mut goal = job.goal.clone();
         if let Some(id) = &owner {

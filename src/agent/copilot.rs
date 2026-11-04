@@ -4378,6 +4378,7 @@ else if (msg.method === "session.create") {
                     iter: 1,
                     max: 4,
                     review: false,
+                    source_status: None,
                 }),
                 crate::agent::job_loop::Verdict::Continue { .. }
             ));
