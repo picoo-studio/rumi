@@ -203,6 +203,68 @@ impl State {
         self.selected.as_deref()
     }
 
+    pub(super) fn records(&self) -> &[Task] {
+        &self.records
+    }
+
+    /// 词条点击：写入或复用同一提交草稿。
+    pub(super) fn begin_term_answer(
+        &mut self,
+        task_id: &str,
+        question_id: &str,
+        version: &str,
+        option_id: &str,
+    ) -> Result<crate::protocol::TaskAnswer, String> {
+        let key = (task_id.to_string(), question_id.to_string());
+        let draft = self.answers.entry(key).or_default();
+        if draft.accepted {
+            return Err("该问题已处理".into());
+        }
+        if draft
+            .sent_ms
+            .is_some_and(|sent| crate::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS)
+        {
+            if let Some(answer) = draft.submission.clone() {
+                return Ok(answer);
+            }
+        }
+        if let Some(answer) = draft.submission.clone() {
+            if answer.version == version && answer.choice.as_deref() == Some(option_id) {
+                return Ok(answer);
+            }
+            if draft.sent_ms.is_some() {
+                return Err("回答结果未知，请稍后再试".into());
+            }
+        }
+        draft.choice = Some(option_id.to_string());
+        draft.error.clear();
+        let answer = crate::protocol::TaskAnswer {
+            task_id: task_id.to_string(),
+            question_id: question_id.to_string(),
+            version: version.to_string(),
+            submission_id: crate::protocol::nid(),
+            choice: Some(option_id.to_string()),
+            text: String::new(),
+        };
+        draft.submission = Some(answer.clone());
+        Ok(answer)
+    }
+
+    pub(super) fn mark_term_answer_sent(&mut self, task_id: &str, question_id: &str) {
+        if let Some(draft) = self.answers.get_mut(&(task_id.to_string(), question_id.to_string())) {
+            draft.sent_ms = Some(crate::protocol::now_ms());
+            draft.error.clear();
+        }
+    }
+
+    pub(super) fn clear_term_answer_submission(&mut self, task_id: &str, question_id: &str) {
+        if let Some(draft) = self.answers.get_mut(&(task_id.to_string(), question_id.to_string())) {
+            draft.sent_ms = None;
+            draft.submission = None;
+            draft.error = "回答没发出去，请重试".into();
+        }
+    }
+
     pub(super) fn answer_receipt(
         &mut self,
         task_id: String,
