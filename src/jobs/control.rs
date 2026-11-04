@@ -14,6 +14,14 @@ use crate::protocol::TaskAction;
 
 /// 合并旧链状态与记录状态：记录里的 paused / cancelled 优先。
 pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String {
+    if let Some(rec) = rec.filter(|rec| rec.confirmation.is_some()) {
+        return if rec.status == TaskStatus::Running {
+            "inflight"
+        } else {
+            rec.status.as_str()
+        }
+        .into();
+    }
     match rec.map(|r| r.status) {
         Some(TaskStatus::Paused)
             if matches!(status, "error" | "queued" | "inflight" | "paused") =>
@@ -25,6 +33,70 @@ pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String
         _ if status == "error" && result == crate::protocol::STOPPED => "cancelled".into(),
         _ => status.to_string(),
     }
+}
+
+/// 回答与续接待办一起原子保存；重试只有完全相同的提交可复用回执。
+pub fn answer(
+    data: &Path,
+    who: &str,
+    answer: &crate::protocol::TaskAnswer,
+    continuation: task::PendingContinuation,
+) -> Result<bool, String> {
+    let mut rec = task::load(data, &answer.task_id).ok_or("任务不存在")?;
+    if rec.source.from != who {
+        return Err("只能由原任务提出人回答".into());
+    }
+    if rec.deleted || rec.status == TaskStatus::Cancelled {
+        return Err("任务已删除或停止".into());
+    }
+    let confirmation = rec.confirmation.as_mut().ok_or("任务没有待确认问题")?;
+    if confirmation.question.id != answer.question_id {
+        return Err("确认问题已过期，请刷新任务".into());
+    }
+    if let Some(previous) = &confirmation.answer {
+        return if previous == answer {
+            Ok(false)
+        } else {
+            Err("本次问题已经提交，不能重复回答".into())
+        };
+    }
+    if rec.status != TaskStatus::Blocked || !rec.pending.is_empty() {
+        return Err("任务不处于等待确认状态".into());
+    }
+    if answer.submission_id.trim().is_empty() || answer.submission_id.len() > 128 {
+        return Err("提交ID不能为空或过长".into());
+    }
+    if answer.text.len() > 16_000
+        || (!answer.text.trim().is_empty() && !confirmation.question.allow_input)
+        || answer.choice.as_ref().is_some_and(|id| {
+            !confirmation
+                .question
+                .options
+                .iter()
+                .any(|option| &option.id == id)
+        })
+        || (answer.choice.is_none() && answer.text.trim().is_empty())
+    {
+        return Err("回答须选择有效选项或填写允许的文本（最多16000字节）".into());
+    }
+    confirmation.answer = Some(answer.clone());
+    rec.pending.push(continuation);
+    rec.status = TaskStatus::Queued;
+    rec.updated_ms = crate::protocol::now_ms();
+    task::save(data, &rec).map_err(|error| {
+        let message = format!("确认回答保存失败：{error}");
+        crate::log_err(data, &message);
+        message
+    })?;
+    task::append_log(
+        data,
+        &rec.id,
+        "confirmation:answer",
+        None,
+        "",
+        &answer.submission_id,
+    );
+    Ok(true)
 }
 
 /// 某状态下能不能做这个动作。`alive` = hub 内存里还有这条任务的 job。
@@ -229,6 +301,106 @@ pub fn record(
 mod tests {
     use super::*;
     use crate::protocol::TaskStep;
+
+    fn confirmation_fixture(data: &Path) -> crate::protocol::TaskAnswer {
+        let mut rec = five(3);
+        rec.status = TaskStatus::Blocked;
+        rec.source.from = "alice".into();
+        rec.original_request = rec.goal.clone();
+        rec.acceptance = vec!["原验收不变".into()];
+        rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            question: crate::protocol::TaskQuestion {
+                id: "q1".into(),
+                prompt: "选范围".into(),
+                allow_input: true,
+                options: vec![crate::protocol::TaskOption {
+                    id: "1".into(),
+                    label: "桌面".into(),
+                }],
+            },
+            answer: None,
+        });
+        task::save(data, &rec).unwrap();
+        crate::protocol::TaskAnswer {
+            task_id: "t1".into(),
+            question_id: "q1".into(),
+            submission_id: "s1".into(),
+            choice: Some("1".into()),
+            text: "保留原范围".into(),
+        }
+    }
+
+    #[test]
+    fn confirmation_binds_owner_version_and_payload_and_preserves_original_task() {
+        let data = std::env::temp_dir().join(format!("rumi-confirm-{}", crate::protocol::nid()));
+        let reply = confirmation_fixture(&data);
+        let before = task::load(&data, "t1").unwrap();
+        let pending = task::PendingContinuation {
+            submission_id: "s1".into(),
+            ..Default::default()
+        };
+        assert!(answer(&data, "bob", &reply, pending.clone()).is_err());
+        let mut invalid = reply.clone();
+        invalid.question_id = "old".into();
+        assert!(answer(&data, "alice", &invalid, pending.clone()).is_err());
+        invalid = reply.clone();
+        invalid.choice = Some("invalid".into());
+        assert!(answer(&data, "alice", &invalid, pending.clone()).is_err());
+        invalid = reply.clone();
+        invalid.choice = None;
+        invalid.text.clear();
+        assert!(answer(&data, "alice", &invalid, pending.clone()).is_err());
+        assert_eq!(task::load(&data, "t1").unwrap(), before);
+        let mut unavailable = before.clone();
+        for status in [TaskStatus::Running, TaskStatus::Paused, TaskStatus::Done] {
+            unavailable.status = status;
+            task::save(&data, &unavailable).unwrap();
+            assert!(answer(&data, "alice", &reply, pending.clone()).is_err());
+        }
+        unavailable = before.clone();
+        unavailable.deleted = true;
+        task::save(&data, &unavailable).unwrap();
+        assert!(answer(&data, "alice", &reply, pending.clone()).is_err());
+        unavailable = before.clone();
+        unavailable
+            .confirmation
+            .as_mut()
+            .unwrap()
+            .question
+            .allow_input = false;
+        task::save(&data, &unavailable).unwrap();
+        assert!(answer(&data, "alice", &reply, pending.clone()).is_err());
+        task::save(&data, &before).unwrap();
+        assert_eq!(answer(&data, "alice", &reply, pending.clone()), Ok(true));
+        assert_eq!(answer(&data, "alice", &reply, pending.clone()), Ok(false));
+        let after = task::load(&data, "t1").unwrap();
+        assert_eq!(after.pending.len(), 1);
+        assert_eq!(after.steps, before.steps);
+        assert_eq!(after.goal, before.goal);
+        assert_eq!(after.original_request, before.original_request);
+        assert_eq!(after.acceptance, before.acceptance);
+        invalid = reply.clone();
+        invalid.text.push_str("不同回答");
+        assert!(answer(&data, "alice", &invalid, pending.clone()).is_err());
+        record(&data, "t1", TaskAction::Stop, "alice", "j1").unwrap();
+        assert!(answer(&data, "alice", &reply, pending).is_err());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn confirmation_save_failure_does_not_accept_or_enqueue_and_retry_works() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-confirm-save-{}", crate::protocol::nid()));
+        let reply = confirmation_fixture(&data);
+        let before = task::load(&data, "t1").unwrap();
+        let tmp = data.join("log/task/t1.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(answer(&data, "alice", &reply, Default::default()).is_err());
+        assert_eq!(task::load(&data, "t1").unwrap(), before);
+        std::fs::remove_dir(tmp).unwrap();
+        assert_eq!(answer(&data, "alice", &reply, Default::default()), Ok(true));
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     fn five(cursor: u32) -> TaskRecord {
         let steps = (1..=5)

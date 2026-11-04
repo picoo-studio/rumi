@@ -42,17 +42,18 @@ impl Inner {
         if !snapshots.iter().any(|record| !record.pending.is_empty()) {
             return;
         }
-        let cleared: HashSet<_> = crate::jobs::query(
+        let rows = crate::jobs::query(
             &self.data,
             &crate::jobs::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
-        )
-        .into_iter()
-        .filter(|row| row.phase == "cleared")
-        .map(|row| row.id)
-        .collect();
+        );
+        let cleared: HashSet<_> = rows
+            .iter()
+            .filter(|row| row.phase == "cleared")
+            .map(|row| row.id.clone())
+            .collect();
         for snapshot in snapshots {
             let Some(mut record) = crate::jobs::task::load(&self.data, &snapshot.id) else {
                 self.review_error(&snapshot.source.from, "续派任务记录无法读取");
@@ -61,6 +62,28 @@ impl Inner {
             let Some(pending) = record.pending.first().cloned() else {
                 continue;
             };
+            // 确认回执与待办已落盘，但消费待办失败时，终态/重启后也不能再派一次。
+            if record
+                .confirmation
+                .as_ref()
+                .and_then(|confirmation| confirmation.answer.as_ref())
+                .is_some_and(|answer| answer.submission_id == pending.submission_id)
+                && rows.iter().any(|row| {
+                    row.submission_id == pending.submission_id
+                        && row.parent == pending.parent
+                        && row.runner == pending.runner
+                        && row.task == pending.text
+                })
+            {
+                record.pending.remove(0);
+                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                    self.review_error(
+                        &record.source.from,
+                        &format!("确认续派待办消费失败：{error}"),
+                    );
+                }
+                continue;
+            }
             if record.jobs.iter().any(|id| cleared.contains(id)) {
                 record.pending.clear();
                 if let Err(error) = crate::jobs::task::save(&self.data, &record) {
@@ -311,6 +334,65 @@ mod tests {
                 1
             );
             assert!(inner.jobs.contains_key(&next.id));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmation_consumption_recovery_does_not_replay_a_completed_job() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let root = submit(&mut inner, "worker-fiction", 0, &[]);
+            inner.finish_inflight("worker-fiction", &root, Phase::Done,
+                r#"请决定范围
+RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":"只改桌面？","allow_input":true}}"#.into(),
+            );
+            inner
+                .answer_task(
+                    "owner",
+                    &crate::protocol::TaskAnswer {
+                        task_id: root.clone(),
+                        question_id: root.clone(),
+                        submission_id: "confirmed".into(),
+                        choice: None,
+                        text: "只改桌面".into(),
+                    },
+                )
+                .unwrap();
+            let next = inner
+                .jobs
+                .values()
+                .find(|job| job.parent == root)
+                .unwrap()
+                .clone();
+            let pending = crate::jobs::task::PendingContinuation {
+                parent: root.clone(),
+                runner: next.runner.clone(),
+                text: next.text.clone(),
+                iter: next.iter,
+                submission_id: next.submission_id.clone(),
+                ..Default::default()
+            };
+            inner.finish_inflight(
+                "worker-fiction",
+                &next.id,
+                Phase::Done,
+                r#"RUMI_LOOP {"decision":"done"}"#.into(),
+            );
+            assert!(!inner.jobs.contains_key(&next.id));
+            let mut record = crate::jobs::task::load(&data, &root).unwrap();
+            record.pending.push(pending);
+            crate::jobs::task::save(&data, &record).unwrap();
+            inner.schedule();
+            assert!(crate::jobs::task::load(&data, &root)
+                .unwrap()
+                .pending
+                .is_empty());
+            assert!(!inner.jobs.values().any(|job| job.parent == root));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();

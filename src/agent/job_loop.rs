@@ -137,6 +137,40 @@ pub(crate) fn task_id(text: &str) -> Result<String, String> {
         .unwrap_or_default())
 }
 
+pub(crate) fn question(text: &str) -> Result<Option<crate::protocol::TaskQuestion>, String> {
+    let Some(value) = marked_value(text)? else {
+        return Ok(None);
+    };
+    let Some(value) = value.get("question").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let question: crate::protocol::TaskQuestion = serde_json::from_value(value.clone())
+        .map_err(|error| format!("确认问题格式错误：{error}"))?;
+    question.validate().map_err(str::to_string)?;
+    Ok(Some(question))
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_only_reads_structured_marker_not_body_numbers() {
+        assert!(
+            question("1. 推荐\n2. 其他\nRUMI_LOOP {\"decision\":\"blocked\"}")
+                .unwrap()
+                .is_none()
+        );
+        let parsed = question(r#"RUMI_LOOP {"decision":"blocked","question":{"prompt":"选范围","options":[{"id":"1","label":"仅桌面"}],"allow_input":true}}"#).unwrap().unwrap();
+        assert_eq!(parsed.options[0].id, "1");
+        assert!(parsed.id.is_empty());
+        assert!(question(
+            r#"RUMI_LOOP {"decision":"blocked","question":{"prompt":"","allow_input":true}}"#
+        )
+        .is_err());
+    }
+}
+
 pub(crate) fn resume_task(job: &crate::jobs::JobRecord, update: &str) -> String {
     format!(
         "未完成 task（{}）：\n{}\n\n上次结果或卡点：\n{}\n\n来自 {} 的新消息：\n{}\n\n\

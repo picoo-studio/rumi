@@ -71,6 +71,19 @@ impl Inner {
             msg => (msg, Vec::new()),
         };
         match msg {
+            ClientMsg::TaskAnswer { answer } => {
+                let reply = self.answer_task(&who, &answer);
+                self.send_to(
+                    name,
+                    &ServerMsg::TaskAnswerReceipt {
+                        task_id: answer.task_id,
+                        question_id: answer.question_id,
+                        submission_id: answer.submission_id,
+                        accepted: reply.is_ok(),
+                        error: reply.err(),
+                    },
+                );
+            }
             ClientMsg::Tasks => {
                 self.task_subscribers.insert(name.to_string());
                 self.send_tasks(name);

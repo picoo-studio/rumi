@@ -50,6 +50,9 @@ pub(super) enum Detail {
     Body(String),
     Meta(String),
     Step(StepStatus, String),
+    Choice(usize, String),
+    AnswerInput,
+    AnswerSubmit,
     Blank,
 }
 
@@ -154,6 +157,18 @@ pub(super) fn detail(
         out.push(Detail::Head("进展".into()));
         out.push(Detail::Body(live.to_string()));
     }
+    if let Some(confirmation) = &task.confirmation {
+        out.push(Detail::Blank);
+        out.push(Detail::Head("进展 · 人工确认（i 编辑，Esc 返回）".into()));
+        out.push(Detail::Body(confirmation.question.prompt.clone()));
+        for (index, option) in confirmation.question.options.iter().enumerate() {
+            out.push(Detail::Choice(index, option.label.clone()));
+        }
+        if confirmation.question.allow_input {
+            out.push(Detail::AnswerInput);
+        }
+        out.push(Detail::AnswerSubmit);
+    }
     out.push(Detail::Blank);
     out.push(Detail::Head("验收".into()));
     if task.acceptance.is_empty() {
@@ -249,6 +264,7 @@ mod tests {
             no_go: Vec::new(),
             acceptance: Vec::new(),
             cron: String::new(),
+            confirmation: None,
         }
     }
 

@@ -149,6 +149,7 @@ pub struct TaskRecord {
     pub original_request: String,
     pub requirement_updates: Vec<RequirementUpdate>,
     pub pending: Vec<PendingContinuation>,
+    pub confirmation: Option<crate::protocol::TaskConfirmation>,
     pub source: TaskSource,
     pub status: TaskStatus,
     pub kind: TaskKind,
@@ -323,6 +324,7 @@ pub struct JobEvent<'a> {
     pub text: &'a str,
     pub result: &'a str,
     pub kind: &'a str,
+    pub review: bool,
     pub scope: &'a str,
     pub submission_id: &'a str,
     pub ts: u64,
@@ -407,7 +409,11 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         rec.jobs.push(ev.id.to_string());
         link(data, ev.id, &id);
     }
-    if let Some(status) = TaskStatus::from_phase(ev.phase, ev.result) {
+    // 确认属于执行任务；回传评审不能覆盖它的等待或已收取状态。
+    let confirmation_review = (ev.review || ev.kind == "review") && rec.confirmation.is_some();
+    if let Some(status) =
+        TaskStatus::from_phase(ev.phase, ev.result).filter(|_| !confirmation_review)
+    {
         rec.status = match status {
             TaskStatus::Cancelled if rec.pause_req => TaskStatus::Paused,
             other => other,
@@ -415,12 +421,20 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         if !matches!(status, TaskStatus::Queued) {
             rec.pause_req = false;
         }
+        if rec.confirmation.as_ref().is_some_and(|confirmation| {
+            (status == TaskStatus::Blocked && confirmation.question.id != ev.id)
+                || (status != TaskStatus::Blocked && confirmation.answer.is_none())
+        }) {
+            rec.confirmation = None;
+        }
     }
-    rec.runner = ev.runner.to_string();
+    if !confirmation_review {
+        rec.runner = ev.runner.to_string();
+    }
     if ev.phase == "cleared" {
         rec.pending.clear();
     }
-    if !ev.result.is_empty() {
+    if !ev.result.is_empty() && !confirmation_review {
         rec.result = ev.result.to_string();
     }
     rec.updated_ms = ev.ts;
@@ -692,6 +706,11 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             task.scope_note = rec.scope_note.clone();
             task.no_go = rec.no_go.clone();
             task.acceptance = rec.acceptance.clone();
+            task.confirmation = rec.confirmation.clone();
+            if rec.confirmation.is_some() {
+                task.runner = rec.runner.clone();
+                task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
+            }
             task.priority = rec.priority;
             task.resources = rec.resources.clone();
             task.status = super::control::effective(&task.status, &task.result, Some(rec));
@@ -739,6 +758,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             no_go: Vec::new(),
             acceptance: Vec::new(),
             cron: String::new(),
+            confirmation: None,
         });
     }
     tasks.sort_by(|a, b| {
@@ -830,6 +850,50 @@ mod tests {
         assert_eq!(old.status, TaskStatus::Planned);
         assert!(old.steps.is_empty());
         assert_eq!(list(&data).len(), 2);
+    }
+
+    #[test]
+    fn confirmation_review_cannot_replace_the_original_question_or_received_answer() {
+        let data = tmp("confirmation-review");
+        let mut rec = on_job(&data, &ev("root", "", "blocked", "task")).unwrap();
+        rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            question: crate::protocol::TaskQuestion {
+                id: "root".into(),
+                prompt: "仅桌面？".into(),
+                allow_input: true,
+                ..Default::default()
+            },
+            answer: None,
+        });
+        rec.result = "原问题".into();
+        save(&data, &rec).unwrap();
+        for phase in ["queued", "inflight", "blocked", "accepted"] {
+            let mut review = ev("review", "root", phase, "review");
+            review.kind = "managed_task";
+            review.review = true;
+            review.runner = "reviewer";
+            review.result = "评审摘要不是原问题";
+            let after = on_job(&data, &review).unwrap();
+            assert_eq!(after.status, TaskStatus::Blocked);
+            assert_eq!(after.confirmation, rec.confirmation);
+            assert_eq!(after.runner, rec.runner);
+            assert_eq!(after.result, "原问题");
+        }
+        let answer = crate::protocol::TaskAnswer {
+            task_id: "root".into(),
+            question_id: "root".into(),
+            submission_id: "s".into(),
+            choice: None,
+            text: "仅桌面".into(),
+        };
+        super::super::control::answer(&data, "永杰", &answer, Default::default()).unwrap();
+        let queued = load(&data, "root").unwrap();
+        let after = on_job(&data, &ev("review", "root", "accepted", "review")).unwrap();
+        assert_eq!(after.status, TaskStatus::Queued);
+        assert_eq!(after.confirmation, queued.confirmation);
+        let after = on_job(&data, &ev("next", "root", "blocked", "task")).unwrap();
+        assert!(after.confirmation.is_none(), "新一轮卡点必须先失效旧问题");
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
