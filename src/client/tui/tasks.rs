@@ -7,10 +7,10 @@ use ratatui::Frame;
 use std::collections::BTreeSet;
 use tokio::sync::mpsc;
 
-use crate::protocol::{ClientMsg, Scope, StepStatus, Task, TaskAction, Todo, RUMI};
+use crate::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, Todo, RUMI};
 
 use super::workflow_ui;
-use super::{paint, UiState, View};
+use super::{paint, Kind, UiState, View};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -307,6 +307,19 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
     Some(areas[2])
 }
 
+fn task_live_status(ui: &UiState, job_id: &str) -> Option<String> {
+    ui.bubbles
+        .iter()
+        .rev()
+        .find(|bubble| {
+            bubble.kind == Kind::Copilot
+                && bubble.job_id.as_deref() == Some(job_id)
+                && matches!(bubble.phase, Phase::Thinking | Phase::Streaming | Phase::Note)
+                && !bubble.status.trim().is_empty()
+        })
+        .map(|bubble| bubble.status.clone())
+}
+
 fn row_hit(ui: &mut UiState, area: Rect, row: u16, action: Action) {
     if row < area.height {
         ui.tasks.hits.push((
@@ -509,10 +522,15 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .constraints([
             Constraint::Length(1),
             Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Min(0),
         ])
         .split(inner);
     draw_agents(frame, ui, shell[0]);
+    frame.render_widget(
+        Paragraph::new(super::activity::pool_line(ui, shell[2].width)),
+        shell[2],
+    );
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -520,7 +538,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             Constraint::Length(2),
             Constraint::Min(0),
         ])
-        .split(shell[2]);
+        .split(shell[3]);
     let list_area = Rect {
         x: columns[0].x.saturating_add(2),
         y: columns[0].y + columns[0].height.min(1),
@@ -599,11 +617,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         return;
     };
     let updated = crate::jobs::format_ts(task.updated_ms);
-    let live = ui
-        .bubbles
-        .iter()
-        .find(|bubble| bubble.job_id.as_deref() == Some(&task.job_id))
-        .map(|bubble| bubble.status.clone());
+    let live = task_live_status(ui, &task.job_id);
     let plan = ui
         .tasks
         .plans
@@ -624,6 +638,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             super::task_view::Detail::Meta(format!("来自定时：{name}（Enter 打开定时页）")),
         );
     }
+
     let parts = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1347,8 +1362,9 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         assert!(ui.tasks.list.y > ui.tasks.agent_bar.y);
-        assert!(text(&terminal).contains("[ ] goal-first"));
-        assert!(text(&terminal).lines().nth(1).unwrap().trim().is_empty());
+        let rendered = text(&terminal);
+        assert!(rendered.contains("[ ] goal-first"));
+        assert!(!rendered.contains("任务名｜状态｜阻塞｜下一步"));
         assert_eq!(ui.transcript_size, (0, 0));
         assert_eq!(ui.tasks.page_area.width, 120);
         assert_eq!(ui.tasks.page_area.bottom(), 25);
@@ -1433,9 +1449,40 @@ mod tests {
                 let event = Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
                 let _ = super::super::handle_key(&mut ui, event, &mut hist, None, &mut None);
             }
+
             assert!(ui.tasks.page == Page::Current);
             assert_eq!(ui.input, expected);
         }
+    }
+
+    #[test]
+    fn task_page_keeps_pool_snapshot_banner_with_blank_padding() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync(vec![task("j", "inflight")]);
+        set_page(&mut ui, Page::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = text(&terminal);
+        let rows: Vec<&str> = rendered.lines().collect();
+        let circles = rows
+            .iter()
+            .position(|row| row.contains("○/○/○"))
+            .expect("task page should keep pool snapshot circles");
+        assert!(
+            circles
+                .checked_sub(1)
+                .and_then(|index| rows.get(index))
+                .is_some_and(|row| row.trim().is_empty()),
+            "{rendered}"
+        );
+        assert!(
+            rows.get(circles + 1)
+                .is_some_and(|row| row.trim().is_empty()),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("任务名｜状态｜阻塞｜下一步"), "{rendered}");
     }
 
     #[test]
@@ -1811,7 +1858,7 @@ mod tests {
                 .draw(|frame| super::super::frame::draw(frame, &mut ui))
                 .unwrap();
             let list = ui.tasks.list;
-            assert_eq!(list.y, ui.tasks.agent_bar.y + 3);
+            assert_eq!(list.y, ui.tasks.agent_bar.y + 4);
             assert_eq!(list.bottom() + 1, ui.tasks.page_area.bottom());
             for y in [list.y - 1, list.bottom()] {
                 for x in list.x..list.right() {
