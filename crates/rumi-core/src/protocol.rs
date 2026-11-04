@@ -134,6 +134,9 @@ pub struct Device {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
     Tasks,
+    TaskAnswer {
+        answer: TaskAnswer,
+    },
     Task {
         text: String,
         runner: String,
@@ -346,6 +349,13 @@ pub struct Backend {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    TaskAnswerReceipt {
+        task_id: String,
+        question_id: String,
+        submission_id: String,
+        accepted: bool,
+        error: Option<String>,
+    },
     Plan {
         job_id: String,
         scope: Scope,
@@ -568,6 +578,59 @@ pub struct TaskStep {
     pub job_id: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskQuestion {
+    pub id: String,
+    pub prompt: String,
+    pub options: Vec<TaskOption>,
+    pub allow_input: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOption {
+    pub id: String,
+    pub label: String,
+}
+
+impl TaskQuestion {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.prompt.trim().is_empty() || self.prompt.len() > 16_000 {
+            return Err("确认问题不能为空或超过16000字节");
+        }
+        if self.options.len() > 16 || (self.options.is_empty() && !self.allow_input) {
+            return Err("确认问题须提供选项或自由输入，选项最多16项");
+        }
+        let mut ids = std::collections::HashSet::new();
+        for option in &self.options {
+            if option.id.trim().is_empty()
+                || option.id.len() > 128
+                || option.label.trim().is_empty()
+                || option.label.len() > 4_000
+                || !ids.insert(&option.id)
+            {
+                return Err("确认选项ID须非空且唯一，标签不能为空或过长");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskAnswer {
+    pub task_id: String,
+    pub question_id: String,
+    pub submission_id: String,
+    pub choice: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskConfirmation {
+    pub question: TaskQuestion,
+    pub answer: Option<TaskAnswer>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
@@ -611,6 +674,8 @@ pub struct Task {
     /// 定时任务 id（source=cron 时）；其它来源为空。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cron: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<TaskConfirmation>,
 }
 
 pub const BACKGROUND_SLOTS: usize = 3;
@@ -738,6 +803,67 @@ pub fn nid() -> String {
 #[cfg(test)]
 mod task_scheduling_tests {
     use super::*;
+
+    #[test]
+    fn confirmation_protocol_is_optional_and_answers_round_trip() {
+        let old: Task = serde_json::from_value(serde_json::json!({
+            "id":"root", "job_id":"leaf", "scope":"room", "peer":null,
+            "from":"alice", "runner":"worker", "title":"goal",
+            "status":"blocked", "result":"question", "updated_ms":1
+        }))
+        .unwrap();
+        assert!(old.confirmation.is_none());
+        let answer = TaskAnswer {
+            task_id: "root".into(),
+            question_id: "leaf".into(),
+            submission_id: "request".into(),
+            choice: Some("1".into()),
+            text: "补充".into(),
+        };
+        let decoded: ClientMsg = serde_json::from_str(
+            &serde_json::to_string(&ClientMsg::TaskAnswer {
+                answer: answer.clone(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(decoded, ClientMsg::TaskAnswer { answer: actual } if actual == answer));
+        let receipt: ServerMsg = serde_json::from_str(
+            r#"{"t":"task_answer_receipt","task_id":"root","question_id":"leaf","submission_id":"request","accepted":false,"error":"过期"}"#,
+        ).unwrap();
+        assert!(matches!(
+            receipt,
+            ServerMsg::TaskAnswerReceipt {
+                accepted: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn confirmation_question_rejects_duplicate_options_and_missing_input() {
+        let mut question = TaskQuestion {
+            prompt: "选哪种范围？".into(),
+            allow_input: true,
+            ..Default::default()
+        };
+        assert!(question.validate().is_ok());
+        question.allow_input = false;
+        assert!(question.validate().is_err());
+        question.options = vec![
+            TaskOption {
+                id: "1".into(),
+                label: "最小范围".into(),
+            },
+            TaskOption {
+                id: "1".into(),
+                label: "完整范围".into(),
+            },
+        ];
+        assert!(question.validate().is_err());
+        question.options[1].id = "2".into();
+        assert!(question.validate().is_ok());
+    }
 
     #[test]
     fn task_pool_extension_accepts_legacy_snapshots_and_round_trips() {

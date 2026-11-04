@@ -56,6 +56,16 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
 
 pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
     match msg {
+        ServerMsg::TaskAnswerReceipt {
+            task_id,
+            question_id,
+            submission_id,
+            accepted,
+            error,
+        } => {
+            ui.tasks
+                .answer_receipt(task_id, question_id, submission_id, accepted, error);
+        }
         ServerMsg::Tasks {
             tasks: records,
             pool,

@@ -47,6 +47,11 @@ pub(super) fn paste_text(ui: &mut UiState, text: &str) {
 
 pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
     if ui.tasks.page == tasks::Page::Tasks {
+        match content {
+            Ok(clipboard::Content::Text(text)) => tasks::answer_paste(ui, &text),
+            Ok(clipboard::Content::Image(_)) => ui.toast = "确认回答只接受文本".into(),
+            Err(error) => ui.toast = error,
+        }
         return;
     }
     match content {
@@ -202,7 +207,11 @@ pub(super) fn handle_key(
             false
         }
         Event::Resize(_, _) => false,
-        Event::Paste(text) if ui.tasks.page != tasks::Page::Tasks => {
+        Event::Paste(text) if ui.tasks.page == tasks::Page::Tasks => {
+            tasks::answer_paste(ui, &text);
+            false
+        }
+        Event::Paste(text) => {
             paste_text(ui, &text);
             hist.pos = None;
             false
@@ -277,6 +286,9 @@ pub(super) fn room_key(
         }
     }
     if ui.tasks.page == tasks::Page::Tasks {
+        if tasks::answer_key_event(ui, key, net_tx) {
+            return false;
+        }
         match key.code {
             KeyCode::BackTab => {
                 tasks::toggle_back(ui);

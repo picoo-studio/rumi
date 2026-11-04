@@ -5857,6 +5857,336 @@ async fn prog_flood_does_not_drop_peer() {
 }
 
 #[tokio::test]
+async fn confirmation_answer_resumes_original_task_once_and_rejects_stale_answers() {
+    use crate::protocol::TaskAnswer;
+    let data = scratch();
+    write_duty(&data, RUMI, crate::agent::prompt::DEFAULT_AGENT);
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut reviewer = Conn::edit(hub.addr, "mac").await;
+    until(&mut reviewer, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut bob = Conn::join(hub.addr, "bob").await;
+    until(&mut bob, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice.send(&ClientMsg::Tasks).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { .. })).await;
+    alice
+        .send(&ClientMsg::Task {
+            text: "原任务目标：只改桌面，不重启".into(),
+            runner: "worker".into(),
+            to: None,
+            priority: 7,
+            resources: vec!["workspace".into()],
+        })
+        .await;
+    let ServerMsg::Job { job_id: root, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    result(&mut worker, &root,
+        r#"需要决定范围
+RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"id":"untrusted-version","prompt":"范围及代价","options":[{"id":"1","label":"只改桌面（推荐）"}],"allow_input":true}}"#,
+    ).await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::Tasks { tasks, .. }
+        if tasks.iter().any(|task| task.id == root && task.confirmation.is_some()))
+    })
+    .await;
+    let ServerMsg::Job { job_id: review, .. } =
+        until(&mut reviewer, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    alice.send(&ClientMsg::Tasks).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. }
+        if tasks.iter().any(|task| task.id == root && task.status == "blocked" && task.priority == 7))).await;
+    result(
+        &mut reviewer,
+        &review,
+        r#"请原提出人决定
+RUMI_LOOP {"decision":"blocked","reason":"请原提出人决定"}"#,
+    )
+    .await;
+    let before = crate::jobs::task::load(&data, &root).unwrap();
+    assert_eq!(before.confirmation.as_ref().unwrap().question.id, root);
+    let answer = TaskAnswer {
+        task_id: root.clone(),
+        question_id: root.clone(),
+        submission_id: "confirmed-1".into(),
+        choice: Some("1".into()),
+        text: "保留原验收".into(),
+    };
+    bob.send(&ClientMsg::TaskAnswer {
+        answer: answer.clone(),
+    })
+    .await;
+    until(&mut bob, |msg| {
+        matches!(msg, ServerMsg::TaskAnswerReceipt { accepted: false, error: Some(error), .. }
+        if error.contains("提出人"))
+    })
+    .await;
+    let mut stale = answer.clone();
+    stale.question_id = "wrong-question".into();
+    alice.send(&ClientMsg::TaskAnswer { answer: stale }).await;
+    until(&mut alice, |msg| {
+        matches!(
+            msg,
+            ServerMsg::TaskAnswerReceipt {
+                accepted: false,
+                ..
+            }
+        )
+    })
+    .await;
+    alice
+        .send(&ClientMsg::TaskControl {
+            id: root.clone(),
+            action: crate::protocol::TaskAction::Resume,
+            from: None,
+        })
+        .await;
+    until(
+        &mut alice,
+        |msg| matches!(msg, ServerMsg::Err { message } if message.contains("待确认")),
+    )
+    .await;
+    alice
+        .send(&ClientMsg::TaskAnswer {
+            answer: answer.clone(),
+        })
+        .await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::TaskAnswerReceipt { accepted: true, submission_id, .. }
+        if submission_id == "confirmed-1")
+    })
+    .await;
+    let ServerMsg::Job {
+        job_id: second,
+        text,
+        ..
+    } = until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_ne!(second, root);
+    assert!(text.contains("原任务目标：只改桌面，不重启") && text.contains("选择：1 — 只改桌面"));
+    assert!(text.contains("保留原验收") && text.contains("不代表任务完成"));
+    alice
+        .send(&ClientMsg::TaskAnswer {
+            answer: answer.clone(),
+        })
+        .await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::TaskAnswerReceipt { accepted: true, .. })
+    })
+    .await;
+    assert!(!saw_job(&mut worker).await);
+    let resumed = crate::jobs::task::load(&data, &root).unwrap();
+    assert_eq!(resumed.goal, before.goal);
+    assert_eq!(resumed.original_request, before.original_request);
+    assert_eq!(resumed.priority, 7);
+    assert_eq!(resumed.resources, vec!["workspace"]);
+    assert_eq!(
+        crate::jobs::task::owner(&data, &second).as_deref(),
+        Some(root.as_str())
+    );
+    result(&mut worker, &second,
+        r#"还需决定发布范围
+RUMI_LOOP {"decision":"blocked","reason":"请决定发布范围","question":{"prompt":"是否仅本地验证","allow_input":true}}"#,
+    ).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. }
+        if tasks.iter().any(|task| task.confirmation.as_ref().is_some_and(|c| c.question.id == second)))).await;
+    let ServerMsg::Job { job_id: review, .. } =
+        until(&mut reviewer, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    result(
+        &mut reviewer,
+        &review,
+        r#"请原提出人决定
+RUMI_LOOP {"decision":"blocked","reason":"请原提出人决定"}"#,
+    )
+    .await;
+    alice.send(&ClientMsg::TaskAnswer { answer }).await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::TaskAnswerReceipt { accepted: false, error: Some(error), .. }
+        if error.contains("过期"))
+    })
+    .await;
+    alice
+        .send(&ClientMsg::TaskAnswer {
+            answer: TaskAnswer {
+                task_id: root.clone(),
+                question_id: second,
+                submission_id: "confirmed-2".into(),
+                choice: None,
+                text: "仅本地验证".into(),
+            },
+        })
+        .await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::TaskAnswerReceipt { accepted: true, .. })
+    })
+    .await;
+    let ServerMsg::Job {
+        job_id: third,
+        text,
+        ..
+    } = until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    assert!(text.contains("输入：仅本地验证"));
+    assert_eq!(
+        crate::jobs::task::owner(&data, &third).as_deref(),
+        Some(root.as_str())
+    );
+    hub.shutdown().await;
+    drop((alice, bob, worker, reviewer));
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn confirmation_offline_answer_is_durable_and_reconnect_resumes_once() {
+    use crate::protocol::{TaskAnswer, TaskConfirmation, TaskQuestion};
+    let data = scratch();
+    crate::agent::archive::append_job_context(
+        &data,
+        1,
+        "confirm-root",
+        "alice",
+        "worker",
+        "blocked",
+        "原目标",
+        "待确认范围",
+        "",
+        1,
+        "task",
+        "room",
+    );
+    let rows = crate::jobs::query(
+        &data,
+        &crate::jobs::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    );
+    crate::jobs::task::on_job(
+        &data,
+        &crate::jobs::task::JobEvent {
+            id: "confirm-root",
+            from: "alice",
+            runner: "worker",
+            phase: "blocked",
+            text: "原目标",
+            result: "待确认范围",
+            kind: "task",
+            scope: "room",
+            ts: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let mut rec = crate::jobs::task::load(&data, "confirm-root").unwrap();
+    rec.confirmation = Some(TaskConfirmation {
+        question: TaskQuestion {
+            id: "confirm-root".into(),
+            prompt: "请填写范围".into(),
+            allow_input: true,
+            ..Default::default()
+        },
+        answer: None,
+    });
+    crate::jobs::task::save(&data, &rec).unwrap();
+    let answer = TaskAnswer {
+        task_id: rec.id.clone(),
+        question_id: "confirm-root".into(),
+        submission_id: "durable-confirm".into(),
+        choice: None,
+        text: "仅本地".into(),
+    };
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice.send(&ClientMsg::Tasks).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { .. })).await;
+    alice
+        .send(&ClientMsg::TaskAnswer {
+            answer: answer.clone(),
+        })
+        .await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::TaskAnswerReceipt { accepted: true, .. })
+    })
+    .await;
+    let pending = crate::jobs::task::load(&data, &rec.id).unwrap();
+    assert_eq!(pending.pending.len(), 1);
+    assert_eq!(pending.status, crate::jobs::task::TaskStatus::Queued);
+    assert!(pending.confirmation.as_ref().unwrap().answer.is_some());
+    alice
+        .send(&ClientMsg::TaskControl {
+            id: rec.id.clone(),
+            action: crate::protocol::TaskAction::Start,
+            from: None,
+        })
+        .await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::Tasks { tasks, .. }
+        if tasks.iter().any(|task| task.id == rec.id && task.status == "queued"))
+    })
+    .await;
+    assert_eq!(
+        crate::jobs::task::load(&data, &rec.id)
+            .unwrap()
+            .pending
+            .len(),
+        1
+    );
+    hub.shutdown().await;
+    drop(alice);
+    // 仅重建隔离测试Hub；不触及用户运行中的Hub。
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let ServerMsg::Job { job_id, text, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    assert!(text.contains("输入：仅本地"));
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice.send(&ClientMsg::TaskAnswer { answer }).await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::TaskAnswerReceipt { accepted: true, .. })
+    })
+    .await;
+    assert!(!saw_job(&mut worker).await);
+    assert_eq!(
+        crate::jobs::task::owner(&data, &job_id).as_deref(),
+        Some("confirm-root")
+    );
+    assert!(crate::jobs::task::load(&data, &rec.id)
+        .unwrap()
+        .pending
+        .is_empty());
+    hub.shutdown().await;
+    drop((alice, worker));
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
 async fn resumed_handoff_task_is_rerouted_to_rumi_for_intent_recheck() {
     let data = scratch();
     write_duty(&data, RUMI, crate::agent::prompt::DEFAULT_AGENT);

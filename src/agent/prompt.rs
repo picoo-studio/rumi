@@ -165,6 +165,13 @@ decision 只能是 continue、handoff、done、blocked。done 表示已经验收
 任务卡：rumi_plan 可用时，建任务或接手 handoff/continue 先记 goal（动作与目标）、scope（沿用决定与落点）、no_go（禁区）、acceptance（验收项）。简单任务只填目标+验收，不要列步骤；需要分多阶段才列步骤 1..N（n、title、status、summary），随进展更新每步状态（running/done/failed/skipped），同一时刻最多一个 running；已完成步骤不改回 pending，确需重做标 redo。\n";
 
 pub(crate) const BLOCKER_CONTRACT: &str = "\
+结构化确认：确需人决定的 blocked task，在最后 RUMI_LOOP 增加 \
+\"question\":{\"prompt\":\"具体问题及取舍\",\
+\"options\":[{\"id\":\"1\",\"label\":\"方案、代价与验收（推荐）\"}],\"allow_input\":true}。\
+每个任务同时一个问题；选项ID非空且唯一、最多16项，可仅提供自由输入。\
+问题版本由 Hub 分配，不填写或复用旧ID。桌面 Tasks 进展区支持点击、键盘和文本回答；\
+仍保留正文及聊天编号路径，不从旧正文自动解析选项。\
+收到绑定原任务和问题的回答，只按选定范围续接并保留原目标与验收；接收不代表完成。\n\
 技术恢复契约：工具桥/sessionId/超时/缺运行依赖或预览环境不是产品取舍。\
 在迭代预算内 continue 换路或 handoff 已挂载且有能力的 agent；同一路径两次失败无新证据必须换工具。\
 在已有授权范围内创造缺失环境并留实际尝试证据；用户已指示创造环境时不能无尝试再次说环境缺失 blocked。\
@@ -580,6 +587,75 @@ mod tests {
         assert_eq!(prompt.matches(SAFETY_CONTRACT).count(), 1, "{prompt}");
         assert_eq!(prompt.matches(NO_TOOLS_CONTRACT).count(), 1, "{prompt}");
         assert!(!prompt.contains("你在 rumi 聊天室"), "{prompt}");
+    }
+
+    #[test]
+    fn reply_policy_is_seeded_and_preserves_existing_preferences() {
+        let dir = std::env::temp_dir().join(format!(
+            "rumi-reply-policy-{}-{}",
+            std::process::id(),
+            crate::protocol::nid()
+        ));
+        init_agent(&dir).unwrap();
+        let path = dir.join("agents/rumi.md");
+        let seeded = std::fs::read_to_string(&path).unwrap();
+        let context = section_from(&seeded, "CONTEXT").unwrap();
+        assert!(context.contains("否则不主动复述前一段或其他任务进展"));
+        assert!(context.contains("有无运行日志都不改变这一规则"));
+        assert!(context.contains("还在进行时不要停前一段"));
+        let steer = section_from(&seeded, "STEER").unwrap();
+        assert!(steer.contains("用户主动询问进度"));
+        assert!(steer.contains("在途任务进度影响当前决策"));
+        assert!(steer.contains("保持原任务运行"));
+        let customized = seeded.replace("简短直接", "只用一句话");
+        std::fs::write(&path, &customized).unwrap();
+        init_agent(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), customized);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reply_policy_reaches_chat_and_work_prompts_without_mandatory_prior_progress() {
+        let recent = [crate::protocol::Line {
+            from: TASK_FROM.into(),
+            text: "其他任务仍在执行".into(),
+        }];
+        for text in ["这个词是什么意思", "前一段进度如何", "现在修改会冲突吗"]
+        {
+            let chat = chat_prompt(
+                DEFAULT_AGENT,
+                crate::protocol::Scope::Room,
+                "ada",
+                text,
+                &recent,
+            )
+            .unwrap();
+            assert!(!chat.contains("其他任务仍在执行"));
+            let mut prompts = vec![chat];
+            for (allow_tools, edit) in [(false, false), (true, false), (true, true)] {
+                prompts.push(
+                    crate::agent::copilot::prompt_for(
+                        DEFAULT_AGENT,
+                        crate::protocol::Scope::Room,
+                        "ada",
+                        text,
+                        &recent,
+                        allow_tools,
+                        edit,
+                    )
+                    .unwrap(),
+                );
+            }
+            for prompt in prompts {
+                assert!(prompt.contains("否则不主动复述前一段或其他任务进展"));
+                assert!(prompt.contains("用户主动询问进度"));
+                assert!(prompt.contains("在途任务进度影响当前决策"));
+                assert!(prompt.contains("有无运行日志都不改变这一规则"));
+                assert!(!prompt.contains("回复里用一句话带上前一段进度"));
+                assert!(!prompt.contains("带上前一段进度"));
+                assert!(prompt.contains(text));
+            }
+        }
     }
 
     #[test]

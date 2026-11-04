@@ -1,10 +1,10 @@
-use crossterm::event::MouseEventKind;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Tabs};
 use ratatui::Frame;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use tokio::sync::mpsc;
 
 use crate::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, Todo, RUMI};
@@ -35,7 +35,22 @@ pub(super) struct State {
     list: Rect,
     detail: Rect,
     hits: Vec<(Rect, Action)>,
+    answers: HashMap<(String, String), AnswerDraft>,
+    answer_focus: Option<(String, String, usize)>,
 }
+
+#[derive(Default, Clone)]
+struct AnswerDraft {
+    choice: Option<String>,
+    text: String,
+    cursor: usize,
+    submission: Option<crate::protocol::TaskAnswer>,
+    sent_ms: Option<u64>,
+    accepted: bool,
+    error: String,
+}
+
+const ANSWER_WAIT_MS: u64 = 15_000;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
@@ -56,6 +71,9 @@ enum Action {
     Select(String),
     Control(String, TaskAction),
     Compose(bool, String),
+    AnswerChoice(usize),
+    AnswerInput,
+    AnswerSubmit,
 }
 
 impl State {
@@ -66,9 +84,41 @@ impl State {
         self.offset = 0;
         self.detail_scroll = 0;
         self.hits.clear();
+        self.answer_focus = None;
     }
 
     pub fn sync(&mut self, records: Vec<Task>) {
+        for task in &records {
+            if let Some(confirmation) = &task.confirmation {
+                if let Some(answer) = &confirmation.answer {
+                    let draft = self
+                        .answers
+                        .entry((task.id.clone(), confirmation.question.id.clone()))
+                        .or_default();
+                    draft.choice = answer.choice.clone();
+                    draft.text = answer.text.clone();
+                    draft.submission = Some(answer.clone());
+                    draft.accepted = true;
+                    draft.sent_ms = None;
+                    draft.error.clear();
+                }
+            }
+        }
+        if self
+            .answer_focus
+            .as_ref()
+            .is_some_and(|(id, question_id, _)| {
+                !records.iter().any(|task| {
+                    &task.id == id
+                        && task
+                            .confirmation
+                            .as_ref()
+                            .is_some_and(|confirmation| &confirmation.question.id == question_id)
+                })
+            })
+        {
+            self.answer_focus = None;
+        }
         for task in records.iter().rev() {
             self.plan(
                 task.job_id.clone(),
@@ -134,6 +184,39 @@ impl State {
 
     pub(super) fn selected_id(&self) -> Option<&str> {
         self.selected.as_deref()
+    }
+
+    pub(super) fn answer_receipt(
+        &mut self,
+        task_id: String,
+        question_id: String,
+        submission_id: String,
+        accepted: bool,
+        error: Option<String>,
+    ) {
+        let Some(draft) = self.answers.get_mut(&(task_id, question_id)) else {
+            return;
+        };
+        if !draft
+            .submission
+            .as_ref()
+            .is_some_and(|answer| answer.submission_id == submission_id)
+        {
+            return;
+        }
+        // 已收到权威成功后，较早的失败回执不能撤销成功。
+        if draft.accepted {
+            return;
+        }
+        draft.sent_ms = None;
+        draft.accepted = accepted;
+        draft.error = error.unwrap_or_default();
+        if !accepted {
+            draft.submission = None;
+            if draft.error.is_empty() {
+                draft.error = "提交被拒绝，请刷新后重试".into();
+            }
+        }
     }
 
     pub(super) fn delete_confirm_for(&self, selected: &str) -> bool {
@@ -527,10 +610,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ])
         .split(inner);
     draw_agents(frame, ui, shell[0]);
-    frame.render_widget(
-        Paragraph::new(super::activity::pool_line(ui, shell[2].width)),
-        shell[2],
-    );
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -573,10 +652,15 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 continue;
             }
             super::task_view::ListRow::Header(name) => {
-                lines.push(Line::from(Span::styled(
+                let mut spans = vec![Span::styled(
                     format!("  {name}"),
                     Style::default().fg(ui.palette.dim),
-                )));
+                )];
+                if *name == super::task_view::GROUPS[2] {
+                    spans.push(Span::raw(" "));
+                    spans.extend(super::activity::pool_spans(ui));
+                }
+                lines.push(Line::from(spans));
                 continue;
             }
             super::task_view::ListRow::Task(index) => records[*index],
@@ -651,7 +735,15 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         width: parts[2].width.saturating_sub(1),
         ..parts[2]
     };
-    let buttons = super::task_view::actions(&task.status);
+    let buttons = if task
+        .confirmation
+        .as_ref()
+        .is_some_and(|confirmation| confirmation.answer.is_none() || task.status == "queued")
+    {
+        Vec::new()
+    } else {
+        super::task_view::actions(&task.status)
+    };
     let agent_line = Line::from(vec![
         Span::raw("agent: "),
         Span::styled(
@@ -697,42 +789,164 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     frame.render_widget(Paragraph::new(Line::from(controls)), parts[1]);
     let width = detail_area.width.max(1) as usize;
-    let lines: Vec<Line> = detail
-        .iter()
-        .flat_map(|line| {
-            use super::task_view::Detail;
-            let (text, style) = match line {
-                Detail::Blank => return vec![Line::default()],
-                Detail::Step(status, t) => (
-                    t,
-                    match status {
-                        StepStatus::Done | StepStatus::Skipped => {
-                            Style::default().fg(ui.palette.dim)
+    let draft = task
+        .confirmation
+        .as_ref()
+        .map(|confirmation| {
+            ui.tasks
+                .answers
+                .get(&(task.id.clone(), confirmation.question.id.clone()))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let question = task
+        .confirmation
+        .as_ref()
+        .map(|confirmation| &confirmation.question);
+    let mut lines: Vec<Line> = Vec::new();
+    let mut answer_hits = Vec::new();
+    let mut focused_row = None;
+    for line in &detail {
+        use super::task_view::Detail;
+        let mut action = None;
+        let rendered;
+        let (text, mut style) = match line {
+            Detail::Blank => {
+                lines.push(Line::default());
+                continue;
+            }
+            Detail::Step(status, t) => (
+                t,
+                match status {
+                    StepStatus::Done | StepStatus::Skipped => Style::default().fg(ui.palette.dim),
+                    StepStatus::Running => Style::default(),
+                    StepStatus::Pending => Style::default().fg(ui.palette.mist),
+                    StepStatus::Failed => Style::default().fg(ui.palette.err),
+                },
+            ),
+            Detail::Head(t) => (
+                t,
+                Style::default()
+                    .fg(ui.palette.mist)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Detail::Body(t) => (t, Style::default()),
+            Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
+            Detail::Choice(index, label) => {
+                let selected = question
+                    .and_then(|q| q.options.get(*index))
+                    .is_some_and(|option| draft.choice.as_ref() == Some(&option.id));
+                rendered = format!(
+                    "{} {}. {label}",
+                    if selected { "●" } else { "○" },
+                    index + 1
+                );
+                action = Some((Action::AnswerChoice(*index), *index));
+                (&rendered, Style::default())
+            }
+            Detail::AnswerInput => {
+                let mut text = draft.text.clone();
+                if draft.submission.is_none() {
+                    let byte = text
+                        .char_indices()
+                        .nth(draft.cursor)
+                        .map_or(text.len(), |(i, _)| i);
+                    text.insert_str(byte, "▏");
+                }
+                rendered = format!("输入：{text}");
+                action = Some((Action::AnswerInput, question.map_or(0, |q| q.options.len())));
+                (&rendered, Style::default())
+            }
+            Detail::AnswerSubmit => {
+                rendered = if draft.accepted {
+                    "已提交 · 回答已接收（不代表任务完成）".to_string()
+                } else if draft.sent_ms.is_some_and(|sent| {
+                    crate::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS
+                }) {
+                    "提交中 · 等待回执".to_string()
+                } else if draft.submission.is_some() {
+                    format!(
+                        "[重试同一回答] {}",
+                        if draft.error.is_empty() {
+                            "未收到回执，回答已保留"
+                        } else {
+                            &draft.error
                         }
-                        StepStatus::Running => Style::default(),
-                        StepStatus::Pending => Style::default().fg(ui.palette.mist),
-                        StepStatus::Failed => Style::default().fg(ui.palette.err),
-                    },
-                ),
-                Detail::Head(t) => (
-                    t,
-                    Style::default()
-                        .fg(ui.palette.mist)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Detail::Body(t) => (t, Style::default()),
-                Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
-            };
+                    )
+                } else if !draft.error.is_empty() {
+                    format!("[提交回答] {}", draft.error)
+                } else {
+                    "[提交回答] 方向键选择，空格选中，Enter 提交".to_string()
+                };
+                action = Some((
+                    Action::AnswerSubmit,
+                    question.map_or(0, |q| q.options.len() + usize::from(q.allow_input)),
+                ));
+                (
+                    &rendered,
+                    Style::default().fg(if draft.error.is_empty() {
+                        ui.palette.accent
+                    } else {
+                        ui.palette.err
+                    }),
+                )
+            }
+        };
+        let start = lines.len();
+        if let Some((_, index)) = &action {
+            if ui
+                .tasks
+                .answer_focus
+                .as_ref()
+                .is_some_and(|(id, question_id, focus)| {
+                    id == &task.id
+                        && question.is_some_and(|q| question_id == &q.id)
+                        && index == focus
+                })
+            {
+                style = style.add_modifier(Modifier::REVERSED);
+                focused_row = Some(lines.len());
+            }
+        }
+        lines.extend(
             text.lines()
                 .flat_map(|t| paint::wrap_spans(vec![Span::styled(t.to_string(), style)], width))
                 .map(Line::from)
-                .collect::<Vec<_>>()
-        })
-        .collect();
+                .collect::<Vec<_>>(),
+        );
+        if let Some((action, _)) = action {
+            answer_hits.push((start, lines.len(), action));
+        }
+    }
     ui.tasks.detail = columns[2];
     let content_length = lines.len();
     ui.tasks.detail_max = content_length.saturating_sub(detail_area.height as usize);
     ui.tasks.detail_scroll = ui.tasks.detail_scroll.min(ui.tasks.detail_max);
+    if let Some(row) = focused_row {
+        if row < ui.tasks.detail_scroll {
+            ui.tasks.detail_scroll = row;
+        } else if row >= ui.tasks.detail_scroll + detail_area.height as usize {
+            ui.tasks.detail_scroll =
+                row.saturating_sub(detail_area.height.saturating_sub(1) as usize);
+        }
+    }
+    for (start, end, action) in answer_hits {
+        let start = start.max(ui.tasks.detail_scroll);
+        let end = end.min(ui.tasks.detail_scroll + detail_area.height as usize);
+        if start < end {
+            let y = start - ui.tasks.detail_scroll;
+            ui.tasks.hits.push((
+                Rect {
+                    x: detail_area.x,
+                    y: detail_area.y + y as u16,
+                    width: detail_area.width,
+                    height: (end - start) as u16,
+                },
+                action,
+            ));
+        }
+    }
     frame.render_widget(
         Paragraph::new(
             lines
@@ -749,6 +963,239 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.detail_scroll,
         &ui.palette,
     );
+}
+
+fn answer_key(ui: &UiState) -> Option<(String, String)> {
+    let task = ui.tasks.selected_task()?;
+    let confirmation = task.confirmation.as_ref()?;
+    Some((task.id.clone(), confirmation.question.id.clone()))
+}
+
+fn focus_answer(ui: &mut UiState, index: usize) {
+    let Some(key) = answer_key(ui) else { return };
+    if ui
+        .tasks
+        .selected_task()
+        .is_some_and(|task| task.from != ui.name)
+    {
+        ui.toast = "只能由原任务提出人回答".into();
+        return;
+    }
+    ui.tasks.answers.entry(key.clone()).or_default();
+    ui.tasks.answer_focus = Some((key.0, key.1, index));
+}
+
+fn choose_answer(ui: &mut UiState, index: usize) {
+    let Some(key) = answer_key(ui) else { return };
+    if ui
+        .tasks
+        .selected_task()
+        .is_some_and(|task| task.from != ui.name)
+    {
+        return;
+    }
+    let choice = ui
+        .tasks
+        .selected_task()
+        .and_then(|task| task.confirmation.as_ref())
+        .and_then(|confirmation| confirmation.question.options.get(index))
+        .map(|option| option.id.clone());
+    let draft = ui.tasks.answers.entry(key).or_default();
+    if draft.submission.is_none() && !draft.accepted {
+        draft.choice = choice;
+        draft.error.clear();
+    }
+}
+
+fn submit_answer(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    let Some(key) = answer_key(ui) else { return };
+    let Some(task) = ui.tasks.selected_task() else {
+        return;
+    };
+    if task.from != ui.name {
+        ui.toast = "只能由原任务提出人回答".into();
+        return;
+    }
+    let confirmation = task.confirmation.as_ref().unwrap();
+    let question = confirmation.question.clone();
+    if confirmation.answer.is_some() {
+        ui.toast = "本次问题已经提交".into();
+        return;
+    }
+    if task.status != "blocked" {
+        ui.toast = "任务不处于等待确认状态".into();
+        return;
+    }
+    let draft = ui.tasks.answers.entry(key.clone()).or_default();
+    if draft.accepted
+        || draft
+            .sent_ms
+            .is_some_and(|sent| crate::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS)
+    {
+        return;
+    }
+    if draft.submission.is_none() {
+        if draft.choice.is_none() && draft.text.trim().is_empty() {
+            draft.error = "请选择选项或输入回答".into();
+            return;
+        }
+        if draft.text.len() > 16_000 || (!question.allow_input && !draft.text.is_empty()) {
+            draft.error = "回答不允许文本或超过16000字节".into();
+            return;
+        }
+        draft.submission = Some(crate::protocol::TaskAnswer {
+            task_id: key.0,
+            question_id: key.1,
+            submission_id: crate::protocol::nid(),
+            choice: draft.choice.clone(),
+            text: draft.text.clone(),
+        });
+    }
+    let answer = draft.submission.as_ref().unwrap().clone();
+    match net {
+        Some(net) if net.try_send(ClientMsg::TaskAnswer { answer }).is_ok() => {
+            draft.sent_ms = Some(crate::protocol::now_ms());
+            draft.error.clear();
+        }
+        _ => {
+            draft.sent_ms = None;
+            draft.error = "回答没发出去，输入已保留，请重试".into();
+        }
+    }
+}
+
+pub(super) fn answer_paste(ui: &mut UiState, text: &str) {
+    let Some((id, question_id, index)) = ui.tasks.answer_focus.clone() else {
+        return;
+    };
+    let allow_input = ui
+        .tasks
+        .selected_task()
+        .and_then(|task| task.confirmation.as_ref())
+        .is_some_and(|confirmation| {
+            confirmation.question.id == question_id
+                && confirmation.question.allow_input
+                && index == confirmation.question.options.len()
+        });
+    if !allow_input {
+        return;
+    }
+    let draft = ui.tasks.answers.entry((id, question_id)).or_default();
+    if draft.submission.is_some() || draft.accepted {
+        return;
+    }
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    if draft.text.len() + text.len() > 16_000 {
+        draft.error = "回答最多16000字节，粘贴未写入".into();
+        return;
+    }
+    let byte = draft
+        .text
+        .char_indices()
+        .nth(draft.cursor)
+        .map_or(draft.text.len(), |(i, _)| i);
+    draft.text.insert_str(byte, &text);
+    draft.cursor += text.chars().count();
+    draft.error.clear();
+}
+
+/// 确认区有独立键盘焦点和草稿，不复用聊天输入。
+pub(super) fn answer_key_event(
+    ui: &mut UiState,
+    key: KeyEvent,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+) -> bool {
+    if ui.tasks.answer_focus.is_none() {
+        if key.code == KeyCode::Char('i')
+            && key.modifiers.is_empty()
+            && ui
+                .tasks
+                .selected_task()
+                .is_some_and(|task| task.confirmation.is_some())
+        {
+            focus_answer(ui, 0);
+            return true;
+        }
+        return false;
+    }
+    if key.kind != KeyEventKind::Press {
+        return true;
+    }
+    if key.code == KeyCode::Esc {
+        ui.tasks.answer_focus = None;
+        return true;
+    }
+    let Some((id, question_id, index)) = ui.tasks.answer_focus.clone() else {
+        return true;
+    };
+    let Some(question) = ui
+        .tasks
+        .selected_task()
+        .and_then(|task| task.confirmation.as_ref())
+        .map(|confirmation| confirmation.question.clone())
+        .filter(|question| question.id == question_id)
+    else {
+        ui.tasks.answer_focus = None;
+        return true;
+    };
+    let submit = question.options.len() + usize::from(question.allow_input);
+    match key.code {
+        KeyCode::Up | KeyCode::BackTab => {
+            let next = if index == 0 { submit } else { index - 1 };
+            ui.tasks.answer_focus = Some((id, question_id, next));
+        }
+        KeyCode::Down | KeyCode::Tab => {
+            ui.tasks.answer_focus = Some((id, question_id, (index + 1) % (submit + 1)));
+        }
+        KeyCode::Enter => {
+            if index < question.options.len() {
+                choose_answer(ui, index);
+                ui.tasks.answer_focus = Some((id, question_id, submit));
+            } else {
+                submit_answer(ui, net);
+            }
+        }
+        KeyCode::Char(' ') if index < question.options.len() => choose_answer(ui, index),
+        KeyCode::Char(c)
+            if question.allow_input
+                && index == question.options.len()
+                && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            answer_paste(ui, &c.to_string());
+        }
+        KeyCode::Backspace
+        | KeyCode::Delete
+        | KeyCode::Left
+        | KeyCode::Right
+        | KeyCode::Home
+        | KeyCode::End
+            if question.allow_input && index == question.options.len() =>
+        {
+            let draft = ui.tasks.answers.entry((id, question_id)).or_default();
+            if draft.submission.is_some() || draft.accepted {
+                return true;
+            }
+            let mut chars: Vec<char> = draft.text.chars().collect();
+            match key.code {
+                KeyCode::Backspace if draft.cursor > 0 => {
+                    draft.cursor -= 1;
+                    chars.remove(draft.cursor);
+                }
+                KeyCode::Delete if draft.cursor < chars.len() => {
+                    chars.remove(draft.cursor);
+                }
+                KeyCode::Left => draft.cursor = draft.cursor.saturating_sub(1),
+                KeyCode::Right => draft.cursor = (draft.cursor + 1).min(chars.len()),
+                KeyCode::Home => draft.cursor = 0,
+                KeyCode::End => draft.cursor = chars.len(),
+                _ => {}
+            }
+            draft.text = chars.into_iter().collect();
+            draft.error.clear();
+        }
+        _ => {}
+    }
+    true
 }
 
 fn send_control(
@@ -788,6 +1235,15 @@ fn selected_task_control(ui: &mut UiState) -> Option<(String, String)> {
 
 /// 空格：暂停/继续切换。
 pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    if ui
+        .tasks
+        .selected_task()
+        .and_then(|task| task.confirmation.as_ref())
+        .is_some_and(|confirmation| confirmation.answer.is_none())
+    {
+        ui.toast = "请先回答进展区的待确认问题（i 编辑）".into();
+        return;
+    }
     let Some((id, status)) = selected_task_control(ui) else {
         return;
     };
@@ -892,11 +1348,25 @@ pub(super) fn click(
     match action {
         Some(Action::Filter(agent)) => ui.tasks.set_agent(agent),
         Some(Action::Select(id)) => {
+            ui.tasks.answer_focus = None;
             ui.tasks.selected = Some(id);
             ui.tasks.delete_confirm = None;
             ui.tasks.detail_scroll = 0;
         }
         Some(Action::Compose(chat, runner)) => begin_compose(ui, chat, runner),
+        Some(Action::AnswerChoice(index)) => {
+            focus_answer(ui, index);
+            choose_answer(ui, index);
+        }
+        Some(Action::AnswerInput) => {
+            let index = ui
+                .tasks
+                .selected_task()
+                .and_then(|task| task.confirmation.as_ref())
+                .map_or(0, |confirmation| confirmation.question.options.len());
+            focus_answer(ui, index);
+        }
+        Some(Action::AnswerSubmit) => submit_answer(ui, net),
         Some(Action::Control(id, action)) => {
             ui.toast = match net {
                 Some(net)
@@ -1326,11 +1796,247 @@ mod tests {
             no_go: Vec::new(),
             acceptance: Vec::new(),
             cron: String::new(),
+            confirmation: None,
         }
     }
 
     fn text(terminal: &Terminal<TestBackend>) -> String {
         super::super::tests::frame_text(terminal)
+    }
+
+    fn confirmation_task(id: &str, question_id: &str) -> Task {
+        let mut task = task(id, "blocked");
+        task.confirmation = Some(crate::protocol::TaskConfirmation {
+            question: crate::protocol::TaskQuestion {
+                id: question_id.into(),
+                prompt: "确认范围和代价".into(),
+                allow_input: true,
+                options: vec![
+                    crate::protocol::TaskOption {
+                        id: "1".into(),
+                        label: "仅桌面（推荐）".into(),
+                    },
+                    crate::protocol::TaskOption {
+                        id: "2".into(),
+                        label: "其他范围".into(),
+                    },
+                ],
+            },
+            answer: None,
+        });
+        task
+    }
+
+    #[test]
+    fn confirmation_ui_keyboard_paste_failure_receipt_and_retry_are_bound() {
+        let mut ui = super::super::tests::sample();
+        ui.name = "alice".into();
+        ui.input = "聊天草稿".into();
+        ui.tasks.sync(vec![
+            confirmation_task("a", "qa"),
+            confirmation_task("b", "qb"),
+        ]);
+        open_task(&mut ui, "a");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(answer_key_event(&mut ui, key(KeyCode::Char('i')), None));
+        answer_key_event(&mut ui, key(KeyCode::Char(' ')), None);
+        answer_key_event(&mut ui, key(KeyCode::Down), None);
+        answer_key_event(&mut ui, key(KeyCode::Down), None);
+        answer_paste(&mut ui, "补充\r\n保留");
+        submit_answer(&mut ui, None);
+        let draft_key = ("a".into(), "qa".into());
+        let draft = &ui.tasks.answers[&draft_key];
+        assert_eq!(draft.text, "补充\n保留");
+        assert!(!draft.accepted);
+        assert!(draft.error.contains("没发出去"));
+        let original = draft.submission.clone().unwrap();
+        answer_paste(&mut ui, "未知结果不可改写");
+        assert_eq!(ui.tasks.answers[&draft_key].text, original.text);
+        let (tx, mut rx) = mpsc::channel(8);
+        submit_answer(&mut ui, Some(&tx));
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer } if answer == original)
+        );
+        submit_answer(&mut ui, Some(&tx));
+        assert!(rx.try_recv().is_err());
+        ui.tasks.answer_receipt(
+            "b".into(),
+            "qb".into(),
+            original.submission_id.clone(),
+            true,
+            None,
+        );
+        assert!(!ui.tasks.answers[&draft_key].accepted);
+        ui.tasks.answer_receipt(
+            "a".into(),
+            "old".into(),
+            original.submission_id.clone(),
+            true,
+            None,
+        );
+        assert!(!ui.tasks.answers[&draft_key].accepted);
+        ui.tasks.answer_receipt(
+            "a".into(),
+            "qa".into(),
+            original.submission_id.clone(),
+            false,
+            Some("落盘失败".into()),
+        );
+        assert_eq!(ui.tasks.answers[&draft_key].text, "补充\n保留");
+        assert!(ui.tasks.answers[&draft_key].submission.is_none());
+        answer_paste(&mut ui, "！");
+        submit_answer(&mut ui, Some(&tx));
+        let ClientMsg::TaskAnswer { answer } = rx.try_recv().unwrap() else {
+            panic!("wrong message")
+        };
+        assert_ne!(answer.submission_id, original.submission_id);
+        ui.tasks.answer_receipt(
+            "a".into(),
+            "qa".into(),
+            answer.submission_id.clone(),
+            true,
+            None,
+        );
+        assert!(ui.tasks.answers[&draft_key].accepted);
+        submit_answer(&mut ui, Some(&tx));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ui.input, "聊天草稿");
+        open_task(&mut ui, "b");
+        focus_answer(&mut ui, 2);
+        answer_paste(&mut ui, "另一个任务");
+        assert_eq!(
+            ui.tasks.answers[&("b".into(), "qb".into())].text,
+            "另一个任务"
+        );
+        assert_eq!(ui.tasks.answers[&draft_key].text, "补充\n保留！");
+        ui.tasks.sync(vec![confirmation_task("a", "new")]);
+        assert!(ui.tasks.answer_focus.is_none());
+        open_task(&mut ui, "a");
+        focus_answer(&mut ui, 2);
+        assert!(ui.tasks.answers[&("a".into(), "new".into())]
+            .text
+            .is_empty());
+    }
+
+    #[test]
+    fn confirmation_ui_clicks_and_timeout_retry_use_the_same_submission() {
+        let mut ui = super::super::tests::sample();
+        ui.name = "alice".into();
+        ui.tasks.sync(vec![confirmation_task("a", "qa")]);
+        open_task(&mut ui, "a");
+        let mut terminal = Terminal::new(TestBackend::new(140, 45)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(text(&terminal).contains("进展 · 人工确认"));
+        let hit = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Action::AnswerChoice(1)))
+            .unwrap()
+            .0;
+        click(&mut ui, None, hit.x, hit.y);
+        assert_eq!(
+            ui.tasks.answers[&("a".into(), "qa".into())]
+                .choice
+                .as_deref(),
+            Some("2")
+        );
+        let hit = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Action::AnswerInput))
+            .unwrap()
+            .0;
+        click(&mut ui, None, hit.x, hit.y);
+        answer_paste(&mut ui, "额外输入");
+        let hit = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Action::AnswerSubmit))
+            .unwrap()
+            .0;
+        let (tx, mut rx) = mpsc::channel(4);
+        click(&mut ui, Some(&tx), hit.x, hit.y);
+        let ClientMsg::TaskAnswer { answer: original } = rx.try_recv().unwrap() else {
+            panic!("wrong message")
+        };
+        ui.tasks
+            .answers
+            .get_mut(&("a".into(), "qa".into()))
+            .unwrap()
+            .sent_ms = Some(crate::protocol::now_ms().saturating_sub(ANSWER_WAIT_MS + 1));
+        submit_answer(&mut ui, Some(&tx));
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer } if answer == original)
+        );
+        let mut snapshot = confirmation_task("a", "qa");
+        snapshot.confirmation.as_mut().unwrap().answer = Some(original);
+        snapshot.status = "queued".into();
+        ui.tasks.sync(vec![snapshot]);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(text(&terminal).contains("已提交"));
+        assert!(ui.tasks.answers[&("a".into(), "qa".into())].accepted);
+    }
+
+    #[test]
+    fn confirmation_ui_real_input_and_network_handlers_keep_chat_draft_separate() {
+        use crossterm::event::Event;
+        let mut ui = super::super::tests::sample();
+        ui.name = "alice".into();
+        ui.input = "聊天输入".into();
+        ui.tasks.sync(vec![confirmation_task("a", "qa")]);
+        open_task(&mut ui, "a");
+        let mut hist = super::super::InputHist::default();
+        let mut inflight = None;
+        let (tx, mut rx) = mpsc::channel(4);
+        for code in [KeyCode::Char('i'), KeyCode::Down, KeyCode::Down] {
+            super::super::input::handle_key(
+                &mut ui,
+                Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                &mut hist,
+                Some(&tx),
+                &mut inflight,
+            );
+        }
+        super::super::input::handle_key(
+            &mut ui,
+            Event::Paste("真正粘贴\r\n回答".into()),
+            &mut hist,
+            Some(&tx),
+            &mut inflight,
+        );
+        super::super::input::handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut hist,
+            Some(&tx),
+            &mut inflight,
+        );
+        let ClientMsg::TaskAnswer { answer } = rx.try_recv().unwrap() else {
+            panic!("wrong message")
+        };
+        assert_eq!(answer.text, "真正粘贴\n回答");
+        assert_eq!(ui.input, "聊天输入");
+        super::super::net_apply::apply_server(
+            &mut ui,
+            crate::protocol::ServerMsg::TaskAnswerReceipt {
+                task_id: answer.task_id,
+                question_id: answer.question_id,
+                submission_id: answer.submission_id,
+                accepted: false,
+                error: Some("保存失败".into()),
+            },
+        );
+        let draft = &ui.tasks.answers[&("a".into(), "qa".into())];
+        assert_eq!(draft.error, "保存失败");
+        assert_eq!(draft.text, "真正粘贴\n回答");
+        assert!(!draft.accepted);
     }
 
     #[test]
@@ -1456,7 +2162,7 @@ mod tests {
     }
 
     #[test]
-    fn task_page_keeps_pool_snapshot_banner_with_blank_padding() {
+    fn task_page_keeps_pool_snapshot_after_running_header() {
         let mut ui = super::super::tests::sample();
         ui.tasks.sync(vec![task("j", "inflight")]);
         set_page(&mut ui, Page::Tasks);
@@ -1470,6 +2176,8 @@ mod tests {
             .iter()
             .position(|row| row.contains("○/○/○"))
             .expect("task page should keep pool snapshot circles");
+        assert!(rows[circles].contains("运行中 ○/○/○"), "{rendered}");
+        assert_eq!(rendered.matches("○/○/○").count(), 1, "{rendered}");
         assert!(
             circles
                 .checked_sub(1)
@@ -1477,12 +2185,92 @@ mod tests {
                 .is_some_and(|row| row.trim().is_empty()),
             "{rendered}"
         );
-        assert!(
-            rows.get(circles + 1)
-                .is_some_and(|row| row.trim().is_empty()),
-            "{rendered}"
-        );
+        assert_eq!(circles, ui.tasks.list.y as usize, "{rendered}");
         assert!(!rendered.contains("任务名｜状态｜阻塞｜下一步"), "{rendered}");
+    }
+
+    #[test]
+    fn task_page_pool_move_preserves_geometry_states_and_animation() {
+        use crate::protocol::{ExecutionState, TaskPool};
+
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync(vec![task("j", "inflight")]);
+        set_page(&mut ui, Page::Tasks);
+        for (width, height) in [(60, 12), (80, 20), (120, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            ui.task_pool = None;
+            ui.spin = 0;
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let baseline = terminal.backend().buffer().clone();
+            let list = ui.tasks.list;
+            let detail = ui.tasks.detail;
+            let hits: Vec<_> = ui.tasks.hits.iter().map(|(rect, _)| *rect).collect();
+            let circles_x = list.x + 9;
+            for (spin, state) in [
+                (0, None),
+                (3, Some(ExecutionState::Running)),
+                (
+                    9,
+                    Some(ExecutionState::ToolWait {
+                        tool: "view".into(),
+                        started_ms: 0,
+                    }),
+                ),
+            ] {
+                ui.spin = spin;
+                ui.task_pool = Some(TaskPool {
+                    slots: [state.clone(), None, None],
+                    queued: 7,
+                    turns: Vec::new(),
+                });
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let rendered = text(&terminal);
+                let expected = if state.is_some() {
+                    "运行中 ●/○/○"
+                } else {
+                    "运行中 ○/○/○"
+                };
+                assert!(rendered.contains(expected), "{rendered}");
+                assert_eq!(ui.tasks.list, list);
+                assert_eq!(ui.tasks.detail, detail);
+                assert_eq!(
+                    ui.tasks
+                        .hits
+                        .iter()
+                        .map(|(rect, _)| *rect)
+                        .collect::<Vec<_>>(),
+                    hits
+                );
+                let buffer = terminal.backend().buffer();
+                for y in 0..height {
+                    for x in 0..width {
+                        if (x, y) != (circles_x, list.y) {
+                            assert_eq!(buffer[(x, y)], baseline[(x, y)], "cell {x},{y}");
+                        }
+                    }
+                }
+            }
+        }
+        for width in [20, 30, 40] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert!(
+                ui.tasks.list.right() <= ui.tasks.detail.x,
+                "pool header must not overlap detail at width {width}"
+            );
+        }
+        ui.tasks.sync(vec![task("j", "paused")]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(!text(&terminal).contains("●/○/○"));
     }
 
     #[test]

@@ -66,6 +66,17 @@ steps:
 - `task_result.from` / `runner` 必须是真实执行 agent，提出人单列 `asker`；guard 在生成与恢复回传事件时均丢弃。同源 review 按 `review_of` 查找在途/排队项，不依赖单个投递指针去重，指针丢失时修复关联而不重复入队。
 - 进度摘要使用原始需求第一行或实际进展，不截取「原任务：」等指令模板前缀。
 
+### B0.1 已实现：blocked task 进展区人工确认
+
+- Tasks 页的三个任务池圆点紧随列表「运行中」分组标题，复用原运行/等待状态绘制；无该分组时不单独显示，其他页面位置不变。
+- agent 在 `RUMI_LOOP` 中给出 `question: {prompt, options: [{id, label}], allow_input}`；最多16项，ID非空且唯一。每轮问题版本由 Hub 使用阻塞源 job ID 分配。旧 blocked 正文不自动解析编号，仍保留原文和聊天续接。
+- `Task.confirmation` / `TaskRecord.confirmation` 为可选字段，旧消息及落盘数据兼容。任务详情的「进展 · 人工确认」显示单选选项、自由文本和提交状态；回传评审不覆盖执行任务的问题、回答或状态。
+- 点击选项/输入/提交，或按 `i` 进入确认区；方向键或 Tab 切换，空格选中，Enter 选择后定位提交/提交回答，Esc 返回任务列表键盘模式。输入支持文字、换行粘贴、光标移动和删除；与聊天草稿分离，按 `task_id + question_id` 保存会话内草稿。
+- `TaskAnswer` 绑定 `task_id + question_id + submission_id`，Hub 按已连接提出人校验任务归属、blocked 状态、问题版本及回答内容。该问题存在时，「继续」不能绕过回答。不同提交或不同载荷不能重复回答；相同提交重试只返回同一接收结果。
+- 回答和原任务的 `pending` 续接待办原子落盘后才回 `TaskAnswerReceipt`。执行者离线时仍保留待办，恢复可用后续派；原目标、步骤、验收、优先级和资源不变。**已提交仅表示已接收并进入续接，不代表任务完成。**
+- 发送失败/拒绝保留草稿；未收到回执时不允许改写结果未知的载荷，15秒后可重试同一提交。重连后的权威任务快照也可确认已接收。旧问题的回执不会修改新问题草稿。
+- 本地编译与隔离 Hub/TUI 回归不需要重启运行中的 Hub。安装替换、部署及实际窗口验收不在源码实施权限内。
+
 ### B1 当前任务指针
 - 每个会话（person × scope × peer）一个 `current_task: Option<id>`，存在 `log/task/_current.json`（hub 持有，重启可恢复）。
 - 显式设置：任务详情页回车、`/task <id>` → 绑定；`/task new` → 清空并下一句建新任务；任务 done/accepted/deleted → 自动清空。

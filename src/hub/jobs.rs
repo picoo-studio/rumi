@@ -185,13 +185,16 @@ impl Inner {
                 text: &job.text,
                 result,
                 kind,
+                review: !job.review_of.is_empty(),
                 scope,
                 submission_id: &job.submission_id,
                 ts,
             },
         );
         if let Some(mut record) = record {
-            if phase == "queued"
+            let confirmation_review = !job.review_of.is_empty() && record.confirmation.is_some();
+            if !confirmation_review
+                && phase == "queued"
                 && self.jobs.values().any(|other| {
                     other.id != job.id
                         && other.life == Life::Inflight
@@ -202,9 +205,11 @@ impl Inner {
             {
                 record.status = crate::jobs::task::TaskStatus::Running;
             }
-            record.priority = job.priority;
-            record.resources = job.resources.clone();
-            record.queue_seq = job.seq;
+            if !confirmation_review {
+                record.priority = job.priority;
+                record.resources = job.resources.clone();
+                record.queue_seq = job.seq;
+            }
             if let Err(error) = crate::jobs::task::save(&self.data, &record) {
                 crate::log_err(&self.data, &format!("任务调度信息保存失败：{error}"));
             }
@@ -243,19 +248,36 @@ impl Inner {
                     job.life == Life::Inflight
                         && !job.foreground
                         && !job.chat
+                        && (task.confirmation.is_none() || job.review_of.is_empty())
                         && crate::jobs::task::owner(&self.data, &job.id).as_deref()
                             == Some(&task.id)
                 }) {
                     task.job_id = active.id.clone();
                     task.status = "inflight".into();
                 }
-                if let Some(job) = self.jobs.get(&task.job_id) {
+                if let Some(job) = self
+                    .jobs
+                    .get(&task.job_id)
+                    .filter(|job| task.confirmation.is_none() || job.review_of.is_empty())
+                {
                     task.priority = job.priority;
                     task.resources = job.resources.clone();
                 }
                 task.queue_order = self.queue_order(&task.job_id);
                 task.todos = crate::jobs::load_plan(&self.data, &task.job_id);
-                let alive = self.jobs.contains_key(&task.job_id);
+                let pending_answer = task
+                    .confirmation
+                    .as_ref()
+                    .and_then(|confirmation| confirmation.answer.as_ref())
+                    .is_some_and(|answer| {
+                        crate::jobs::task::load(&self.data, &task.id).is_some_and(|record| {
+                            record
+                                .pending
+                                .iter()
+                                .any(|pending| pending.submission_id == answer.submission_id)
+                        })
+                    });
+                let alive = self.jobs.contains_key(&task.job_id) || pending_answer;
                 if crate::jobs::task::pause_orphan(task, alive) {
                     crate::jobs::task::mark_paused(&self.data, &task.id);
                 }
@@ -404,6 +426,99 @@ impl Inner {
         self.assign(runner, scope, who, to, text, flags);
     }
 
+    pub(super) fn answer_task(
+        &mut self,
+        who: &str,
+        answer: &crate::protocol::TaskAnswer,
+    ) -> Result<(), String> {
+        use crate::jobs::{control, task};
+        let record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
+        if record.source.from != who {
+            return Err("只能由原任务提出人回答".into());
+        }
+        let confirmation = record.confirmation.as_ref().ok_or("任务没有待确认问题")?;
+        // 已收取的同一提交可以重试，不受续接后的运行状态影响。
+        let duplicate = confirmation.answer.as_ref() == Some(answer);
+        if !duplicate
+            && self.jobs.values().any(|job| {
+                !job.foreground
+                    && !job.chat
+                    && job.review_of.is_empty()
+                    && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
+            })
+        {
+            return Err("原任务仍在执行或排队，不能回答".into());
+        }
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let parent = &confirmation.question.id;
+        let source = rows
+            .iter()
+            .find(|row| &row.id == parent)
+            .ok_or("任务链不完整")?;
+        let option = answer.choice.as_ref().and_then(|id| {
+            confirmation
+                .question
+                .options
+                .iter()
+                .find(|option| &option.id == id)
+        });
+        let mut text =
+            control::resume_prompt(&record.id, &record.goal, &record.result, Some(&record));
+        text.push_str(&format!(
+            "\n\n原任务确认回答（task_id={}，question_id={}，submission_id={}）：\n问题：{}\n",
+            record.id, answer.question_id, answer.submission_id, confirmation.question.prompt,
+        ));
+        if let Some(option) = option {
+            text.push_str(&format!("选择：{} — {}\n", option.id, option.label));
+        }
+        if !answer.text.trim().is_empty() {
+            text.push_str(&format!("输入：{}\n", answer.text));
+        }
+        text.push_str(&format!(
+            "原验收标准不变：{}\n仅按本次明确回答的范围续接；回答已接收不代表任务完成。",
+            record.acceptance.join("；"),
+        ));
+        let reroute = rows
+            .iter()
+            .find(|row| row.id == record.id)
+            .is_some_and(|root| source.from != root.from);
+        let runner = if reroute {
+            text.push_str(
+                "\n这条任务来自交接链。先重做一次意图识别，再交给最合适的执行者；不要从头重跑。",
+            );
+            RUMI.to_string()
+        } else {
+            source.runner.clone()
+        };
+        control::answer(
+            &self.data,
+            who,
+            answer,
+            task::PendingContinuation {
+                parent: parent.clone(),
+                runner: runner.clone(),
+                text,
+                iter: source.iter.saturating_add(1),
+                loop_on: true,
+                loop_max: crate::agent::job_loop::DEFAULT_MAX,
+                edit: crate::protocol::is_rumi(&runner) && self.editors.contains(who),
+                rumi: crate::protocol::is_rumi(&runner),
+                submission_id: answer.submission_id.clone(),
+                to: (record.scope == "dm").then(|| record.runner.clone()),
+                ..Default::default()
+            },
+        )?;
+        self.schedule();
+        self.publish_tasks();
+        Ok(())
+    }
+
     pub(super) fn control_task(
         &mut self,
         who: &str,
@@ -455,6 +570,38 @@ impl Inner {
         };
         crate::jobs::control::check(action, status, alive)?;
         let rec = crate::jobs::task::load(&self.data, &task.id);
+        if matches!(action, TaskAction::Resume | TaskAction::Start)
+            && rec
+                .as_ref()
+                .and_then(|rec| rec.confirmation.as_ref())
+                .is_some_and(|confirmation| confirmation.answer.is_none())
+        {
+            return Err("请先回答进展区的待确认问题".into());
+        }
+        if matches!(action, TaskAction::Resume | TaskAction::Start)
+            && rec.as_ref().is_some_and(|record| {
+                record
+                    .confirmation
+                    .as_ref()
+                    .and_then(|confirmation| confirmation.answer.as_ref())
+                    .is_some_and(|answer| {
+                        record
+                            .pending
+                            .iter()
+                            .any(|pending| pending.submission_id == answer.submission_id)
+                    })
+            })
+        {
+            if rec
+                .as_ref()
+                .is_some_and(|record| record.status == crate::jobs::task::TaskStatus::Paused)
+            {
+                crate::jobs::control::record(&self.data, &task.id, action, who, &task.job_id)?;
+            }
+            self.schedule();
+            self.publish_tasks();
+            return Ok(());
+        }
         match action {
             TaskAction::Delete => {
                 // 链上记 cleared（task_list / view / pending_tasks 都认），记录标 deleted；落盘后重启也不回来。
@@ -1334,23 +1481,21 @@ impl Inner {
         let verdict = relation_error
             .map(|reason| crate::agent::job_loop::Verdict::Blocked { reason })
             .unwrap_or_else(|| {
-                {
-                    let source_status = if job.review_of.is_empty() {
-                        None
-                    } else {
-                        crate::agent::job_loop::task_result_status(&job.text)
-                    };
-                    let source_status = source_status.as_deref();
-                    crate::agent::job_loop::review(&crate::agent::job_loop::Input {
-                        failed: phase == Phase::Error,
-                        text: &full,
-                        loop_on: job.loop_on,
-                        iter: job.iter,
-                        max: job.loop_max,
-                        review: !job.review_of.is_empty(),
-                        source_status,
-                    })
-                }
+                let source_status = if job.review_of.is_empty() {
+                    None
+                } else {
+                    crate::agent::job_loop::task_result_status(&job.text)
+                };
+                let source_status = source_status.as_deref();
+                crate::agent::job_loop::review(&crate::agent::job_loop::Input {
+                    failed: phase == Phase::Error,
+                    text: &full,
+                    loop_on: job.loop_on,
+                    iter: job.iter,
+                    max: job.loop_max,
+                    review: !job.review_of.is_empty(),
+                    source_status,
+                })
             });
         let runner = job.runner.clone();
         job.task |= crate::agent::job_loop::is_task(&full)
@@ -1448,6 +1593,48 @@ impl Inner {
                 let shown = room_line(&full, &reason);
                 self.emit_terminal(&job, phase, shown);
                 self.mark_blocked(&job, &reason);
+                let question = crate::agent::job_loop::question(&full);
+                let owner = crate::jobs::task::owner(&self.data, &job.id);
+                match question {
+                    Ok(question) => {
+                        if let Some(mut record) = owner
+                            .as_deref()
+                            .and_then(|id| crate::jobs::task::load(&self.data, id))
+                        {
+                            record.confirmation = question.map(|mut question| {
+                                // 每轮问题版本由 Hub 分配，不信任模型生成的ID。
+                                question.id = job.id.clone();
+                                crate::protocol::TaskConfirmation {
+                                    question,
+                                    answer: None,
+                                }
+                            });
+                            if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                                self.review_error(
+                                    &job.asker,
+                                    &format!("确认问题保存失败：{error}"),
+                                );
+                            }
+                            self.publish_tasks();
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(mut record) = owner
+                            .as_deref()
+                            .and_then(|id| crate::jobs::task::load(&self.data, id))
+                        {
+                            record.confirmation = None;
+                            if let Err(save_error) = crate::jobs::task::save(&self.data, &record) {
+                                self.review_error(
+                                    &job.asker,
+                                    &format!("失效确认问题保存失败：{save_error}"),
+                                );
+                            }
+                            self.publish_tasks();
+                        }
+                        self.review_error(&job.asker, &error);
+                    }
+                }
                 // 评审自身卡住不再二次 queue_review，避免 review→blocked→review 闭环。
                 if job.review_of.is_empty() {
                     self.queue_review(&job, Phase::Blocked, &full);
