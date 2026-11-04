@@ -25,10 +25,6 @@ impl Inner {
             || text.chars().count() > crate::agent::local_intent::MAX_CHARS
             || crate::agent::intent::steer_local(text).is_some()
             || crate::agent::intent::smalltalk(text, false)
-            || matches!(
-                crate::agent::intent::parse(text),
-                crate::agent::intent::Intent::Spawn | crate::agent::intent::Intent::NeedName
-            )
             || self
                 .contexts
                 .get("")

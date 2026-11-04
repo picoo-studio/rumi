@@ -278,24 +278,6 @@ pub(super) async fn run_rumi(
     let asked = prompt_text(&job.text);
     let prior = job.prior.clone();
     let rec = turn_rec(&job);
-    match if job.review || job.foreground {
-        Intent::Chat
-    } else {
-        intent::parse(&asked)
-    } {
-        Intent::Spawn => {
-            if let Some(name) = intent::spawn_name(&asked) {
-                hang_agent(&net, &name).await;
-                finish(&net, &job, Ok(intent::spawn_notice(&job.asker, &name))).await;
-                return;
-            }
-        }
-        Intent::NeedName => {
-            finish(&net, &job, Ok(intent::need_name_notice(&job.asker))).await;
-            return;
-        }
-        Intent::Edit | Intent::Chat | Intent::Unclear => {}
-    }
     bot_turn(
         &agent, &job, &net, bin, cwd, cancel, side, &asked, &prior, false, &log, rec,
     )
@@ -722,9 +704,12 @@ mod boundary_tests {
         let text = "咱们聊聊电影吧";
         let mut req = job(text);
         assert!(local_chat_candidate(&req, text));
-        for control in ["继续", "1", "停下", "改一下代码", "挂一个叫 ada 的 agent"] {
+        for control in ["继续", "1", "停下", "改一下代码"] {
             assert!(!local_chat_candidate(&req, control), "{control}");
         }
+        // 自然语言挂 agent 已移除；这类句子走普通 chat，不再当控制意图拦下。
+        assert!(local_chat_candidate(&req, "挂一个叫 ada 的 agent"));
+        assert!(local_chat_candidate(&req, "创建一个 agent"));
         for state in [
             r#"{"related_task":"task-a","tasks":[]}"#,
             r#"{"tasks":[{"id":"task-a"}]}"#,

@@ -96,18 +96,6 @@ pub(super) fn warm_mounted(name: &str, cwd: &std::path::Path) {
     }
 }
 
-pub(super) async fn hang_agent(net: &mpsc::Sender<ClientMsg>, name: &str) {
-    let _ = net
-        .send(ClientMsg::Mount {
-            name: name.to_string(),
-            on: true,
-            cwd: None,
-            context: None,
-        })
-        .await;
-    warm_mounted(name, &copilot::cwd());
-}
-
 pub(super) fn voice_dir(
     ui: &UiState,
     name: &str,

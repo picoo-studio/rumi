@@ -9,19 +9,12 @@ pub enum Intent {
     Edit,
     Chat,
     Unclear,
-    /// 对话里要现在挂一个 agent，名字已经说清。
-    Spawn,
-    /// 要挂 agent，但没给名字。
-    NeedName,
 }
 
 pub fn parse(text: &str) -> Intent {
     let t = text.trim();
     if t.is_empty() || refuses(t) {
         return Intent::Chat;
-    }
-    if let Some(kind) = agent_ask(t) {
-        return kind;
     }
     if edit_verb(t) || t.contains("自我完善") || t.contains("自己改") || states_want(t) {
         return Intent::Edit;
@@ -75,27 +68,6 @@ pub(crate) fn smalltalk(text: &str, has_tasks: bool) -> bool {
         ))
 }
 
-/// 名字说清才返回。没名字、在说功能本身，都不是。
-pub fn spawn_name(text: &str) -> Option<String> {
-    let t = text.trim();
-    if agent_ask(t) != Some(Intent::Spawn) {
-        return None;
-    }
-    called_name(t).or_else(|| agent_ident(t))
-}
-
-pub fn spawn_notice(asker: &str, name: &str) -> String {
-    address(asker, &spawn_body(name))
-}
-
-pub fn need_name_notice(asker: &str) -> String {
-    address(asker, "要挂 agent，说名字。")
-}
-
-fn spawn_body(name: &str) -> String {
-    format!("挂上了 {name}。断线还在。")
-}
-
 /// Second line while another rumi turn is still running.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Steer {
@@ -124,60 +96,6 @@ pub fn steer_local(text: &str) -> Option<Steer> {
     None
 }
 
-fn address(asker: &str, reply: &str) -> String {
-    let reply = reply.trim();
-    if asker.is_empty() || reply.starts_with(asker) {
-        reply.to_string()
-    } else {
-        format!("{asker}，{reply}")
-    }
-}
-
-fn agent_ask(t: &str) -> Option<Intent> {
-    if !wants_new_agent(t) || feature_talk(t) || asking(t) {
-        return None;
-    }
-    if called_name(t).or_else(|| agent_ident(t)).is_some() {
-        Some(Intent::Spawn)
-    } else {
-        Some(Intent::NeedName)
-    }
-}
-
-fn wants_new_agent(t: &str) -> bool {
-    if !t.to_ascii_lowercase().contains("agent") {
-        return false;
-    }
-    [
-        "创建",
-        "建一个",
-        "建个",
-        "新建",
-        "挂一个",
-        "挂个",
-        "加一个",
-        "加个",
-    ]
-    .iter()
-    .any(|s| t.contains(s))
-}
-
-fn feature_talk(t: &str) -> bool {
-    [
-        "命令",
-        "持久",
-        "意图",
-        "编辑器",
-        "改进",
-        "问题",
-        "不能",
-        "支持",
-        "判断",
-    ]
-    .iter()
-    .any(|s| t.contains(s))
-}
-
 fn asking(t: &str) -> bool {
     t.contains('？')
         || t.contains('?')
@@ -185,46 +103,6 @@ fn asking(t: &str) -> bool {
         || t.contains("为什么")
         || t.contains("如何")
         || t.contains("是什么")
-}
-
-fn called_name(t: &str) -> Option<String> {
-    for mark in ["名字是", "名字叫", "叫"] {
-        if let Some(name) = t.split(mark).nth(1).and_then(take_called) {
-            return Some(name);
-        }
-    }
-    None
-}
-
-fn take_called(s: &str) -> Option<String> {
-    let s = s.trim_start_matches(|c: char| c.is_whitespace() || "：:「\"'".contains(c));
-    let s = s.strip_prefix("一个").unwrap_or(s).trim_start();
-    let raw: String = s
-        .chars()
-        .take_while(|c| !c.is_whitespace() && !"，。！？、,.!?:：;；的」\"'".contains(*c))
-        .collect();
-    let raw = raw.trim_matches(|c: char| "「」\"'".contains(c));
-    usable_name(raw).then(|| raw.to_string())
-}
-
-fn agent_ident(t: &str) -> Option<String> {
-    let lower = t.to_ascii_lowercase();
-    let idx = lower.find("agent")?;
-    let after = t.get(idx + "agent".len()..)?;
-    // 逗号隔开也是名字：建个agent，max-bridge
-    let after = after.trim_start_matches(|c: char| {
-        c.is_whitespace() || matches!(c, '：' | ':' | '，' | ',' | '、')
-    });
-    let raw: String = after
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    (raw.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && usable_name(&raw))
-        .then_some(raw)
-}
-
-fn usable_name(name: &str) -> bool {
-    crate::protocol::valid_name(name) && name != "copilot" && !name.eq_ignore_ascii_case("agent")
 }
 
 fn refuses(t: &str) -> bool {
@@ -404,32 +282,19 @@ mod tests {
         assert_eq!(parse("写一首诗"), Intent::Chat);
         assert_eq!(parse("不要改这个"), Intent::Chat);
         assert_eq!(parse(""), Intent::Chat);
-        assert_eq!(parse("帮我创建一个叫 coder 的 agent"), Intent::Spawn);
-        assert_eq!(
-            spawn_name("帮我创建一个叫 coder 的 agent").as_deref(),
-            Some("coder")
-        );
-        assert_eq!(parse("建一个 agent 叫 scribe"), Intent::Spawn);
-        assert_eq!(spawn_name("创建 agent foo").as_deref(), Some("foo"));
-        assert_eq!(parse("创建一个 agent"), Intent::NeedName);
-        assert_eq!(spawn_name("创建一个 agent"), None);
+        // 自然语言挂 agent 已移除；只走 /agent。这些句子不再拦截。
+        assert_eq!(parse("帮我创建一个叫 coder 的 agent"), Intent::Chat);
+        assert_eq!(parse("建一个 agent 叫 scribe"), Intent::Chat);
+        assert_eq!(parse("创建一个 agent"), Intent::Chat);
         assert_eq!(
             parse("帮我建个agent，max-bridge，管理max-bridge这个项目的所有事情"),
-            Intent::Spawn
-        );
-        assert_eq!(
-            spawn_name("帮我建个agent，max-bridge，管理max-bridge这个项目的所有事情").as_deref(),
-            Some("max-bridge")
+            Intent::Chat
         );
         assert_eq!(
             parse("我感觉目前的/agent命令，有两个问题，1 不能持久化，没有永久存在 2 要支持我跟你对话期间，可以创建agent，你应该要帮我把意图判断改进一下"),
             Intent::Edit
         );
         assert_eq!(parse("怎么创建 agent"), Intent::Chat);
-        let n = spawn_notice("奇犽", "coder");
-        assert!(n.contains("挂上了 coder"), "{n}");
-        assert!(n.contains("断线还在"), "{n}");
-        assert!(need_name_notice("奇犽").contains("说名字"));
     }
 
     #[test]
