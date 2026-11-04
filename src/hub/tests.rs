@@ -2836,6 +2836,143 @@ async fn startup_failure_does_not_retry_or_promote_a_question_to_a_task() {
 }
 
 #[tokio::test]
+async fn iteration_legacy_blocked_task_control_restores_persisted_progress() {
+    use crate::protocol::{TaskAction, TaskIteration, TaskStep};
+    for action in [TaskAction::Start, TaskAction::Resume] {
+        for progress in [
+            None,
+            Some(TaskIteration {
+                current: 4,
+                total: None,
+                budget: 4,
+            }),
+            Some(TaskIteration {
+                current: 40,
+                total: Some(6),
+                budget: 4,
+            }),
+        ] {
+            let data = scratch();
+            let reason = "已到迭代上限（4），不再自动继续。";
+            let current = progress.map_or(4, |p| p.current);
+            crate::agent::archive::append_job_context(
+                &data,
+                1,
+                "legacy-blocked",
+                "alice",
+                "worker",
+                "blocked",
+                "原目标",
+                reason,
+                "",
+                current,
+                "task",
+                "room",
+            );
+            let before = crate::jobs::task::TaskRecord {
+                id: "legacy-blocked".into(),
+                goal: "原目标".into(),
+                title: "原目标".into(),
+                runner: "worker".into(),
+                scope: "room".into(),
+                source: crate::jobs::task::TaskSource {
+                    from: "alice".into(),
+                    ..Default::default()
+                },
+                status: crate::jobs::task::TaskStatus::Blocked,
+                result: reason.into(),
+                iteration: progress,
+                jobs: vec!["legacy-blocked".into()],
+                cursor: 2,
+                steps: vec![
+                    TaskStep {
+                        n: 1,
+                        title: "已完成".into(),
+                        status: crate::protocol::StepStatus::Done,
+                        ..Default::default()
+                    },
+                    TaskStep {
+                        n: 2,
+                        title: "待完成".into(),
+                        ..Default::default()
+                    },
+                ],
+                checkpoint: crate::agent::job_loop::Checkpoint {
+                    acceptance: "原验收".into(),
+                    pending: vec!["尚未完成".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            crate::jobs::task::save(&data, &before).unwrap();
+            let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+                .await
+                .unwrap();
+            let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+            until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+            let mut alice = Conn::join(hub.addr, "alice").await;
+            until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+            alice.send(&ClientMsg::Tasks).await;
+            let ServerMsg::Tasks { tasks, .. } =
+                until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { .. })).await
+            else {
+                unreachable!()
+            };
+            let task = tasks.iter().find(|task| task.id == before.id).unwrap();
+            assert_eq!(task.status, "blocked");
+            alice
+                .send(&ClientMsg::TaskControl {
+                    id: task.id.clone(),
+                    action,
+                    from: None,
+                })
+                .await;
+            let ServerMsg::Job {
+                job_id,
+                transcript,
+                text,
+                ..
+            } = until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+            else {
+                unreachable!()
+            };
+            let expected = TaskIteration {
+                current: current + 1,
+                total: progress.and_then(|p| p.total),
+                budget: 4,
+            };
+            assert_eq!(
+                task_state(&transcript)["iteration"],
+                serde_json::to_value(expected).unwrap()
+            );
+            assert!(text.contains("从第 2 步开始"));
+            let resumed = crate::jobs::task::load(&data, &before.id).unwrap();
+            assert_eq!(resumed.steps, before.steps);
+            assert_eq!(resumed.cursor, before.cursor);
+            assert_eq!(resumed.checkpoint, before.checkpoint);
+            assert_eq!(resumed.iteration, Some(expected));
+            result(&mut worker, &job_id,
+                r#"未完成
+RUMI_LOOP {"decision":"continue","task":"下一片","checkpoint":{"acceptance":"原验收","pending":["尚未完成"]}}"#,
+            ).await;
+            let ServerMsg::Job { transcript, .. } =
+                until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+            else {
+                unreachable!()
+            };
+            assert_eq!(task_state(&transcript)["iteration"]["current"], current + 2);
+            let continued = crate::jobs::task::load(&data, &before.id).unwrap();
+            assert_ne!(continued.status, crate::jobs::task::TaskStatus::Done);
+            assert_eq!(continued.iteration.unwrap().total, expected.total);
+            assert_eq!(continued.checkpoint.pending, ["尚未完成"]);
+            hub.shutdown().await;
+            drop((alice, worker));
+            std::fs::remove_dir_all(data).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn iteration_legacy_exhausted_budget_resumes_through_explicit_dispatch() {
     let data = scratch();
     crate::agent::archive::append_job_context(
@@ -6713,18 +6850,24 @@ RUMI_LOOP {"decision":"blocked","reason":"请原提出人决定"}"#,
         assert_eq!(crate::jobs::task::load(&data, &root).unwrap(), before);
         assert!(!saw_job(&mut worker).await, "旧版本不得派发任务");
     }
-    alice
-        .send(&ClientMsg::TaskControl {
-            id: root.clone(),
-            action: crate::protocol::TaskAction::Resume,
-            from: None,
-        })
+    for action in [
+        crate::protocol::TaskAction::Start,
+        crate::protocol::TaskAction::Resume,
+    ] {
+        alice
+            .send(&ClientMsg::TaskControl {
+                id: root.clone(),
+                action,
+                from: None,
+            })
+            .await;
+        until(
+            &mut alice,
+            |msg| matches!(msg, ServerMsg::Err { message } if message.contains("待确认")),
+        )
         .await;
-    until(
-        &mut alice,
-        |msg| matches!(msg, ServerMsg::Err { message } if message.contains("待确认")),
-    )
-    .await;
+        assert_eq!(crate::jobs::task::load(&data, &root).unwrap(), before);
+    }
     alice
         .send(&ClientMsg::TaskAnswer {
             answer: answer.clone(),

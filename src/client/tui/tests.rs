@@ -5,6 +5,46 @@ use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 use unicode_width::UnicodeWidthStr;
 
+#[test]
+fn legacy_iteration_blocked_list_space_sends_resume() {
+    for total in [None, Some(4)] {
+        let progress = crate::protocol::TaskIteration {
+            current: 4,
+            total,
+            budget: 4,
+        };
+        let task: crate::protocol::Task = serde_json::from_value(serde_json::json!({
+            "id": "legacy-blocked", "job_id": "legacy-blocked",
+            "scope": "room", "peer": null, "from": "alice", "runner": "worker",
+            "title": "原目标", "status": "blocked",
+            "result": "已到迭代上限（4），不再自动继续。",
+            "updated_ms": 1, "iteration": progress
+        }))
+        .unwrap();
+        let mut ui = sample();
+        ui.tasks.sync(vec![task]);
+        tasks::set_page(&mut ui, tasks::Page::Tasks);
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(120, 35)).unwrap();
+        terminal.draw(|frame| frame::draw(frame, &mut ui)).unwrap();
+        assert_eq!(
+            task_view::actions("blocked"),
+            vec![(crate::protocol::TaskAction::Resume, "继续 ␣")]
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut hist = input::InputHist::default();
+        handle_key(
+            &mut ui,
+            crossterm::event::Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+            &mut hist,
+            Some(&tx),
+            &mut None,
+        );
+        assert!(matches!(rx.try_recv().unwrap(),
+            ClientMsg::TaskControl { id, action: crate::protocol::TaskAction::Resume, from: None }
+            if id == "legacy-blocked"));
+    }
+}
+
 pub(super) fn image() -> Image {
     Image {
         data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=".into(),

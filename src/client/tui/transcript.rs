@@ -508,7 +508,7 @@ fn speech_settled(phase: Phase) -> bool {
     matches!(phase, Phase::Done | Phase::Error)
 }
 
-fn link_glyph(merged: bool, end: bool, row: usize) -> Option<&'static str> {
+pub(super) fn link_glyph(merged: bool, end: bool, row: usize) -> Option<&'static str> {
     if !merged {
         None
     } else if !end {
@@ -520,7 +520,11 @@ fn link_glyph(merged: bool, end: bool, row: usize) -> Option<&'static str> {
     }
 }
 
-fn peer_lead(indent: usize, glyph: Option<&'static str>, color: Color) -> Vec<Span<'static>> {
+pub(super) fn peer_lead(
+    indent: usize,
+    glyph: Option<&'static str>,
+    color: Color,
+) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     if let Some(glyph) = glyph {
         spans.push(Span::styled(glyph, Style::default().fg(color)));

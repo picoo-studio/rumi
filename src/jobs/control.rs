@@ -2,7 +2,7 @@
 //!
 //! - pause：取消当前 job，任务记 paused，cursor 不变，可续跑。
 //! - stop：任务记 cancelled，不可续跑。
-//! - start：planned / 未派发的 queued / paused 启动。
+//! - start：planned / 未派发的 queued / paused / blocked 启动；旧迭代预算不再拦截。
 //! - resume：从 cursor（第一个未完成步骤）接着跑，不重做已完成步骤。
 //!
 //! hub 只负责派发和取消；这里是纯判定 + 记录落盘，便于单测。
@@ -146,10 +146,10 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
         TaskAction::Start => {
             if alive {
                 Err("任务已经在执行或排队")
-            } else if matches!(status, "planned" | "queued" | "paused") {
+            } else if matches!(status, "planned" | "queued" | "paused" | "blocked") {
                 Ok(())
             } else {
-                Err("只能启动待开始或已暂停的任务")
+                Err("只能启动待开始、已暂停或阻塞的任务")
             }
         }
         TaskAction::Delete => {
@@ -599,6 +599,17 @@ mod tests {
         assert_eq!(rec.cursor, 3);
         assert_eq!(rec.steps, five(3).steps);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn legacy_iteration_blocked_can_start_without_bypassing_live_or_stopped_guards() {
+        assert!(check(TaskAction::Start, "blocked", false).is_ok());
+        assert!(check(TaskAction::Resume, "blocked", false).is_ok());
+        for action in [TaskAction::Start, TaskAction::Resume] {
+            assert!(check(action, "blocked", true).is_err());
+            assert!(check(action, "cancelled", false).is_err());
+            assert!(check(action, "cleared", false).is_err());
+        }
     }
 
     #[test]

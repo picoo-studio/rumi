@@ -815,6 +815,32 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let mut focused_row = None;
     for line in &detail {
         use super::task_view::Detail;
+        if let Detail::Addition { source, text, last } = line {
+            let indent = if width > 2 { 2 } else { 0 };
+            let mut rows = vec![(source.as_str(), ui.palette.dim)];
+            rows.extend(text.lines().map(|text| (text, ui.palette.mist)));
+            let mut row = 0;
+            for (text, color) in rows {
+                for content in paint::wrap_spans(
+                    vec![Span::styled(text.to_string(), Style::default().fg(color))],
+                    width - indent,
+                ) {
+                    let mut spans = super::transcript::peer_lead(
+                        indent,
+                        if indent > 0 {
+                            super::transcript::link_glyph(true, *last, row)
+                        } else {
+                            None
+                        },
+                        ui.palette.dim,
+                    );
+                    spans.extend(content);
+                    lines.push(Line::from(spans));
+                    row += 1;
+                }
+            }
+            continue;
+        }
         let mut action = None;
         let rendered;
         let (text, mut style) = match line {
@@ -840,6 +866,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             Detail::Body(t) => (t, Style::default()),
             Detail::Title(t) => (t, Style::default().add_modifier(Modifier::BOLD)),
             Detail::Goal(t) => (t, Style::default().fg(ui.palette.mist)),
+            Detail::Addition { .. } => unreachable!(),
             Detail::Progress(t) => (t, Style::default().fg(ui.palette.accent)),
             Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
             Detail::Choice(index, label) => {
@@ -3379,6 +3406,145 @@ mod tests {
     }
 
     #[test]
+    fn long_additions_keep_scrolling_and_confirmation_clicks_aligned() {
+        let mut ui = super::super::tests::sample();
+        let mut record = confirmation_task("a", "qa");
+        record.title = "main-goal".into();
+        record.goal = format!(
+            "main-goal\n\n新增要求（来源 job-a 第 1 轮）：\n{}",
+            (0..80)
+                .map(|i| format!("input-{i:03}\n"))
+                .collect::<String>()
+        );
+        let goal = record.goal.clone();
+        ui.tasks.sync(vec![record]);
+        open_task(&mut ui, "a");
+        let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(!ui
+            .tasks
+            .hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::AnswerChoice(_))));
+        let area = ui.tasks.detail;
+        let wheels = ui.tasks.detail_max / 3 + 2;
+        for _ in 0..wheels {
+            wheel(&mut ui, area.x, area.y, MouseEventKind::ScrollDown);
+        }
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(text(&terminal).contains("input-079"));
+        assert_eq!(ui.tasks.detail_scroll, ui.tasks.detail_max);
+        assert_eq!(ui.tasks.offset, 0);
+        let hit = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Action::AnswerChoice(1)))
+            .unwrap()
+            .0;
+        assert!(click(&mut ui, None, hit.x, hit.y));
+        assert_eq!(
+            ui.tasks.answers[&("a".into(), "qa".into())]
+                .choice
+                .as_deref(),
+            Some("2")
+        );
+        assert_eq!(ui.tasks.selected_task().unwrap().goal, goal);
+        assert!(!ui.want_restart && !ui.want_reload);
+    }
+
+    #[test]
+    fn additions_connect_and_wrap_after_updates_and_reconnect_in_all_color_levels() {
+        use crate::client::theme::{ColorLevel, Palette, ThemeKind};
+
+        for theme in [ThemeKind::Color, ThemeKind::Gray] {
+            for level in [
+                ColorLevel::TrueColor,
+                ColorLevel::Ansi256,
+                ColorLevel::Basic,
+                ColorLevel::None,
+            ] {
+                for width in [80, 120] {
+                    let mut ui = super::super::tests::sample();
+                    let mut terminal = Terminal::new(TestBackend::new(width, 100)).unwrap();
+                    for (round, title) in ["summary-one", "summary-two", "summary-three"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if round == 2 {
+                            ui = super::super::tests::sample();
+                        }
+                        ui.palette = Palette::resolve(theme, level);
+                        let mut record = task("append", "blocked");
+                        record.title = title.into();
+                        record.goal = format!(
+                            "main-goal\noriginal-body\n\n新增要求（来源 job-a 第 1 轮）：\nmain-goal\noriginal-body\n{}\n\n{}\n\n新增要求（来源 job-b 第 2 轮）：\nmain-goal\noriginal-body\n{}",
+                            "甲".repeat(90), "丙".repeat(35), "乙".repeat(95),
+                        );
+                        let goal = record.goal.clone();
+                        let snapshot = serde_json::to_string(&ServerMsg::Tasks {
+                            tasks: vec![record],
+                            pool: None,
+                        })
+                        .unwrap();
+                        super::super::net_apply::apply_server(
+                            &mut ui,
+                            serde_json::from_str(&snapshot).unwrap(),
+                        );
+                        set_page(&mut ui, Page::Tasks);
+                        ui.tasks.selected = Some("append".into());
+                        terminal
+                            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                            .unwrap();
+                        let rendered = text(&terminal);
+                        assert_eq!(rendered.matches(title).count(), 2, "{rendered}");
+                        assert_eq!(rendered.matches("main-goal").count(), 1, "{rendered}");
+                        assert_eq!(rendered.matches("original-body").count(), 1, "{rendered}");
+                        assert_eq!(ui.tasks.selected_task().unwrap().goal, goal);
+                        assert_eq!(ui.tasks.detail_max, 0, "{rendered}");
+                        let area = ui.tasks.detail;
+                        let buffer = terminal.backend().buffer();
+                        let mut positions = HashMap::new();
+                        for (symbol, count) in [("甲", 90), ("丙", 35), ("乙", 95)] {
+                            let mut rows = Vec::new();
+                            let mut found = 0;
+                            for y in area.y..area.bottom() {
+                                for x in area.x..area.right() {
+                                    if buffer[(x, y)].symbol() == symbol {
+                                        found += 1;
+                                        rows.push(y);
+                                        assert_eq!(buffer[(x, y)].fg, ui.palette.mist);
+                                    }
+                                }
+                            }
+                            assert_eq!(found, count, "{theme:?}/{level:?}/{width}");
+                            positions.insert(symbol, rows);
+                        }
+                        let last = positions["甲"].last().unwrap();
+                        let next = positions["丙"].first().unwrap();
+                        assert_eq!(*next, *last + 2, "{rendered}");
+                        assert_eq!(buffer[(area.x, last + 1)].symbol(), "│");
+                        let mut corners = 0;
+                        for y in area.y..area.bottom() {
+                            let cell = &buffer[(area.x, y)];
+                            if matches!(cell.symbol(), "│" | "└") {
+                                assert_eq!(cell.fg, ui.palette.dim);
+                                corners += usize::from(cell.symbol() == "└");
+                            }
+                        }
+                        assert_eq!(corners, 1, "{rendered}");
+                        assert!(!ui.want_restart && !ui.want_reload);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn detail_text_layers_survive_wrapping_and_color_fallbacks() {
         use crate::client::theme::{ColorLevel, Palette, ThemeKind};
         use ratatui::style::Color;
@@ -3436,23 +3602,33 @@ mod tests {
                         assert_eq!(found, count, "{theme:?}/{level:?}/{symbol}");
                         assert!(rows.len() > 1, "{symbol} should wrap");
                     }
-                    for (needle, symbol, fg) in [
-                        ("history-note", "h", ui.palette.dim),
-                        ("更新", "更", ui.palette.dim),
-                        ("acceptance-check", "a", Color::Reset),
+                    ui.tasks.detail_scroll = usize::MAX;
+                    terminal
+                        .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                        .unwrap();
+                    let buffer = terminal.backend().buffer();
+                    let visible: String = (area.y..area.bottom())
+                        .flat_map(|y| (area.x..area.right()).map(move |x| buffer[(x, y)].symbol()))
+                        .flat_map(str::chars)
+                        .filter(|ch| !ch.is_whitespace())
+                        .collect();
+                    for (needle, fg) in [
+                        ("history-note", ui.palette.dim),
+                        ("更新", ui.palette.dim),
+                        ("acceptance-check", Color::Reset),
                     ] {
-                        let y = (area.y..area.bottom())
-                            .find(|&y| {
-                                let row: String = (area.x..area.right())
-                                    .map(|x| buffer[(x, y)].symbol())
-                                    .collect();
-                                row.contains(needle)
-                            })
-                            .unwrap_or_else(|| panic!("missing {needle}"));
-                        let x = (area.x..area.right())
-                            .find(|&x| buffer[(x, y)].symbol() == symbol)
-                            .unwrap();
-                        assert_eq!(buffer[(x, y)].fg, fg, "{needle}");
+                        assert!(visible.contains(needle), "missing {needle}: {visible}");
+                        for symbol in needle.chars() {
+                            assert!(
+                                (area.y..area.bottom()).any(|y| {
+                                    (area.x..area.right()).any(|x| {
+                                        buffer[(x, y)].symbol() == symbol.to_string()
+                                            && buffer[(x, y)].fg == fg
+                                    })
+                                }),
+                                "{needle}/{symbol}"
+                            );
+                        }
                     }
                 }
             }

@@ -49,6 +49,11 @@ pub(super) enum Detail {
     Head(String),
     Title(String),
     Goal(String),
+    Addition {
+        source: String,
+        text: String,
+        last: bool,
+    },
     Progress(String),
     Body(String),
     Meta(String),
@@ -120,6 +125,58 @@ fn decision(out: &mut Vec<Detail>, confirmation: &crate::protocol::TaskConfirmat
     }
 }
 
+fn without_title<'a>(text: &'a str, title: &str) -> &'a str {
+    match text.split_once('\n') {
+        Some((first, rest)) if first.trim() == title => rest.trim(),
+        _ if text == title => "",
+        _ => text,
+    }
+}
+
+fn next_addition(text: &str, from: usize) -> Option<(usize, &str, usize)> {
+    const MARKER: &str = "\n\n新增要求（来源 ";
+    text[from..].match_indices(MARKER).find_map(|(offset, _)| {
+        let offset = from + offset;
+        let (header, body) = text[offset + MARKER.len()..].split_once('\n')?;
+        let (source, round) = header.strip_suffix(" 轮）：")?.rsplit_once(" 第 ")?;
+        if source.is_empty() || round.parse::<u32>().ok()? == 0 {
+            return None;
+        }
+        Some((offset, header, text.len() - body.len()))
+    })
+}
+
+fn goal(out: &mut Vec<Detail>, title: &str, text: &str) {
+    let mut addition = next_addition(text, 0);
+    let main = text[..addition.map_or(text.len(), |a| a.0)].trim();
+    let body = without_title(main, title);
+    if !body.is_empty() {
+        out.push(Detail::Blank);
+        out.push(Detail::Goal(body.to_string()));
+    }
+    while let Some((offset, header, start)) = addition {
+        let body = &text[start..];
+        // Skip a complete repeated snapshot before looking for the next boundary.
+        let body = [text[..offset].trim(), main]
+            .into_iter()
+            .filter(|previous| !previous.is_empty())
+            .find_map(|previous| {
+                body.strip_prefix(previous).filter(|rest| {
+                    rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n")
+                })
+            })
+            .unwrap_or(body);
+        let start = text.len() - body.len();
+        addition = next_addition(text, start);
+        let end = addition.map_or(text.len(), |a| a.0);
+        out.push(Detail::Addition {
+            source: format!("来源 {}", header.trim_end_matches("）：")),
+            text: text[start..end].trim().to_string(),
+            last: addition.is_none(),
+        });
+    }
+}
+
 /// 目标置顶，进展和决策归入步骤；旧问题无步骤归属时仍可展示。
 pub(super) fn detail(
     task: &Task,
@@ -166,20 +223,11 @@ pub(super) fn detail(
         })
         .or_else(|| steps.last().map(|s| s.n));
     let title = task.title.trim();
-    let goal = task.goal.trim();
-    let goal_body = match goal.split_once('\n') {
-        Some((first, rest)) if first.trim() == title => rest.trim(),
-        _ if goal == title => "",
-        _ => goal,
-    };
     let mut out = vec![
         Detail::Head("目标".into()),
         Detail::Title(title.to_string()),
     ];
-    if !goal_body.is_empty() {
-        out.push(Detail::Blank);
-        out.push(Detail::Goal(goal_body.to_string()));
-    }
+    goal(&mut out, title, task.goal.trim());
     if let Some(iteration) = task.iteration {
         out.push(Detail::Body(iteration.label()));
     }
@@ -433,6 +481,70 @@ mod tests {
         task.title.clear();
         task.goal = "完整正文".into();
         assert!(detail(&task, &[], None, "").contains(&Detail::Goal(task.goal)));
+    }
+
+    #[test]
+    fn additions_keep_only_new_input_and_preserve_sources_and_paragraphs() {
+        let mut task = task();
+        task.title = "主目标".into();
+        let original = "主目标\n原始正文";
+        let first = format!(
+            "{original}\n\n新增要求（来源 job-a 第 1 轮）：\n{original}\n新增输入\n\n保留段落"
+        );
+        task.goal = format!("{first}\n\n新增要求（来源 job-b 第 2 轮）：\n{first}\n第二次追加");
+        let before = task.clone();
+        let rows = detail(&task, &[], None, "");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, Detail::Addition { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(rows[1], Detail::Title("主目标".into()));
+        assert!(rows.contains(&Detail::Goal("原始正文".into())));
+        assert!(rows.contains(&Detail::Addition {
+            source: "来源 job-a 第 1 轮".into(),
+            text: "新增输入\n\n保留段落".into(),
+            last: false,
+        }));
+        assert!(rows.contains(&Detail::Addition {
+            source: "来源 job-b 第 2 轮".into(),
+            text: "第二次追加".into(),
+            last: true,
+        }));
+        assert_eq!(task.goal, before.goal);
+    }
+
+    #[test]
+    fn additions_do_not_deduplicate_partial_matches_or_parse_ordinary_prose() {
+        let mut task = task();
+        task.title = "主目标".into();
+        task.goal = "主目标\n\n新增要求（来源 job-a 第 1 轮）：\n主目标的补充\n完整内容".into();
+        assert!(detail(&task, &[], None, "").contains(&Detail::Addition {
+            source: "来源 job-a 第 1 轮".into(),
+            text: "主目标的补充\n完整内容".into(),
+            last: true,
+        }));
+        for body in [
+            "新增要求（来源 job-a 第 零 轮）：\n普通正文",
+            "新增要求（来源 job-a 第 0 轮）：\n普通正文",
+            "新增要求（来源  第 1 轮）：\n普通正文",
+            "段内新增要求（来源 job-a 第 1 轮）：\n普通正文",
+            "新增要求（来源 job-a 第 1 轮）：",
+        ] {
+            task.goal = format!("主目标\n\n{body}");
+            let rows = detail(&task, &[], None, "");
+            assert!(rows.contains(&Detail::Goal(body.into())), "{rows:?}");
+            assert!(!rows
+                .iter()
+                .any(|row| matches!(row, Detail::Addition { .. })));
+        }
+        task.goal = "主目标\n\n新增要求（来源 job-a 第 1 轮）：\n主目标".into();
+        assert!(detail(&task, &[], None, "").contains(&Detail::Addition {
+            source: "来源 job-a 第 1 轮".into(),
+            text: String::new(),
+            last: true,
+        }));
     }
 
     #[test]
