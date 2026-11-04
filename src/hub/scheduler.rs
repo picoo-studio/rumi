@@ -310,6 +310,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn similar_active_tasks_merge_but_unrelated_and_done_tasks_do_not() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            inner
+                .clients
+                .insert("owner-seat-fiction".into(), Outbox::new());
+            inner.clients.insert("worker-fiction".into(), Outbox::new());
+            let start = |inner: &mut Inner, text: &str| {
+                inner.start_independent(
+                    "owner-seat-fiction",
+                    "person-fiction",
+                    text.into(),
+                    "worker-fiction".into(),
+                    None,
+                    false,
+                    0,
+                    Vec::new(),
+                );
+            };
+            start(&mut inner, "Current 页面三个点下方要空一行");
+            let root = inner
+                .jobs
+                .values()
+                .min_by_key(|job| job.seq)
+                .unwrap()
+                .id
+                .clone();
+            start(&mut inner, "三个点上下都应该要一行");
+            let record = crate::jobs::task::load(&data, &root).unwrap();
+            assert_eq!(record.requirement_updates.len(), 1);
+            assert!(record.goal.contains("三个点上下都应该要一行"));
+            assert_eq!(crate::jobs::task::list(&data).len(), 1);
+            assert!(inner.clients["owner-seat-fiction"]
+                .inner
+                .lock()
+                .unwrap()
+                .q
+                .iter()
+                .any(|message| {
+                    serde_json::from_slice::<ServerMsg>(&message.frame[4..])
+                        .is_ok_and(|msg| matches!(msg, ServerMsg::Sys { text, .. } if text == format!("已并入 {root}")))
+                }));
+
+            start(&mut inner, "修复登录接口超时并补充重试");
+            assert_eq!(crate::jobs::task::list(&data).len(), 2);
+
+            let linked: Vec<_> = inner
+                .jobs
+                .values()
+                .filter(|job| crate::jobs::task::owner(&data, &job.id).as_deref() == Some(&root))
+                .map(|job| job.id.clone())
+                .collect();
+            for id in linked {
+                inner.jobs.remove(&id);
+            }
+            let mut record = crate::jobs::task::load(&data, &root).unwrap();
+            record.status = crate::jobs::task::TaskStatus::Done;
+            crate::jobs::task::save(&data, &record).unwrap();
+            start(&mut inner, "Current 页面三个点下方要空一行");
+            assert_eq!(crate::jobs::task::list(&data).len(), 3);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn pending_ack_recovery_does_not_enqueue_the_same_continuation_twice() {
         let hub = hub().await;
         let data;

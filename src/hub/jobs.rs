@@ -428,7 +428,158 @@ impl Inner {
         ) {
             return;
         }
+        if !chat
+            && self.merge_similar_task(
+                name,
+                runner,
+                scope,
+                who,
+                to.as_deref(),
+                &text,
+                &flags.submission_id,
+            )
+        {
+            return;
+        }
         self.assign(runner, scope, who, to, text, flags);
+    }
+
+    fn merge_similar_task(
+        &mut self,
+        session: &str,
+        runner: &str,
+        scope: Scope,
+        asker: &str,
+        to: Option<&str>,
+        text: &str,
+        submission_id: &str,
+    ) -> bool {
+        use crate::jobs::task::{self, RequirementUpdate, TaskStatus};
+
+        let scope_name = if scope == Scope::Room { "room" } else { "dm" };
+        let mut candidates: Vec<_> = task::list(&self.data)
+            .into_iter()
+            .filter(|record| {
+                !record.deleted
+                    && record.source.from == asker
+                    && record.scope == scope_name
+                    && record.runner == runner
+                    && matches!(
+                        record.status,
+                        TaskStatus::Queued | TaskStatus::Running | TaskStatus::Paused
+                    )
+                    && (task::similar_request(&record.original_request, text)
+                        || record
+                            .requirement_updates
+                            .iter()
+                            .any(|update| task::similar_request(&update.text, text)))
+            })
+            .collect();
+        if candidates.len() != 1 {
+            return false;
+        }
+        let record = candidates.pop().unwrap();
+        let previous = record.clone();
+        let update = RequirementUpdate {
+            source: submission_id.to_string(),
+            round: record.requirement_updates.len().saturating_add(1) as u32,
+            text: text.to_string(),
+            acceptance: String::new(),
+        };
+        let merged = match task::merge_requirement(&self.data, &record.id, update) {
+            Ok(record) => record,
+            Err(message) => {
+                self.send_to(session, &ServerMsg::Err { message });
+                return true;
+            }
+        };
+        let mut related: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                !job.foreground
+                    && !job.chat
+                    && job.review_of.is_empty()
+                    && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
+            })
+            .cloned()
+            .collect();
+        related.sort_by_key(|job| job.seq);
+
+        if let Some(job) = related.iter().rev().find(|job| job.life == Life::Queued) {
+            let id = job.id.clone();
+            let old_text = job.text.clone();
+            let old_goal = job.goal.clone();
+            let queued = self.jobs.get_mut(&id).unwrap();
+            queued.text = merged.goal.clone();
+            queued.goal = merged.goal.clone();
+            if let Err(message) = self.save_queue() {
+                let queued = self.jobs.get_mut(&id).unwrap();
+                queued.text = old_text;
+                queued.goal = old_goal;
+                if let Err(error) = task::save(&self.data, &previous) {
+                    crate::log_err(&self.data, &format!("归并回滚失败：{error}"));
+                }
+                self.send_to(session, &ServerMsg::Err { message });
+                return true;
+            }
+            self.remember_job(&id, "queued", "");
+        } else if let Some(job) = related.iter().rev().find(|job| job.life == Life::Inflight) {
+            let mut flags = AskFlags::task(None);
+            flags.parent = job.id.clone();
+            flags.iter = job.iter.saturating_add(1);
+            flags.loop_on = job.loop_on;
+            flags.loop_max = job.loop_max;
+            flags.edit = job.edit;
+            flags.task = true;
+            flags.managed = true;
+            flags.goal = Some(merged.goal.clone());
+            flags.priority = record.priority;
+            flags.resources = record.resources.clone();
+            flags.submission_id = submission_id.to_string();
+            let followup = format!(
+                "同一任务新增要求：\n{text}\n\n完整任务目标：\n{}",
+                merged.goal
+            );
+            if self
+                .assign(
+                    runner,
+                    scope,
+                    asker,
+                    to.map(str::to_string),
+                    followup,
+                    flags,
+                )
+                .is_none()
+            {
+                if let Err(error) = task::save(&self.data, &previous) {
+                    crate::log_err(&self.data, &format!("归并回滚失败：{error}"));
+                }
+                return true;
+            }
+        }
+
+        let notice = format!("已并入 {}", record.id);
+        let ts = now_ms();
+        if scope == Scope::Room {
+            self.note(&notice);
+        } else {
+            if let Some(peer) = to {
+                self.push_dm(
+                    asker,
+                    peer,
+                    Hist::Sys {
+                        text: notice.clone(),
+                        ts,
+                    },
+                );
+                let message = ServerMsg::Sys { text: notice, ts };
+                self.send_person(asker, &message);
+                self.send_person(peer, &message);
+            }
+        }
+        self.publish_tasks();
+        true
     }
 
     pub(super) fn answer_task(
