@@ -613,9 +613,6 @@ impl Inner {
                 );
             }
         }
-        if flags.iter > flags.loop_total.unwrap_or(flags.loop_max) {
-            return Err("重连恢复已到迭代上限；先核对已有工作".into());
-        }
         self.assign(
             &source.runner,
             scope,
@@ -749,7 +746,7 @@ impl Inner {
         from: Option<String>,
         to: Option<String>,
         loop_on: Option<bool>,
-        loop_max: Option<u32>,
+        _loop_max: Option<u32>,
     ) -> String {
         let text = text.trim().to_string();
         if text.is_empty() {
@@ -798,9 +795,6 @@ impl Inner {
             self.send_person(&peer, &msg);
             let mut flags = AskFlags::task(Some(session.to_string()));
             flags.loop_on = loop_on.unwrap_or(false);
-            if let Some(max) = loop_max {
-                flags.loop_max = crate::agent::job_loop::clamp_max(max);
-            }
             self.assign(&peer, Scope::Dm, &from, Some(peer.clone()), text, flags);
             return session.to_string();
         }
@@ -814,9 +808,6 @@ impl Inner {
         self.note(&dispatch_notice(&from, &text));
         let mut flags = AskFlags::task(Some(session.to_string()));
         flags.loop_on = loop_on.unwrap_or(false);
-        if let Some(max) = loop_max {
-            flags.loop_max = crate::agent::job_loop::clamp_max(max);
-        }
         let text = if flags.loop_on {
             self.resume_context(&from, &runner, text, &mut flags)
         } else {

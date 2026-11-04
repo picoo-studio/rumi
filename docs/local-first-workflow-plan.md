@@ -389,7 +389,7 @@ done
 
 ### 5.1 已有（接近「房间 + 闭环派活」编排）
 
-- `src/agent/job_loop.rs` + `RUMI_LOOP`：`continue` / `handoff` / `done` / `blocked`，含迭代上限。
+- `src/agent/job_loop.rs` + `RUMI_LOOP`：`continue` / `handoff` / `done` / `blocked`，轮数仅记录进度，不设硬上限。
 - `src/jobs.rs` / ledger、`rumi send`、HTTP assign：派发、留档与等待完成。
 - 进度汇报：`src/client/tui` 的进度/Note 通道与 `reporting_tests`；里程碑相关逻辑在 Copilot 执行路径上。
 - agents 职责文件（`~/.rumi/agents` / 仓库 `agents/`）、`permissions.json`、多后端与多设备进房入口。

@@ -219,7 +219,7 @@ pub enum ClientMsg {
         /// 省略表示这一次派发不开，房间里 @ 出来的任务另算。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         loop_on: Option<bool>,
-        /// 一条链最多几轮。省略用 hub 的默认。
+        /// Legacy field accepted for wire compatibility; no longer limits execution.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         loop_max: Option<u32>,
     },
@@ -851,6 +851,7 @@ pub struct Task {
 pub struct TaskIteration {
     pub current: u32,
     pub total: Option<u32>,
+    /// Legacy stored budget, retained for compatibility only.
     pub budget: u32,
 }
 
@@ -865,21 +866,11 @@ impl Default for TaskIteration {
 }
 
 impl TaskIteration {
-    pub fn limit(self) -> u32 {
-        self.total.unwrap_or(self.budget).max(1)
-    }
-
     pub fn label(self) -> String {
-        format!(
-            "第 {}/{} 轮{}",
-            self.current,
-            self.limit(),
-            if self.total.is_some() {
-                ""
-            } else {
-                "（预算）"
-            }
-        )
+        match self.total {
+            Some(total) => format!("第 {}/{} 轮（计划参考）", self.current, total),
+            None => format!("第 {} 轮", self.current),
+        }
     }
 }
 
@@ -1018,14 +1009,22 @@ mod task_scheduling_tests {
                     total: Some(6),
                     budget: 4,
                 },
-                "第 5/6 轮",
+                "第 5/6 轮（计划参考）",
             ),
             (
                 TaskIteration {
                     current: 4,
                     ..Default::default()
                 },
-                "第 4/4 轮（预算）",
+                "第 4 轮",
+            ),
+            (
+                TaskIteration {
+                    current: 33,
+                    total: Some(6),
+                    budget: 4,
+                },
+                "第 33/6 轮（计划参考）",
             ),
         ] {
             assert_eq!(progress.label(), label);

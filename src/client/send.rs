@@ -42,7 +42,6 @@ struct SendOpts {
     timeout: Duration,
     /// 默认开。失败或没做完会再派，直到验收、交接或卡住。
     loop_on: bool,
-    loop_max: u32,
     text: String,
 }
 
@@ -78,7 +77,6 @@ where
     let mut no_wait = false;
     let mut timeout = Duration::from_secs(600);
     let mut loop_on = true;
-    let mut loop_max = crate::agent::job_loop::DEFAULT_MAX;
     let mut help = false;
     let mut text = Vec::new();
 
@@ -103,16 +101,10 @@ where
             "--loop" => loop_on = true,
             "--no-loop" => loop_on = false,
             "--loop-max" => {
-                let n: u32 = next_flag(&mut it, "--loop-max")?
-                    .parse()
-                    .map_err(|_| "次数不对".to_string())?;
-                if n == 0 || n > crate::agent::job_loop::MAX_CAP {
-                    return Err(format!(
-                        "次数要在 1 到 {} 之间",
-                        crate::agent::job_loop::MAX_CAP
-                    ));
-                }
-                loop_max = n;
+                return Err(
+                    "--loop-max 已废弃：闭环不再限制轮数，请移除此参数；关闭闭环请用 --no-loop"
+                        .into(),
+                );
             }
             "--timeout" => {
                 let secs: u64 = next_flag(&mut it, "--timeout")?
@@ -151,7 +143,6 @@ where
         no_wait,
         timeout,
         loop_on,
-        loop_max,
         text,
     }))
 }
@@ -312,7 +303,7 @@ async fn execute(opts: SendOpts) -> i32 {
             Some(runner.clone()),
             opts.dm.clone(),
             Some(opts.loop_on),
-            Some(opts.loop_max),
+            None,
         )
         .await
     {
@@ -426,7 +417,6 @@ mod tests {
         assert!(opts.data.is_none());
         assert!(!opts.no_wait);
         assert!(opts.loop_on);
-        assert_eq!(opts.loop_max, crate::agent::job_loop::DEFAULT_MAX);
         assert_eq!(opts.timeout, Duration::from_secs(600));
 
         let opts = parse(&[
@@ -585,9 +575,11 @@ mod tests {
             .contains("未知参数"));
         assert_eq!(parse(&["--timeout", "0", "hi"]).timeout, Duration::ZERO);
         assert!(!parse(&["--no-loop", "hi"]).loop_on);
-        assert_eq!(parse(&["--loop-max", "2", "hi"]).loop_max, 2);
-        assert!(parse_send_args(args(&["--loop-max", "0", "hi"])).is_err());
-        assert!(parse_send_args(args(&["--loop-max", "99", "hi"])).is_err());
+        for value in ["0", "2", "99"] {
+            assert!(parse_send_args(args(&["--loop-max", value, "hi"]))
+                .unwrap_err()
+                .contains("--loop-max 已废弃"));
+        }
     }
 
     #[test]
@@ -780,7 +772,6 @@ mod tests {
             no_wait: false,
             timeout: Duration::from_secs(5),
             loop_on: true,
-            loop_max: crate::agent::job_loop::DEFAULT_MAX,
             text: text.into(),
         }
     }

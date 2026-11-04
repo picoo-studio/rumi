@@ -261,7 +261,7 @@ fn iteration_context(rec: Option<&TaskRecord>) -> String {
     let mut out = String::new();
     if let Some(progress) = rec.iteration {
         out.push_str(&format!(
-            "\n持久迭代进度：{}；总数和预算不得扩大。",
+            "\n持久迭代进度：{}；轮数仅供参考，不限制续跑，未验收须保留检查点。",
             progress.label()
         ));
     }

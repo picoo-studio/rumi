@@ -658,9 +658,6 @@ impl Inner {
             current: source.iter.max(1),
             ..Default::default()
         });
-        if progress.current >= progress.limit() {
-            return Err("迭代额度已用尽；断点已保留，任务尚未验收".into());
-        }
         let option = answer.choice.as_ref().and_then(|id| {
             confirmation
                 .question
@@ -944,24 +941,15 @@ impl Inner {
                     if let Some(progress) = record.iteration {
                         flags.loop_max = progress.budget;
                         flags.loop_total = progress.total;
-                        if !replay && progress.current >= progress.limit() {
-                            return Err("迭代额度已用尽；断点已保留，任务尚未验收".into());
-                        }
                         flags.iter = if replay {
                             progress.current
                         } else {
                             progress.current.saturating_add(1)
                         };
-                        if flags.iter > progress.limit() {
-                            return Err("迭代额度已用尽；断点已保留，任务尚未验收".into());
-                        }
                     }
                     flags.priority = record.priority;
                     flags.resources = record.resources.clone();
                     flags.depends_on = record.depends_on.clone();
-                }
-                if flags.iter > flags.loop_total.unwrap_or(flags.loop_max) {
-                    return Err("迭代额度已用尽；断点已保留，任务尚未验收".into());
                 }
                 flags.edit = crate::protocol::is_rumi(&task.runner) && self.editors.contains(who);
                 let text =
@@ -1363,23 +1351,6 @@ impl Inner {
             } else if flags.loop_total.is_none() {
                 flags.loop_max = crate::agent::job_loop::DEFAULT_MAX;
             }
-            if !flags.chat
-                && flags.review_of.is_empty()
-                && !flags.foreground
-                && flags.iter
-                    > flags
-                        .loop_total
-                        .unwrap_or_else(|| crate::agent::job_loop::clamp_max(flags.loop_max))
-            {
-                let error = ServerMsg::Err {
-                    message: "迭代额度已用尽；断点已保留，任务尚未验收".into(),
-                };
-                self.send_person(asker, &error);
-                if let Some(watch) = flags.watch.as_deref().filter(|watch| *watch != asker) {
-                    self.send_to(watch, &error);
-                }
-                return None;
-            }
         }
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
@@ -1409,7 +1380,7 @@ impl Inner {
                 watch: flags.watch,
                 relay_path: flags.relay_path,
                 loop_on: flags.loop_on,
-                loop_max: crate::agent::job_loop::clamp_max(flags.loop_max),
+                loop_max: flags.loop_max,
                 loop_total: flags.loop_total,
                 parent: flags.parent,
                 iter: flags.iter.max(1),
@@ -1868,9 +1839,6 @@ impl Inner {
                     failed: phase == Phase::Error,
                     text: &full,
                     loop_on: job.loop_on,
-                    iter: job.iter,
-                    max: job.loop_max,
-                    total: job.loop_total,
                     review: !job.review_of.is_empty(),
                     source_status,
                 })

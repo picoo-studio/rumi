@@ -145,6 +145,7 @@ impl Client {
     }
 
     /// [`Client::assign`] plus the closed loop. `loop_on` omitted leaves the hub default.
+    /// `loop_max` is retained for compatibility and no longer limits execution.
     pub async fn assign_with(
         &self,
         text: impl Into<String>,

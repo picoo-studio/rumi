@@ -47,6 +47,9 @@ pub(super) fn list_rows(statuses: &[&str]) -> (Vec<ListRow>, Vec<usize>) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Detail {
     Head(String),
+    Title(String),
+    Goal(String),
+    Progress(String),
     Body(String),
     Meta(String),
     Step(StepStatus, String),
@@ -135,6 +138,14 @@ pub(super) fn detail(
         )
     });
     let mut live = pause_note.as_deref().or(live.filter(|x| !x.is_empty()));
+    let progress = |text: &str| {
+        let text = format!("  {text}");
+        if paused {
+            Detail::Meta(text)
+        } else {
+            Detail::Progress(text)
+        }
+    };
     let target = task
         .confirmation
         .as_ref()
@@ -156,17 +167,18 @@ pub(super) fn detail(
         .or_else(|| steps.last().map(|s| s.n));
     let title = task.title.trim();
     let goal = task.goal.trim();
+    let goal_body = match goal.split_once('\n') {
+        Some((first, rest)) if first.trim() == title => rest.trim(),
+        _ if goal == title => "",
+        _ => goal,
+    };
     let mut out = vec![
         Detail::Head("目标".into()),
-        Detail::Body(if !goal.is_empty() && goal.starts_with(title) {
-            goal.to_string()
-        } else {
-            title.to_string()
-        }),
+        Detail::Title(title.to_string()),
     ];
-    if !goal.is_empty() && !goal.starts_with(title) {
+    if !goal_body.is_empty() {
         out.push(Detail::Blank);
-        out.push(Detail::Body(goal.to_string()));
+        out.push(Detail::Goal(goal_body.to_string()));
     }
     if let Some(iteration) = task.iteration {
         out.push(Detail::Body(iteration.label()));
@@ -215,7 +227,7 @@ pub(super) fn detail(
             }
             if s.status == StepStatus::Running {
                 if let Some(live) = live.take() {
-                    out.push(Detail::Meta(format!("  {live}")));
+                    out.push(progress(live));
                 }
             }
             for confirmation in &s.confirmations {
@@ -234,7 +246,7 @@ pub(super) fn detail(
             }
         }
         if let Some(live) = live {
-            out.push(Detail::Meta(format!("  {live}")));
+            out.push(progress(live));
         }
     }
     if !steps.iter().any(|s| Some(s.n) == target) {
@@ -384,8 +396,8 @@ mod tests {
             task.goal = "原始需求\n\n追加要求".into();
             let rows = detail(&task, &[], None, "");
             assert_eq!(rows[0], Detail::Head("目标".into()));
-            assert_eq!(rows[1], Detail::Body(title.into()));
-            assert!(rows.contains(&Detail::Body(task.goal.clone())));
+            assert_eq!(rows[1], Detail::Title(title.into()));
+            assert!(rows.contains(&Detail::Goal(task.goal.clone())));
             assert_eq!(
                 rows.iter()
                     .filter(|r| **r == Detail::Head("目标".into()))
@@ -397,9 +409,30 @@ mod tests {
         for goal in ["", "C", " C \n"] {
             task.goal = goal.into();
             let rows = detail(&task, &[], None, "");
-            assert_eq!(rows[1], Detail::Body("C".into()));
+            assert_eq!(rows[1], Detail::Title("C".into()));
             assert_eq!(rows[0], Detail::Head("目标".into()));
+            assert!(!rows.iter().any(|row| matches!(row, Detail::Goal(_))));
         }
+    }
+
+    #[test]
+    fn goal_deduplicates_only_a_complete_matching_first_line() {
+        let mut task = task();
+        task.title = "主目标".into();
+        for (goal, body) in [
+            ("主目标\n\n原始需求\n追加要求", "原始需求\n追加要求"),
+            ("主目标 \r\n原始需求", "原始需求"),
+            ("主目标的补充说明\n追加要求", "主目标的补充说明\n追加要求"),
+            ("不同首行\n主目标\n追加要求", "不同首行\n主目标\n追加要求"),
+        ] {
+            task.goal = goal.into();
+            let rows = detail(&task, &[], None, "");
+            assert_eq!(rows[1], Detail::Title(task.title.clone()));
+            assert!(rows.contains(&Detail::Goal(body.into())), "{rows:?}");
+        }
+        task.title.clear();
+        task.goal = "完整正文".into();
+        assert!(detail(&task, &[], None, "").contains(&Detail::Goal(task.goal)));
     }
 
     #[test]
@@ -515,7 +548,7 @@ mod tests {
                 .iter()
                 .position(|row| matches!(row, Detail::Step(StepStatus::Running, _)))
                 .unwrap();
-            let progress = Detail::Meta("  working".into());
+            let progress = Detail::Progress("  working".into());
             assert_eq!(rows[running + 1], progress);
             assert_eq!(rows.iter().filter(|row| **row == progress).count(), 1);
             if current + 1 < steps.len() {
@@ -537,13 +570,13 @@ mod tests {
             .iter()
             .rposition(|row| matches!(row, Detail::Step(_, _)))
             .unwrap();
-        assert_eq!(rows[last_step + 1], Detail::Meta("  waiting".into()));
+        assert_eq!(rows[last_step + 1], Detail::Progress("  waiting".into()));
 
         let rows = detail(&task, &[], Some("waiting"), "now");
         assert!(rows.windows(2).any(|pair| {
             pair == [
                 Detail::Head("步骤与进展".into()),
-                Detail::Meta("  waiting".into()),
+                Detail::Progress("  waiting".into()),
             ]
         }));
     }
@@ -585,6 +618,7 @@ mod tests {
                 assert!(rows.contains(&progress));
                 assert!(!rows.contains(&Detail::Head("进展".into())));
                 assert!(!rows.contains(&Detail::Meta("  正在执行".into())));
+                assert!(!rows.contains(&Detail::Progress("  正在执行".into())));
                 assert!(!rows.contains(&Detail::Body("正在执行".into())));
                 assert_eq!(detail(&task, steps, None, "now"), rows);
                 for status in ["queued", "inflight"] {

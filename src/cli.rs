@@ -244,7 +244,7 @@ rumi — 聊天室，本机 copilot 子进程回填
   --no-accept-dm        不接受私信触发本机 copilot
   --data DIR            历史目录，默认 ~/.rumi，也可用 RUMI_DATA
 
-rumi send：--from SOURCE（默认 Grok Bot，只写在通知里，不进房间）、--to RUNNER（不给且只有一个在线 agent 就用它，否则列出）、--dm PEER（改发私信，不看 --to）、--no-wait（派出去就退出）、--timeout SECS（默认 600）、--loop / --no-loop（默认开闭环）、--loop-max N（一条链最多几轮，默认 4，1 到 32）。房间留一行「从 SOURCE 收到：…」，过长会截断，完整任务进 Job。不写进入/离开。进度打在 stdout。闭环会等到验收、交接或卡住，不再停在第一轮。退出码 0 完成或已交接，1 失败或卡住，2 超时。
+rumi send：--from SOURCE（默认 Grok Bot，只写在通知里，不进房间）、--to RUNNER（不给且只有一个在线 agent 就用它，否则列出）、--dm PEER（改发私信，不看 --to）、--no-wait（派出去就退出）、--timeout SECS（默认 600）、--loop / --no-loop（默认开闭环，不限制轮数；--loop-max 已废弃，请移除此参数）。房间留一行「从 SOURCE 收到：…」，过长会截断，完整任务进 Job。不写进入/离开。进度打在 stdout。闭环会等到验收、交接或卡住，不再停在第一轮。退出码 0 完成或已交接，1 失败或卡住，2 超时。
 rumi jobs：列出数据目录里的派发，默认最近 20 条。rumi jobs ID 看一条，id 写开头且唯一即可。记录在 log/jobs，不改 log/chat，不改 hist.json。rumi log 相同。
 rumi device sync：读取 tailscale status --json，把当前 tailnet 设备名写入 {{data}}/linked-devices.json（默认 ~/.rumi）。可加 --data DIR。
 

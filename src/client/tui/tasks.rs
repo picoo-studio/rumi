@@ -691,7 +691,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         };
         let selected = Some(&task.id) == ui.tasks.selected.as_ref();
         let text = format!(
-            "{} {} {}{}{}",
+            "{} {} {}{}",
             if selected { "›" } else { " " },
             label(&task.status),
             if task.queue_order > 0 {
@@ -699,9 +699,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             } else {
                 String::new()
             },
-            task.iteration
-                .map(|progress| format!("{} ", progress.label()))
-                .unwrap_or_default(),
             crate::agent::copilot::one_line(&task.title)
         );
         row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
@@ -841,6 +838,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     .add_modifier(Modifier::BOLD),
             ),
             Detail::Body(t) => (t, Style::default()),
+            Detail::Title(t) => (t, Style::default().add_modifier(Modifier::BOLD)),
+            Detail::Goal(t) => (t, Style::default().fg(ui.palette.mist)),
+            Detail::Progress(t) => (t, Style::default().fg(ui.palette.accent)),
             Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
             Detail::Choice(index, label) => {
                 let selected = question
@@ -1765,7 +1765,7 @@ mod tests {
         for title in ["title-A", "title-B", "title-C"] {
             let mut record = task("renamed", "inflight");
             record.title = title.into();
-            record.goal = "original request\nadditional requirement".into();
+            record.goal = format!("{title}\noriginal request\nadditional requirement");
             let snapshot = ServerMsg::Tasks {
                 tasks: vec![record],
                 pool: None,
@@ -1804,28 +1804,32 @@ mod tests {
     }
 
     #[test]
-    fn iteration_snapshots_render_same_counter_in_list_and_detail_after_reconnect() {
+    fn iteration_snapshots_render_counter_only_in_detail_after_reconnect() {
         for progress in [
-            crate::protocol::TaskIteration {
-                current: 5,
+            Some(crate::protocol::TaskIteration {
+                current: 40,
                 total: Some(6),
                 budget: 4,
-            },
-            crate::protocol::TaskIteration {
-                current: 4,
+            }),
+            Some(crate::protocol::TaskIteration {
+                current: 33,
                 ..Default::default()
-            },
+            }),
+            None,
         ] {
             let mut record = task("counter", "blocked");
-            record.iteration = Some(progress);
+            record.iteration = progress;
             let encoded = serde_json::to_string(&ServerMsg::Tasks {
                 tasks: vec![record],
                 pool: None,
             })
             .unwrap();
-            for _ in 0..2 {
-                let mut ui = super::super::tests::sample();
-                let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+            let mut ui = super::super::tests::sample();
+            let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+            for round in 0..3 {
+                if round == 2 {
+                    ui = super::super::tests::sample();
+                }
                 super::super::net_apply::apply_server(
                     &mut ui,
                     serde_json::from_str(&encoded).unwrap(),
@@ -1836,7 +1840,17 @@ mod tests {
                     .draw(|frame| super::super::frame::draw(frame, &mut ui))
                     .unwrap();
                 let rendered = text(&terminal);
-                assert_eq!(rendered.matches(&progress.label()).count(), 2, "{rendered}");
+                let list = ui.tasks.list;
+                let buffer = terminal.backend().buffer();
+                let list_text: String = (list.y..list.bottom())
+                    .flat_map(|y| (list.x..list.right()).map(move |x| buffer[(x, y)].symbol()))
+                    .collect();
+                if let Some(progress) = progress {
+                    assert_eq!(rendered.matches(&progress.label()).count(), 1, "{rendered}");
+                    assert!(!list_text.contains(&progress.label()), "{list_text}");
+                } else {
+                    assert!(!rendered.contains("轮"), "{rendered}");
+                }
                 assert!(!ui.want_restart && !ui.want_reload);
             }
         }
@@ -3362,6 +3376,87 @@ mod tests {
         assert_eq!(row_style(&p, false, "done").fg, Some(p.dim));
         assert_eq!(row_style(&p, false, "accepted").fg, Some(p.dim));
         assert_ne!(p.mist, p.dim);
+    }
+
+    #[test]
+    fn detail_text_layers_survive_wrapping_and_color_fallbacks() {
+        use crate::client::theme::{ColorLevel, Palette, ThemeKind};
+        use ratatui::style::Color;
+
+        for theme in [ThemeKind::Color, ThemeKind::Gray] {
+            for level in [
+                ColorLevel::TrueColor,
+                ColorLevel::Ansi256,
+                ColorLevel::Basic,
+                ColorLevel::None,
+            ] {
+                for width in [80, 120] {
+                    let mut ui = super::super::tests::sample();
+                    ui.palette = Palette::resolve(theme, level);
+                    let mut record = task("j", "inflight");
+                    record.title = "T".repeat(90);
+                    record.goal =
+                        format!("{}\n{}\n{}", record.title, "G".repeat(170), "H".repeat(100));
+                    record.acceptance = vec!["acceptance-check".into()];
+                    record.steps = vec![crate::protocol::TaskStep {
+                        n: 1,
+                        title: "active-step".into(),
+                        status: StepStatus::Running,
+                        summary: "history-note".into(),
+                        ..Default::default()
+                    }];
+                    ui.bubbles.last_mut().unwrap().status = "Z".repeat(105);
+                    ui.tasks.sync(vec![record]);
+                    set_page(&mut ui, Page::Tasks);
+                    let mut terminal = Terminal::new(TestBackend::new(width, 50)).unwrap();
+                    terminal
+                        .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                        .unwrap();
+                    let buffer = terminal.backend().buffer();
+                    let area = ui.tasks.detail;
+                    for (symbol, count, fg, bold) in [
+                        ("T", 90, Color::Reset, true),
+                        ("G", 170, ui.palette.mist, false),
+                        ("H", 100, ui.palette.mist, false),
+                        ("Z", 105, ui.palette.accent, false),
+                    ] {
+                        let mut found = 0;
+                        let mut rows = std::collections::BTreeSet::new();
+                        for y in area.y..area.bottom() {
+                            for x in area.x..area.right() {
+                                let cell = &buffer[(x, y)];
+                                if cell.symbol() == symbol {
+                                    found += 1;
+                                    rows.insert(y);
+                                    assert_eq!(cell.fg, fg, "{theme:?}/{level:?}/{symbol}");
+                                    assert_eq!(cell.modifier.contains(Modifier::BOLD), bold);
+                                }
+                            }
+                        }
+                        assert_eq!(found, count, "{theme:?}/{level:?}/{symbol}");
+                        assert!(rows.len() > 1, "{symbol} should wrap");
+                    }
+                    for (needle, symbol, fg) in [
+                        ("history-note", "h", ui.palette.dim),
+                        ("更新", "更", ui.palette.dim),
+                        ("acceptance-check", "a", Color::Reset),
+                    ] {
+                        let y = (area.y..area.bottom())
+                            .find(|&y| {
+                                let row: String = (area.x..area.right())
+                                    .map(|x| buffer[(x, y)].symbol())
+                                    .collect();
+                                row.contains(needle)
+                            })
+                            .unwrap_or_else(|| panic!("missing {needle}"));
+                        let x = (area.x..area.right())
+                            .find(|&x| buffer[(x, y)].symbol() == symbol)
+                            .unwrap();
+                        assert_eq!(buffer[(x, y)].fg, fg, "{needle}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

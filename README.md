@@ -98,11 +98,12 @@ Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可
 私信任务、结果和 todos 只向双方发送；仅发起人可操作任务。此任务面板仅实现桌面端。
 
 迭代与验收分开：执行者仅在首轮 `RUMI_LOOP` 可声明 `"iteration":{"total":N}`（正整数）。
-明确总数显示「第 i/N 轮」，豁免默认 4 轮预算；总数一旦声明不可修改，续跑、交接和恢复均继承。
-未声明则显示「第 i/B 轮（预算）」并保留预算上限，不允许中途改为明确总数或扩大额度。
-到 N 或预算只停止继续派发，不代表业务验收成功；未完成保留任务状态和最新 `checkpoint`，
-恢复时注入原检查点。暂停、断线中断的轮次恢复不额外计数，已耗尽的额度不能靠反复续跑绕过。
-旧任务缺少迭代字段时兼容原有轮次与默认预算。cron 每次到点创建独立任务、从第 1 轮开始；
+明确总数显示「第 i/N 轮（计划参考）」；总数一旦声明不可修改，续跑、交接和恢复均继承。
+未声明则显示「第 i 轮」，不允许中途改为明确总数。轮数仅记录进度，不设硬上限；
+超过旧预算或计划总数仍可继续、交接、技术恢复、回答确认和手动续跑，不代表业务验收成功。
+未完成保留任务状态和最新 `checkpoint`，恢复时注入原检查点。暂停、断线中断的轮次恢复不额外计数。
+旧预算字段兼容读取但不再拦截，已耗尽任务可由用户主动续跑，不批量恢复旧任务。
+人工停止、超时和重复失败换路机制保留。cron 每次到点创建独立任务、从第 1 轮开始；
 同一次触发按 `last_due` 去重，任务内部续跑不会新增 cron 运行记录。
 需更新 Hub 与桌面客户端后生效；不会自动重启当前运行实例。
 
@@ -328,7 +329,7 @@ explicitly request `/reload`, `/restart`, or `/update`.
 
 `rumi send` does not join the room. It posts one system line and starts a job on an online agent. The default source is `Grok Bot` (`--from`); that label is not a peer. The room shows `从 Grok Bot 收到：…` (long text is truncated; the job keeps the full task). The dispatcher never appears in presence and never writes enter/leave.
 
-By default the dispatch stays in a closed loop (`--no-loop` turns it off, `--loop-max N` caps the chain, default 4). After each Copilot turn the hub reads a `RUMI_LOOP` decision and either continues the same chain, hands the task to another mounted agent, accepts it, or stops with a blocker. `rumi send` waits for accept, handoff, or blocked instead of the first `done`.
+By default the dispatch stays in a closed loop (`--no-loop` turns it off). Rounds track progress without a hard cap; `--loop-max` is deprecated and returns a migration error asking you to remove it. Legacy wire and stored budget fields remain readable but no longer limit execution. After each Copilot turn the hub reads a `RUMI_LOOP` decision and either continues the same chain, hands the task to another mounted agent, accepts it, or stops with a blocker. Manual stop, timeouts, and switching paths after repeated failures remain in place. `rumi send` waits for accept, handoff, or blocked instead of the first `done`.
 
 ### Several named agents
 
