@@ -110,19 +110,21 @@ impl Inner {
                 to,
                 priority,
                 resources,
+                depends_on,
             } => {
-                self.start_independent(name, &who, text, runner, to, false, priority, resources);
+                self.start_independent(name, &who, text, runner, to, false, priority, resources, depends_on);
             }
             ClientMsg::Talk { text, runner, to } => {
-                self.start_independent(name, &who, text, runner, to, true, 0, Vec::new());
+                self.start_independent(name, &who, text, runner, to, true, 0, Vec::new(), Vec::new());
             }
             ClientMsg::TaskUpdate {
                 id,
                 priority,
                 resources,
+                depends_on,
                 ..
             } => {
-                if let Err(message) = self.update_task(&who, &id, priority, resources) {
+                if let Err(message) = self.update_task(&who, &id, priority, resources, depends_on) {
                     self.send_to(name, &ServerMsg::Err { message });
                 }
             }
@@ -621,13 +623,14 @@ impl Inner {
                 id,
                 priority,
                 resources,
+                depends_on,
                 from,
             } => {
                 let who = from.unwrap_or_default().trim().to_string();
                 let reply = if who.is_empty() {
                     Err("缺少 --from".into())
                 } else {
-                    self.update_task(&who, &id, priority, resources)
+                    self.update_task(&who, &id, priority, resources, depends_on)
                 };
                 let msg = match reply {
                     Ok(()) => ServerMsg::Sys {

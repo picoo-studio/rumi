@@ -157,6 +157,7 @@ pub struct TaskRecord {
     pub runner: String,
     pub priority: i32,
     pub resources: Vec<String>,
+    pub depends_on: Vec<String>,
     pub queue_seq: u64,
     pub result: String,
     /// 范围与落点（rumi_plan.scope）。`scope` 字段是 room/dm。
@@ -792,6 +793,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             }
             task.priority = rec.priority;
             task.resources = rec.resources.clone();
+            task.depends_on = rec.depends_on.clone();
             task.status = super::control::effective(&task.status, &task.result, Some(rec));
             if task.status == "paused" {
                 task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
@@ -834,6 +836,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             updated_ms: row.updated_ms,
             priority: 0,
             resources: Vec::new(),
+            depends_on: Vec::new(),
             queue_order: 0,
             todos: Vec::new(),
             kind: "simple".into(),

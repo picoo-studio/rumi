@@ -219,6 +219,7 @@ impl Inner {
             if !confirmation_review {
                 record.priority = job.priority;
                 record.resources = job.resources.clone();
+                record.depends_on = job.depends_on.clone();
                 record.queue_seq = job.seq;
             }
             if let Err(error) = crate::jobs::task::save(&self.data, &record) {
@@ -274,6 +275,7 @@ impl Inner {
                 {
                     task.priority = job.priority;
                     task.resources = job.resources.clone();
+                    task.depends_on = job.depends_on.clone();
                 }
                 task.queue_order = self.queue_order(&task.job_id);
                 task.todos = crate::jobs::load_plan(&self.data, &task.job_id);
@@ -352,6 +354,7 @@ impl Inner {
         chat: bool,
         priority: i32,
         resources: Vec<String>,
+        depends_on: Vec<String>,
     ) {
         let text = text.trim().to_string();
         let runner = runner.trim();
@@ -385,6 +388,14 @@ impl Inner {
             );
             return;
         }
+        let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
+        let depends_on = match self.validate_dependencies(who, "", depends_on) {
+            Ok(dependencies) => dependencies,
+            Err(message) => {
+                self.send_to(name, &ServerMsg::Err { message });
+                return;
+            }
+        };
         let mut flags = AskFlags::task(None);
         flags.task = !chat;
         flags.managed = !chat;
@@ -392,6 +403,7 @@ impl Inner {
         flags.loop_on = !chat;
         flags.priority = priority;
         flags.resources = resources;
+        flags.depends_on = depends_on;
         flags.edit = crate::protocol::is_rumi(runner) && self.editors.contains(who) && !chat;
         let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
         let line = ServerMsg::Msg {
@@ -441,6 +453,7 @@ impl Inner {
             return;
         }
         if !chat
+            && flags.depends_on.is_empty()
             && self.merge_similar_task(
                 name,
                 runner,
@@ -548,6 +561,7 @@ impl Inner {
             flags.goal = Some(merged.goal.clone());
             flags.priority = record.priority;
             flags.resources = record.resources.clone();
+            flags.depends_on = record.depends_on.clone();
             flags.submission_id = submission_id.to_string();
             let followup = format!(
                 "同一任务新增要求：\n{text}\n\n完整任务目标：\n{}",
@@ -898,6 +912,7 @@ impl Inner {
                 if let Some(record) = &rec {
                     flags.priority = record.priority;
                     flags.resources = record.resources.clone();
+                    flags.depends_on = record.depends_on.clone();
                 }
                 flags.edit = crate::protocol::is_rumi(&task.runner) && self.editors.contains(who);
                 let text =
@@ -1305,6 +1320,7 @@ impl Inner {
                 foreground: flags.foreground,
                 priority: flags.priority,
                 resources: flags.resources,
+                depends_on: flags.depends_on,
                 held: false,
             },
         );
@@ -1876,6 +1892,7 @@ impl Inner {
                     if let Some(record) = crate::jobs::task::load(&self.data, &owner) {
                         linked.priority = record.priority;
                         linked.resources = record.resources;
+                        linked.depends_on = record.depends_on;
                     }
                 }
             }
@@ -1982,6 +1999,7 @@ impl Inner {
         flags.goal = Some(goal);
         flags.priority = job.priority;
         flags.resources = job.resources.clone();
+        flags.depends_on = job.depends_on.clone();
         if let Some(id) = owner {
             if self.jobs.values().any(|active| {
                 !active.foreground
@@ -2073,6 +2091,7 @@ impl Inner {
         flags.goal = Some(linked.goal.clone());
         flags.priority = linked.priority;
         flags.resources = linked.resources.clone();
+        flags.depends_on = linked.depends_on.clone();
         let prompt = handoff_prompt(&job.id, &sender, &job.text, task);
         self.assign(&target, Scope::Room, &sender, None, prompt, flags);
     }

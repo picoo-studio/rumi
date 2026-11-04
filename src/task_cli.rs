@@ -21,6 +21,7 @@ struct Opts {
     limit: usize,
     priority: Option<i32>,
     resources: Option<Vec<String>>,
+    depends_on: Option<Vec<String>>,
 }
 
 pub(crate) async fn entry(args: &[String]) -> i32 {
@@ -33,6 +34,7 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
         limit: 20,
         priority: None,
         resources: None,
+        depends_on: None,
     };
     let mut words = Vec::new();
     let mut it = args.iter();
@@ -64,6 +66,13 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
             }
             "--clear-resources" => {
                 opts.resources = Some(Vec::new());
+                Ok(())
+            }
+            "--depends-on" => {
+                val("--depends-on").map(|v| opts.depends_on.get_or_insert_with(Vec::new).push(v))
+            }
+            "--clear-depends-on" => {
+                opts.depends_on = Some(Vec::new());
                 Ok(())
             }
             other if other.starts_with('-') => Err(format!("未知参数 {other}")),
@@ -156,6 +165,9 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
         rec.resources.join(", "),
         rec.goal.trim()
     );
+    if !rec.depends_on.is_empty() {
+        out.push_str(&format!("依赖：{}\n", rec.depends_on.join(", ")));
+    }
     if !rec.scope_note.is_empty() {
         out.push_str(&format!("范围：{}\n", rec.scope_note));
     }
@@ -210,10 +222,10 @@ fn show(data: &Path, id: &str) -> i32 {
 }
 
 async fn control(data: &Path, opts: &Opts, id: &str, action: Option<TaskAction>) -> i32 {
-    if action.is_none() && opts.priority.is_none() && opts.resources.is_none() {
-        return fail("update 需要 --priority 或 --resource / --clear-resources");
+    if action.is_none() && opts.priority.is_none() && opts.resources.is_none() && opts.depends_on.is_none() {
+        return fail("update 需要 --priority、--resource / --clear-resources 或 --depends-on / --clear-depends-on");
     }
-    if action.is_some() && (opts.priority.is_some() || opts.resources.is_some()) {
+    if action.is_some() && (opts.priority.is_some() || opts.resources.is_some() || opts.depends_on.is_some()) {
         return fail("调度参数请用 update，未执行控制动作");
     }
     let from = opts
@@ -244,6 +256,7 @@ async fn control(data: &Path, opts: &Opts, id: &str, action: Option<TaskAction>)
             id: id.into(),
             priority: opts.priority,
             resources: opts.resources.clone(),
+            depends_on: opts.depends_on.clone(),
             from: Some(from),
         },
     };
@@ -272,7 +285,7 @@ fn print_help() {
     println!(
         "rumi task [list] [--limit N]\n\
          rumi task show <id>\n\
-         rumi task update <id> [--priority N] [--resource KEY ... | --clear-resources] [--from 名字]\n\
+         rumi task update <id> [--priority N] [--resource KEY ... | --clear-resources] [--depends-on ID ... | --clear-depends-on] [--from 名字]\n\
          rumi task stop|pause|start|resume|delete <id> [--from 名字] [--host H --port P --token T]\n\
          \n\
          pause 可续跑；stop 后不能续跑；resume 从上次未完成的步骤接着做；delete 只删已结束或已暂停的任务。"

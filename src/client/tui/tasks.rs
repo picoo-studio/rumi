@@ -1494,8 +1494,8 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
                 return Ok(());
             }
         }
-        let (arg, priority, resources) = if chat {
-            (arg, 0, Vec::new())
+        let (arg, priority, resources, depends_on) = if chat {
+            (arg, 0, Vec::new(), Vec::new())
         } else {
             submission_options(arg)?
         };
@@ -1529,6 +1529,7 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
                 to,
                 priority,
                 resources,
+                depends_on,
             }
         };
         net.ok_or("没有发出去，请检查连接")?
@@ -1583,6 +1584,7 @@ fn task_command(arg: &str) -> Result<Option<ClientMsg>, &'static str> {
                 id: (*id).into(),
                 priority: Some(value.parse().map_err(|_| "优先级必须是32位整数")?),
                 resources: None,
+                depends_on: None,
                 from: None,
             }))
         }
@@ -1599,6 +1601,23 @@ fn task_command(arg: &str) -> Result<Option<ClientMsg>, &'static str> {
                 id: (*id).into(),
                 priority: None,
                 resources: Some(resources),
+                depends_on: None,
+                from: None,
+            }))
+        }
+        "depends_on" => {
+            let [_, id, value] = words.as_slice() else {
+                return Err("用法 /task depends_on 完整任务id 依赖id1,依赖id2（- 清空）");
+            };
+            Ok(Some(ClientMsg::TaskUpdate {
+                id: (*id).into(),
+                priority: None,
+                resources: None,
+                depends_on: Some(if *value == "-" {
+                    Vec::new()
+                } else {
+                    value.split(',').map(str::to_string).collect()
+                }),
                 from: None,
             }))
         }
@@ -1606,9 +1625,10 @@ fn task_command(arg: &str) -> Result<Option<ClientMsg>, &'static str> {
     }
 }
 
-fn submission_options(mut arg: &str) -> Result<(&str, i32, Vec<String>), &'static str> {
+fn submission_options(mut arg: &str) -> Result<(&str, i32, Vec<String>, Vec<String>), &'static str> {
     let mut priority = 0;
     let mut resources = Vec::new();
+    let mut depends_on = Vec::new();
     arg = arg.trim_start();
     while arg.starts_with("--") {
         let (flag, rest) = arg
@@ -1619,11 +1639,12 @@ fn submission_options(mut arg: &str) -> Result<(&str, i32, Vec<String>), &'stati
         match flag {
             "--priority" => priority = value.parse().map_err(|_| "优先级必须是32位整数")?,
             "--resource" if !value.is_empty() => resources.push(value.into()),
-            _ => return Err("任务选项仅支持 --priority 数值、--resource 资源"),
+            "--depends-on" if !value.is_empty() => depends_on.push(value.into()),
+            _ => return Err("任务选项仅支持 --priority 数值、--resource 资源、--depends-on 完整任务id"),
         }
         arg = rest.trim_start();
     }
-    Ok((arg, priority, resources))
+    Ok((arg, priority, resources, depends_on))
 }
 
 #[cfg(test)]
@@ -1806,6 +1827,7 @@ mod tests {
             updated_ms: 1,
             priority: 0,
             resources: Vec::new(),
+            depends_on: Vec::new(),
             queue_order: 0,
             todos: Vec::new(),
             kind: String::new(),

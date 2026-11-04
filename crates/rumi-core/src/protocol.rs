@@ -145,6 +145,8 @@ pub enum ClientMsg {
         priority: i32,
         #[serde(default)]
         resources: Vec<String>,
+        #[serde(default)]
+        depends_on: Vec<String>,
     },
     Talk {
         text: String,
@@ -164,6 +166,8 @@ pub enum ClientMsg {
         priority: Option<i32>,
         #[serde(default)]
         resources: Option<Vec<String>>,
+        #[serde(default)]
+        depends_on: Option<Vec<String>>,
         #[serde(default)]
         from: Option<String>,
     },
@@ -647,6 +651,9 @@ pub struct Task {
     pub priority: i32,
     #[serde(default)]
     pub resources: Vec<String>,
+    /// Exact task ids that must finish successfully before this task starts.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     /// Global pending order; zero means not queued.
     #[serde(default)]
     pub queue_order: u64,
@@ -904,6 +911,7 @@ mod task_scheduling_tests {
             id: "exact".into(),
             priority: Some(-3),
             resources: Some(vec!["shared".into()]),
+            depends_on: Some(vec!["upstream".into()]),
             from: None,
         };
         let decoded: ClientMsg =

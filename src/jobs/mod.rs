@@ -177,6 +177,7 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
                 updated_ms: row.updated_ms,
                 priority: 0,
                 resources: Vec::new(),
+                depends_on: Vec::new(),
                 queue_order: 0,
                 todos: Vec::new(),
                 kind: String::new(),

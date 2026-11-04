@@ -211,6 +211,9 @@ pub(super) fn detail(
     if !task.resources.is_empty() {
         out.push(Detail::Meta(format!("资源：{}", task.resources.join(", "))));
     }
+    if !task.depends_on.is_empty() {
+        out.push(Detail::Meta(format!("依赖：{}", task.depends_on.join(", "))));
+    }
     let source = if task.source.is_empty() {
         String::new()
     } else {
@@ -263,6 +266,7 @@ mod tests {
             updated_ms: 0,
             priority: 0,
             resources: Vec::new(),
+            depends_on: Vec::new(),
             queue_order: 0,
             todos: Vec::new(),
             kind: String::new(),

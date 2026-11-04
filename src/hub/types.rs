@@ -31,6 +31,7 @@ pub(super) struct AskFlags {
     pub(super) foreground: bool,
     pub(super) priority: i32,
     pub(super) resources: Vec<String>,
+    pub(super) depends_on: Vec<String>,
 }
 
 impl AskFlags {
@@ -55,6 +56,7 @@ impl AskFlags {
             foreground: false,
             priority: 0,
             resources: Vec::new(),
+            depends_on: Vec::new(),
         }
     }
 }
@@ -100,6 +102,8 @@ pub(super) struct Job {
     pub(super) priority: i32,
     #[serde(default)]
     pub(super) resources: Vec<String>,
+    #[serde(default)]
+    pub(super) depends_on: Vec<String>,
     #[serde(default)]
     pub(super) held: bool,
 }
