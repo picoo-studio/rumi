@@ -214,7 +214,7 @@ async fn receipt_precedes_backend_events_and_queue_has_correlated_status() {
             assert!(log.contains(&job.text), "receipt is not persistent");
             assert!(job.status.contains("runner-fiction 正在处理"));
             if index == 1 {
-                // 同 runner 不再互斥：无资源/任务链冲突时直接占空闲槽。
+                // 执行者相同也可并行：无资源/任务链冲突时直接占空闲槽。
                 assert!(job.life == Life::Inflight);
             }
             let pool = inner.task_pool("observer-fiction");
@@ -4012,7 +4012,7 @@ async fn same_runner_second_ask_runs_without_waiting_for_done() {
         id: String::new(),
     })
     .await;
-    // 同 runner 不再互斥：第二条无需等第一条结束即派发。
+    // 执行者相同也可并行：第二条无需等第一条结束即派发。
     let next = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
     assert!(matches!(next, ServerMsg::Job { text, .. } if text == "two"));
     a.send(&ClientMsg::Prog {
@@ -4052,7 +4052,7 @@ async fn same_runner_second_ask_runs_without_waiting_for_stop() {
         id: String::new(),
     })
     .await;
-    // 同 runner 不再互斥：第二条无需等第一条结束即派发。
+    // 执行者相同也可并行：第二条无需等第一条结束即派发。
     let next = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
     assert!(matches!(next, ServerMsg::Job { text, .. } if text == "two"));
     a.send(&ClientMsg::Prog {
