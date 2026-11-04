@@ -602,12 +602,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     let shell = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
+        .constraints([Constraint::Length(1), Constraint::Min(0)])
         .split(inner);
     draw_agents(frame, ui, shell[0]);
     let columns = Layout::default()
@@ -617,7 +612,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             Constraint::Length(2),
             Constraint::Min(0),
         ])
-        .split(shell[3]);
+        .split(shell[1]);
     let list_area = Rect {
         x: columns[0].x.saturating_add(2),
         y: columns[0].y + columns[0].height.min(1),
@@ -2059,8 +2054,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Current", "Tasks", "Cron"]
         );
-        assert_eq!(text(&terminal).lines().nth(1).unwrap().trim(), "○/○/○");
+        assert!(text(&terminal).lines().nth(1).unwrap().trim().is_empty());
+        assert_eq!(text(&terminal).lines().nth(2).unwrap().trim(), "○/○/○");
+        assert!(text(&terminal).lines().nth(3).unwrap().trim().is_empty());
         assert!(!click(&mut ui, None, 1, 1));
+        assert!(!click(&mut ui, None, 1, 2));
+        assert!(!click(&mut ui, None, 1, 3));
         assert!(!text(&terminal).contains("goal-first"));
         let tab = ui.tasks.tabs[1];
         assert!(click(&mut ui, None, tab.x, tab.y));
@@ -2178,15 +2177,16 @@ mod tests {
             .expect("task page should keep pool snapshot circles");
         assert!(rows[circles].contains("运行中 ○/○/○"), "{rendered}");
         assert_eq!(rendered.matches("○/○/○").count(), 1, "{rendered}");
+        let list = ui.tasks.list;
+        assert_eq!(list.y, ui.tasks.agent_bar.bottom() + 1);
+        for x in list.x..list.right() {
+            assert_eq!(terminal.backend().buffer()[(x, list.y - 1)].symbol(), " ");
+        }
+        assert_eq!(circles, ui.tasks.list.y as usize, "{rendered}");
         assert!(
-            circles
-                .checked_sub(1)
-                .and_then(|index| rows.get(index))
-                .is_some_and(|row| row.trim().is_empty()),
+            !rendered.contains("任务名｜状态｜阻塞｜下一步"),
             "{rendered}"
         );
-        assert_eq!(circles, ui.tasks.list.y as usize, "{rendered}");
-        assert!(!rendered.contains("任务名｜状态｜阻塞｜下一步"), "{rendered}");
     }
 
     #[test]
@@ -2635,6 +2635,63 @@ mod tests {
     }
 
     #[test]
+    fn task_secondary_tabs_leave_one_blank_row_before_list_and_hits_align() {
+        for (width, height) in [(45, 12), (80, 20), (120, 26)] {
+            let mut ui = super::super::tests::sample();
+            ui.tasks.sync(vec![task("a", "queued"), task("b", "queued")]);
+            set_page(&mut ui, Page::Tasks);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let list = ui.tasks.list;
+            assert_eq!(list.y, ui.tasks.agent_bar.bottom() + 1);
+            assert_eq!(ui.tasks.detail.y + 1, list.y);
+            assert_eq!(list.bottom() + 1, ui.tasks.page_area.bottom());
+            for x in list.x..list.right() {
+                assert_eq!(terminal.backend().buffer()[(x, list.y - 1)].symbol(), " ");
+            }
+            assert!(text(&terminal)
+                .lines()
+                .nth(list.y as usize)
+                .unwrap()
+                .trim_start()
+                .starts_with("待开始"));
+            assert!(!ui.tasks.hits.iter().any(|(rect, action)| {
+                matches!(action, Action::Select(_)) && rect.y == list.y - 1
+            }));
+            let (filter, _) = ui
+                .tasks
+                .hits
+                .iter()
+                .find(|(_, action)| {
+                    matches!(action, Action::Filter(Some(agent)) if agent == "worker")
+                })
+                .unwrap()
+                .clone();
+            assert!(click(&mut ui, None, filter.x, filter.y));
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert_eq!(ui.tasks.agent.as_deref(), Some("worker"));
+            assert_eq!(ui.tasks.list, list);
+            let hits = ui.tasks.hits.clone();
+            for (rect, action) in hits {
+                let Action::Select(id) = action else {
+                    continue;
+                };
+                assert!(text(&terminal)
+                    .lines()
+                    .nth(rect.y as usize)
+                    .unwrap()
+                    .contains(&format!("goal-{id}")));
+                assert!(click(&mut ui, None, rect.x, rect.y));
+                assert_eq!(ui.tasks.selected.as_deref(), Some(id.as_str()));
+            }
+        }
+    }
+
+    #[test]
     fn task_list_padding_stays_blank_and_hits_follow_scrolled_rows() {
         let mut ui = super::super::tests::sample();
         ui.tasks
@@ -2646,7 +2703,7 @@ mod tests {
                 .draw(|frame| super::super::frame::draw(frame, &mut ui))
                 .unwrap();
             let list = ui.tasks.list;
-            assert_eq!(list.y, ui.tasks.agent_bar.y + 4);
+            assert_eq!(list.y, ui.tasks.agent_bar.y + 2);
             assert_eq!(list.bottom() + 1, ui.tasks.page_area.bottom());
             for y in [list.y - 1, list.bottom()] {
                 for x in list.x..list.right() {

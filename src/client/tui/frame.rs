@@ -24,7 +24,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         return;
     };
     let pool_area = Rect {
-        y: work.y.saturating_sub(1),
         height: work.height.min(1),
         width: work.width.saturating_sub(1),
         ..work
@@ -33,6 +32,11 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         Paragraph::new(super::activity::pool_line(ui, pool_area.width)),
         pool_area,
     );
+    let work = Rect {
+        y: work.y + work.height.min(2),
+        height: work.height.saturating_sub(2),
+        ..work
+    };
     let scrollbar_area = work;
     let work = Rect {
         width: work.width.saturating_sub(1),
@@ -474,7 +478,7 @@ mod tests {
                 assert_eq!(cell_x(&term, "○/○/○"), Some(indent as u16), "{output}");
                 assert_eq!(
                     cell_y(&term, &pool),
-                    Some(ui.transcript_origin.1 - 1),
+                    Some(ui.transcript_origin.1 - 2),
                     "{output}"
                 );
                 assert_eq!(pool_row.trim_end(), pool.trim_end(), "{output}");
@@ -495,14 +499,14 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let baseline = term.backend().buffer().clone();
-        let y = ui.transcript_origin.1 - 1;
+        let y = ui.transcript_origin.1 - 2;
         let name_x = ui
             .name_marks
             .iter()
             .find(|mark| mark.name == "bob")
             .unwrap()
             .x;
-        assert_eq!(y, 1, "circle uses the gap just below the page tabs");
+        assert_eq!(y, 2, "circle follows one blank row below the page tabs");
         assert_eq!(baseline[(name_x, y)].symbol(), "○");
         let geometry = (ui.transcript_origin, ui.transcript_size);
         for state in [
@@ -542,6 +546,64 @@ mod tests {
             ui.cursor = input.len();
             term.draw(|f| draw(f, &mut ui)).unwrap();
             assert_eq!(term.backend().buffer()[(name_x, y)].symbol(), "●");
+        }
+    }
+
+    #[test]
+    fn current_pool_has_one_blank_row_above_and_below_and_hit_targets() {
+        for (width, height) in [(80, 20), (32, 12)] {
+            let mut ui = sample();
+            ui.bubbles.truncate(1);
+            ui.bubbles[0].kind = Kind::Copilot;
+            ui.bubbles[0].phase = Phase::Error;
+            ui.bubbles[0].text = "error: boom".into();
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            term.draw(|f| draw(f, &mut ui)).unwrap();
+            let buffer = term.backend().buffer();
+            assert_eq!(cell_y(&term, "Current"), Some(0));
+            assert_eq!(cell_y(&term, "○/○/○"), Some(2));
+            assert_eq!(ui.transcript_origin.1, 4);
+            assert_eq!(cell_y(&term, "bob"), Some(4));
+            for y in [1, 3] {
+                for x in 0..width {
+                    assert_eq!(buffer[(x, y)].symbol(), " ");
+                    assert!(!super::in_transcript(&ui, x, y));
+                }
+            }
+            let name = ui.name_marks.iter().find(|m| m.name == "bob").unwrap();
+            assert_eq!(name.y, 4);
+            assert_eq!(buffer[(name.x, name.y)].symbol(), "b");
+            let reply = &ui.reply_marks[0];
+            assert_eq!(buffer[(reply.x + 1, reply.y)].symbol(), "↩");
+            let ask = &ui.ask_marks[0];
+            assert_eq!(buffer[(ask.x + 1, ask.y)].symbol(), "⚠");
+            assert!(super::in_transcript(&ui, reply.x, reply.y));
+            assert!(super::in_transcript(&ui, ask.x, ask.y));
+
+            let mut hist = InputHist {
+                items: Vec::new(),
+                pos: None,
+            };
+            let (x, y) = (reply.x + 1, reply.y);
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                handle_key(
+                    &mut ui,
+                    Event::Mouse(MouseEvent {
+                        kind,
+                        column: x,
+                        row: y,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    &mut hist,
+                    None,
+                    &mut None,
+                );
+            }
+            assert!(ui.input.starts_with("↩ "), "{}", ui.input);
+            assert!(ui.input.contains("error: boom"));
         }
     }
 
@@ -617,7 +679,7 @@ mod tests {
 
     #[test]
     fn pinned_activity_deduplicates_people_and_handles_small_windows() {
-        let mut term = Terminal::new(TestBackend::new(32, 8)).unwrap();
+        let mut term = Terminal::new(TestBackend::new(32, 9)).unwrap();
         let mut ui = sample();
         let mut other = ui.bubbles[1].clone();
         other.job_id = Some("second".into());
@@ -754,7 +816,7 @@ mod tests {
 
     #[test]
     fn own_words_sit_right_input_stays_left() {
-        let backend = TestBackend::new(72, 16);
+        let backend = TestBackend::new(72, 17);
         let mut term = Terminal::new(backend).unwrap();
         let mut ui = sample();
         ui.bubbles.insert(

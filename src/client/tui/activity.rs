@@ -246,7 +246,7 @@ mod tests {
                     let x = rows[y].find(&symbol).unwrap();
                     let current = (x, y, symbol.width(), 1);
                     assert_eq!(*geometry.get_or_insert(current), current);
-                    assert_eq!(y + 1, ui.transcript_origin.1 as usize);
+                    assert_eq!(y + 2, ui.transcript_origin.1 as usize);
                     let progress_y = rows
                         .iter()
                         .position(|row| row.contains(super::super::transcript::SPIN[spin]));
@@ -424,7 +424,7 @@ mod tests {
                     .lines()
                     .position(|row| row.contains("●/●/○"))
                     .unwrap();
-                assert_eq!(circle_y + 1, ui.transcript_origin.1 as usize);
+                assert_eq!(circle_y + 2, ui.transcript_origin.1 as usize);
                 let buffer = term.backend().buffer();
                 let right = ui.transcript_origin.0 + ui.transcript_size.0;
                 let row = output.lines().nth(circle_y).unwrap();

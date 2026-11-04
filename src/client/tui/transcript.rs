@@ -1096,7 +1096,7 @@ mod tests {
 
     #[test]
     fn system_line_is_rumi_dialogue() {
-        let backend = TestBackend::new(72, 16);
+        let backend = TestBackend::new(72, 18);
         let mut term = Terminal::new(backend).unwrap();
         let mut ui = sample();
         ui.bubbles.insert(
@@ -1482,7 +1482,7 @@ mod tests {
 
     #[test]
     fn nearby_turns_share_one_name() {
-        let backend = TestBackend::new(72, 18);
+        let backend = TestBackend::new(72, 19);
         let mut term = Terminal::new(backend).unwrap();
         let mut ui = sample();
         let t = 1_700_000_000_000;
