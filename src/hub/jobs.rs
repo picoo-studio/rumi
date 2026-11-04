@@ -245,7 +245,8 @@ impl Inner {
             let mut tasks = crate::jobs::task::view(&self.data, &rows, &self.person_of(name));
             for task in &mut tasks {
                 if let Some(active) = self.jobs.values().find(|job| {
-                    job.life == Life::Inflight
+                    task.status != "paused"
+                        && job.life == Life::Inflight
                         && !job.foreground
                         && !job.chat
                         && (task.confirmation.is_none() || job.review_of.is_empty())
@@ -2002,6 +2003,117 @@ pub(super) fn handoff_prompt(
         out.push_str(original);
     }
     out
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    use crate::protocol::TaskAction;
+
+    fn submit(inner: &mut Inner, runner: &str) -> String {
+        inner
+            .clients
+            .entry(runner.into())
+            .or_insert_with(Outbox::new);
+        let mut flags = AskFlags::task(None);
+        flags.managed = true;
+        flags.loop_on = false;
+        inner
+            .assign(runner, Scope::Room, "owner", None, "暂停测试".into(), flags)
+            .unwrap()
+    }
+
+    fn snapshot(inner: &Inner, id: &str) -> crate::protocol::Task {
+        let outbox = &inner.clients["owner"];
+        outbox.inner.lock().unwrap().q.clear();
+        inner.send_tasks("owner");
+        let queue = outbox.inner.lock().unwrap();
+        let frame = &queue.q.back().unwrap().frame;
+        let msg: ServerMsg = serde_json::from_slice(&frame[4..]).unwrap();
+        let ServerMsg::Tasks { tasks, .. } = msg else {
+            panic!("expected tasks snapshot");
+        };
+        tasks.into_iter().find(|task| task.id == id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn manual_pause_is_visible_before_ack_and_preserved_after_ack_and_reopen() {
+        for queued in [false, true] {
+            let data = std::env::temp_dir().join(format!("rumi-pause-{}", nid()));
+            let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+                .await
+                .unwrap();
+            {
+                let mut inner = hub.inner.lock().await;
+                inner.clients.insert("owner".into(), Outbox::new());
+                if queued {
+                    for runner in ["busy-a", "busy-b", "busy-c"] {
+                        submit(&mut inner, runner);
+                    }
+                }
+                let id = submit(&mut inner, "worker");
+                assert_eq!(inner.jobs[&id].life == Life::Queued, queued);
+                let before = crate::jobs::task::load(&data, &id).unwrap();
+                inner.control_task("owner", &id, TaskAction::Pause).unwrap();
+                let shown = snapshot(&inner, &id);
+                assert_eq!(shown.status, "paused");
+                assert_eq!(shown.result, "owner 手动暂停，可续跑");
+                if !queued {
+                    assert!(inner.jobs.contains_key(&id), "尚未收到取消回执");
+                    inner.finish_inflight("worker", &id, Phase::Error, STOPPED.into());
+                }
+                let reopened = snapshot(&inner, &id);
+                assert_eq!(reopened.status, "paused");
+                assert_eq!(reopened.result, shown.result);
+                let after = crate::jobs::task::load(&data, &id).unwrap();
+                assert_eq!(after.result, shown.result);
+                assert_eq!(after.steps, before.steps);
+                assert_eq!(after.cursor, before.cursor);
+                inner
+                    .control_task("owner", &id, TaskAction::Resume)
+                    .unwrap();
+                let resumed = snapshot(&inner, &id);
+                assert_ne!(resumed.status, "paused");
+                assert_ne!(resumed.job_id, id);
+                assert_eq!(resumed.steps, before.steps);
+                assert_eq!(resumed.cursor, before.cursor);
+            }
+            hub.shutdown().await;
+            std::fs::remove_dir_all(data).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_and_orphaned_pause_reasons_survive_reopened_snapshots() {
+        for orphaned in [false, true] {
+            let data = std::env::temp_dir().join(format!("rumi-pause-recovery-{}", nid()));
+            let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+                .await
+                .unwrap();
+            {
+                let mut inner = hub.inner.lock().await;
+                inner.clients.insert("owner".into(), Outbox::new());
+                let id = submit(&mut inner, "worker");
+                let job = inner.jobs.remove(&id).unwrap();
+                if !orphaned {
+                    inner.end_disconnected(&job);
+                }
+                let reason = if orphaned {
+                    crate::jobs::task::ORPHAN_NOTE
+                } else {
+                    crate::jobs::task::DISCONNECT_NOTE
+                };
+                for _ in 0..2 {
+                    let shown = snapshot(&inner, &id);
+                    assert_eq!(shown.status, "paused");
+                    assert_eq!(shown.result, reason);
+                    assert_eq!(crate::jobs::task::load(&data, &id).unwrap().result, reason);
+                }
+            }
+            hub.shutdown().await;
+            std::fs::remove_dir_all(data).unwrap();
+        }
+    }
 }
 
 #[cfg(test)]

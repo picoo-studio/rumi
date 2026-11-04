@@ -97,7 +97,8 @@ pub(super) fn detail(
     live: Option<&str>,
     updated: &str,
 ) -> Vec<Detail> {
-    let mut live = live.filter(|x| !x.is_empty());
+    let paused = task.status == "paused";
+    let mut live = live.filter(|x| !x.is_empty() && !paused);
     let goal = if task.goal.trim().is_empty() {
         &task.title
     } else {
@@ -156,6 +157,15 @@ pub(super) fn detail(
         out.push(Detail::Blank);
         out.push(Detail::Head("进展".into()));
         out.push(Detail::Body(live.to_string()));
+    }
+    if paused {
+        let reason = match task.result.trim() {
+            "" | crate::protocol::STOPPED => "原因未记录",
+            reason => reason,
+        };
+        out.push(Detail::Blank);
+        out.push(Detail::Head("进展".into()));
+        out.push(Detail::Body(format!("已暂停：{reason}")));
     }
     if let Some(confirmation) = &task.confirmation {
         out.push(Detail::Blank);
@@ -371,6 +381,43 @@ mod tests {
             let rows = detail(&task, steps, None, "now");
             assert_eq!(detail(&task, steps, Some(""), "now"), rows);
             assert!(!rows.contains(&Detail::Head("进展".into())));
+        }
+    }
+
+    #[test]
+    fn paused_progress_overrides_live_with_or_without_steps_and_disappears_on_resume() {
+        let mut task = task();
+        task.status = "paused".into();
+        let mut steps = steps();
+        steps[1].status = StepStatus::Running;
+        for steps in [steps.as_slice(), &[]] {
+            for reason in [
+                "alice 手动暂停，可续跑",
+                crate::jobs::task::DISCONNECT_NOTE,
+                crate::jobs::task::ORPHAN_NOTE,
+                "",
+                crate::protocol::STOPPED,
+            ] {
+                task.status = "paused".into();
+                task.result = reason.into();
+                let rows = detail(&task, steps, Some("正在执行"), "now");
+                let reason = match reason {
+                    "" | crate::protocol::STOPPED => "原因未记录",
+                    reason => reason,
+                };
+                let progress = Detail::Body(format!("已暂停：{reason}"));
+                assert!(rows
+                    .windows(2)
+                    .any(|pair| { pair == [Detail::Head("进展".into()), progress.clone()] }));
+                assert!(!rows.contains(&Detail::Meta("  正在执行".into())));
+                assert!(!rows.contains(&Detail::Body("正在执行".into())));
+                assert_eq!(detail(&task, steps, None, "now"), rows);
+                for status in ["queued", "inflight"] {
+                    task.status = status.into();
+                    let resumed = detail(&task, steps, None, "now");
+                    assert!(!resumed.contains(&progress));
+                }
+            }
         }
     }
 

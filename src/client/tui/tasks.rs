@@ -1663,6 +1663,32 @@ mod tests {
     }
 
     #[test]
+    fn temporary_title_prefix_renders_and_clears_on_formal_sync() {
+        let mut ui = super::super::tests::sample();
+        let mut temporary = task("draft", "inflight");
+        temporary.title = "[WIP] draft goal".into();
+        ui.tasks
+            .sync(vec![temporary.clone(), task("formal", "inflight")]);
+        set_page(&mut ui, Page::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = super::super::tests::frame_text(&terminal);
+        assert!(rendered.contains("[WIP] draft goal"));
+        assert!(rendered.contains("goal-formal"));
+        assert!(!rendered.contains("[WIP] goal-formal"));
+        temporary.title = "draft goal".into();
+        ui.tasks.sync(vec![temporary, task("formal", "inflight")]);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = super::super::tests::frame_text(&terminal);
+        assert!(rendered.contains("draft goal"));
+        assert!(!rendered.contains("[WIP]"));
+    }
+
+    #[test]
     fn pending_tasks_show_hub_order_priority_and_resources() {
         let mut ui = super::super::tests::sample();
         let mut first = task("first", "queued");

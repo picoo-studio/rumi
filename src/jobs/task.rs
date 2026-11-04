@@ -411,14 +411,16 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     // 确认属于执行任务；回传评审不能覆盖它的等待或已收取状态。
     let confirmation_review = (ev.review || ev.kind == "review") && rec.confirmation.is_some();
+    let pause_receipt = rec.status == TaskStatus::Paused
+        && (rec.pause_req || (ev.phase == "error" && ev.result == crate::protocol::STOPPED));
     if let Some(status) =
         TaskStatus::from_phase(ev.phase, ev.result).filter(|_| !confirmation_review)
     {
         rec.status = match status {
-            TaskStatus::Cancelled if rec.pause_req => TaskStatus::Paused,
+            _ if pause_receipt => TaskStatus::Paused,
             other => other,
         };
-        if !matches!(status, TaskStatus::Queued) {
+        if !matches!(status, TaskStatus::Queued | TaskStatus::Running) {
             rec.pause_req = false;
         }
         if rec.confirmation.as_ref().is_some_and(|confirmation| {
@@ -434,7 +436,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     if ev.phase == "cleared" {
         rec.pending.clear();
     }
-    if !ev.result.is_empty() && !confirmation_review {
+    if !ev.result.is_empty() && !confirmation_review && !pause_receipt {
         rec.result = ev.result.to_string();
     }
     rec.updated_ms = ev.ts;
@@ -714,6 +716,9 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             task.priority = rec.priority;
             task.resources = rec.resources.clone();
             task.status = super::control::effective(&task.status, &task.result, Some(rec));
+            if task.status == "paused" {
+                task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
+            }
         } else {
             task.status = super::control::effective(&task.status, &task.result, None);
         }
@@ -734,6 +739,11 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             "dm" if row.runner == person => (Scope::Dm, Some(row.from.clone())),
             _ => continue,
         };
+        let title = if row.task.starts_with("[WIP]") {
+            crate::agent::prompt::clip_head(&row.task, 600)
+        } else {
+            crate::agent::prompt::clip_head(&format!("[WIP] {}", row.task), 600)
+        };
         tasks.push(Task {
             id: row.id.clone(),
             job_id: row.id.clone(),
@@ -741,7 +751,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             peer,
             from: row.from.clone(),
             runner: row.runner.clone(),
-            title: crate::agent::prompt::clip_head(&row.task, 600),
+            title,
             status: row.phase.clone(),
             result: crate::agent::prompt::clip_ends(&row.result, 2000),
             updated_ms: row.updated_ms,
@@ -921,6 +931,53 @@ mod tests {
         assert_eq!(rec.jobs, vec!["a-1", "a-2"]);
         assert_eq!(rec.status, TaskStatus::Cancelled);
         assert_eq!(read_log(&data, "a-1").len(), 2);
+    }
+
+    #[test]
+    fn pause_reason_survives_terminal_receipts_until_explicit_resume_or_stop() {
+        use crate::protocol::TaskAction;
+        let data = tmp("pause-receipt");
+        for phase in ["queued", "inflight"] {
+            for terminal in ["error", "done"] {
+                let id = format!("{phase}-{terminal}");
+                on_job(&data, &ev(&id, "", phase, "task")).unwrap();
+                super::super::control::record(&data, &id, TaskAction::Pause, "alice", &id).unwrap();
+                // 迟到的运行态不撤销暂停请求。
+                on_job(&data, &ev(&id, "", "inflight", "task")).unwrap();
+                let mut receipt = ev(&id, "", terminal, "task");
+                receipt.result = if terminal == "error" {
+                    crate::protocol::STOPPED
+                } else {
+                    "执行完成"
+                };
+                let rec = on_job(&data, &receipt).unwrap();
+                assert_eq!(rec.status, TaskStatus::Paused);
+                assert_eq!(rec.result, "alice 手动暂停，可续跑");
+                assert!(!rec.pause_req);
+                let mut row = row(&id, "task", terminal, "room");
+                row.result = receipt.result.into();
+                let shown = view(&data, &[row], "alice").remove(0);
+                assert_eq!(shown.status, "paused");
+                assert_eq!(shown.result, rec.result);
+
+                receipt.phase = "error";
+                receipt.result = crate::protocol::STOPPED;
+                assert_eq!(on_job(&data, &receipt).unwrap().result, rec.result);
+                super::super::control::record(&data, &id, TaskAction::Resume, "alice", &id)
+                    .unwrap();
+                let next = format!("{id}-next");
+                let resumed = on_job(&data, &ev(&next, &id, "inflight", "task")).unwrap();
+                assert_eq!(resumed.status, TaskStatus::Running);
+                super::super::control::record(&data, &id, TaskAction::Stop, "alice", &next)
+                    .unwrap();
+                receipt.id = &next;
+                assert_eq!(
+                    on_job(&data, &receipt).unwrap().status,
+                    TaskStatus::Cancelled
+                );
+            }
+        }
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
@@ -1154,6 +1211,62 @@ mod tests {
     }
 
     #[test]
+    fn view_wip_only_decorates_temporary_titles() {
+        let data = tmp("view-wip");
+        let mut rows = vec![
+            row("chat-queued", "", "queued", "room"),
+            row("chat-running", "", "inflight", "room"),
+            row("chat-dm", "", "inflight", "dm"),
+            row("chat-prefixed", "", "inflight", "room"),
+            row("formal-queued", "task", "queued", "room"),
+            row("formal-running", "task", "inflight", "room"),
+            row("chat-done", "", "done", "room"),
+        ];
+        rows[3].task = "[WIP] existing".into();
+        let tasks = view(&data, &rows, "alice");
+        for id in ["chat-queued", "chat-running", "chat-dm"] {
+            let task = tasks.iter().find(|task| task.id == id).unwrap();
+            assert_eq!(task.title, format!("[WIP] 做 {id}"));
+        }
+        assert_eq!(
+            tasks
+                .iter()
+                .find(|task| task.id == "chat-prefixed")
+                .unwrap()
+                .title,
+            "[WIP] existing"
+        );
+        for id in ["formal-queued", "formal-running"] {
+            let task = tasks.iter().find(|task| task.id == id).unwrap();
+            assert_eq!(task.title, format!("做 {id}"));
+        }
+        assert!(!tasks.iter().any(|task| task.id == "chat-done"));
+        assert_eq!(rows[0].task, "做 chat-queued");
+        assert!(list(&data).is_empty());
+    }
+
+    #[test]
+    fn view_wip_disappears_when_promoted_or_finished() {
+        let data = tmp("view-wip-promotion");
+        let mut rows = vec![row("chat", "", "inflight", "room")];
+        assert_eq!(view(&data, &rows, "alice")[0].title, "[WIP] 做 chat");
+        let mut child = row("formal", "task", "inflight", "room");
+        child.parent = "chat".into();
+        child.updated_ms = 2;
+        rows.push(child);
+        let tasks = view(&data, &rows, "alice");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "chat");
+        assert_eq!(tasks[0].job_id, "formal");
+        assert_eq!(tasks[0].title, "做 chat");
+        assert_eq!(rows[0].task, "做 chat");
+
+        rows.pop();
+        rows[0].phase = "done".into();
+        assert!(view(&data, &rows, "alice").is_empty());
+    }
+
+    #[test]
     fn orphan_running_becomes_paused_not_error() {
         let data = tmp("orphan");
         let rows = vec![row("t-1", "task", "inflight", "room")];
@@ -1166,9 +1279,15 @@ mod tests {
         assert_eq!(tasks[0].result, ORPHAN_NOTE);
         mark_paused(&data, "t-1");
         assert_eq!(load(&data, "t-1").unwrap().status, TaskStatus::Paused);
+        let reopened = view(&data, &rows, "alice");
+        assert_eq!(reopened[0].status, "paused");
+        assert_eq!(reopened[0].result, ORPHAN_NOTE);
+        mark_paused(&data, "t-1");
+        assert_eq!(load(&data, "t-1").unwrap().result, ORPHAN_NOTE);
         let mut done = tasks[0].clone();
         done.status = "done".into();
         assert!(!pause_orphan(&mut done, false));
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

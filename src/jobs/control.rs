@@ -23,11 +23,7 @@ pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String
         .into();
     }
     match rec.map(|r| r.status) {
-        Some(TaskStatus::Paused)
-            if matches!(status, "error" | "queued" | "inflight" | "paused") =>
-        {
-            "paused".into()
-        }
+        Some(TaskStatus::Paused) => "paused".into(),
         Some(TaskStatus::Cancelled) if status == "error" => "cancelled".into(),
         Some(TaskStatus::Planned) if status.is_empty() => "planned".into(),
         _ if status == "error" && result == crate::protocol::STOPPED => "cancelled".into(),
@@ -249,7 +245,7 @@ pub fn verb(action: TaskAction) -> &'static str {
     }
 }
 
-/// 记一次控制动作：状态落盘 + 过程记录。pause 只打标记，等 job 终态到来时记成 paused。
+/// 记一次控制动作：状态与暂停原因落盘 + 过程记录，暂停后的取消回执不得覆盖原因。
 pub fn record(
     data: &Path,
     id: &str,
@@ -271,6 +267,7 @@ pub fn record(
             TaskAction::Pause => {
                 rec.pause_req = true;
                 rec.status = TaskStatus::Paused;
+                rec.result = format!("{who} 手动暂停，可续跑");
             }
             TaskAction::Stop => {
                 rec.pause_req = false;
@@ -475,12 +472,20 @@ mod tests {
         record(&data, "t1", TaskAction::Pause, "yj", "j1").unwrap();
         let rec = task::load(&data, "t1").unwrap();
         assert_eq!(rec.cursor, 3);
+        assert_eq!(rec.result, "yj 手动暂停，可续跑");
+        assert_eq!(rec.steps, five(3).steps);
         // job 被取消后旧链是 error/已停止，记录的 paused 优先。
         let status = effective("error", crate::protocol::STOPPED, Some(&rec));
         assert_eq!(status, "paused");
         assert!(check(TaskAction::Start, &status, false).is_ok());
         assert!(check(TaskAction::Resume, &status, false).is_ok());
         assert!(check(TaskAction::Pause, &status, false).is_err());
+        record(&data, "t1", TaskAction::Resume, "yj", "j1").unwrap();
+        let rec = task::load(&data, "t1").unwrap();
+        assert_eq!(rec.status, TaskStatus::Queued);
+        assert!(!rec.pause_req);
+        assert_eq!(rec.cursor, 3);
+        assert_eq!(rec.steps, five(3).steps);
         let _ = std::fs::remove_dir_all(&data);
     }
 
