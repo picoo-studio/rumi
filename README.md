@@ -179,16 +179,40 @@ cargo test --workspace milestone
 契约由框架给所有 agent 的房间、私信任务补充，已有自定义 `LOOP` 和旧角色文件同样生效，
 不覆盖职责文件；代码更新需运行实例重载后生效。
 
-Its description is `agents/rumi.md` in the data directory (`~/.rumi` by default).
-The repository's [agents/rumi.md](agents/rumi.md) seeds that file on first start;
-existing descriptions are never overwritten. Edit the data-directory file to
-change the next job without rebuilding. Its `ROOM_TOOLS`,
+The project [agents/rumi.md](agents/rumi.md) is the single source for rumi's
+definition. `AGENTS.md` contains project-wide rules and references that definition,
+not another copy. The hub and client read `agents/rumi.md` in the data directory
+(`~/.rumi` by default); link that entry to the project file to reuse the same
+definition for engineering and conversation. Project `.rumi` and `~/.rumi` are
+different data directories, not different definitions.
+
+On macOS/Linux, from the project root, create an entry only when none exists:
+
+```sh
+mkdir -p ~/.rumi/agents
+ln -s "$PWD/agents/rumi.md" ~/.rumi/agents/rumi.md
+# For --data .rumi instead:
+mkdir -p .rumi/agents
+ln -s ../../agents/rumi.md .rumi/agents/rumi.md
+```
+
+For an existing regular file, first merge its unique rules into the project
+definition and preserve a recovery copy before replacing the entry with a link.
+Do not overwrite an existing custom file or link. On Windows use a file symbolic
+link (which may require Developer Mode or elevated privileges). Initialization
+preserves existing links. Without an entry, standalone installations still seed
+the embedded default; that is a compatibility fallback, not project single-source
+setup. Both loaders follow the link on each read, so editing the project file
+changes the next job without rebuilding or restarting the TUI/hub. Move or repair
+the link if the project moves; unreadable required descriptions fail explicitly.
+Its `ROOM_TOOLS`,
 `ROOM_ONLY`, `STEER`, and `CONTEXT` sections hold the
 behavior prompts; code only selects modes and assembles context. Templates use
 `{asker}` and `{prior}` where applicable. Missing or empty required
 sections fail the job explicitly. A legacy nonempty `intent.txt` is migrated
-into `INTENT` when the description is first created; later changes belong in
-`agents/rumi.md`, not `intent.txt`. The filename is retained for compatibility.
+into `INTENT` when a standalone description is first created; merge that custom
+section before linking. Later changes belong in the project's `agents/rumi.md`,
+not `intent.txt`. The filename is retained for compatibility.
 `ROOM_TOOLS`, `ROOM_ONLY`, `STEER`, and `CONTEXT` drive `rumi-bot`; old
 `RUMI_CHAT` and `CLASSIFY` sections in existing files are ignored.
 `DISPATCH` holds rumi-bot's collaboration policy: decide whether to answer or

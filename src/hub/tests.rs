@@ -4017,6 +4017,95 @@ async fn bot_aliases_share_the_workspace_and_publish_one_answer() {
     hub.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn rumi_project_link_is_shared_by_edit_and_conversation_dispatch() {
+    let root = scratch();
+    let data = root.join(".rumi");
+    let source = root.join("agents/rumi.md");
+    let entry = data.join("agents/rumi.md");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    std::fs::write(&source, crate::agent::prompt::DEFAULT_AGENT).unwrap();
+    std::os::unix::fs::symlink("../../agents/rumi.md", &entry).unwrap();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut owner = Conn::edit(hub.addr, "owner").await;
+    until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let mut dispatcher = Conn::ghost(hub.addr).await;
+    until(&mut dispatcher, |m| matches!(m, ServerMsg::Ok { .. })).await;
+
+    for edit in [false, true] {
+        let body = crate::agent::prompt::DEFAULT_AGENT.replace(
+            "简短直接",
+            if edit {
+                "PROJECT_EDIT"
+            } else {
+                "PROJECT_CONVERSATION"
+            },
+        );
+        std::fs::write(&source, &body).unwrap();
+        if edit {
+            owner
+                .send(&ClientMsg::Say {
+                    text: "核对工程".into(),
+                    ask: true,
+                    runner: Some(RUMI.into()),
+                    id: String::new(),
+                })
+                .await;
+        } else {
+            dispatcher
+                .send(&ClientMsg::Assign {
+                    text: "核对会话".into(),
+                    runner: Some(RUMI.into()),
+                    from: Some("external".into()),
+                    to: None,
+                    loop_on: None,
+                    loop_max: None,
+                })
+                .await;
+        }
+        let ServerMsg::Job {
+            job_id,
+            asker,
+            scope,
+            rumi,
+            edit: actual_edit,
+            duty,
+            ..
+        } = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        assert!(rumi);
+        assert_eq!(actual_edit, edit);
+        assert_eq!(duty, body.trim());
+        assert_eq!(crate::agent::prompt::read_agent_from(&data).unwrap(), body);
+        owner
+            .send(&ClientMsg::Prog {
+                job_id: job_id.clone(),
+                scope,
+                asker,
+                to: None,
+                phase: Phase::Done,
+                text: "核对完成".into(),
+            })
+            .await;
+        until(&mut owner, |m| {
+            matches!(m, ServerMsg::Prog { job_id: id, phase: Phase::Done, .. } if id == &job_id)
+        })
+        .await;
+    }
+    assert_eq!(
+        std::fs::canonicalize(entry).unwrap(),
+        std::fs::canonicalize(source).unwrap()
+    );
+    hub.shutdown().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn rumi_edit_runs_on_editor_if_granted() {
     let hub = start_hub("127.0.0.1", 0, String::new(), scratch())

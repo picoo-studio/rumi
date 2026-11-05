@@ -194,7 +194,7 @@ impl State {
 
     fn task_order(task: &Task) -> (usize, u64) {
         (
-            super::task_view::group(&task.status),
+            super::task_view::group(super::task_view::list_status(task)),
             if task.queue_order == 0 {
                 u64::MAX
             } else {
@@ -724,7 +724,10 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ..columns[0]
     };
     ui.tasks.list = list_area;
-    let statuses: Vec<&str> = records.iter().map(|task| task.status.as_str()).collect();
+    let statuses: Vec<&str> = records
+        .iter()
+        .map(|task| super::task_view::list_status(task))
+        .collect();
     let (rows, _) = super::task_view::list_rows(&statuses);
     ui.tasks.list_max = rows.len().saturating_sub(list_area.height as usize);
     ui.tasks.offset = ui.tasks.offset.min(ui.tasks.list_max);
@@ -754,7 +757,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     format!("  {name}"),
                     Style::default().fg(ui.palette.dim),
                 )];
-                if *name == super::task_view::GROUPS[2] {
+                if *name == super::task_view::GROUPS[super::task_view::group("inflight")] {
                     spans.push(Span::raw(" "));
                     spans.extend(super::activity::pool_spans(ui));
                 }
@@ -900,6 +903,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let mut current_step_last = false;
     for (index, line) in detail.iter().enumerate() {
         use super::task_view::Detail;
+        if matches!(line, Detail::Head(_))
+            && matches!(detail.get(index + 1), Some(Detail::Title(_)))
+        {
+            continue;
+        }
         if matches!(line, Detail::Title(_)) {
             goal_start = lines.len();
         }
@@ -1067,7 +1075,25 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         }
         lines.extend(
             text.lines()
-                .flat_map(|t| paint::wrap_spans(vec![Span::styled(t.to_string(), style)], width))
+                .chain((text.is_empty() && matches!(line, Detail::Title(_))).then_some(""))
+                .enumerate()
+                .flat_map(|(row, t)| {
+                    let mut spans = Vec::new();
+                    if row == 0 && matches!(line, Detail::Title(_)) {
+                        if let Some(Detail::Head(header)) =
+                            index.checked_sub(1).and_then(|i| detail.get(i))
+                        {
+                            spans.push(Span::styled(
+                                format!("{header} "),
+                                Style::default()
+                                    .fg(ui.palette.mist)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                        }
+                    }
+                    spans.push(Span::styled(t.to_string(), style));
+                    paint::wrap_spans(spans, width)
+                })
                 .map(Line::from)
                 .collect::<Vec<_>>(),
         );
@@ -1181,6 +1207,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 .collect::<String>()
         })
         .collect();
+    let visible_lines = visible_lines
+        .into_iter()
+        .enumerate()
+        .map(|(row, line)| super::frame::highlight_selection(ui, row, line))
+        .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(visible_lines), detail_area);
     paint::scrollbar(
         frame,
@@ -1708,7 +1739,10 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
         .unwrap_or(0);
     let len = records.len() as isize;
     let next = ((current as isize + delta) % len + len) % len;
-    let statuses: Vec<&str> = records.iter().map(|task| task.status.as_str()).collect();
+    let statuses: Vec<&str> = records
+        .iter()
+        .map(|task| super::task_view::list_status(task))
+        .collect();
     let (_, at) = super::task_view::list_rows(&statuses);
     let task_index = next as usize;
     let next_index = at[task_index];
@@ -1840,7 +1874,9 @@ fn task_command(arg: &str) -> Result<Option<ClientMsg>, &'static str> {
             let [_, id, value] = words.as_slice() else {
                 return Err("用法 /task priority 完整任务id 数值");
             };
-            let code = value.parse().map_err(|_| "优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
+            let code = value
+                .parse()
+                .map_err(|_| "优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
             let priority = crate::jobs::task::priority_from_code(code)
                 .ok_or("优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
             Ok(Some(ClientMsg::TaskUpdate {
@@ -1903,7 +1939,9 @@ fn submission_options(
         let (value, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         match flag {
             "--priority" => {
-                let code = value.parse().map_err(|_| "优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
+                let code = value
+                    .parse()
+                    .map_err(|_| "优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
                 priority = Some(
                     crate::jobs::task::priority_from_code(code)
                         .ok_or("优先级仅支持 P0/P1/P2（输入 0/1/2）")?,
@@ -2015,6 +2053,132 @@ mod tests {
     }
 
     #[test]
+    fn wip_stays_pending_until_formal_sync_without_changing_execution() {
+        use super::super::task_view::{group, list_status, GROUPS};
+
+        for status in ["queued", "inflight", "running", "tool-wait"] {
+            let mut ui = super::super::tests::sample();
+            let mut draft = task("draft", status);
+            draft.title = "[WIP] draft goal".into();
+            draft.queue_order = 1;
+            let records = vec![
+                task("formal", "inflight"),
+                draft.clone(),
+                task("queued", "queued"),
+            ];
+            let snapshot = serde_json::to_string(&ServerMsg::Tasks {
+                tasks: records.clone(),
+                pool: None,
+            })
+            .unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+            for reconnect in [false, true] {
+                if reconnect {
+                    ui = super::super::tests::sample();
+                }
+                super::super::net_apply::apply_server(
+                    &mut ui,
+                    serde_json::from_str(&snapshot).unwrap(),
+                );
+                set_page(&mut ui, Page::Tasks);
+                let shown = ui.tasks.shown();
+                assert_eq!(
+                    shown
+                        .iter()
+                        .map(|task| task.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["formal", "draft", "queued"]
+                );
+                assert_eq!(
+                    shown
+                        .iter()
+                        .filter(|task| group(list_status(task)) == group("planned"))
+                        .count(),
+                    2
+                );
+                assert_eq!(
+                    shown
+                        .iter()
+                        .filter(|task| group(list_status(task)) == group("inflight"))
+                        .count(),
+                    1
+                );
+                assert_eq!(shown[1], draft);
+                terminal
+                    .draw(|f| super::super::frame::draw(f, &mut ui))
+                    .unwrap();
+                let list = ui.tasks.list;
+                let buffer = terminal.backend().buffer();
+                let mut section = None;
+                let mut found = false;
+                for y in list.y..list.bottom() {
+                    let mut row = String::new();
+                    let mut x = list.x;
+                    while x < list.right() {
+                        let symbol = buffer[(x, y)].symbol();
+                        row.push_str(symbol);
+                        x += unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16;
+                    }
+                    for name in GROUPS {
+                        if row.contains(name) {
+                            section = Some(name);
+                        }
+                    }
+                    if row.contains("[WIP] draft goal") {
+                        assert_eq!(section, Some("待开始"));
+                        found = true;
+                    }
+                }
+                assert!(found);
+                move_selection(&mut ui, 1);
+                assert_eq!(ui.tasks.selected_id(), Some("draft"));
+                move_selection(&mut ui, 1);
+                assert_eq!(ui.tasks.selected_id(), Some("queued"));
+            }
+            ui.tasks.sync(vec![draft.clone()]);
+            terminal
+                .draw(|f| super::super::frame::draw(f, &mut ui))
+                .unwrap();
+            let rendered = text(&terminal);
+            assert!(rendered.contains("待开始"));
+            assert!(!rendered.contains("运行中"));
+            draft.title = "draft goal".into();
+            draft.queue_order = 0;
+            ui.tasks.sync(vec![draft.clone(), task("queued", "queued")]);
+            assert_eq!(group(list_status(&draft)), group(status));
+            terminal
+                .draw(|f| super::super::frame::draw(f, &mut ui))
+                .unwrap();
+            assert_eq!(text(&terminal).contains("运行中"), status != "queued");
+            assert_eq!(
+                ui.tasks.records().iter().find(|task| task.id == "draft"),
+                Some(&draft)
+            );
+            assert_eq!(
+                super::super::task_view::toggle_action(&draft.status),
+                Ok(if status == "queued" {
+                    TaskAction::Start
+                } else {
+                    TaskAction::Pause
+                })
+            );
+            assert!(!ui.want_restart && !ui.want_reload);
+        }
+    }
+
+    #[test]
+    fn wip_marker_does_not_hide_blocked_paused_or_finished_states() {
+        use super::super::task_view::{group, list_status};
+
+        for status in ["planned", "blocked", "paused", "accepted", "error"] {
+            let mut draft = task("draft", status);
+            draft.title = "[WIP] draft goal".into();
+            assert_eq!(list_status(&draft), status);
+            assert_eq!(group(list_status(&draft)), group(status));
+        }
+    }
+
+    #[test]
     fn title_snapshots_refresh_both_panes_and_reconnect_without_losing_selection() {
         let mut ui = super::super::tests::sample();
         let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
@@ -2102,12 +2266,96 @@ mod tests {
                     .flat_map(|y| (list.x..list.right()).map(move |x| buffer[(x, y)].symbol()))
                     .collect();
                 if let Some(progress) = progress {
-                    assert_eq!(rendered.matches(&progress.label()).count(), 1, "{rendered}");
-                    assert!(!list_text.contains(&progress.label()), "{list_text}");
+                    let label = format!("[R{}]", progress.current);
+                    assert_eq!(rendered.matches(&label).count(), 1, "{rendered}");
+                    assert!(!list_text.contains(&label), "{list_text}");
+                    assert!(!rendered.contains(&progress.label()), "{rendered}");
+                    assert!(
+                        ui.selectable_lines[0].starts_with(&format!("{label} 目标 goal-counter"))
+                    );
                 } else {
                     assert!(!rendered.contains("轮"), "{rendered}");
                 }
                 assert!(!ui.want_restart && !ui.want_reload);
+            }
+        }
+    }
+
+    #[test]
+    fn goal_header_wraps_with_styles_and_copy_text_after_round_updates() {
+        use crate::client::theme::{ColorLevel, Palette, ThemeKind};
+        use ratatui::style::Modifier;
+
+        for theme in [ThemeKind::Color, ThemeKind::Gray] {
+            for level in [
+                ColorLevel::TrueColor,
+                ColorLevel::Ansi256,
+                ColorLevel::Basic,
+                ColorLevel::None,
+            ] {
+                for width in [60, 80, 120] {
+                    let mut ui = super::super::tests::sample();
+                    ui.palette = Palette::resolve(theme, level);
+                    let mut terminal = Terminal::new(TestBackend::new(width, 45)).unwrap();
+                    for (round, title) in [
+                        (1, "短摘要".to_string()),
+                        (9, "长摘要完整保留".repeat(12)),
+                        (10, "多行摘要\n第二行摘要".to_string()),
+                        (11, String::new()),
+                    ] {
+                        let mut record = task("header", "inflight");
+                        record.title = title.clone();
+                        record.goal = if title.is_empty() {
+                            "正文完整保留".into()
+                        } else {
+                            format!("{title}\n\n正文完整保留")
+                        };
+                        record.iteration = Some(crate::protocol::TaskIteration {
+                            current: round,
+                            total: None,
+                            budget: 1,
+                        });
+                        super::super::net_apply::apply_server(
+                            &mut ui,
+                            ServerMsg::Tasks {
+                                tasks: vec![record.clone()],
+                                pool: None,
+                            },
+                        );
+                        set_page(&mut ui, Page::Tasks);
+                        ui.tasks.selected = Some("header".into());
+                        ui.tasks.expanded_goal = Some("header".into());
+                        terminal
+                            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                            .unwrap();
+                        let label = format!("[R{round}]");
+                        assert!(ui.selectable_lines[0].starts_with(&label));
+                        let copied = ui.selectable_lines.join("\n");
+                        let unwrapped = copied.replace('\n', "");
+                        assert!(
+                            unwrapped
+                                .starts_with(&format!("{label} 目标 {}", title.replace('\n', ""))),
+                            "{copied}"
+                        );
+                        assert!(copied.contains("正文完整保留"), "{copied}");
+                        assert!(!copied.contains(&record.iteration.unwrap().label()));
+                        assert_eq!(
+                            ui.tasks.selected_task().unwrap().iteration,
+                            record.iteration,
+                        );
+                        if round == 1 && width == 120 {
+                            assert_eq!(ui.selectable_lines[0], "[R1] 目标 短摘要");
+                            let (x, y) = ui.transcript_origin;
+                            let buffer = terminal.backend().buffer();
+                            assert_eq!(buffer[(x, y)].fg, ui.palette.mist);
+                            assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
+                            let title_x = x + Line::raw("[R1] 目标 ").width() as u16;
+                            assert!(buffer[(title_x, y)].modifier.contains(Modifier::BOLD));
+                            assert_eq!(buffer[(title_x, y)].fg, ratatui::style::Color::Reset);
+                        }
+                        assert!(!ui.want_restart && !ui.want_reload);
+                    }
+                }
             }
         }
     }
@@ -2140,12 +2388,12 @@ mod tests {
                 .map(|task| task.id.as_str())
                 .collect::<Vec<_>>(),
             [
-                "blocked", "high", "first", "planned", "booking", "running", "tool", "paused",
+                "blocked", "running", "tool", "high", "first", "planned", "booking", "paused",
                 "done"
             ]
         );
-        assert_eq!(shown[1].priority, 12);
-        assert_eq!(shown[2].priority, 1);
+        assert_eq!(shown[3].priority, 12);
+        assert_eq!(shown[4].priority, 1);
         set_page(&mut ui, Page::Tasks);
         let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
         terminal
@@ -2153,8 +2401,8 @@ mod tests {
             .unwrap();
         let text = super::super::tests::frame_text(&terminal);
         assert_eq!(ui.tasks.selected.as_deref(), Some("blocked"));
-        assert!(text.find("待确认·卡住").unwrap() < text.find("待开始").unwrap());
-        assert!(text.find("待开始").unwrap() < text.find("运行中").unwrap());
+        assert!(text.find("待确认·卡住").unwrap() < text.find("运行中").unwrap());
+        assert!(text.find("运行中").unwrap() < text.find("待开始").unwrap());
         ui.tasks.selected = Some("high".into());
         terminal
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
@@ -2200,7 +2448,7 @@ mod tests {
             task("blocked-second", "blocked"),
             task("running-second", "tool-wait"),
         ];
-        let expected = [1, 4, 2, 0, 5, 3]
+        let expected = [1, 4, 0, 5, 2, 3]
             .map(|index| records[index].clone())
             .to_vec();
         for _ in 0..2 {
@@ -2211,7 +2459,7 @@ mod tests {
         let mut resumed = records;
         resumed[1].status = "inflight".into();
         state.sync(resumed.clone());
-        let expected = [4, 2, 0, 1, 5, 3]
+        let expected = [4, 0, 1, 5, 2, 3]
             .map(|index| resumed[index].clone())
             .to_vec();
         assert_eq!(state.shown(), expected);
@@ -2250,6 +2498,111 @@ mod tests {
 
     fn text(terminal: &Terminal<TestBackend>) -> String {
         super::super::tests::frame_text(terminal)
+    }
+
+    #[test]
+    fn task_copy_selection_highlights_bounds_and_restores_without_changing_text() {
+        use super::super::{frame, input, InputHist};
+        use crate::client::theme::{ColorLevel, Palette, ThemeKind};
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        for theme in [ThemeKind::Color, ThemeKind::Gray] {
+            for level in [
+                ColorLevel::TrueColor,
+                ColorLevel::Ansi256,
+                ColorLevel::Basic,
+                ColorLevel::None,
+            ] {
+                let mut ui = super::super::tests::sample();
+                ui.palette = Palette::resolve(theme, level);
+                let mut record = task("copy", "inflight");
+                record.goal = "第一行内容\n第二行内容".into();
+                ui.tasks.sync(vec![record]);
+                set_page(&mut ui, Page::Tasks);
+                let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+                terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+                let original = terminal.backend().buffer().clone();
+                let original_lines = ui.selectable_lines.clone();
+                let (ox, oy) = ui.transcript_origin;
+                let row = ui
+                    .selectable_lines
+                    .iter()
+                    .position(|line| line.contains("第一行内容"))
+                    .unwrap() as u16;
+                let first = (ox + 2, oy + row);
+                let last = (ox + 6, first.1 + 1);
+                let expected = frame::selected_text(&ui, first, last).unwrap();
+                assert!(expected.contains('\n'));
+                let mut hist = InputHist::default();
+                let mut inflight = None;
+                for reverse in [false, true] {
+                    let (anchor, end) = if reverse {
+                        (last, first)
+                    } else {
+                        (first, last)
+                    };
+                    for (kind, (column, row)) in [
+                        (MouseEventKind::Down(MouseButton::Left), anchor),
+                        (MouseEventKind::Drag(MouseButton::Left), end),
+                    ] {
+                        input::handle_key(
+                            &mut ui,
+                            Event::Mouse(MouseEvent {
+                                kind,
+                                column,
+                                row,
+                                modifiers: KeyModifiers::NONE,
+                            }),
+                            &mut hist,
+                            None,
+                            &mut inflight,
+                        );
+                    }
+                    terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+                    assert_eq!(ui.selectable_lines, original_lines);
+                    assert_eq!(frame::selected_text(&ui, anchor, end).unwrap(), expected);
+                    let buffer = terminal.backend().buffer();
+                    for (x, y) in [
+                        first,
+                        (ox + ui.transcript_size.0 - 1, first.1),
+                        (ox, last.1),
+                        (last.0 - 2, last.1),
+                    ] {
+                        let cell = &buffer[(x, y)];
+                        if level == ColorLevel::None {
+                            assert!(cell.modifier.contains(Modifier::REVERSED));
+                        } else {
+                            assert_eq!(cell.bg, ui.palette.accent, "({x}, {y}) {cell:?}");
+                            assert_eq!(cell.fg, ui.palette.ink);
+                            assert_ne!(cell.fg, cell.bg);
+                        }
+                    }
+                    for point in [(first.0 - 1, first.1), last] {
+                        assert_eq!(buffer[point], original[point]);
+                    }
+                    for kind in [
+                        MouseEventKind::Down(MouseButton::Left),
+                        MouseEventKind::Up(MouseButton::Left),
+                    ] {
+                        input::handle_key(
+                            &mut ui,
+                            Event::Mouse(MouseEvent {
+                                kind,
+                                column: first.0,
+                                row: first.1,
+                                modifiers: KeyModifiers::NONE,
+                            }),
+                            &mut hist,
+                            None,
+                            &mut inflight,
+                        );
+                    }
+                    assert!(ui.selection_anchor.is_none() && ui.selection_end.is_none());
+                    terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+                    assert_eq!(terminal.backend().buffer(), &original);
+                }
+            }
+        }
     }
 
     fn confirmation_task(id: &str, question_id: &str) -> Task {
@@ -2624,6 +2977,15 @@ mod tests {
             .any(|(_, action)| { matches!(action, Action::Control(_, TaskAction::Stop)) }));
         assert!(text(&terminal).contains("tab 切页"));
         assert!(!text(&terminal).contains("登录态用什么存"));
+        assert_eq!(ui.tasks.selected.as_deref(), Some("first"));
+        let (rect, _) = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Action::Select(id) if id == "second"))
+            .unwrap()
+            .clone();
+        assert!(click(&mut ui, None, rect.x, rect.y));
         assert_eq!(ui.tasks.selected.as_deref(), Some("second"));
         let (rect, _) = ui
             .tasks
@@ -4215,7 +4577,10 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("步骤 1/4"), "{rendered}");
-        assert!(!rendered.contains("确认目标、范围、禁区与验收口径"), "{rendered}");
+        assert!(
+            !rendered.contains("确认目标、范围、禁区与验收口径"),
+            "{rendered}"
+        );
         assert!(!rendered.contains("验收结论"), "{rendered}");
         assert!(!rendered.contains("验收标识"), "{rendered}");
         assert!(!rendered.contains("未设"), "{rendered}");
@@ -4238,7 +4603,7 @@ mod tests {
             task("b", "blocked"),
         ]);
         let order: Vec<_> = ui.tasks.records.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(order, ["b", "q", "r", "p", "d"]);
+        assert_eq!(order, ["b", "r", "q", "p", "d"]);
         set_page(&mut ui, Page::Tasks);
         ui.tasks.selected = Some("d".into());
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
@@ -4252,15 +4617,15 @@ mod tests {
                 .unwrap_or_else(|| panic!("{n}\n{rendered}"))
         };
         assert!(
-            pos("待确认·卡住") < pos("待开始")
-                && pos("待开始") < pos("运行中")
-                && pos("运行中") < pos("暂停")
+            pos("待确认·卡住") < pos("运行中")
+                && pos("运行中") < pos("待开始")
+                && pos("待开始") < pos("暂停")
                 && pos("暂停") < pos("已结束")
         );
         assert!(!rendered.contains("[重启"), "{rendered}");
         assert!(!rendered.contains("[终止"), "{rendered}");
         let (rows, at) = super::super::task_view::list_rows(&[
-            "blocked", "queued", "inflight", "paused", "accepted",
+            "blocked", "inflight", "queued", "paused", "accepted",
         ]);
         assert_eq!(at, [1, 4, 7, 10, 13]);
         assert_eq!(rows[2], super::super::task_view::ListRow::Blank);

@@ -67,13 +67,15 @@ pub(crate) fn section_from(body: &str, name: &str) -> Result<String, String> {
 
 pub(crate) fn read_agent() -> Result<String, String> {
     match crate::data_dir() {
-        Some(dir) => {
-            let path = dir.join("agents/rumi.md");
-            std::fs::read_to_string(&path)
-                .map_err(|e| format!("agent 描述读不了：{}：{e}", crate::short_path(&path)))
-        }
+        Some(dir) => read_agent_from(dir),
         None => Ok(DEFAULT_AGENT.to_string()),
     }
+}
+
+pub(crate) fn read_agent_from(dir: &std::path::Path) -> Result<String, String> {
+    let path = dir.join("agents/rumi.md");
+    std::fs::read_to_string(&path)
+        .map_err(|e| format!("agent 描述读不了：{}：{e}", crate::short_path(&path)))
 }
 
 pub(crate) const CHAN_ROOM: &str = "频道: 房间\n";
@@ -591,6 +593,51 @@ mod tests {
         assert!(section_from(&body, "EDIT").unwrap_err().contains("EDIT"));
         assert!(section_from("## EDIT\n \n## CONTEXT\ncontext", "EDIT").is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_link_survives_initialization_and_both_loaders_follow_updates() {
+        let root = std::env::temp_dir().join(format!(
+            "rumi-description-link-{}-{}",
+            std::process::id(),
+            crate::protocol::nid()
+        ));
+        let data = root.join(".rumi");
+        let source = root.join("agents/rumi.md");
+        let entry = data.join("agents/rumi.md");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::fs::write(&source, DEFAULT_AGENT).unwrap();
+        std::fs::write(data.join("intent.txt"), "must not override project").unwrap();
+        std::os::unix::fs::symlink("../../agents/rumi.md", &entry).unwrap();
+
+        for body in [
+            DEFAULT_AGENT.to_string(),
+            DEFAULT_AGENT.replace("简短直接", "PROJECT_UPDATE"),
+        ] {
+            std::fs::write(&source, &body).unwrap();
+            init_agent(&data).unwrap();
+            assert!(std::fs::symlink_metadata(&entry)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                std::fs::canonicalize(&entry).unwrap(),
+                std::fs::canonicalize(&source).unwrap()
+            );
+            assert_eq!(read_agent_from(&data).unwrap(), body);
+            assert_eq!(
+                crate::agent::backends::duty(&data, crate::protocol::RUMI).unwrap(),
+                body.trim()
+            );
+        }
+        std::fs::remove_file(&source).unwrap();
+        assert!(read_agent_from(&data)
+            .unwrap_err()
+            .contains("agent 描述读不了"));
+        assert!(crate::agent::backends::duty(&data, crate::protocol::RUMI).is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -791,7 +791,7 @@ mod tests {
         }];
         ui.tasks.sync_crons(crons);
         assert_eq!(ui.tasks.cron.items[0].id, "00");
-        assert_eq!(ui.tasks.cron.items[24].id, "01");
+        assert_eq!(ui.tasks.cron.items[1].id, "01");
         let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
         for selected in ["00", "12", "01", "29", "00"] {
             open(&mut ui, Some(selected));

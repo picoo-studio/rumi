@@ -1,7 +1,7 @@
 //! 拼装。上对话，下底栏。改比例才动这里。
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -292,7 +292,11 @@ fn slice_by_columns(text: &str, from: usize, to: usize) -> String {
     result
 }
 
-fn highlight_selection<'a>(ui: &UiState, line_index: usize, line: Line<'a>) -> Line<'a> {
+pub(super) fn highlight_selection<'a>(
+    ui: &UiState,
+    line_index: usize,
+    mut line: Line<'a>,
+) -> Line<'a> {
     let Some((start, end)) = ui.selection_anchor.zip(ui.selection_end) else {
         return line;
     };
@@ -314,6 +318,12 @@ fn highlight_selection<'a>(ui: &UiState, line_index: usize, line: Line<'a>) -> L
         last.0.saturating_sub(ox) as usize
     } else {
         ui.transcript_size.0 as usize
+    }
+    .min(ui.transcript_size.0 as usize);
+    let selection_style = if ui.palette.accent == Color::Reset {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default().fg(ui.palette.ink).bg(ui.palette.accent)
     };
     let mut column = 0;
     let mut spans = Vec::new();
@@ -323,17 +333,24 @@ fn highlight_selection<'a>(ui: &UiState, line_index: usize, line: Line<'a>) -> L
             let selected = column < to && column + width > from;
             column += width;
             spans.push(if selected {
-                Span::styled(
-                    ch.to_string(),
-                    span.style
-                        .patch(Style::default().fg(Color::Black).bg(ui.palette.accent)),
-                )
+                Span::styled(ch.to_string(), span.style.patch(selection_style))
             } else {
                 Span::styled(ch.to_string(), span.style)
             });
         }
     }
-    Line::from(spans)
+    if to > from && column < to {
+        let padding = from.saturating_sub(column);
+        if padding > 0 {
+            spans.push(Span::raw(" ".repeat(padding)));
+        }
+        spans.push(Span::styled(
+            " ".repeat(to - column.max(from)),
+            selection_style,
+        ));
+    }
+    line.spans = spans;
+    line
 }
 
 fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
@@ -382,6 +399,76 @@ mod tests {
         let mut bubble = ui.bubbles[0].clone();
         bubble.text = "历史消息\n".repeat(30);
         ui.bubbles.push(bubble);
+    }
+
+    #[test]
+    fn selection_preserves_line_style_and_selects_whole_wide_characters() {
+        let mut ui = sample();
+        ui.transcript_origin = (4, 3);
+        ui.transcript_size = (10, 2);
+        ui.selection_anchor = Some((5, 3));
+        ui.selection_end = Some((7, 3));
+        ui.selectable_lines = vec!["中文abc".into()];
+        let line = Line::from("中文abc")
+            .style(ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::BOLD));
+        let highlighted = super::highlight_selection(&ui, 0, line.clone());
+        assert_eq!(highlighted.style, line.style);
+        assert_eq!(highlighted.spans[0].style.bg, Some(ui.palette.accent));
+        assert_eq!(highlighted.spans[1].style.bg, Some(ui.palette.accent));
+        assert_eq!(highlighted.spans[2].style.bg, None);
+        assert_eq!(
+            super::selected_text(&ui, (5, 3), (7, 3)).as_deref(),
+            Some("中文")
+        );
+        ui.selection_anchor = None;
+        ui.selection_end = None;
+        assert_eq!(super::highlight_selection(&ui, 0, line.clone()), line);
+    }
+
+    #[test]
+    fn selection_terminal_backend_emits_background_or_no_color_reverse() {
+        use crate::client::theme::{ColorLevel, Palette, ThemeKind};
+        use ratatui::backend::{Backend, CrosstermBackend};
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::widgets::{Paragraph, Widget};
+
+        for level in [ColorLevel::TrueColor, ColorLevel::None] {
+            let mut ui = sample();
+            ui.palette = Palette::resolve(ThemeKind::Color, level);
+            ui.transcript_origin = (0, 0);
+            ui.transcript_size = (8, 1);
+            ui.selection_anchor = Some((1, 0));
+            ui.selection_end = Some((6, 0));
+            for selected in [true, false] {
+                if !selected {
+                    ui.selection_anchor = None;
+                    ui.selection_end = None;
+                }
+                let area = Rect::new(0, 0, 8, 1);
+                let mut buffer = Buffer::empty(area);
+                Paragraph::new(super::highlight_selection(&ui, 0, Line::from("abc")))
+                    .render(area, &mut buffer);
+                let mut output = Vec::new();
+                let mut backend = CrosstermBackend::new(&mut output);
+                backend
+                    .draw((0..8).map(|x| (x, 0, &buffer[(x, 0)])))
+                    .unwrap();
+                backend.flush().unwrap();
+                let output = String::from_utf8(output).unwrap();
+                assert_eq!(
+                    output.contains("48;2;186;154;255"),
+                    selected && level == ColorLevel::TrueColor
+                );
+                assert_eq!(
+                    output.contains("\x1b[7m"),
+                    selected && level == ColorLevel::None
+                );
+                if level == ColorLevel::None {
+                    assert!(!output.contains("38;") && !output.contains("48;"));
+                }
+            }
+        }
     }
 
     #[test]

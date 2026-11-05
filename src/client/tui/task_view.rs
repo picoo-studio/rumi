@@ -2,18 +2,32 @@
 
 use crate::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo};
 
-/// 列表分组：待确认·卡住 / 待开始 / 运行中 / 暂停 / 已结束。
+/// 列表分组：待确认·卡住 / 运行中 / 待开始 / 暂停 / 已结束。
 pub(super) fn group(status: &str) -> usize {
     match status {
         "blocked" => 0,
-        "queued" | "planned" | "scheduled" => 1,
-        "inflight" | "running" | "tool-wait" => 2,
+        "inflight" | "running" | "tool-wait" => 1,
+        "queued" | "planned" | "scheduled" => 2,
         "paused" => 3,
         _ => 4,
     }
 }
 
-pub(super) const GROUPS: [&str; 5] = ["待确认·卡住", "待开始", "运行中", "暂停", "已结束"];
+/// WIP 只影响列表归类；真实执行状态仍用于进度和控制动作。
+pub(super) fn list_status(task: &Task) -> &str {
+    if task.title.starts_with("[WIP]")
+        && matches!(
+            task.status.as_str(),
+            "queued" | "inflight" | "running" | "tool-wait"
+        )
+    {
+        "planned"
+    } else {
+        &task.status
+    }
+}
+
+pub(super) const GROUPS: [&str; 5] = ["待确认·卡住", "运行中", "待开始", "暂停", "已结束"];
 
 /// 列表里的一行。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +58,9 @@ pub(super) fn list_rows(statuses: &[&str]) -> (Vec<ListRow>, Vec<usize>) {
 }
 
 pub(super) fn priority_badge(priority: i32) -> String {
-    crate::jobs::task::tier_from_priority(priority).code().to_string()
+    crate::jobs::task::tier_from_priority(priority)
+        .code()
+        .to_string()
 }
 
 pub(super) fn priority_meta(priority: i32) -> String {
@@ -135,12 +151,7 @@ fn next_addition(text: &str, from: usize) -> Option<(usize, String, u32, usize)>
         if source.is_empty() || round == 0 {
             return None;
         }
-        Some((
-            offset,
-            source.to_string(),
-            round,
-            text.len() - body.len(),
-        ))
+        Some((offset, source.to_string(), round, text.len() - body.len()))
     })
 }
 
@@ -159,20 +170,18 @@ fn goal(out: &mut Vec<Detail>, title: &str, text: &str) {
             .into_iter()
             .filter(|prefix| !prefix.is_empty())
             .filter(|prefix| {
-                text[start..]
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| {
-                        rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n")
-                    })
+                text[start..].strip_prefix(prefix).is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n")
+                })
             })
             .max_by_key(|prefix| prefix.len());
         let body_start = repeated.map_or(start, |prefix| {
-                let mut next = start + prefix.len();
-                while text[next..].starts_with(['\n', '\r', ' ']) {
-                    next += text[next..].chars().next().unwrap().len_utf8();
-                }
-                next
-            });
+            let mut next = start + prefix.len();
+            while text[next..].starts_with(['\n', '\r', ' ']) {
+                next += text[next..].chars().next().unwrap().len_utf8();
+            }
+            next
+        });
         let next = next_addition(text, body_start);
         let end = next.as_ref().map_or(text.len(), |a| a.0);
         let body = text[body_start..end].trim();
@@ -248,7 +257,10 @@ pub(super) fn detail(
         && !matches!(task.status.as_str(), "inflight" | "running" | "tool-wait"))
     .then(|| task.result.trim().to_string());
     let mut out = vec![
-        Detail::Head("目标".into()),
+        Detail::Head(task.iteration.map_or_else(
+            || "目标".into(),
+            |iteration| format!("[R{}] 目标", iteration.current),
+        )),
         Detail::Title(title.to_string()),
     ];
     goal(&mut out, title, task.goal.trim());
@@ -284,9 +296,6 @@ pub(super) fn detail(
                 rounds_fallback.push((id, round, input, output));
             }
         }
-    }
-    if let Some(iteration) = task.iteration {
-        out.push(Detail::Body(iteration.label()));
     }
     if (!task.no_go.is_empty() || !task.scope_note.is_empty()) && !steps.is_empty() {
         out.push(Detail::Blank);
@@ -334,6 +343,7 @@ pub(super) fn detail(
             ));
             if !s.summary.is_empty()
                 && s.summary.trim() != "过"
+                && !(s.status == StepStatus::Failed && s.summary.trim() == "失败")
                 && live != Some(s.summary.as_str())
             {
                 out.push(Detail::Meta(format!("  {}", s.summary)));
@@ -354,10 +364,7 @@ pub(super) fn detail(
                         out.push(Detail::Meta(format!("  · #{round} 无新增输入")));
                     }
                     if !output.trim().is_empty() {
-                        out.push(Detail::Meta(format!(
-                            "  · 依据：{}",
-                            output.trim()
-                        )));
+                        out.push(Detail::Meta(format!("  · 依据：{}", output.trim())));
                     }
                 }
             }
@@ -403,10 +410,7 @@ pub(super) fn detail(
                     out.push(Detail::Meta(format!("  · #{round} 无新增输入")));
                 }
                 if !output.trim().is_empty() {
-                    out.push(Detail::Meta(format!(
-                        "  · 依据：{}",
-                        output.trim()
-                    )));
+                    out.push(Detail::Meta(format!("  · 依据：{}", output.trim())));
                 }
             }
         }
@@ -549,6 +553,30 @@ mod tests {
         assert!(legacy.depends_on.is_empty());
     }
 
+    #[test]
+    fn running_precedes_pending_with_stable_group_counts_and_task_rows() {
+        let statuses = [
+            "blocked", "inflight", "running", "tool-wait", "queued", "planned", "scheduled",
+            "paused", "accepted", "error",
+        ];
+        let groups: Vec<_> = statuses.iter().map(|status| group(status)).collect();
+        assert_eq!(groups, [0, 1, 1, 1, 2, 2, 2, 3, 4, 4]);
+        assert_eq!(GROUPS, ["待确认·卡住", "运行中", "待开始", "暂停", "已结束"]);
+        let (rows, at) = list_rows(&statuses);
+        let headers: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                ListRow::Header(name) => Some(*name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers, GROUPS);
+        assert_eq!(at, [1, 4, 5, 6, 9, 10, 11, 14, 17, 18]);
+        for (index, row) in at.iter().enumerate() {
+            assert_eq!(rows[*row], ListRow::Task(index));
+        }
+    }
+
     fn steps() -> Vec<TaskStep> {
         (1..=3)
             .map(|n| TaskStep {
@@ -604,6 +632,100 @@ mod tests {
             let rows = detail(&task, &steps, Some("过"), "");
             assert!(rows.contains(&Detail::Meta(format!("  {summary}"))));
             assert!(rows.contains(&Detail::Progress("  过".into())));
+        }
+    }
+
+    #[test]
+    fn failed_step_hides_only_redundant_summary_and_keeps_failure_reasons() {
+        let task = task();
+        for summary in [
+            "失败",
+            " 失败\n",
+            "检查失败",
+            "失败：连接超时",
+            "失败\n连接超时",
+        ] {
+            let steps = vec![TaskStep {
+                n: 1,
+                title: "检查失败路径".into(),
+                status: StepStatus::Failed,
+                summary: summary.into(),
+                ..TaskStep::default()
+            }];
+            let rows = detail(&task, &steps, Some("失败"), "");
+            assert!(rows.contains(&Detail::Step(
+                StepStatus::Failed,
+                "✗ 1. 检查失败路径  worker".into(),
+            )));
+            assert_eq!(
+                rows.contains(&Detail::Meta(format!("  {summary}"))),
+                summary.trim() != "失败",
+                "{rows:?}",
+            );
+            assert!(rows.contains(&Detail::Progress("  失败".into())));
+            assert_eq!(steps[0].summary, summary);
+        }
+        for status in [
+            StepStatus::Done,
+            StepStatus::Running,
+            StepStatus::Pending,
+            StepStatus::Skipped,
+        ] {
+            let steps = vec![TaskStep {
+                n: 1,
+                status,
+                summary: "失败".into(),
+                ..TaskStep::default()
+            }];
+            assert!(detail(&task, &steps, None, "").contains(&Detail::Meta("  失败".into())));
+        }
+    }
+
+    #[test]
+    fn failed_step_screen_keeps_identical_visual_state_without_status_summary() {
+        use crate::client::theme::{ColorLevel, Palette, ThemeKind};
+        use ratatui::{backend::TestBackend, Terminal};
+
+        for theme in [ThemeKind::Color, ThemeKind::Gray] {
+            for level in [
+                ColorLevel::TrueColor,
+                ColorLevel::Ansi256,
+                ColorLevel::Basic,
+                ColorLevel::None,
+            ] {
+                let mut ui = super::super::tests::sample();
+                ui.palette = Palette::resolve(theme, level);
+                let mut record = task();
+                record.from = ui.name.clone();
+                record.steps = vec![TaskStep {
+                    n: 1,
+                    title: "保留正文".into(),
+                    status: StepStatus::Failed,
+                    ..TaskStep::default()
+                }];
+                let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+                ui.tasks.sync(vec![record.clone()]);
+                super::super::tasks::open_task(&mut ui, "task");
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let baseline = terminal.backend().buffer().clone();
+                assert!(super::super::tests::frame_text(&terminal).contains("✗ 1. 保留正文"));
+
+                for summary in ["失败", " 失败\n"] {
+                    record.steps[0].summary = summary.into();
+                    ui.tasks.sync(vec![record.clone()]);
+                    super::super::tasks::open_task(&mut ui, "task");
+                    terminal
+                        .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                        .unwrap();
+                    assert_eq!(
+                        terminal.backend().buffer(),
+                        &baseline,
+                        "{theme:?} {level:?}",
+                    );
+                }
+            }
         }
     }
 
@@ -695,6 +817,28 @@ mod tests {
     }
 
     #[test]
+    fn detail_moves_iteration_to_goal_header_without_changing_task_data() {
+        let mut task = task();
+        task.goal = "goal\n完整正文".into();
+        for current in [1, 9, 10, 40] {
+            for total in [None, Some(6)] {
+                task.iteration = Some(crate::protocol::TaskIteration {
+                    current,
+                    total,
+                    budget: 1,
+                });
+                let before = serde_json::to_value(&task).unwrap();
+                let rows = detail(&task, &[], None, "");
+                assert_eq!(rows[0], Detail::Head(format!("[R{current}] 目标")));
+                assert_eq!(rows[1], Detail::Title(task.title.clone()));
+                assert!(rows.contains(&Detail::Goal("完整正文".into())));
+                assert!(!rows.contains(&Detail::Body(task.iteration.unwrap().label())));
+                assert_eq!(serde_json::to_value(&task).unwrap(), before);
+            }
+        }
+    }
+
+    #[test]
     fn goal_deduplicates_only_a_complete_matching_first_line() {
         let mut task = task();
         task.title = "主目标".into();
@@ -731,9 +875,7 @@ mod tests {
         assert!(!rows.contains(&Detail::Head("轮次输入 / 输出".into())));
         assert!(rows.contains(&Detail::Meta("  · #1 新增输入".into())));
         assert!(rows.contains(&Detail::Meta("  · #1 保留段落".into())));
-        assert!(rows.contains(&Detail::Meta(
-            "  · 依据：已完成第一轮输出摘要".into()
-        )));
+        assert!(rows.contains(&Detail::Meta("  · 依据：已完成第一轮输出摘要".into())));
         assert!(
             rows.contains(&Detail::Meta("  · #2 第二次追加".into())),
             "{rows:?}"
@@ -894,12 +1036,7 @@ mod tests {
         task.status = "inflight".into();
         let rows = detail(&task, &steps, None, "");
         let rendered = format!("{rows:?}");
-        for forbidden in [
-            "验收结论",
-            "验收完成标志",
-            "acceptance_done",
-            "RUMI_LOOP",
-        ] {
+        for forbidden in ["验收结论", "验收完成标志", "acceptance_done", "RUMI_LOOP"] {
             assert!(!rendered.contains(forbidden));
         }
     }
