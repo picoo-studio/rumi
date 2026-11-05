@@ -246,7 +246,7 @@ mod tests {
                     let x = rows[y].find(&symbol).unwrap();
                     let current = (x, y, symbol.width(), 1);
                     assert_eq!(*geometry.get_or_insert(current), current);
-                    assert_eq!(y + 3, ui.transcript_origin.1 as usize);
+                    assert_eq!(y + 2, ui.transcript_origin.1 as usize);
                     let progress_y = rows
                         .iter()
                         .position(|row| row.contains(super::super::transcript::SPIN[spin]));
@@ -424,7 +424,7 @@ mod tests {
                     .lines()
                     .position(|row| row.contains("●/●/○"))
                     .unwrap();
-                assert_eq!(circle_y + 3, ui.transcript_origin.1 as usize);
+                assert_eq!(circle_y + 2, ui.transcript_origin.1 as usize);
                 let buffer = term.backend().buffer();
                 let right = ui.transcript_origin.0 + ui.transcript_size.0;
                 let row = output.lines().nth(circle_y).unwrap();
@@ -481,18 +481,25 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
         .iter()
         .filter(|bubble| {
             bubble.kind == Kind::Copilot
-                && matches!(bubble.phase, Phase::Thinking | Phase::Streaming | Phase::Note)
+                && matches!(
+                    bubble.phase,
+                    Phase::Thinking | Phase::Streaming | Phase::Note
+                )
                 && ui.task_pool.as_ref().is_some_and(|pool| {
-                    pool.turns.iter().any(|turn| {
-                        bubble.job_id.as_deref() == Some(turn.job_id.as_str())
-                    })
+                    pool.turns
+                        .iter()
+                        .any(|turn| bubble.job_id.as_deref() == Some(turn.job_id.as_str()))
                 })
         })
         .max_by_key(|bubble| bubble.ts)
     {
         spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
         spans.push(Span::styled(
-            format!("{} {}", bubble.from, super::transcript::working_line(ui, &bubble.status)),
+            format!(
+                "{} {}",
+                bubble.from,
+                super::transcript::working_line(ui, &bubble.status)
+            ),
             Style::default().fg(ui.palette.self_corner),
         ));
     }
