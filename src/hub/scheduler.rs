@@ -259,7 +259,10 @@ mod tests {
     use super::*;
 
     async fn hub() -> Hub {
-        let data = std::env::temp_dir().join(format!("rumi-scheduler-{}", nid()));
+        let data = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("rumi-scheduler-{}", nid()));
         start_hub("127.0.0.1", 0, String::new(), data)
             .await
             .unwrap()
@@ -286,6 +289,16 @@ mod tests {
             .values()
             .filter(|job| job.life == Life::Inflight)
             .count()
+    }
+
+    fn record_verification(data: &Path, job: &str, runner: &str) {
+        let id = crate::jobs::task::owner(data, job).unwrap();
+        let mut record = crate::jobs::task::load(data, &id).unwrap();
+        record.acceptance.push("边界检查通过".into());
+        record.checkpoint.pending.clear();
+        crate::jobs::task::save(data, &record).unwrap();
+        crate::jobs::task::record_tool_event(data, job, "检查/测试", "边界检查", "过", runner)
+            .unwrap();
     }
 
     #[test]
@@ -861,6 +874,7 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
                 submission_id: next.submission_id.clone(),
                 ..Default::default()
             };
+            record_verification(&data, &next.id, "worker-fiction");
             inner.finish_inflight(
                 "worker-fiction",
                 &next.id,
@@ -937,7 +951,8 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             assert_eq!(next.parent, id);
             assert_ne!(next.id, id);
             let record = crate::jobs::task::load(&data, &id).unwrap();
-            assert!(record.goal.contains("验证边界"));
+            assert_eq!(record.goal, "worker-fiction");
+            assert!(next.text.contains("验证边界"));
             assert_eq!(crate::jobs::task::owner(&data, &next.id), Some(id));
         }
         hub.shutdown().await;
@@ -995,10 +1010,11 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             submit(&mut inner, RUMI, 0, &[]);
             submit(&mut inner, "filler-fiction", 0, &[]);
             let id = submit(&mut inner, "worker-fiction", 0, &[]);
-            // 槽满时排队的更早任务先占空出的槽，复核留在队列里。
-            submit(&mut inner, "waiting-fiction", 0, &[]);
+            // 显式更高优先级的排队任务先占空出的槽，复核留在队列里。
+            submit(&mut inner, "waiting-fiction", 10, &[]);
             inner.jobs.get_mut(&id).unwrap().task = true;
             let source = inner.jobs[&id].clone();
+            record_verification(&data, &id, "worker-fiction");
             inner.finish_inflight("worker-fiction", &id, Phase::Done, "真实执行成功".into());
             let review = inner
                 .jobs
@@ -1071,6 +1087,7 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
                     .count(),
                 1
             );
+            record_verification(&data, &id, "worker-fiction");
             inner.finish_inflight("worker-fiction", &id, Phase::Done, "真实执行成功".into());
             let after = crate::jobs::task::load(&data, &id).unwrap();
             assert_eq!(after.status, crate::jobs::task::TaskStatus::Done);

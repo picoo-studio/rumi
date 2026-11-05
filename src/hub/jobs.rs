@@ -984,12 +984,12 @@ impl Inner {
     }
 
     pub(super) fn resume_context(
-        &self,
+        &mut self,
         asker: &str,
         runner: &str,
         text: String,
         flags: &mut AskFlags,
-    ) -> String {
+    ) -> Result<String, String> {
         let pending: Vec<_> = crate::jobs::pending_tasks(&self.data, Some(asker))
             .into_iter()
             .filter(|row| {
@@ -1002,14 +1002,14 @@ impl Inner {
             })
             .collect();
         let [pending] = pending.as_slice() else {
-            return text;
+            return Ok(text);
         };
         if self
             .jobs
             .values()
             .any(|job| job.id == pending.id || job.parent == pending.id)
         {
-            return text;
+            return Ok(text);
         }
         flags.parent = pending.id.clone();
         flags.task = true;
@@ -1027,12 +1027,19 @@ impl Inner {
             },
         );
         if let Some(origin) = crate::jobs::root(&rows, &pending.id) {
-            flags.goal = Some(format!(
-                "{}\n\n来自 {asker} 的条件更新（不替代原验收标准）：\n{text}",
-                origin.task,
-            ));
+            let record = crate::jobs::task::merge_requirement(
+                &self.data,
+                &origin.id,
+                crate::jobs::task::RequirementUpdate {
+                    source: pending.id.clone(),
+                    round: flags.iter,
+                    text: text.clone(),
+                    acceptance: String::new(),
+                },
+            )?;
+            flags.goal = Some(record.goal);
         }
-        crate::agent::job_loop::resume_task(&pending, &text)
+        Ok(crate::agent::job_loop::resume_task(&pending, &text))
     }
 
     /// 关联续派/合并目标。返回值区分：普通挂链、目标已在本链内（无需改动）、
@@ -1123,6 +1130,19 @@ impl Inner {
                 "{}\n\n本次请求（不替代原验收标准）：\n{}",
                 origin.task, job.goal,
             );
+            if !job.foreground && !explicit {
+                job.goal = crate::jobs::task::merge_requirement(
+                    &self.data,
+                    &origin.id,
+                    crate::jobs::task::RequirementUpdate {
+                        source: job.id.clone(),
+                        round: job.iter,
+                        text: job.text.clone(),
+                        acceptance: String::new(),
+                    },
+                )?
+                .goal;
+            }
         }
         Ok(if explicit { Link::Merged } else { Link::Linked })
     }
@@ -1785,6 +1805,7 @@ impl Inner {
         let marked = crate::agent::job_loop::has_marker(&full);
         let short_conversation = job.foreground
             && !job.task
+            && !marked
             && crate::agent::job_loop::is_short_conversation(&job.text);
         if !short_conversation && job.review_of.is_empty() && !job.foreground {
             match crate::agent::job_loop::planned_total(&full, job.iter, job.loop_total) {
@@ -1860,15 +1881,25 @@ impl Inner {
         if phase == Phase::Done
             && job.task
             && job.review_of.is_empty()
-            && matches!(verdict, crate::agent::job_loop::Verdict::Accept | crate::agent::job_loop::Verdict::Pass)
+            && matches!(
+                verdict,
+                crate::agent::job_loop::Verdict::Accept | crate::agent::job_loop::Verdict::Pass
+            )
             && merged_into.is_none()
         {
             let rec = crate::jobs::task::owner(&self.data, &job.id)
                 .and_then(|id| crate::jobs::task::load(&self.data, &id));
-            let error = rec.as_ref().and_then(crate::jobs::task::completion_error)
-                .or_else(|| rec.is_none().then_some("任务尚无步骤与验收记录，不能标记完成"));
+            let error = rec
+                .as_ref()
+                .and_then(crate::jobs::task::completion_error)
+                .or_else(|| {
+                    rec.is_none()
+                        .then_some("任务尚无步骤与验收记录，不能标记完成")
+                });
             if let Some(reason) = error {
-                verdict = crate::agent::job_loop::Verdict::Blocked { reason: reason.into() };
+                verdict = crate::agent::job_loop::Verdict::Blocked {
+                    reason: reason.into(),
+                };
             }
         }
         if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
@@ -1899,7 +1930,11 @@ impl Inner {
         }
         match verdict {
             crate::agent::job_loop::Verdict::Pass => {
-                let shown = terminal_line(&job, &crate::agent::job_loop::progress_text(&full), "已完成");
+                let shown = terminal_line(
+                    &job,
+                    &crate::agent::job_loop::progress_text(&full),
+                    "已完成",
+                );
                 if merged_into.is_some() {
                     self.emit_result(&job, phase, shown, "merged");
                 } else {
@@ -1919,7 +1954,9 @@ impl Inner {
                     && job.review_of.is_empty()
                     && crate::jobs::task::owner(&self.data, &job.id)
                         .and_then(|id| crate::jobs::task::load(&self.data, &id))
-                        .map_or(true, |rec| rec.status != crate::jobs::task::TaskStatus::Done);
+                        .map_or(true, |rec| {
+                            rec.status != crate::jobs::task::TaskStatus::Done
+                        });
                 let shown = if allow_acceptance_line {
                     terminal_line(&job, &full, "已验收")
                 } else {
@@ -2049,7 +2086,11 @@ impl Inner {
                 self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Error { reason } => {
-                self.emit_terminal(&job, Phase::Error, crate::agent::job_loop::progress_text(&reason));
+                self.emit_terminal(
+                    &job,
+                    Phase::Error,
+                    crate::agent::job_loop::progress_text(&reason),
+                );
                 self.ack_review(&job);
             }
         }
@@ -2067,11 +2108,21 @@ impl Inner {
                     self.link_task(&mut linked, &id)?;
                 }
                 if let Some(owner) = crate::jobs::task::owner(&self.data, &id) {
-                    if let Some(record) = crate::jobs::task::load(&self.data, &owner) {
-                        linked.priority = record.priority;
-                        linked.resources = record.resources;
-                        linked.depends_on = record.depends_on;
-                    }
+                    let checkpoint = crate::agent::job_loop::checkpoint(full)?.unwrap_or_default();
+                    let record = crate::jobs::task::merge_requirement(
+                        &self.data,
+                        &owner,
+                        crate::jobs::task::RequirementUpdate {
+                            source: job.id.clone(),
+                            round: job.iter,
+                            text: job.goal.clone(),
+                            acceptance: checkpoint.acceptance,
+                        },
+                    )?;
+                    linked.goal = record.goal;
+                    linked.priority = record.priority;
+                    linked.resources = record.resources;
+                    linked.depends_on = record.depends_on;
                 }
             }
         }
@@ -2126,25 +2177,7 @@ impl Inner {
         let owner = crate::jobs::task::owner(&self.data, &parent);
         let mut goal = job.goal.clone();
         if let Some(id) = &owner {
-            let record = crate::jobs::task::load(&self.data, id);
-            if source.foreground {
-                match crate::jobs::task::merge_requirement(
-                    &self.data,
-                    id,
-                    crate::jobs::task::RequirementUpdate {
-                        source: source.id.clone(),
-                        round: source.iter,
-                        text: source.goal.clone(),
-                        acceptance: String::new(),
-                    },
-                ) {
-                    Ok(record) => goal = record.goal,
-                    Err(message) => {
-                        self.send_person(&source.asker, &ServerMsg::Err { message });
-                        return;
-                    }
-                }
-            } else if let Some(record) = crate::jobs::task::load(&self.data, id) {
+            if let Some(record) = crate::jobs::task::load(&self.data, id) {
                 goal = record.goal;
             }
         }

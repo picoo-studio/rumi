@@ -853,7 +853,14 @@ impl Inner {
         let mut flags = AskFlags::task(Some(session.to_string()));
         flags.loop_on = loop_on.unwrap_or(false);
         let text = if flags.loop_on {
-            self.resume_context(&from, &runner, text, &mut flags)
+            match self.resume_context(&from, &runner, text, &mut flags) {
+                Ok(text) => text,
+                Err(message) => {
+                    self.review_error(&from, &message);
+                    self.send_to(session, &ServerMsg::Err { message });
+                    return session.to_string();
+                }
+            }
         } else {
             text
         };

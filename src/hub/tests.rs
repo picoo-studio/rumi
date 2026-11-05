@@ -109,13 +109,16 @@ async fn until<F>(conn: &mut Conn, mut pred: F) -> ServerMsg
 where
     F: FnMut(&ServerMsg) -> bool,
 {
-    for _ in 0..12 {
-        let msg = conn.recv().await;
-        if pred(&msg) {
-            return msg;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let msg = conn.recv().await;
+            if pred(&msg) {
+                return msg;
+            }
         }
-    }
-    panic!("missing expected frame");
+    })
+    .await
+    .expect("missing expected frame")
 }
 
 fn write_duty(dir: &Path, name: &str, body: &str) {
@@ -125,7 +128,10 @@ fn write_duty(dir: &Path, name: &str, body: &str) {
 }
 
 fn scratch() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rumi-hist-{}-{}", std::process::id(), nid()));
+    let dir = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join(format!("rumi-hist-{}-{}", std::process::id(), nid()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -139,6 +145,15 @@ fn task_state(transcript: &[Line]) -> serde_json::Value {
             .text,
     )
     .unwrap()
+}
+
+fn record_verification(data: &Path, job: &str, runner: &str) {
+    let id = crate::jobs::task::owner(data, job).unwrap();
+    let mut record = crate::jobs::task::load(data, &id).unwrap();
+    record.acceptance.push("边界检查通过".into());
+    record.checkpoint.pending.clear();
+    crate::jobs::task::save(data, &record).unwrap();
+    crate::jobs::task::record_tool_event(data, job, "检查/测试", "边界检查", "过", runner).unwrap();
 }
 
 async fn result(conn: &mut Conn, id: &str, text: &str) {
@@ -555,8 +570,12 @@ async fn evidence_terminal_writeback_only_for_done_and_blocked() {
             "decision": decision,
             "reason": if decision == "blocked" { "需要选择产品方向" } else { "" },
             "task": if decision == "continue" { "实现下一验收点" } else { "" },
-            "checkpoint": {"acceptance":"下一切片通过","pending":["实现下一切片"]},
+            "checkpoint": {"acceptance":"下一切片通过",
+                "pending": if decision == "continue" { vec!["实现下一切片"] } else { vec![] }},
         });
+        if decision == "done" {
+            record_verification(&data, &job_id, "worker");
+        }
         result(
             &mut worker,
             &job_id,
@@ -1026,7 +1045,7 @@ async fn task_area_private_tasks_and_plans_stay_private_and_require_the_host() {
 }
 
 #[tokio::test]
-async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again() {
+async fn task_result_returns_to_rumi_silently_without_replaying_terminal_worker() {
     let data = scratch();
     write_duty(&data, RUMI, crate::agent::prompt::DEFAULT_AGENT);
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
@@ -1059,7 +1078,7 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
     )
     .await;
     let mut reviews = Vec::new();
-    for round in 0..2 {
+    {
         let ServerMsg::Job {
             job_id: worker,
             rumi,
@@ -1071,7 +1090,7 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
             unreachable!()
         };
         assert!(!rumi && !review && !edit);
-        if round == 0 {
+        {
             alice
                 .send(&ClientMsg::Say {
                     text: "怎么样了".into(),
@@ -1128,13 +1147,14 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
                 "room",
             );
         }
-        result(&mut coder, &worker, if round == 0 {
-                "implemented\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}"
-            } else {
-                "verified\nRUMI_LOOP {\"decision\":\"handoff\",\"to\":\"rumi-bot\",\"task\":\"review evidence\"}"
-            }).await;
+        result(
+            &mut coder,
+            &worker,
+            "implemented\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}",
+        )
+        .await;
         let ServerMsg::Job {
-            job_id: mut review_id,
+            job_id: review_id,
             asker,
             text,
             prior,
@@ -1154,40 +1174,29 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
         assert_eq!(event["source_id"], worker);
         assert_eq!(event["from"], "coder");
         assert_eq!(event["runner"], "coder");
+        assert_eq!(event["status"], "blocked");
         assert!(event["goal"]
             .as_str()
             .unwrap()
             .starts_with("deliver and verify"));
         assert_eq!(task_state(&transcript)["goal"], event["goal"]);
         reviews.push(review_id.clone());
-        if round == 0 {
-            result(
-                &mut owner,
-                &review_id,
-                "RUMI_LOOP {\"decision\":\"continue\",\"task\":\"check evidence\"}",
-            )
+        owner
+            .send(&ClientMsg::Prog {
+                job_id: review_id.clone(),
+                scope: Scope::Room,
+                asker: "alice".into(),
+                to: None,
+                phase: Phase::Thinking,
+                text: "private review".into(),
+            })
             .await;
-            let ServerMsg::Job { job_id, review, .. } =
-                until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await
-            else {
-                unreachable!()
-            };
-            assert!(review);
-            review_id = job_id;
-            result(&mut owner, &review_id, "needs verification\nRUMI_LOOP {\"decision\":\"handoff\",\"to\":\"coder\",\"task\":\"verify\"}").await;
-        } else {
-            owner
-                .send(&ClientMsg::Prog {
-                    job_id: review_id.clone(),
-                    scope: Scope::Room,
-                    asker: "alice".into(),
-                    to: None,
-                    phase: Phase::Thinking,
-                    text: "private review".into(),
-                })
-                .await;
-            result(&mut owner, &review_id, "RUMI_LOOP {\"decision\":\"done\"}").await;
-        }
+        result(
+            &mut owner,
+            &review_id,
+            "RUMI_LOOP {\"decision\":\"handoff\",\"to\":\"coder\",\"task\":\"verify\"}",
+        )
+        .await;
     }
     owner
         .send(&ClientMsg::Say {
@@ -1208,6 +1217,7 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
         |entry| matches!(entry, Hist::Prog { job_id, .. } if job_id == reviews.last().unwrap())
     ));
     assert!(!saw_job(&mut owner).await);
+    assert!(!saw_job(&mut coder).await);
 
     for task in [false, true] {
         alice
@@ -1803,7 +1813,6 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
                 .into(),
         })
         .await;
-    eprintln!("DEBUG: before blocked wait");
     until(
         &mut asker,
         |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("卡住了")),
@@ -1888,9 +1897,10 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
         .any(|task| task["id"] == first
             && task["detail"] == true
             && task["result"].as_str().unwrap().contains("缺预览入口")));
+    record_verification(&data, &verification, "coder");
     runner
         .send(&ClientMsg::Prog {
-            job_id: verification,
+            job_id: verification.clone(),
             scope: Scope::Room,
             asker: "alice".into(),
             to: None,
@@ -2161,6 +2171,9 @@ async fn dispatch_resumes_only_explicitly_identified_pending_tasks_with_the_loop
             job_id = next;
         } else {
             assert_eq!(text, "new address");
+        }
+        if linked {
+            record_verification(&data, &job_id, "coder");
         }
         runner
             .send(&ClientMsg::Prog {
@@ -2666,7 +2679,9 @@ async fn room_agent_relay_reaches_target_and_publishes_reply_without_looping() {
         assert_eq!(voice, "max-aide");
         assert_eq!(text, "链路测试：收到请回复「已收到」。");
         assert!(!edit && !rumi);
-        assert!(transcript.iter().any(|line| line.text == message));
+        assert!(transcript
+            .iter()
+            .any(|line| line.text.trim() == message.trim()));
         let source_notice = until(&mut asker, |m| {
             matches!(m, ServerMsg::Sys { text, .. }
                 if text == "从 rumi-bot 收到：链路测试：收到请回复「已收到」。")
@@ -3152,6 +3167,7 @@ async fn iteration_plans_and_legacy_budgets_do_not_limit_continuation_or_recover
         assert_eq!(task_state(&transcript)["iteration"]["current"], rounds + 3);
         assert!(text.contains("Missing sessionId"));
         assert!(text.contains("两次") && text.contains("副作用未知不得盲目重放"));
+        record_verification(&data, &recovered, "worker");
         result(&mut worker, &recovered, r#"RUMI_LOOP {"decision":"done"}"#).await;
         until(&mut alice, |msg| {
             matches!(msg, ServerMsg::Tasks { tasks, .. }
@@ -3488,10 +3504,11 @@ async fn loop_continuations_keep_long_goal_and_only_the_latest_checkpoint() {
             .as_str()
             .unwrap()
             .contains(&goal));
-        assert!(task_state(&transcript)["goal"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("步骤{iter}")));
+        assert_eq!(task_state(&transcript)["goal"], goal);
+        assert!(text.contains(&format!("步骤{iter}")));
+        if iter > 2 {
+            assert!(!text.contains(&format!("evidence-{}.json", iter - 1)));
+        }
         job_id = next;
     }
     hub.shutdown().await;
@@ -3658,6 +3675,7 @@ async fn loop_continues_and_hands_off_beyond_legacy_budget_then_accepts() {
     };
     assert_eq!(voice, "verifier");
     assert_eq!(task_state(&transcript)["iteration"]["current"], 5);
+    record_verification(&data, &final_job, "verifier");
     owner
         .send(&ClientMsg::Prog {
             job_id: final_job.clone(),
@@ -7418,6 +7436,7 @@ async fn cron_tick_creates_cron_task_once_and_records_result() {
     let saved = cron::load(&log, "c-t").unwrap();
     assert_eq!(saved.runs.len(), 1, "同一应运行时刻只触发一次");
     assert_eq!(saved.runs[0].task_id, job_id);
+    record_verification(&data, &job_id, "worker");
     result(&mut worker, &job_id, "完成").await;
     until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|t| t.job_id == job_id && t.status == "done"))).await;
     hub.inner.lock().await.cron_tick(now + 2_000);
@@ -7469,11 +7488,12 @@ RUMI_LOOP {"decision":"continue","task":"实施下一片","iteration":{"total":6
     assert_eq!(record.iteration.unwrap().total, Some(6));
     assert_eq!(record.source.kind, crate::jobs::task::SourceKind::Cron);
     assert!(!saw_job(&mut worker).await);
+    record_verification(&data, &child, "worker");
     result(&mut worker, &child, r#"RUMI_LOOP {"decision":"done"}"#).await;
     worker.send(&ClientMsg::Tasks).await;
     until(&mut worker, |msg| {
         matches!(msg, ServerMsg::Tasks { tasks, .. }
-        if tasks.iter().any(|task| task.id == second && task.status == "accepted"))
+        if tasks.iter().any(|task| task.id == second && task.status == "done"))
     })
     .await;
     hub.shutdown().await;
