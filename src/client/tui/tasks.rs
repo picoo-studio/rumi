@@ -30,6 +30,8 @@ pub(super) struct State {
     list_max: usize,
     detail_scroll: usize,
     detail_max: usize,
+    expanded_goal: Option<String>,
+    goal_toggle: bool,
     tabs: [Rect; 3],
     page_area: Rect,
     list: Rect,
@@ -72,6 +74,7 @@ enum Action {
     AnswerChoice(usize),
     AnswerInput,
     AnswerSubmit,
+    ToggleGoal,
 }
 
 impl State {
@@ -81,6 +84,8 @@ impl State {
         self.delete_confirm = None;
         self.offset = 0;
         self.detail_scroll = 0;
+        self.expanded_goal = None;
+        self.goal_toggle = false;
         self.hits.clear();
         self.answer_focus = None;
     }
@@ -794,11 +799,16 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .find(|task| Some(&task.id) == ui.tasks.selected.as_ref())
     else {
         ui.tasks.detail_max = 0;
+        ui.tasks.goal_toggle = false;
+        ui.tasks.expanded_goal = None;
         ui.transcript_size = (0, 0);
         ui.selectable_lines.clear();
         frame.render_widget(Paragraph::new("暂无任务"), columns[2]);
         return;
     };
+    if ui.tasks.expanded_goal.as_ref() != Some(&task.id) {
+        ui.tasks.expanded_goal = None;
+    }
     let updated = crate::jobs::format_ts(task.updated_ms);
     let live = task_live_status(ui, &task.job_id);
     let plan = ui
@@ -850,25 +860,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     } else {
         super::task_view::actions(&task.status)
     };
-    let mut controls = Vec::new();
-    let mut x = 0u16;
-    for (action, name) in buttons {
-        let label = format!("  [{name}]");
-        let w = Line::raw(label.as_str()).width() as u16;
-        controls.push(Span::raw(label));
-        if x < parts[1].width {
-            ui.tasks.hits.push((
-                Rect {
-                    x: parts[1].x + x + 2,
-                    width: w.saturating_sub(2).min(parts[1].width - x),
-                    ..parts[1]
-                },
-                Action::Control(task.id.clone(), action),
-            ));
-        }
-        x = x.saturating_add(w);
-    }
-    frame.render_widget(Paragraph::new(Line::from(controls)), parts[1]);
     let width = detail_area.width.max(1) as usize;
     let draft = task
         .confirmation
@@ -888,6 +879,14 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let mut lines: Vec<Line> = Vec::new();
     let mut answer_hits = Vec::new();
     let mut focused_row = None;
+    let goal_last = detail.iter().rposition(|row| {
+        matches!(
+            row,
+            super::task_view::Detail::Title(_) | super::task_view::Detail::Goal(_)
+        )
+    });
+    let mut goal_start = 0;
+    let mut goal_end = 0;
     let step_rows: Vec<usize> = detail
         .iter()
         .enumerate()
@@ -901,6 +900,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let mut current_step_last = false;
     for (index, line) in detail.iter().enumerate() {
         use super::task_view::Detail;
+        if matches!(line, Detail::Title(_)) {
+            goal_start = lines.len();
+        }
         if let Detail::Addition {
             source, text, last, ..
         } = line
@@ -1069,10 +1071,72 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 .map(Line::from)
                 .collect::<Vec<_>>(),
         );
+        if Some(index) == goal_last {
+            goal_end = lines.len();
+        }
         if let Some((action, _)) = action {
             answer_hits.push((start, lines.len(), action));
         }
     }
+    let goal_rows = goal_end.saturating_sub(goal_start);
+    let height = detail_area.height as usize;
+    let preview = (height / 3).clamp(1, 6).min(
+        height
+            .saturating_sub(lines.len().saturating_sub(goal_rows))
+            .max(1),
+    );
+    ui.tasks.goal_toggle = goal_rows > preview;
+    let expanded = ui.tasks.expanded_goal.as_ref() == Some(&task.id);
+    if ui.tasks.goal_toggle && !expanded {
+        let removed = goal_rows - preview;
+        lines.drain(goal_start + preview..goal_end);
+        if preview > 1 {
+            lines[goal_start + preview - 1] =
+                Line::styled("…", Style::default().fg(ui.palette.dim));
+        }
+        for (start, end, _) in &mut answer_hits {
+            *start = start.saturating_sub(removed);
+            *end = end.saturating_sub(removed);
+        }
+        focused_row = focused_row.map(|row| row.saturating_sub(removed));
+    }
+    let mut controls = Vec::new();
+    if ui.tasks.goal_toggle {
+        controls.push((
+            Action::ToggleGoal,
+            if expanded {
+                "收起目标 e"
+            } else {
+                "展开目标 e"
+            },
+        ));
+    }
+    controls.extend(
+        buttons
+            .into_iter()
+            .map(|(action, name)| (Action::Control(task.id.clone(), action), name)),
+    );
+    let mut spans = Vec::new();
+    let mut x = 0u16;
+    for (action, name) in controls {
+        let label = format!("  [{name}]");
+        let w = Line::raw(label.as_str()).width() as u16;
+        spans.push(Span::raw(label));
+        if x < parts[1].width {
+            ui.tasks.hits.push((
+                Rect {
+                    x: parts[1].x + x + 2,
+                    width: w
+                        .saturating_sub(2)
+                        .min(parts[1].width.saturating_sub(x + 2)),
+                    ..parts[1]
+                },
+                action,
+            ));
+        }
+        x = x.saturating_add(w);
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), parts[1]);
     ui.tasks.detail = columns[2];
     let content_length = lines.len();
     ui.tasks.detail_max = content_length.saturating_sub(detail_area.height as usize);
@@ -1488,6 +1552,19 @@ pub(super) fn open_task(ui: &mut UiState, id: &str) {
     }
 }
 
+pub(super) fn toggle_goal(ui: &mut UiState) {
+    if !ui.tasks.goal_toggle {
+        return;
+    }
+    ui.tasks.expanded_goal = if ui.tasks.expanded_goal == ui.tasks.selected {
+        None
+    } else {
+        ui.tasks.selected.clone()
+    };
+    ui.tasks.detail_scroll = 0;
+    ui.tasks.hits.clear();
+}
+
 pub(super) fn click(
     ui: &mut UiState,
     net: Option<&mpsc::Sender<ClientMsg>>,
@@ -1526,7 +1603,10 @@ pub(super) fn click(
             ui.tasks.selected = Some(id);
             ui.tasks.delete_confirm = None;
             ui.tasks.detail_scroll = 0;
+            ui.tasks.expanded_goal = None;
+            ui.tasks.goal_toggle = false;
         }
+        Some(Action::ToggleGoal) => toggle_goal(ui),
         Some(Action::AnswerChoice(index)) => {
             focus_answer(ui, index);
             choose_answer(ui, index);
@@ -1633,6 +1713,8 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     let task_index = next as usize;
     let next_index = at[task_index];
     ui.tasks.selected = Some(records[task_index].id.clone());
+    ui.tasks.expanded_goal = None;
+    ui.tasks.goal_toggle = false;
     ui.tasks.delete_confirm = None;
     let visible = ui.tasks.list.height.max(1) as usize;
     // 首行留给吸顶标题，选中任务不能滚到标题下面。
@@ -3554,6 +3636,171 @@ mod tests {
     }
 
     #[test]
+    fn long_goal_folds_to_keep_bottom_visible_and_expands_without_data_changes() {
+        for (width, height) in [(80, 24), (120, 26), (160, 40)] {
+            let mut ui = super::super::tests::sample();
+            let mut record = task("long", "inflight");
+            record.goal = format!(
+                "{}\n{}",
+                record.title,
+                (0..80)
+                    .map(|i| format!("目标正文-{i:03} {}\n", "甲".repeat(40)))
+                    .collect::<String>()
+            );
+            record.acceptance = vec!["bottom-check".into()];
+            let original = record.clone();
+            ui.tasks.sync(vec![record, task("short", "queued")]);
+            open_task(&mut ui, "long");
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let rendered = text(&terminal);
+            assert!(rendered.contains("展开目标 e"), "{rendered}");
+            assert!(rendered.contains("bottom-check"), "{rendered}");
+            assert!(rendered.contains("发起"), "{rendered}");
+            assert_eq!((ui.tasks.detail_scroll, ui.tasks.detail_max), (0, 0));
+            let hit = ui
+                .tasks
+                .hits
+                .iter()
+                .find(|(_, action)| matches!(action, Action::ToggleGoal))
+                .unwrap()
+                .0;
+            assert!(click(&mut ui, None, hit.x, hit.y));
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert!(text(&terminal).contains("收起目标 e"));
+            assert!(ui.tasks.detail_max > 0);
+            let area = ui.tasks.detail;
+            for _ in 0..ui.tasks.detail_max / 3 + 2 {
+                wheel(&mut ui, area.x, area.y, MouseEventKind::ScrollDown);
+            }
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert!(text(&terminal).contains("目标正文-079"));
+            assert!(text(&terminal).contains("收起目标 e"));
+            super::super::input::room_key(
+                &mut ui,
+                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+                &mut Vec::new(),
+                &mut None,
+                None,
+                &mut None,
+            );
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert_eq!((ui.tasks.detail_scroll, ui.tasks.detail_max), (0, 0));
+            assert!(text(&terminal).contains("展开目标 e"));
+            assert_eq!(ui.tasks.selected_task().unwrap().goal, original.goal);
+            assert_eq!(ui.tasks.selected_task().unwrap().title, original.title);
+            assert!(!ui.want_restart && !ui.want_reload);
+        }
+    }
+
+    #[test]
+    fn goal_fold_resizes_and_selection_resets_expansion() {
+        let mut ui = super::super::tests::sample();
+        let mut record = task("long", "queued");
+        record.goal = (0..80).map(|i| format!("row-{i:03}\n")).collect();
+        let mut short = task("short", "queued");
+        short.goal = "goal-short\nshort-body".into();
+        ui.tasks.sync(vec![record, short]);
+        open_task(&mut ui, "long");
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        toggle_goal(&mut ui);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        terminal.backend_mut().resize(80, 24);
+        terminal.autoresize().unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(text(&terminal).contains("收起目标 e"));
+        toggle_goal(&mut ui);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert_eq!(ui.tasks.detail_max, 0);
+        assert!(text(&terminal).contains("发起"));
+        toggle_goal(&mut ui);
+        move_selection(&mut ui, 1);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(text(&terminal).contains("goal-short"));
+        assert!(text(&terminal).contains("short-body"));
+        assert!(!ui.tasks.goal_toggle);
+        assert!(ui.tasks.expanded_goal.is_none());
+        move_selection(&mut ui, -1);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(text(&terminal).contains("展开目标 e"));
+        toggle_goal(&mut ui);
+        ui.tasks.sync(vec![task("long", "queued")]);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(!ui.tasks.goal_toggle);
+        assert_eq!(ui.tasks.detail_max, 0);
+    }
+
+    #[test]
+    fn folded_goal_keeps_confirmation_hits_aligned_and_draft_intact() {
+        let mut ui = super::super::tests::sample();
+        let mut record = confirmation_task("a", "qa");
+        record.goal = "完整目标正文\n".repeat(80);
+        let goal = record.goal.clone();
+        ui.tasks.sync(vec![record]);
+        open_task(&mut ui, "a");
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert_eq!(ui.tasks.detail_max, 0);
+        let hit = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Action::AnswerChoice(1)))
+            .unwrap()
+            .0;
+        assert!(click(&mut ui, None, hit.x, hit.y));
+        assert_eq!(
+            ui.tasks.answers[&("a".into(), "qa".into())]
+                .choice
+                .as_deref(),
+            Some("2")
+        );
+        ui.tasks.answer_focus = None;
+        toggle_goal(&mut ui);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(ui.tasks.detail_max > 0);
+        toggle_goal(&mut ui);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert_eq!((ui.tasks.detail_scroll, ui.tasks.detail_max), (0, 0));
+        assert_eq!(
+            ui.tasks.answers[&("a".into(), "qa".into())]
+                .choice
+                .as_deref(),
+            Some("2")
+        );
+        assert_eq!(ui.tasks.selected_task().unwrap().goal, goal);
+    }
+
+    #[test]
     fn long_additions_keep_scrolling_and_confirmation_clicks_aligned() {
         let mut ui = super::super::tests::sample();
         let mut record = confirmation_task("a", "qa");
@@ -3722,6 +3969,7 @@ mod tests {
                     ui.bubbles.last_mut().unwrap().status = "Z".repeat(105);
                     ui.tasks.sync(vec![record]);
                     set_page(&mut ui, Page::Tasks);
+                    ui.tasks.expanded_goal = Some("j".into());
                     let mut terminal = Terminal::new(TestBackend::new(width, 50)).unwrap();
                     terminal
                         .draw(|frame| super::super::frame::draw(frame, &mut ui))

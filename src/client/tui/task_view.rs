@@ -332,7 +332,10 @@ pub(super) fn detail(
                     span(s)
                 ),
             ));
-            if !s.summary.is_empty() && live != Some(s.summary.as_str()) {
+            if !s.summary.is_empty()
+                && s.summary.trim() != "过"
+                && live != Some(s.summary.as_str())
+            {
                 out.push(Detail::Meta(format!("  {}", s.summary)));
             }
             if s.status == StepStatus::Running {
@@ -554,6 +557,100 @@ mod tests {
                 ..TaskStep::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn step_summary_hides_pass_word_without_changing_content_or_status() {
+        let task = task();
+        for status in [
+            StepStatus::Done,
+            StepStatus::Running,
+            StepStatus::Pending,
+            StepStatus::Failed,
+            StepStatus::Skipped,
+        ] {
+            for summary in ["过", " 过\n"] {
+                let steps = vec![TaskStep {
+                    n: 1,
+                    title: "检查通过路径".into(),
+                    status,
+                    summary: summary.into(),
+                    ..TaskStep::default()
+                }];
+                let rows = detail(&task, &steps, None, "");
+                assert!(rows.contains(&Detail::Step(
+                    status,
+                    format!(
+                        "{} 1. 检查通过路径  worker",
+                        crate::jobs::control::mark(status)
+                    ),
+                )));
+                assert!(!rows.contains(&Detail::Meta(format!("  {summary}"))));
+                assert_eq!(steps[0].summary, summary);
+            }
+        }
+    }
+
+    #[test]
+    fn step_summary_preserves_meaningful_results_and_live_progress() {
+        let task = task();
+        for summary in ["检查通过", "失败", "未确认", "过：3 项检查"] {
+            let steps = vec![TaskStep {
+                n: 1,
+                status: StepStatus::Done,
+                summary: summary.into(),
+                ..TaskStep::default()
+            }];
+            let rows = detail(&task, &steps, Some("过"), "");
+            assert!(rows.contains(&Detail::Meta(format!("  {summary}"))));
+            assert!(rows.contains(&Detail::Progress("  过".into())));
+        }
+    }
+
+    #[test]
+    fn task_screen_omits_pass_summary_and_keeps_step_marks() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut ui = super::super::tests::sample();
+        let mut task = task();
+        task.from = ui.name.clone();
+        task.steps = [
+            StepStatus::Done,
+            StepStatus::Running,
+            StepStatus::Pending,
+            StepStatus::Failed,
+            StepStatus::Skipped,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, status)| TaskStep {
+            n: index as u32 + 1,
+            title: format!("保留正文-{index}"),
+            status,
+            summary: if status == StepStatus::Done {
+                "过"
+            } else {
+                "保留摘要"
+            }
+            .into(),
+            ..TaskStep::default()
+        })
+        .collect();
+        ui.tasks.sync(vec![task]);
+        super::super::tasks::open_task(&mut ui, "task");
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = super::super::tests::frame_text(&terminal);
+        for (index, mark) in ["✓", "●", "○", "✗", "–"].into_iter().enumerate() {
+            assert!(
+                rendered.contains(&format!("{mark} {}. 保留正文-{index}", index + 1)),
+                "{rendered}"
+            );
+        }
+        assert!(!rendered.contains('过'), "{rendered}");
+        assert!(rendered.contains("保留摘要"), "{rendered}");
     }
 
     #[test]

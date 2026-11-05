@@ -321,6 +321,12 @@ pub(super) fn room_key(
                 tasks::delete_key(ui, net_tx);
                 return false;
             }
+            KeyCode::Char('e') if key.modifiers.is_empty() => {
+                if key.kind == KeyEventKind::Press {
+                    tasks::toggle_goal(ui);
+                }
+                return false;
+            }
             KeyCode::Enter if ui.input.trim().is_empty() && tasks::enter_key(ui) => {
                 return false;
             }
