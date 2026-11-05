@@ -17,6 +17,7 @@ struct Args {
     host: String,
     port: u16,
     http_port: u16,
+    http_allow_ips: Vec<String>,
     token: String,
     name: Option<String>,
     allow_tools: bool,
@@ -66,20 +67,26 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args.serve {
         let hub = start_hub(&args.host, args.port, args.token.clone(), data.clone()).await?;
         let http_port = args.http_port;
-        hub.spawn_http(http_port, args.token);
+        hub.spawn_http(http_port, args.token, args.http_allow_ips.clone());
         if let Err(e) = publish_hub_meta(
             &data,
             HubLaunch {
                 host: args.host.clone(),
                 port: hub.addr.port(),
                 http_port,
+                http_allow_ips: args.http_allow_ips.clone(),
             },
         ) {
             crate::log_err_here(&format!("写 hub.json 失败: {e}"));
         }
         println!("rumi hub {}:{}", hub.addr.ip(), hub.addr.port());
         if http_port > 0 {
-            println!("rumi http 127.0.0.1:{http_port}");
+            let http_host = if args.http_allow_ips.is_empty() {
+                "127.0.0.1"
+            } else {
+                "0.0.0.0"
+            };
+            println!("rumi http {http_host}:{http_port}");
         }
         let _ = std::io::stdout().flush();
         let stopped = wait_serve_stop().await;
@@ -137,6 +144,7 @@ fn parse_args() -> Result<Args, String> {
         host: "127.0.0.1".into(),
         port: 8787,
         http_port: 0,
+        http_allow_ips: Vec::new(),
         token: String::new(),
         name: None,
         allow_tools: true,
@@ -160,6 +168,7 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "HTTP 端口不对".to_string())?;
             }
+            "--http-allow-ip" => args.http_allow_ips.push(next(&mut it, "--http-allow-ip")?),
             "--token" => args.token = next(&mut it, "--token")?,
             "--name" => args.name = Some(next(&mut it, "--name")?),
             "--allow-tools" => args.allow_tools = true,
@@ -236,7 +245,8 @@ rumi — 聊天室，本机 copilot 子进程回填
   --name NAME           用这个名字。没有就进房间后 /name 起名
   --host HOST           默认 127.0.0.1
   --port PORT           默认 8787
-  --http-port PORT      本机 HTTP 派发，默认 0（关闭），只绑 127.0.0.1
+  --http-port PORT      本机 HTTP 派发，默认 0（关闭）；未配白名单时只绑 127.0.0.1
+  --http-allow-ip IP    HTTP 客户端 IP 白名单，可重复；为空表示不限制
   --token TOKEN         共享口令
   --allow-tools         启动即可改文件、跑命令（默认就是这样）
   --edit                这台是 rumi 工作空间（默认就是）
@@ -292,6 +302,7 @@ pub async fn ensure_hub(host: &str, port: u16, token: &str, data: &Path) -> Resu
         host: host.into(),
         port,
         http_port: 0,
+        http_allow_ips: Vec::new(),
     };
     start_and_wait(host, token, data, &launch).await
 }
@@ -403,6 +414,8 @@ struct HubLaunch {
     host: String,
     port: u16,
     http_port: u16,
+    #[serde(default)]
+    http_allow_ips: Vec<String>,
 }
 
 fn hub_meta_path(data: &Path) -> PathBuf {
@@ -514,6 +527,7 @@ async fn reload_hub_ex(
             host: host.into(),
             port,
             http_port: 0,
+            http_allow_ips: Vec::new(),
         },
         None => return Err("hub 缺少启动配置，先用新版重启 hub 一次".into()),
     };
@@ -637,6 +651,9 @@ fn spawn_serve(
         .arg(launch.http_port.to_string())
         .arg("--data")
         .arg(data);
+    for ip in &launch.http_allow_ips {
+        cmd.arg("--http-allow-ip").arg(ip);
+    }
     if !token.is_empty() {
         cmd.arg("--token").arg(token);
     }
@@ -708,6 +725,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 8787,
                 http_port: 8788,
+                http_allow_ips: Vec::new(),
             },
         )
         .unwrap();
@@ -722,6 +740,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 8787,
                 http_port: 8788,
+                http_allow_ips: Vec::new(),
             })
         );
         remove_own_hub_meta(&dir);
@@ -905,6 +924,7 @@ mod tests {
             host: "0.0.0.0".into(),
             port: 8788,
             http_port: 8789,
+            http_allow_ips: Vec::new(),
         });
         write_hub_meta(&dir, &meta).unwrap();
         assert!(reload_hub("127.0.0.1", 8787, "", &dir)
@@ -967,6 +987,7 @@ mod tests {
                     host: "127.0.0.1".into(),
                     port,
                     http_port: 0,
+                    http_allow_ips: Vec::new(),
                 }),
             },
         )

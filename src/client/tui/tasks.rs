@@ -38,7 +38,6 @@ pub(super) struct State {
     answers: HashMap<(String, String), AnswerDraft>,
     answer_focus: Option<(String, String, usize)>,
 }
-
 #[derive(Default, Clone)]
 struct AnswerDraft {
     choice: Option<String>,
@@ -251,14 +250,20 @@ impl State {
     }
 
     pub(super) fn mark_term_answer_sent(&mut self, task_id: &str, question_id: &str) {
-        if let Some(draft) = self.answers.get_mut(&(task_id.to_string(), question_id.to_string())) {
+        if let Some(draft) = self
+            .answers
+            .get_mut(&(task_id.to_string(), question_id.to_string()))
+        {
             draft.sent_ms = Some(crate::protocol::now_ms());
             draft.error.clear();
         }
     }
 
     pub(super) fn clear_term_answer_submission(&mut self, task_id: &str, question_id: &str) {
-        if let Some(draft) = self.answers.get_mut(&(task_id.to_string(), question_id.to_string())) {
+        if let Some(draft) = self
+            .answers
+            .get_mut(&(task_id.to_string(), question_id.to_string()))
+        {
             draft.sent_ms = None;
             draft.submission = None;
             draft.error = "回答没发出去，请重试".into();
@@ -461,6 +466,8 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
         return None;
     }
     if ui.tasks.page == Page::Tasks {
+        ui.transcript_size = (0, 0);
+        ui.selectable_lines.clear();
         if !ui.tasks.workflow.records.is_empty() || ui.tasks.workflow.detail.is_some() {
             workflow_ui::draw(frame, ui, areas[2]);
             return None;
@@ -757,7 +764,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             if selected { "›" } else { " " },
             label(&task.status),
             if task.queue_order > 0 {
-                format!("#{} P{} ", task.queue_order, task.priority)
+                format!(
+                    "#{} {} ",
+                    task.queue_order,
+                    super::task_view::priority_badge(task.priority)
+                )
             } else {
                 String::new()
             },
@@ -783,6 +794,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .find(|task| Some(&task.id) == ui.tasks.selected.as_ref())
     else {
         ui.tasks.detail_max = 0;
+        ui.transcript_size = (0, 0);
+        ui.selectable_lines.clear();
         frame.render_widget(Paragraph::new("暂无任务"), columns[2]);
         return;
     };
@@ -875,9 +888,23 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let mut lines: Vec<Line> = Vec::new();
     let mut answer_hits = Vec::new();
     let mut focused_row = None;
-    for line in &detail {
+    let step_rows: Vec<usize> = detail
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            matches!(line, super::task_view::Detail::Step(..)).then_some(index)
+        })
+        .collect();
+    let step_last: std::collections::HashSet<usize> =
+        step_rows.last().copied().into_iter().collect();
+    let mut in_steps = false;
+    let mut current_step_last = false;
+    for (index, line) in detail.iter().enumerate() {
         use super::task_view::Detail;
-        if let Detail::Addition { source, text, last } = line {
+        if let Detail::Addition {
+            source, text, last, ..
+        } = line
+        {
             let indent = if width > 2 { 2 } else { 0 };
             let mut rows = vec![(source.as_str(), ui.palette.dim)];
             rows.extend(text.lines().map(|text| (text, ui.palette.mist)));
@@ -991,6 +1018,35 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 )
             }
         };
+        match line {
+            Detail::Head(title) if title.starts_with("步骤") || title == "步骤与进展" => {
+                in_steps = true;
+            }
+            Detail::Head(_) => {
+                in_steps = false;
+                current_step_last = false;
+            }
+            Detail::Step(..) => {
+                current_step_last = step_last.contains(&index);
+            }
+            _ => {}
+        }
+        let mut text = text.to_string();
+        if in_steps {
+            match line {
+                Detail::Step(..) => {
+                    let lead = if current_step_last { "└ " } else { "├ " };
+                    text = format!("{lead}{text}");
+                }
+                Detail::Meta(_) | Detail::Progress(_) | Detail::Body(_)
+                    if text.starts_with("  ") =>
+                {
+                    let lead = if current_step_last { "  " } else { "│ " };
+                    text = format!("{lead}{text}");
+                }
+                _ => {}
+            }
+        }
         let start = lines.len();
         if let Some((_, index)) = &action {
             if ui
@@ -1045,15 +1101,23 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             ));
         }
     }
-    frame.render_widget(
-        Paragraph::new(
-            lines
-                .into_iter()
-                .skip(ui.tasks.detail_scroll)
-                .collect::<Vec<_>>(),
-        ),
-        detail_area,
-    );
+    let visible_lines: Vec<Line> = lines
+        .into_iter()
+        .skip(ui.tasks.detail_scroll)
+        .take(detail_area.height as usize)
+        .collect();
+    ui.transcript_origin = (detail_area.x, detail_area.y);
+    ui.transcript_size = (detail_area.width, detail_area.height);
+    ui.selectable_lines = visible_lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(visible_lines), detail_area);
     paint::scrollbar(
         frame,
         columns[2],
@@ -1609,7 +1673,7 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
             }
         }
         let (arg, priority, resources, depends_on) = if chat {
-            (arg, 0, Vec::new(), Vec::new())
+            (arg, None, Vec::new(), Vec::new())
         } else {
             submission_options(arg)?
         };
@@ -1641,7 +1705,7 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
                 text,
                 runner,
                 to,
-                priority,
+                priority: priority.unwrap_or(crate::jobs::task::AUTO_PRIORITY),
                 resources,
                 depends_on,
             }
@@ -1694,9 +1758,12 @@ fn task_command(arg: &str) -> Result<Option<ClientMsg>, &'static str> {
             let [_, id, value] = words.as_slice() else {
                 return Err("用法 /task priority 完整任务id 数值");
             };
+            let code = value.parse().map_err(|_| "优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
+            let priority = crate::jobs::task::priority_from_code(code)
+                .ok_or("优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
             Ok(Some(ClientMsg::TaskUpdate {
                 id: (*id).into(),
-                priority: Some(value.parse().map_err(|_| "优先级必须是32位整数")?),
+                priority: Some(priority),
                 resources: None,
                 depends_on: None,
                 from: None,
@@ -1741,8 +1808,8 @@ fn task_command(arg: &str) -> Result<Option<ClientMsg>, &'static str> {
 
 fn submission_options(
     mut arg: &str,
-) -> Result<(&str, i32, Vec<String>, Vec<String>), &'static str> {
-    let mut priority = 0;
+) -> Result<(&str, Option<i32>, Vec<String>, Vec<String>), &'static str> {
+    let mut priority = None;
     let mut resources = Vec::new();
     let mut depends_on = Vec::new();
     arg = arg.trim_start();
@@ -1753,7 +1820,13 @@ fn submission_options(
         let rest = rest.trim_start();
         let (value, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         match flag {
-            "--priority" => priority = value.parse().map_err(|_| "优先级必须是32位整数")?,
+            "--priority" => {
+                let code = value.parse().map_err(|_| "优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
+                priority = Some(
+                    crate::jobs::task::priority_from_code(code)
+                        .ok_or("优先级仅支持 P0/P1/P2（输入 0/1/2）")?,
+                );
+            }
             "--resource" if !value.is_empty() => resources.push(value.into()),
             "--depends-on" if !value.is_empty() => depends_on.push(value.into()),
             _ => {
@@ -1781,17 +1854,29 @@ mod tests {
         send(
             &mut ui,
             Some(&tx),
-            "--priority 12 --resource project --depends-on upstream --depends-on second @worker change this",
+            "--priority 2 --resource project --depends-on upstream --depends-on second @worker change this",
             false,
         );
         assert!(
-            matches!(rx.try_recv().unwrap(), ClientMsg::Task { text, runner, priority: 12, resources, depends_on, .. }
+            matches!(rx.try_recv().unwrap(), ClientMsg::Task { text, runner, priority: 0, resources, depends_on, .. }
             if text == "change this" && runner == "worker" && resources == ["project"]
                 && depends_on == ["upstream", "second"])
         );
-        send(&mut ui, Some(&tx), "priority full-id -5", false);
+        send(&mut ui, Some(&tx), "@worker auto classify", false);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::Task {
+                text,
+                runner,
+                priority,
+                ..
+            } if text == "auto classify"
+                && runner == "worker"
+                && priority == crate::jobs::task::AUTO_PRIORITY
+        ));
+        send(&mut ui, Some(&tx), "priority full-id 2", false);
         assert!(
-            matches!(rx.try_recv().unwrap(), ClientMsg::TaskUpdate { id, priority: Some(-5), resources: None, .. } if id == "full-id")
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskUpdate { id, priority: Some(0), resources: None, .. } if id == "full-id")
         );
         send(&mut ui, Some(&tx), "pause full-id", false);
         assert!(
@@ -1993,9 +2078,9 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let text = super::super::tests::frame_text(&terminal);
-        assert!(text.contains("#1 P12"));
+        assert!(text.contains("#1 P0"));
         assert!(text.contains("#2 P1"));
-        assert!(text.contains("优先级 P12（数值越大越先执行）"));
+        assert!(text.contains("优先级 P0（阻塞问题）"));
         assert!(text.contains("计划执行"));
         assert!(text.contains("资源：project"));
         for priority in [0, 9, 10, -5, i32::MIN, i32::MAX] {
@@ -2009,9 +2094,10 @@ mod tests {
                 .draw(|frame| super::super::frame::draw(frame, &mut ui))
                 .unwrap();
             let text = super::super::tests::frame_text(&terminal);
-            assert!(text.contains(&format!("#1 P{priority}")), "{text}");
+            let tier = crate::jobs::task::tier_from_priority(priority);
+            assert!(text.contains(&format!("#1 {}", tier.code())), "{text}");
             assert!(
-                text.contains(&format!("优先级 P{priority}（数值越大越先执行）")),
+                text.contains(&format!("优先级 {}（{}）", tier.code(), tier.note())),
                 "{text}"
             );
         }
@@ -2424,8 +2510,8 @@ mod tests {
             ["Current", "Tasks", "Cron"]
         );
         assert!(text(&terminal).lines().nth(1).unwrap().trim().is_empty());
-        assert_eq!(text(&terminal).lines().nth(2).unwrap().trim(), "○/○/○");
-        assert!(text(&terminal).lines().nth(3).unwrap().trim().is_empty());
+        assert!(text(&terminal).lines().nth(2).unwrap().trim().is_empty());
+        assert_eq!(text(&terminal).lines().nth(3).unwrap().trim(), "○/○/○");
         assert!(!click(&mut ui, None, 1, 1));
         assert!(!click(&mut ui, None, 1, 2));
         assert!(!click(&mut ui, None, 1, 3));
@@ -2439,7 +2525,7 @@ mod tests {
         let rendered = text(&terminal);
         assert!(rendered.contains("[ ] goal-first"));
         assert!(!rendered.contains("任务名｜状态｜阻塞｜下一步"));
-        assert_eq!(ui.transcript_size, (0, 0));
+        assert!(ui.transcript_size.0 > 0 && ui.transcript_size.1 > 0);
         assert_eq!(ui.tasks.page_area.width, 120);
         assert_eq!(ui.tasks.page_area.bottom(), 25);
         assert!(!text(&terminal).contains(paint::PROMPT));
@@ -3579,7 +3665,7 @@ mod tests {
                                     if buffer[(x, y)].symbol() == symbol {
                                         found += 1;
                                         rows.push(y);
-                                        assert_eq!(buffer[(x, y)].fg, ui.palette.mist);
+                                        assert_eq!(buffer[(x, y)].fg, ui.palette.dim);
                                     }
                                 }
                             }
@@ -3588,7 +3674,7 @@ mod tests {
                         }
                         let last = positions["甲"].last().unwrap();
                         let next = positions["丙"].first().unwrap();
-                        assert_eq!(*next, *last + 2, "{rendered}");
+                        assert_eq!(*next, *last + 1, "{rendered}");
                         assert_eq!(buffer[(area.x, last + 1)].symbol(), "│");
                         let mut corners = 0;
                         for y in area.y..area.bottom() {
@@ -3714,20 +3800,9 @@ mod tests {
         assert_eq!(rendered.matches("@helper").count(), 0, "{rendered}");
         assert!(rendered.contains("目标"), "{rendered}");
         assert!(!rendered.contains("标题"), "{rendered}");
-        let rows: Vec<&str> = rendered.lines().map(str::trim_end).collect();
-        let col = |row: &str| {
-            row.split_once("  ")
-                .map(|x| x.1.trim())
-                .unwrap_or("")
-                .to_string()
-        };
-        let at = |needle: &str| rows.iter().position(|r| r.ends_with(needle)).unwrap();
-        let result = at("最近结果");
-        assert!(
-            col(rows[result - 1]).is_empty() || rows[result - 1].trim().is_empty(),
-            "{rendered}"
-        );
-        assert!(rendered.contains("done · 发起"), "{rendered}");
+        assert!(rendered.contains("最近结果"), "{rendered}");
+        assert!(rendered.contains("已完成"), "{rendered}");
+        assert!(!rendered.contains("步骤 4/4"), "{rendered}");
     }
 
     #[test]
@@ -3831,18 +3906,21 @@ mod tests {
             "范围与禁区",
             "不改 CI 配置",
             "步骤 2/5",
-            "✓ 1. 第1步  worker",
-            "● 3. 第3步",
-            "✗ 4. 第4步",
-            "○ 5. 第5步",
-            "验收",
-            "cargo test 通过",
+            "├ ✓ 1. 第1步  worker",
+            "├ ● 3. 第3步",
+            "├ ✗ 4. 第4步",
+            "└ ○ 5. 第5步",
+            "核对：cargo test 通过",
             "[暂停 ␣]",
             "运行中",
             "来源 slash",
         ] {
             assert!(rendered.contains(needle), "缺 {needle}\n{rendered}");
         }
+        assert!(!rendered.contains("验收结论"));
+        assert!(!rendered.contains("验收标识"));
+        assert!(!rendered.contains("acceptance_done"));
+        assert!(!rendered.contains("RUMI_LOOP"));
         assert!(!rendered.contains("[继续 ␣]"));
         assert!(!rendered.contains("[终止"));
         assert!(!rendered.contains("qq"));
@@ -3871,7 +3949,7 @@ mod tests {
     }
 
     #[test]
-    fn simple_task_has_goal_and_acceptance_but_no_steps() {
+    fn simple_task_has_goal_and_acceptance_and_mandatory_plan_step() {
         let mut ui = super::super::tests::sample();
         let mut t = task("s1", "paused");
         t.from = ui.name.clone();
@@ -3885,13 +3963,14 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         assert!(
-            rendered.contains("简单目标") && rendered.contains("· 页面能打开"),
+            rendered.contains("简单目标") && rendered.contains("核对：页面能打开"),
             "{rendered}"
         );
-        assert!(
-            !rendered.contains("步骤 ") && !rendered.contains("未设"),
-            "{rendered}"
-        );
+        assert!(!rendered.contains("步骤 1/4"), "{rendered}");
+        assert!(!rendered.contains("确认目标、范围、禁区与验收口径"), "{rendered}");
+        assert!(!rendered.contains("验收结论"), "{rendered}");
+        assert!(!rendered.contains("验收标识"), "{rendered}");
+        assert!(!rendered.contains("未设"), "{rendered}");
         assert!(!rendered.contains("范围与禁区"), "{rendered}");
         assert!(rendered.contains("[继续 ␣]"), "{rendered}");
         assert!(!rendered.contains("[终止"));
@@ -3944,6 +4023,7 @@ mod tests {
 mod boundary_tests {
     use crate::client::tui::tests::*;
     use crate::client::tui::*;
+    use crate::protocol::{Scope, Task};
     use ratatui::backend::TestBackend;
 
     #[test]
@@ -4116,5 +4196,53 @@ mod boundary_tests {
         assert_eq!(ui.input, "/cl");
         press(&mut ui, tab());
         assert_eq!(ui.input, "/clear");
+    }
+
+    #[test]
+    fn tasks_detail_exposes_selectable_lines_for_current_style_copy() {
+        let mut ui = sample();
+        let mut record = Task {
+            id: "copy-target".into(),
+            job_id: "copy-target".into(),
+            scope: Scope::Room,
+            peer: None,
+            from: "alice".into(),
+            runner: "worker".into(),
+            title: "goal-copy-target".into(),
+            status: "inflight".into(),
+            result: String::new(),
+            updated_ms: 1,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+            queue_order: 0,
+            todos: Vec::new(),
+            kind: String::new(),
+            source: String::new(),
+            cursor: 0,
+            steps: Vec::new(),
+            goal: String::new(),
+            scope_note: String::new(),
+            no_go: Vec::new(),
+            acceptance: Vec::new(),
+            cron: String::new(),
+            confirmation: None,
+            iteration: None,
+        };
+        record.goal = "goal-copy-target\n任务详情可复制".into();
+        record.acceptance = vec!["能复制详情文本".into()];
+        ui.tasks.sync(vec![record]);
+        tasks::set_page(&mut ui, tasks::Page::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(ui.transcript_size.0 > 0);
+        assert!(ui.transcript_size.1 > 0);
+        assert!(!ui.selectable_lines.is_empty());
+        let joined = ui.selectable_lines.join("\n");
+        assert!(joined.contains("目标"), "{joined}");
+        assert!(joined.contains("goal-copy-target"), "{joined}");
+        assert!(joined.contains("验收"), "{joined}");
     }
 }

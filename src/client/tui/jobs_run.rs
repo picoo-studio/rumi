@@ -605,6 +605,22 @@ pub(super) async fn drive(
                     .await;
                 continue;
             }
+            if let Ev::ToolEvent {
+                action,
+                target,
+                result,
+            } = &ev
+            {
+                let text = serde_json::json!({
+                    "task_event": "tool",
+                    "action": action,
+                    "target": target,
+                    "result": result,
+                })
+                .to_string();
+                let _ = net2.send(prog(&meta, Phase::Note, text)).await;
+                continue;
+            }
             if let Some(log) = &log {
                 let mut guard = log.lock().unwrap();
                 match &ev {

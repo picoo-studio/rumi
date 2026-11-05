@@ -239,11 +239,7 @@ pub(super) fn banner_line(ui: &UiState, cols: usize) -> Option<Line<'static>> {
     )))
 }
 
-pub(super) fn append_cards(
-    ui: &mut UiState,
-    lines: &mut Vec<Line<'static>>,
-    width: usize,
-) {
+pub(super) fn append_cards(ui: &mut UiState, lines: &mut Vec<Line<'static>>, width: usize) {
     ui.term_links.clear_frame_marks();
     let cards = ui.term_links.cards.clone();
     for card in &cards {
@@ -304,13 +300,17 @@ fn paint_card(ui: &mut UiState, lines: &mut Vec<Line<'static>>, width: usize, ca
         let style = option_style(ui, stale, is_default);
         let col = span_width(&option_spans) as u16;
         option_spans.push(Span::styled(label.clone(), style));
-        remember(ui, lines.len(), col, UnicodeWidthStr::width(label.as_str()) as u16, target, uri);
+        remember(
+            ui,
+            lines.len(),
+            col,
+            UnicodeWidthStr::width(label.as_str()) as u16,
+            target,
+            uri,
+        );
 
         let cost = format!("{FULLWIDTH_OPEN}{}{FULLWIDTH_CLOSE}", option.cost);
-        option_spans.push(Span::styled(
-            cost,
-            Style::default().fg(ui.palette.dim),
-        ));
+        option_spans.push(Span::styled(cost, Style::default().fg(ui.palette.dim)));
     }
     lines.push(clip_line(option_spans, width));
 
@@ -349,7 +349,10 @@ fn paint_card(ui: &mut UiState, lines: &mut Vec<Line<'static>>, width: usize, ca
         };
         let uri = osc8_uri(&target);
         let col = span_width(&meta_spans) as u16;
-        meta_spans.push(Span::styled(explanation.label.clone(), explain_style(ui, kind)));
+        meta_spans.push(Span::styled(
+            explanation.label.clone(),
+            explain_style(ui, kind),
+        ));
         remember(
             ui,
             lines.len(),
@@ -391,14 +394,7 @@ fn explain_style(ui: &UiState, kind: TermKind) -> Style {
     }
 }
 
-fn remember(
-    ui: &mut UiState,
-    line: usize,
-    col: u16,
-    w: u16,
-    target: TermTarget,
-    osc8: String,
-) {
+fn remember(ui: &mut UiState, line: usize, col: u16, w: u16, target: TermTarget, osc8: String) {
     if w == 0 {
         return;
     }
@@ -459,7 +455,12 @@ pub(super) fn hit_at(ui: &UiState, x: u16, y: u16) -> Option<usize> {
         .position(|hit| y == hit.y && x >= hit.x && x < hit.x.saturating_add(hit.w))
 }
 
-pub(super) fn click(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, x: u16, y: u16) -> bool {
+pub(super) fn click(
+    ui: &mut UiState,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    x: u16,
+    y: u16,
+) -> bool {
     let Some(index) = hit_at(ui, x, y) else {
         return false;
     };
@@ -485,12 +486,7 @@ pub(super) fn activate(
                 return false;
             };
             // 焦点落到该词条，回显对象。
-            if let Some(idx) = ui
-                .term_links
-                .focusable()
-                .iter()
-                .position(|t| t == &target)
-            {
+            if let Some(idx) = ui.term_links.focusable().iter().position(|t| t == &target) {
                 ui.term_links.focus = Some(idx);
             }
             ui.toast = format!(
@@ -556,11 +552,13 @@ fn submit_option(
     )?;
     match net {
         Some(net) if net.try_send(ClientMsg::TaskAnswer { answer }).is_ok() => {
-            ui.tasks.mark_term_answer_sent(&target.task_id, &target.question_id);
+            ui.tasks
+                .mark_term_answer_sent(&target.task_id, &target.question_id);
             Ok(())
         }
         _ => {
-            ui.tasks.clear_term_answer_submission(&target.task_id, &target.question_id);
+            ui.tasks
+                .clear_term_answer_submission(&target.task_id, &target.question_id);
             Err("回答没发出去，请重试".into())
         }
     }
@@ -682,7 +680,11 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &UiState) {
     );
 }
 
-pub(super) fn key(ui: &mut UiState, key: crossterm::event::KeyEvent, net: Option<&mpsc::Sender<ClientMsg>>) -> bool {
+pub(super) fn key(
+    ui: &mut UiState,
+    key: crossterm::event::KeyEvent,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+) -> bool {
     use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
     if key.kind == KeyEventKind::Release {
         return false;
@@ -731,17 +733,22 @@ pub(super) fn key(ui: &mut UiState, key: crossterm::event::KeyEvent, net: Option
             let Some(option_id) = &target.option_id else {
                 return false;
             };
-            let explanation_id = ui.term_links.cards.iter().find(|card| {
-                card.task_id == target.task_id
-                    && card.question_id == target.question_id
-                    && card.version == target.version
-            }).and_then(|card| {
-                card.question
-                    .options
-                    .iter()
-                    .find(|option| &option.id == option_id)
-                    .and_then(|option| option.explanation.clone())
-            });
+            let explanation_id = ui
+                .term_links
+                .cards
+                .iter()
+                .find(|card| {
+                    card.task_id == target.task_id
+                        && card.question_id == target.question_id
+                        && card.version == target.version
+                })
+                .and_then(|card| {
+                    card.question
+                        .options
+                        .iter()
+                        .find(|option| &option.id == option_id)
+                        .and_then(|option| option.explanation.clone())
+                });
             let Some(explanation_id) = explanation_id else {
                 return false;
             };
@@ -759,7 +766,6 @@ pub(super) fn key(ui: &mut UiState, key: crossterm::event::KeyEvent, net: Option
         _ => false,
     }
 }
-
 
 fn cycle_focus(ui: &mut UiState, reverse: bool) {
     let n = ui.term_links.focusable().len();
@@ -891,7 +897,8 @@ mod tests {
     fn pending_card_marks_options_not_costs_and_binds_reply() {
         let mut ui = sample();
         let question = sample_question();
-        ui.tasks.sync(vec![sample_task("t-alpha", "alice", question)]);
+        ui.tasks
+            .sync(vec![sample_task("t-alpha", "alice", question)]);
         sync(&mut ui);
         assert_eq!(ui.term_links.pending_count(), 1);
 
@@ -953,7 +960,11 @@ mod tests {
         assert_eq!(answer.question_id, "q-sample");
         assert_eq!(answer.version, "v1");
         assert_eq!(answer.choice.as_deref(), Some("small"));
-        assert!(ui.toast.contains("回复对象：调度改造·计划确认"), "{}", ui.toast);
+        assert!(
+            ui.toast.contains("回复对象：调度改造·计划确认"),
+            "{}",
+            ui.toast
+        );
     }
 
     #[test]

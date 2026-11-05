@@ -33,6 +33,7 @@ impl Inner {
             return;
         };
         job.status = text;
+        crate::jobs::task::on_progress(&self.data, id, &job.status);
         let msg = Self::status_event(job);
         let watch = job.watch.clone();
         self.relay_prog(&msg, watch.as_deref());
@@ -399,7 +400,6 @@ impl Inner {
             );
             return;
         }
-        let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
         let depends_on = match self.validate_dependencies(who, "", depends_on) {
             Ok(dependencies) => dependencies,
             Err(message) => {
@@ -412,7 +412,11 @@ impl Inner {
         flags.managed = !chat;
         flags.chat = chat;
         flags.loop_on = !chat;
-        flags.priority = priority;
+        flags.priority = if priority == crate::jobs::task::AUTO_PRIORITY {
+            crate::jobs::task::infer_priority(&text)
+        } else {
+            priority
+        };
         flags.resources = resources;
         flags.depends_on = depends_on;
         flags.edit = crate::protocol::is_rumi(runner) && self.editors.contains(who) && !chat;
@@ -522,7 +526,7 @@ impl Inner {
             text: text.to_string(),
             acceptance: String::new(),
         };
-        let merged = match task::merge_requirement(&self.data, &record.id, update) {
+        let mut merged = match task::merge_requirement(&self.data, &record.id, update) {
             Ok(record) => record,
             Err(message) => {
                 self.send_to(session, &ServerMsg::Err { message });
@@ -549,10 +553,12 @@ impl Inner {
             let queued = self.jobs.get_mut(&id).unwrap();
             queued.text = merged.goal.clone();
             queued.goal = merged.goal.clone();
+            queued.priority = merged.priority;
             if let Err(message) = self.save_queue() {
                 let queued = self.jobs.get_mut(&id).unwrap();
                 queued.text = old_text;
                 queued.goal = old_goal;
+                queued.priority = record.priority;
                 if let Err(error) = task::save(&self.data, &previous) {
                     crate::log_err(&self.data, &format!("归并回滚失败：{error}"));
                 }
@@ -571,7 +577,7 @@ impl Inner {
             flags.task = true;
             flags.managed = true;
             flags.goal = Some(merged.goal.clone());
-            flags.priority = record.priority;
+            flags.priority = merged.priority;
             flags.resources = record.resources.clone();
             flags.depends_on = record.depends_on.clone();
             flags.submission_id = submission_id.to_string();
@@ -1327,6 +1333,9 @@ impl Inner {
         text: String,
         mut flags: AskFlags,
     ) -> Option<String> {
+        if flags.priority == crate::jobs::task::AUTO_PRIORITY {
+            flags.priority = crate::jobs::task::infer_priority(&text);
+        }
         let runner = if flags.rumi || crate::protocol::is_rumi(runner) {
             flags.rumi = true;
             RUMI
@@ -1604,11 +1613,7 @@ impl Inner {
         if queued {
             self.remember_job(id, "inflight", "");
         }
-        let prior = if rumi && !review && !task && !chat {
-            self.peer_progress(id, &runner)
-        } else {
-            String::new()
-        };
+        let prior = String::new();
         let duty = if rumi {
             crate::agent::backends::duty(&self.data, RUMI).unwrap_or_default()
         } else if voice.is_empty() {
@@ -1616,9 +1621,6 @@ impl Inner {
         } else {
             crate::agent::backends::duty(&self.data, &voice).unwrap_or_default()
         };
-        if !prior.is_empty() {
-            self.note(&format!("{asker}，前一段走到：{prior}。"));
-        }
         self.update_status(
             id,
             format!(
@@ -1650,30 +1652,6 @@ impl Inner {
         );
     }
 
-    pub(super) fn peer_progress(&self, id: &str, runner: &str) -> String {
-        let Some(current) = self.jobs.get(id) else {
-            return String::new();
-        };
-        let peers: Vec<_> = self
-            .jobs
-            .values()
-            .filter(|job| {
-                job.id != id
-                    && job.runner == runner
-                    && job.rumi
-                    && job.life == Life::Inflight
-                    && job.asker == current.asker
-                    && job.scope == current.scope
-                    && job.to == current.to
-            })
-            .collect();
-        if peers.len() == 1 {
-            progress_line(peers[0])
-        } else {
-            String::new()
-        }
-    }
-
     pub(super) fn promote(&mut self, _runner: &str) {
         if let Err(message) = self.save_queue() {
             self.note(&message);
@@ -1683,7 +1661,11 @@ impl Inner {
     }
 
     pub(super) fn emit_terminal(&mut self, job: &Job, phase: Phase, text: String) {
-        self.archive(job, crate::jobs::phase_name(phase), &text);
+        self.emit_result(job, phase, text, crate::jobs::phase_name(phase));
+    }
+
+    fn emit_result(&mut self, job: &Job, phase: Phase, text: String, record_phase: &str) {
+        self.archive(job, record_phase, &text);
         if !job.review_of.is_empty() && text.is_empty() {
             return;
         }
@@ -1772,7 +1754,7 @@ impl Inner {
             return;
         }
         if job.chat {
-            self.emit_terminal(&job, phase, crate::agent::job_loop::public_text(&full));
+            self.emit_terminal(&job, phase, crate::agent::job_loop::progress_text(&full));
             self.promote(&job.runner);
             return;
         }
@@ -1801,7 +1783,10 @@ impl Inner {
             }
         }
         let marked = crate::agent::job_loop::has_marker(&full);
-        if job.review_of.is_empty() && !job.foreground {
+        let short_conversation = job.foreground
+            && !job.task
+            && crate::agent::job_loop::is_short_conversation(&job.text);
+        if !short_conversation && job.review_of.is_empty() && !job.foreground {
             match crate::agent::job_loop::planned_total(&full, job.iter, job.loop_total) {
                 Ok(total) => job.loop_total = total,
                 Err(reason) => relation_error = Some(reason),
@@ -1828,6 +1813,10 @@ impl Inner {
         }
         let verdict = relation_error
             .map(|reason| crate::agent::job_loop::Verdict::Blocked { reason })
+            .or_else(|| {
+                (phase == Phase::Done && short_conversation)
+                    .then_some(crate::agent::job_loop::Verdict::Pass)
+            })
             .unwrap_or_else(|| {
                 let source_status = if job.review_of.is_empty() {
                     None
@@ -1857,7 +1846,7 @@ impl Inner {
             self.note(&format!("{} 已并入 {id}", job.id));
         }
         let runner = job.runner.clone();
-        job.task |= crate::agent::job_loop::is_task(&full)
+        job.task |= (!short_conversation && crate::agent::job_loop::is_task(&full))
             || matches!(
                 verdict,
                 crate::agent::job_loop::Verdict::Continue { .. }
@@ -1866,6 +1855,21 @@ impl Inner {
             );
         if job.foreground && crate::agent::job_loop::task_id(&full).is_ok_and(|id| !id.is_empty()) {
             job.task = false;
+        }
+        let mut verdict = verdict;
+        if phase == Phase::Done
+            && job.task
+            && job.review_of.is_empty()
+            && matches!(verdict, crate::agent::job_loop::Verdict::Accept | crate::agent::job_loop::Verdict::Pass)
+            && merged_into.is_none()
+        {
+            let rec = crate::jobs::task::owner(&self.data, &job.id)
+                .and_then(|id| crate::jobs::task::load(&self.data, &id));
+            let error = rec.as_ref().and_then(crate::jobs::task::completion_error)
+                .or_else(|| rec.is_none().then_some("任务尚无步骤与验收记录，不能标记完成"));
+            if let Some(reason) = error {
+                verdict = crate::agent::job_loop::Verdict::Blocked { reason: reason.into() };
+            }
         }
         if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
             || (phase == Phase::Done
@@ -1895,8 +1899,12 @@ impl Inner {
         }
         match verdict {
             crate::agent::job_loop::Verdict::Pass => {
-                let shown = terminal_line(&job, &full, "已完成");
-                self.emit_terminal(&job, phase, shown);
+                let shown = terminal_line(&job, &crate::agent::job_loop::progress_text(&full), "已完成");
+                if merged_into.is_some() {
+                    self.emit_result(&job, phase, shown, "merged");
+                } else {
+                    self.emit_terminal(&job, phase, shown);
+                }
                 let relayed = phase == Phase::Done
                     && job.scope == Scope::Room
                     && self.relay_answer(&job, &full);
@@ -1906,11 +1914,22 @@ impl Inner {
                 self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Accept => {
-                let shown = terminal_line(&job, &full, "已验收");
+                let allow_acceptance_line = phase == Phase::Done
+                    && job.task
+                    && job.review_of.is_empty()
+                    && crate::jobs::task::owner(&self.data, &job.id)
+                        .and_then(|id| crate::jobs::task::load(&self.data, &id))
+                        .map_or(true, |rec| rec.status != crate::jobs::task::TaskStatus::Done);
+                let shown = if allow_acceptance_line {
+                    terminal_line(&job, &full, "已验收")
+                } else {
+                    let progress = crate::agent::job_loop::progress_text(&full);
+                    progress
+                };
                 self.emit_terminal(&job, phase, shown.clone());
                 if job.loop_on || job.task {
                     self.archive(&job, "accepted", "");
-                    self.tell(&job, Phase::Accepted, &shown);
+                    self.tell(&job, Phase::Accepted, "");
                 }
                 let relayed = !marked
                     && phase == Phase::Done
@@ -1922,13 +1941,27 @@ impl Inner {
                 self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Continue { task, checkpoint } => {
-                let shown = room_line(&full, &task);
-                self.emit_terminal(&job, phase, shown);
+                let shown = {
+                    let progress = crate::agent::job_loop::progress_text(&full);
+                    if progress.trim().is_empty() {
+                        crate::agent::job_loop::progress_text(&task)
+                    } else {
+                        progress
+                    }
+                };
+                self.emit_result(&job, phase, shown, "continue");
                 self.spawn_continue(&job, &task, &full, &checkpoint);
             }
             crate::agent::job_loop::Verdict::Handoff { to, task } => {
-                let shown = room_line(&full, &task);
-                self.emit_terminal(&job, phase, shown);
+                let shown = {
+                    let progress = crate::agent::job_loop::progress_text(&full);
+                    if progress.trim().is_empty() {
+                        crate::agent::job_loop::progress_text(&task)
+                    } else {
+                        progress
+                    }
+                };
+                self.emit_result(&job, phase, shown, "handoff");
                 self.handoff(&job, &to, &task, &full);
                 self.ack_review(&job);
             }
@@ -1949,8 +1982,15 @@ impl Inner {
                     self.promote(&runner);
                     return;
                 }
-                let shown = room_line(&full, &reason);
-                self.emit_terminal(&job, phase, shown);
+                let shown = {
+                    let progress = crate::agent::job_loop::progress_text(&full);
+                    if progress.trim().is_empty() {
+                        crate::agent::job_loop::progress_text(&reason)
+                    } else {
+                        progress
+                    }
+                };
+                self.emit_result(&job, phase, shown, "blocked");
                 self.mark_blocked(&job, &reason);
                 let question = crate::agent::job_loop::question(&full);
                 let owner = crate::jobs::task::owner(&self.data, &job.id);
@@ -2009,7 +2049,7 @@ impl Inner {
                 self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Error { reason } => {
-                self.emit_terminal(&job, Phase::Error, reason);
+                self.emit_terminal(&job, Phase::Error, crate::agent::job_loop::progress_text(&reason));
                 self.ack_review(&job);
             }
         }
@@ -2087,23 +2127,15 @@ impl Inner {
         let mut goal = job.goal.clone();
         if let Some(id) = &owner {
             let record = crate::jobs::task::load(&self.data, id);
-            if source.foreground || !task.trim().is_empty() {
+            if source.foreground {
                 match crate::jobs::task::merge_requirement(
                     &self.data,
                     id,
                     crate::jobs::task::RequirementUpdate {
                         source: source.id.clone(),
                         round: source.iter,
-                        text: if source.foreground
-                            || record
-                                .as_ref()
-                                .is_some_and(|record| !record.goal.contains(&source.goal))
-                        {
-                            format!("{}\n{}", source.goal, task)
-                        } else {
-                            task.to_string()
-                        },
-                        acceptance: checkpoint.acceptance.clone(),
+                        text: source.goal.clone(),
+                        acceptance: String::new(),
                     },
                 ) {
                     Ok(record) => goal = record.goal,

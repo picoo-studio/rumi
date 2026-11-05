@@ -10,6 +10,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +60,90 @@ impl TaskStatus {
             "error" => Self::Failed,
             _ => return None,
         })
+    }
+}
+
+/// 客户端未显式指定优先级时使用的线协议哨兵值。
+pub const AUTO_PRIORITY: i32 = i32::MIN;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriorityTier {
+    /// 阻塞问题，需优先处理。
+    P0,
+    /// 功能问题，影响业务能力。
+    P1,
+    /// 体验优化，非阻塞改进。
+    P2,
+}
+
+impl PriorityTier {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::P0 => "P0",
+            Self::P1 => "P1",
+            Self::P2 => "P2",
+        }
+    }
+
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::P0 => "阻塞问题",
+            Self::P1 => "功能问题",
+            Self::P2 => "体验优化",
+        }
+    }
+
+    /// Internal scheduler rank; the user-facing number is the tier suffix.
+    pub fn scheduler_value(self) -> i32 {
+        match self {
+            Self::P0 => 2,
+            Self::P1 => 1,
+            Self::P2 => 0,
+        }
+    }
+}
+
+pub fn tier_from_priority(priority: i32) -> PriorityTier {
+    if priority >= PriorityTier::P0.scheduler_value() {
+        PriorityTier::P0
+    } else if priority == PriorityTier::P1.scheduler_value() {
+        PriorityTier::P1
+    } else {
+        PriorityTier::P2
+    }
+}
+
+pub fn infer_priority(text: &str) -> i32 {
+    let lower = text.to_lowercase();
+    let blocker = [
+        "阻塞",
+        "blocker",
+        "无法继续",
+        "不能继续",
+        "中断发布",
+        "中断上线",
+        "服务不可用",
+        "宕机",
+        "崩溃",
+        "panic",
+        "卡住",
+    ];
+    if blocker.iter().any(|token| lower.contains(token)) {
+        return PriorityTier::P0.scheduler_value();
+    }
+    let optimize = ["体验", "优化", "文案", "样式", "ui", "交互", "易用", "排版", "美化"];
+    if optimize.iter().any(|token| lower.contains(token)) {
+        return PriorityTier::P2.scheduler_value();
+    }
+    PriorityTier::P1.scheduler_value()
+}
+
+pub fn priority_from_code(code: i32) -> Option<i32> {
+    match code {
+        0 => Some(PriorityTier::P0.scheduler_value()),
+        1 => Some(PriorityTier::P1.scheduler_value()),
+        2 => Some(PriorityTier::P2.scheduler_value()),
+        _ => None,
     }
 }
 
@@ -169,6 +254,8 @@ pub struct TaskRecord {
     pub acceptance: Vec<String>,
     pub refs: Vec<String>,
     pub steps: Vec<TaskStep>,
+    #[serde(default)]
+    pub events: Vec<TaskStep>,
     /// 下一个要跑（或正在跑）的步骤序号；0 表示没有步骤或全部完成。
     pub cursor: u32,
     pub jobs: Vec<String>,
@@ -206,7 +293,7 @@ pub fn bind_confirmation(rec: &mut TaskRecord) {
     if rec.steps.is_empty() {
         rec.steps.push(TaskStep {
             n: step,
-            title: "执行任务".into(),
+            title: rec.title.clone(),
             status: StepStatus::Running,
             ..Default::default()
         });
@@ -392,6 +479,180 @@ pub struct JobEvent<'a> {
     pub ts: u64,
 }
 
+pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
+    if !rec.pending.is_empty()
+        || rec.confirmation.as_ref().is_some_and(|c| c.answer.is_none())
+        || !rec.checkpoint.pending.is_empty()
+    {
+        return Some("任务仍有待执行内容或待决问题，不能标记完成");
+    }
+    if rec.acceptance.iter().all(|item| item.trim().is_empty()) {
+        return Some("任务尚无可检查的验收项，不能标记完成");
+    }
+    if rec.events.is_empty() {
+        return Some("任务尚无实际步骤记录，不能标记完成");
+    }
+    if rec.events.iter().any(|step| {
+        step.job_id.is_empty()
+            || step.started_ms == 0
+            || step.status != StepStatus::Done
+    }) {
+        return Some("步骤尚未执行或验收，不能标记完成");
+    }
+    None
+}
+
+pub fn on_progress(data: &Path, job_id: &str, text: &str) {
+    let Some(id) = owner(data, job_id) else { return };
+    let Some(rec) = load(data, &id) else { return };
+    let text = crate::agent::job_loop::progress_text(text);
+    if text.is_empty()
+        || rec.steps.last().is_some_and(|step| step.job_id == job_id && step.summary == text)
+    {
+        return;
+    }
+    append_log(data, &id, "progress", rec.cursor.checked_sub(1), job_id, &text);
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ToolEvent {
+    job_id: String,
+    action: String,
+    target: String,
+    result: String,
+    ts: u64,
+}
+
+fn event_dir(data: &Path) -> PathBuf {
+    dir(data).join("event")
+}
+
+fn next_event_ts() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::protocol::now_ms();
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(last.saturating_add(1));
+        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => last = actual,
+        }
+    }
+}
+
+pub fn record_tool_event(
+    data: &Path,
+    job_id: &str,
+    action: &str,
+    target: &str,
+    result: &str,
+    runner: &str,
+) {
+    let action = action.trim();
+    let target = target.trim();
+    let result = result.trim();
+    if !safe(job_id)
+        || !matches!(
+            action,
+            "待办同步"
+                | "数据操作"
+                | "子代理派发"
+                | "子代理状态核对"
+                | "子代理协调"
+                | "网络取证"
+                | "界面检查"
+                | "浏览器检查"
+                | "检查/测试"
+                | "读取文件"
+                | "检索"
+                | "修改文件"
+                | "执行命令"
+                | "查询资料"
+                | "工具执行"
+        )
+        || target.chars().count() > 96
+        || target.chars().any(char::is_control)
+        || !matches!(result, "过" | "失败" | "未确认")
+    {
+        return;
+    }
+    let event = ToolEvent {
+        job_id: job_id.to_string(),
+        action: action.to_string(),
+        target: target.to_string(),
+        result: result.to_string(),
+        ts: next_event_ts(),
+    };
+    let path = event_dir(data).join(format!("{job_id}.jsonl"));
+    let write = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        serde_json::to_writer(&mut file, &event).map_err(std::io::Error::other)?;
+        file.write_all(b"\n")
+    })();
+    if let Err(error) = write {
+        crate::log_err(data, &format!("任务工具事件保存失败 {job_id}: {error}"));
+        return;
+    }
+    let Some(id) = owner(data, job_id) else { return };
+    let Some(mut rec) = load(data, &id) else { return };
+    let summary = event_summary(&event);
+    if rec.events.iter().any(|step| {
+        step.job_id == job_id
+            && step.title == event_title(&event)
+            && step.summary == summary
+            && step.started_ms == event.ts
+    }) {
+        return;
+    }
+    let n = rec.events.last().map_or(1, |step| step.n.saturating_add(1));
+    let success = matches!(event.result.as_str(), "过" | "完成");
+    rec.events.push(TaskStep {
+        n,
+        title: event_title(&event),
+        status: if success {
+            StepStatus::Done
+        } else if event.result == "失败" {
+            StepStatus::Failed
+        } else {
+            StepStatus::Pending
+        },
+        agent: runner.to_string(),
+        started_ms: event.ts,
+        ended_ms: event.ts,
+        summary: summary.clone(),
+        job_id: job_id.to_string(),
+        ..TaskStep::default()
+    });
+    rec.updated_ms = event.ts;
+    if let Err(error) = save(data, &rec) {
+        crate::log_err(data, &format!("任务事件写入任务记录失败 {id}: {error}"));
+        return;
+    }
+    append_log(data, &id, "tool_event", Some(n), job_id, &summary);
+}
+
+fn event_title(event: &ToolEvent) -> String {
+    if event.target.is_empty() {
+        event.action.clone()
+    } else {
+        format!("{} {}", event.action, event.target)
+    }
+}
+
+fn event_summary(event: &ToolEvent) -> String {
+    event.result.clone()
+}
+
+fn read_tool_events(data: &Path, job_id: &str) -> Vec<ToolEvent> {
+    std::fs::read_to_string(event_dir(data).join(format!("{job_id}.jsonl")))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
 fn source_of(ev: &JobEvent) -> SourceKind {
     if cron_of(ev.submission_id).is_some() {
         return SourceKind::Cron;
@@ -471,6 +732,38 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         rec.jobs.push(ev.id.to_string());
         link(data, ev.id, &id);
     }
+    for job in &rec.jobs {
+        for event in read_tool_events(data, job) {
+            let summary = event_summary(&event);
+            if !rec.events.iter().any(|step| {
+                step.job_id == event.job_id
+                    && step.title == event_title(&event)
+                    && step.summary == summary
+                    && step.started_ms == event.ts
+            }) {
+                let n = rec.events.last().map_or(1, |step| step.n.saturating_add(1));
+                rec.events.push(TaskStep {
+                    n,
+                    title: event_title(&event),
+                    status: match event.result.as_str() {
+                        "过" | "完成" => StepStatus::Done,
+                        "失败" => StepStatus::Failed,
+                        _ => StepStatus::Pending,
+                    },
+                    agent: ev.runner.to_string(),
+                    started_ms: event.ts,
+                    ended_ms: event.ts,
+                    summary,
+                    job_id: event.job_id,
+                    ..Default::default()
+                });
+            }
+        }
+        rec.events.sort_by_key(|step| (step.started_ms, step.job_id.clone(), step.n));
+        for (index, step) in rec.events.iter_mut().enumerate() {
+            step.n = index as u32 + 1;
+        }
+    }
     // 确认属于执行任务；回传评审不能覆盖它的等待或已收取状态。
     let confirmation_review = (ev.review || ev.kind == "review") && rec.confirmation.is_some();
     let pause_receipt = rec.status == TaskStatus::Paused
@@ -480,6 +773,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     {
         rec.status = match status {
             _ if pause_receipt => TaskStatus::Paused,
+            TaskStatus::Done if completion_error(&rec).is_some() => TaskStatus::Blocked,
             other => other,
         };
         if !matches!(status, TaskStatus::Queued | TaskStatus::Running) {
@@ -501,6 +795,9 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     if !ev.result.is_empty() && !confirmation_review && !pause_receipt {
         rec.result = ev.result.to_string();
+    }
+    if rec.status == TaskStatus::Done && rec.kind == TaskKind::Simple && !ev.review {
+        rec.cursor = 0;
     }
     rec.updated_ms = ev.ts;
     if let Err(error) = save(data, &rec) {
@@ -549,7 +846,13 @@ pub fn merge_requirement(
         "\n\n新增要求（来源 {} 第 {} 轮）：\n{}",
         update.source, update.round, update.text
     ));
-    rec.acceptance.push(update_check(&update));
+    if !update.acceptance.trim().is_empty() {
+        rec.acceptance.push(update_check(&update));
+    }
+    rec.priority = rec.priority.max(infer_priority(&update.text));
+    if rec.status == TaskStatus::Done {
+        rec.status = TaskStatus::Planned;
+    }
     rec.requirement_updates.push(update);
     rec.updated_ms = crate::protocol::now_ms();
     save(data, &rec).map_err(|error| format!("续派要求保存失败：{error}"))?;
@@ -783,7 +1086,7 @@ pub fn on_plan_update(
                     }
                 }
             }
-            for update in &rec.requirement_updates {
+            for update in rec.requirement_updates.iter().filter(|u| !u.acceptance.trim().is_empty()) {
                 let check = update_check(update);
                 if !rec.acceptance.contains(&check) {
                     rec.acceptance.push(check);
@@ -819,7 +1122,10 @@ pub fn on_plan_update(
         }
     }
     rec.updated_ms = now;
-    save(data, &rec).ok()?;
+    if let Err(error) = save(data, &rec) {
+        crate::log_err(data, &format!("任务计划保存失败：{error}"));
+        return None;
+    }
     if items.is_some() {
         let done = rec
             .steps
@@ -892,7 +1198,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
                 .unwrap_or_default()
                 .to_string();
             task.cursor = rec.cursor;
-            task.steps = rec.steps.clone();
+            task.steps = rec.events.clone();
             task.goal = rec.goal.clone();
             task.scope_note = rec.scope_note.clone();
             task.no_go = rec.no_go.clone();
@@ -1021,7 +1327,7 @@ mod tests {
         JobEvent {
             id,
             parent,
-            from: "永杰",
+            from: "requester-fiction",
             runner: "max",
             phase,
             text: "回归用例\n细节",
@@ -1030,6 +1336,20 @@ mod tests {
             ts: 10,
             ..JobEvent::default()
         }
+    }
+
+    #[test]
+    fn priority_uses_three_tiers_and_text_inference() {
+        assert_eq!(tier_from_priority(999), PriorityTier::P0);
+        assert_eq!(tier_from_priority(1), PriorityTier::P1);
+        assert_eq!(tier_from_priority(0), PriorityTier::P2);
+        assert_eq!(infer_priority("发布被阻塞，服务不可用"), PriorityTier::P0.scheduler_value());
+        assert_eq!(infer_priority("优化交互和文案体验"), PriorityTier::P2.scheduler_value());
+        assert_eq!(infer_priority("修复功能逻辑缺陷"), PriorityTier::P1.scheduler_value());
+        assert_eq!(priority_from_code(0), Some(PriorityTier::P0.scheduler_value()));
+        assert_eq!(priority_from_code(1), Some(PriorityTier::P1.scheduler_value()));
+        assert_eq!(priority_from_code(2), Some(PriorityTier::P2.scheduler_value()));
+        assert_eq!(priority_from_code(3), None);
     }
 
     #[test]
@@ -1107,6 +1427,31 @@ mod tests {
         );
         let (steps, _, _) = steps_from_plan(&after.steps, &[], "next", "worker", 10);
         assert_eq!(steps[0].confirmations, after.steps[0].confirmations);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn tool_events_before_task_creation_are_hydrated_and_keep_repeated_actions() {
+        let data = tmp("tool-events");
+        record_tool_event(&data, "job-1", "执行命令", "cargo test", "过", "worker");
+        record_tool_event(&data, "job-1", "执行命令", "cargo test", "过", "worker");
+
+        let mut event = ev("job-1", "", "inflight", "task");
+        let record = on_job(&data, &event).unwrap();
+        assert_eq!(record.events.len(), 2);
+        assert_eq!(record.events[0].title, "执行命令 cargo test");
+        assert_eq!(record.events[0].summary, "过");
+        assert!(record.events.iter().all(|step| step.status == StepStatus::Done));
+        assert!(record.events[0].started_ms < record.events[1].started_ms);
+
+        let mut record = record;
+        record.acceptance.push("测试命令通过".into());
+        save(&data, &record).unwrap();
+        event.phase = "done";
+        event.result = "完成";
+        let record = on_job(&data, &event).unwrap();
+        assert_eq!(record.status, TaskStatus::Done);
+        assert_eq!(record.events.len(), 2);
         std::fs::remove_dir_all(data).unwrap();
     }
 

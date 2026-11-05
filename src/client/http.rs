@@ -4,12 +4,13 @@
 //! 开一条静默 TCP，发送 `ClientMsg::Assign`，效果与 `rumi send` 相同：
 //! 系统行 `从 {from} 收到：…`，全文进 Job，不写进入/离开。
 
+use std::collections::HashSet;
 use std::io::{self, ErrorKind};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -49,6 +50,7 @@ pub struct DispatchReq {
 struct HttpState {
     token: String,
     hub: SocketAddr,
+    allow_ips: HashSet<IpAddr>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,31 +64,53 @@ enum Kind {
     Webhook,
 }
 
-/// 端口为 0 时不监听。否则忽略 `addr` 的 IP，只绑 `127.0.0.1`。
+/// 端口为 0 时不监听。未配置 IP 白名单时只绑 127.0.0.1；配置后按传入 addr 监听。
 /// `hub` 是正在跑的 hub 地址；每条请求用静默客户端把任务送进去。
-pub async fn serve(addr: SocketAddr, token: String, hub: SocketAddr) -> io::Result<()> {
+pub async fn serve(
+    addr: SocketAddr,
+    token: String,
+    hub: SocketAddr,
+    allow_ips: Vec<String>,
+) -> io::Result<()> {
     if addr.port() == 0 {
         return Ok(());
     }
-    let bind = loopback_bind(addr);
+    let allow_ips = parse_allow_ips(&allow_ips)?;
+    let bind = bind_addr(addr, allow_ips.is_empty());
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|e| bind_err(bind, e))?;
-    serve_listener(listener, token, hub).await
+    serve_listener(listener, token, hub, allow_ips).await
 }
 
-async fn serve_listener(listener: TcpListener, token: String, hub: SocketAddr) -> io::Result<()> {
+async fn serve_listener(
+    listener: TcpListener,
+    token: String,
+    hub: SocketAddr,
+    allow_ips: HashSet<IpAddr>,
+) -> io::Result<()> {
     let app = Router::new()
         .route("/assign", post(post_assign))
         .route("/webhook", post(post_webhook))
-        .with_state(HttpState { token, hub });
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| io::Error::other(format!("HTTP 停了: {e}")))
+        .with_state(HttpState {
+            token,
+            hub,
+            allow_ips,
+        });
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(|e| io::Error::other(format!("HTTP 停了: {e}")))
 }
 
-fn loopback_bind(addr: SocketAddr) -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port()))
+fn bind_addr(addr: SocketAddr, local_only: bool) -> SocketAddr {
+    if local_only {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port()))
+    } else {
+        addr
+    }
 }
 
 fn hub_dial(addr: SocketAddr) -> SocketAddr {
@@ -107,30 +131,36 @@ fn bind_err(bind: SocketAddr, err: io::Error) -> io::Error {
 }
 
 async fn post_assign(
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
     State(state): State<HttpState>,
     headers: HeaderMap,
     Query(query): Query<TokenQuery>,
     body: Bytes,
 ) -> Response {
-    handle(Kind::Assign, &state, &headers, &query, &body).await
+    handle(Kind::Assign, remote.ip(), &state, &headers, &query, &body).await
 }
 
 async fn post_webhook(
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
     State(state): State<HttpState>,
     headers: HeaderMap,
     Query(query): Query<TokenQuery>,
     body: Bytes,
 ) -> Response {
-    handle(Kind::Webhook, &state, &headers, &query, &body).await
+    handle(Kind::Webhook, remote.ip(), &state, &headers, &query, &body).await
 }
 
 async fn handle(
     kind: Kind,
+    remote: IpAddr,
     state: &HttpState,
     headers: &HeaderMap,
     query: &TokenQuery,
     body: &[u8],
 ) -> Response {
+    if let Err(err) = authorize_ip(&state.allow_ips, remote) {
+        return err.into_response();
+    }
     if let Err(err) = authorize(&state.token, headers, query) {
         return err.into_response();
     }
@@ -148,6 +178,37 @@ fn default_from(kind: Kind) -> &'static str {
     match kind {
         Kind::Assign => DEFAULT_FROM,
         Kind::Webhook => WEBHOOK_FROM,
+    }
+}
+
+fn parse_allow_ips(raw: &[String]) -> io::Result<HashSet<IpAddr>> {
+    let mut out = HashSet::new();
+    for text in raw {
+        let ip = text.trim().parse::<IpAddr>().map_err(|_| {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("HTTP 白名单 IP 不合法: {text}"),
+            )
+        })?;
+        out.insert(canonical_ip(ip));
+    }
+    Ok(out)
+}
+
+fn authorize_ip(allow_ips: &HashSet<IpAddr>, remote: IpAddr) -> Result<(), HttpError> {
+    if allow_ips.is_empty() || allow_ips.contains(&canonical_ip(remote)) {
+        return Ok(());
+    }
+    Err(HttpError::new(StatusCode::FORBIDDEN, "来源 IP 不在白名单"))
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
     }
 }
 
@@ -748,15 +809,17 @@ mod tests {
     }
 
     #[test]
-    fn loopback_bind_ignores_the_requested_ip() {
+    fn bind_addr_uses_loopback_only_in_local_mode() {
         assert_eq!(
-            loopback_bind(SocketAddr::from(([0, 0, 0, 0], 8788))),
+            bind_addr(SocketAddr::from(([0, 0, 0, 0], 8788)), true),
             SocketAddr::from((Ipv4Addr::LOCALHOST, 8788))
         );
         assert_eq!(
-            loopback_bind("192.168.1.9:9".parse().unwrap()).ip(),
+            bind_addr("192.168.1.9:9".parse().unwrap(), true).ip(),
             std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
         );
+        let keep: SocketAddr = "0.0.0.0:9".parse().unwrap();
+        assert_eq!(bind_addr(keep, false), keep);
     }
 
     #[test]
@@ -1015,10 +1078,13 @@ mod tests {
     async fn port_zero_returns_ok() {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let hub = SocketAddr::from(([10, 255, 255, 1], 1));
-        timeout(Duration::from_secs(1), serve(addr, String::new(), hub))
-            .await
-            .expect("port 0 应马上返回")
-            .unwrap();
+        timeout(
+            Duration::from_secs(1),
+            serve(addr, String::new(), hub, Vec::new()),
+        )
+        .await
+        .expect("port 0 应马上返回")
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1031,6 +1097,7 @@ mod tests {
                 SocketAddr::from(([0, 0, 0, 0], port)),
                 "secret".into(),
                 SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -1123,6 +1190,38 @@ mod tests {
     async fn empty_hub_token_skips_http_auth() {
         let (port, task) = start_serve("").await;
         let (code, body) = http_post(port, "/assign", &[], r#"{"text":"hi"}"#).await;
+        assert_eq!(code, 502, "{body}");
+        assert_eq!(api(&body)["error"], "hub 连不上");
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn allow_ip_whitelist_rejects_non_whitelisted_client() {
+        let (port, task) = start_serve_with_allow("secret", &["100.64.0.1"]).await;
+        let (code, body) = http_post(
+            port,
+            "/assign",
+            &[("Authorization", "Bearer secret")],
+            r#"{"text":"hi"}"#,
+        )
+        .await;
+        assert_eq!(code, 403, "{body}");
+        assert_eq!(api(&body)["error"], "来源 IP 不在白名单");
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn allow_ip_whitelist_allows_whitelisted_client() {
+        let (port, task) = start_serve_with_allow("secret", &["127.0.0.1"]).await;
+        let (code, body) = http_post(
+            port,
+            "/assign",
+            &[("Authorization", "Bearer secret")],
+            r#"{"text":"hi"}"#,
+        )
+        .await;
         assert_eq!(code, 502, "{body}");
         assert_eq!(api(&body)["error"], "hub 连不上");
         task.abort();
@@ -1411,7 +1510,7 @@ mod tests {
         let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let http_port = probe.local_addr().unwrap().port();
         drop(probe);
-        hub.spawn_http(http_port, token.to_string());
+        hub.spawn_http(http_port, token.to_string(), Vec::new());
         wait_http(http_port).await;
         Running {
             hub,
@@ -1432,13 +1531,26 @@ mod tests {
     }
 
     async fn start_serve(token: &str) -> (u16, tokio::task::JoinHandle<()>) {
+        start_serve_with_allow(token, &[]).await
+    }
+
+    async fn start_serve_with_allow(
+        token: &str,
+        allow_ips: &[&str],
+    ) -> (u16, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let token = token.to_string();
+        let allow_ips: HashSet<IpAddr> = allow_ips.iter().map(|ip| ip.parse().unwrap()).collect();
         let task = tokio::spawn(async move {
-            serve_listener(listener, token, SocketAddr::from((Ipv4Addr::LOCALHOST, 1)))
-                .await
-                .unwrap();
+            serve_listener(
+                listener,
+                token,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+                allow_ips,
+            )
+            .await
+            .unwrap();
         });
         wait_http(port).await;
         (port, task)

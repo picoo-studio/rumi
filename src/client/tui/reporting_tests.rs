@@ -454,6 +454,7 @@ process.stdin.on("end", () => process.exit(0));
                 addr,
                 String::new(),
                 hub.addr,
+                Vec::new(),
             )));
             let mut socket = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {

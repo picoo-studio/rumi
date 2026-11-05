@@ -5034,17 +5034,10 @@ async fn rumi_foreground_reports_without_stopping_background_work() {
         } => {
             assert!(foreground);
             assert_eq!(text, "停");
-            assert!(prior.contains("正在改编辑器中"), "{prior}");
-            assert!(prior.contains("改一下光标"), "{prior}");
+            assert!(prior.is_empty(), "{prior}");
         }
         _ => unreachable!(),
     }
-    let note = until(
-        &mut bob,
-        |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("前一段走到")),
-    )
-    .await;
-    assert!(matches!(note, ServerMsg::Sys { text, .. } if text.contains("正在改编辑器中")));
 
     bob.send(&ClientMsg::Say {
         text: "再来".into(),

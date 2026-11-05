@@ -75,15 +75,19 @@ impl Hub {
         self.task.abort();
     }
 
-    /// `--http-port` > 0 时在 127.0.0.1 上提供派发。0 不启动。
-    pub(crate) fn spawn_http(&self, port: u16, token: String) {
+    /// `--http-port` > 0 时提供派发。无白名单时仅 127.0.0.1；有白名单时按端口监听并做来源 IP 校验。0 不启动。
+    pub(crate) fn spawn_http(&self, port: u16, token: String, allow_ips: Vec<String>) {
         if port == 0 {
             return;
         }
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let addr = if allow_ips.is_empty() {
+            SocketAddr::from(([127, 0, 0, 1], port))
+        } else {
+            SocketAddr::from(([0, 0, 0, 0], port))
+        };
         let hub = self.addr;
         tokio::spawn(async move {
-            if let Err(e) = crate::client::http::serve(addr, token, hub).await {
+            if let Err(e) = crate::client::http::serve(addr, token, hub, allow_ips).await {
                 crate::log_err_here(&format!("http: {e}"));
             }
         });

@@ -27,6 +27,12 @@ pub enum Ev {
     Milestone(String),
     /// 固定词表的公开工具状态；不携带参数、输出或推理。
     Activity(String),
+    /// Safe, structured summary of a completed tool call for task history.
+    ToolEvent {
+        action: String,
+        target: String,
+        result: String,
+    },
     /// Structured tool lifecycle, separate from model-authored status text.
     Execution(crate::protocol::ExecutionState),
     /// Hidden run log. Never a chat line, never sent to the room.
@@ -428,11 +434,22 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                     .and_then(Value::as_i64);
                 let state = match (success, exit) {
                     (_, Some(code)) if code != 0 => "失败",
+                    (_, Some(0)) => "完成",
                     (Some(true), _) => "完成",
                     (Some(false), _) => "失败",
                     (None, _) => "结束（结果未报告）",
                 };
                 out.push(Ev::Activity(format!("{}{state}", run.label)));
+                out.push(Ev::ToolEvent {
+                    action: run.label.to_string(),
+                    target: run.path.clone().or_else(|| run.keyword.clone()).unwrap_or_default(),
+                    result: match state {
+                        "完成" => "过",
+                        "失败" => "失败",
+                        _ => "未确认",
+                    }
+                    .to_string(),
+                });
                 if acc.tools.is_empty() {
                     let elapsed = run.started.map(|started| started.elapsed());
                     push_status(acc, out, tool_status(&run, elapsed, tool_step(data)));
@@ -3297,7 +3314,7 @@ custom-context
                 !s.contains("先看输入框")
             }
             Ev::Milestone(s) => s == "先看输入框",
-            Ev::Activity(_) | Ev::Execution(_) | Ev::Plan(_) => true,
+            Ev::Activity(_) | Ev::ToolEvent { .. } | Ev::Execution(_) | Ev::Plan(_) => true,
         }));
         assert_eq!(
             out.iter().filter(|e| matches!(e, Ev::Milestone(_))).count(),
@@ -3407,8 +3424,12 @@ custom-context
         );
         assert!(out.iter().all(|e| match e {
             Ev::Delta(s) | Ev::Replace(s) | Ev::Trace(s) => !s.contains("输入框还是单行"),
-            Ev::Status(_) | Ev::Milestone(_) | Ev::Activity(_) | Ev::Execution(_) | Ev::Plan(_) =>
-                true,
+            Ev::Status(_)
+            | Ev::Milestone(_)
+            | Ev::Activity(_)
+            | Ev::ToolEvent { .. }
+            | Ev::Execution(_)
+            | Ev::Plan(_) => true,
         }));
         assert_eq!(finish(&acc).unwrap(), "改好了");
     }
@@ -4719,6 +4740,35 @@ else if (msg.method === "session.create") {
         );
         assert!(!answer.contains("Changes："));
         assert!(!answer.contains("failed.rs"));
+    }
+
+    #[test]
+    fn completed_tool_events_carry_only_safe_action_target_and_result() {
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"test","toolName":"bash","arguments":{"command":"cargo test --lib","description":"PRIVATE"}}}"#,
+            &mut out,
+        );
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"test","success":true,"shellExecution":{"exitCode":0},"result":{"content":"PRIVATE"}}}"#,
+            &mut out,
+        );
+        assert!(out.iter().any(|event| matches!(
+            event,
+            Ev::ToolEvent { action, target, result }
+                if action == "检查/测试" && target == "cargo test" && result == "过"
+        )));
+        assert!(out.iter().all(|event| match event {
+            Ev::ToolEvent {
+                action,
+                target,
+                result,
+            } => ![action, target, result].iter().any(|part| part.contains("PRIVATE")),
+            _ => true,
+        }));
     }
 
     #[test]

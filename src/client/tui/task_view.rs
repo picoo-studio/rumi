@@ -1,6 +1,6 @@
 //! 任务页的控制动作（P3）与详情呈现（P5）。tasks.rs 只做布局和接线。
 
-use crate::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo, TodoStatus};
+use crate::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo};
 
 /// 列表分组：待确认·卡住 / 待开始 / 运行中 / 暂停 / 已结束。
 pub(super) fn group(status: &str) -> usize {
@@ -43,6 +43,15 @@ pub(super) fn list_rows(statuses: &[&str]) -> (Vec<ListRow>, Vec<usize>) {
     (rows, at)
 }
 
+pub(super) fn priority_badge(priority: i32) -> String {
+    crate::jobs::task::tier_from_priority(priority).code().to_string()
+}
+
+pub(super) fn priority_meta(priority: i32) -> String {
+    let tier = crate::jobs::task::tier_from_priority(priority);
+    format!("优先级 {}（{}）", tier.code(), tier.note())
+}
+
 /// 详情的一行，按层次着色（tasks.rs 负责配色）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Detail {
@@ -51,6 +60,8 @@ pub(super) enum Detail {
     Goal(String),
     Addition {
         source: String,
+        job_id: String,
+        round: u32,
         text: String,
         last: bool,
     },
@@ -73,28 +84,9 @@ fn span(step: &TaskStep) -> String {
     }
 }
 
-/// 没有 steps 但有实时 plan 时，临时换算成步骤展示。
-pub(super) fn steps_or_plan(task: &Task, plan: Option<&[Todo]>) -> Vec<TaskStep> {
-    if !task.steps.is_empty() {
-        return task.steps.clone();
-    }
-    plan.unwrap_or(&task.todos)
-        .iter()
-        .enumerate()
-        .map(|(i, item)| TaskStep {
-            n: i as u32 + 1,
-            title: item.title.clone(),
-            status: match item.status {
-                TodoStatus::Pending => StepStatus::Pending,
-                TodoStatus::InProgress => StepStatus::Running,
-                TodoStatus::Completed => StepStatus::Done,
-                TodoStatus::Failed => StepStatus::Failed,
-                TodoStatus::Skipped => StepStatus::Skipped,
-            },
-            agent: task.runner.clone(),
-            ..TaskStep::default()
-        })
-        .collect()
+/// 只展示已记录的执行事件，不把待办计划冒充为已发生步骤。
+pub(super) fn steps_or_plan(task: &Task, _plan: Option<&[Todo]>) -> Vec<TaskStep> {
+    task.steps.clone()
 }
 
 fn decision(out: &mut Vec<Detail>, confirmation: &crate::protocol::TaskConfirmation) {
@@ -133,48 +125,74 @@ fn without_title<'a>(text: &'a str, title: &str) -> &'a str {
     }
 }
 
-fn next_addition(text: &str, from: usize) -> Option<(usize, &str, usize)> {
+fn next_addition(text: &str, from: usize) -> Option<(usize, String, u32, usize)> {
     const MARKER: &str = "\n\n新增要求（来源 ";
     text[from..].match_indices(MARKER).find_map(|(offset, _)| {
         let offset = from + offset;
         let (header, body) = text[offset + MARKER.len()..].split_once('\n')?;
         let (source, round) = header.strip_suffix(" 轮）：")?.rsplit_once(" 第 ")?;
-        if source.is_empty() || round.parse::<u32>().ok()? == 0 {
+        let round = round.parse::<u32>().ok()?;
+        if source.is_empty() || round == 0 {
             return None;
         }
-        Some((offset, header, text.len() - body.len()))
+        Some((
+            offset,
+            source.to_string(),
+            round,
+            text.len() - body.len(),
+        ))
     })
 }
 
 fn goal(out: &mut Vec<Detail>, title: &str, text: &str) {
     let mut addition = next_addition(text, 0);
-    let main = text[..addition.map_or(text.len(), |a| a.0)].trim();
+    let main = text[..addition.as_ref().map_or(text.len(), |a| a.0)].trim();
     let body = without_title(main, title);
     if !body.is_empty() {
         out.push(Detail::Blank);
         out.push(Detail::Goal(body.to_string()));
     }
-    while let Some((offset, header, start)) = addition {
-        let body = &text[start..];
-        // Skip a complete repeated snapshot before looking for the next boundary.
-        let body = [text[..offset].trim(), main]
+
+    while let Some((offset, job_id, round, start)) = addition {
+        let previous = text[..offset].trim();
+        let repeated = [previous, main]
             .into_iter()
-            .filter(|previous| !previous.is_empty())
-            .find_map(|previous| {
-                body.strip_prefix(previous).filter(|rest| {
-                    rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n")
-                })
+            .filter(|prefix| !prefix.is_empty())
+            .filter(|prefix| {
+                text[start..]
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| {
+                        rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n")
+                    })
             })
-            .unwrap_or(body);
-        let start = text.len() - body.len();
-        addition = next_addition(text, start);
-        let end = addition.map_or(text.len(), |a| a.0);
+            .max_by_key(|prefix| prefix.len());
+        let body_start = repeated.map_or(start, |prefix| {
+                let mut next = start + prefix.len();
+                while text[next..].starts_with(['\n', '\r', ' ']) {
+                    next += text[next..].chars().next().unwrap().len_utf8();
+                }
+                next
+            });
+        let next = next_addition(text, body_start);
+        let end = next.as_ref().map_or(text.len(), |a| a.0);
+        let body = text[body_start..end].trim();
         out.push(Detail::Addition {
-            source: format!("来源 {}", header.trim_end_matches("）：")),
-            text: text[start..end].trim().to_string(),
-            last: addition.is_none(),
+            source: format!("#{round}"),
+            job_id,
+            round,
+            text: body.to_string(),
+            last: next.is_none(),
         });
+        addition = next;
     }
+}
+
+fn parse_update_check(text: &str) -> Option<((String, u32), String)> {
+    let tail = text.strip_prefix("[来源 ")?;
+    let (head, body) = tail.split_once("] ")?;
+    let (id, round) = head.rsplit_once(" 第 ")?;
+    let round = round.strip_suffix(" 轮")?.parse::<u32>().ok()?;
+    (!id.trim().is_empty() && round > 0).then(|| ((id.to_string(), round), body.to_string()))
 }
 
 /// 目标置顶，进展和决策归入步骤；旧问题无步骤归属时仍可展示。
@@ -223,11 +241,50 @@ pub(super) fn detail(
         })
         .or_else(|| steps.last().map(|s| s.n));
     let title = task.title.trim();
+    let mut rounds_by_step: std::collections::BTreeMap<u32, Vec<(String, u32, String, String)>> =
+        std::collections::BTreeMap::new();
+    let mut rounds_fallback: Vec<(String, u32, String, String)> = Vec::new();
+    let mut recent_result = (!task.result.is_empty()
+        && !matches!(task.status.as_str(), "inflight" | "running" | "tool-wait"))
+    .then(|| task.result.trim().to_string());
     let mut out = vec![
         Detail::Head("目标".into()),
         Detail::Title(title.to_string()),
     ];
     goal(&mut out, title, task.goal.trim());
+    let additions: Vec<_> = out
+        .iter()
+        .filter_map(|line| match line {
+            Detail::Addition {
+                job_id,
+                round,
+                text,
+                last,
+                ..
+            } => Some((job_id.clone(), *round, text.clone(), *last)),
+            _ => None,
+        })
+        .collect();
+    if !additions.is_empty() {
+        let mut outputs = std::collections::HashMap::new();
+        for check in &task.acceptance {
+            if let Some((key, value)) = parse_update_check(check) {
+                outputs.entry(key).or_insert(value);
+            }
+        }
+        out.retain(|line| !matches!(line, Detail::Addition { .. }));
+        for (id, round, input, _last) in additions {
+            let output = outputs.remove(&(id.clone(), round)).unwrap_or_default();
+            if let Some(step) = steps.iter().find(|step| step.job_id == id) {
+                rounds_by_step
+                    .entry(step.n)
+                    .or_default()
+                    .push((id, round, input, output));
+            } else {
+                rounds_fallback.push((id, round, input, output));
+            }
+        }
+    }
     if let Some(iteration) = task.iteration {
         out.push(Detail::Body(iteration.label()));
     }
@@ -243,7 +300,12 @@ pub(super) fn detail(
                 .map(|x| Detail::Body(format!("· 不做：{x}"))),
         );
     }
-    if !steps.is_empty() || live.is_some() || task.confirmation.is_some() {
+    if !steps.is_empty()
+        || live.is_some()
+        || task.confirmation.is_some()
+        || !rounds_fallback.is_empty()
+    {
+        let last_step = steps.last().map(|s| s.n);
         let done = steps
             .iter()
             .filter(|s| s.status == StepStatus::Done)
@@ -278,6 +340,24 @@ pub(super) fn detail(
                     out.push(progress(live));
                 }
             }
+            if let Some(rounds) = rounds_by_step.remove(&s.n) {
+                for (_source, round, input, output) in rounds {
+                    let mut added = false;
+                    for line in input.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                        out.push(Detail::Meta(format!("  · #{round} {line}")));
+                        added = true;
+                    }
+                    if !added {
+                        out.push(Detail::Meta(format!("  · #{round} 无新增输入")));
+                    }
+                    if !output.trim().is_empty() {
+                        out.push(Detail::Meta(format!(
+                            "  · 依据：{}",
+                            output.trim()
+                        )));
+                    }
+                }
+            }
             for confirmation in &s.confirmations {
                 if !task
                     .confirmation
@@ -288,8 +368,42 @@ pub(super) fn detail(
                 }
             }
             if target == Some(s.n) {
+                if let Some(result) = recent_result.take() {
+                    for line in result
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                    {
+                        out.push(Detail::Body(format!("  · 最近结果：{line}")));
+                    }
+                }
                 if let Some(confirmation) = &task.confirmation {
                     decision(&mut out, confirmation);
+                }
+            }
+            if Some(s.n) == last_step {
+                out.extend(
+                    task.acceptance
+                        .iter()
+                        .map(|x| Detail::Body(format!("  · 核对：{x}"))),
+                );
+            }
+        }
+        if !rounds_fallback.is_empty() {
+            for (_source, round, input, output) in rounds_fallback {
+                let mut added = false;
+                for line in input.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                    out.push(Detail::Meta(format!("  · #{round} {line}")));
+                    added = true;
+                }
+                if !added {
+                    out.push(Detail::Meta(format!("  · #{round} 无新增输入")));
+                }
+                if !output.trim().is_empty() {
+                    out.push(Detail::Meta(format!(
+                        "  · 依据：{}",
+                        output.trim()
+                    )));
                 }
             }
         }
@@ -302,29 +416,34 @@ pub(super) fn detail(
             decision(&mut out, confirmation);
         }
     }
-    out.push(Detail::Blank);
-    out.push(Detail::Head("验收".into()));
-    if task.acceptance.is_empty() {
-        out.push(Detail::Meta("（未设）".into()));
-    } else {
-        out.extend(
-            task.acceptance
-                .iter()
-                .map(|x| Detail::Body(format!("· {x}"))),
-        );
+    if steps.is_empty() {
+        if !task.acceptance.is_empty() {
+            out.push(Detail::Blank);
+            out.extend(
+                task.acceptance
+                    .iter()
+                    .map(|x| Detail::Body(format!("· 核对：{x}"))),
+            );
+        }
     }
-    if !task.result.is_empty()
-        && !matches!(task.status.as_str(), "inflight" | "running" | "tool-wait")
-    {
-        out.push(Detail::Blank);
-        out.push(Detail::Head("最近结果".into()));
-        out.push(Detail::Body(task.result.clone()));
+    if let Some(result) = recent_result {
+        if !out
+            .iter()
+            .any(|line| matches!(line, Detail::Head(title) if title.starts_with("步骤") || title == "步骤与进展"))
+        {
+            out.push(Detail::Blank);
+            out.push(Detail::Head("步骤与进展".into()));
+        }
+        for line in result
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            out.push(Detail::Body(format!("  · 最近结果：{line}")));
+        }
     }
     out.push(Detail::Blank);
-    out.push(Detail::Meta(format!(
-        "优先级 P{}（数值越大越先执行）",
-        task.priority
-    )));
+    out.push(Detail::Meta(priority_meta(task.priority)));
     if task.queue_order > 0 {
         out.push(Detail::Meta(format!(
             "计划执行 · 排队 #{}（出队时重检冲突，不抢占）",
@@ -377,6 +496,7 @@ pub(super) fn toggle_action(status: &str) -> Result<TaskAction, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::TodoStatus;
 
     fn task() -> Task {
         Task {
@@ -437,6 +557,20 @@ mod tests {
     }
 
     #[test]
+    fn steps_or_plan_never_promotes_a_plan_to_an_executed_step() {
+        let mut task = task();
+        task.status = "paused".into();
+        assert!(steps_or_plan(&task, None).is_empty());
+        task.todos = vec![Todo {
+            n: Some(7),
+            title: "运行回归用例".into(),
+            status: TodoStatus::InProgress,
+            ..Todo::default()
+        }];
+        assert!(steps_or_plan(&task, None).is_empty());
+    }
+
+    #[test]
     fn detail_uses_shared_title_and_keeps_complete_goal() {
         let mut task = task();
         for title in ["A", "B", "C"] {
@@ -484,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn additions_keep_only_new_input_and_preserve_sources_and_paragraphs() {
+    fn additions_render_as_round_evidence_without_narration() {
         let mut task = task();
         task.title = "主目标".into();
         let original = "主目标\n原始正文";
@@ -492,25 +626,25 @@ mod tests {
             "{original}\n\n新增要求（来源 job-a 第 1 轮）：\n{original}\n新增输入\n\n保留段落"
         );
         task.goal = format!("{first}\n\n新增要求（来源 job-b 第 2 轮）：\n{first}\n第二次追加");
+        task.acceptance = vec!["[来源 job-a 第 1 轮] 已完成第一轮输出摘要".into()];
         let before = task.clone();
-        let rows = detail(&task, &[], None, "");
-        assert_eq!(
-            rows.iter()
-                .filter(|row| matches!(row, Detail::Addition { .. }))
-                .count(),
-            2
-        );
+        let rows = detail(&task, &steps_or_plan(&task, None), None, "");
         assert_eq!(rows[1], Detail::Title("主目标".into()));
-        assert!(rows.contains(&Detail::Goal("原始正文".into())));
-        assert!(rows.contains(&Detail::Addition {
-            source: "来源 job-a 第 1 轮".into(),
-            text: "新增输入\n\n保留段落".into(),
-            last: false,
-        }));
-        assert!(rows.contains(&Detail::Addition {
-            source: "来源 job-b 第 2 轮".into(),
-            text: "第二次追加".into(),
-            last: true,
+        assert!(rows.contains(&Detail::Goal("原始正文".into())), "{rows:?}");
+        assert!(!rows.contains(&Detail::Head("轮次输入 / 输出".into())));
+        assert!(rows.contains(&Detail::Meta("  · #1 新增输入".into())));
+        assert!(rows.contains(&Detail::Meta("  · #1 保留段落".into())));
+        assert!(rows.contains(&Detail::Meta(
+            "  · 依据：已完成第一轮输出摘要".into()
+        )));
+        assert!(
+            rows.contains(&Detail::Meta("  · #2 第二次追加".into())),
+            "{rows:?}"
+        );
+        assert!(rows.iter().all(|row| match row {
+            Detail::Body(text) | Detail::Meta(text) | Detail::Step(_, text) =>
+                !text.contains("运行时，发现"),
+            _ => true,
         }));
         assert_eq!(task.goal, before.goal);
     }
@@ -520,11 +654,12 @@ mod tests {
         let mut task = task();
         task.title = "主目标".into();
         task.goal = "主目标\n\n新增要求（来源 job-a 第 1 轮）：\n主目标的补充\n完整内容".into();
-        assert!(detail(&task, &[], None, "").contains(&Detail::Addition {
-            source: "来源 job-a 第 1 轮".into(),
-            text: "主目标的补充\n完整内容".into(),
-            last: true,
-        }));
+        let rows = detail(&task, &steps_or_plan(&task, None), None, "");
+        assert!(
+            rows.contains(&Detail::Meta("  · #1 主目标的补充".into())),
+            "{rows:?}"
+        );
+        assert!(rows.contains(&Detail::Meta("  · #1 完整内容".into())));
         for body in [
             "新增要求（来源 job-a 第 零 轮）：\n普通正文",
             "新增要求（来源 job-a 第 0 轮）：\n普通正文",
@@ -535,16 +670,15 @@ mod tests {
             task.goal = format!("主目标\n\n{body}");
             let rows = detail(&task, &[], None, "");
             assert!(rows.contains(&Detail::Goal(body.into())), "{rows:?}");
-            assert!(!rows
-                .iter()
-                .any(|row| matches!(row, Detail::Addition { .. })));
+            assert!(!rows.iter().any(|row| match row {
+                Detail::Body(text) | Detail::Meta(text) | Detail::Step(_, text) =>
+                    text.contains("运行时，发现"),
+                _ => false,
+            }));
         }
         task.goal = "主目标\n\n新增要求（来源 job-a 第 1 轮）：\n主目标".into();
-        assert!(detail(&task, &[], None, "").contains(&Detail::Addition {
-            source: "来源 job-a 第 1 轮".into(),
-            text: String::new(),
-            last: true,
-        }));
+        let rows = detail(&task, &steps_or_plan(&task, None), None, "");
+        assert!(rows.contains(&Detail::Meta("  · #1 无新增输入".into())));
     }
 
     #[test]
@@ -553,11 +687,11 @@ mod tests {
             let mut task = task();
             task.priority = priority;
             let rows = detail(&task, &[], None, "");
+            let tier = crate::jobs::task::tier_from_priority(priority);
             assert!(rows.contains(&Detail::Meta(format!(
-                "优先级 P{priority}（数值越大越先执行）"
-            ))));
-            assert!(!rows.contains(&Detail::Meta(format!(
-                "优先级 {priority}（数值越大越先执行）"
+                "优先级 {}（{}）",
+                tier.code(),
+                tier.note()
             ))));
         }
     }
@@ -622,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_result_visibility_does_not_depend_on_list_group_order() {
+    fn recent_result_renders_under_current_step_without_extra_title() {
         for status in [
             "inflight",
             "running",
@@ -637,12 +771,39 @@ mod tests {
             let mut task = task();
             task.status = status.into();
             task.result = "previous result".into();
-            let details = detail(&task, &[], None, "");
+            let steps = steps_or_plan(&task, None);
+            let details = detail(&task, &steps, None, "");
+            let rendered = details
+                .iter()
+                .any(|line| *line == Detail::Body("  · 最近结果：previous result".into()));
             assert_eq!(
-                details.contains(&Detail::Head("最近结果".into())),
+                rendered,
                 !matches!(status, "inflight" | "running" | "tool-wait"),
                 "{status}"
             );
+            assert!(!details.contains(&Detail::Head("最近结果".into())));
+        }
+    }
+
+    #[test]
+    fn acceptance_uses_final_step_check_wording_without_internal_flags() {
+        let mut task = task();
+        task.status = "accepted".into();
+        task.acceptance = vec!["构建命令成功".into()];
+        let mut steps = steps();
+        steps[2].status = StepStatus::Done;
+        let rows = detail(&task, &steps, None, "");
+        assert!(rows.contains(&Detail::Body("  · 核对：构建命令成功".into())));
+        task.status = "inflight".into();
+        let rows = detail(&task, &steps, None, "");
+        let rendered = format!("{rows:?}");
+        for forbidden in [
+            "验收结论",
+            "验收完成标志",
+            "acceptance_done",
+            "RUMI_LOOP",
+        ] {
+            assert!(!rendered.contains(forbidden));
         }
     }
 
@@ -682,7 +843,11 @@ mod tests {
             .iter()
             .rposition(|row| matches!(row, Detail::Step(_, _)))
             .unwrap();
-        assert_eq!(rows[last_step + 1], Detail::Progress("  waiting".into()));
+        let waiting = rows
+            .iter()
+            .position(|row| *row == Detail::Progress("  waiting".into()))
+            .unwrap();
+        assert!(waiting > last_step);
 
         let rows = detail(&task, &[], Some("waiting"), "now");
         assert!(rows.windows(2).any(|pair| {

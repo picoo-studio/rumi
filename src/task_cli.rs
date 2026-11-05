@@ -144,10 +144,10 @@ fn list(data: &Path, limit: usize) -> i32 {
             format!(" {done}/{}", rec.steps.len())
         };
         println!(
-            "{}  {:<9} P{} {}{}  {}",
+            "{}  {:<9} {} {}{}  {}",
             rec.id,
             rec.status.as_str(),
-            rec.priority,
+            crate::jobs::task::tier_from_priority(rec.priority).code(),
             rec.runner,
             progress,
             rec.title
@@ -158,10 +158,11 @@ fn list(data: &Path, limit: usize) -> i32 {
 
 pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
     let mut out = format!(
-        "任务 {}  [{}]\n优先级：{}（数值越大越先执行）\n资源：{}\n目标：{}\n",
+        "任务 {}  [{}]\n优先级：{}（{}）\n资源：{}\n目标：{}\n",
         rec.id,
         rec.status.as_str(),
-        rec.priority,
+        crate::jobs::task::tier_from_priority(rec.priority).code(),
+        crate::jobs::task::tier_from_priority(rec.priority).note(),
         rec.resources.join(", "),
         rec.goal.trim()
     );
@@ -222,10 +223,16 @@ fn show(data: &Path, id: &str) -> i32 {
 }
 
 async fn control(data: &Path, opts: &Opts, id: &str, action: Option<TaskAction>) -> i32 {
-    if action.is_none() && opts.priority.is_none() && opts.resources.is_none() && opts.depends_on.is_none() {
+    if action.is_none()
+        && opts.priority.is_none()
+        && opts.resources.is_none()
+        && opts.depends_on.is_none()
+    {
         return fail("update 需要 --priority、--resource / --clear-resources 或 --depends-on / --clear-depends-on");
     }
-    if action.is_some() && (opts.priority.is_some() || opts.resources.is_some() || opts.depends_on.is_some()) {
+    if action.is_some()
+        && (opts.priority.is_some() || opts.resources.is_some() || opts.depends_on.is_some())
+    {
         return fail("调度参数请用 update，未执行控制动作");
     }
     let from = opts

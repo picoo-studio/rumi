@@ -910,7 +910,7 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
     Some((at + 1 + token.len(), speaker_color(&ui.palette)))
 }
 
-fn working_line(ui: &UiState, status: &str) -> String {
+pub(super) fn working_line(ui: &UiState, status: &str) -> String {
     let text = status
         .lines()
         .map(str::trim)

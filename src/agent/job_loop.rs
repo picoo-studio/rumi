@@ -167,6 +167,18 @@ pub(crate) fn is_task(text: &str) -> bool {
         .is_some_and(|value| field(&value, "kind") == "task")
 }
 
+pub(crate) fn is_short_conversation(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > 8 || text.lines().count() != 1 {
+        return false;
+    }
+    let action = [
+        "改", "修", "建", "创建", "生成", "运行", "测试", "执行", "实现", "提交", "删除",
+        "安装", "配置", "检查", "排查", "部署", "fix", "build", "run", "test",
+    ];
+    !action.iter().any(|cue| text.to_lowercase().contains(cue))
+}
+
 pub(crate) fn task_id(text: &str) -> Result<String, String> {
     Ok(marked_value(text)?
         .map(|value| field(&value, "task_id"))
@@ -250,6 +262,34 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                     return Verdict::Blocked { reason: error };
                 }
                 return recover(&error);
+            }
+            if matches!(decision, Decision::Done) {
+                let pending = value
+                    .as_ref()
+                    .and_then(|v| v.get("checkpoint"))
+                            .and_then(|c| c.get("pending"))
+                            .and_then(Value::as_array)
+                            .filter(|pending| !pending.is_empty());
+                if let Some(pending) = pending {
+                    if let Some(task) = pending.first().and_then(Value::as_str) {
+                        if !task.trim().is_empty() {
+                            return Verdict::Continue {
+                                task: task.to_string(),
+                                checkpoint: checkpoint(input.text).ok().flatten().unwrap_or_default(),
+                            };
+                        }
+                    }
+                    return Verdict::Blocked {
+                        reason: public_text(input.text),
+                    };
+                }
+                if input.loop_on && looks_incomplete(&public_text(input.text)) {
+                    return Verdict::Blocked {
+                        reason: public_text(input.text),
+                    };
+                }
+                // Persisted task events, not a model flag, decide whether this was accepted.
+                return Verdict::Accept;
             }
             match decision {
                 Decision::Continue { .. } | Decision::Handoff { .. } => {
@@ -734,6 +774,33 @@ pub(crate) fn public_text(text: &str) -> String {
     out.trim().to_string()
 }
 
+pub(crate) fn progress_text(text: &str) -> String {
+    let public = public_text(text);
+    if public.is_empty() {
+        return public;
+    }
+    let mut out = String::new();
+    for line in public.lines() {
+        if acceptance_verdict_line(line) {
+            continue;
+        }
+        push_line(&mut out, line);
+    }
+    out.trim().to_string()
+}
+
+fn acceptance_verdict_line(line: &str) -> bool {
+    let normalized = line.replace(['*', '`'], "");
+    let text = normalized.trim();
+    if text.is_empty() {
+        return false;
+    }
+    text.contains("验收结论")
+        || text.contains("验收通过")
+        || text.contains("验收已通过")
+        || text.contains("acceptance_done")
+}
+
 /// 原目标由 hub 独立传入；检查点只描述当前进度，不递归携带上一轮提示。
 pub(crate) fn continuation_task(
     origin: &str,
@@ -973,6 +1040,8 @@ RUMI_LOOP {"decision":"continue","task":"实施下一片","checkpoint":{"accepta
         );
         planned.text = r#"RUMI_LOOP {"decision":"done"}"#;
         assert_eq!(review(&planned), Verdict::Accept);
+        planned.text = r#"RUMI_LOOP {"decision":"done","acceptance_done":true}"#;
+        assert_eq!(review(&planned), Verdict::Accept);
     }
 
     fn review_input<'a>(text: &'a str) -> Input<'a> {
@@ -1076,6 +1145,26 @@ RUMI_LOOP {"decision":"continue","task":"实施下一片","checkpoint":{"accepta
     }
 
     #[test]
+    fn missing_acceptance_flag_never_injects_a_continue_task() {
+        let verdict = review(&input(
+            r#"RUMI_LOOP {"decision":"done","kind":"task"}"#,
+            false,
+            false
+        ));
+        assert_eq!(verdict, Verdict::Accept);
+        assert!(!matches!(verdict, Verdict::Continue { task, .. } if task.contains("补齐验收")));
+    }
+
+    #[test]
+    fn short_chat_is_not_execution_but_short_action_is() {
+        assert!(is_short_conversation("yo"));
+        assert!(is_short_conversation("你是谁？"));
+        assert!(!is_short_conversation("修复bug"));
+        assert!(!is_short_conversation("运行测试"));
+        assert!(!is_short_conversation("查日志后修复"));
+    }
+
+    #[test]
     fn marker_continue_and_handoff() {
         let go = r#"先改了一半。
 RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试"}"#;
@@ -1111,6 +1200,40 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
             review(&input(r#"RUMI_LOOP {"decision":"continue"}"#, true, true)),
             Verdict::Continue { .. }
         ));
+    }
+
+    #[test]
+    fn progress_text_removes_acceptance_verdict_lines_for_non_done_stages() {
+        let sample =
+            "原因与修正已记录。\n**验收结论：通过。**\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"应用新门禁\"}";
+        let cleaned = progress_text(sample);
+        assert!(cleaned.contains("原因与修正已记录"));
+        assert!(!cleaned.contains("验收结论"));
+        assert!(!cleaned.contains("通过"));
+    }
+
+    #[test]
+    fn resume_task_routes_correction_messages_to_root_cause_and_rule_fix() {
+        let job = crate::jobs::JobRecord {
+            submission_id: String::new(),
+            id: "j-1".into(),
+            from: "requester-fiction".into(),
+            runner: String::new(),
+            phase: String::new(),
+            snippet: String::new(),
+            task: "原任务".into(),
+            result: "上次结果".into(),
+            created_ms: 0,
+            updated_ms: 0,
+            parent: String::new(),
+            iter: 0,
+            kind: String::new(),
+            scope: String::new(),
+        };
+        let text = resume_task(&job, "你的复读机制还在，从日志角度改机制");
+        assert!(text.contains("纠偏消息路由"));
+        assert!(text.contains("先说根因"));
+        assert!(text.contains("规则修正"));
     }
 
     #[test]
@@ -1266,7 +1389,7 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
         assert_eq!(
             review(&input(
                 "改好了\nRUMI_LOOP {\"decision\":\"done\"}",
-                true,
+                false,
                 false
             )),
             Verdict::Accept
@@ -1274,7 +1397,7 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
         assert_eq!(
             review(&input(
                 "未完成，但是\nRUMI_LOOP {\"decision\":\"done\",\"reason\":\"其实好了\"}",
-                true,
+                false,
                 false
             )),
             Verdict::Accept

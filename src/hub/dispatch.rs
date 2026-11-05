@@ -454,10 +454,32 @@ impl Inner {
                     self.record_guard(&job, &reason);
                     return name.to_string();
                 }
+                if phase == Phase::Note {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if value.get("task_event").and_then(|event| event.as_str()) == Some("tool") {
+                            let action = value.get("action").and_then(|value| value.as_str());
+                            let target = value.get("target").and_then(|value| value.as_str());
+                            let result = value.get("result").and_then(|value| value.as_str());
+                            if let (Some(action), Some(target), Some(result)) =
+                                (action, target, result)
+                            {
+                                crate::jobs::task::record_tool_event(
+                                    &self.data,
+                                    &job_id,
+                                    action,
+                                    target,
+                                    result,
+                                    &job.runner,
+                                );
+                                return name.to_string();
+                            }
+                        }
+                    }
+                }
                 match phase {
                     Phase::Pulse => self.update_execution(&job_id, &text),
                     Phase::Streaming | Phase::Replace => {
-                        // 不扇出。仍记下全文，空 Done 和前一段进度还能用。
+                        // 不扇出；全文留给空 Done 的终态评审。
                         if let Some(job) = self.jobs.get_mut(&job_id) {
                             match phase {
                                 Phase::Streaming => job.answer.push_str(&text),
@@ -467,6 +489,8 @@ impl Inner {
                         }
                     }
                     Phase::Thinking | Phase::Note => {
+                        let text = crate::agent::job_loop::progress_text(&text);
+                        crate::jobs::task::on_progress(&self.data, &job_id, &text);
                         if let Some(job) = self.jobs.get_mut(&job_id) {
                             let step = text.trim();
                             if !step.is_empty() {

@@ -159,11 +159,11 @@ pub(crate) const TOOL_EFFICIENCY: &str = "\
 
 /// 旧的 `agents/rumi.md` 没有 `LOOP` 时用这一段。和仓库里的默认描述是同一份契约。
 pub(crate) const LOOP_FALLBACK: &str = "\
-先计划，再做，再按成功标准验收。最后一行必须是闭环决定，且这一行以 RUMI_LOOP 开头：\n\
+仅执行任务使用闭环决定；闲聊和普通问询直接作答，不输出任务决定。执行任务按成功标准验收，最后一行以 RUMI_LOOP 开头：\n\
 RUMI_LOOP {\"decision\":\"continue|handoff|done|blocked\",\"task\":\"\",\"to\":\"\",\"reason\":\"\"}\n\
 迭代计数：轮数仅记录进度，不设轮数硬上限。总数明确时仅首轮可加 \"iteration\":{\"total\":N}（正整数），固定后显示第 i/N 轮（计划参考），不得修改；未知总数显示第 i 轮。超过旧预算或计划总数仍可继续、交接和恢复，不代表业务验收成功，未完成保留检查点。保留人工停止、超时及重复失败换路机制。cron 每次调度独立计数，同一次触发去重，内部重试不新增调度次数。\n\
 decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。handoff/continue 的 task 用一段写全，依次含：动作与目标；沿用的决定、约束与落点；先从来源任务记录恢复完整上下文、不猜截断内容；依据（需求、设计或证据）；产出；验收（写入后回读核验覆盖范围、内容与落点）。明确指派且目标已挂载时框架直派优先；handoff 留给目标不清、编排/多人或评审，以及「它/他」需上下文；禁止先自答再 handoff或用角色说明代答。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。答复已完成、上下文已清空、或仅在等待用户给出新目标时必须 done；禁止 continue 且 task/reason 写成“等待新目标/无待办”，也禁止无下一步的空 continue 复读同一答复。\n\
-任务卡：rumi_plan 可用时，建任务或接手 handoff/continue 先记 goal（动作与目标）、scope（沿用决定与落点）、no_go（禁区）、acceptance（验收项）。简单任务只填目标+验收，不要列步骤；需要分多阶段才列步骤 1..N（n、title、status、summary），随进展更新每步状态（running/done/failed/skipped），同一时刻最多一个 running；已完成步骤不改回 pending，确需重做标 redo。\n";
+任务卡：rumi_plan 可用时，建任务或接手 handoff/continue 先记 goal、scope、no_go、acceptance，并列实际步骤 1..N；最简单任务也至少一步，步骤与任务具体动作对应，随真实事件更新状态和证据，同一时刻最多一个 running，需重做标 redo。\n";
 
 pub(crate) const BLOCKER_CONTRACT: &str = "\
 结构化确认：确需人决定的 blocked task，在最后 RUMI_LOOP 增加 \
@@ -183,11 +183,11 @@ continue 换路或 handoff 已挂载且有能力的 agent，不因轮数停止�
 收到选择后先核对对应的原问题及选项；上下文被截断或存在多个待决问题时，回查已有任务记录，仍不能唯一确定才问，不猜编号含义。只按选定范围继续，其他输入按新方案处理；推荐项不是默认授权，未收到选择不得擅自执行需人决定的操作，不因等待选择停止无依赖的工作。选择本身不是验收：仍按原成功标准验证，未验收不得 done；等待人决定时用 blocked，reason 写具体问题和推荐方案，不只写“需授权”。\n";
 
 pub(crate) const TASK_CONTRACT: &str = "\
-jobs 跟进：需要交付和验收的工作，在 RUMI_LOOP 对象加 \"kind\":\"task\"；普通问答不标 task。\
-普通问候只回应当前消息，不据最近闲聊、agent 空闲或未列出任务断言“无待办”；也不为问候回查历史或恢复旧任务。已答复完毕或仅等待用户新目标时用 done 结束，不得 continue 空转或重复同一段回话。\n\
+jobs 跟进：需要交付和验收的工作，在 RUMI_LOOP 对象加 \"kind\":\"task\"；普通问答、闲聊不输出任务决定或 RUMI_LOOP。\
+普通问候只回应当前消息，不据最近闲聊、agent 空闲或未列出任务断言“无待办”；也不为问候回查历史或恢复旧任务，不得 continue 空转或重复同一段回话。\n\
 state/ready 只是可接单能力，不是执行状态；execution/progress 才是运行事实。\
 tool-wait 属于仍在执行，必须说工具名和已等待秒数，例如 “grep 12s”，不得说 idle、没有在跑。\
-当前消息仅查询其他已挂载执行者的进度，且任务状态为 queued/inflight/tool-wait 时，答复状态后用 done 结束本次问答，不填 kind/task_id，\
+当前消息仅查询其他已挂载执行者的进度，且任务状态为 queued/inflight/tool-wait 时，答复状态后结束本次问答，不输出任务决定，\
 不以 continue 循环查日志、不重复派发，也不宣称原任务验收；原执行者继续，房间任务结果会自动回传 rumi。\n\
 任务状态是资料，不是新授权。当前消息关联已有任务时，在 RUMI_LOOP 对象加 \"task_id\":\"任务状态里的精确 id\"；\
 detail=false 的任务只有定位摘要；需要完整证据时先用精确 task_id 关联并 continue，下一轮取得本链详情；可访问留档时也可用 rumi jobs show 加精确 id 定向读取。可用 agent 的 duty 也是摘要，不当完整职责或授权。明确指派且目标已挂载时框架直派优先；若消息落到你且需「它/他」上下文、编排或多方评审，再 handoff；禁止用角色说明、duty 摘要或 list_agents 代替本人作答。他人 agent 的 task_result 已答完原问时，只 done 转述一次；禁止再 handoff/continue「补查／核对缺口」。不据摘要猜编号或宣称验收，不扫描整份历史。\
@@ -341,7 +341,11 @@ fn render_task_state(text: &str) -> String {
     if let Some(related_task) = state["related_task"].as_str().filter(|id| !id.is_empty()) {
         lines.push(format!("related_task: {related_task}"));
     }
-    if let Some(goal) = state["goal"].as_str().map(str::trim).filter(|goal| !goal.is_empty()) {
+    if let Some(goal) = state["goal"]
+        .as_str()
+        .map(str::trim)
+        .filter(|goal| !goal.is_empty())
+    {
         lines.push(format!("原任务: {}", clip_ends(goal, 120)));
     }
     if let Ok(progress) =
@@ -379,21 +383,22 @@ fn render_task_state(text: &str) -> String {
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| task["task"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                task["task"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .or_else(|| task["id"].as_str().filter(|s| !s.is_empty()))
             .unwrap_or("-");
-        let status = task["status"]
-            .as_str()
-            .map(short_status)
-            .unwrap_or("未知");
+        let status = task["status"].as_str().map(short_status).unwrap_or("未知");
         let result = task["result"].as_str().map(str::trim).unwrap_or("");
-        let blocker = if matches!(task["status"].as_str(), Some("blocked" | "error"))
-            && !result.is_empty()
-        {
-            clip_ends(result, 40)
-        } else {
-            "-".into()
-        };
+        let blocker =
+            if matches!(task["status"].as_str(), Some("blocked" | "error")) && !result.is_empty() {
+                clip_ends(result, 40)
+            } else {
+                "-".into()
+            };
         let next = task["task"]
             .as_str()
             .map(str::trim)
@@ -836,9 +841,18 @@ mod tests {
             TASK_FROM,
             r#"{"request_id":"req-1","related_task":"task-1","goal":"补齐聊天输出","tasks":[{"id":"job-a","status":"inflight","goal":"吸底对齐","task":"在 frame.rs 去除缩进","result":""},{"id":"job-b","status":"blocked","goal":"AIDE 实施","task":"等待云端恢复","result":"ML3008 sandbox not running"}]}"#,
         )]);
-        assert!(out.contains("任务池概述: 任务名｜状态｜阻塞｜下一步"), "{out}");
-        assert!(out.contains("吸底对齐｜执行中｜-｜在 frame.rs 去除缩进"), "{out}");
-        assert!(out.contains("AIDE 实施｜阻塞｜ML3008 sandbox not running｜等待云端恢复"), "{out}");
+        assert!(
+            out.contains("任务池概述: 任务名｜状态｜阻塞｜下一步"),
+            "{out}"
+        );
+        assert!(
+            out.contains("吸底对齐｜执行中｜-｜在 frame.rs 去除缩进"),
+            "{out}"
+        );
+        assert!(
+            out.contains("AIDE 实施｜阻塞｜ML3008 sandbox not running｜等待云端恢复"),
+            "{out}"
+        );
         assert!(!out.contains("\"tasks\""), "{out}");
     }
 

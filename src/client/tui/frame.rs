@@ -24,6 +24,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         return;
     };
     let pool_area = Rect {
+        y: work.y + u16::from(work.height > 1),
         height: work.height.min(1),
         width: work.width.saturating_sub(1),
         ..work
@@ -33,8 +34,8 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         pool_area,
     );
     let work = Rect {
-        y: work.y + work.height.min(2),
-        height: work.height.saturating_sub(2),
+        y: work.y + work.height.min(3),
+        height: work.height.saturating_sub(3),
         ..work
     };
     let scrollbar_area = work;
@@ -485,7 +486,7 @@ mod tests {
                 assert_eq!(cell_x(&term, "○/○/○"), Some(indent as u16), "{output}");
                 assert_eq!(
                     cell_y(&term, &pool),
-                    Some(ui.transcript_origin.1 - 2),
+                    Some(ui.transcript_origin.1 - 3),
                     "{output}"
                 );
                 assert_eq!(pool_row.trim_end(), pool.trim_end(), "{output}");
@@ -506,14 +507,14 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let baseline = term.backend().buffer().clone();
-        let y = ui.transcript_origin.1 - 2;
+        let y = ui.transcript_origin.1 - 3;
         let name_x = ui
             .name_marks
             .iter()
             .find(|mark| mark.name == "bob")
             .unwrap()
             .x;
-        assert_eq!(y, 2, "circle follows one blank row below the page tabs");
+        assert_eq!(y, 3, "circle keeps a blank row above and below");
         assert_eq!(baseline[(name_x, y)].symbol(), "○");
         let geometry = (ui.transcript_origin, ui.transcript_size);
         for state in [

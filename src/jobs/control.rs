@@ -202,9 +202,20 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
 pub fn resume_prompt(task_id: &str, goal: &str, last: &str, rec: Option<&TaskRecord>) -> String {
     let steps = rec.map(|r| r.steps.as_slice()).unwrap_or_default();
     if steps.is_empty() {
+        let acceptance_done = rec
+            .map(|r| matches!(r.status, TaskStatus::Done))
+            .unwrap_or(false);
         return format!(
-            "继续这项任务，先检查已完成的工作，不要盲目重复操作。\n目标：{goal}\n上次结果：{last}{}",
-            iteration_context(rec)
+            "续跑任务 [{task_id}]。继续前先核对已有结果，避免重复。\n目标：{goal}\n\
+步骤与进展：\n  ○ 1. plan：明确目标/范围/验收\n\
+验收完成标志：{}\n\
+上次结果：{last}{}",
+            if acceptance_done {
+                "已完成"
+            } else {
+                "未完成"
+            },
+            iteration_context(rec),
         );
     }
     let cursor = rec.map_or(0, |r| r.cursor);
@@ -557,6 +568,8 @@ mod tests {
     fn no_steps_falls_back_to_goal_and_last_result() {
         let text = resume_prompt("t1", "目标X", "上次Y", None);
         assert!(text.contains("目标：目标X") && text.contains("上次结果：上次Y"));
+        assert!(text.contains("○ 1. plan：明确目标/范围/验收"), "{text}");
+        assert!(text.contains("验收完成标志：未完成"), "{text}");
         assert!(!text.contains("从第"));
     }
 
