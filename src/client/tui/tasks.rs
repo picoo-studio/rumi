@@ -2271,10 +2271,11 @@ mod tests {
                     assert!(!list_text.contains(&label), "{list_text}");
                     assert!(!rendered.contains(&progress.label()), "{rendered}");
                     assert!(
-                        ui.selectable_lines[0].starts_with(&format!("{label} 目标 goal-counter"))
+                        ui.selectable_lines[0].starts_with(&format!("{label} goal-counter"))
                     );
                 } else {
                     assert!(!rendered.contains("轮"), "{rendered}");
+                    assert_eq!(ui.selectable_lines[0], "goal-counter");
                 }
                 assert!(!ui.want_restart && !ui.want_reload);
             }
@@ -2298,6 +2299,7 @@ mod tests {
                     ui.palette = Palette::resolve(theme, level);
                     let mut terminal = Terminal::new(TestBackend::new(width, 45)).unwrap();
                     for (round, title) in [
+                        (0, "无轮次摘要".to_string()),
                         (1, "短摘要".to_string()),
                         (9, "长摘要完整保留".repeat(12)),
                         (10, "多行摘要\n第二行摘要".to_string()),
@@ -2310,7 +2312,7 @@ mod tests {
                         } else {
                             format!("{title}\n\n正文完整保留")
                         };
-                        record.iteration = Some(crate::protocol::TaskIteration {
+                        record.iteration = (round > 0).then_some(crate::protocol::TaskIteration {
                             current: round,
                             total: None,
                             budget: 1,
@@ -2328,28 +2330,41 @@ mod tests {
                         terminal
                             .draw(|frame| super::super::frame::draw(frame, &mut ui))
                             .unwrap();
-                        let label = format!("[R{round}]");
-                        assert!(ui.selectable_lines[0].starts_with(&label));
+                        let prefix = if round > 0 {
+                            format!("[R{round}] ")
+                        } else {
+                            String::new()
+                        };
+                        assert!(ui.selectable_lines[0].starts_with(&prefix));
                         let copied = ui.selectable_lines.join("\n");
                         let unwrapped = copied.replace('\n', "");
                         assert!(
                             unwrapped
-                                .starts_with(&format!("{label} 目标 {}", title.replace('\n', ""))),
+                                .starts_with(&format!("{prefix}{}", title.replace('\n', ""))),
                             "{copied}"
                         );
                         assert!(copied.contains("正文完整保留"), "{copied}");
-                        assert!(!copied.contains(&record.iteration.unwrap().label()));
+                        if let Some(iteration) = record.iteration {
+                            assert!(!copied.contains(&iteration.label()));
+                        }
                         assert_eq!(
                             ui.tasks.selected_task().unwrap().iteration,
                             record.iteration,
                         );
-                        if round == 1 && width == 120 {
-                            assert_eq!(ui.selectable_lines[0], "[R1] 目标 短摘要");
+                        if round <= 1 && width == 120 {
+                            assert_eq!(ui.selectable_lines[0], format!("{prefix}{title}"));
                             let (x, y) = ui.transcript_origin;
                             let buffer = terminal.backend().buffer();
-                            assert_eq!(buffer[(x, y)].fg, ui.palette.mist);
+                            assert_eq!(
+                                buffer[(x, y)].fg,
+                                if round > 0 {
+                                    ui.palette.mist
+                                } else {
+                                    ratatui::style::Color::Reset
+                                }
+                            );
                             assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
-                            let title_x = x + Line::raw("[R1] 目标 ").width() as u16;
+                            let title_x = x + Line::raw(&prefix).width() as u16;
                             assert!(buffer[(title_x, y)].modifier.contains(Modifier::BOLD));
                             assert_eq!(buffer[(title_x, y)].fg, ratatui::style::Color::Reset);
                         }
@@ -2855,7 +2870,7 @@ mod tests {
                 .draw(|frame| super::super::frame::draw(frame, &mut ui))
                 .unwrap();
             let rendered = text(&terminal);
-            assert!(rendered.contains("目标"), "{rendered}");
+            assert!(rendered.contains(&snapshot.title), "{rendered}");
             assert!(!rendered.contains("agent:"), "{rendered}");
             assert!(!rendered.contains("标题"), "{rendered}");
             assert!(rendered.contains("已选：其他范围"), "{rendered}");
@@ -4408,7 +4423,8 @@ mod tests {
         let rendered = text(&terminal);
         assert!(!rendered.contains("基础信息"), "{rendered}");
         assert_eq!(rendered.matches("@helper").count(), 0, "{rendered}");
-        assert!(rendered.contains("目标"), "{rendered}");
+        assert!(rendered.contains("goal-t1"), "{rendered}");
+        assert!(!rendered.contains("目标"), "{rendered}");
         assert!(!rendered.contains("标题"), "{rendered}");
         assert!(rendered.contains("最近结果"), "{rendered}");
         assert!(rendered.contains("已完成"), "{rendered}");
@@ -4511,7 +4527,7 @@ mod tests {
         let rendered = text(&terminal);
         println!("{rendered}");
         for needle in [
-            "目标",
+            "goal-t5",
             "整理发布流程",
             "范围与禁区",
             "不改 CI 配置",
@@ -4855,7 +4871,7 @@ mod boundary_tests {
         assert!(ui.transcript_size.1 > 0);
         assert!(!ui.selectable_lines.is_empty());
         let joined = ui.selectable_lines.join("\n");
-        assert!(joined.contains("目标"), "{joined}");
+        assert_eq!(ui.selectable_lines[0], "goal-copy-target");
         assert!(joined.contains("goal-copy-target"), "{joined}");
         assert!(joined.contains("核对"), "{joined}");
     }
