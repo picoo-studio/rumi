@@ -227,6 +227,23 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ) {
                 return;
             }
+            // 内部断线终态仍收尾运行，但不覆盖正文或产生聊天通知。
+            if phase == Phase::Error && text == "断线取消" {
+                if let Some(i) = ui.bubbles.iter().rposition(|b| {
+                    b.kind == Kind::Copilot
+                        && b.job_id.as_deref() == Some(job_id.as_str())
+                        && matches!(b.phase, Phase::Thinking | Phase::Streaming)
+                }) {
+                    let mut bubble = ui.bubbles.remove(i);
+                    if !bubble.text.trim().is_empty() {
+                        bubble.phase = Phase::Done;
+                        bubble.status.clear();
+                        bubble.ts = ts;
+                        park_above_live(ui, bubble);
+                    }
+                }
+                return;
+            }
             note_unread(ui, scope, peer.as_deref());
             if let Some(i) = ui.bubbles.iter().rposition(|b| {
                 b.kind == Kind::Copilot && b.job_id.as_deref() == Some(job_id.as_str())
@@ -443,6 +460,158 @@ pub(super) fn visible(b: &Bubble, ui: &UiState) -> bool {
 mod boundary_tests {
     use super::*;
     use crate::client::tui::tests::*;
+
+    fn disconnect_progress(scope: Scope, phase: Phase, text: &str) -> ServerMsg {
+        ServerMsg::Prog {
+            job_id: "disconnect-fiction".into(),
+            scope,
+            asker: "alice".into(),
+            runner: "worker".into(),
+            to: Some("worker".into()),
+            phase,
+            text: text.into(),
+            ts: 2,
+        }
+    }
+
+    fn apply_disconnect_progress(ui: &mut UiState, msg: ServerMsg, history: bool) {
+        if history {
+            let ServerMsg::Prog {
+                job_id,
+                scope,
+                asker,
+                runner,
+                to,
+                phase,
+                text,
+                ts,
+            } = msg
+            else {
+                panic!("expected progress");
+            };
+            apply_hist(
+                ui,
+                Hist::Prog {
+                    job_id,
+                    scope,
+                    asker,
+                    runner,
+                    to,
+                    phase,
+                    text,
+                    ts,
+                },
+            );
+        } else {
+            apply_server(ui, msg);
+        }
+    }
+
+    #[test]
+    fn disconnect_terminal_is_silent_for_live_and_history() {
+        for history in [false, true] {
+            for scope in [Scope::Room, Scope::Dm] {
+                for initial in [None, Some(Phase::Thinking), Some(Phase::Streaming)] {
+                    let mut ui = sample();
+                    ui.bubbles.clear();
+                    apply_server(
+                        &mut ui,
+                        ServerMsg::Msg {
+                            id: "request-fiction".into(),
+                            scope,
+                            from: "alice".into(),
+                            to: Some("worker".into()),
+                            text: "fictional request".into(),
+                            ts: 1,
+                        },
+                    );
+                    if let Some(phase) = initial {
+                        apply_disconnect_progress(
+                            &mut ui,
+                            disconnect_progress(scope, phase, "fictional partial"),
+                            history,
+                        );
+                    }
+                    ui.unread.clear();
+                    ui.toast = "unchanged".into();
+                    for _ in 0..2 {
+                        apply_disconnect_progress(
+                            &mut ui,
+                            disconnect_progress(scope, Phase::Error, "断线取消"),
+                            history,
+                        );
+                        assert_eq!(ui.toast, "unchanged");
+                        assert!(ui.unread.is_empty());
+                        assert!(!ui.want_restart && !ui.want_reload);
+                        assert_eq!(
+                            ui.bubbles.iter().filter(|b| b.kind == Kind::Human).count(),
+                            1
+                        );
+                        assert!(ui.bubbles.iter().all(|b| b.phase == Phase::Done));
+                        assert!(ui.bubbles.iter().all(|b| b.status.is_empty()));
+                        let output = ui
+                            .bubbles
+                            .iter()
+                            .filter(|b| b.kind == Kind::Copilot)
+                            .collect::<Vec<_>>();
+                        if initial == Some(Phase::Streaming) {
+                            assert_eq!(output.len(), 1);
+                            assert_eq!(output[0].text, "fictional partial");
+                        } else {
+                            assert!(output.is_empty());
+                        }
+                        ui.view = match scope {
+                            Scope::Room => View::Room,
+                            Scope::Dm => View::Dm("worker".into()),
+                        };
+                        let rendered = transcript::lines(&ui, 100);
+                        assert!(rendered.4.is_empty());
+                        assert!(!rendered.0.iter().any(|line| line.to_string().contains("断线取消")));
+                        ui.view = View::Room;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn disconnect_preserves_settled_output_and_other_errors() {
+        for history in [false, true] {
+            for scope in [Scope::Room, Scope::Dm] {
+                for (phase, text) in [
+                    (Phase::Done, "fictional final"),
+                    (Phase::Error, "fictional error"),
+                    (Phase::Error, "已停止"),
+                    (Phase::Error, "断线取消：其他错误"),
+                    (Phase::Done, "断线取消"),
+                ] {
+                    let mut ui = sample();
+                    ui.bubbles.clear();
+                    apply_disconnect_progress(
+                        &mut ui,
+                        disconnect_progress(scope, phase, text),
+                        history,
+                    );
+                    assert_eq!(ui.bubbles.len(), 1);
+                    assert_eq!(ui.bubbles[0].phase, phase);
+                    assert_eq!(ui.bubbles[0].text, text);
+                    assert_eq!(ui.unread.contains("worker"), scope == Scope::Dm);
+                    ui.unread.clear();
+                    ui.toast = "unchanged".into();
+                    apply_disconnect_progress(
+                        &mut ui,
+                        disconnect_progress(scope, Phase::Error, "断线取消"),
+                        history,
+                    );
+                    assert_eq!(ui.bubbles.len(), 1);
+                    assert_eq!(ui.bubbles[0].phase, phase);
+                    assert_eq!(ui.bubbles[0].text, text);
+                    assert!(ui.unread.is_empty());
+                    assert_eq!(ui.toast, "unchanged");
+                }
+            }
+        }
+    }
 
     #[test]
     fn task_completion_and_failure_never_request_restart() {
