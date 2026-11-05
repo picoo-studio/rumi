@@ -611,14 +611,14 @@ pub(super) async fn drive(
                 result,
             } = &ev
             {
-                let text = serde_json::json!({
-                    "task_event": "tool",
-                    "action": action,
-                    "target": target,
-                    "result": result,
-                })
-                .to_string();
-                let _ = net2.send(prog(&meta, Phase::Note, text)).await;
+                let _ = net2
+                    .send(ClientMsg::TaskEvent {
+                        job_id: meta.job_id.clone(),
+                        action: action.clone(),
+                        target: target.clone(),
+                        result: result.clone(),
+                    })
+                    .await;
                 continue;
             }
             if let Some(log) = &log {

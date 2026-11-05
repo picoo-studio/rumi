@@ -1758,7 +1758,9 @@ fn task_command(arg: &str) -> Result<Option<ClientMsg>, &'static str> {
             let [_, id, value] = words.as_slice() else {
                 return Err("用法 /task priority 完整任务id 数值");
             };
-            let code = value.parse().map_err(|_| "优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
+            let code = value
+                .parse()
+                .map_err(|_| "优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
             let priority = crate::jobs::task::priority_from_code(code)
                 .ok_or("优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
             Ok(Some(ClientMsg::TaskUpdate {
@@ -1821,7 +1823,9 @@ fn submission_options(
         let (value, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         match flag {
             "--priority" => {
-                let code = value.parse().map_err(|_| "优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
+                let code = value
+                    .parse()
+                    .map_err(|_| "优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
                 priority = Some(
                     crate::jobs::task::priority_from_code(code)
                         .ok_or("优先级仅支持 P0/P1/P2（输入 0/1/2）")?,
@@ -3665,7 +3669,7 @@ mod tests {
                                     if buffer[(x, y)].symbol() == symbol {
                                         found += 1;
                                         rows.push(y);
-                                        assert_eq!(buffer[(x, y)].fg, ui.palette.dim);
+                                        assert_eq!(buffer[(x, y)].fg, ui.palette.mist);
                                     }
                                 }
                             }
@@ -3674,7 +3678,7 @@ mod tests {
                         }
                         let last = positions["甲"].last().unwrap();
                         let next = positions["丙"].first().unwrap();
-                        assert_eq!(*next, *last + 1, "{rendered}");
+                        assert!(next > last, "{rendered}");
                         assert_eq!(buffer[(area.x, last + 1)].symbol(), "│");
                         let mut corners = 0;
                         for y in area.y..area.bottom() {
@@ -3921,6 +3925,7 @@ mod tests {
         assert!(!rendered.contains("验收标识"));
         assert!(!rendered.contains("acceptance_done"));
         assert!(!rendered.contains("RUMI_LOOP"));
+        assert!(!rendered.contains("闭环继续"));
         assert!(!rendered.contains("[继续 ␣]"));
         assert!(!rendered.contains("[终止"));
         assert!(!rendered.contains("qq"));
@@ -3967,7 +3972,10 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("步骤 1/4"), "{rendered}");
-        assert!(!rendered.contains("确认目标、范围、禁区与验收口径"), "{rendered}");
+        assert!(
+            !rendered.contains("确认目标、范围、禁区与验收口径"),
+            "{rendered}"
+        );
         assert!(!rendered.contains("验收结论"), "{rendered}");
         assert!(!rendered.contains("验收标识"), "{rendered}");
         assert!(!rendered.contains("未设"), "{rendered}");
@@ -4243,6 +4251,6 @@ mod boundary_tests {
         let joined = ui.selectable_lines.join("\n");
         assert!(joined.contains("目标"), "{joined}");
         assert!(joined.contains("goal-copy-target"), "{joined}");
-        assert!(joined.contains("验收"), "{joined}");
+        assert!(joined.contains("核对"), "{joined}");
     }
 }

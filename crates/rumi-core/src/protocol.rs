@@ -181,6 +181,12 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         meta_only: bool,
     },
+    TaskEvent {
+        job_id: String,
+        action: String,
+        target: String,
+        result: String,
+    },
     Join {
         name: String,
         token: String,

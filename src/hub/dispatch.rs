@@ -3,6 +3,34 @@
 use super::*;
 
 impl Inner {
+    fn on_task_event(
+        &mut self,
+        name: &str,
+        job_id: &str,
+        action: &str,
+        target: &str,
+        result: &str,
+    ) -> String {
+        let Some(job) = self.jobs.get(job_id) else {
+            return name.to_string();
+        };
+        if job_host(job) != name || job.life != Life::Inflight {
+            return name.to_string();
+        }
+        if let Err(error) = crate::jobs::task::record_tool_event(
+            &self.data,
+            job_id,
+            action,
+            target,
+            result,
+            &job.runner,
+        ) {
+            crate::log_err(&self.data, &error);
+        }
+        self.publish_tasks();
+        name.to_string()
+    }
+
     pub(super) fn on_client(&mut self, name: &str, msg: ClientMsg) -> String {
         if self.silent.contains(name) {
             return self.on_dispatch(name, msg);
@@ -205,6 +233,14 @@ impl Inner {
                         },
                     );
                 }
+            }
+            ClientMsg::TaskEvent {
+                job_id,
+                action,
+                target,
+                result,
+            } => {
+                self.on_task_event(name, &job_id, &action, &target, &result);
             }
             ClientMsg::Ask { .. } => unreachable!("image requests are normalized by on_client"),
             ClientMsg::Join { .. } => {}
@@ -454,28 +490,6 @@ impl Inner {
                     self.record_guard(&job, &reason);
                     return name.to_string();
                 }
-                if phase == Phase::Note {
-                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                        if value.get("task_event").and_then(|event| event.as_str()) == Some("tool") {
-                            let action = value.get("action").and_then(|value| value.as_str());
-                            let target = value.get("target").and_then(|value| value.as_str());
-                            let result = value.get("result").and_then(|value| value.as_str());
-                            if let (Some(action), Some(target), Some(result)) =
-                                (action, target, result)
-                            {
-                                crate::jobs::task::record_tool_event(
-                                    &self.data,
-                                    &job_id,
-                                    action,
-                                    target,
-                                    result,
-                                    &job.runner,
-                                );
-                                return name.to_string();
-                            }
-                        }
-                    }
-                }
                 match phase {
                     Phase::Pulse => self.update_execution(&job_id, &text),
                     Phase::Streaming | Phase::Replace => {
@@ -669,6 +683,12 @@ impl Inner {
 
     pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {
         match msg {
+            ClientMsg::TaskEvent {
+                job_id,
+                action,
+                target,
+                result,
+            } => self.on_task_event(name, &job_id, &action, &target, &result),
             ClientMsg::TaskUpdate {
                 id,
                 priority,

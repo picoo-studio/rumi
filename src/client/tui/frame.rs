@@ -24,7 +24,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         return;
     };
     let pool_area = Rect {
-        y: work.y + u16::from(work.height > 1),
+        y: work.y,
         height: work.height.min(1),
         width: work.width.saturating_sub(1),
         ..work
@@ -34,8 +34,8 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         pool_area,
     );
     let work = Rect {
-        y: work.y + work.height.min(3),
-        height: work.height.saturating_sub(3),
+        y: work.y + work.height.min(2),
+        height: work.height.saturating_sub(2),
         ..work
     };
     let scrollbar_area = work;
@@ -486,7 +486,7 @@ mod tests {
                 assert_eq!(cell_x(&term, "○/○/○"), Some(indent as u16), "{output}");
                 assert_eq!(
                     cell_y(&term, &pool),
-                    Some(ui.transcript_origin.1 - 3),
+                    Some(ui.transcript_origin.1 - 2),
                     "{output}"
                 );
                 assert_eq!(pool_row.trim_end(), pool.trim_end(), "{output}");
@@ -507,7 +507,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let baseline = term.backend().buffer().clone();
-        let y = ui.transcript_origin.1 - 3;
+        let y = ui.transcript_origin.1 - 2;
         let name_x = ui
             .name_marks
             .iter()
