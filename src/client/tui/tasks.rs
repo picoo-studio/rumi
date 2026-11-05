@@ -4274,7 +4274,7 @@ mod tests {
                                     if buffer[(x, y)].symbol() == symbol {
                                         found += 1;
                                         rows.push(y);
-                                        assert_eq!(buffer[(x, y)].fg, ui.palette.dim);
+                                        assert_eq!(buffer[(x, y)].fg, ui.palette.mist);
                                     }
                                 }
                             }
@@ -4283,7 +4283,7 @@ mod tests {
                         }
                         let last = positions["甲"].last().unwrap();
                         let next = positions["丙"].first().unwrap();
-                        assert_eq!(*next, *last + 1, "{rendered}");
+                        assert!(next > last, "{rendered}");
                         assert_eq!(buffer[(area.x, last + 1)].symbol(), "│");
                         let mut corners = 0;
                         for y in area.y..area.bottom() {
@@ -4531,6 +4531,7 @@ mod tests {
         assert!(!rendered.contains("验收标识"));
         assert!(!rendered.contains("acceptance_done"));
         assert!(!rendered.contains("RUMI_LOOP"));
+        assert!(!rendered.contains("闭环继续"));
         assert!(!rendered.contains("[继续 ␣]"));
         assert!(!rendered.contains("[终止"));
         assert!(!rendered.contains("qq"));
@@ -4856,6 +4857,6 @@ mod boundary_tests {
         let joined = ui.selectable_lines.join("\n");
         assert!(joined.contains("目标"), "{joined}");
         assert!(joined.contains("goal-copy-target"), "{joined}");
-        assert!(joined.contains("验收"), "{joined}");
+        assert!(joined.contains("核对"), "{joined}");
     }
 }

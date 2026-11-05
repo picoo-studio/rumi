@@ -100,6 +100,19 @@ fn span(step: &TaskStep) -> String {
     }
 }
 
+fn visible_step_line(line: &str) -> bool {
+    let line = line.replace(['*', '`'], "");
+    ![
+        "RUMI_LOOP",
+        "acceptance_done",
+        "闭环继续",
+        "验收结论",
+        "验收通过",
+    ]
+    .iter()
+    .any(|forbidden| line.contains(forbidden))
+}
+
 /// 只展示已记录的执行事件，不把待办计划冒充为已发生步骤。
 pub(super) fn steps_or_plan(task: &Task, _plan: Option<&[Todo]>) -> Vec<TaskStep> {
     task.steps.clone()
@@ -252,7 +265,7 @@ pub(super) fn detail(
     let title = task.title.trim();
     let mut rounds_by_step: std::collections::BTreeMap<u32, Vec<(String, u32, String, String)>> =
         std::collections::BTreeMap::new();
-    let mut rounds_fallback: Vec<(String, u32, String, String)> = Vec::new();
+    let mut rounds_fallback: Vec<(String, u32, String, String, bool)> = Vec::new();
     let mut recent_result = (!task.result.is_empty()
         && !matches!(task.status.as_str(), "inflight" | "running" | "tool-wait"))
     .then(|| task.result.trim().to_string());
@@ -285,15 +298,18 @@ pub(super) fn detail(
             }
         }
         out.retain(|line| !matches!(line, Detail::Addition { .. }));
-        for (id, round, input, _last) in additions {
+        for (id, round, input, last) in additions {
             let output = outputs.remove(&(id.clone(), round)).unwrap_or_default();
+            if input.trim().is_empty() && output.trim().is_empty() {
+                continue;
+            }
             if let Some(step) = steps.iter().find(|step| step.job_id == id) {
                 rounds_by_step
                     .entry(step.n)
                     .or_default()
                     .push((id, round, input, output));
             } else {
-                rounds_fallback.push((id, round, input, output));
+                rounds_fallback.push((id, round, input, output, last));
             }
         }
     }
@@ -342,6 +358,7 @@ pub(super) fn detail(
                 ),
             ));
             if !s.summary.is_empty()
+                && visible_step_line(&s.summary)
                 && s.summary.trim() != "过"
                 && !(s.status == StepStatus::Failed && s.summary.trim() == "失败")
                 && live != Some(s.summary.as_str())
@@ -350,7 +367,9 @@ pub(super) fn detail(
             }
             if s.status == StepStatus::Running {
                 if let Some(live) = live.take() {
-                    out.push(progress(live));
+                    for line in live.lines().filter(|line| visible_step_line(line)) {
+                        out.push(progress(line));
+                    }
                 }
             }
             if let Some(rounds) = rounds_by_step.remove(&s.n) {
@@ -382,7 +401,7 @@ pub(super) fn detail(
                     for line in result
                         .lines()
                         .map(str::trim)
-                        .filter(|line| !line.is_empty())
+                        .filter(|line| !line.is_empty() && visible_step_line(line))
                     {
                         out.push(Detail::Body(format!("  · 最近结果：{line}")));
                     }
@@ -395,27 +414,29 @@ pub(super) fn detail(
                 out.extend(
                     task.acceptance
                         .iter()
+                        .filter(|line| visible_step_line(line))
                         .map(|x| Detail::Body(format!("  · 核对：{x}"))),
                 );
             }
         }
         if !rounds_fallback.is_empty() {
-            for (_source, round, input, output) in rounds_fallback {
-                let mut added = false;
-                for line in input.lines().map(str::trim).filter(|line| !line.is_empty()) {
-                    out.push(Detail::Meta(format!("  · #{round} {line}")));
-                    added = true;
-                }
-                if !added {
-                    out.push(Detail::Meta(format!("  · #{round} 无新增输入")));
-                }
+            for (job_id, round, input, output, last) in rounds_fallback {
+                out.push(Detail::Addition {
+                    source: format!("#{round}"),
+                    job_id,
+                    round,
+                    text: input,
+                    last,
+                });
                 if !output.trim().is_empty() {
                     out.push(Detail::Meta(format!("  · 依据：{}", output.trim())));
                 }
             }
         }
         if let Some(live) = live {
-            out.push(progress(live));
+            for line in live.lines().filter(|line| visible_step_line(line)) {
+                out.push(progress(line));
+            }
         }
     }
     if !steps.iter().any(|s| Some(s.n) == target) {
@@ -429,6 +450,7 @@ pub(super) fn detail(
             out.extend(
                 task.acceptance
                     .iter()
+                    .filter(|line| visible_step_line(line))
                     .map(|x| Detail::Body(format!("· 核对：{x}"))),
             );
         }
@@ -444,7 +466,7 @@ pub(super) fn detail(
         for line in result
             .lines()
             .map(str::trim)
-            .filter(|line| !line.is_empty())
+            .filter(|line| !line.is_empty() && visible_step_line(line))
         {
             out.push(Detail::Body(format!("  · 最近结果：{line}")));
         }
@@ -873,11 +895,14 @@ mod tests {
         assert_eq!(rows[1], Detail::Title("主目标".into()));
         assert!(rows.contains(&Detail::Goal("原始正文".into())), "{rows:?}");
         assert!(!rows.contains(&Detail::Head("轮次输入 / 输出".into())));
-        assert!(rows.contains(&Detail::Meta("  · #1 新增输入".into())));
-        assert!(rows.contains(&Detail::Meta("  · #1 保留段落".into())));
+        assert!(rows.iter().any(|row| matches!(row,
+            Detail::Addition { source, text, .. }
+                if source == "#1" && text == "新增输入\n\n保留段落")));
         assert!(rows.contains(&Detail::Meta("  · 依据：已完成第一轮输出摘要".into())));
         assert!(
-            rows.contains(&Detail::Meta("  · #2 第二次追加".into())),
+            rows.iter().any(|row| matches!(row,
+            Detail::Addition { source, text, .. }
+                if source == "#2" && text == "第二次追加")),
             "{rows:?}"
         );
         assert!(rows.iter().all(|row| match row {
@@ -895,10 +920,11 @@ mod tests {
         task.goal = "主目标\n\n新增要求（来源 job-a 第 1 轮）：\n主目标的补充\n完整内容".into();
         let rows = detail(&task, &steps_or_plan(&task, None), None, "");
         assert!(
-            rows.contains(&Detail::Meta("  · #1 主目标的补充".into())),
+            rows.iter().any(|row| matches!(row,
+            Detail::Addition { source, text, .. }
+                if source == "#1" && text == "主目标的补充\n完整内容")),
             "{rows:?}"
         );
-        assert!(rows.contains(&Detail::Meta("  · #1 完整内容".into())));
         for body in [
             "新增要求（来源 job-a 第 零 轮）：\n普通正文",
             "新增要求（来源 job-a 第 0 轮）：\n普通正文",
@@ -917,7 +943,11 @@ mod tests {
         }
         task.goal = "主目标\n\n新增要求（来源 job-a 第 1 轮）：\n主目标".into();
         let rows = detail(&task, &steps_or_plan(&task, None), None, "");
-        assert!(rows.contains(&Detail::Meta("  · #1 无新增输入".into())));
+        assert!(!rows
+            .iter()
+            .any(|row| matches!(row, Detail::Addition { .. })));
+        assert!(!rows.iter().any(|row| matches!(row,
+            Detail::Step(_, text) if text.contains("主目标"))));
     }
 
     #[test]
@@ -1028,15 +1058,27 @@ mod tests {
     fn acceptance_uses_final_step_check_wording_without_internal_flags() {
         let mut task = task();
         task.status = "accepted".into();
+        task.result = "RUMI_LOOP {...}\nacceptance_done\n闭环继续\n验收结论：通过\n真实结果".into();
         task.acceptance = vec!["构建命令成功".into()];
         let mut steps = steps();
         steps[2].status = StepStatus::Done;
-        let rows = detail(&task, &steps, None, "");
+        let rows = detail(
+            &task,
+            &steps,
+            Some("闭环继续\n验收结论：通过\n仍在执行"),
+            "",
+        );
         assert!(rows.contains(&Detail::Body("  · 核对：构建命令成功".into())));
+        let rendered = format!("{rows:?}");
+        for forbidden in ["验收结论：通过", "闭环继续", "acceptance_done", "RUMI_LOOP"] {
+            assert!(!rendered.contains(forbidden));
+        }
+        assert!(rendered.contains("真实结果"));
+        assert!(rendered.contains("仍在执行"));
         task.status = "inflight".into();
         let rows = detail(&task, &steps, None, "");
         let rendered = format!("{rows:?}");
-        for forbidden in ["验收结论", "验收完成标志", "acceptance_done", "RUMI_LOOP"] {
+        for forbidden in ["验收结论", "验收完成标志", "闭环继续", "acceptance_done", "RUMI_LOOP"] {
             assert!(!rendered.contains(forbidden));
         }
     }

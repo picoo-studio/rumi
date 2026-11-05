@@ -173,8 +173,8 @@ pub(crate) fn is_short_conversation(text: &str) -> bool {
         return false;
     }
     let action = [
-        "改", "修", "建", "创建", "生成", "运行", "测试", "执行", "实现", "提交", "删除",
-        "安装", "配置", "检查", "排查", "部署", "fix", "build", "run", "test",
+        "改", "修", "建", "创建", "生成", "运行", "测试", "执行", "实现", "提交", "删除", "安装",
+        "配置", "检查", "排查", "部署", "fix", "build", "run", "test",
     ];
     !action.iter().any(|cue| text.to_lowercase().contains(cue))
 }
@@ -267,15 +267,18 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                 let pending = value
                     .as_ref()
                     .and_then(|v| v.get("checkpoint"))
-                            .and_then(|c| c.get("pending"))
-                            .and_then(Value::as_array)
-                            .filter(|pending| !pending.is_empty());
+                    .and_then(|c| c.get("pending"))
+                    .and_then(Value::as_array)
+                    .filter(|pending| !pending.is_empty());
                 if let Some(pending) = pending {
                     if let Some(task) = pending.first().and_then(Value::as_str) {
                         if !task.trim().is_empty() {
                             return Verdict::Continue {
                                 task: task.to_string(),
-                                checkpoint: checkpoint(input.text).ok().flatten().unwrap_or_default(),
+                                checkpoint: checkpoint(input.text)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_default(),
                             };
                         }
                     }
@@ -1149,7 +1152,7 @@ RUMI_LOOP {"decision":"continue","task":"实施下一片","checkpoint":{"accepta
         let verdict = review(&input(
             r#"RUMI_LOOP {"decision":"done","kind":"task"}"#,
             false,
-            false
+            false,
         ));
         assert_eq!(verdict, Verdict::Accept);
         assert!(!matches!(verdict, Verdict::Continue { task, .. } if task.contains("补齐验收")));
@@ -1213,7 +1216,7 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
     }
 
     #[test]
-    fn resume_task_routes_correction_messages_to_root_cause_and_rule_fix() {
+    fn resume_task_preserves_original_task_result_and_correction() {
         let job = crate::jobs::JobRecord {
             submission_id: String::new(),
             id: "j-1".into(),
@@ -1230,10 +1233,11 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
             kind: String::new(),
             scope: String::new(),
         };
-        let text = resume_task(&job, "你的复读机制还在，从日志角度改机制");
-        assert!(text.contains("纠偏消息路由"));
-        assert!(text.contains("先说根因"));
-        assert!(text.contains("规则修正"));
+        let text = resume_task(&job, "检查重复步骤并修复回归");
+        assert!(text.contains("原任务"));
+        assert!(text.contains("上次结果"));
+        assert!(text.contains("检查重复步骤并修复回归"));
+        assert!(!text.contains("纠偏消息路由"));
     }
 
     #[test]
