@@ -62,6 +62,9 @@ Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可
   `/task priority 完整任务id 0|1|2` 修改优先级（支持整数输入，按 P0/P1/P2 三档归一），
   `/task resources 完整任务id project-x,device-y` 更新资源（`-` 清空，执行中不可修改资源）。
   `/task pause|stop|resume|start|delete 完整任务id` 只控制指定任务；指代不明不执行。
+  `cancelled` 任务不会自动续跑；用 `/task start 完整任务id`、`rumi task start ID`，
+  或在 Tasks 中点击「重启」／按空格显式重启，保留原 ID、历史、验收及完成步骤，从未完成处接着做。
+  旧执行尚未退出时拒绝重启；`resume` 不重启已取消任务，已删除任务不能重启。
   命令行同样支持 `rumi task update ID --priority 20 --resource project-x`，
   `rumi task list/show` 可读取持久化的优先级和资源。
   `/task --depends-on 完整前置任务id @agent 内容` 声明跨任务依赖，可重复指定多个；

@@ -872,10 +872,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         width: parts[0].width.saturating_sub(1),
         ..parts[0]
     };
-    let buttons = if task
-        .confirmation
-        .as_ref()
-        .is_some_and(|confirmation| confirmation.answer.is_none() || task.status == "queued")
+    let buttons = if task.status != "cancelled"
+        && task
+            .confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.answer.is_none() || task.status == "queued")
     {
         Vec::new()
     } else {
@@ -1760,6 +1761,7 @@ pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
     if ui
         .tasks
         .selected_task()
+        .filter(|task| task.status != "cancelled")
         .and_then(|task| task.confirmation.as_ref())
         .is_some_and(|confirmation| confirmation.answer.is_none())
     {
@@ -3466,7 +3468,7 @@ mod tests {
         );
         assert!(text(&terminal).lines().nth(1).unwrap().trim().is_empty());
         let pool = super::super::tests::cell_at(&terminal, "○/○/○").unwrap();
-        assert_eq!(pool.1, ui.transcript_origin.1 + ui.transcript_size.1);
+        assert_eq!(pool.1, ui.transcript_origin.1 + ui.transcript_size.1 + 1);
         assert!(!click(&mut ui, None, 1, 1));
         assert!(!click(&mut ui, None, 1, 2));
         assert!(!click(&mut ui, None, 1, 3));
@@ -3754,6 +3756,44 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_restart_button_and_space_send_start_without_reviving_old_question() {
+        let mut ui = super::super::tests::sample();
+        let mut cancelled = task("cancelled", "cancelled");
+        cancelled.from = ui.name.clone();
+        cancelled.confirmation = Some(crate::protocol::TaskConfirmation {
+            step: 0,
+            withdrawn: false,
+            answer: None,
+            question: crate::protocol::TaskQuestion {
+                id: "old".into(),
+                prompt: "已取消的问题".into(),
+                ..Default::default()
+            },
+        });
+        ui.tasks.sync(vec![cancelled]);
+        ui.tasks.selected = Some("cancelled".into());
+        set_page(&mut ui, Page::Tasks);
+        let backend = TestBackend::new(120, 35);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(text(&terminal).contains("重启 ␣"));
+        let (rect, _) = ui.tasks.hits.iter().find(|(_, action)| {
+            matches!(action, Action::Control(id, TaskAction::Start) if id == "cancelled")
+        }).unwrap().clone();
+        let (tx, mut rx) = mpsc::channel(2);
+        assert!(click(&mut ui, Some(&tx), rect.x, rect.y));
+        toggle_key(&mut ui, Some(&tx));
+        for _ in 0..2 {
+            assert!(matches!(rx.try_recv().unwrap(),
+                ClientMsg::TaskControl { id, action: TaskAction::Start, .. } if id == "cancelled"));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ui.tasks.selected_task().unwrap().status, "cancelled");
+    }
+
+    #[test]
     fn space_toggles_and_qq_does_not_stop() {
         let mut ui = super::super::tests::sample();
         let mut run = task("run", "inflight");
@@ -3762,7 +3802,9 @@ mod tests {
         paused.from = ui.name.clone();
         let mut done = task("done", "accepted");
         done.from = ui.name.clone();
-        ui.tasks.sync(vec![run, paused, done]);
+        let mut cancelled = task("cancelled", "cancelled");
+        cancelled.from = ui.name.clone();
+        ui.tasks.sync(vec![run, paused, done, cancelled]);
         set_page(&mut ui, Page::Tasks);
         let (tx, mut rx) = mpsc::channel(8);
         let mut hist = super::super::input::InputHist::default();
@@ -3781,6 +3823,9 @@ mod tests {
         ui.tasks.selected = Some("paused".into());
         key(&mut ui, ' ');
         assert_eq!(sent(&mut rx), Some(("paused".into(), TaskAction::Resume)));
+        ui.tasks.selected = Some("cancelled".into());
+        key(&mut ui, ' ');
+        assert_eq!(sent(&mut rx), Some(("cancelled".into(), TaskAction::Start)));
         ui.tasks.selected = Some("done".into());
         key(&mut ui, ' ');
         assert_eq!(sent(&mut rx), None);

@@ -489,22 +489,23 @@ pub(super) fn detail(
 }
 
 /// 详情页按状态可用的操作。运行中：暂停；paused/blocked：继续；
-/// planned/queued：启动；已结束：无。
+/// planned/queued：启动；cancelled：显式重启；其他已结束：无。
 pub(super) fn actions(status: &str) -> Vec<(TaskAction, &'static str)> {
     match status {
         "inflight" | "running" | "tool-wait" => vec![(TaskAction::Pause, "暂停 ␣")],
         "paused" | "blocked" => vec![(TaskAction::Resume, "继续 ␣")],
         "planned" | "queued" => vec![(TaskAction::Start, "启动 ␣")],
+        "cancelled" => vec![(TaskAction::Start, "重启 ␣")],
         _ => Vec::new(),
     }
 }
 
-/// 空格：暂停/继续切换。运行中→暂停；paused/blocked→继续；planned/queued→启动。
+/// 空格：运行中→暂停；paused/blocked→继续；planned/queued→启动；cancelled→重启。
 pub(super) fn toggle_action(status: &str) -> Result<TaskAction, &'static str> {
     match status {
         "inflight" | "running" | "tool-wait" => Ok(TaskAction::Pause),
         "paused" | "blocked" => Ok(TaskAction::Resume),
-        "planned" | "queued" => Ok(TaskAction::Start),
+        "planned" | "queued" | "cancelled" => Ok(TaskAction::Start),
         "done" | "accepted" => Err("任务已结束，没有可暂停或继续的"),
         _ => Err("任务已结束，没有可暂停或继续的"),
     }
@@ -1402,7 +1403,7 @@ mod tests {
         assert_eq!(toggle_action("planned"), Ok(TaskAction::Start));
         assert_eq!(toggle_action("queued"), Ok(TaskAction::Start));
         assert!(toggle_action("accepted").is_err());
-        assert!(toggle_action("cancelled").is_err());
+        assert_eq!(toggle_action("cancelled"), Ok(TaskAction::Start));
         for (status, action, label) in [
             ("inflight", TaskAction::Pause, "暂停 ␣"),
             ("running", TaskAction::Pause, "暂停 ␣"),
@@ -1411,6 +1412,7 @@ mod tests {
             ("blocked", TaskAction::Resume, "继续 ␣"),
             ("planned", TaskAction::Start, "启动 ␣"),
             ("queued", TaskAction::Start, "启动 ␣"),
+            ("cancelled", TaskAction::Start, "重启 ␣"),
         ] {
             assert_eq!(actions(status), vec![(action, label)]);
         }

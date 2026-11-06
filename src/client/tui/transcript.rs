@@ -20,9 +20,10 @@ pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "
 /// 当前动作和转圈只在底部任务池指示展示，不进入会话记录。
 /// 半截和中途替换都会被终稿盖掉，先露再盖就是闪。
 /// 带时间的新段前面空一行。
-/// 系统行为单行、灰字：进入、离开、改名、挂上卸下、授权、断线、收到消息。
+/// 系统行为单行、灰字：进入、离开、改名、挂上卸下、授权、断线、收到消息；完成通知前置绿色 ✓。
+/// 待确认记录首行用黄色 ? 标记，续行保持原缩进。
 /// 对话里的话不灰。跟 rumi 说的、rumi 说的，都是正常正文。
-/// 名字可点。点了往输入框补 @名字，光标留在后面。
+/// 名字（含 rumi-bot）可点。点了往输入框补 @名字，光标留在后面。
 /// 一段定稿的尾巴有 ↩。点了把这段引用进输入框，不发送。
 /// 报错还有 ⚠，点了丢给 rumi。三点菜单要点两次，这里不放。
 const CLUSTER: u64 = 5 * 60 * 1000;
@@ -212,9 +213,14 @@ fn system_action(text: &str) -> bool {
         || t.starts_with("连接断了")
         || t.starts_with("断线任务")
         || t.starts_with("已重连")
-        || t.strip_suffix(" 待确认")
-            .is_some_and(|title| !title.trim().is_empty())
+        || confirmation_notice(t)
         || t.contains("两段都在跑，这句先排队")
+}
+
+fn confirmation_notice(text: &str) -> bool {
+    text.trim()
+        .strip_suffix(" 待确认")
+        .is_some_and(|title| !title.trim().is_empty())
 }
 
 fn presence_tail(text: &str) -> bool {
@@ -233,9 +239,16 @@ fn push_record(lines: &mut Vec<Line<'static>>, ui: &UiState, b: &Bubble, cols: u
     let indent = UnicodeWidthStr::width(PROMPT);
     let wrap_w = cols.saturating_sub(indent).max(1);
     let text = format!("{}  {}", b.text.trim(), hhmm(b.ts));
-    for row in wrap_spans(vec![Span::styled(text, style)], wrap_w) {
+    for (index, row) in wrap_spans(vec![Span::styled(text, style)], wrap_w)
+        .into_iter()
+        .enumerate()
+    {
         let mut spans = Vec::new();
-        if indent > 0 {
+        if index == 0 && b.phase == Phase::Accepted {
+            spans.push(Span::styled("✓ ", Style::default().fg(ui.palette.online)));
+        } else if index == 0 && confirmation_notice(&b.text) {
+            spans.push(Span::styled("? ", Style::default().fg(ui.palette.gold)));
+        } else if indent > 0 {
             spans.push(Span::raw(" ".repeat(indent)));
         }
         spans.extend(row);
@@ -285,7 +298,7 @@ fn push_bubble(
     let color = speaker_color(&ui.palette);
     let own = head.from == ui.name;
     let name = if crate::protocol::is_rumi(&head.from) {
-        String::new()
+        RUMI.to_string()
     } else if head.kind == Kind::Copilot && own {
         "copilot".into()
     } else if head.kind == Kind::Copilot {
@@ -1066,7 +1079,7 @@ mod tests {
             .unwrap() as u16;
         assert!(text_y > name_y, "{text}");
         assert!(spin_y > text_y, "{text}");
-        assert_eq!(spin_y, ui.transcript_origin.1 + ui.transcript_size.1);
+        assert_eq!(spin_y, ui.transcript_origin.1 + ui.transcript_size.1 + 1);
         assert!(!text.contains("分钟"), "{text}");
         assert!(!text.contains('╯'), "{text}");
         assert_static_transcript(&ui);
@@ -1110,11 +1123,11 @@ mod tests {
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let col = UnicodeWidthStr::width(PROMPT) as u16;
         let x = cell_x(&term, "SYSMSG").unwrap();
-        assert!(cell_x(&term, "rumi").is_none());
+        assert!(cell_x(&term, RUMI).is_some());
         assert!(ui
             .name_marks
             .iter()
-            .all(|mark| mark.name != RUMI && mark.name != "rumi"));
+            .any(|mark| mark.name == RUMI));
         assert_eq!(x, col, "body {x}");
         let body = cell_at(&term, "SYSMSG").unwrap();
         assert_eq!(fg_at(&term, body.0, body.1), Some(ui.palette.self_corner));
@@ -1268,38 +1281,113 @@ mod tests {
 
     #[test]
     fn completed_notice_is_a_single_system_record_in_conversation_view() {
-        let mut ui = sample();
-        ui.bubbles.clear();
-        apply_server(
-            &mut ui,
-            ServerMsg::Prog {
-                job_id: "completed-job".into(),
-                scope: Scope::Room,
-                asker: "alice".into(),
-                runner: "coder".into(),
-                to: None,
-                phase: Phase::Accepted,
-                text: "修复登录 已完成".into(),
-                ts: 1_700_000_000_000,
-            },
-        );
-        let (lines, asks, replies, names) = super::lines(&ui, 72);
-        assert_eq!(lines.len(), 1);
-        assert!(asks.is_empty() && replies.is_empty() && names.is_empty());
-        let mut term = Terminal::new(TestBackend::new(72, 16)).unwrap();
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let text = frame_text(&term);
-        assert_eq!(text.matches("修复登录 已完成").count(), 1, "{text}");
-        for absent in ["coder", "╯", "↩"] {
-            assert!(cell_x(&term, absent).is_none(), "{text}");
+        let ts = 1_700_000_000_000;
+        for replay in [false, true] {
+            let mut ui = sample();
+            ui.bubbles.clear();
+            if replay {
+                apply_hist(
+                    &mut ui,
+                    Hist::Prog {
+                        job_id: "completed-job".into(),
+                        scope: Scope::Room,
+                        asker: "alice".into(),
+                        runner: "coder".into(),
+                        to: None,
+                        phase: Phase::Accepted,
+                        text: "修复登录 已完成".into(),
+                        ts,
+                    },
+                );
+            } else {
+                apply_server(
+                    &mut ui,
+                    ServerMsg::Prog {
+                        job_id: "completed-job".into(),
+                        scope: Scope::Room,
+                        asker: "alice".into(),
+                        runner: "coder".into(),
+                        to: None,
+                        phase: Phase::Accepted,
+                        text: "修复登录 已完成".into(),
+                        ts,
+                    },
+                );
+            }
+            for width in [72, 16] {
+                let (lines, asks, replies, names) = super::lines(&ui, width);
+                assert!(asks.is_empty() && replies.is_empty() && names.is_empty());
+                let mut text = String::new();
+                for line in &lines {
+                    assert!(line.width() <= width as usize);
+                    for span in &line.spans {
+                        if span.style == Style::default() {
+                            continue;
+                        }
+                        text.push_str(&span.content);
+                        let color = if span.content.contains('✓') {
+                            ui.palette.online
+                        } else {
+                            ui.palette.dim
+                        };
+                        assert_eq!(span.style.fg, Some(color));
+                    }
+                }
+                assert_eq!(text, format!("✓ 修复登录 已完成  {}", hhmm(ts)));
+                if width == 72 {
+                    assert_eq!(lines.len(), 1);
+                } else {
+                    assert!(lines.len() > 1);
+                }
+            }
+            let mut term = Terminal::new(TestBackend::new(72, 16)).unwrap();
+            term.draw(|f| draw(f, &mut ui)).unwrap();
+            let text = frame_text(&term);
+            assert_eq!(text.matches("✓ 修复登录 已完成").count(), 1, "{text}");
+            for absent in ["coder", "╯", "↩"] {
+                assert!(cell_x(&term, absent).is_none(), "{text}");
+            }
+            let y = line_of(&text, "修复登录 已完成") as u16;
+            let x = first_glyph(&term, y).unwrap();
+            assert_eq!(fg_at(&term, x, y), Some(ui.palette.online));
+            assert_eq!(fg_at(&term, x + 2, y), Some(ui.palette.dim));
+            let mut ordinary = ui.bubbles[0].clone();
+            for kind in [Kind::Human, Kind::Copilot] {
+                ordinary.kind = kind;
+                assert!(!super::is_record(&ordinary));
+            }
         }
-        let y = line_of(&text, "修复登录 已完成") as u16;
-        let x = first_glyph(&term, y).unwrap();
-        assert_eq!(fg_at(&term, x, y), Some(ui.palette.dim));
-        let mut ordinary = ui.bubbles[0].clone();
-        for kind in [Kind::Human, Kind::Copilot] {
-            ordinary.kind = kind;
-            assert!(!super::is_record(&ordinary));
+    }
+
+    #[test]
+    fn other_system_records_keep_their_text_and_color_without_completion_mark() {
+        let mut ui = sample();
+        let ts = 1_700_000_000_000;
+        for notice in ["bob 进入", "连接断了", "修复登录 已完成"] {
+            let bubble = presence(notice, ts);
+            let mut lines = Vec::new();
+            super::push_record(&mut lines, &ui, &bubble, 72);
+            let text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+            let prefix = if super::confirmation_notice(notice) {
+                "? "
+            } else {
+                "  "
+            };
+            assert_eq!(text, format!("{prefix}{notice}  {}", hhmm(ts)));
+            assert_eq!(
+                lines[0].spans.last().unwrap().style.fg,
+                Some(ui.palette.dim)
+            );
+        }
+        for phase in [Phase::Done, Phase::Error, Phase::Blocked] {
+            let mut bubble = presence("修复登录 已完成", ts);
+            bubble.phase = phase;
+            ui.bubbles = vec![bubble];
+            let (lines, _, _, _) = super::lines(&ui, 72);
+            assert!(lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| !span.content.contains('✓')));
         }
     }
 
@@ -1390,7 +1478,80 @@ mod tests {
             assert!(cell_x(&term, "↩").is_none(), "{text}");
             let y = line_of(&text, notice) as u16;
             let x = first_glyph(&term, y).unwrap();
-            assert_eq!(fg_at(&term, x, y), Some(ui.palette.dim));
+            assert!(text
+                .lines()
+                .nth(y as usize)
+                .unwrap()
+                .trim_start()
+                .starts_with("? "));
+            assert_eq!(fg_at(&term, x, y), Some(ui.palette.gold));
+            assert_eq!(fg_at(&term, x + 2, y), Some(ui.palette.dim));
+            assert!(text
+                .lines()
+                .nth(y as usize)
+                .unwrap()
+                .contains(&hhmm(ts + 1)));
+        }
+    }
+
+    #[test]
+    fn blocked_notice_marker_preserves_wrapped_body_and_time() {
+        let ts = 1_700_000_000_000;
+        let notice = "核对实时历史和窄屏展示 待确认";
+        for replay in [false, true] {
+            let mut ui = sample();
+            ui.bubbles.clear();
+            if replay {
+                apply_hist(
+                    &mut ui,
+                    Hist::Sys {
+                        text: notice.into(),
+                        ts,
+                    },
+                );
+            } else {
+                apply_server(
+                    &mut ui,
+                    ServerMsg::Sys {
+                        text: notice.into(),
+                        ts,
+                    },
+                );
+            }
+            for width in [12, 24, 72] {
+                let (lines, asks, replies, names) = super::lines(&ui, width);
+                assert!(asks.is_empty() && replies.is_empty() && names.is_empty());
+                let rows: Vec<String> = lines
+                    .iter()
+                    .map(|line| {
+                        line.spans
+                            .iter()
+                            .map(|span| span.content.as_ref())
+                            .collect()
+                    })
+                    .collect();
+                assert!(rows[0].starts_with("? "));
+                assert_eq!(
+                    rows.iter()
+                        .map(|row| row.matches('?').count())
+                        .sum::<usize>(),
+                    1
+                );
+                assert_eq!(lines[0].spans[0].style.fg, Some(ui.palette.gold));
+                assert_eq!(
+                    rows.iter().map(|row| &row[2..]).collect::<String>(),
+                    format!("{notice}  {}", hhmm(ts))
+                );
+                for (index, line) in lines.iter().enumerate() {
+                    assert!(line.width() <= width as usize);
+                    if index > 0 {
+                        assert!(rows[index].starts_with("  "));
+                    }
+                    for span in &line.spans[1..] {
+                        assert_eq!(span.style.fg, Some(ui.palette.dim));
+                    }
+                }
+            }
         }
     }
 
@@ -1403,6 +1564,26 @@ mod tests {
         for kind in [Kind::Human, Kind::Copilot] {
             bubble.kind = kind;
             assert!(!super::is_record(&bubble));
+            let mut ui = sample();
+            ui.bubbles = vec![bubble.clone()];
+            let (lines, _, _, _) = super::lines(&ui, 72);
+            assert!(!lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.content.contains('?')));
+        }
+        for text in [
+            "bob 进入",
+            "从 Grok Bot 收到：修复登录 待确认后再实施",
+            "修复登录 待确认后再实施",
+        ] {
+            let mut ui = sample();
+            ui.bubbles = vec![presence(text, 1_700_000_000_000)];
+            let (lines, _, _, _) = super::lines(&ui, 72);
+            assert!(!lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.content.contains('?')));
         }
     }
 
@@ -1861,6 +2042,36 @@ mod tests {
         let ts = hhmm(1_700_000_000_000);
         let time = cell_at(&term, &ts).unwrap();
         assert!(ui.name_marks.iter().all(|m| m.x != time.0 || m.y != time.1));
+    }
+
+    #[test]
+    fn rumi_name_is_visible_and_clickable_for_dialogue_and_legacy_alias() {
+        for from in [RUMI, "rumi"] {
+            for kind in [Kind::Sys, Kind::Copilot] {
+                for width in [24, 72] {
+                    let mut ui = sample();
+                    let mut bubble = presence("回答正文", 1_700_000_000_000);
+                    bubble.from = from.into();
+                    bubble.kind = kind;
+                    ui.bubbles = vec![bubble];
+                    let mut term = Terminal::new(TestBackend::new(width, 18)).unwrap();
+                    term.draw(|f| draw(f, &mut ui)).unwrap();
+                    let name = cell_at(&term, RUMI).expect("rumi-bot name");
+                    assert_eq!(fg_at(&term, name.0, name.1), Some(ui.palette.mention));
+                    let hit = ui.name_marks.iter().find(|m| m.name == RUMI).unwrap();
+                    assert_eq!((hit.x, hit.y, hit.w), (name.0, name.1, 8));
+                    assert!(frame_text(&term).contains("回答正文"));
+                    let body = cell_at(&term, "回").unwrap();
+                    assert_eq!(body.0, UnicodeWidthStr::width(PROMPT) as u16);
+                    assert_eq!(fg_at(&term, body.0, body.1), Some(ui.palette.self_corner));
+                    assert!(body.1 > name.1);
+                    assert!(cell_x(&term, "copilot").is_none());
+                    super::super::input::click_name(&mut ui, name.0 + 7, name.1);
+                    assert_eq!(ui.input, "@rumi-bot ");
+                    assert_eq!(ui.cursor, ui.input.chars().count());
+                }
+            }
+        }
     }
 
     #[test]

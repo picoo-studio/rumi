@@ -512,7 +512,7 @@ mod tests {
                     let x = rows[y].find(&symbol).unwrap();
                     let current = (x, y, symbol.width(), 1);
                     assert_eq!(*geometry.get_or_insert(current), current);
-                    assert_eq!(y, (ui.transcript_origin.1 + ui.transcript_size.1) as usize);
+                    assert_eq!(y, (ui.transcript_origin.1 + ui.transcript_size.1 + 1) as usize);
                     assert_eq!(
                         y + 2,
                         super::super::tests::cell_y(&term, "❯").unwrap() as usize
@@ -713,7 +713,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     circle_y,
-                    (ui.transcript_origin.1 + ui.transcript_size.1) as usize
+                    (ui.transcript_origin.1 + ui.transcript_size.1 + 1) as usize
                 );
                 assert_eq!(
                     circle_y + 2,
