@@ -291,7 +291,7 @@ mod tests {
             .count()
     }
 
-    fn record_verification(data: &Path, job: &str, runner: &str) {
+    fn record_verification(data: &Path, job: &str, runner: &str) -> String {
         let id = crate::jobs::task::owner(data, job).unwrap();
         let mut record = crate::jobs::task::load(data, &id).unwrap();
         record.acceptance.push("边界检查通过".into());
@@ -299,6 +299,111 @@ mod tests {
         crate::jobs::task::save(data, &record).unwrap();
         crate::jobs::task::record_tool_event(data, job, "检查/测试", "边界检查", "过", runner)
             .unwrap();
+        let results: Vec<_> = record
+            .acceptance
+            .iter()
+            .map(|text| serde_json::json!({"text": text, "result": "pass", "evidence": "边界检查回归"}))
+            .collect();
+        format!(
+            "真实执行成功\nRUMI_LOOP {}",
+            serde_json::json!({
+                "decision": "done", "acceptance_result": results,
+            })
+        )
+    }
+
+    #[tokio::test]
+    async fn completion_gate_uses_current_item_results_not_execution_steps() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let pass = serde_json::json!([
+                {"text":"正向通过","result":"pass","evidence":"positive regression"},
+                {"text":"反向拒绝","result":"pass","evidence":"negative regression"}
+            ]);
+            for case in 0..10 {
+                let id = submit(&mut inner, "worker-fiction", 0, &[]);
+                let mut record = crate::jobs::task::load(&data, &id).unwrap();
+                record.acceptance = vec!["正向通过".into(), "反向拒绝".into()];
+                let complete = case < 2;
+                record.steps = vec![crate::protocol::TaskStep {
+                    status: if complete {
+                        crate::protocol::StepStatus::Pending
+                    } else {
+                        crate::protocol::StepStatus::Done
+                    },
+                    ..Default::default()
+                }];
+                record.checkpoint.pending = vec!["旧步骤尚未执行".into()];
+                if case != 0 {
+                    crate::jobs::task::record_tool_event(
+                        &data,
+                        &id,
+                        "检查/测试",
+                        "可替代的尝试",
+                        if complete { "失败" } else { "过" },
+                        "worker-fiction",
+                    )
+                    .unwrap();
+                }
+                record.acceptance_result = serde_json::from_value(pass.clone()).unwrap();
+                crate::jobs::task::save(&data, &record).unwrap();
+                let mut results = pass.clone();
+                match case {
+                    2 => {
+                        results.as_array_mut().unwrap().pop();
+                    }
+                    3 => results[1]["result"] = "fail".into(),
+                    4 => results[1]["result"] = "unverified".into(),
+                    5 => results[1]["evidence"] = " ".into(),
+                    6 => results[1] = results[0].clone(),
+                    7 => results = serde_json::json!({"not":"an array"}),
+                    8 => results[1]["text"] = "替换的标准".into(),
+                    _ => {}
+                }
+                let mut receipt = serde_json::json!({
+                    "decision":"done",
+                    "kind":"task",
+                    "acceptance_result":results,
+                    "checkpoint":{"pending":["旧步骤尚未执行"]}
+                });
+                if case == 9 {
+                    receipt.as_object_mut().unwrap().remove("acceptance_result");
+                    receipt.as_object_mut().unwrap().remove("checkpoint");
+                }
+                inner.finish_inflight(
+                    "worker-fiction",
+                    &id,
+                    Phase::Done,
+                    format!("本次验收回报。\nRUMI_LOOP {receipt}"),
+                );
+                let after = crate::jobs::task::load(&data, &id).unwrap();
+                assert_eq!(
+                    after.status,
+                    if complete {
+                        crate::jobs::task::TaskStatus::Done
+                    } else {
+                        crate::jobs::task::TaskStatus::Blocked
+                    },
+                    "case {case}: {}",
+                    after.result
+                );
+                if complete {
+                    assert_eq!(after.acceptance_result.len(), 2);
+                    assert_eq!(after.steps[0].status, crate::protocol::StepStatus::Pending);
+                    if case == 1 {
+                        assert_eq!(
+                            after.events.last().unwrap().status,
+                            crate::protocol::StepStatus::Failed
+                        );
+                    }
+                }
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
@@ -874,13 +979,8 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
                 submission_id: next.submission_id.clone(),
                 ..Default::default()
             };
-            record_verification(&data, &next.id, "worker-fiction");
-            inner.finish_inflight(
-                "worker-fiction",
-                &next.id,
-                Phase::Done,
-                r#"RUMI_LOOP {"decision":"done"}"#.into(),
-            );
+            let verified = record_verification(&data, &next.id, "worker-fiction");
+            inner.finish_inflight("worker-fiction", &next.id, Phase::Done, verified);
             assert!(!inner.jobs.contains_key(&next.id));
             let mut record = crate::jobs::task::load(&data, &root).unwrap();
             record.pending.push(pending);
@@ -1014,8 +1114,8 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             submit(&mut inner, "waiting-fiction", 10, &[]);
             inner.jobs.get_mut(&id).unwrap().task = true;
             let source = inner.jobs[&id].clone();
-            record_verification(&data, &id, "worker-fiction");
-            inner.finish_inflight("worker-fiction", &id, Phase::Done, "真实执行成功".into());
+            let verified = record_verification(&data, &id, "worker-fiction");
+            inner.finish_inflight("worker-fiction", &id, Phase::Done, verified);
             let review = inner
                 .jobs
                 .values()
@@ -1087,8 +1187,8 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
                     .count(),
                 1
             );
-            record_verification(&data, &id, "worker-fiction");
-            inner.finish_inflight("worker-fiction", &id, Phase::Done, "真实执行成功".into());
+            let verified = record_verification(&data, &id, "worker-fiction");
+            inner.finish_inflight("worker-fiction", &id, Phase::Done, verified);
             let after = crate::jobs::task::load(&data, &id).unwrap();
             assert_eq!(after.status, crate::jobs::task::TaskStatus::Done);
             assert_eq!(after.result, "真实执行成功");

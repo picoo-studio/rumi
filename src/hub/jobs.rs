@@ -1828,19 +1828,35 @@ impl Inner {
             )
             && merged_into.is_none()
         {
-            let rec = crate::jobs::task::owner(&self.data, &job.id)
+            let mut rec = crate::jobs::task::owner(&self.data, &job.id)
                 .and_then(|id| crate::jobs::task::load(&self.data, &id));
-            let error = rec
-                .as_ref()
-                .and_then(crate::jobs::task::completion_error)
-                .or_else(|| {
-                    rec.is_none()
-                        .then_some("任务尚无步骤与验收记录，不能标记完成")
-                });
+            let error = match rec.as_mut() {
+                Some(rec) => {
+                    let parse_error = match crate::agent::job_loop::acceptance_result(&full) {
+                        Ok(results) => {
+                            rec.acceptance_result = results;
+                            None
+                        }
+                        Err(error) => {
+                            rec.acceptance_result.clear();
+                            Some(error)
+                        }
+                    };
+                    match crate::jobs::task::save(&self.data, rec) {
+                        Ok(()) => parse_error.or_else(|| {
+                            crate::jobs::task::completion_error(rec).map(str::to_string)
+                        }),
+                        Err(error) => {
+                            let message = format!("逐条验收结果保存失败：{error}");
+                            crate::log_err(&self.data, &message);
+                            Some(message)
+                        }
+                    }
+                }
+                None => Some("任务尚无验收记录，不能标记完成".into()),
+            };
             if let Some(reason) = error {
-                verdict = crate::agent::job_loop::Verdict::Blocked {
-                    reason: reason.into(),
-                };
+                verdict = crate::agent::job_loop::Verdict::Blocked { reason };
             }
         }
         if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })

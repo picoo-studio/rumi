@@ -230,6 +230,14 @@ pub struct PendingContinuation {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct AcceptanceResult {
+    pub text: String,
+    pub result: String,
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TaskRecord {
     pub id: String,
     pub title: String,
@@ -254,6 +262,7 @@ pub struct TaskRecord {
     pub scope_note: String,
     pub no_go: Vec<String>,
     pub acceptance: Vec<String>,
+    pub acceptance_result: Vec<AcceptanceResult>,
     pub refs: Vec<String>,
     pub steps: Vec<TaskStep>,
     #[serde(default)]
@@ -487,30 +496,37 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
             .confirmation
             .as_ref()
             .is_some_and(|c| c.answer.is_none())
-        || !rec.checkpoint.pending.is_empty()
     {
         return Some("任务仍有待执行内容或待决问题，不能标记完成");
     }
     if rec.acceptance.iter().all(|item| item.trim().is_empty()) {
         return Some("任务尚无可检查的验收项，不能标记完成");
     }
-    if rec.events.is_empty() {
-        return Some("任务尚无实际步骤记录，不能标记完成");
-    }
-    if rec
-        .events
+    for check in rec
+        .acceptance
         .iter()
-        .any(|step| step.job_id.is_empty() || step.started_ms == 0)
-        || rec
-            .events
-            .last()
-            .map_or(true, |step| step.status != StepStatus::Done)
-        || rec
-            .events
-            .iter()
-            .any(|step| matches!(step.status, StepStatus::Pending | StepStatus::Running))
+        .filter(|check| !check.trim().is_empty())
     {
-        return Some("步骤尚未执行或验收，不能标记完成");
+        let mut results = rec
+            .acceptance_result
+            .iter()
+            .filter(|result| result.text.trim() == check.trim());
+        let Some(result) = results.next() else {
+            return Some("验收依据未逐条回报，不能标记完成");
+        };
+        if results.next().is_some() {
+            return Some("验收依据重复回报，不能标记完成");
+        }
+        if result.result != "pass" || result.evidence.trim().is_empty() {
+            return Some("验收依据未通过或缺少证据，不能标记完成");
+        }
+    }
+    if rec.acceptance_result.iter().any(|result| {
+        !rec.acceptance
+            .iter()
+            .any(|check| !check.trim().is_empty() && check.trim() == result.text.trim())
+    }) {
+        return Some("验收回报包含未约定依据，不能标记完成");
     }
     None
 }
@@ -814,6 +830,12 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     // 确认属于执行任务；回传评审不能覆盖它的等待或已收取状态。
     let confirmation_review = (ev.review || ev.kind == "review") && rec.confirmation.is_some();
+    if !ev.review
+        && ev.kind != "review"
+        && matches!(ev.phase, "queued" | "inflight" | "continue" | "handoff")
+    {
+        rec.acceptance_result.clear();
+    }
     let pause_receipt = rec.status == TaskStatus::Paused
         && (rec.pause_req || (ev.phase == "error" && ev.result == crate::protocol::STOPPED));
     if let Some(status) =
@@ -1520,12 +1542,109 @@ mod tests {
 
         let mut record = record;
         record.acceptance.push("测试命令通过".into());
+        record.acceptance_result.push(AcceptanceResult {
+            text: "测试命令通过".into(),
+            result: "pass".into(),
+            evidence: "cargo test: 通过".into(),
+        });
         save(&data, &record).unwrap();
         event.phase = "done";
         event.result = "完成";
         let record = on_job(&data, &event).unwrap();
         assert_eq!(record.status, TaskStatus::Done);
         assert_eq!(record.events.len(), 3);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn completion_depends_on_each_acceptance_not_steps_or_tool_events() {
+        let mut rec = TaskRecord {
+            acceptance: vec!["正向通过".into(), "反向拒绝".into()],
+            acceptance_result: ["正向通过", "反向拒绝"]
+                .into_iter()
+                .map(|text| AcceptanceResult {
+                    text: text.into(),
+                    result: "pass".into(),
+                    evidence: "targeted regression".into(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(completion_error(&rec), None, "没有步骤或工具事件也可验收");
+        rec.checkpoint.pending.push("旧检查点步骤".into());
+        for status in [
+            StepStatus::Pending,
+            StepStatus::Running,
+            StepStatus::Failed,
+            StepStatus::Skipped,
+            StepStatus::Done,
+        ] {
+            rec.steps = vec![TaskStep {
+                status,
+                ..Default::default()
+            }];
+            rec.events = rec.steps.clone();
+            assert_eq!(completion_error(&rec), None, "{status:?}");
+        }
+        let pass = rec.acceptance_result.clone();
+        for result in ["fail", "unverified", "", "unknown"] {
+            rec.acceptance_result[1].result = result.into();
+            assert!(completion_error(&rec).is_some(), "{result}");
+        }
+        rec.acceptance_result = pass.clone();
+        rec.acceptance_result[1].evidence = " ".into();
+        assert!(completion_error(&rec).is_some());
+        rec.acceptance_result = pass.clone();
+        rec.acceptance_result.pop();
+        assert!(completion_error(&rec).is_some(), "缺项不可完成");
+        rec.acceptance_result = pass.clone();
+        rec.acceptance_result.push(pass[0].clone());
+        assert!(completion_error(&rec).is_some(), "重复不可完成");
+        rec.acceptance_result = pass.clone();
+        rec.acceptance_result[1].text = "另一个标准".into();
+        assert!(completion_error(&rec).is_some(), "不得替换标准");
+        rec.acceptance_result = pass;
+        rec.acceptance_result.push(AcceptanceResult {
+            text: "未知标准".into(),
+            result: "pass".into(),
+            evidence: "check".into(),
+        });
+        assert!(completion_error(&rec).is_some());
+        rec.acceptance_result.pop();
+        rec.pending.push(PendingContinuation::default());
+        assert!(completion_error(&rec).is_some(), "新要求不能被吞掉");
+        rec.pending.clear();
+        rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            step: 0,
+            question: crate::protocol::TaskQuestion::default(),
+            answer: None,
+        });
+        assert!(completion_error(&rec).is_some(), "待决问题仍须处理");
+        rec.confirmation = None;
+        rec.acceptance.clear();
+        assert!(completion_error(&rec).is_some(), "无约定验收不可完成");
+    }
+
+    #[test]
+    fn acceptance_results_roundtrip_and_legacy_records_require_verification() {
+        let mut rec: TaskRecord = serde_json::from_str(r#"{"acceptance":["check"]}"#).unwrap();
+        assert!(rec.acceptance_result.is_empty());
+        assert!(completion_error(&rec).is_some());
+        rec.acceptance_result.push(AcceptanceResult {
+            text: "check".into(),
+            result: "pass".into(),
+            evidence: "file:42".into(),
+        });
+        let restored: TaskRecord =
+            serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+        assert_eq!(restored, rec);
+        assert_eq!(completion_error(&restored), None);
+        let data = tmp("acceptance-results");
+        rec.id = "root".into();
+        save(&data, &rec).unwrap();
+        let resumed = on_job(&data, &ev("root", "", "inflight", "task")).unwrap();
+        assert!(resumed.acceptance_result.is_empty(), "新执行必须重新核验");
+        assert!(completion_error(&resumed).is_some());
         std::fs::remove_dir_all(data).unwrap();
     }
 
