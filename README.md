@@ -404,6 +404,8 @@ explicitly request `/reload`, `/restart`, or `/update`.
 
 `rumi send` does not join the room. It posts one system line and starts a job on an online agent. The default source is `Grok Bot` (`--from`); that label is not a peer. The room shows `从 Grok Bot 收到：…` (long text is truncated; the job keeps the full task). The dispatcher never appears in presence and never writes enter/leave.
 
+For room and private Assign dispatches, `rumi-bot` (including `rumi` / `copilot` aliases) receives edit permission only when `--from` is in the hub's existing local editors list. Other sources and non-rumi runners keep edit disabled; the notification label is unchanged.
+
 By default the dispatch stays in a closed loop (`--no-loop` turns it off). Rounds track progress without a hard cap; `--loop-max` is deprecated and returns a migration error asking you to remove it. Legacy wire and stored budget fields remain readable but no longer limit execution. After each Copilot turn the hub reads a `RUMI_LOOP` decision and either continues the same chain, hands the task to another mounted agent, accepts it, or stops with a blocker. Manual stop, timeouts, and switching paths after repeated failures remain in place. `rumi send` waits for accept, handoff, or blocked instead of the first `done`.
 
 ### Several named agents

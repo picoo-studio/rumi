@@ -879,6 +879,8 @@ impl Inner {
             self.send_person(&peer, &msg);
             let mut flags = AskFlags::task(Some(session.to_string()));
             flags.loop_on = loop_on.unwrap_or(false);
+            flags.rumi = crate::protocol::is_rumi(&peer);
+            flags.edit = flags.rumi && self.editors.contains(&from);
             self.assign(&peer, Scope::Dm, &from, Some(peer.clone()), text, flags);
             return session.to_string();
         }
@@ -892,6 +894,8 @@ impl Inner {
         self.note(&dispatch_notice(&from, &text));
         let mut flags = AskFlags::task(Some(session.to_string()));
         flags.loop_on = loop_on.unwrap_or(false);
+        flags.rumi = crate::protocol::is_rumi(&runner);
+        flags.edit = flags.rumi && self.editors.contains(&from);
         self.assign(&runner, Scope::Room, &from, None, text, flags);
         session.to_string()
     }
