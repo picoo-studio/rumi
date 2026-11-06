@@ -85,6 +85,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             pool,
         } => {
             ui.task_pool = pool;
+            super::activity::sync_submission(ui);
             ui.tasks.sync(records);
             super::progress::sync(ui);
             term_links::sync(ui);
@@ -187,7 +188,11 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ts,
         } => {
             if from == ui.name {
-                ui.pending_send = None;
+                super::activity::acknowledged(ui, &id, scope, &text);
+                super::activity::sync_submission(ui);
+                if ui.pending_send.as_deref() == Some(text.as_str()) {
+                    ui.pending_send = None;
+                }
             }
             if ui.bubbles.iter().any(|bubble| {
                 bubble.kind == Kind::Human && bubble.job_id.as_deref() == Some(id.as_str())
@@ -221,6 +226,9 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             text,
             ts,
         } => {
+            if asker == ui.name {
+                super::activity::settle_submission(ui, &job_id, phase);
+            }
             let peer = match scope {
                 Scope::Room => None,
                 Scope::Dm => Some(if ui.name == runner {

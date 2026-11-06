@@ -124,6 +124,7 @@ pub(super) fn submit_images(
             View::Dm(peer) => (Some(peer.clone()), None),
         },
     };
+    let room = to.is_none();
     let msg = ClientMsg::Ask {
         text: text.clone(),
         to,
@@ -141,6 +142,7 @@ pub(super) fn submit_images(
     }
     history.push(text.clone());
     *hist_pos = None;
+    super::activity::sending(ui, &text, room);
     ui.pending_send = Some(text);
     ui.input.clear();
     ui.images.clear();
@@ -1197,7 +1199,15 @@ mod boundary_tests {
         let mut ui = sample();
         ui.toast = "已丢给 rumi".into();
         let line = super::status::hint(&ui, 48);
-        assert_eq!(line.spans[0].style.fg, Some(ui.palette.dim));
+        assert_eq!(
+            line.spans
+                .iter()
+                .find(|span| span.content.contains("已丢给 rumi"))
+                .unwrap()
+                .style
+                .fg,
+            Some(ui.palette.dim)
+        );
         assert_ne!(ui.palette.dim, ui.palette.gold);
         assert!(line
             .spans
@@ -1215,7 +1225,8 @@ mod boundary_tests {
         ui.view = View::Dm("bob".into());
         let dm = hint_text(&ui);
         assert!(dm.contains("私信 · bob"), "{dm}");
-        assert!(dm.contains("命令"), "{dm}");
+        assert!(dm.contains("g 待决") && dm.contains("p 进展"), "{dm}");
+        assert!(super::status::hint(&ui, 80).to_string().contains("/ 命令"));
         assert!(!dm.contains("已丢给"), "{dm}");
 
         ui.view = View::Room;

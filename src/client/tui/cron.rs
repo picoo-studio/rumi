@@ -79,6 +79,7 @@ pub(super) fn bookings(items: &[CronItem], now: i64) -> Vec<Task> {
         .map(|c| Task {
             id: format!("{BOOKING_PREFIX}{}", c.id),
             job_id: format!("{BOOKING_PREFIX}{}", c.id),
+            jobs: Vec::new(),
             scope: Scope::Room,
             peer: None,
             from: String::new(),
@@ -711,6 +712,7 @@ mod tests {
                 scope: Scope::Room,
                 runner: "worker".into(),
                 job_id: String::new(),
+                jobs: Vec::new(),
                 peer: None,
                 from: String::new(),
                 result: String::new(),

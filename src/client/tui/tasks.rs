@@ -917,38 +917,58 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         step_rows.last().copied().into_iter().collect();
     let mut in_steps = false;
     let mut current_step_last = false;
+    let mut inline_progress = None;
     for (index, line) in detail.iter().enumerate() {
         use super::task_view::Detail;
+        if inline_progress == Some(index) {
+            continue;
+        }
         if matches!(line, Detail::Head(_))
             && matches!(detail.get(index + 1), Some(Detail::Title(_)))
         {
             continue;
         }
-        if let Detail::Addition {
-            source, text, last, ..
-        } = line
-        {
-            let indent = if width > 2 { 2 } else { 0 };
-            let mut rows = vec![(source.as_str(), ui.palette.dim)];
-            rows.extend(text.lines().map(|text| (text, ui.palette.mist)));
-            let mut row = 0;
-            for (text, color) in rows {
-                for content in paint::wrap_spans(
-                    vec![Span::styled(text.to_string(), Style::default().fg(color))],
-                    width - indent,
-                ) {
-                    let mut spans = super::transcript::peer_lead(
-                        indent,
-                        if indent > 0 {
-                            super::transcript::link_glyph(true, *last, row)
-                        } else {
-                            None
-                        },
-                        ui.palette.dim,
-                    );
+        if let Detail::Addition { source, text, .. } = line {
+            let prefix = format!("<< {source} ");
+            let prefix_width = unicode_width::UnicodeWidthStr::width(prefix.as_str());
+            let indent = if prefix_width < width {
+                prefix_width
+            } else {
+                0
+            };
+            for (row, text) in text
+                .lines()
+                .chain(text.is_empty().then_some(""))
+                .enumerate()
+            {
+                let mut content = Vec::new();
+                if indent == 0 && row == 0 {
+                    content.push(Span::styled(
+                        prefix.clone(),
+                        Style::default().fg(ui.palette.dim),
+                    ));
+                }
+                content.push(Span::styled(
+                    text.to_string(),
+                    Style::default().fg(ui.palette.mist),
+                ));
+                for (wrapped_row, content) in paint::wrap_spans(content, width - indent)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut spans = Vec::new();
+                    if indent > 0 {
+                        spans.push(Span::styled(
+                            if row == 0 && wrapped_row == 0 {
+                                prefix.clone()
+                            } else {
+                                " ".repeat(indent)
+                            },
+                            Style::default().fg(ui.palette.dim),
+                        ));
+                    }
                     spans.extend(content);
                     lines.push(Line::from(spans));
-                    row += 1;
                 }
             }
             continue;
@@ -1055,6 +1075,20 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             _ => {}
         }
         let mut text = text.to_string();
+        let mut inline_status = None;
+        if matches!(line, Detail::Step(StepStatus::Running, _)) {
+            if let Some((offset, Detail::Progress(progress))) = detail[index + 1..]
+                .iter()
+                .enumerate()
+                .take_while(|(_, row)| !matches!(row, Detail::Step(..) | Detail::Head(_)))
+                .find(|(_, row)| matches!(row, Detail::Progress(_)))
+            {
+                text.push_str(" · ");
+                text.push_str(progress.trim());
+                inline_status = Some(progress.trim());
+                inline_progress = Some(index + 1 + offset);
+            }
+        }
         if in_steps {
             match line {
                 Detail::Step(..) => {
@@ -1065,6 +1099,10 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     if text.starts_with("  ") =>
                 {
                     let lead = if current_step_last { "  " } else { "│ " };
+                    text = format!("{lead}{text}");
+                }
+                Detail::Choice(..) | Detail::AnswerInput | Detail::AnswerSubmit => {
+                    let lead = if current_step_last { "    " } else { "│   " };
                     text = format!("{lead}{text}");
                 }
                 _ => {}
@@ -1081,6 +1119,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             {
                 4
             }
+            Detail::Choice(..) | Detail::AnswerInput | Detail::AnswerSubmit if in_steps => 4,
             _ => 0,
         };
         let indent = indent.min(width.saturating_sub(1));
@@ -1104,6 +1143,21 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 .chain((text.is_empty() && matches!(line, Detail::Title(_))).then_some(""))
                 .enumerate()
                 .flat_map(|(row, t)| {
+                    let styled = |text: &str| {
+                        if let Some((body, progress)) = inline_status.and_then(|progress| {
+                            text.strip_suffix(progress).map(|body| (body, progress))
+                        }) {
+                            vec![
+                                Span::styled(body.to_string(), style),
+                                Span::styled(
+                                    progress.to_string(),
+                                    Style::default().fg(ui.palette.accent),
+                                ),
+                            ]
+                        } else {
+                            vec![Span::styled(text.to_string(), style)]
+                        }
+                    };
                     let mut spans = Vec::new();
                     if row == 0 && matches!(line, Detail::Title(_)) {
                         if let Some(Detail::Head(header)) =
@@ -1118,7 +1172,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                         }
                     }
                     if indent == 0 {
-                        spans.push(Span::styled(t.to_string(), style));
+                        spans.extend(styled(t));
                         return paint::wrap_spans(spans, width);
                     }
                     let (prefix, body) = if row == 0 {
@@ -1145,7 +1199,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                             0
                         }))
                     );
-                    paint::wrap_spans(vec![Span::styled(body.to_string(), style)], width - indent)
+                    paint::wrap_spans(styled(body), width - indent)
                         .into_iter()
                         .enumerate()
                         .map(|(wrapped_row, content)| {
@@ -1462,7 +1516,13 @@ fn submit_answer_inner(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, 
     }
     let answer = draft.submission.as_ref().unwrap().clone();
     match net {
-        Some(net) if net.try_send(ClientMsg::TaskAnswer { answer: answer.clone() }).is_ok() => {
+        Some(net)
+            if net
+                .try_send(ClientMsg::TaskAnswer {
+                    answer: answer.clone(),
+                })
+                .is_ok() =>
+        {
             draft.sent_ms = Some(crate::protocol::now_ms());
             draft.error.clear();
             ui.tasks.last_answer = Some(answer);
@@ -1512,7 +1572,11 @@ pub(super) fn withdraw_key(
         })
         .unwrap_or_else(|| format!("{}·{}", answer.task_id, answer.question_id));
     match net {
-        Some(net) if net.try_send(ClientMsg::TaskAnswerWithdraw { answer }).is_ok() => {
+        Some(net)
+            if net
+                .try_send(ClientMsg::TaskAnswerWithdraw { answer })
+                .is_ok() =>
+        {
             ui.tasks.withdrawing = true;
             ui.toast = format!("回复对象：{target} · 正在撤回；已执行时将拒绝");
         }
@@ -2685,6 +2749,7 @@ mod tests {
         Task {
             id: id.into(),
             job_id: id.into(),
+            jobs: Vec::new(),
             scope: Scope::Room,
             peer: None,
             from: "alice".into(),
@@ -2848,6 +2913,131 @@ mod tests {
             answer: None,
         });
         task
+    }
+
+    #[test]
+    fn confirmation_controls_align_with_question_and_wrap_inside_origin_step() {
+        for step in [0, 1, 2] {
+            for width in [72, 140] {
+                let mut ui = super::super::tests::sample();
+                let mut record = confirmation_task("a", "qa");
+                if step > 0 {
+                    record.steps = (1..=2)
+                        .map(|n| crate::protocol::TaskStep {
+                            n,
+                            title: format!("step-{n}"),
+                            ..Default::default()
+                        })
+                        .collect();
+                }
+                let confirmation = record.confirmation.as_mut().unwrap();
+                confirmation.step = step;
+                confirmation.question.prompt = "裁决问题".into();
+                confirmation.question.options[0].label =
+                    format!("{}\n{}", "乙".repeat(35), "C".repeat(60));
+                ui.tasks.sync(vec![record]);
+                open_task(&mut ui, "a");
+                focus_answer(&mut ui, 2);
+                answer_paste(&mut ui, &format!("{}\n{}", "甲".repeat(45), "B".repeat(95)));
+                let mut terminal = Terminal::new(TestBackend::new(width, 120)).unwrap();
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let shown = text(&terminal);
+                let area = ui.tasks.detail;
+                let buffer = terminal.backend().buffer();
+                let question_y = (area.y..area.bottom())
+                    .find(|y| buffer[(area.x + 4, *y)].symbol() == "裁")
+                    .unwrap();
+                let prefix: Vec<_> = (area.x..area.x + 4)
+                    .map(|x| buffer[(x, question_y)].symbol())
+                    .collect();
+                let mut controls = 0;
+                for (hit, action) in &ui.tasks.hits {
+                    if !matches!(
+                        action,
+                        Action::AnswerChoice(_) | Action::AnswerInput | Action::AnswerSubmit
+                    ) {
+                        continue;
+                    }
+                    controls += 1;
+                    if matches!(action, Action::AnswerChoice(0) | Action::AnswerInput) {
+                        assert!(hit.height > 1, "{shown}");
+                    }
+                    for y in hit.y..hit.bottom() {
+                        let actual: Vec<_> = (area.x..area.x + 4)
+                            .map(|x| buffer[(x, y)].symbol())
+                            .collect();
+                        assert_eq!(actual, prefix, "step={step}, width={width}\n{shown}");
+                        if !matches!(action, Action::AnswerSubmit) {
+                            assert_ne!(buffer[(area.x + 4, y)].symbol(), " ", "{shown}");
+                        }
+                    }
+                }
+                assert_eq!(controls, 4, "{shown}");
+                assert!(!ui.want_restart && !ui.want_reload);
+            }
+        }
+    }
+
+    #[test]
+    fn confirmation_indented_wrap_clicks_after_scroll_and_keyboard_submit_stay_bound() {
+        let mut ui = super::super::tests::sample();
+        let mut record = confirmation_task("a", "qa");
+        record.from = ui.name.clone();
+        record.goal = "正文\n".repeat(50);
+        record.steps = vec![crate::protocol::TaskStep {
+            n: 1,
+            title: "所属步骤".into(),
+            ..Default::default()
+        }];
+        record.confirmation.as_mut().unwrap().step = 1;
+        record.confirmation.as_mut().unwrap().question.options[0].label = "长选项".repeat(10);
+        ui.tasks.sync(vec![record]);
+        open_task(&mut ui, "a");
+        ui.tasks.expanded_goal = Some("a".into());
+        focus_answer(&mut ui, 0);
+        let mut terminal = Terminal::new(TestBackend::new(80, 28)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        ui.tasks.detail_scroll += 1;
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(ui.tasks.detail_scroll > 0);
+        let hit = ui
+            .tasks
+            .hits
+            .iter()
+            .find_map(|(area, action)| matches!(action, Action::AnswerChoice(0)).then_some(*area))
+            .unwrap();
+        assert!(click(&mut ui, None, hit.x + 4, hit.bottom() - 1));
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        answer_key_event(&mut ui, key(KeyCode::Down), None);
+        answer_key_event(&mut ui, key(KeyCode::Down), None);
+        answer_paste(&mut ui, "补充\nnext");
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let hit = ui
+            .tasks
+            .hits
+            .iter()
+            .find_map(|(area, action)| matches!(action, Action::AnswerInput).then_some(*area))
+            .unwrap();
+        assert!(click(&mut ui, None, hit.x + 4, hit.bottom() - 1));
+        answer_key_event(&mut ui, key(KeyCode::Char('!')), None);
+        let (tx, mut rx) = mpsc::channel(4);
+        answer_key_event(&mut ui, key(KeyCode::Enter), Some(&tx));
+        let ClientMsg::TaskAnswer { answer } = rx.try_recv().unwrap() else {
+            panic!("wrong message")
+        };
+        assert_eq!(answer.task_id, "a");
+        assert_eq!(answer.question_id, "qa");
+        assert_eq!(answer.choice.as_deref(), Some("1"));
+        assert_eq!(answer.text, "补充\nnext!");
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -3285,7 +3475,7 @@ mod tests {
             .iter()
             .any(|line| line.to_string().contains("goal-first")));
         assert!(
-            text(&terminal).contains("g 待决 0｜p 进展"),
+            text(&terminal).contains("g 待决 0 · p 进展"),
             "current page needs compact bottom entries, not task details"
         );
         assert!(!text(&terminal).contains("␣ 暂停/继续"));
@@ -3368,7 +3558,7 @@ mod tests {
             text(&terminal)
         );
         assert!(
-            text(&terminal).contains("g 待决 0｜p 进展"),
+            text(&terminal).contains("g 待决 0 · p 进展"),
             "bottom entries remain visible after returning"
         );
         assert!(!super::super::transcript::lines(&ui, 120)
@@ -4487,7 +4677,7 @@ mod tests {
                 .iter()
                 .find_map(|(area, action)| matches!(action, Action::AnswerInput).then_some(*area))
                 .unwrap();
-            assert!(ui.selectable_lines[(hit.y - y) as usize].starts_with("输入："));
+            assert!(ui.selectable_lines[(hit.y - y) as usize].starts_with("│   输入："));
         }
     }
 
@@ -4744,7 +4934,7 @@ mod tests {
     }
 
     #[test]
-    fn additions_connect_and_wrap_after_updates_and_reconnect_in_all_color_levels() {
+    fn additions_precede_checks_and_wrap_after_updates_and_reconnect_in_all_color_levels() {
         use crate::client::theme::{ColorLevel, Palette, ThemeKind};
 
         for theme in [ThemeKind::Color, ThemeKind::Gray] {
@@ -4771,6 +4961,15 @@ mod tests {
                             "main-goal\noriginal-body\n\n新增要求（来源 job-a 第 1 轮）：\nmain-goal\noriginal-body\n{}\n\n{}\n\n新增要求（来源 job-b 第 2 轮）：\nmain-goal\noriginal-body\n{}",
                             "甲".repeat(90), "丙".repeat(35), "乙".repeat(95),
                         );
+                        record.acceptance = vec!["check-after-additions".into()];
+                        if round == 1 {
+                            record.steps = vec![crate::protocol::TaskStep {
+                                n: 1,
+                                job_id: "job-a".into(),
+                                title: "matching-step".into(),
+                                ..Default::default()
+                            }];
+                        }
                         let goal = record.goal.clone();
                         let snapshot = serde_json::to_string(&ServerMsg::Tasks {
                             tasks: vec![record],
@@ -4790,6 +4989,16 @@ mod tests {
                         assert_eq!(rendered.matches(title).count(), 2, "{rendered}");
                         assert_eq!(rendered.matches("main-goal").count(), 1, "{rendered}");
                         assert_eq!(rendered.matches("original-body").count(), 1, "{rendered}");
+                        assert_eq!(rendered.matches("<< #1 ").count(), 1, "{rendered}");
+                        assert_eq!(rendered.matches("<< #2 ").count(), 1, "{rendered}");
+                        assert!(rendered.contains("<< #1 甲"), "{rendered}");
+                        assert!(rendered.contains("<< #2 乙"), "{rendered}");
+                        assert!(
+                            rendered.find("<< #1 ").unwrap() < rendered.find("<< #2 ").unwrap()
+                                && rendered.find("<< #2 ").unwrap()
+                                    < rendered.find("Todos 0/1").unwrap(),
+                            "{rendered}"
+                        );
                         assert_eq!(ui.tasks.selected_task().unwrap().goal, goal);
                         assert_eq!(ui.tasks.detail_max, 0, "{rendered}");
                         let area = ui.tasks.detail;
@@ -4803,26 +5012,26 @@ mod tests {
                                     if buffer[(x, y)].symbol() == symbol {
                                         found += 1;
                                         rows.push(y);
+                                        assert!(x >= area.x + 6, "{rendered}");
                                         assert_eq!(buffer[(x, y)].fg, ui.palette.mist);
                                     }
                                 }
                             }
                             assert_eq!(found, count, "{theme:?}/{level:?}/{width}");
+                            for y in rows.iter().copied() {
+                                assert_eq!(buffer[(area.x + 6, y)].symbol(), symbol);
+                            }
                             positions.insert(symbol, rows);
                         }
                         let last = positions["甲"].last().unwrap();
                         let next = positions["丙"].first().unwrap();
                         assert!(next > last, "{rendered}");
-                        assert_eq!(buffer[(area.x, last + 1)].symbol(), "│");
-                        let mut corners = 0;
-                        for y in area.y..area.bottom() {
-                            let cell = &buffer[(area.x, y)];
-                            if matches!(cell.symbol(), "│" | "└") {
-                                assert_eq!(cell.fg, ui.palette.dim);
-                                corners += usize::from(cell.symbol() == "└");
-                            }
+                        for x in area.x..area.right() {
+                            assert_eq!(buffer[(x, last + 1)].symbol(), " ");
                         }
-                        assert_eq!(corners, 1, "{rendered}");
+                        for y in positions["甲"][0]..=*positions["乙"].last().unwrap() {
+                            assert!(!matches!(buffer[(area.x, y)].symbol(), "│" | "└"));
+                        }
                         assert!(!ui.want_restart && !ui.want_reload);
                     }
                 }
@@ -4846,7 +5055,7 @@ mod tests {
                     let mut ui = super::super::tests::sample();
                     ui.palette = Palette::resolve(theme, level);
                     let mut record = task("j", "inflight");
-                    record.title = "T".repeat(90);
+                    record.title = "Q".repeat(90);
                     record.goal =
                         format!("{}\n{}\n{}", record.title, "G".repeat(170), "H".repeat(100));
                     record.acceptance = vec!["acceptance-check".into()];
@@ -4868,7 +5077,7 @@ mod tests {
                     let buffer = terminal.backend().buffer();
                     let area = ui.tasks.detail;
                     for (symbol, count, fg, bold) in [
-                        ("T", 90, Color::Reset, true),
+                        ("Q", 90, Color::Reset, true),
                         ("G", 170, ui.palette.mist, false),
                         ("H", 100, ui.palette.mist, false),
                         ("Z", 105, ui.palette.accent, false),
@@ -5027,6 +5236,59 @@ mod tests {
             })
             .collect();
         t
+    }
+
+    #[test]
+    fn running_status_follows_first_middle_and_last_step_and_wraps_with_its_body() {
+        use crate::protocol::TaskStep;
+        for running in 1..=3 {
+            for width in [72, 140] {
+                let mut ui = super::super::tests::sample();
+                let mut record = task("j", "inflight");
+                record.steps = (1..=3)
+                    .map(|n| TaskStep {
+                        n,
+                        title: if n == running {
+                            "甲".repeat(if width == 72 { 25 } else { 2 })
+                        } else {
+                            format!("step-{n}")
+                        },
+                        status: if n == running {
+                            StepStatus::Running
+                        } else {
+                            StepStatus::Pending
+                        },
+                        ..Default::default()
+                    })
+                    .collect();
+                ui.bubbles.last_mut().unwrap().status = "正在执行".into();
+                ui.tasks.sync(vec![record]);
+                open_task(&mut ui, "j");
+                let mut terminal = Terminal::new(TestBackend::new(width, 45)).unwrap();
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let shown = text(&terminal);
+                let compact: String = shown
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace() && !matches!(ch, '│' | '├' | '└'))
+                    .collect();
+                assert_eq!(compact.matches("正在执行").count(), 1, "{shown}");
+                let title = super::super::tests::cell_at(&terminal, "甲").unwrap();
+                let status = super::super::tests::cell_at(&terminal, "正").unwrap();
+                if width == 140 {
+                    assert_eq!(title.1, status.1, "{shown}");
+                } else {
+                    let buffer = terminal.backend().buffer();
+                    for y in title.1 + 1..=status.1 {
+                        let x = (ui.tasks.detail.x..ui.tasks.detail.right())
+                            .find(|x| matches!(buffer[(*x, y)].symbol(), "甲" | "正"))
+                            .unwrap();
+                        assert_eq!(x, title.0, "{shown}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -5425,6 +5687,7 @@ mod boundary_tests {
         let mut record = Task {
             id: "copy-target".into(),
             job_id: "copy-target".into(),
+            jobs: Vec::new(),
             scope: Scope::Room,
             peer: None,
             from: "alice".into(),
@@ -5465,6 +5728,6 @@ mod boundary_tests {
         let joined = ui.selectable_lines.join("\n");
         assert_eq!(ui.selectable_lines[0], "goal-copy-target");
         assert!(joined.contains("goal-copy-target"), "{joined}");
-        assert!(joined.contains("核对"), "{joined}");
+        assert!(joined.contains("Todos 0/1"), "{joined}");
     }
 }

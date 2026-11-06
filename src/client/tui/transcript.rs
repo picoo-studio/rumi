@@ -13,7 +13,7 @@ use super::{lead_boundary, token_start, trail_boundary, visible, Bubble, Kind, U
 pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// 别人的气泡右缘停在屏宽的 8/10，右边留 2/10。
-/// 同一人五分钟内的连发算一段，只留一次名字和时间。
+/// 普通连发在五分钟内算一段；rumi 按任务归属连接，不限轮次和时间。
 /// 连发用连接线接上，不用拐角分隔。一段只在尾行留一个右拐角。
 /// 没出话时不画正文，也不画拐角。没定稿时不出钟点。
 /// 有话之后，钟点跟在文案后面。没定稿仍不画拐角。
@@ -82,6 +82,17 @@ pub(super) fn lines(
                 && super::activity::show_process(ui, b, latest)
         })
         .collect();
+    let topics: Vec<_> = shown.iter().map(|b| task_topic(ui, b)).collect();
+    let mut links = vec![(false, false); shown.len()];
+    let mut last = std::collections::HashMap::new();
+    for (index, topic) in topics.iter().enumerate() {
+        if let Some(topic) = topic {
+            if let Some(previous) = last.insert(*topic, index) {
+                links[index].0 = true;
+                links[previous].1 = true;
+            }
+        }
+    }
     let mut i = 0;
     let mut prev_record = false;
     while i < shown.len() {
@@ -96,7 +107,16 @@ pub(super) fn lines(
         }
         prev_record = false;
         let mut j = i + 1;
-        while j < shown.len() && same_turn(shown[j - 1], shown[j]) {
+        while j < shown.len()
+            && match (topics[j - 1], topics[j]) {
+                (Some(a), Some(b)) => a == b,
+                _ => {
+                    !crate::protocol::is_rumi(&shown[j - 1].from)
+                        && !crate::protocol::is_rumi(&shown[j].from)
+                        && same_turn(shown[j - 1], shown[j])
+                }
+            }
+        {
             j += 1;
         }
         let mine = shown[i].kind == Kind::Human && shown[i].from == ui.name;
@@ -119,6 +139,7 @@ pub(super) fn lines(
             cols,
             cap,
             mine,
+            (links[i].0, links[j - 1].1),
         );
         i = j;
     }
@@ -133,6 +154,23 @@ pub(super) fn lines(
         )));
     }
     (lines, marks, replies, names)
+}
+
+fn task_topic<'a>(ui: &'a UiState, b: &Bubble) -> Option<&'a str> {
+    if b.kind == Kind::Human || !crate::protocol::is_rumi(&b.from) || is_record(b) {
+        return None;
+    }
+    let job = b.job_id.as_deref().filter(|job| !job.is_empty())?;
+    ui.tasks
+        .records()
+        .iter()
+        .find(|task| {
+            !task.id.is_empty()
+                && task.scope == b.scope
+                && task.peer == b.peer
+                && (task.id == job || task.job_id == job || task.jobs.iter().any(|id| id == job))
+        })
+        .map(|task| task.id.as_str())
 }
 
 fn same_turn(a: &Bubble, b: &Bubble) -> bool {
@@ -239,6 +277,7 @@ fn push_bubble(
     cols: usize,
     cap: usize,
     mine: bool,
+    linked: (bool, bool),
 ) {
     let Some(head) = group.first().copied() else {
         return;
@@ -246,7 +285,7 @@ fn push_bubble(
     let color = speaker_color(&ui.palette);
     let own = head.from == ui.name;
     let name = if crate::protocol::is_rumi(&head.from) {
-        RUMI.to_string()
+        String::new()
     } else if head.kind == Kind::Copilot && own {
         "copilot".into()
     } else if head.kind == Kind::Copilot {
@@ -369,7 +408,7 @@ fn push_bubble(
         head_line.extend(meta);
         push_side(lines, head_line, cols, false);
         remember_names(names, lines, name_at, &chips);
-        let merged = parts.len() > 1;
+        let merged = parts.len() > 1 || linked.0 || linked.1;
         let last_i = parts.len().saturating_sub(1);
         let settled = group.last().is_some_and(|b| speech_settled(b.phase));
         for (i, (rows, width, ask)) in parts.into_iter().enumerate() {
@@ -378,14 +417,15 @@ fn push_bubble(
             let mut rows = rows;
             let last_row = rows.pop();
             for (r, row) in rows.into_iter().enumerate() {
-                let mut spans = peer_lead(indent, link_glyph(merged, end, r), color);
+                let mut spans =
+                    peer_lead(indent, link_glyph(merged, end && !linked.1, r), color);
                 spans.extend(row);
                 push_side(lines, spans, cols, false);
             }
             let r = n.saturating_sub(1);
             if end {
                 if let Some(row) = last_row {
-                    let mut spans = peer_lead(indent, link_glyph(merged, true, r), color);
+                    let mut spans = peer_lead(indent, link_glyph(merged, !linked.1, r), color);
                     spans.extend(row);
                     if parked {
                         spans.push(Span::raw("  ".to_string()));
@@ -400,10 +440,9 @@ fn push_bubble(
                     continue;
                 }
                 let at = indent + width + 1;
-                let mut tail = Vec::new();
-                if at > 0 {
-                    tail.push(Span::raw(" ".repeat(at)));
-                }
+                let mut tail =
+                    peer_lead(indent, linked.1.then_some("│"), color);
+                pad_spans(&mut tail, at);
                 tail.push(Span::styled("╯", Style::default().fg(color)));
                 let icons = tail_icons(ui, quote.clone(), ask);
                 let mut col = at + 2;
@@ -1070,12 +1109,13 @@ mod tests {
         );
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let col = UnicodeWidthStr::width(PROMPT) as u16;
-        let name = cell_x(&term, "rumi").unwrap();
         let x = cell_x(&term, "SYSMSG").unwrap();
-        assert_eq!(name, col - 1, "name {name}");
+        assert!(cell_x(&term, "rumi").is_none());
+        assert!(ui
+            .name_marks
+            .iter()
+            .all(|mark| mark.name != RUMI && mark.name != "rumi"));
         assert_eq!(x, col, "body {x}");
-        let rumi = cell_at(&term, "rumi").unwrap();
-        assert_eq!(fg_at(&term, rumi.0, rumi.1), Some(ui.palette.mention));
         let body = cell_at(&term, "SYSMSG").unwrap();
         assert_eq!(fg_at(&term, body.0, body.1), Some(ui.palette.self_corner));
     }

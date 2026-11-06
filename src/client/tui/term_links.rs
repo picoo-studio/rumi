@@ -1559,7 +1559,17 @@ fn draw_pending_list(frame: &mut Frame, ui: &mut UiState) {
     );
     if height >= 2 {
         frame.render_widget(
-            Paragraph::new(fit("Tab 词条 · ↑↓ 滚动 · Enter 选择 · Esc 关闭", cols)),
+            Paragraph::new(super::status::shortcuts(
+                ui,
+                cols,
+                &[],
+                &[
+                    ("tab", "词条"),
+                    ("↑↓", "滚动"),
+                    ("enter", "选择"),
+                    ("esc", "关闭"),
+                ],
+            )),
             Rect {
                 y: drawer.bottom() - 1,
                 height: 1,
@@ -1606,9 +1616,16 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
         );
         if height > 0 {
             frame.render_widget(
-                Paragraph::new(fit(
-                    "Tab 词条 · ↑↓ 滚动 · Enter 选择 · Esc 关闭",
+                Paragraph::new(super::status::shortcuts(
+                    ui,
                     area.width as usize,
+                    &[],
+                    &[
+                        ("tab", "词条"),
+                        ("↑↓", "滚动"),
+                        ("enter", "选择"),
+                        ("esc", "关闭"),
+                    ],
                 )),
                 Rect::new(drawer.x, drawer.bottom() - 1, drawer.width, 1),
             );
@@ -1720,7 +1737,17 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
     );
     if drawer.height >= 2 {
         frame.render_widget(
-            Paragraph::new(fit("Tab 词条 · ↑↓ 滚动 · Enter 打开 · Esc 返回", cols)),
+            Paragraph::new(super::status::shortcuts(
+                ui,
+                cols,
+                &[],
+                &[
+                    ("tab", "词条"),
+                    ("↑↓", "滚动"),
+                    ("enter", "打开"),
+                    ("esc", "返回"),
+                ],
+            )),
             Rect {
                 y: drawer.y + drawer.height - 1,
                 height: 1,

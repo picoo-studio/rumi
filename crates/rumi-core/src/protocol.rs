@@ -849,6 +849,9 @@ pub struct TaskConfirmation {
 pub struct Task {
     pub id: String,
     pub job_id: String,
+    /// Jobs belonging to this task, including earlier continuation turns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<String>,
     pub scope: Scope,
     pub peer: Option<String>,
     pub from: String,
@@ -1282,6 +1285,25 @@ mod task_scheduling_tests {
         let decoded: ServerMsg =
             serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
         assert!(matches!(decoded, ServerMsg::Tasks { pool: Some(actual), .. } if actual == pool));
+    }
+
+    #[test]
+    fn task_jobs_accept_legacy_snapshots_and_round_trip() {
+        let legacy = serde_json::json!({
+            "id": "root", "job_id": "next", "scope": "room", "peer": null,
+            "from": "alice", "runner": "rumi-bot", "title": "work",
+            "status": "done", "result": "", "updated_ms": 1
+        });
+        let mut task: Task = serde_json::from_value(legacy).unwrap();
+        assert!(task.jobs.is_empty());
+        task.jobs = vec!["root".into(), "next".into()];
+        let snapshot = ServerMsg::Tasks {
+            tasks: vec![task.clone()],
+            pool: None,
+        };
+        let decoded: ServerMsg =
+            serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+        assert!(matches!(decoded, ServerMsg::Tasks { tasks, .. } if tasks == [task]));
     }
 
     #[test]

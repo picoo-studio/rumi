@@ -1323,6 +1323,11 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
     tasks.retain(|task| !deleted.contains(&task.id));
     for task in &mut tasks {
         if let Some(rec) = recs.get(&task.id) {
+            for job in &rec.jobs {
+                if !task.jobs.contains(job) {
+                    task.jobs.push(job.clone());
+                }
+            }
             // 旧记录的 goal 可能已更新，而 title 仍是最初请求；续派记录则保留完整 goal。
             let title = if rec.requirement_updates.is_empty() || rec.title.trim().is_empty() {
                 rec.goal.trim()
@@ -1391,6 +1396,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
         tasks.push(Task {
             id: row.id.clone(),
             job_id: row.id.clone(),
+            jobs: vec![row.id.clone()],
             scope,
             peer,
             from: row.from.clone(),
@@ -1911,6 +1917,10 @@ mod tests {
         assert_eq!(rec.jobs, vec!["a-1", "a-2"]);
         assert_eq!(rec.status, TaskStatus::Cancelled);
         assert_eq!(read_log(&data, "a-1").len(), 2);
+        let tasks = view(&data, &[row("a-1", "task", "inflight", "room")], "alice");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].jobs, ["a-1", "a-2"]);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

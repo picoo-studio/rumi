@@ -103,22 +103,23 @@ pub(super) fn handle_cmd(
             AgentRoute::Bad(msg) => {
                 ui.toast = msg;
                 ui.pending_send = None;
+                ui.progress.submission = None;
                 restore_draft(ui, text);
             }
-            AgentRoute::Mine => sent(ui, text, send_ask(net_tx, text, None)),
-            AgentRoute::Peer(to) => sent(ui, text, send_ask(net_tx, text, Some(&to))),
-            AgentRoute::Rumi => sent(ui, text, send_ask(net_tx, text, Some(RUMI))),
+            AgentRoute::Mine => sent(ui, text, send_ask(net_tx, text, None), true),
+            AgentRoute::Peer(to) => sent(ui, text, send_ask(net_tx, text, Some(&to)), true),
+            AgentRoute::Rumi => sent(ui, text, send_ask(net_tx, text, Some(RUMI)), true),
         }
         return false;
     }
     // 房间里没写 @ 的话，当作 @rumi。斜杠命令和已有 @ 走上面。私信仍发给对方。
     if matches!(ui.view, View::Room) {
         let ok = send_ask(net_tx, text, Some(RUMI));
-        sent(ui, text, ok);
+        sent(ui, text, ok, true);
         return false;
     }
     let ok = send_current(ui, net_tx, text, false);
-    sent(ui, text, ok);
+    sent(ui, text, ok, false);
     false
 }
 
@@ -131,6 +132,7 @@ pub(super) fn restore_draft(ui: &mut UiState, text: &str) {
 
 /// hub 拒收或断线时：把尚未确认的原文放回输入框。
 pub(super) fn restore_pending_send(ui: &mut UiState) {
+    ui.progress.submission = None;
     if let Some(draft) = ui.pending_send.take() {
         restore_draft(ui, &draft);
     }
@@ -138,11 +140,13 @@ pub(super) fn restore_pending_send(ui: &mut UiState) {
 
 /// 发送失败不静默：提示并把原文放回输入框。
 /// 本地入队成功则记下 pending，等 Msg 回音或 Err/断线再处理。
-fn sent(ui: &mut UiState, text: &str, ok: bool) {
+fn sent(ui: &mut UiState, text: &str, ok: bool, room: bool) {
     if ok {
         ui.pending_send = Some(text.to_string());
+        super::activity::sending(ui, text, room);
     } else {
         ui.pending_send = None;
+        ui.progress.submission = None;
         ui.toast = "没发出去（还没连上或队列满），消息留在输入框".into();
         restore_draft(ui, text);
     }

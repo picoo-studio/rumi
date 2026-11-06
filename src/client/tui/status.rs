@@ -20,12 +20,24 @@ pub(super) fn online(ui: &UiState, cols: usize) -> Line<'static> {
 
 pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     let tasks = ui.tasks.page == super::tasks::Page::Tasks;
+    let pending = format!("待决 {}", ui.term_links.pending_count());
     let delete_confirm = tasks
         && ui
             .tasks
             .selected_id()
             .is_some_and(|id| ui.tasks.delete_confirm_for(id));
     if !ui.toast.is_empty() && !delete_confirm {
+        if ui.tasks.page == super::tasks::Page::Current && !ui.name.is_empty() && !ui.busy {
+            let mut line = shortcuts(ui, cols, &[], &[("g", &pending), ("p", "进展")]);
+            let remaining = cols.saturating_sub(line.width() + 3);
+            if remaining > 0 {
+                line.spans.push(Span::styled(
+                    format!(" · {}", fit(&ui.toast, remaining)),
+                    Style::default().fg(ui.palette.dim),
+                ));
+            }
+            return line;
+        }
         return Line::from(Span::styled(
             format!(" {}", fit(&ui.toast, cols.saturating_sub(1))),
             Style::default().fg(ui.palette.dim),
@@ -91,10 +103,24 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     if let Some(d) = dm.as_deref() {
         labels.push(d);
     }
+    let mut actions = Vec::new();
+    if ui.tasks.page == super::tasks::Page::Current && !ui.name.is_empty() && link.is_none() {
+        actions.extend([("g", pending.as_str()), ("p", "进展")]);
+    }
+    actions.extend_from_slice(parts);
+    shortcuts(ui, cols, &labels, &actions)
+}
+
+pub(super) fn shortcuts(
+    ui: &UiState,
+    cols: usize,
+    labels: &[&str],
+    parts: &[(&str, &str)],
+) -> Line<'static> {
     let mut spans = vec![Span::raw(" ")];
     let mut used = 1usize;
     let mut need_dot = false;
-    for text in labels {
+    for &text in labels {
         let w = UnicodeWidthStr::width(text);
         let dot = if need_dot { 3 } else { 0 };
         if used + dot + w > cols {
@@ -120,7 +146,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
         }
         if *key == "dd"
-            && tasks
+            && ui.tasks.page == super::tasks::Page::Tasks
             && ui
                 .tasks
                 .selected_id()

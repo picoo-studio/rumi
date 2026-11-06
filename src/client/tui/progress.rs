@@ -6,7 +6,6 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthStr;
 
 use crate::protocol::{now_ms, Phase, Scope, Task};
 
@@ -14,6 +13,7 @@ use super::{paint, tasks, Bubble, Kind, UiState, View};
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) submission: Option<super::activity::Submission>,
     jobs: std::collections::HashSet<String>,
     pub(super) hits: Vec<(Rect, String)>,
     pending_hit: Option<Rect>,
@@ -127,16 +127,7 @@ pub(super) fn draw_status(frame: &mut Frame, ui: &mut UiState, area: Rect) {
 }
 
 fn status(ui: &UiState, area: Rect) -> (Line<'static>, Vec<(Rect, String)>, Option<Rect>) {
-    let cols = area.width as usize;
-    let pending = format!("g 待决 {}", ui.term_links.pending_count());
-    let tail = format!("{pending}｜p 进展");
-    let tail_width = tail.width();
-    let available = if cols >= 24 + 3 + tail_width {
-        cols - 3 - tail_width
-    } else {
-        cols
-    };
-    let mut line = super::activity::pool_line(ui, available as u16);
+    let line = super::activity::pool_line(ui, area.width);
     let mut hits = Vec::new();
     let task = status_task(ui);
     if let Some(task) = task {
@@ -145,34 +136,39 @@ fn status(ui: &UiState, area: Rect) -> (Line<'static>, Vec<(Rect, String)>, Opti
             task.id.clone(),
         ));
     }
-    let pending_hit = if available < cols {
-        line.spans.push(Span::raw(
-            " ".repeat(available.saturating_sub(line.width())),
-        ));
-        line.spans
-            .push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
-        let x = area.x + available as u16 + 3;
-        let pending_hit = Rect::new(x, area.y, pending.width() as u16, 1);
-        line.spans
-            .push(Span::styled(pending, Style::default().fg(ui.palette.gold)));
-        line.spans
-            .push(Span::styled("｜", Style::default().fg(ui.palette.dim)));
-        let x = pending_hit.right() + "｜".width() as u16;
-        if let Some(task) = task {
-            hits.push((
-                Rect::new(x, area.y, "p 进展".width() as u16, 1),
-                task.id.clone(),
-            ));
+    (line, hits, None)
+}
+
+pub(super) fn draw_hint(frame: &mut Frame, ui: &mut UiState, area: Rect) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let line = super::status::hint(ui, area.width as usize);
+    if ui.tasks.page == tasks::Page::Current {
+        let mut x = area.x;
+        for (index, span) in line.spans.iter().enumerate() {
+            let width = span.width() as u16;
+            let hit_width = line.spans[index..]
+                .iter()
+                .take(3)
+                .map(|span| span.width() as u16)
+                .sum();
+            match span.content.as_ref() {
+                "g" => ui.progress.pending_hit = Some(Rect::new(x, area.y, hit_width, 1)),
+                "p" => {
+                    if let Some(task) = status_task(ui) {
+                        let id = task.id.clone();
+                        ui.progress
+                            .hits
+                            .push((Rect::new(x, area.y, hit_width, 1), id));
+                    }
+                }
+                _ => {}
+            }
+            x += width;
         }
-        line.spans.push(Span::styled(
-            "p 进展",
-            Style::default().fg(ui.palette.accent),
-        ));
-        Some(pending_hit)
-    } else {
-        None
-    };
-    (line, hits, pending_hit)
+    }
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 #[cfg(test)]
@@ -328,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_and_progress_share_pool_row_without_stacking_cards_or_changing_chat() {
+    fn pending_and_progress_use_footer_without_stacking_cards_or_changing_chat() {
         use super::super::{handle_key, term_links, InputHist};
         use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
 
@@ -371,7 +367,15 @@ mod tests {
                 line.contains("●/○/○") && line.contains("最新过程"),
                 "{shown}"
             );
-            assert!(line.contains(&format!("g 待决 {count}｜p 进展")), "{shown}");
+            assert!(!line.contains("g 待决"), "{shown}");
+            assert!(
+                shown
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .contains(&format!("g 待决 {count} · p 进展")),
+                "{shown}"
+            );
             assert_eq!(
                 shown
                     .matches(super::super::transcript::SPIN[ui.spin])
@@ -381,8 +385,12 @@ mod tests {
             for absent in ["当前待决", "要你选", "拆分模块", "旧过程"] {
                 assert!(!shown.contains(absent), "{shown}");
             }
-            assert!(ui.progress.hits.iter().all(|(rect, _)| rect.y == y));
-            assert_eq!(ui.progress.pending_hit.unwrap().y, y);
+            assert!(ui
+                .progress
+                .hits
+                .iter()
+                .all(|(rect, _)| rect.y == y || rect.y == 24));
+            assert_eq!(ui.progress.pending_hit.unwrap().y, 24);
             assert_eq!(transcript(&ui), before);
         }
 
@@ -586,7 +594,7 @@ mod tests {
         ]);
         for (width, height) in [(120, 25), (30, 12), (8, 8), (1, 1), (0, 0)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            let mut row = None;
+            let mut geometry = None;
             for status in ["当前：测试中", "当前：较长工具名称 12345s"] {
                 progress(
                     &mut ui,
@@ -597,11 +605,12 @@ mod tests {
                     false,
                 );
                 terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
-                for (rect, _) in &ui.progress.hits {
+                let rects: Vec<_> = ui.progress.hits.iter().map(|(rect, _)| *rect).collect();
+                for rect in &rects {
                     assert!(rect.x + rect.width <= width);
                     assert!(rect.y < height);
-                    assert_eq!(*row.get_or_insert(rect.y), rect.y);
                 }
+                assert_eq!(geometry.get_or_insert(rects.clone()), &rects);
             }
             key(
                 &mut ui,
@@ -776,10 +785,7 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
         |task| format!("{} · {}", task.title, label(ui, task)),
     );
     let header = Line::from(Span::styled(
-        paint::fit(
-            &format!("进展：{title}｜Tab 切换 · ↑↓ 滚动 · Esc 关闭"),
-            area.width as usize,
-        ),
+        paint::fit(&format!("进展：{title}"), area.width as usize),
         Style::default()
             .fg(ui.palette.accent)
             .add_modifier(Modifier::BOLD),
@@ -810,11 +816,22 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
             }
         }
     }
-    let body_height = height.saturating_sub(1) as usize;
+    let body_height = height.saturating_sub(2) as usize;
     ui.progress.max_scroll = rows.len().saturating_sub(body_height);
     ui.progress.scroll = ui.progress.scroll.min(ui.progress.max_scroll);
     frame.render_widget(Clear, drawer);
     let mut lines = vec![header];
     lines.extend(rows.into_iter().skip(ui.progress.scroll).take(body_height));
     frame.render_widget(Paragraph::new(lines), drawer);
+    if height >= 2 {
+        frame.render_widget(
+            Paragraph::new(super::status::shortcuts(
+                ui,
+                area.width as usize,
+                &[],
+                &[("tab", "切换"), ("↑↓", "滚动"), ("esc", "关闭")],
+            )),
+            Rect::new(drawer.x, drawer.bottom() - 1, drawer.width, 1),
+        );
+    }
 }

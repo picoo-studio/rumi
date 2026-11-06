@@ -167,6 +167,7 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
             Task {
                 id: origin.id.clone(),
                 job_id: row.id.clone(),
+                jobs: Vec::new(),
                 scope,
                 peer,
                 from: origin.from.clone(),
@@ -202,6 +203,13 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
         .into_values()
         .filter(|task| task.status != "cleared")
         .collect();
+    for row in rows {
+        if let Some(origin) = root(rows, &row.id) {
+            if let Some(task) = tasks.iter_mut().find(|task| task.id == origin.id) {
+                task.jobs.push(row.id.clone());
+            }
+        }
+    }
     tasks.sort_by(|a, b| {
         b.updated_ms
             .cmp(&a.updated_ms)
@@ -699,6 +707,9 @@ mod tests {
             assert_eq!(tasks[0].id, "clock-f");
             assert_eq!(tasks[0].job_id, "clock-10");
             assert_eq!(tasks[0].status, "queued");
+            let mut jobs = tasks[0].jobs.clone();
+            jobs.sort();
+            assert_eq!(jobs, ["clock-10", "clock-f"]);
         }
         std::fs::remove_dir_all(data).unwrap();
     }

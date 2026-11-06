@@ -275,9 +275,6 @@ pub(super) fn detail(
         })
         .or_else(|| steps.last().map(|s| s.n));
     let title = task.title.trim();
-    let mut rounds_by_step: std::collections::BTreeMap<u32, Vec<(String, u32, String, String)>> =
-        std::collections::BTreeMap::new();
-    let mut rounds_fallback: Vec<(String, u32, String, String, bool)> = Vec::new();
     let mut recent_result = (!task.result.is_empty()
         && !matches!(task.status.as_str(), "inflight" | "running" | "tool-wait"))
     .then(|| task.result.trim().to_string());
@@ -313,19 +310,21 @@ pub(super) fn detail(
             if input.trim().is_empty() && output.trim().is_empty() {
                 continue;
             }
-            if let Some(step) = steps.iter().find(|step| step.job_id == id) {
-                rounds_by_step
-                    .entry(step.n)
-                    .or_default()
-                    .push((id, round, input, output));
-            } else {
-                rounds_fallback.push((id, round, input, output, last));
+            out.push(Detail::Addition {
+                source: format!("#{round}"),
+                job_id: id,
+                round,
+                text: input,
+                last,
+            });
+            if !output.trim().is_empty() {
+                out.push(Detail::Meta(format!("  · 依据：{}", output.trim())));
             }
         }
     }
     if !task.acceptance.is_empty() {
-        out.push(Detail::Blank);
-        out.push(Detail::Head("核对".into()));
+        let mut checks = Vec::new();
+        let mut done = 0;
         for check in task
             .acceptance
             .iter()
@@ -338,11 +337,17 @@ pub(super) fn detail(
             let passed = results.next().is_some_and(|result| {
                 result.result == "pass" && !result.evidence.trim().is_empty()
             }) && results.next().is_none();
-            out.push(Detail::Body(format!(
+            if passed {
+                done += 1;
+            }
+            checks.push(Detail::Body(format!(
                 "[{}]: {check}",
                 if passed { "x" } else { " " }
             )));
         }
+        out.push(Detail::Blank);
+        out.push(Detail::Head(format!("Todos {done}/{}", checks.len())));
+        out.extend(checks);
     }
     if (!task.no_go.is_empty() || !task.scope_note.is_empty()) && !steps.is_empty() {
         out.push(Detail::Blank);
@@ -356,11 +361,7 @@ pub(super) fn detail(
                 .map(|x| Detail::Body(format!("· 不做：{x}"))),
         );
     }
-    if !steps.is_empty()
-        || live.is_some()
-        || task.confirmation.is_some()
-        || !rounds_fallback.is_empty()
-    {
+    if !steps.is_empty() || live.is_some() || task.confirmation.is_some() {
         let done = steps
             .iter()
             .filter(|s| s.status == StepStatus::Done)
@@ -407,21 +408,6 @@ pub(super) fn detail(
                     }
                 }
             }
-            if let Some(rounds) = rounds_by_step.remove(&s.n) {
-                for (_source, round, input, output) in rounds {
-                    let mut added = false;
-                    for line in input.lines().map(str::trim).filter(|line| !line.is_empty()) {
-                        out.push(Detail::Meta(format!("  · #{round} {line}")));
-                        added = true;
-                    }
-                    if !added {
-                        out.push(Detail::Meta(format!("  · #{round} 无新增输入")));
-                    }
-                    if !output.trim().is_empty() {
-                        out.push(Detail::Meta(format!("  · 依据：{}", output.trim())));
-                    }
-                }
-            }
             for confirmation in &s.confirmations {
                 if !task
                     .confirmation
@@ -443,20 +429,6 @@ pub(super) fn detail(
                 }
                 if let Some(confirmation) = &task.confirmation {
                     decision(&mut out, confirmation);
-                }
-            }
-        }
-        if !rounds_fallback.is_empty() {
-            for (job_id, round, input, output, last) in rounds_fallback {
-                out.push(Detail::Addition {
-                    source: format!("#{round}"),
-                    job_id,
-                    round,
-                    text: input,
-                    last,
-                });
-                if !output.trim().is_empty() {
-                    out.push(Detail::Meta(format!("  · 依据：{}", output.trim())));
                 }
             }
         }
@@ -547,6 +519,7 @@ mod tests {
         Task {
             id: "task".into(),
             job_id: "job".into(),
+            jobs: Vec::new(),
             scope: crate::protocol::Scope::Room,
             peer: None,
             from: "alice".into(),
@@ -720,7 +693,7 @@ mod tests {
                 .unwrap();
             let checks = rows
                 .iter()
-                .position(|row| *row == Detail::Head("核对".into()))
+                .position(|row| *row == Detail::Head(format!("Todos {}/2", usize::from(checked))))
                 .unwrap();
             let first_step = rows
                 .iter()
@@ -735,9 +708,45 @@ mod tests {
         }
         task.acceptance_result
             .push(task.acceptance_result[0].clone());
-        assert!(detail(&task, &[], None, "").contains(&Detail::Body("[ ]: 正向".into())));
+        let rows = detail(&task, &[], None, "");
+        assert!(rows.contains(&Detail::Body("[ ]: 正向".into())));
+        assert!(rows.contains(&Detail::Head("Todos 0/2".into())));
         task.acceptance_result.clear();
         assert!(detail(&task, &steps, None, "").contains(&Detail::Body("[ ]: 正向".into())));
+    }
+
+    #[test]
+    fn todos_count_only_visible_checks_and_follow_result_updates() {
+        let mut task = task();
+        assert!(!detail(&task, &[], None, "")
+            .iter()
+            .any(|row| matches!(row, Detail::Head(text) if text.starts_with("Todos "))));
+        task.acceptance = vec!["first".into(), "second".into(), "acceptance_done".into()];
+        for (text, expected) in [
+            ("acceptance_done", "Todos 0/2"),
+            ("first", "Todos 1/2"),
+            ("second", "Todos 2/2"),
+        ] {
+            task.acceptance_result
+                .push(crate::protocol::AcceptanceResult {
+                    text: text.into(),
+                    result: "pass".into(),
+                    evidence: "recorded evidence".into(),
+                    step: 0,
+                });
+            let rows = detail(&task, &[], None, "");
+            assert!(rows.contains(&Detail::Head(expected.into())), "{rows:?}");
+            assert!(!rows
+                .iter()
+                .any(|row| matches!(row, Detail::Body(text) if text.contains("acceptance_done"))));
+        }
+        task.acceptance_result
+            .push(task.acceptance_result.last().unwrap().clone());
+        assert!(detail(&task, &[], None, "").contains(&Detail::Head("Todos 1/2".into())));
+        task.acceptance_result.clear();
+        assert!(detail(&task, &[], None, "").contains(&Detail::Head("Todos 0/2".into())));
+        task.acceptance = vec!["acceptance_done".into()];
+        assert!(detail(&task, &[], None, "").contains(&Detail::Head("Todos 0/0".into())));
     }
 
     #[test]
@@ -1043,6 +1052,63 @@ mod tests {
     }
 
     #[test]
+    fn additions_stay_above_checks_with_or_without_matching_steps() {
+        let mut task = task();
+        task.goal = "goal\n\n新增要求（来源 job-a 第 1 轮）：\nfirst\n\nparagraph\n\n新增要求（来源 job-b 第 12 轮）：\nsecond".into();
+        task.acceptance = vec![
+            "checked".into(),
+            "[来源 job-a 第 1 轮] evidence".into(),
+            "unchecked".into(),
+        ];
+        task.acceptance_result = vec![crate::protocol::AcceptanceResult {
+            text: "checked".into(),
+            result: "pass".into(),
+            evidence: "recorded evidence".into(),
+            step: 0,
+        }];
+        for with_steps in [false, true] {
+            task.steps = if with_steps {
+                vec![TaskStep {
+                    n: 1,
+                    job_id: "job-a".into(),
+                    title: "step".into(),
+                    status: StepStatus::Running,
+                    ..Default::default()
+                }]
+            } else {
+                Vec::new()
+            };
+            let before = serde_json::to_value(&task).unwrap();
+            let rows = detail(&task, &task.steps, None, "");
+            let checks = rows
+                .iter()
+                .position(|row| *row == Detail::Head("Todos 1/3".into()))
+                .unwrap();
+            let additions: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| match row {
+                    Detail::Addition { source, text, .. } => Some((index, source, text)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(additions.len(), 2, "{rows:?}");
+            assert_eq!(additions[0].1, "#1");
+            assert_eq!(additions[0].2, "first\n\nparagraph");
+            assert_eq!(additions[1].1, "#12");
+            assert_eq!(additions[1].2, "second");
+            assert!(additions.iter().all(|(index, _, _)| *index < checks));
+            assert!(rows[..checks].contains(&Detail::Meta("  · 依据：evidence".into())));
+            assert!(rows.contains(&Detail::Body("[x]: checked".into())));
+            assert!(rows.contains(&Detail::Body("[ ]: unchecked".into())));
+            assert!(rows.contains(&Detail::Body("[ ]: [来源 job-a 第 1 轮] evidence".into())));
+            assert!(!rows.iter().any(|row| matches!(row,
+                Detail::Meta(text) if text.starts_with("  · #"))));
+            assert_eq!(serde_json::to_value(&task).unwrap(), before);
+        }
+    }
+
+    #[test]
     fn additions_do_not_deduplicate_partial_matches_or_parse_ordinary_prose() {
         let mut task = task();
         task.title = "主目标".into();
@@ -1201,7 +1267,7 @@ mod tests {
         assert!(rows.contains(&Detail::Body("[ ]: 构建命令成功".into())));
         let checks = rows
             .iter()
-            .position(|row| *row == Detail::Head("核对".into()))
+            .position(|row| *row == Detail::Head("Todos 0/1".into()))
             .unwrap();
         let step = rows
             .iter()

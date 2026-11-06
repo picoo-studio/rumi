@@ -1,9 +1,89 @@
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::protocol::{Phase, BACKGROUND_SLOTS};
+use crate::protocol::{Phase, Scope, BACKGROUND_SLOTS};
 
 use super::{paint, visible, Bubble, Kind, UiState};
+
+pub(super) struct Submission {
+    scope: Scope,
+    peer: Option<String>,
+    text: String,
+    id: Option<String>,
+}
+
+pub(super) fn sending(ui: &mut UiState, text: &str, room: bool) {
+    let peer = if room {
+        None
+    } else {
+        match &ui.view {
+            super::View::Room => None,
+            super::View::Dm(peer) => Some(peer.clone()),
+        }
+    };
+    ui.progress.submission = Some(Submission {
+        scope: if peer.is_some() {
+            Scope::Dm
+        } else {
+            Scope::Room
+        },
+        peer,
+        text: text.into(),
+        id: None,
+    });
+}
+
+pub(super) fn acknowledged(ui: &mut UiState, id: &str, scope: Scope, text: &str) {
+    if let Some(submission) = &mut ui.progress.submission {
+        if submission.scope == scope && submission.text == text {
+            submission.id = Some(id.into());
+            // 普通私信没有启动执行者；回音只确认发送，不伪造任务。
+            if scope == Scope::Dm {
+                ui.progress.submission = None;
+            }
+        }
+    }
+}
+
+pub(super) fn sync_submission(ui: &mut UiState) {
+    if ui.progress.submission.as_ref().is_some_and(|submission| {
+        submission.id.as_ref().is_some_and(|id| {
+            ui.task_pool
+                .as_ref()
+                .is_some_and(|pool| pool.turns.iter().any(|turn| &turn.submission_id == id))
+        })
+    }) {
+        ui.progress.submission = None;
+    }
+}
+
+pub(super) fn settle_submission(ui: &mut UiState, id: &str, phase: Phase) {
+    if matches!(
+        phase,
+        Phase::Done | Phase::Error | Phase::Accepted | Phase::Blocked
+    ) && ui
+        .progress
+        .submission
+        .as_ref()
+        .is_some_and(|submission| submission.id.as_deref() == Some(id))
+    {
+        ui.progress.submission = None;
+    }
+}
+
+fn submission_status(ui: &UiState) -> Option<&'static str> {
+    ui.progress.submission.as_ref().and_then(|submission| {
+        let visible = match &ui.view {
+            super::View::Room => submission.scope == Scope::Room,
+            super::View::Dm(peer) => submission.peer.as_ref() == Some(peer),
+        };
+        visible.then_some(if submission.id.is_some() {
+            "等待处理"
+        } else {
+            "发送中"
+        })
+    })
+}
 
 pub(super) fn latest_dialogue(ui: &UiState) -> Option<&Bubble> {
     ui.bubbles
@@ -71,6 +151,113 @@ mod tests {
         ui.bubbles
             .iter()
             .any(|b| b.status.contains(status) && visible(b, ui) && show_process(ui, b, latest))
+    }
+
+    #[test]
+    fn sending_feedback_bridges_ack_to_its_execution_without_claiming_a_slot() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        super::super::commands::handle_cmd(&mut ui, "新问题", Some(&tx), &mut None);
+        assert!(rx.try_recv().is_ok());
+        let line = pool_line(&ui, 100).to_string();
+        assert!(
+            line.starts_with(" ○/○/○") && line.contains("发送中"),
+            "{line}"
+        );
+        apply_server(
+            &mut ui,
+            ServerMsg::Msg {
+                id: "request".into(),
+                scope: Scope::Room,
+                from: "alice".into(),
+                to: None,
+                text: "新问题".into(),
+                ts: now_ms(),
+            },
+        );
+        assert!(pool_line(&ui, 100).to_string().contains("等待处理"));
+        snapshot(&mut ui, &[("old", "old-request")]);
+        assert!(pool_line(&ui, 100).to_string().contains("等待处理"));
+        ui.view = View::Dm("bob".into());
+        assert!(!pool_line(&ui, 100).to_string().contains("等待处理"));
+        ui.view = View::Room;
+        snapshot(&mut ui, &[("job", "request")]);
+        apply_server(
+            &mut ui,
+            ServerMsg::Prog {
+                job_id: "job".into(),
+                scope: Scope::Room,
+                asker: "alice".into(),
+                runner: "rumi-bot".into(),
+                to: None,
+                phase: Phase::Thinking,
+                text: "当前：核对输入".into(),
+                ts: now_ms(),
+            },
+        );
+        let line = pool_line(&ui, 100).to_string();
+        assert!(ui.progress.submission.is_none());
+        assert!(
+            line.contains("核对输入") && !line.contains("rumi-bot"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn sending_feedback_clears_on_rejection_disconnect_and_duplicate_receipt() {
+        let mut ui = sample();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        for disconnect in [false, true] {
+            ui.input.clear();
+            super::super::commands::handle_cmd(&mut ui, "保留消息", Some(&tx), &mut None);
+            rx.try_recv().unwrap();
+            if disconnect {
+                super::super::commands::restore_pending_send(&mut ui);
+            } else {
+                apply_server(
+                    &mut ui,
+                    ServerMsg::Err {
+                        message: "拒收".into(),
+                    },
+                );
+            }
+            assert!(ui.progress.submission.is_none());
+            assert_eq!(ui.input, "保留消息");
+            assert!(!pool_line(&ui, 100).to_string().contains("发送中"));
+        }
+        ui.input.clear();
+        super::super::commands::handle_cmd(&mut ui, "重复消息", Some(&tx), &mut None);
+        rx.try_recv().unwrap();
+        apply_server(
+            &mut ui,
+            ServerMsg::Msg {
+                id: "duplicate".into(),
+                scope: Scope::Room,
+                from: "alice".into(),
+                to: None,
+                text: "重复消息".into(),
+                ts: now_ms(),
+            },
+        );
+        apply_server(
+            &mut ui,
+            ServerMsg::Prog {
+                job_id: "duplicate".into(),
+                scope: Scope::Room,
+                asker: "alice".into(),
+                runner: "rumi-bot".into(),
+                to: None,
+                phase: Phase::Done,
+                text: "已有相同任务在处理（本句未派发）".into(),
+                ts: now_ms(),
+            },
+        );
+        assert!(ui.progress.submission.is_none());
+        drop(rx);
+        super::super::commands::handle_cmd(&mut ui, "未发送", Some(&tx), &mut None);
+        assert!(ui.progress.submission.is_none());
+        assert_eq!(ui.input, "未发送");
     }
 
     #[test]
@@ -605,18 +792,25 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
     let indent = unicode_width::UnicodeWidthStr::width(paint::PROMPT).saturating_sub(1);
     let mut spans = vec![Span::raw(" ".repeat(indent))];
     spans.extend(pool_spans(ui));
-    if ui
-        .task_pool
-        .as_ref()
-        .is_some_and(|pool| pool.slots.iter().any(Option::is_some))
+    let submission = submission_status(ui);
+    if submission.is_some()
+        || ui
+            .task_pool
+            .as_ref()
+            .is_some_and(|pool| pool.slots.iter().any(Option::is_some))
     {
         let bubble = pool_bubble(ui);
         spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
         spans.push(Span::styled(
-            super::transcript::working_line(ui, bubble.map(|b| b.status.as_str()).unwrap_or("")),
+            super::transcript::working_line(
+                ui,
+                submission.unwrap_or_else(|| bubble.map(|b| b.status.as_str()).unwrap_or("")),
+            ),
             Style::default().fg(ui.palette.self_corner),
         ));
-        if let Some(bubble) = bubble {
+        if let Some(bubble) =
+            bubble.filter(|b| submission.is_none() && !crate::protocol::is_rumi(&b.from))
+        {
             spans.push(Span::styled(
                 format!(" · {}", bubble.from),
                 Style::default().fg(ui.palette.self_corner),

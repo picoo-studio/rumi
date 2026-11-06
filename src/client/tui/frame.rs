@@ -24,6 +24,16 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .split(area);
     let Some(work) = tasks::layout(frame, ui, chunks[0]) else {
         frame.render_widget(Paragraph::new(foot), chunks[1]);
+        super::progress::draw_hint(
+            frame,
+            ui,
+            Rect::new(
+                chunks[1].x,
+                chunks[1].bottom().saturating_sub(1),
+                chunks[1].width,
+                chunks[1].height.min(1),
+            ),
+        );
         return;
     };
     let pool_area = Rect {
@@ -125,6 +135,16 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         &ui.palette,
     );
     frame.render_widget(Paragraph::new(foot), chunks[1]);
+    super::progress::draw_hint(
+        frame,
+        ui,
+        Rect::new(
+            chunks[1].x,
+            chunks[1].bottom().saturating_sub(1),
+            chunks[1].width,
+            chunks[1].height.min(1),
+        ),
+    );
     term_links::draw_drawer(frame, ui);
     super::progress::draw_drawer(frame, ui);
 }
@@ -495,7 +515,11 @@ mod tests {
                     "{output}"
                 );
                 if width >= 72 {
-                    assert!(pool_row.contains("g 待决 0｜p 进展"), "{output}");
+                    assert!(!pool_row.contains("g 待决"), "{output}");
+                    assert!(
+                        output.lines().last().unwrap().contains("g 待决 0 · p 进展"),
+                        "{output}"
+                    );
                 }
                 assert!(
                     UnicodeWidthStr::width(pool_row.trim_end()) <= ui.transcript_size.0 as usize
