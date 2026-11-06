@@ -155,14 +155,6 @@ pub(super) fn draw_hint(frame: &mut Frame, ui: &mut UiState, area: Rect) {
                 .sum();
             match span.content.as_ref() {
                 "g" => ui.progress.pending_hit = Some(Rect::new(x, area.y, hit_width, 1)),
-                "p" => {
-                    if let Some(task) = status_task(ui) {
-                        let id = task.id.clone();
-                        ui.progress
-                            .hits
-                            .push((Rect::new(x, area.y, hit_width, 1), id));
-                    }
-                }
                 _ => {}
             }
             x += width;
@@ -376,7 +368,7 @@ mod tests {
                         .lines()
                         .last()
                         .unwrap()
-                        .contains(&format!("g 待决 {count} · p 进展"))
+                        .contains(&format!("g 待决 {count}"))
                 },
                 "{shown}"
             );
@@ -439,11 +431,11 @@ mod tests {
         assert!(frame_text(&terminal).contains("进展：任务-latest"));
         key(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         ui.input.clear();
-        assert!(key(
+        assert!(!key(
             &mut ui,
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)
         ));
-        assert_eq!(ui.progress.selected.as_deref(), Some("latest"));
+        assert!(!open(&ui));
     }
 
     #[test]
@@ -487,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn progress_keyboard_is_modal_preserves_composer_and_reaches_clipped_tasks() {
+    fn progress_drawer_is_modal_preserves_composer_and_reaches_clipped_tasks() {
         let mut ui = sample();
         ui.bubbles.clear();
         ui.tasks.sync(vec![
@@ -501,23 +493,27 @@ mod tests {
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)
         ));
         ui.input.clear();
-        assert!(key(
+        assert!(!key(
             &mut ui,
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)
         ));
+        let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        let first = ui.progress.hits[0].0;
+        assert!(click(&mut ui, first.x, first.y));
         ui.input = "保留输入".into();
         assert!(key(
             &mut ui,
             KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
         ));
-        assert_eq!(ui.progress.selected.as_deref(), Some("b"));
+        assert_eq!(ui.progress.selected.as_deref(), Some("a"));
         assert!(key(
             &mut ui,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
         ));
         assert_eq!(ui.input, "保留输入");
         key(&mut ui, KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
-        assert_eq!(ui.progress.selected.as_deref(), Some("a"));
+        assert_eq!(ui.progress.selected.as_deref(), Some("b"));
         key(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!open(&ui));
         assert_eq!(ui.input, "保留输入");
@@ -537,11 +533,10 @@ mod tests {
             &"内部细节\n".repeat(40),
             false,
         );
-        key(
-            &mut ui,
-            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
-        );
         let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        let first = ui.progress.hits[0].0;
+        assert!(click(&mut ui, first.x, first.y));
         terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
         assert!(ui.progress.max_scroll > 0);
         for _ in 0..100 {
@@ -620,12 +615,11 @@ mod tests {
                 }
                 assert_eq!(geometry.get_or_insert(rects.clone()), &rects);
             }
-            key(
-                &mut ui,
-                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
-            );
-            terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
-            key(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            if let Some(rect) = ui.progress.hits.first().map(|(rect, _)| *rect) {
+                assert!(click(&mut ui, rect.x, rect.y));
+                terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+                key(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            }
         }
     }
 
@@ -754,17 +748,6 @@ pub(super) fn key(ui: &mut UiState, key: KeyEvent) -> bool {
             }
             _ => {}
         }
-        return true;
-    }
-    if key.code == KeyCode::Char('p')
-        && key.modifiers.is_empty()
-        && enabled(ui)
-        && ui.input.is_empty()
-        && ui.images.is_empty()
-        && !super::term_links::drawer_open(ui)
-    {
-        ui.progress.selected = status_task(ui).map(|task| task.id.clone());
-        ui.progress.scroll = 0;
         return true;
     }
     false

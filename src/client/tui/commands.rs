@@ -700,7 +700,7 @@ mod boundary_tests {
     #[test]
     fn own_msg_ack_clears_pending_send() {
         let mut ui = sample();
-        ui.name = "永杰".into();
+        ui.name = "用户".into();
         ui.pending_send.push_back(PendingSend {
             id: "1".into(),
             text: "已发出".into(),
@@ -710,7 +710,7 @@ mod boundary_tests {
             ServerMsg::Msg {
                 id: "1".into(),
                 scope: Scope::Room,
-                from: "永杰".into(),
+                from: "用户".into(),
                 to: None,
                 text: "已发出".into(),
                 ts: 1,

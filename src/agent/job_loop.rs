@@ -960,18 +960,18 @@ pub(crate) fn is_user_wait(text: &str) -> bool {
 /// 自动续派换不出这些，直接停给人，不算技术障碍。
 pub(crate) fn needs_user_input(text: &str) -> bool {
     const CUES: &[&str] = &[
-        "需要永杰提供",
+        "需要用户提供",
         "需要你提供",
-        "请永杰提供",
+        "请用户提供",
         "请你提供",
         "请提供",
         "请发当前",
         "请发我",
         "请在已登录",
-        "需要永杰介入",
+        "需要用户介入",
         "需要你介入",
-        "需要永杰发",
-        "需永杰提供",
+        "需要用户发",
+        "需用户提供",
         "未登录",
         "need you to provide",
         "please provide",
@@ -1466,7 +1466,7 @@ RUMI_LOOP {"decision":"continue","task":"实施下一片","checkpoint":{"accepta
     #[test]
     fn asking_the_user_for_info_blocks_instead_of_auto_continuing() {
         for reason in [
-            "预览渲染超时；需要永杰提供已登录的列表页预览地址",
+            "预览渲染超时；需要用户提供已登录的列表页预览地址",
             "直开浏览器未登录，请发当前列表页的预览地址",
         ] {
             let text = format!("未完成\nRUMI_LOOP {{\"decision\":\"blocked\",\"blocker_kind\":\"technical\",\"reason\":{}}}",

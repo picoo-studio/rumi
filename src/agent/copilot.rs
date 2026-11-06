@@ -2924,7 +2924,7 @@ custom-context
             assert!(prompt.contains("已有授权且范围内的唯一可行下一步直接执行"));
             assert!(prompt.contains("不设置强制人工验收关口"));
             assert!(prompt.contains("未通过、未验证或缺证据时 blocked 并保留结果"));
-            assert!(prompt.contains("只有确需永杰决定时"));
+            assert!(prompt.contains("只有确需用户决定时"));
             assert!(prompt.contains(crate::agent::prompt::EXECUTION_CONTRACT));
         }
     }

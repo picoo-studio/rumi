@@ -82,7 +82,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     if !ui.toast.is_empty() && !delete_confirm {
         if ui.tasks.page == super::tasks::Page::Current && !ui.name.is_empty() && !ui.busy {
             let actions: Vec<(&str, &str)> = if pending_count > 0 {
-                vec![("g", &pending), ("p", "进展")]
+                vec![("g", &pending)]
             } else {
                 Vec::new()
             };
@@ -134,7 +134,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     let mut actions = Vec::new();
     if ui.tasks.page == super::tasks::Page::Current && !ui.name.is_empty() && link.is_none() {
         if pending_count > 0 {
-            actions.extend([("g", pending.as_str()), ("p", "进展")]);
+            actions.push(("g", pending.as_str()));
         }
     }
     if tasks {

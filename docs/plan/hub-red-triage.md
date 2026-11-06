@@ -30,7 +30,7 @@ hub 专项：132 过、3 败；本批 16/18 通过，另新增 legacy 显式恢�
 全量中本批 17/18 通过；relay 改为通过，但非本批 task_review_waits… 超时。
 改动尚未达到 hub 清零及无新增失败验收；全部留在未提交工作区。
 
-## 待永杰（不再试跑）
+## 待用户（不再试跑）
 1. dispatch_resumes… 仍超时，且新增 iteration_legacy_exhausted… 超时：恢复路径先持久合并要求可能遇到仅有旧归档、尚无任务记录的情况；选项：撤回该恢复路径改动 / 下一批补旧归档建档与恢复测试。
 2. room_agent_relay_reaches… 专项超时、全量通过：未确认时序或实现问题；选项：下一批隔离复现 / 暂保留未提交的行为断言。
 3. task_review_waits_for_rumi… 专项通过、全量超时：全量出现额外 hub 失败，不能认定无回归；选项：撤回测试等待助手改动并重新验收 / 下一批定位并行时序。
@@ -62,7 +62,7 @@ A 验证：全量 738 passed / 7 failed / 4 ignored；剩余七项为本批 B �
 | `tasks::tests::task_tabs_click_switches_full_pages_and_sends_only_selected_task_action` | 旧布局断言 / 改测试 | 不绑定顶部圆点旧行号或旧标题前缀；保留整页切换、选中任务控制、单条网络消息与聊天草稿恢复。 |
 | `workflow_ui::tests::memory_draft_and_local_scroll_preserve_hub_lifecycle_and_current_draft` | 缺陷 / 改代码与测试 | 任务页滚轮遗漏本地 workflow 路由；恢复独立滚动，真实鼠标事件验证画面变化、反向滚动、聊天草稿和聊天滚动不变、无 Hub 消息。 |
 
-首轮可执行 TUI 专项：240 passed / 0 failed。八项均在两次尝试上限内通过，无新增「待永杰」。
+首轮可执行 TUI 专项：240 passed / 0 failed。八项均在两次尝试上限内通过，无新增「待用户」。
 收尾连续两次 `cargo test` 均为 **745 passed / 0 failed / 4 ignored**；
 `cargo build --release` 通过。两次全量后 `target/` 一级目录与 A 验证前一致，
 未新增 `rumi-hist-*`、`rumi-scheduler-*` 或其他测试临时目录。

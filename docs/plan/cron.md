@@ -1,7 +1,7 @@
 # Cron 定时任务：Tasks 页右侧 Cron 页 + 对话引导创建 — 方案（草案）
 
 **状态：** 草案；5 项产品决策已拍板（见「已拍板」）；无待拍板分叉
-**需求来源：** 永杰 2026-11-02：Tasks 页右侧新增 Cron 页，可对话引导式创建定时任务；首个任务「每天清理一下最久远的 10 条聊天记录；清理前先分析一波，并反向思考 agents 策略改进和 rumi 机制改进，形成 PR 记录」
+**需求来源：** 用户 2026-11-02：Tasks 页右侧新增 Cron 页，可对话引导式创建定时任务；首个任务「每天清理一下最久远的 10 条聊天记录；清理前先分析一波，并反向思考 agents 策略改进和 rumi 机制改进，形成 PR 记录」
 **约束：** 用户不做技术判断；不设阻止 agent 往后跑的硬上限，机制引导优先；状态机/规则优先，本地模型只做填槽和分类；信息不丢（清理=先归档）；SMC 不提交代码
 **现有模型：** `src/jobs/task.rs`（TaskRecord / TaskSource / SourceKind）、`src/jobs/control.rs`、`src/hub/jobs.rs`（派发/归档）、`src/client/tui/tasks.rs`（Page::Current/Tasks，Tab 切换）、`src/client/tui/input.rs`（Tasks 页按键）、`docs/plan/task-card.md`
 

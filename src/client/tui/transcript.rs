@@ -1403,7 +1403,7 @@ mod tests {
         for replay in [false, true] {
             let mut ui = sample();
             ui.bubbles = vec![presence("bob 进入", ts)];
-            for (i, source) in ["Grok Bot", "max-aide", "永杰"].iter().enumerate() {
+            for (i, source) in ["Grok Bot", "max-aide", "用户"].iter().enumerate() {
                 let text = dispatch_notice(source, "检查完成");
                 let ts = ts + (i as u64 + 1) * 1_000;
                 if replay {
@@ -1421,7 +1421,7 @@ mod tests {
             let mut term = Terminal::new(backend).unwrap();
             term.draw(|f| draw(f, &mut ui)).unwrap();
             let text = frame_text(&term);
-            for (i, source) in ["Grok Bot", "max-aide", "永杰"].iter().enumerate() {
+            for (i, source) in ["Grok Bot", "max-aide", "用户"].iter().enumerate() {
                 let notice = format!("从 {source} 收到：检查完成");
                 let y = line_of(&text, &notice) as u16;
                 let x = first_glyph(&term, y).unwrap();
