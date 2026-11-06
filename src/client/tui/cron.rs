@@ -755,10 +755,29 @@ mod tests {
                     super::super::tasks::layout(frame, &mut ui, frame.area());
                 })
                 .unwrap();
-            assert_eq!(super::super::tests::cell_at(&terminal, "›"), Some(selected));
-            assert_eq!(terminal.backend().buffer()[title].symbol(), "s");
-            assert_eq!(super::super::tests::cell_at(&terminal, "待"), Some(heading));
-            assert_eq!(terminal.backend().buffer()[title].style(), task_style);
+            let cron_selected = super::super::tests::cell_at(&terminal, "›").unwrap();
+            let cron_title = (cron_selected.0 + 6, cron_selected.1);
+            assert_eq!(cron_selected.0, selected.0);
+            assert_eq!(terminal.backend().buffer()[cron_title].symbol(), "s");
+            let cron_heading = super::super::tests::cell_at(&terminal, "待").unwrap();
+            assert!(super::super::tests::frame_text(&terminal)
+                .lines()
+                .nth(cron_heading.1 as usize)
+                .unwrap()
+                .contains("待开始"));
+            assert_eq!(cron_selected.1 - cron_heading.1, selected.1 - heading.1);
+            assert_eq!(terminal.backend().buffer()[cron_title].style(), task_style);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+            assert!(super::super::tasks::click(
+                &mut ui,
+                Some(&tx),
+                cron_selected.0,
+                cron_selected.1,
+            ));
+            assert!(
+                rx.try_recv().is_err(),
+                "Cron selection must not control tasks"
+            );
             let list = ui.tasks.cron.list;
             for y in [list.y - 1, list.bottom()] {
                 for x in list.x..list.right() {

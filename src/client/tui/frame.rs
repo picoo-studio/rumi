@@ -456,8 +456,13 @@ mod tests {
                     .unwrap();
                 backend.flush().unwrap();
                 let output = String::from_utf8(output).unwrap();
+                let expected_background = match ui.palette.accent {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("48;2;{r};{g};{b}"),
+                    ratatui::style::Color::Reset if level == ColorLevel::None => "48;2;".into(),
+                    color => panic!("unexpected selection color: {color:?}"),
+                };
                 assert_eq!(
-                    output.contains("48;2;186;154;255"),
+                    output.contains(&expected_background),
                     selected && level == ColorLevel::TrueColor
                 );
                 assert_eq!(
@@ -601,7 +606,12 @@ mod tests {
             .find(|mark| mark.name == "bob")
             .unwrap()
             .x;
-        assert_eq!(y, 3, "circle keeps a blank row above and below");
+        assert!(y > 0 && y + 1 < ui.transcript_origin.1);
+        for row in [y - 1, y + 1] {
+            for col in 0..72 {
+                assert_eq!(baseline[(col, row)].symbol(), " ");
+            }
+        }
         assert_eq!(baseline[(name_x, y)].symbol(), "○");
         let geometry = (ui.transcript_origin, ui.transcript_size);
         for state in [

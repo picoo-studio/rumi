@@ -703,7 +703,11 @@ mod boundary_tests {
             from: crate::agent::prompt::TASK_FROM.into(),
             text: serde_json::json!({
                 "related_task": "",
-                "tasks": [{"id":"task-a","result":"1. 修复 2. 保留"}],
+                "tasks": [{
+                    "id":"task-a",
+                    "task":"等待用户确认方案",
+                    "result":"PRIVATE_RESULT: 1. 修复 2. 保留"
+                }],
                 "agents": [{"name":"worker","duty":"PRIVATE_DUTY"}],
             })
             .to_string(),
@@ -728,8 +732,9 @@ mod boundary_tests {
         for text in ["继续", "1", "好了没", "好了", "谢谢"] {
             assert!(!light_chat(&req, text), "{text}");
             let prompt = bot_prompt(crate::agent::prompt::DEFAULT_AGENT, &req, text).unwrap();
-            assert!(prompt.contains("task-a"), "{prompt}");
-            assert!(prompt.contains("1. 修复 2. 保留"), "{prompt}");
+            assert!(prompt.contains("等待用户确认方案"), "{prompt}");
+            assert!(!prompt.contains("PRIVATE_RESULT"), "{prompt}");
+            assert!(prompt.contains(text), "{prompt}");
             assert!(prompt.contains(crate::agent::prompt::TASK_CONTRACT));
         }
         req.transcript[0].text = r#"{"related_task":"task-a","tasks":[]}"#.into();
