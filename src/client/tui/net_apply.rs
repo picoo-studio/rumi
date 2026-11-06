@@ -822,7 +822,7 @@ mod boundary_tests {
             "runner-fiction 正在处理（排队中）",
             "冷启动中：加载 MCP 与索引",
             "正在运行中",
-            "读取文件 · fictional.rs",
+            "读取文件 fictional.rs",
         ] {
             apply_server(&mut ui, progress("job-fiction", Phase::Thinking, text));
             assert_eq!(ui.bubbles.len(), 2);
@@ -962,7 +962,7 @@ mod boundary_tests {
             text: text.into(),
         };
         worker
-            .send(progress(Phase::Thinking, "读取文件 · fictional.rs"))
+            .send(progress(Phase::Thinking, "读取文件 fictional.rs"))
             .await
             .unwrap();
         worker

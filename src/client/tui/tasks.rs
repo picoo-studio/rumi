@@ -3358,7 +3358,7 @@ mod tests {
                         ..Default::default()
                     })
                     .collect();
-                record.confirmation.as_mut().unwrap().step = 16;
+                record.confirmation.as_mut().unwrap().step = 9;
                 ui.tasks.sync(vec![record]);
                 open_task(&mut ui, "folded");
                 let mut terminal = Terminal::new(TestBackend::new(width, 120)).unwrap();
@@ -3372,13 +3372,13 @@ mod tests {
                         compact.contains(&format!("│.已折叠{}个步骤", count - 20)),
                         "{shown}"
                     );
-                    assert!(!shown.contains("step-016"), "{shown}");
-                    let first = shown.find("step-015").unwrap();
+                    assert!(!shown.contains("step-009"), "{shown}");
+                    let first = shown.find("step-008").unwrap();
                     let gap = shown.find("已折叠").unwrap();
-                    let last = shown.find(&format!("step-{:03}", count - 4)).unwrap();
+                    let last = shown.find(&format!("step-{:03}", count - 11)).unwrap();
                     assert!(first < gap && gap < last, "{shown}");
                 } else {
-                    assert!(shown.contains("step-016"), "{shown}");
+                    assert!(shown.contains("step-009"), "{shown}");
                     assert!(!shown.contains("已折叠"), "{shown}");
                 }
                 assert!(
@@ -3467,7 +3467,7 @@ mod tests {
                 let folded = rows.iter().position(|row| row.contains("已折叠"));
                 let after_folded = (count > 20).then(|| {
                     rows.iter()
-                        .position(|row| row.contains(&format!("step-{:04}", count - 4)))
+                        .position(|row| row.contains(&format!("step-{:04}", count - 11)))
                         .unwrap()
                 });
                 for (index, row) in rows.iter().enumerate().take(end + 1).skip(start) {

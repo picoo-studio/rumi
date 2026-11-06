@@ -321,14 +321,15 @@ pub fn prompt_for(
         + crate::agent::prompt::SAFETY_CONTRACT
         + &crate::agent::prompt::section_from(agent, "CONTEXT")?
         + &crate::agent::prompt::loop_contract(agent)
-        + crate::agent::prompt::PROGRESS_CONTRACT;
+        + &crate::agent::prompt::progress_contract(agent);
     let budget = TurnBudget::default();
     identity.push_str(&format!(
         "运行期预算：模型等待最多{}秒，单个工具等待最多{}秒；流式片段、心跳或重复进度不刷新预算。超时后核对已有结果并换路，工具副作用未知时不可直接重放。\n",
         budget.model.as_secs(), budget.tool.as_secs()
     ));
     if allow_tools || edit {
-        identity.push_str(crate::agent::prompt::EXECUTION_CONTRACT);
+        identity.push_str(&crate::agent::prompt::execution_contract(agent));
+        identity.push_str(&crate::agent::prompt::tool_efficiency(agent));
         identity.push_str("rumi_plan 可用时用它记任务卡：简单任务只填 goal+acceptance；多阶段才列步骤并随执行更新状态；不要另建重复的 SQL todos。每次只展开当前验收点。计划全部完成不等于整体任务已验收。\n");
     }
     let channel = if scope == Scope::Room {
@@ -643,7 +644,7 @@ fn tool_status(run: &ToolRun, elapsed: Option<Duration>, fallback: &'static str)
     let mut status = match run.keyword.as_deref() {
         Some(keyword) => {
             let mut status = run.label.to_string();
-            if keyword.chars().any(|ch| !ch.is_ascii()) {
+            if run.label == "读取文件" || keyword.chars().any(|ch| !ch.is_ascii()) {
                 status.push(' ');
             } else {
                 status.push_str(" · ");
@@ -2011,9 +2012,7 @@ fn turn_params(sid: &str, opts: &Opts) -> Value {
                 "mode": "customize",
                 "sections": {
                     "identity": {"action": "append", "content": identity},
-                    "tool_efficiency": {
-                        "action": "replace", "content": crate::agent::prompt::TOOL_EFFICIENCY
-                    }
+                    "tool_efficiency": {"action": "remove"}
                 }
             })
         };
@@ -3197,7 +3196,7 @@ custom-context
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "读取文件 · mod.rs")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "读取文件 mod.rs")));
         assert!(out
             .iter()
             .all(|e| !matches!(e, Ev::Status(s) if s.contains("/Users/"))));

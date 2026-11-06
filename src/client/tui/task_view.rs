@@ -325,8 +325,13 @@ pub(super) fn detail(
                 .map(|s| s.n)
         })
         .or_else(|| steps.last().map(|s| s.n));
-    let folded = steps.len().saturating_sub(20);
-    let step_visible = |index: usize| folded == 0 || index < 15 || index >= steps.len() - 5;
+    const FRONT_VISIBLE_STEPS: usize = 8;
+    const TAIL_VISIBLE_STEPS: usize = 12;
+    const MAX_VISIBLE_STEPS: usize = FRONT_VISIBLE_STEPS + TAIL_VISIBLE_STEPS;
+    let folded = steps.len().saturating_sub(MAX_VISIBLE_STEPS);
+    let step_visible = |index: usize| {
+        folded == 0 || index < FRONT_VISIBLE_STEPS || index >= steps.len() - TAIL_VISIBLE_STEPS
+    };
     let target_visible = steps
         .iter()
         .enumerate()
@@ -449,7 +454,7 @@ pub(super) fn detail(
         }));
         for (index, s) in steps.iter().enumerate() {
             if !step_visible(index) {
-                if index == 15 {
+                if index == FRONT_VISIBLE_STEPS {
                     out.push(Detail::FoldedSteps(folded));
                 }
                 continue;
@@ -702,7 +707,7 @@ mod tests {
                 .steps
                 .iter()
                 .enumerate()
-                .filter(|(index, _)| count <= 20 || *index < 15 || *index >= count as usize - 5)
+                .filter(|(index, _)| count <= 20 || *index < 8 || *index >= count as usize - 12)
                 .map(|(_, step)| {
                     (
                         step.status,
@@ -741,14 +746,14 @@ mod tests {
                         .iter()
                         .filter(|row| matches!(row, Detail::Step(..)))
                         .count(),
-                    15
+                    8
                 );
                 assert_eq!(
                     rows[gap + 1..]
                         .iter()
                         .filter(|row| matches!(row, Detail::Step(..)))
                         .count(),
-                    5
+                    12
                 );
             }
             assert_eq!(task, before);

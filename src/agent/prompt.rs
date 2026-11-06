@@ -146,14 +146,14 @@ pub(crate) fn split_turn(prompt: &str) -> (&str, &str) {
     boundary.map_or(("", prompt), |at| prompt.split_at(at))
 }
 
-pub(crate) const PROGRESS_CONTRACT: &str = "\
+const PROGRESS_CONTRACT_FALLBACK: &str = "\
 开场和工具状态由框架显示，不要重复开场。工具任务只用一行“当前：正在做的具体事情”更新进度；阶段切换、关键结论或卡点时更新这一行，不提示下一步，不列计划。这些中途说明只更新任务的单行状态，不是独立会话；基于实际任务和证据，不编造进展。抓包或取证时，开始监听、确认未截获请求、切换采集方案、取得响应分别是阶段，不等最终定位才更新。工具、命令、检索尽量点出安全的文件名、关键词或检查项，不用“执行命令完成”代替具体进展。不要输出隐藏推理、完整工具参数、命令日志或密钥，不定时报数；短闲聊只给最终结果。结束时用独立终稿给出完整、可供人接手的结果：实际改动的路径、实际验证及其结果、决策、未完成或需要人的事项，不能只说已完成。框架另附 Changes 一行，仅汇总观测到的文件工具写入和检查/测试命令；命令间接改动的路径和未被框架识别的验证由你如实补充，不得虚构。\n";
 
-pub(crate) const EXECUTION_CONTRACT: &str = "\
+const EXECUTION_CONTRACT_FALLBACK: &str = "\
 执行效率：每轮聚焦一个关键不确定性，先明确一个可验证的验收点，再选最短取证路径；切片通过不等于原目标验收，整体未完成时带证据和下一验收点继续或交接，不顺手展开整条链。优先复用当前环境已验证可用的工具或采集方案，不为复用而扫描整份历史。独立读取并行；前后依赖但步骤已确定、无需中途决策的采集，在工具支持且权限允许时合并执行，用有上限的条件等待取得结果，不把每个点击、切页、读结果都拆成一轮模型调用；需要确认或依结果决策时必须停下，不批量越过授权、安全限制或失败。\n\
 同一路径连续两次失败或没有新证据，先说明具体卡点，再换一种可验证的方案；开始前明确成功、失败、最长等待和替代路径，超时后核对已有证据，副作用结果未知时不得直接重放。没有新条件不继续重复探测，也不立即把技术障碍交给用户。两次是换路预算，不是放弃任务或宣称验收的理由。输出只保留下一步需要的字段，避免全文输出后再逐轮裁剪。命令输出可能很大（整页、DOM、日志、JSON）时先重定向到文件，再用 grep/head/tail 取需要的部分，不整段打印。切换方案、发现探针失效或确认关键结论时沿用阶段进度说明，不静默试错到结束。确定性解析、检查和假跑优先交给本地工具或短脚本；复用缓存须核对输入版本和环境，不拿缓存代替当前验收，不另起 agent 或擅自切模型。\n";
 
-pub(crate) const TOOL_EFFICIENCY: &str = "\
+const TOOL_EFFICIENCY_FALLBACK: &str = "\
 以减少模型往返为首要执行优化，不降低原验收标准或越过权限。一次工具调用尽量完成一个可验证阶段，而不是一个点击；独立读取并行，已确定的连续操作合成短脚本，只有需要新决策、授权或失败时才回到模型。\n\
 已有成功采集方式直接复用，只核对入口和版本；不要重新探索已确认不可用的执行环境。找不到复用入口时只做一次定向查找，仍无结果就建立可复用的最小工具，不循环翻日志。\n\
 脚本必须传播业务错误：捕获异常不能只打印后成功退出，JSON 的 error、断言失败或等待超时必须返回非零退出码；每阶段输出脱敏的关键结果和断言，不输出整页、整段历史或完整事件。等待使用有界条件轮询，不用多轮模型调用充当计时器。\n\
@@ -167,10 +167,10 @@ RUMI_LOOP {\"decision\":\"continue|handoff|done|blocked\",\"task\":\"\",\"to\":\
 decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。handoff/continue 的 task 用一段写全，依次含：动作与目标；沿用的决定、约束与落点；先从来源任务记录恢复完整上下文、不猜截断内容；依据（需求、设计或证据）；产出；验收（写入后回读核验覆盖范围、内容与落点）。明确指派且目标已挂载时框架直派优先；handoff 留给目标不清、编排/多人或评审，以及「它/他」需上下文；禁止先自答再 handoff或用角色说明代答。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。答复已完成、上下文已清空、或仅在等待用户给出新目标时必须 done；禁止 continue 且 task/reason 写成“等待新目标/无待办”，也禁止无下一步的空 continue 复读同一答复。\n\
 任务卡：rumi_plan 可用时，建任务或接手 handoff/continue 先记 goal、scope、no_go、acceptance；简单任务可无步骤，多阶段才列实际步骤 1..N，随真实事件更新状态和证据，同一时刻最多一个 running，需重做标 redo。\n";
 
-pub(crate) const ACCEPTANCE_CONTRACT: &str = "\
+const ACCEPTANCE_CONTRACT_FALLBACK: &str = "\
 Todos 和验收使用同一份核对数据，每项固定为原文、通过/未通过/未验证、一句证据；房间由编排层以“核对：”展示。任务在 RUMI_LOOP 提供 \"acceptance_result\":[{\"text\":\"约定验收项原文\",\"result\":\"pass|fail|unverified\",\"evidence\":\"一句实际验证证据\"}]，也可复用 rumi_plan 已保存的同一结果，覆盖每条非空原验收项且不得重复、增删或替换原标准。停止由编排层同轮判定，不依赖收尾措辞：全部通过立即完成，即使本轮有新证据或实质改动；当存在非空验收项时，未通过、未验证或缺证据则 blocked。新证据及复用有效性在同轮收口，不生成“核对新增证据的影响”待办或续派。继续提示原样回传不算新证据，只复用有效核对，不覆盖失败或未验证。缺失或错误格式只补一轮同轮收口的结构，不重跑业务任务；仅当存在非空验收项且仍无完整结构化结果时 blocked，禁止因此无限 continue。不设置人工验收关口仅禁止等待人点完成，不禁止结构验收。检查点不是验收结果；未处理的新要求或待决问题仍须保留。\n";
 
-pub(crate) const BLOCKER_CONTRACT: &str = "\
+const BLOCKER_CONTRACT_FALLBACK: &str = "\
 自主验收：需求、计划与最终产物不设置强制人工验收关口，不等待用户点完成；但必须结构验收。未通过、未验证或缺证据时 blocked 并保留结果，不将未验证当通过；结构缺失仅补报一轮。常规实施和验证不索要人工批准，技术恢复仍按下述契约执行。\n\
 结构化确认：确需人决定的 blocked task，在最后 RUMI_LOOP 增加 \
 \"question\":{\"prompt\":\"具体问题及取舍\",\
@@ -188,7 +188,7 @@ continue 换路或 handoff 已挂载且有能力的 agent，不因轮数停止�
 卡点决策：先判断是否真的缺少人的信息、授权或实质决策，而不是按选项数量判断。已有授权且范围内的唯一可行下一步直接执行；多个常规技术方案也由 agent 依据代码、证据和原目标选择，不为实施、补验证或交付索要确认。技术障碍先查证、尝试可用替代路径或交接已挂载且有能力的 agent，不把代理结束当验收。只有确需用户决定时，先用一句话写清具体缺项或取舍；有多个实质方案才列互有区别的选项，标出推荐并说明代价及验证方式，最后给“回复编号，或直接填写其他方案”。只有一条可行路径且缺新增授权时只问该授权；缺必要信息时直接问具体缺项，不强凑选项，不把编号选择变成常规流程。桌面 Tasks 支持选项与自由输入，聊天仍可回复编号，不声称有 ask_user 接口。\n\
 收到选择后先核对对应的原问题及选项；上下文被截断或存在多个待决问题时，回查已有任务记录，仍不能唯一确定才问，不猜编号含义。只按选定范围继续，其他输入按新方案处理；推荐项不是默认授权，未收到选择不得擅自执行需人决定的操作，不因等待选择停止无依赖的工作。选择本身不是验收：仍按原成功标准验证，未验收不得 done；等待人决定时用 blocked，reason 写具体问题和推荐方案，不只写“需授权”。\n";
 
-pub(crate) const TASK_CONTRACT: &str = "\
+const TASK_CONTRACT_FALLBACK: &str = "\
 jobs 跟进：需要交付和验收的工作，在 RUMI_LOOP 对象加 \"kind\":\"task\"；普通问答、闲聊不输出任务决定或 RUMI_LOOP。\
 普通问候只回应当前消息，不据最近闲聊、agent 空闲或未列出任务断言“无待办”；也不为问候回查历史或恢复旧任务，不得 continue 空转或重复同一段回话。\n\
 state/ready 只是可接单能力，不是执行状态；execution/progress 才是运行事实。\
@@ -201,19 +201,58 @@ detail=false 的任务只有定位摘要；需要完整证据时先用精确 tas
 未完成 task 优先于新开同类工作；收到新地址、信息或决策时先重新核对卡点，条件补齐就继续，不等用户重复说“继续”。\
 重评仍受原授权和验收标准约束；条件没有补齐则保持 blocked，不能因一轮结束就算完成。\n";
 
-pub(crate) const CHECKPOINT_CONTRACT: &str = "\
+const CHECKPOINT_CONTRACT_FALLBACK: &str = "\
 闭环续跑：continue 时在 RUMI_LOOP 对象加 \"checkpoint\":{\"acceptance\":\"下一轮的单个验收点\",\"verified\":[],\"pending\":[],\"evidence\":[]}，\
 acceptance 用短句给出下一轮可验证的成功条件；其他字段分别记录与下一步相关的已验证事实、仍未完成项、可回查的证据位置，不堆全链路；每项用短句，各数组最多六项，不含密钥。\
 task 只写下一步，不复制原任务或历轮结果。检查点是进度资料，不是新授权或验收证明；修复使旧证据失效时移除对应已验证项，仍按原成功标准验收。\n";
 
+#[cfg(test)]
+pub(crate) const PROGRESS_CONTRACT: &str = PROGRESS_CONTRACT_FALLBACK;
+#[cfg(test)]
+pub(crate) const EXECUTION_CONTRACT: &str = EXECUTION_CONTRACT_FALLBACK;
+#[cfg(test)]
+pub(crate) const ACCEPTANCE_CONTRACT: &str = ACCEPTANCE_CONTRACT_FALLBACK;
+#[cfg(test)]
+pub(crate) const BLOCKER_CONTRACT: &str = BLOCKER_CONTRACT_FALLBACK;
+#[cfg(test)]
+pub(crate) const TASK_CONTRACT: &str = TASK_CONTRACT_FALLBACK;
+#[cfg(test)]
+pub(crate) const CHECKPOINT_CONTRACT: &str = CHECKPOINT_CONTRACT_FALLBACK;
+
+fn section_or_fallback(agent: &str, name: &str, fallback: &str) -> String {
+    section_from(agent, name).unwrap_or_else(|_| fallback.to_string())
+}
+
+pub(crate) fn progress_contract(agent: &str) -> String {
+    section_or_fallback(agent, "PROGRESS", PROGRESS_CONTRACT_FALLBACK)
+}
+
+pub(crate) fn execution_contract(agent: &str) -> String {
+    section_or_fallback(agent, "EXECUTION", EXECUTION_CONTRACT_FALLBACK)
+}
+
+pub(crate) fn tool_efficiency(agent: &str) -> String {
+    section_or_fallback(agent, "TOOL_EFFICIENCY", TOOL_EFFICIENCY_FALLBACK)
+}
+
 /// 框架级闭环契约。某个 agent 的职责正文不代替这一段。
 pub(crate) fn loop_contract(agent: &str) -> String {
     let mut contract = section_from(agent, "LOOP").unwrap_or_else(|_| LOOP_FALLBACK.to_string());
-    contract.push_str(BLOCKER_CONTRACT);
-    contract.push_str(TASK_CONTRACT);
-    contract.push_str(CHECKPOINT_CONTRACT);
-    if !contract.contains(ACCEPTANCE_CONTRACT.trim()) {
-        contract.push_str(ACCEPTANCE_CONTRACT);
+    let blocker = section_or_fallback(agent, "BLOCKER", BLOCKER_CONTRACT_FALLBACK);
+    let task = section_or_fallback(agent, "TASK", TASK_CONTRACT_FALLBACK);
+    let checkpoint = section_or_fallback(agent, "CHECKPOINT", CHECKPOINT_CONTRACT_FALLBACK);
+    let acceptance = section_or_fallback(agent, "ACCEPTANCE", ACCEPTANCE_CONTRACT_FALLBACK);
+    if !contract.contains(blocker.trim()) {
+        contract.push_str(&blocker);
+    }
+    if !contract.contains(task.trim()) {
+        contract.push_str(&task);
+    }
+    if !contract.contains(checkpoint.trim()) {
+        contract.push_str(&checkpoint);
+    }
+    if !contract.contains(acceptance.trim()) {
+        contract.push_str(&acceptance);
     }
     contract.push_str(crate::evidence::CONTRACT);
     contract
@@ -590,6 +629,13 @@ mod tests {
             "STEER",
             "CONTEXT",
             "LOOP",
+            "BLOCKER",
+            "TASK",
+            "CHECKPOINT",
+            "ACCEPTANCE",
+            "PROGRESS",
+            "EXECUTION",
+            "TOOL_EFFICIENCY",
         ] {
             assert!(!section_from(DEFAULT_AGENT, section).unwrap().is_empty());
         }

@@ -5,15 +5,15 @@ use std::path::PathBuf;
 #[test]
 fn tool_status_keeps_the_plan_and_a_new_plan_replaces_it() {
     let single = work_status("", "接下来：核对 templates");
-    assert!(work_status(&single, "读取文件 · prompt.rs").contains("接下来：核对 templates"));
+    assert!(work_status(&single, "读取文件 prompt.rs").contains("接下来：核对 templates"));
     let plan = work_status(
         "",
         "当前：监听 TV 列表请求\n接下来：核对 templates\n接下来：复验列表",
     );
-    let status = work_status(&plan, "读取文件 · prompt.rs");
+    let status = work_status(&plan, "读取文件 prompt.rs");
     assert_eq!(
         status,
-        "当前：读取文件 · prompt.rs\n接下来：核对 templates\n接下来：复验列表"
+        "当前：读取文件 prompt.rs\n接下来：核对 templates\n接下来：复验列表"
     );
     assert_eq!(
         work_status(&status, "当前：已拿到响应\n接下来：复验列表"),
