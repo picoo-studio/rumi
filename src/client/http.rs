@@ -1520,15 +1520,7 @@ mod tests {
         }
     }
 
-    fn scratch() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rumi-http-{}-{}",
-            std::process::id(),
-            crate::protocol::nid()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_util::scratch;
 
     async fn start_serve(token: &str) -> (u16, tokio::task::JoinHandle<()>) {
         start_serve_with_allow(token, &[]).await

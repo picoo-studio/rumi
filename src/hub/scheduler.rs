@@ -259,10 +259,7 @@ mod tests {
     use super::*;
 
     async fn hub() -> Hub {
-        let data = std::env::current_dir()
-            .unwrap()
-            .join("target")
-            .join(format!("rumi-scheduler-{}", nid()));
+        let data = crate::test_util::scratch();
         start_hub("127.0.0.1", 0, String::new(), data)
             .await
             .unwrap()

@@ -34,3 +34,35 @@ hub 专项：132 过、3 败；本批 16/18 通过，另新增 legacy 显式恢�
 1. dispatch_resumes… 仍超时，且新增 iteration_legacy_exhausted… 超时：恢复路径先持久合并要求可能遇到仅有旧归档、尚无任务记录的情况；选项：撤回该恢复路径改动 / 下一批补旧归档建档与恢复测试。
 2. room_agent_relay_reaches… 专项超时、全量通过：未确认时序或实现问题；选项：下一批隔离复现 / 暂保留未提交的行为断言。
 3. task_review_waits_for_rumi… 专项通过、全量超时：全量出现额外 hub 失败，不能认定无回归；选项：撤回测试等待助手改动并重新验收 / 下一批定位并行时序。
+
+## 测试临时目录收口
+
+测试夹具统一复用仅在 `cfg(test)` 下编译的 `crate::test_util::scratch()`，目录为
+`std::env::temp_dir()/rumi-test/<pid>-<nid>`，不再在 `target/` 写历史或调度夹具。
+每个测试进程首次调用时用 `Once` 清理该根目录下修改时间超过一小时的目录；
+不跟随符号链接，不删除普通文件。测试可继续主动删除自身目录，异常中断留下的目录由后续测试进程回收。
+清理失败会显式使测试失败，不静默积累。
+
+A 验证：全量 738 passed / 7 failed / 4 ignored；剩余七项为本批 B 的 TUI 测试。
+全量前后比较 `target/` 的一级目录，未新增测试临时目录；hub WAIT 未改。
+
+## TUI 八项清零
+
+以下判断置信度均为高：布局与摘要行为可由当前实现及已有专项测试交叉核对，
+滚轮缺陷可由真实输入事件复现。没有变更 Cron 纯展示、Pn 优先级或步骤区过滤约定。
+
+| 测试（`client::tui::` 下） | 分类 / 处理 | 依据与保留的验收行为 |
+| --- | --- | --- |
+| `activity::tests::latest_progress_and_global_pool_stay_pinned_in_narrow_frames` | 旧布局断言 / 改测试 | 进度已并入顶部任务池行；保留窄屏可见、裁剪与位置稳定校验。 |
+| `activity::tests::progress_stays_with_live_bubble_while_pool_geometry_is_constant` | 旧布局断言 / 改测试 | 固定几何只针对池圆点，不包含变长进度；保留滚动、动画和状态切换校验。 |
+| `cron::tests::cron_and_task_lists_share_geometry_headers_and_selection_style` | 旧布局断言 / 改测试 | 两页外壳高度不同，不要求绝对行号相同；保留横向对齐、分组、选中样式，并验证选择 Cron 不发送任务控制。 |
+| `frame::tests::pool_aligns_with_names_and_only_its_row_changes_with_execution_state` | 旧布局断言 / 改测试 | 不固定圆点绝对行号；验证上下留白、姓名对齐、执行状态变化不扰动其他行。 |
+| `frame::tests::selection_terminal_backend_emits_background_or_no_color_reverse` | 脆弱颜色断言 / 改测试 | 本次基线已通过，但断言硬编码旧 RGB；改用实际主题 accent，保留彩色背景和无色反显输出校验。 |
+| `jobs_run::boundary_tests::lightweight_routing_preserves_task_followups_and_ambiguous_choices` | 旧摘要夹具 / 改测试 | 普通任务池概述不展开完整结果或裸任务 ID；验证跟进与模糊选项不走闲聊、保留下一步和任务契约、不泄露完整结果。 |
+| `tasks::tests::task_tabs_click_switches_full_pages_and_sends_only_selected_task_action` | 旧布局断言 / 改测试 | 不绑定顶部圆点旧行号或旧标题前缀；保留整页切换、选中任务控制、单条网络消息与聊天草稿恢复。 |
+| `workflow_ui::tests::memory_draft_and_local_scroll_preserve_hub_lifecycle_and_current_draft` | 缺陷 / 改代码与测试 | 任务页滚轮遗漏本地 workflow 路由；恢复独立滚动，真实鼠标事件验证画面变化、反向滚动、聊天草稿和聊天滚动不变、无 Hub 消息。 |
+
+首轮可执行 TUI 专项：240 passed / 0 failed。八项均在两次尝试上限内通过，无新增「待永杰」。
+收尾连续两次 `cargo test` 均为 **745 passed / 0 failed / 4 ignored**；
+`cargo build --release` 通过。两次全量后 `target/` 一级目录与 A 验证前一致，
+未新增 `rumi-hist-*`、`rumi-scheduler-*` 或其他测试临时目录。

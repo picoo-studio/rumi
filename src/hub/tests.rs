@@ -3,7 +3,6 @@
 use super::*;
 use crate::protocol::STOPPED;
 use crate::wire::{read_msg, write_msg};
-use std::path::PathBuf;
 use tokio::net::TcpStream;
 use tokio::time::{timeout, Duration};
 
@@ -132,14 +131,7 @@ fn write_duty(dir: &Path, name: &str, body: &str) {
     std::fs::write(agents.join(format!("{name}.md")), body).unwrap();
 }
 
-fn scratch() -> PathBuf {
-    let dir = std::env::current_dir()
-        .unwrap()
-        .join("target")
-        .join(format!("rumi-hist-{}-{}", std::process::id(), nid()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use crate::test_util::scratch;
 
 fn task_state(transcript: &[Line]) -> serde_json::Value {
     serde_json::from_str(

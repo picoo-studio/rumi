@@ -589,17 +589,7 @@ fn escape_into(out: &mut String, text: &str) {
 mod tests {
     use super::*;
     use crate::protocol::{now_ms, Hist, Phase, Scope};
-    use std::path::PathBuf;
-
-    fn scratch() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rumi-log-{}-{}",
-            std::process::id(),
-            crate::protocol::nid()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_util::scratch;
 
     #[test]
     fn turn_is_append_and_tail_skips_current() {

@@ -1,20 +1,13 @@
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::time::Duration;
 
     use rumi_core::client::{Client, Join};
     use rumi_core::protocol::{ClientMsg, Phase, Scope, ServerMsg};
 
     use crate::hub::start_hub;
-    use crate::protocol::nid;
 
-    fn scratch() -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("rumi-core-client-{}-{}", std::process::id(), nid()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_util::scratch;
 
     async fn until<F>(client: &mut Client, mut pred: F) -> ServerMsg
     where

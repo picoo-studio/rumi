@@ -681,22 +681,49 @@ mod tests {
             })
             .unwrap();
         route(&mut ui, &format!("show {}", id.0));
-        render(&mut ui);
+        let before_scroll = render(&mut ui);
         let detail = ui.tasks.workflow.detail_area;
-        tasks::wheel(
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let mut hist = super::super::InputHist::default();
+        let mut inflight = None;
+        super::super::input::handle_key(
+            &mut ui,
+            crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::ScrollDown,
+                column: detail.x,
+                row: detail.y,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            }),
+            &mut hist,
+            Some(&tx),
+            &mut inflight,
+        );
+        assert!(ui.tasks.workflow.detail_scroll > 0);
+        assert_ne!(render(&mut ui), before_scroll);
+        assert_eq!(ui.tasks.workflow.offset, 0);
+        assert_eq!(ui.scroll, 7);
+        assert_eq!(ui.input, "current draft");
+        assert!(
+            rx.try_recv().is_err(),
+            "local scrolling must not send Hub messages"
+        );
+        assert!(tasks::wheel(
             &mut ui,
             detail.x,
             detail.y,
-            crossterm::event::MouseEventKind::ScrollDown,
-        );
-        assert!(ui.tasks.workflow.detail_scroll > 0);
-        assert_eq!(ui.tasks.workflow.offset, 0);
+            crossterm::event::MouseEventKind::ScrollUp,
+        ));
+        assert_eq!(ui.tasks.workflow.detail_scroll, 0);
         assert_eq!(ui.scroll, 7);
         assert_eq!(ui.input, "current draft");
         route(&mut ui, "cancel");
         assert_eq!(
             ui.tasks.workflow.detail.as_ref().unwrap().snapshot.stage,
             WorkflowStage::Cancelled
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "local cancellation must not send Hub messages"
         );
     }
 

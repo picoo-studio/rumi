@@ -391,7 +391,6 @@ mod tests {
 
     use super::*;
     use crate::hub::start_hub;
-    use crate::protocol::nid;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_string()).collect()
@@ -754,11 +753,7 @@ mod tests {
         ));
     }
 
-    fn scratch() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rumi-send-{}-{}", std::process::id(), nid()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_util::scratch;
 
     fn opts(port: u16, data: &Path, text: &str) -> SendOpts {
         SendOpts {

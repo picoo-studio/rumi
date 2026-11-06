@@ -38,9 +38,7 @@ mod tests {
 
     #[test]
     fn plan_snapshot_round_trips_and_corruption_keeps_legacy_error_logging() {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("job-plan-boundary-{}", crate::protocol::nid()));
+        let dir = crate::test_util::scratch();
         let items = vec![Todo {
             id: "one".into(),
             title: "mock".into(),

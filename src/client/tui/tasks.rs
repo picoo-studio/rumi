@@ -1679,6 +1679,21 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
     if !ui.tasks.page_area.contains((x, y).into()) {
         return true;
     }
+    if !ui.tasks.workflow.records.is_empty() || ui.tasks.workflow.detail.is_some() {
+        match kind {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                workflow_ui::scroll(
+                    &mut ui.tasks.workflow,
+                    x,
+                    y,
+                    kind == MouseEventKind::ScrollUp,
+                    3,
+                );
+            }
+            _ => {}
+        }
+        return true;
+    }
     if ui.tasks.agent_bar.contains((x, y).into()) {
         let selected = ui
             .tasks
@@ -2960,8 +2975,8 @@ mod tests {
             ["Current", "Tasks", "Cron"]
         );
         assert!(text(&terminal).lines().nth(1).unwrap().trim().is_empty());
-        assert!(text(&terminal).lines().nth(2).unwrap().trim().is_empty());
-        assert_eq!(text(&terminal).lines().nth(3).unwrap().trim(), "○/○/○");
+        let pool = super::super::tests::cell_at(&terminal, "○/○/○").unwrap();
+        assert!(pool.1 < ui.transcript_origin.1);
         assert!(!click(&mut ui, None, 1, 1));
         assert!(!click(&mut ui, None, 1, 2));
         assert!(!click(&mut ui, None, 1, 3));
@@ -2973,7 +2988,7 @@ mod tests {
             .unwrap();
         assert!(ui.tasks.list.y > ui.tasks.agent_bar.y);
         let rendered = text(&terminal);
-        assert!(rendered.contains("[ ] goal-first"));
+        assert!(rendered.contains("goal-first"));
         assert!(!rendered.contains("任务名｜状态｜阻塞｜下一步"));
         assert!(ui.transcript_size.0 > 0 && ui.transcript_size.1 > 0);
         assert_eq!(ui.tasks.page_area.width, 120);

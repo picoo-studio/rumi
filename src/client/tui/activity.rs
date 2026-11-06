@@ -241,7 +241,10 @@ mod tests {
                     term.draw(|f| frame::draw(f, &mut ui)).unwrap();
                     let output = frame_text(&term);
                     let rows: Vec<_> = output.lines().collect();
-                    let symbol = pool_line(&ui, width).to_string();
+                    let symbol: String = pool_spans(&ui)
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect();
                     let y = rows.iter().position(|row| row.contains(&symbol)).unwrap();
                     let x = rows[y].find(&symbol).unwrap();
                     let current = (x, y, symbol.width(), 1);
@@ -251,7 +254,7 @@ mod tests {
                         .iter()
                         .position(|row| row.contains(super::super::transcript::SPIN[spin]));
                     if width >= 20 {
-                        assert!(progress_y.is_some_and(|row| row != y), "{output}");
+                        assert_eq!(progress_y, Some(y), "{output}");
                     }
                     if width >= 40 {
                         assert!(output.contains(status), "{output}");
@@ -439,7 +442,7 @@ mod tests {
                         .lines()
                         .position(|row| row.contains("正在思考中"))
                         .unwrap();
-                    assert!(progress_y > circle_y, "{output}");
+                    assert_eq!(progress_y, circle_y, "{output}");
                 }
                 assert!(row.trim_end().width() <= ui.transcript_size.0 as usize);
                 assert!(buffer[(right, circle_y as u16)].symbol().trim().is_empty());

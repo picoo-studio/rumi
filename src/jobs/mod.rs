@@ -646,15 +646,7 @@ extern "C" {
 mod tests {
     use super::*;
 
-    fn scratch() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rumi-jobs-{}-{}",
-            std::process::id(),
-            crate::protocol::nid()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_util::scratch;
 
     #[test]
     fn task_area_same_millisecond_continuations_choose_the_leaf_not_lexical_id() {
