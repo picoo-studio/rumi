@@ -1518,6 +1518,13 @@ impl Inner {
     pub(super) fn launch(&mut self, id: &str) {
         let record = crate::jobs::task::owner(&self.data, id)
             .and_then(|owner| crate::jobs::task::load(&self.data, &owner));
+        if self.jobs.get(id).is_some_and(|job| {
+            record.as_ref().is_some_and(|record| {
+                crate::jobs::task::answer_withdrawn(record, &job.submission_id)
+            })
+        }) {
+            return;
+        }
         // A follow-up may have been queued before its predecessor declared the plan.
         if let Some(job) = self
             .jobs

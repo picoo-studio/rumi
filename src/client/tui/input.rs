@@ -236,7 +236,6 @@ pub(super) fn handle_key(
                     if !moved
                         && (tasks::click(ui, net_tx, mouse.column, mouse.row)
                             || super::progress::click(ui, mouse.column, mouse.row)
-                            || frame::click_active(ui, mouse.column, mouse.row)
                             || term_links::click(ui, net_tx, mouse.column, mouse.row))
                     {
                         return false;

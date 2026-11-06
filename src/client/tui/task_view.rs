@@ -125,7 +125,14 @@ pub(super) fn steps_or_plan(task: &Task, _plan: Option<&[Todo]>) -> Vec<TaskStep
 
 fn decision(out: &mut Vec<Detail>, confirmation: &crate::protocol::TaskConfirmation) {
     if let Some(answer) = &confirmation.answer {
-        out.push(Detail::Meta("  决策 · 已提交".into()));
+        out.push(Detail::Meta(
+            if confirmation.withdrawn {
+                "  决策 · 已撤回（旧链接已失效）"
+            } else {
+                "  决策 · 已提交"
+            }
+            .into(),
+        ));
         out.push(Detail::Body(format!("  {}", confirmation.question.prompt)));
         if let Some(option) = confirmation
             .question

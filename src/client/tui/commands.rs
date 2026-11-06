@@ -472,7 +472,7 @@ mod boundary_tests {
         assert!(ui.bubbles.iter().all(|b| b.scope != Scope::Room));
         assert!(ui.bubbles.iter().any(|b| b.text == "悄悄"));
         assert_eq!(ui.toast, "已清空");
-        let (lines, _, _, _, _) = transcript::lines(&ui, 40);
+        let (lines, _, _, _) = transcript::lines(&ui, 40);
         let shown: String = lines
             .iter()
             .flat_map(|line| line.spans.iter().map(|span| span.content.clone()))
