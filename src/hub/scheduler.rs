@@ -398,7 +398,7 @@ mod tests {
                     if complete {
                         crate::jobs::task::TaskStatus::Done
                     } else {
-                        crate::jobs::task::TaskStatus::Blocked
+                        crate::jobs::task::TaskStatus::Running
                     },
                     "case {case}: {}",
                     after.result
@@ -412,6 +412,30 @@ mod tests {
                             crate::protocol::StepStatus::Failed
                         );
                     }
+                } else {
+                    assert!(crate::jobs::task::completion_error(&after).is_some());
+                    assert!(after.confirmation.is_none());
+                    let retry = inner
+                        .jobs
+                        .values()
+                        .find(|job| job.parent == id)
+                        .unwrap()
+                        .id
+                        .clone();
+                    assert!(inner.jobs[&retry].text.contains("自主核验"));
+                    inner.finish_inflight(
+                        "worker-fiction",
+                        &retry,
+                        Phase::Done,
+                        format!(
+                            "RUMI_LOOP {}",
+                            serde_json::json!({"decision":"done","acceptance_result":pass})
+                        ),
+                    );
+                    assert_eq!(
+                        crate::jobs::task::load(&data, &id).unwrap().status,
+                        crate::jobs::task::TaskStatus::Done
+                    );
                 }
             }
         }
@@ -1220,7 +1244,8 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             let id = submit(&mut inner, "worker-fiction", 0, &[]);
             inner.jobs.get_mut(&id).unwrap().task = true;
             let source = inner.jobs[&id].clone();
-            inner.finish_inflight("worker-fiction", &id, Phase::Done, "真实执行成功".into());
+            let verified = record_verification(&data, &id, "worker-fiction");
+            inner.finish_inflight("worker-fiction", &id, Phase::Done, verified);
             let before = crate::jobs::task::load(&data, &id).unwrap();
             inner.reviews.clear();
             inner.handoff(&source, &source.runner, "重复派发", "真实执行成功");

@@ -295,6 +295,6 @@ fn print_help() {
          rumi task update <id> [--priority N] [--resource KEY ... | --clear-resources] [--depends-on ID ... | --clear-depends-on] [--from 名字]\n\
          rumi task stop|pause|start|resume|delete <id> [--from 名字] [--host H --port P --token T]\n\
          \n\
-         pause 可续跑；stop 后不能续跑；resume 从上次未完成的步骤接着做；delete 只删已结束或已暂停的任务。"
+         pause 可续跑；stop 后不自动续跑，可用 start 显式重启并保留进度；resume 从上次未完成的步骤接着做；delete 只删已结束或已暂停的任务。"
     );
 }

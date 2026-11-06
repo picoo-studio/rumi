@@ -79,12 +79,11 @@ pub(super) fn forget_submission(ui: &mut UiState, id: &str) {
 }
 
 pub(super) fn sync_submission(ui: &mut UiState) {
-    if ui.progress.submission.as_ref().is_some_and(|submission| {
-        submission.id.as_ref().is_some_and(|id| {
-            ui.task_pool
-                .as_ref()
-                .is_some_and(|pool| pool.turns.iter().any(|turn| &turn.submission_id == id))
-        })
+    if submission_bubble(ui).is_some_and(|bubble| {
+        matches!(
+            bubble.phase,
+            Phase::Done | Phase::Error | Phase::Accepted | Phase::Blocked
+        )
     }) {
         ui.progress.submission = None;
     }
@@ -94,23 +93,51 @@ pub(super) fn settle_submission(ui: &mut UiState, id: &str, phase: Phase) {
     if matches!(
         phase,
         Phase::Done | Phase::Error | Phase::Accepted | Phase::Blocked
-    ) && ui
-        .progress
-        .submission
-        .as_ref()
-        .is_some_and(|submission| submission.id.as_deref() == Some(id))
-    {
+    ) && ui.progress.submission.as_ref().is_some_and(|submission| {
+        submission.local_id == id
+            || ui.task_pool.as_ref().is_some_and(|pool| {
+                pool.turns
+                    .iter()
+                    .any(|turn| turn.job_id == id && turn.submission_id == submission.local_id)
+            })
+    }) {
         ui.progress.submission = None;
     }
 }
 
-fn submission_status(ui: &UiState) -> Option<&'static str> {
+fn submission_bubble(ui: &UiState) -> Option<&Bubble> {
+    let submission = ui.progress.submission.as_ref()?;
+    ui.bubbles
+        .iter()
+        .enumerate()
+        .filter(|(_, bubble)| {
+            bubble.kind != Kind::Human
+                && bubble.scope == submission.scope
+                && bubble.peer == submission.peer
+                && ui.task_pool.as_ref().is_some_and(|pool| {
+                    pool.turns.iter().any(|turn| {
+                        bubble.job_id.as_deref() == Some(turn.job_id.as_str())
+                            && turn.submission_id == submission.local_id
+                    })
+                })
+        })
+        .max_by_key(|(index, bubble)| (bubble.ts, *index))
+        .map(|(_, bubble)| bubble)
+}
+
+fn submission_status(ui: &UiState) -> Option<&str> {
     ui.progress.submission.as_ref().and_then(|submission| {
         let visible = match &ui.view {
             super::View::Room => submission.scope == Scope::Room,
             super::View::Dm(peer) => submission.peer.as_ref() == Some(peer),
         };
-        visible.then_some(if submission.id.is_some() {
+        visible.then_some(if let Some(bubble) = submission_bubble(ui) {
+            if bubble.status.is_empty() {
+                "处理中"
+            } else {
+                bubble.status.as_str()
+            }
+        } else if submission.id.is_some() {
             "等待处理"
         } else {
             "发送中"
@@ -463,11 +490,239 @@ mod tests {
             },
         );
         let line = pool_line(&ui, 100).to_string();
-        assert!(ui.progress.submission.is_none());
+        assert!(ui.progress.submission.is_some());
         assert!(
             line.contains("核对输入") && !line.contains("rumi-bot"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn submission_feedback_survives_foreground_snapshots_until_wip_progress() {
+        for progress_first in [false, true] {
+            let mut ui = sample();
+            ui.bubbles.clear();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            super::super::commands::handle_cmd(&mut ui, "新问题", Some(&tx), &mut None);
+            let crate::protocol::ClientMsg::Say { id, .. } = rx.try_recv().unwrap() else {
+                panic!("expected Say");
+            };
+            apply_server(
+                &mut ui,
+                ServerMsg::Msg {
+                    id: id.clone(),
+                    scope: Scope::Room,
+                    from: "alice".into(),
+                    to: None,
+                    text: "新问题".into(),
+                    ts: now_ms(),
+                },
+            );
+            let progress = ServerMsg::Prog {
+                job_id: "foreground".into(),
+                scope: Scope::Room,
+                asker: "alice".into(),
+                runner: "rumi-bot".into(),
+                to: None,
+                phase: Phase::Thinking,
+                text: "当前：核对输入".into(),
+                ts: now_ms(),
+            };
+            if progress_first {
+                apply_server(&mut ui, progress.clone());
+            }
+            apply_server(
+                &mut ui,
+                ServerMsg::Tasks {
+                    tasks: Vec::new(),
+                    pool: Some(TaskPool {
+                        slots: [None, None, None],
+                        queued: 0,
+                        turns: vec![LiveTurn {
+                            job_id: "foreground".into(),
+                            submission_id: id.clone(),
+                        }],
+                    }),
+                },
+            );
+            let line = pool_line(&ui, 100).to_string();
+            assert!(line.starts_with(" ○/○/○"), "{line}");
+            assert!(
+                line.contains(if progress_first {
+                    "核对输入"
+                } else {
+                    "等待处理"
+                }),
+                "{line}"
+            );
+            if !progress_first {
+                apply_server(&mut ui, progress);
+            }
+            assert!(pool_line(&ui, 100).to_string().contains("核对输入"));
+            ui.view = View::Dm("bob".into());
+            assert_eq!(pool_line(&ui, 100).to_string(), " ○/○/○");
+            ui.view = View::Room;
+            let mut term = Terminal::new(TestBackend::new(40, 12)).unwrap();
+            term.draw(|f| frame::draw(f, &mut ui)).unwrap();
+            assert!(frame_text(&term).contains("核对输入"));
+
+            let draft = serde_json::from_value(serde_json::json!({
+                "id": "background", "job_id": "background", "scope": "room",
+                "from": "alice", "runner": "rumi-bot", "title": "[WIP] draft goal",
+                "status": "inflight", "result": "", "updated_ms": now_ms()
+            }))
+            .unwrap();
+            apply_server(
+                &mut ui,
+                ServerMsg::Tasks {
+                    tasks: vec![draft],
+                    pool: Some(TaskPool {
+                        slots: [Some(ExecutionState::Running), None, None],
+                        queued: 0,
+                        turns: vec![
+                            LiveTurn {
+                                job_id: "foreground".into(),
+                                submission_id: id.clone(),
+                            },
+                            LiveTurn {
+                                job_id: "background".into(),
+                                submission_id: id,
+                            },
+                        ],
+                    }),
+                },
+            );
+            assert!(pool_line(&ui, 100).to_string().contains("核对输入"));
+            apply_server(
+                &mut ui,
+                ServerMsg::Prog {
+                    job_id: "background".into(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    runner: "rumi-bot".into(),
+                    to: None,
+                    phase: Phase::Thinking,
+                    text: "当前：实施计划".into(),
+                    ts: now_ms(),
+                },
+            );
+            let line = pool_line(&ui, 100).to_string();
+            assert!(
+                line.starts_with(" ●/○/○") && line.contains("实施计划"),
+                "{line}"
+            );
+            assert_eq!(ui.tasks.records()[0].status, "inflight");
+            let mut formal = ui.tasks.records()[0].clone();
+            formal.title = "正式任务".into();
+            let pool = ui.task_pool.clone();
+            apply_server(
+                &mut ui,
+                ServerMsg::Tasks {
+                    tasks: vec![formal],
+                    pool,
+                },
+            );
+            assert!(pool_line(&ui, 100).to_string().contains("实施计划"));
+            assert_eq!(
+                ui.bubbles.iter().filter(|b| b.kind == Kind::Human).count(),
+                1
+            );
+            assert!(!text(&ui).contains("实施计划"));
+            assert_static_transcript(&ui);
+        }
+    }
+
+    #[test]
+    fn submission_feedback_clears_on_correlated_reply_or_task_creation_error() {
+        for phase in [Phase::Done, Phase::Error, Phase::Blocked, Phase::Accepted] {
+            for terminal_first in [false, true] {
+                if phase == Phase::Blocked && terminal_first {
+                    continue;
+                }
+                let mut ui = sample();
+                ui.bubbles.clear();
+                let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+                super::super::commands::handle_cmd(&mut ui, "新问题", Some(&tx), &mut None);
+                let crate::protocol::ClientMsg::Say { id, .. } = rx.try_recv().unwrap() else {
+                    panic!("expected Say");
+                };
+                apply_server(
+                    &mut ui,
+                    ServerMsg::Msg {
+                        id: id.clone(),
+                        scope: Scope::Room,
+                        from: "alice".into(),
+                        to: None,
+                        text: "新问题".into(),
+                        ts: now_ms(),
+                    },
+                );
+                let terminal = ServerMsg::Prog {
+                    job_id: "foreground".into(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    runner: "rumi-bot".into(),
+                    to: None,
+                    phase,
+                    text: "响应或任务创建失败".into(),
+                    ts: now_ms(),
+                };
+                if terminal_first {
+                    apply_server(&mut ui, terminal.clone());
+                }
+                apply_server(
+                    &mut ui,
+                    ServerMsg::Tasks {
+                        tasks: Vec::new(),
+                        pool: Some(TaskPool {
+                            slots: [None, None, None],
+                            queued: 0,
+                            turns: vec![LiveTurn {
+                                job_id: "foreground".into(),
+                                submission_id: id,
+                            }],
+                        }),
+                    },
+                );
+                if !terminal_first {
+                    apply_server(&mut ui, terminal);
+                }
+                assert!(ui.progress.submission.is_none(), "{phase:?}");
+                assert_eq!(pool_line(&ui, 100).to_string(), " ○/○/○");
+                if phase == Phase::Error {
+                    assert!(text(&ui).contains("任务创建失败"));
+                }
+                assert_static_transcript(&ui);
+            }
+        }
+    }
+
+    #[test]
+    fn submission_feedback_disconnect_clears_acknowledged_wait_without_restoring_it() {
+        let mut ui = sample();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        super::super::commands::handle_cmd(&mut ui, "已确认", Some(&tx), &mut None);
+        let crate::protocol::ClientMsg::Say { id, .. } = rx.try_recv().unwrap() else {
+            panic!("expected Say");
+        };
+        apply_server(
+            &mut ui,
+            ServerMsg::Msg {
+                id,
+                scope: Scope::Room,
+                from: "alice".into(),
+                to: None,
+                text: "已确认".into(),
+                ts: now_ms(),
+            },
+        );
+        assert!(pool_line(&ui, 100).to_string().contains("等待处理"));
+        ui.task_pool = None;
+        super::super::commands::restore_pending_sends(&mut ui);
+        assert!(ui.progress.submission.is_none());
+        assert!(ui.input.is_empty());
+        assert!(text(&ui).contains("已确认"));
+        assert_eq!(pool_line(&ui, 100).to_string(), " ○/○/○");
     }
 
     #[test]
@@ -780,7 +1035,10 @@ mod tests {
                     let x = rows[y].find(&symbol).unwrap();
                     let current = (x, y, symbol.width(), 1);
                     assert_eq!(*geometry.get_or_insert(current), current);
-                    assert_eq!(y, (ui.transcript_origin.1 + ui.transcript_size.1) as usize);
+                    assert_eq!(
+                        y,
+                        (ui.transcript_origin.1 + ui.transcript_size.1 + 1) as usize
+                    );
                     assert_eq!(
                         y + 2,
                         super::super::tests::cell_y(&term, "❯").unwrap() as usize
@@ -981,7 +1239,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     circle_y,
-                    (ui.transcript_origin.1 + ui.transcript_size.1) as usize
+                    (ui.transcript_origin.1 + ui.transcript_size.1 + 1) as usize
                 );
                 assert_eq!(
                     circle_y + 2,

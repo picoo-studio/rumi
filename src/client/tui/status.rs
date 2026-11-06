@@ -71,14 +71,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         &[
             ("␣", "停用/继续"),
             ("↑↓", "选择"),
-            (
-                "enter",
-                if ui.input.trim().is_empty() {
-                    "看任务"
-                } else {
-                    "发送"
-                },
-            ),
+            ("enter", "看任务"),
             ("tab", "切页"),
             ("/cron", "对话管理"),
         ]

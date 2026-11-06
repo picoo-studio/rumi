@@ -1,8 +1,8 @@
 //! 任务控制（P3）：暂停 / 停止 / 启动 / 续跑的状态判定与续跑 prompt。
 //!
 //! - pause：取消当前 job，任务记 paused，cursor 不变，可续跑。
-//! - stop：任务记 cancelled，不可续跑。
-//! - start：planned / 未派发的 queued / paused / blocked 启动；旧迭代预算不再拦截。
+//! - stop：任务记 cancelled，不自动续跑，可显式 start 重启。
+//! - start：planned / 未派发的 queued / paused / blocked / cancelled 启动；保留进度。
 //! - resume：从 cursor（第一个未完成步骤）接着跑，不重做已完成步骤。
 //!
 //! hub 只负责派发和取消；这里是纯判定 + 记录落盘，便于单测。
@@ -152,10 +152,13 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
         TaskAction::Start => {
             if alive {
                 Err("任务已经在执行或排队")
-            } else if matches!(status, "planned" | "queued" | "paused" | "blocked") {
+            } else if matches!(
+                status,
+                "planned" | "queued" | "paused" | "blocked" | "cancelled"
+            ) {
                 Ok(())
             } else {
-                Err("只能启动待开始、已暂停或阻塞的任务")
+                Err("只能启动待开始、已暂停、阻塞或已取消的任务")
             }
         }
         TaskAction::Delete => {
@@ -179,7 +182,7 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
         }
         TaskAction::Resume => {
             if status == "cancelled" {
-                Err("任务已停止，不能续跑")
+                Err("任务已停止，请用 start 显式重启")
             } else if alive {
                 Err("任务已经在执行或排队")
             } else if ended && !matches!(status, "done" | "accepted") {
@@ -342,7 +345,9 @@ pub fn record(
             }
             TaskAction::Start | TaskAction::Resume => {
                 rec.pause_req = false;
-                rec.status = TaskStatus::Queued;
+                if rec.status != TaskStatus::Running {
+                    rec.status = TaskStatus::Queued;
+                }
             }
             TaskAction::Delete => {
                 rec.pause_req = false;
@@ -590,9 +595,24 @@ mod tests {
         let status = effective("error", crate::protocol::STOPPED, Some(&rec));
         assert_eq!(status, "cancelled");
         assert!(check(TaskAction::Resume, &status, false).is_err());
-        assert!(check(TaskAction::Start, &status, false).is_err());
+        assert!(check(TaskAction::Start, &status, false).is_ok());
+        assert!(check(TaskAction::Start, &status, true).is_err());
         let log = task::read_log(&data, "t1");
         assert_eq!(log.last().unwrap()["event"], "control:stop");
+        record(&data, "t1", TaskAction::Start, "yj", "j1").unwrap();
+        let restarted = task::load(&data, "t1").unwrap();
+        assert_eq!(restarted.status, TaskStatus::Queued);
+        assert_eq!(restarted.steps, rec.steps);
+        assert_eq!(restarted.cursor, rec.cursor);
+        assert_eq!(restarted.goal, rec.goal);
+        assert!(!restarted.pause_req);
+        let prompt = resume_prompt("t1", &rec.goal, &rec.result, Some(&restarted));
+        assert!(prompt.contains("从第 3 步开始"));
+        assert!(prompt.contains("已完成步骤（不要重做）"));
+        assert_eq!(
+            task::read_log(&data, "t1").last().unwrap()["event"],
+            "control:start"
+        );
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -627,9 +647,11 @@ mod tests {
         assert!(check(TaskAction::Resume, "blocked", false).is_ok());
         for action in [TaskAction::Start, TaskAction::Resume] {
             assert!(check(action, "blocked", true).is_err());
-            assert!(check(action, "cancelled", false).is_err());
             assert!(check(action, "cleared", false).is_err());
         }
+        assert!(check(TaskAction::Start, "cancelled", false).is_ok());
+        assert!(check(TaskAction::Start, "cancelled", true).is_err());
+        assert!(check(TaskAction::Resume, "cancelled", false).is_err());
     }
 
     #[test]

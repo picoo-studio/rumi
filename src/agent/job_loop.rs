@@ -39,6 +39,7 @@ pub(crate) struct Input<'a> {
     pub failed: bool,
     pub text: &'a str,
     pub loop_on: bool,
+    pub task: bool,
     /// 他人 agent 的 task_result 回传评审；禁止借机编造补查/缺口再派。
     pub review: bool,
     /// 评审信封上的源阶段（blocked/error/done…）；来自派给评审的 task_result。
@@ -286,13 +287,21 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                             };
                         }
                     }
-                    return Verdict::Blocked {
-                        reason: public_text(input.text),
+                    return if input.task {
+                        verification_retry(&public_text(input.text))
+                    } else {
+                        Verdict::Blocked {
+                            reason: public_text(input.text),
+                        }
                     };
                 }
                 if input.loop_on && looks_incomplete(&public_text(input.text)) {
-                    return Verdict::Blocked {
-                        reason: public_text(input.text),
+                    return if input.task {
+                        verification_retry(&public_text(input.text))
+                    } else {
+                        Verdict::Blocked {
+                            reason: public_text(input.text),
+                        }
                     };
                 }
                 // The task gate checks each agreed acceptance item, not execution steps.
@@ -309,8 +318,21 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                     if external_blocker(blocked_reason)
                         || external_blocker(&reason)
                         || external_blocker(&public)
+                        || value.as_ref().is_some_and(|v| {
+                            matches!(
+                                field(v, "blocker_kind").as_str(),
+                                "information" | "authorization" | "product" | "external"
+                            )
+                        })
                     {
                         apply(decision)
+                    } else if value.as_ref().is_some_and(|v| {
+                        matches!(
+                            field(v, "blocker_kind").as_str(),
+                            "verification" | "routine"
+                        )
+                    }) {
+                        verification_retry(blocked_reason)
                     } else if value
                         .as_ref()
                         .is_some_and(|v| field(v, "blocker_kind") == "technical")
@@ -740,6 +762,19 @@ fn terminal_failure_status(status: &str) -> bool {
     )
 }
 
+pub(crate) fn verification_retry(reason: &str) -> Verdict {
+    Verdict::Continue {
+        task: format!(
+            "按原目标继续实施并自主核验，不设置人工验收关口。当前未满足项：{reason}。\
+            恢复原任务的成功标准，补齐实际验证及逐条 acceptance_result；\
+            未通过则修复后复验，不得将缺项或无证据标为 pass，也不得等待用户确认完成。\
+            若确实缺少无法自行取得的必要信息、新增授权或必须由用户决定的实质取舍，\
+            写清具体缺项并 blocked，不按选项数量推断授权。"
+        ),
+        checkpoint: Checkpoint::default(),
+    }
+}
+
 fn recover(reason: &str) -> Verdict {
     if external_blocker(reason) {
         return Verdict::Blocked {
@@ -991,6 +1026,7 @@ mod tests {
             failed,
             text,
             loop_on,
+            task: true,
             review: false,
             source_status: None,
         }
@@ -1069,6 +1105,7 @@ RUMI_LOOP {"decision":"continue","task":"实施下一片","checkpoint":{"accepta
             failed: false,
             text,
             loop_on: true,
+            task: false,
             review: true,
             source_status: None,
         }
@@ -1079,6 +1116,7 @@ RUMI_LOOP {"decision":"continue","task":"实施下一片","checkpoint":{"accepta
             failed: false,
             text,
             loop_on: true,
+            task: false,
             review: true,
             source_status: Some(status),
         }
@@ -1096,6 +1134,50 @@ RUMI_LOOP {"decision":"continue","task":"实施下一片","checkpoint":{"accepta
                 matches!(review(&input(&text, true, false)), Verdict::Blocked { .. }),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn unfinished_verification_continues_without_human_acceptance() {
+        for text in [
+            r#"未验收，仍需回归测试。
+RUMI_LOOP {"decision":"done"}"#,
+            r#"RUMI_LOOP {"decision":"done","checkpoint":{"pending":[null]}}"#,
+            r#"RUMI_LOOP {"decision":"blocked","blocker_kind":"verification","reason":"等待人工验收"}"#,
+            r#"RUMI_LOOP {"decision":"blocked","blocker_kind":"routine","reason":"只有一条已授权实施路径，等待确认"}"#,
+        ] {
+            let Verdict::Continue { task, .. } = review(&input(text, true, false)) else {
+                panic!("self-verification must continue: {text}");
+            };
+            assert!(task.contains("自主核验"));
+            assert!(task.contains("不得等待用户确认完成"));
+        }
+    }
+
+    #[test]
+    fn single_option_does_not_bypass_missing_information_or_authorization() {
+        for (kind, reason) in [
+            ("authorization", "缺生产环境删除权限"),
+            ("authorization", "预览环境缺失，安装需新增授权"),
+            ("information", "请提供无法自行取得的复现地址"),
+            ("product", "请决定是否扩大到核心模块"),
+        ] {
+            let text = serde_json::json!({
+                "decision": "blocked",
+                "blocker_kind": kind,
+                "reason": reason,
+                "question": {
+                    "prompt": reason,
+                    "options": [{"id": "1", "label": "提供所需条件"}],
+                    "allow_input": true,
+                },
+            });
+            let text = format!("RUMI_LOOP {text}");
+            assert!(matches!(
+                review(&input(&text, true, false)),
+                Verdict::Blocked { .. }
+            ));
+            assert_eq!(question(&text).unwrap().unwrap().options.len(), 1);
         }
     }
 

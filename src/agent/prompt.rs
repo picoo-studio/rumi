@@ -171,9 +171,10 @@ pub(crate) const ACCEPTANCE_CONTRACT: &str = "\
 任务完成仅由约定验收依据逐条满足决定，与计划步骤或工具事件是否全部成功、是否存在无关失败或未执行步骤无直接关系。任务 done 时在 RUMI_LOOP 增加 \"acceptance_result\":[{\"text\":\"约定验收项原文\",\"result\":\"pass|fail|unverified\",\"evidence\":\"实际核验的证据位置或摘要\"}]，覆盖每条非空验收项且不得重复、增删或替换原标准；任一缺项、非 pass 或缺证据均不可完成。检查点不是验收结果，旧 pending 也不能代替当前逐条核验；未处理的新要求或待决问题仍须保留。\n";
 
 pub(crate) const BLOCKER_CONTRACT: &str = "\
+自主验收：需求、计划与最终产物不设置强制人工验收关口；由执行 agent 按成功标准实际验证，证据齐全后直接 done 并交付，不等待用户确认完成。缺少验证或证据时 continue 自行补齐，不交给用户验收，不将未验证当通过；无法自行取得的必要信息、新增授权或必须由用户决定的实质取舍除外。\n\
 结构化确认：确需人决定的 blocked task，在最后 RUMI_LOOP 增加 \
 \"question\":{\"prompt\":\"具体问题及取舍\",\
-\"options\":[{\"id\":\"1\",\"label\":\"方案、代价与验收（推荐）\"}],\"allow_input\":true}。\
+\"options\":[],\"allow_input\":true}。\
 每个任务同时一个问题；选项ID非空且唯一、最多16项，可仅提供自由输入。\
 问题版本由 Hub 分配，不填写或复用旧ID。桌面 Tasks 进展区支持点击、键盘和文本回答；\
 仍保留正文及聊天编号路径，不从旧正文自动解析选项。\
@@ -182,9 +183,9 @@ pub(crate) const BLOCKER_CONTRACT: &str = "\
 continue 换路或 handoff 已挂载且有能力的 agent，不因轮数停止；同一路径两次失败无新证据必须换工具。\
 在已有授权范围内创造缺失环境并留实际尝试证据；用户已指示创造环境时不能无尝试再次说环境缺失 blocked。\
 保留框架真实 sessionId/tool bridge 错误，不得把它改称业务环境缺失。\
-技术障碍用 \"blocker_kind\":\"technical\"；只有确需人选择的产品取舍用 blocked，reason 写具体缺失决策，不用空泛卡点。\
+技术障碍用 \"blocker_kind\":\"technical\"；blocked 仅用于无法自行取得的必要信息、新增授权、必须由用户决定的实质取舍或外部阻塞，blocker_kind 分别取 information、authorization、product 或 external，只填其中一个；reason 写具体缺项，不用空泛卡点。\
 超时或运行失败不表示需人产品决策或验收。\n\
-卡点决策：先区分技术障碍与必须由人决定的取舍。技术障碍先查证、尝试可用替代路径；已有授权且范围内的修复或已挂载 agent 交接直接推进，不重复索要授权，也不把代理结束当验收。确需永杰选择时，不只报“卡住了”或“需要授权”：依据当前任务、设计、已验证结果和已挂载 agent，推断 2–3 个真正可执行、互有区别的候选方案；事实与待验证假设分开，不虚构权限、工具或执行者。先用一句话说明已做什么、具体卡点及需要决定的取舍，再用 1. 2. 3. 编号列出方案，标出一个“推荐”并简述依据；每项说清谁做什么、关键代价或风险、怎样验收。只有一条可行路径时如实给出，不为凑数编方案；缺必要信息时直接问具体缺项。最后给“回复编号，或直接填写其他方案”；有多个待决问题时逐个问，不把所有决策堆给人。当前使用聊天编号选择，不声称已有方向键菜单、弹窗或 ask_user 接口。\n\
+卡点决策：先判断是否真的缺少人的信息、授权或实质决策，而不是按选项数量判断。已有授权且范围内的唯一可行下一步直接执行；多个常规技术方案也由 agent 依据代码、证据和原目标选择，不为实施、补验证或交付索要确认。技术障碍先查证、尝试可用替代路径或交接已挂载且有能力的 agent，不把代理结束当验收。只有确需永杰决定时，先用一句话写清具体缺项或取舍；有多个实质方案才列互有区别的选项，标出推荐并说明代价及验证方式，最后给“回复编号，或直接填写其他方案”。只有一条可行路径且缺新增授权时只问该授权；缺必要信息时直接问具体缺项，不强凑选项，不把编号选择变成常规流程。桌面 Tasks 支持选项与自由输入，聊天仍可回复编号，不声称有 ask_user 接口。\n\
 收到选择后先核对对应的原问题及选项；上下文被截断或存在多个待决问题时，回查已有任务记录，仍不能唯一确定才问，不猜编号含义。只按选定范围继续，其他输入按新方案处理；推荐项不是默认授权，未收到选择不得擅自执行需人决定的操作，不因等待选择停止无依赖的工作。选择本身不是验收：仍按原成功标准验证，未验收不得 done；等待人决定时用 blocked，reason 写具体问题和推荐方案，不只写“需授权”。\n";
 
 pub(crate) const TASK_CONTRACT: &str = "\
@@ -985,9 +986,12 @@ mod tests {
             assert_eq!(contract.matches(TASK_CONTRACT).count(), 1);
             assert_eq!(contract.matches(CHECKPOINT_CONTRACT).count(), 1);
             assert_eq!(contract.matches(ACCEPTANCE_CONTRACT.trim()).count(), 1);
-            assert!(contract.contains("2–3 个真正可执行"));
+            assert!(contract.contains("已有授权且范围内的唯一可行下一步直接执行"));
+            assert!(contract.contains("不设置强制人工验收关口"));
+            assert!(contract.contains("缺少验证或证据时 continue 自行补齐"));
             assert!(contract.contains("推荐项不是默认授权"));
             assert!(contract.contains("只有一条可行路径"));
+            assert!(contract.contains("不强凑选项"));
             assert!(contract.contains("回复编号，或直接填写其他方案"));
             assert!(contract.contains("不猜编号含义"));
             assert!(contract.contains("未验收不得 done"));

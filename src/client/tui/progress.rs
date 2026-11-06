@@ -360,7 +360,7 @@ mod tests {
             );
             terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
             let shown = frame_text(&terminal);
-            let y = ui.transcript_origin.1 + ui.transcript_size.1;
+            let y = ui.transcript_origin.1 + ui.transcript_size.1 + 1;
             assert_eq!(*row.get_or_insert(y), y);
             let line = shown.lines().nth(y as usize).unwrap();
             assert!(
