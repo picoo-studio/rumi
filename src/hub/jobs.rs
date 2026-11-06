@@ -1435,6 +1435,7 @@ impl Inner {
                 to,
                 goal: flags.goal.unwrap_or_else(|| text.clone()),
                 text,
+                sent_text: String::new(),
                 images: flags.images,
                 answer: String::new(),
                 status: String::new(),
@@ -1666,6 +1667,7 @@ impl Inner {
         if let Some(job) = self.jobs.get_mut(id) {
             job.life = Life::Inflight;
             job.host = host.clone();
+            job.sent_text = text.clone();
         }
         if queued {
             if let Err(message) = self.save_queue() {
@@ -1849,6 +1851,18 @@ impl Inner {
     }
 
     pub(super) fn settle(&mut self, mut job: Job, phase: Phase, full: String) {
+        // A verbatim continuation prompt is not a new execution report.
+        let full = if phase == Phase::Done
+            && !job.foreground
+            && job.review_of.is_empty()
+            && !job.parent.is_empty()
+            && (full.trim() == job.text.trim()
+                || (!job.sent_text.is_empty() && full.trim() == job.sent_text.trim()))
+        {
+            String::new()
+        } else {
+            full
+        };
         if let Some(reason) = crate::agent::job_loop::guard_reason(&full) {
             self.record_guard(&job, &reason);
             return;
@@ -1867,7 +1881,6 @@ impl Inner {
         }
         let mut relation_error = None;
         let mut merged_into = None;
-        let mut checkpoint_evidence_changed = false;
         // A conversation answer must not become a terminal update of a live task.
         if !job.foreground {
             if let Ok(id) = crate::agent::job_loop::task_id(&full) {
@@ -1898,14 +1911,6 @@ impl Inner {
                     if let Some(mut record) = crate::jobs::task::owner(&self.data, &job.id)
                         .and_then(|id| crate::jobs::task::load(&self.data, &id))
                     {
-                        checkpoint_evidence_changed = checkpoint
-                            .evidence
-                            .iter()
-                            .any(|evidence| !record.checkpoint.evidence.contains(evidence))
-                            || checkpoint
-                                .verified
-                                .iter()
-                                .any(|fact| !record.checkpoint.verified.contains(fact));
                         record.checkpoint = checkpoint;
                         if let Err(error) = crate::jobs::task::save(&self.data, &record) {
                             let message = format!("迭代断点保存失败：{error}");
@@ -1984,33 +1989,7 @@ impl Inner {
                 .and_then(|id| crate::jobs::task::load(&self.data, &id))
             {
                 verification_checked = true;
-                let changed = crate::evidence::Store::new(&self.data).has_new_reports(&full);
-                verdict = match changed {
-                    Ok(new_evidence) => {
-                        let changed = new_evidence
-                            || checkpoint_evidence_changed
-                            || rec.events.iter().any(|event| {
-                                event.job_id == job.id
-                                    && event.status == crate::protocol::StepStatus::Done
-                                    && [
-                                        "修改文件",
-                                        "数据操作",
-                                        "网络取证",
-                                        "界面检查",
-                                        "浏览器检查",
-                                        "检查/测试",
-                                    ]
-                                    .iter()
-                                    .any(|action| event.title.split(' ').next() == Some(*action))
-                            });
-                        crate::agent::job_loop::verification_verdict(
-                            &mut rec, &full, verdict, changed,
-                        )
-                    }
-                    Err(error) => crate::agent::job_loop::Verdict::Blocked {
-                        reason: format!("核对证据读取失败：{error}"),
-                    },
-                };
+                verdict = crate::agent::job_loop::verification_verdict(&mut rec, &full, verdict);
                 if let crate::agent::job_loop::Verdict::Continue { checkpoint, .. } = &verdict {
                     rec.checkpoint = checkpoint.clone();
                 }
@@ -2052,7 +2031,15 @@ impl Inner {
             ) {
                 let message = format!("任务 {} 证据回写失败：{error}", job.id);
                 crate::log_err(&self.data, &message);
-                self.send_person(&job.asker, &ServerMsg::Err { message });
+                self.send_person(
+                    &job.asker,
+                    &ServerMsg::Err {
+                        message: message.clone(),
+                    },
+                );
+                if verification_checked {
+                    verdict = crate::agent::job_loop::Verdict::Blocked { reason: message };
+                }
             }
         }
         match verdict {

@@ -152,7 +152,6 @@ pub(crate) fn verification_verdict(
     rec: &mut crate::jobs::task::TaskRecord,
     text: &str,
     verdict: Verdict,
-    changed: bool,
 ) -> Verdict {
     let snapshot = acceptance_snapshot(text);
     let explicit = !matches!(&snapshot, Ok(None));
@@ -224,16 +223,6 @@ pub(crate) fn verification_verdict(
             checkpoint: Checkpoint {
                 acceptance: "原核对项均有结构化判定和一句证据".into(),
                 pending: vec!["补齐唯一一轮结构化核对".into()],
-                ..rec.checkpoint.clone()
-            },
-        };
-    }
-    if changed {
-        return Verdict::Continue {
-            task: "本轮出现新证据或实质改动；仅核对其对原核对结果的影响，无变化时复用证据和结构化结果，不重复整套测试或完成通知。".into(),
-            checkpoint: Checkpoint {
-                acceptance: "全部原核对通过，且本轮无新证据或实质改动".into(),
-                pending: vec!["核对新增证据或改动的影响".into()],
                 ..rec.checkpoint.clone()
             },
         };
@@ -385,24 +374,24 @@ mod verification_tests {
                 source_status: None,
             });
             assert!(matches!(
-                verification_verdict(&mut rec, text, verdict, false),
+                verification_verdict(&mut rec, text, verdict),
                 Verdict::Continue { .. }
             ));
             assert!(rec.verification_repair_attempted);
             let mut restored: TaskRecord =
                 serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
             assert!(matches!(
-                verification_verdict(&mut restored, text, again(), false),
+                verification_verdict(&mut restored, text, again()),
                 Verdict::Blocked { .. }
             ));
         }
     }
 
     #[test]
-    fn verification_work_with_new_evidence_can_continue_before_reporting_results() {
+    fn verification_unfinished_work_can_continue_before_reporting_results() {
         let mut rec = record();
         assert_eq!(
-            verification_verdict(&mut rec, "正在实现下一项", again(), true),
+            verification_verdict(&mut rec, "正在实现下一项", again()),
             again()
         );
         assert!(!rec.verification_repair_attempted);
@@ -412,11 +401,11 @@ mod verification_tests {
     fn verification_all_pass_stops_despite_prose_or_continue_and_reuses_plan_results() {
         let mut rec = record();
         assert_eq!(
-            verification_verdict(&mut rec, &report("pass"), again(), false),
+            verification_verdict(&mut rec, &report("pass"), again()),
             Verdict::Accept
         );
         assert_eq!(
-            verification_verdict(&mut rec, "还要再核对一次", again(), false),
+            verification_verdict(&mut rec, "还要再核对一次", again()),
             Verdict::Accept
         );
         rec.checkpoint.pending = vec!["旧检查点不是新增要求".into()];
@@ -424,14 +413,13 @@ mod verification_tests {
             verification_verdict(
                 &mut rec,
                 r#"RUMI_LOOP {"decision":"done"}"#,
-                Verdict::Accept,
-                false
+                Verdict::Accept
             ),
             Verdict::Accept
         );
         rec.pending.push(Default::default());
         assert!(matches!(
-            verification_verdict(&mut rec, &report("pass"), Verdict::Accept, false),
+            verification_verdict(&mut rec, &report("pass"), Verdict::Accept),
             Verdict::Blocked { .. }
         ));
     }
@@ -441,7 +429,7 @@ mod verification_tests {
         for result in ["fail", "unverified"] {
             let mut rec = record();
             assert!(matches!(
-                verification_verdict(&mut rec, &report(result), again(), false),
+                verification_verdict(&mut rec, &report(result), again()),
                 Verdict::Blocked { .. }
             ));
             assert_eq!(rec.acceptance_result[0].result, result);
@@ -450,26 +438,22 @@ mod verification_tests {
         let mut rec = record();
         let text = report("pass").replace("fixture regression: 3 passed", "");
         assert!(matches!(
-            verification_verdict(&mut rec, &text, Verdict::Accept, false),
+            verification_verdict(&mut rec, &text, Verdict::Accept),
             Verdict::Blocked { .. }
         ));
     }
 
     #[test]
-    fn verification_new_evidence_or_changes_preserve_checkpoint_then_settle_without_retesting() {
+    fn verification_implementation_report_settles_in_the_same_round() {
         let mut rec = record();
         rec.checkpoint.evidence = vec!["fixture-validation.json".into()];
-        let Verdict::Continue { checkpoint, .. } =
-            verification_verdict(&mut rec, &report("pass"), Verdict::Accept, true)
-        else {
-            panic!("changed execution must settle first")
-        };
-        assert_eq!(checkpoint.evidence, rec.checkpoint.evidence);
-        assert!(!checkpoint.pending.is_empty());
+        let checkpoint = rec.checkpoint.clone();
         assert_eq!(
-            verification_verdict(&mut rec, "证据与改动未变化", again(), false),
+            verification_verdict(&mut rec, &report("pass"), Verdict::Accept),
             Verdict::Accept
         );
+        assert_eq!(rec.checkpoint, checkpoint);
+        assert!(!rec.verification_repair_attempted);
     }
 }
 

@@ -73,6 +73,8 @@ pub(super) struct Job {
     pub(super) host: String,
     pub(super) to: Option<String>,
     pub(super) text: String,
+    #[serde(skip)]
+    pub(super) sent_text: String,
     pub(super) goal: String,
     pub(super) images: Vec<Image>,
     pub(super) answer: String,
