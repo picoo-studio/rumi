@@ -2222,7 +2222,6 @@ impl Inner {
                     self.link_task(&mut linked, &id)?;
                 }
                 if let Some(owner) = crate::jobs::task::owner(&self.data, &id) {
-                    let checkpoint = crate::agent::job_loop::checkpoint(full)?.unwrap_or_default();
                     let record = crate::jobs::task::merge_requirement(
                         &self.data,
                         &owner,
@@ -2230,7 +2229,7 @@ impl Inner {
                             source: job.id.clone(),
                             round: job.iter,
                             text: job.goal.clone(),
-                            acceptance: checkpoint.acceptance,
+                            acceptance: String::new(),
                         },
                     )?;
                     linked.goal = record.goal;
@@ -2587,6 +2586,86 @@ pub(super) fn handoff_prompt(
         out.push_str(original);
     }
     out
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn foreground_checkpoint_is_not_a_merged_acceptance_check() {
+        use crate::jobs::task;
+
+        let data = std::env::temp_dir().join(format!("rumi-merge-checkpoint-{}", nid()));
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = hub.inner.lock().await;
+            inner.clients.insert("owner".into(), Outbox::new());
+            let mut ids = Vec::new();
+            for (runner, foreground, text) in [
+                ("worker", false, "原任务目标"),
+                ("dialogue", true, "新增边界要求"),
+            ] {
+                inner.clients.insert(runner.into(), Outbox::new());
+                let mut flags = AskFlags::task(None);
+                flags.managed = !foreground;
+                flags.foreground = foreground;
+                flags.loop_on = false;
+                ids.push(
+                    inner
+                        .assign(runner, Scope::Room, "owner", None, text.into(), flags)
+                        .unwrap(),
+                );
+            }
+            let mut original = task::load(&data, &ids[0]).unwrap();
+            original.acceptance = vec!["原验收".into()];
+            task::save(&data, &original).unwrap();
+            let job = inner.jobs[&ids[1]].clone();
+            let checkpoint = crate::agent::job_loop::Checkpoint {
+                acceptance: "完成原链并给出结构化结果".into(),
+                pending: vec!["尚未完成的边界验证".into()],
+                ..Default::default()
+            };
+            let full = format!(
+                "RUMI_LOOP {}",
+                serde_json::json!({
+                    "decision": "continue",
+                    "task_id": ids[0],
+                    "task": "继续边界验证",
+                    "checkpoint": checkpoint,
+                })
+            );
+            let linked = inner.followup_source(&job, &full).unwrap();
+            assert_eq!(linked.parent, original.id);
+            assert!(linked.goal.contains(&original.goal));
+            assert!(linked.goal.contains("新增边界要求"));
+            let merged = task::load(&data, &original.id).unwrap();
+            assert_eq!(merged.acceptance, original.acceptance);
+            assert_eq!(merged.requirement_updates.len(), 1);
+            assert!(merged.requirement_updates[0].acceptance.is_empty());
+            assert_eq!(merged.requirement_updates[0].text, job.goal);
+            assert_eq!(
+                crate::agent::job_loop::checkpoint(&full).unwrap(),
+                Some(checkpoint)
+            );
+            let after = task::on_plan_update(
+                &data,
+                &original.id,
+                "worker",
+                None,
+                Some(&crate::protocol::PlanMeta {
+                    acceptance: original.acceptance.clone(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            assert_eq!(after.acceptance, original.acceptance);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }
 
 #[cfg(test)]

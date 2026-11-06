@@ -891,19 +891,6 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     Some(rec)
 }
 
-fn update_check(update: &RequirementUpdate) -> String {
-    format!(
-        "[来源 {} 第 {} 轮] {}",
-        update.source,
-        update.round,
-        if update.acceptance.trim().is_empty() {
-            &update.text
-        } else {
-            &update.acceptance
-        }
-    )
-}
-
 pub fn merge_requirement(
     data: &Path,
     task_id: &str,
@@ -929,8 +916,8 @@ pub fn merge_requirement(
         "\n\n新增要求（来源 {} 第 {} 轮）：\n{}",
         update.source, update.round, update.text
     ));
-    if !update.acceptance.trim().is_empty() {
-        rec.acceptance.push(update_check(&update));
+    if !update.acceptance.trim().is_empty() && !rec.acceptance.contains(&update.acceptance) {
+        rec.acceptance.push(update.acceptance.clone());
     }
     rec.acceptance_result.clear();
     rec.verification_repair_attempted = false;
@@ -1217,16 +1204,6 @@ pub fn on_plan_update(
                     if !rec.acceptance.contains(check) {
                         rec.acceptance.push(check.clone());
                     }
-                }
-            }
-            for update in rec
-                .requirement_updates
-                .iter()
-                .filter(|u| !u.acceptance.trim().is_empty())
-            {
-                let check = update_check(update);
-                if !rec.acceptance.contains(&check) {
-                    rec.acceptance.push(check);
                 }
             }
         }
@@ -2031,7 +2008,7 @@ mod tests {
         let merged = merge_requirement(&data, &initial.id, update.clone()).unwrap();
         assert!(merged.goal.contains(&initial.goal));
         assert!(merged.goal.contains("新增边界要求"));
-        assert!(merged.acceptance[1].contains("第 2 轮"));
+        assert_eq!(merged.acceptance, ["原验收", "边界用例通过"]);
         let repeated = merge_requirement(&data, &initial.id, update).unwrap();
         assert_eq!(merged, repeated);
         let after = on_plan_update(
@@ -2059,8 +2036,7 @@ mod tests {
             .title,
             after.title
         );
-        assert_eq!(after.acceptance.len(), 3);
-        assert!(after.acceptance.contains(&"原验收".into()));
+        assert_eq!(after.acceptance, ["原验收", "边界用例通过", "后续验收"]);
         for title in ["二次摘要", "连续摘要"] {
             let after = on_plan_update(
                 &data,
@@ -2088,6 +2064,61 @@ mod tests {
                 title
             );
         }
+        let repeated_check = merge_requirement(
+            &data,
+            &initial.id,
+            RequirementUpdate {
+                source: "another-source".into(),
+                round: 3,
+                text: "同一验收的补充要求".into(),
+                acceptance: "边界用例通过".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            repeated_check.acceptance,
+            ["原验收", "边界用例通过", "后续验收"]
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn merged_requirement_history_does_not_restore_checks() {
+        let data = tmp("merge-history");
+        let mut initial = on_job(&data, &ev("task-fiction", "", "inflight", "task")).unwrap();
+        initial.acceptance = vec!["原验收".into()];
+        initial.requirement_updates.push(RequirementUpdate {
+            source: "legacy-source".into(),
+            round: 2,
+            text: "旧追加要求".into(),
+            acceptance: "旧过程摘要".into(),
+        });
+        save(&data, &initial).unwrap();
+        let merged = merge_requirement(
+            &data,
+            &initial.id,
+            RequirementUpdate {
+                source: "new-source".into(),
+                round: 3,
+                text: "只有要求，没有新增验收".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(merged.acceptance, initial.acceptance);
+        let after = on_plan_update(
+            &data,
+            &initial.id,
+            "worker-fiction",
+            None,
+            Some(&crate::protocol::PlanMeta {
+                acceptance: vec!["后续验收".into()],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(after.acceptance, ["原验收", "后续验收"]);
+        assert_eq!(after.requirement_updates, merged.requirement_updates);
         std::fs::remove_dir_all(data).unwrap();
     }
 
