@@ -1243,9 +1243,9 @@ mod tests {
                 ts: 1_700_000_000_000,
             },
         );
-        let (lines, asks, replies, names, active) = super::lines(&ui, 72);
+        let (lines, asks, replies, names) = super::lines(&ui, 72);
         assert_eq!(lines.len(), 1);
-        assert!(asks.is_empty() && replies.is_empty() && names.is_empty() && active.is_empty());
+        assert!(asks.is_empty() && replies.is_empty() && names.is_empty());
         let mut term = Terminal::new(TestBackend::new(72, 16)).unwrap();
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
@@ -1337,9 +1337,9 @@ mod tests {
                 }
             }
             assert_eq!(ui.bubbles.len(), 1);
-            let (lines, asks, replies, names, active) = super::lines(&ui, 72);
+            let (lines, asks, replies, names) = super::lines(&ui, 72);
             assert_eq!(lines.len(), 1);
-            assert!(asks.is_empty() && replies.is_empty() && names.is_empty() && active.is_empty());
+            assert!(asks.is_empty() && replies.is_empty() && names.is_empty());
             let mut term = Terminal::new(TestBackend::new(72, 16)).unwrap();
             term.draw(|f| draw(f, &mut ui)).unwrap();
             let text = frame_text(&term);

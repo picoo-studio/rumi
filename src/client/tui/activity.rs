@@ -263,6 +263,25 @@ mod tests {
     }
 
     #[test]
+    fn pool_progress_uses_current_conversation_without_leaking_private_status() {
+        let mut ui = sample();
+        ui.bubbles[1].status = "房间过程".into();
+        snapshot(&mut ui, &[("j", "room"), ("private-job", "private")]);
+        let mut private = ui.bubbles[1].clone();
+        private.job_id = Some("private-job".into());
+        private.scope = Scope::Dm;
+        private.peer = Some(private.from.clone());
+        private.status = "私信过程".into();
+        private.ts += 1;
+        ui.bubbles.push(private);
+        let line = pool_line(&ui, 80).to_string();
+        assert!(line.contains("房间过程") && !line.contains("私信过程"));
+        ui.view = View::Dm(ui.bubbles[1].from.clone());
+        let line = pool_line(&ui, 80).to_string();
+        assert!(line.contains("私信过程") && !line.contains("房间过程"));
+    }
+
+    #[test]
     fn progress_stays_in_bottom_pool_while_geometry_is_constant() {
         let mut ui = sample();
         ui.bubbles[0].job_id = Some("latest".into());
@@ -436,8 +455,11 @@ mod tests {
             .await
             .unwrap();
         pump(&mut room, &mut ui, |ui| {
-            let status = super::super::progress::status_text(ui);
-            status.contains("最新任务继续") && status.contains("旧任务仍在跑")
+            ["最新任务继续", "旧任务仍在跑"].iter().all(|status| {
+                ui.bubbles
+                    .iter()
+                    .any(|bubble| bubble.status.contains(status))
+            })
         })
         .await;
         assert!(!text(&ui).contains("最新任务继续"));
@@ -557,6 +579,27 @@ pub(super) fn show_process(ui: &UiState, bubble: &Bubble, latest: Option<&Bubble
     })
 }
 
+pub(super) fn pool_bubble(ui: &UiState) -> Option<&Bubble> {
+    ui.bubbles
+        .iter()
+        .filter(|bubble| {
+            bubble.kind == Kind::Copilot
+                && visible(bubble, ui)
+                && matches!(
+                    bubble.phase,
+                    Phase::Thinking | Phase::Streaming | Phase::Replace | Phase::Note
+                )
+                && ui.task_pool.as_ref().is_some_and(|pool| {
+                    pool.slots.iter().any(Option::is_some)
+                        && pool
+                            .turns
+                            .iter()
+                            .any(|turn| bubble.job_id.as_deref() == Some(turn.job_id.as_str()))
+                })
+        })
+        .max_by_key(|bubble| bubble.ts)
+}
+
 pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
     let cols = width as usize;
     let indent = unicode_width::UnicodeWidthStr::width(paint::PROMPT).saturating_sub(1);
@@ -567,23 +610,7 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
         .as_ref()
         .is_some_and(|pool| pool.slots.iter().any(Option::is_some))
     {
-        let bubble = ui
-            .bubbles
-            .iter()
-            .filter(|bubble| {
-                bubble.kind == Kind::Copilot
-                    && !super::progress::managed(ui, bubble)
-                    && matches!(
-                        bubble.phase,
-                        Phase::Thinking | Phase::Streaming | Phase::Replace | Phase::Note
-                    )
-                    && ui.task_pool.as_ref().is_some_and(|pool| {
-                        pool.turns
-                            .iter()
-                            .any(|turn| bubble.job_id.as_deref() == Some(turn.job_id.as_str()))
-                    })
-            })
-            .max_by_key(|bubble| bubble.ts);
+        let bubble = pool_bubble(ui);
         spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
         spans.push(Span::styled(
             super::transcript::working_line(ui, bubble.map(|b| b.status.as_str()).unwrap_or("")),

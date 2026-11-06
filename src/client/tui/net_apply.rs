@@ -894,7 +894,7 @@ mod boundary_tests {
         while !matches!(room.recv().await.unwrap().unwrap(), ServerMsg::Ok { .. }) {}
         room.send(ClientMsg::Tasks).await.unwrap();
         let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
         for (request, text, expected) in [
             ("first-fiction", "fictional work", "正在处理"),
             ("parallel-fiction", "unrelated chore", "正在处理"),
@@ -911,9 +911,6 @@ mod boundary_tests {
                 .unwrap();
                 loop {
                     apply_server(&mut ui, room.recv().await.unwrap().unwrap());
-                    let mut terminal =
-                        ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30))
-                            .unwrap();
                     terminal
                         .draw(|frame| super::super::frame::draw(frame, &mut ui))
                         .unwrap();

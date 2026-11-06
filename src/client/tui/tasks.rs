@@ -3285,8 +3285,8 @@ mod tests {
             .iter()
             .any(|line| line.to_string().contains("goal-first")));
         assert!(
-            text(&terminal).contains("goal-first"),
-            "current page needs task status, not task details"
+            text(&terminal).contains("g 待决 0｜p 进展"),
+            "current page needs compact bottom entries, not task details"
         );
         assert!(!text(&terminal).contains("␣ 暂停/继续"));
         let tab = ui.tasks.tabs[1];
@@ -3368,8 +3368,8 @@ mod tests {
             text(&terminal)
         );
         assert!(
-            text(&terminal).contains("goal-first"),
-            "current status remains visible after returning"
+            text(&terminal).contains("g 待决 0｜p 进展"),
+            "bottom entries remain visible after returning"
         );
         assert!(!super::super::transcript::lines(&ui, 120)
             .0

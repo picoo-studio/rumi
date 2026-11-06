@@ -123,6 +123,8 @@ pub(super) struct State {
     list: Option<PendingList>,
     list_hits: Vec<TermHit>,
     locate: Option<TermTarget>,
+    card_scroll: usize,
+    card_max: usize,
     confirmation: Option<Confirmation>,
 }
 
@@ -305,16 +307,7 @@ pub(super) fn banner_line(ui: &UiState, cols: usize) -> Option<Line<'static>> {
             Style::default().fg(ui.palette.err),
         )));
     }
-    let n = ui.term_links.pending_count();
-    let mut text = format!("当前待决：{n} 个");
-    if let Some(focus) = ui.term_links.focus_label() {
-        text.push_str(" · ");
-        text.push_str(&focus);
-    }
-    Some(Line::from(Span::styled(
-        fit(&text, cols),
-        Style::default().fg(ui.palette.gold),
-    )))
+    None
 }
 
 fn confirmation_label(confirmation: &Confirmation) -> String {
@@ -456,6 +449,13 @@ pub(super) fn append_cards(ui: &mut UiState, lines: &mut Vec<Line<'static>>, wid
     ui.term_links.clear_frame_marks();
     let cards = ui.term_links.cards.clone();
     for card in &cards {
+        if ui.term_links.locate.as_ref().is_some_and(|target| {
+            target.task_id != card.task_id
+                || target.question_id != card.question_id
+                || target.version != card.version
+        }) {
+            continue;
+        }
         if !lines.is_empty() {
             lines.push(Line::from(""));
         }
@@ -717,21 +717,8 @@ fn push_part(
 }
 
 pub(super) fn reveal_focus(ui: &mut UiState, content_len: usize, height: usize) {
-    if height > 0 {
-        if let Some(target) = ui.term_links.locate.take() {
-            if let Some(mark) = ui
-                .term_links
-                .marks
-                .iter()
-                .find(|mark| same_question(&mark.target, &target))
-            {
-                let start = mark.line.saturating_sub(1);
-                ui.scroll = content_len.saturating_sub(height + start);
-                ui.follow = false;
-            }
-            return;
-        }
-    }
+    ui.term_links.card_max = content_len.saturating_sub(height);
+    ui.term_links.card_scroll = ui.term_links.card_scroll.min(ui.term_links.card_max);
     if !std::mem::take(&mut ui.term_links.reveal_focus) || height == 0 {
         return;
     }
@@ -750,11 +737,12 @@ pub(super) fn reveal_focus(ui: &mut UiState, content_len: usize, height: usize) 
     else {
         return;
     };
-    let start = content_len.saturating_sub(height + ui.scroll);
+    let start = ui.term_links.card_scroll;
     if mark.line < start || mark.line >= start + height {
-        let start = mark.line.saturating_sub(height / 2);
-        ui.scroll = content_len.saturating_sub(height + start);
-        ui.follow = false;
+        ui.term_links.card_scroll = mark
+            .line
+            .saturating_sub(height / 2)
+            .min(ui.term_links.card_max);
     }
 }
 
@@ -938,7 +926,7 @@ pub(super) fn click(
         }
         return true;
     }
-    if drawer_open(ui) {
+    if !ui.term_links.drawer.is_empty() {
         if let Some((_, index)) = ui
             .term_links
             .drawer_hits
@@ -1031,9 +1019,11 @@ fn activate_checked(
             ui.term_links.list = None;
             ui.term_links.list_hits.clear();
             ui.term_links.locate = Some(target.clone());
+            ui.term_links.card_scroll = 0;
+            ui.term_links.focus = None;
             ui.term_links.reveal_focus = false;
             ui.toast = format!(
-                "回复对象：{}·{} · 已定位原消息，不发送回复",
+                "回复对象：{}·{} · 查看待决详情，不发送回复",
                 target.task_title, target.question_title
             );
             Ok(())
@@ -1300,7 +1290,12 @@ pub(super) fn close_drawer_layer(ui: &mut UiState) -> bool {
         return true;
     }
     if ui.term_links.drawer.is_empty() {
-        return false;
+        let closed = ui.term_links.locate.take().is_some();
+        if closed {
+            ui.term_links.clear_frame_marks();
+            ui.term_links.focus = None;
+        }
+        return closed;
     }
     ui.term_links.drawer.pop();
     ui.term_links.drawer_hits.clear();
@@ -1308,11 +1303,15 @@ pub(super) fn close_drawer_layer(ui: &mut UiState) -> bool {
 }
 
 pub(super) fn drawer_open(ui: &UiState) -> bool {
-    !ui.term_links.drawer.is_empty() || ui.term_links.list.is_some()
+    !ui.term_links.drawer.is_empty()
+        || ui.term_links.list.is_some()
+        || ui.term_links.locate.is_some()
 }
 
-fn same_question(a: &TermTarget, b: &TermTarget) -> bool {
-    a.task_id == b.task_id && a.question_id == b.question_id && a.version == b.version
+pub(super) fn open_pending(ui: &mut UiState) {
+    sync(ui);
+    ui.term_links.list = Some(PendingList::default());
+    ui.term_links.focus = None;
 }
 
 fn list_target(card: &TermCard, kind: TermKind) -> TermTarget {
@@ -1577,6 +1576,45 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
         return;
     }
     ui.term_links.drawer_hits.clear();
+    if ui.term_links.drawer.is_empty() && ui.term_links.locate.is_some() {
+        let area = frame.area();
+        let height = (area.height / 3).max(6).min(area.height);
+        let drawer = Rect::new(
+            area.x,
+            area.bottom().saturating_sub(height),
+            area.width,
+            height,
+        );
+        let mut rows = Vec::new();
+        append_cards(ui, &mut rows, area.width as usize);
+        let body_height = height.saturating_sub(1) as usize;
+        reveal_focus(ui, rows.len(), body_height);
+        let start = ui.term_links.card_scroll;
+        publish_hits(ui, start, body_height, (drawer.x, drawer.y));
+        frame.render_widget(Clear, drawer);
+        frame.render_widget(
+            Paragraph::new(
+                rows.into_iter()
+                    .skip(start)
+                    .take(body_height)
+                    .collect::<Vec<_>>(),
+            ),
+            Rect {
+                height: body_height as u16,
+                ..drawer
+            },
+        );
+        if height > 0 {
+            frame.render_widget(
+                Paragraph::new(fit(
+                    "Tab 词条 · ↑↓ 滚动 · Enter 选择 · Esc 关闭",
+                    area.width as usize,
+                )),
+                Rect::new(drawer.x, drawer.bottom() - 1, drawer.width, 1),
+            );
+        }
+        return;
+    }
     let Some(page) = ui.term_links.drawer.last_mut() else {
         return;
     };
@@ -1708,7 +1746,7 @@ pub(super) fn key(
         pending_list_key(ui, key, net);
         return true;
     }
-    if drawer_open(ui) {
+    if !ui.term_links.drawer.is_empty() {
         match key.code {
             KeyCode::Esc => {
                 close_drawer_layer(ui);
@@ -1753,16 +1791,33 @@ pub(super) fn key(
         && ui.input.is_empty()
         && ui.images.is_empty()
     {
-        sync(ui);
-        ui.term_links.list = Some(PendingList::default());
-        ui.term_links.focus = None;
+        open_pending(ui);
         return true;
     }
-    if ui.term_links.pending_count() == 0 {
-        return false;
+    if ui.term_links.locate.is_some() {
+        match key.code {
+            KeyCode::Esc => {
+                close_drawer_layer(ui);
+                return true;
+            }
+            KeyCode::Up | KeyCode::PageUp => {
+                ui.term_links.card_scroll = ui.term_links.card_scroll.saturating_sub(1);
+                return true;
+            }
+            KeyCode::Down | KeyCode::PageDown => {
+                ui.term_links.card_scroll =
+                    (ui.term_links.card_scroll + 1).min(ui.term_links.card_max);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if ui.term_links.pending_count() == 0 || ui.term_links.marks.is_empty() {
+        return ui.term_links.locate.is_some();
     }
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    let term_nav = ui.term_links.focus.is_some() || ui.input.is_empty();
+    let term_nav =
+        ui.term_links.focus.is_some() || ui.input.is_empty() || ui.term_links.locate.is_some();
     match key.code {
         KeyCode::BackTab if term_nav => {
             cycle_focus(ui, true);
@@ -1824,7 +1879,7 @@ pub(super) fn key(
             ui.term_links.focus = None;
             true
         }
-        _ => false,
+        _ => ui.term_links.locate.is_some(),
     }
 }
 
@@ -2090,6 +2145,11 @@ mod tests {
         for entry in ["mouse", "keyboard", "pending"] {
             let mut ui = dangerous_ui("会删除");
             let (tx, mut rx) = mpsc::channel(8);
+            if entry != "pending" {
+                press(&mut ui, KeyCode::Char('g'));
+                render(&mut ui, 160, 30);
+                press(&mut ui, KeyCode::Enter);
+            }
             render(&mut ui, 160, 30);
             match entry {
                 "mouse" => {
@@ -2336,6 +2396,8 @@ mod tests {
             "no working bridge means no dead OSC 8 links"
         );
         let link = external_link(&mut ui, "explain", "explanation=coupling");
+        press(&mut ui, KeyCode::Char('g'));
+        render(&mut ui, 80, 36);
         let links = screen_links(&ui, area);
         assert!(!links.is_empty());
         for (_, raw) in links {
@@ -2368,6 +2430,7 @@ mod tests {
             sample_task("t-beta", "alice", sample_question()),
         ]);
         sync(&mut ui);
+        press(&mut ui, KeyCode::Char('g'));
         render(&mut ui, 80, 36);
         let (_, raw) = screen_links(&ui, Rect::new(0, 0, 80, 36))
             .into_iter()
@@ -2591,7 +2654,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_list_locates_original_card_without_submitting_or_reordering_it() {
+    fn pending_list_opens_only_selected_detail_without_changing_chat_scroll_or_submitting() {
         let mut ui = sample();
         ui.tasks.sync(
             (0..12)
@@ -2608,17 +2671,37 @@ mod tests {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             Some(&tx)
         ));
-        assert!(!drawer_open(&ui));
+        assert!(drawer_open(&ui));
         render(&mut ui, 45, 18);
-        assert!(!ui.follow);
-        assert!(ui.scroll > 0);
+        assert!(ui.follow);
+        assert_eq!(ui.scroll, 0);
         assert!(ui
             .term_links
             .hits
             .iter()
             .any(|hit| hit.target.task_id == "t-0"));
-        assert!(ui.toast.contains("已定位原消息"));
+        assert!(ui
+            .term_links
+            .hits
+            .iter()
+            .all(|hit| hit.target.task_id == "t-0"));
+        assert!(ui.toast.contains("查看待决详情"));
         assert!(rx.try_recv().is_err());
+        ui.input = "保留草稿".into();
+        let mut history = super::super::input::InputHist::default();
+        super::super::input::handle_key(
+            &mut ui,
+            crossterm::event::Event::Paste("不要写入".into()),
+            &mut history,
+            Some(&tx),
+            &mut None,
+        );
+        assert_eq!(ui.input, "保留草稿");
+        press(&mut ui, KeyCode::Esc);
+        let terminal = render(&mut ui, 45, 18);
+        assert!(!drawer_open(&ui));
+        assert!(ui.term_links.hits.is_empty());
+        assert!(!super::super::tests::frame_text(&terminal).contains("要你选"));
     }
 
     #[test]
@@ -2927,6 +3010,9 @@ mod tests {
                 .collect(),
         );
         sync(&mut ui);
+        press(&mut ui, KeyCode::Char('g'));
+        render(&mut ui, 40, 16);
+        press(&mut ui, KeyCode::Enter);
         render(&mut ui, 40, 16);
         press(&mut ui, KeyCode::Tab);
         let term = render(&mut ui, 40, 16);

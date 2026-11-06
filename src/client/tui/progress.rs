@@ -16,9 +16,17 @@ use super::{paint, tasks, Bubble, Kind, UiState, View};
 pub(super) struct State {
     jobs: std::collections::HashSet<String>,
     pub(super) hits: Vec<(Rect, String)>,
+    pending_hit: Option<Rect>,
     selected: Option<String>,
     scroll: usize,
     max_scroll: usize,
+}
+
+impl State {
+    pub(super) fn clear_frame_marks(&mut self) {
+        self.hits.clear();
+        self.pending_hit = None;
+    }
 }
 
 fn visible(task: &Task, ui: &UiState) -> bool {
@@ -87,51 +95,84 @@ pub(super) fn enabled(ui: &UiState) -> bool {
     ui.tasks.page == tasks::Page::Current && ui.tasks.records().iter().any(|task| visible(task, ui))
 }
 
+fn status_task(ui: &UiState) -> Option<&Task> {
+    let active = super::activity::pool_bubble(ui);
+    ui.tasks
+        .records()
+        .iter()
+        .enumerate()
+        .filter(|(_, task)| visible(task, ui))
+        .max_by_key(|(index, task)| {
+            let bubble = current(ui, task);
+            (
+                active.is_some_and(|bubble| bubble.job_id.as_deref() == Some(task.job_id.as_str())),
+                bubble.is_some(),
+                bubble.map_or(task.updated_ms, |bubble| bubble.ts),
+                std::cmp::Reverse(*index),
+            )
+        })
+        .map(|(_, task)| task)
+}
+
 pub(super) fn draw_status(frame: &mut Frame, ui: &mut UiState, area: Rect) {
-    ui.progress.hits.clear();
+    ui.progress.clear_frame_marks();
     let area = area.intersection(frame.area());
-    if !enabled(ui) || area.width == 0 || area.height == 0 {
+    if area.width == 0 || area.height == 0 {
         return;
     }
-    let (line, hits) = status(ui, area);
+    let (line, hits, pending_hit) = status(ui, area);
     ui.progress.hits = hits;
+    ui.progress.pending_hit = pending_hit;
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn status(ui: &UiState, area: Rect) -> (Line<'static>, Vec<(Rect, String)>) {
-    let style = Style::default().fg(ui.palette.accent);
-    let count = format!("待决 {}｜p 进展", ui.term_links.pending_count());
-    let tail = paint::fit(&count, area.width as usize);
-    let available = (area.width as usize).saturating_sub(tail.width());
-    let mut spans = Vec::new();
+fn status(ui: &UiState, area: Rect) -> (Line<'static>, Vec<(Rect, String)>, Option<Rect>) {
+    let cols = area.width as usize;
+    let pending = format!("g 待决 {}", ui.term_links.pending_count());
+    let tail = format!("{pending}｜p 进展");
+    let tail_width = tail.width();
+    let available = if cols >= 24 + 3 + tail_width {
+        cols - 3 - tail_width
+    } else {
+        cols
+    };
+    let mut line = super::activity::pool_line(ui, available as u16);
     let mut hits = Vec::new();
-    let mut col = 0;
-    for task in ui.tasks.records().iter().filter(|task| visible(task, ui)) {
-        if col >= available {
-            break;
-        }
-        let text = paint::fit(
-            &format!(
-                "{} ▸ {}｜",
-                task.title.lines().next().unwrap_or(&task.id),
-                label(ui, task)
-            ),
-            available.saturating_sub(col),
-        );
-        let width = text.width();
-        if width == 0 {
-            break;
-        }
+    let task = status_task(ui);
+    if let Some(task) = task {
         hits.push((
-            Rect::new(area.x + col as u16, area.y, width as u16, 1),
+            Rect::new(area.x, area.y, line.width() as u16, 1),
             task.id.clone(),
         ));
-        col += width;
-        spans.push(Span::styled(text, style));
     }
-    spans.push(Span::raw(" ".repeat(available.saturating_sub(col))));
-    spans.push(Span::styled(tail, Style::default().fg(ui.palette.dim)));
-    (Line::from(spans), hits)
+    let pending_hit = if available < cols {
+        line.spans.push(Span::raw(
+            " ".repeat(available.saturating_sub(line.width())),
+        ));
+        line.spans
+            .push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
+        let x = area.x + available as u16 + 3;
+        let pending_hit = Rect::new(x, area.y, pending.width() as u16, 1);
+        line.spans
+            .push(Span::styled(pending, Style::default().fg(ui.palette.gold)));
+        line.spans
+            .push(Span::styled("｜", Style::default().fg(ui.palette.dim)));
+        let x = pending_hit.right() + "｜".width() as u16;
+        if let Some(task) = task {
+            hits.push((
+                Rect::new(x, area.y, "p 进展".width() as u16, 1),
+                task.id.clone(),
+            ));
+        }
+        line.spans.push(Span::styled(
+            "p 进展",
+            Style::default().fg(ui.palette.accent),
+        ));
+        Some(pending_hit)
+    } else {
+        None
+    };
+    (line, hits, pending_hit)
 }
 
 #[cfg(test)]
@@ -145,6 +186,14 @@ pub(super) fn open(ui: &UiState) -> bool {
 
 pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {
     if open(ui) {
+        return true;
+    }
+    if ui
+        .progress
+        .pending_hit
+        .is_some_and(|rect| rect.contains((x, y).into()))
+    {
+        super::term_links::open_pending(ui);
         return true;
     }
     let Some((_, id)) = ui.progress.hits.iter().find(|(rect, id)| {
@@ -268,13 +317,117 @@ mod tests {
                 }
             }
             assert_eq!(ui.bubbles.len(), 3, "one internal buffer per job");
+            super::super::tests::running_pool(&mut ui);
             let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
             terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
             let shown = frame_text(&terminal);
-            assert!(shown.contains("任务-room ▸ 测试中 49"), "{shown}");
+            assert!(shown.contains("测试中 49"), "{shown}");
             assert!(!shown.contains("任务-private"), "{shown}");
             assert_eq!(transcript(&ui), before);
         }
+    }
+
+    #[test]
+    fn pending_and_progress_share_pool_row_without_stacking_cards_or_changing_chat() {
+        use super::super::{handle_key, term_links, InputHist};
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+
+        let mut ui = sample();
+        ui.bubbles.truncate(1);
+        let mut records = vec![task("old", Scope::Room), task("latest", Scope::Room)];
+        ui.tasks.sync(records.clone());
+        for (id, status, ts) in [("old", "旧过程", 1), ("latest", "最新过程", 2)] {
+            progress(&mut ui, id, Scope::Room, Phase::Thinking, status, false);
+            ui.bubbles.last_mut().unwrap().ts = ts;
+        }
+        super::super::tests::running_pool(&mut ui);
+        ui.input = "保留草稿".into();
+        let before = transcript(&ui);
+        let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+        let mut row = None;
+        for count in [0, 5, 12] {
+            records.truncate(2);
+            records.extend((0..count).map(|i| {
+                term_links::sample_task(
+                    &format!("pending-{i}"),
+                    "alice",
+                    term_links::sample_question(),
+                )
+            }));
+            let pool = ui.task_pool.clone();
+            apply_server(
+                &mut ui,
+                ServerMsg::Tasks {
+                    tasks: records.clone(),
+                    pool,
+                },
+            );
+            terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+            let shown = frame_text(&terminal);
+            let y = ui.transcript_origin.1 + ui.transcript_size.1;
+            assert_eq!(*row.get_or_insert(y), y);
+            let line = shown.lines().nth(y as usize).unwrap();
+            assert!(
+                line.contains("●/○/○") && line.contains("最新过程"),
+                "{shown}"
+            );
+            assert!(line.contains(&format!("g 待决 {count}｜p 进展")), "{shown}");
+            assert_eq!(
+                shown
+                    .matches(super::super::transcript::SPIN[ui.spin])
+                    .count(),
+                1
+            );
+            for absent in ["当前待决", "要你选", "拆分模块", "旧过程"] {
+                assert!(!shown.contains(absent), "{shown}");
+            }
+            assert!(ui.progress.hits.iter().all(|(rect, _)| rect.y == y));
+            assert_eq!(ui.progress.pending_hit.unwrap().y, y);
+            assert_eq!(transcript(&ui), before);
+        }
+
+        ui.input.clear();
+        assert!(!term_links::key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            None,
+        ));
+        ui.input = "保留草稿".into();
+        let pending = ui.progress.pending_hit.unwrap();
+        let mut hist = InputHist::default();
+        handle_key(
+            &mut ui,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: pending.x,
+                row: pending.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut hist,
+            None,
+            &mut None,
+        );
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        assert!(frame_text(&terminal).contains("待决清单"));
+        assert_eq!(ui.input, "保留草稿");
+        term_links::key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            None,
+        );
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        let entry = ui.progress.hits.last().unwrap().0;
+        assert!(click(&mut ui, entry.x, entry.y));
+        assert_eq!(ui.progress.selected.as_deref(), Some("latest"));
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        assert!(frame_text(&terminal).contains("进展：任务-latest"));
+        key(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        ui.input.clear();
+        assert!(key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)
+        ));
+        assert_eq!(ui.progress.selected.as_deref(), Some("latest"));
     }
 
     #[test]
@@ -593,12 +746,7 @@ pub(super) fn key(ui: &mut UiState, key: KeyEvent) -> bool {
         && ui.images.is_empty()
         && !super::term_links::drawer_open(ui)
     {
-        ui.progress.selected = ui
-            .tasks
-            .records()
-            .iter()
-            .find(|task| visible(task, ui))
-            .map(|task| task.id.clone());
+        ui.progress.selected = status_task(ui).map(|task| task.id.clone());
         ui.progress.scroll = 0;
         return true;
     }

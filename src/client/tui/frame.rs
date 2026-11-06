@@ -13,7 +13,7 @@ use super::{composer, status, suggest, sync_comp, tasks, term_links, transcript,
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     term_links::expire_confirmation(ui);
     ui.term_links.hits.clear();
-    ui.progress.hits.clear();
+    ui.progress.clear_frame_marks();
     sync_comp(ui);
     let area = frame.area();
     let foot = footer(ui, area.width);
@@ -32,10 +32,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         width: work.width.saturating_sub(1),
         ..work
     };
-    frame.render_widget(
-        Paragraph::new(super::activity::pool_line(ui, pool_area.width)),
-        pool_area,
-    );
+    super::progress::draw_status(frame, ui, pool_area);
     let work = Rect {
         height: work.height.saturating_sub(1),
         ..work
@@ -45,9 +42,8 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         width: work.width.saturating_sub(1),
         ..work
     };
-    let (mut lines, marks, replies, names) = transcript::lines(ui, work.width);
-    term_links::append_cards(ui, &mut lines, work.width as usize);
-    term_links::reveal_focus(ui, lines.len(), work.height as usize);
+    let (lines, marks, replies, names) = transcript::lines(ui, work.width);
+    ui.term_links.clear_frame_marks();
     if ui.follow {
         ui.scroll = 0;
     }
@@ -101,7 +97,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         })
         .collect();
 
-    term_links::publish_hits(ui, start, height, (work.x, work.y));
     let content_length = lines.len();
     let window: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
     ui.selectable_lines = window
@@ -130,14 +125,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         &ui.palette,
     );
     frame.render_widget(Paragraph::new(foot), chunks[1]);
-    super::progress::draw_status(
-        frame,
-        ui,
-        Rect {
-            height: 1,
-            ..chunks[1]
-        },
-    );
     term_links::draw_drawer(frame, ui);
     super::progress::draw_drawer(frame, ui);
 }
@@ -276,9 +263,6 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     // 在线人数还没做，先不画。恢复时换回 status::online。
     // let mut lines = vec![status::online(ui, cols)];
     let mut lines = Vec::new();
-    if super::progress::enabled(ui) {
-        lines.push(Line::from(""));
-    }
     let suggest = suggest::lines(ui, width);
     if !suggest.is_empty() {
         lines.push(Line::from(""));
@@ -287,7 +271,7 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     if let Some(banner) = term_links::banner_line(ui, cols) {
         let mut spans = vec![Span::styled("─ ", Style::default().fg(ui.palette.rule))];
         spans.extend(banner.spans);
-        let padding = cols.saturating_sub(span_width(&spans));
+        let padding = cols.saturating_sub(super::paint::span_width(&spans));
         spans.push(Span::styled(
             "─".repeat(padding),
             Style::default().fg(ui.palette.rule),
@@ -498,10 +482,9 @@ mod tests {
                 ui.bubbles[1].status = status.into();
                 term.draw(|f| draw(f, &mut ui)).unwrap();
                 let output = frame_text(&term);
-                let pool = super::super::activity::pool_line(&ui, width - 1).to_string();
                 let indent = UnicodeWidthStr::width(PROMPT).saturating_sub(1);
-                let pool_row = output.lines().find(|row| row.contains(&pool)).unwrap();
-                assert_eq!(output.matches(&pool).count(), 1, "{output}");
+                let pool_row = output.lines().find(|row| row.contains("●/○/○")).unwrap();
+                assert_eq!(output.matches("●/○/○").count(), 1, "{output}");
                 if width >= 32 && status == "正在思考中" {
                     assert!(output.contains(status), "{output}");
                 }
@@ -511,7 +494,9 @@ mod tests {
                     Some(ui.transcript_origin.1 + ui.transcript_size.1),
                     "{output}"
                 );
-                assert_eq!(pool_row.trim_end(), pool.trim_end(), "{output}");
+                if width >= 72 {
+                    assert!(pool_row.contains("g 待决 0｜p 进展"), "{output}");
+                }
                 assert!(
                     UnicodeWidthStr::width(pool_row.trim_end()) <= ui.transcript_size.0 as usize
                 );

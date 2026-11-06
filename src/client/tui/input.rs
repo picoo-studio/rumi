@@ -65,6 +65,13 @@ pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, 
         }
         return;
     }
+    if term_links::drawer_open(ui) {
+        ui.toast = match content {
+            Err(error) => error,
+            Ok(_) => "待决抽屉只读；Esc 返回输入".into(),
+        };
+        return;
+    }
     match content {
         Ok(clipboard::Content::Text(text)) => paste_text(ui, &text),
         Ok(clipboard::Content::Image(image)) => {
@@ -257,7 +264,11 @@ pub(super) fn handle_key(
             false
         }
         Event::Resize(_, _) => false,
-        Event::Paste(text) if term_links::confirmation_pending(ui) || super::progress::open(ui) => {
+        Event::Paste(text)
+            if term_links::confirmation_pending(ui)
+                || term_links::drawer_open(ui)
+                || super::progress::open(ui) =>
+        {
             apply_paste(ui, Ok(clipboard::Content::Text(text)));
             false
         }
