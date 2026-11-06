@@ -40,8 +40,32 @@ pub(super) fn paste_text(ui: &mut UiState, text: &str) {
     reset_hint(ui);
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let at = byte_at(&ui.input, ui.cursor);
-    ui.input.insert_str(at, &text);
-    ui.cursor += text.chars().count();
+    let count = text.chars().count();
+    let pasted = attachments::tags(&text);
+    let leading = attachments::starts_with_image_path(&text)
+        && attachments::tags(&ui.input[..at])
+            .last()
+            .is_some_and(|tag| {
+                tag.range.end == ui.cursor
+                    && attachments::starts_with_image_path(
+                        &ui.input[byte_at(&ui.input, tag.range.start)..at],
+                    )
+            });
+    let trailing = pasted.last().is_some_and(|tag| {
+        tag.range.end == count
+            && attachments::starts_with_image_path(&text[byte_at(&text, tag.range.start)..])
+    }) && attachments::starts_with_image_path(&ui.input[at..]);
+    let mut inserted = String::new();
+    if leading {
+        inserted.push(' ');
+    }
+    inserted.push_str(&text);
+    if trailing {
+        inserted.push(' ');
+    }
+    ui.input.insert_str(at, &inserted);
+    ui.cursor += usize::from(leading) + count;
+    ui.cursor = attachments::snap_cursor(&ui.input, ui.cursor);
     ui.comp_key.clear();
 }
 
@@ -98,7 +122,7 @@ pub(super) fn submit_images(
         return false;
     };
     let raw = ui.input.trim();
-    if raw.starts_with('/') {
+    if raw.starts_with('/') && !attachments::starts_with_image(raw) {
         ui.toast = "图片不能随斜杠命令发送；清空文字后按 Backspace 可移除图片".into();
         return false;
     }
@@ -444,7 +468,7 @@ pub(super) fn room_key(
             }
             let pending = ui.input.trim();
             if !pending.is_empty()
-                && !pending.starts_with('/')
+                && (!pending.starts_with('/') || attachments::starts_with_image(pending))
                 && net_tx.map_or(true, |tx| tx.is_closed())
             {
                 ui.toast = "还没连上，消息留在输入框".into();
@@ -483,10 +507,10 @@ pub(super) fn room_key(
                 format!("还剩 {} 张图片", ui.images.len())
             };
         }
-        KeyCode::Backspace => del_before(&mut ui.input, &mut ui.cursor),
-        KeyCode::Delete => del_at(&mut ui.input, &mut ui.cursor),
-        KeyCode::Left => ui.cursor = ui.cursor.saturating_sub(1),
-        KeyCode::Right => ui.cursor = (ui.cursor + 1).min(ui.input.chars().count()),
+        KeyCode::Backspace => attachments::erase(&mut ui.input, &mut ui.cursor, false),
+        KeyCode::Delete => attachments::erase(&mut ui.input, &mut ui.cursor, true),
+        KeyCode::Left => ui.cursor = attachments::step(&ui.input, ui.cursor, false),
+        KeyCode::Right => ui.cursor = attachments::step(&ui.input, ui.cursor, true),
         KeyCode::Home => ui.cursor = 0,
         KeyCode::End => ui.cursor = ui.input.chars().count(),
         KeyCode::Up => {
@@ -537,6 +561,7 @@ pub(super) fn room_key(
         }
         _ => {}
     }
+    ui.cursor = attachments::snap_cursor(&ui.input, ui.cursor);
     false
 }
 
@@ -627,25 +652,6 @@ pub(super) fn insert_at(s: &mut String, cursor: &mut usize, ch: char) {
     *cursor += 1;
 }
 
-pub(super) fn del_before(s: &mut String, cursor: &mut usize) {
-    if *cursor == 0 {
-        return;
-    }
-    let end = byte_at(s, *cursor);
-    *cursor -= 1;
-    let start = byte_at(s, *cursor);
-    s.replace_range(start..end, "");
-}
-
-pub(super) fn del_at(s: &mut String, cursor: &mut usize) {
-    let start = byte_at(s, *cursor);
-    if start >= s.len() {
-        return;
-    }
-    let end = byte_at(s, *cursor + 1);
-    s.replace_range(start..end, "");
-}
-
 pub(super) fn delete_word(ui: &mut UiState) {
     if ui.cursor == 0 {
         return;
@@ -655,9 +661,17 @@ pub(super) fn delete_word(ui: &mut UiState) {
     while i > 0 && chars[i - 1].is_whitespace() {
         i -= 1;
     }
-    while i > 0 && !chars[i - 1].is_whitespace() {
-        i -= 1;
+    if let Some(tag) = attachments::tags(&ui.input)
+        .into_iter()
+        .find(|tag| tag.range.start < i && i <= tag.range.end)
+    {
+        i = tag.range.start;
+    } else {
+        while i > 0 && !chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
     }
+    let i = attachments::expand(&ui.input, i..ui.cursor).start;
     let start = byte_at(&ui.input, i);
     let end = byte_at(&ui.input, ui.cursor);
     ui.input.replace_range(start..end, "");
@@ -801,6 +815,51 @@ mod boundary_tests {
     }
 
     #[test]
+    fn image_paths_send_original_references_and_retain_failed_drafts() {
+        for raw in [
+            "/tmp/截图.png",
+            "'/tmp/中文 名称.png'",
+            "看 /tmp/a.png 和 /tmp/b.png",
+            "\"/tmp/a.png\"\"/tmp/b.png\"",
+            "'/tmp/中文 名称.png'/tmp/b.png",
+        ] {
+            let mut ui = sample();
+            paste_text(&mut ui, raw);
+            let original_cursor = ui.cursor;
+            press(&mut ui, enter());
+            assert_eq!(ui.input, raw);
+            assert_eq!(ui.cursor, original_cursor);
+            let (tx, mut rx) = mpsc::channel(1);
+            tx.try_send(ClientMsg::Rename {
+                name: "test".into(),
+            })
+            .unwrap();
+            room_key(
+                &mut ui,
+                enter(),
+                &mut Vec::new(),
+                &mut None,
+                Some(&tx),
+                &mut None,
+            );
+            assert_eq!(ui.input, raw);
+            rx.try_recv().unwrap();
+            room_key(
+                &mut ui,
+                enter(),
+                &mut Vec::new(),
+                &mut None,
+                Some(&tx),
+                &mut None,
+            );
+            assert!(
+                matches!(rx.try_recv().unwrap(), ClientMsg::Say { text, ask: true, .. } if text == raw)
+            );
+            assert!(ui.input.is_empty());
+        }
+    }
+
+    #[test]
     fn shift_enter_preserves_images_and_plain_enter_sends_multiline_draft() {
         let mut ui = sample();
         ui.input = "前后".into();
@@ -830,7 +889,7 @@ mod boundary_tests {
         assert!(rendered.contains('前'), "{rendered}");
         assert!(rendered.contains('后'), "{rendered}");
         assert!(!rendered.contains("前后"), "{rendered}");
-        assert!(rendered.contains("[图片 ×1]"), "{rendered}");
+        assert!(rendered.contains("[📷 clipboard-1.png]"), "{rendered}");
 
         handle_key(
             &mut ui,
@@ -844,6 +903,165 @@ mod boundary_tests {
             ClientMsg::Ask { text, images, .. } if text == "前\n后" && images == vec![image()]
         ));
         assert_eq!(hist.items, vec!["前\n后"]);
+        assert!(ui.input.is_empty());
+        assert!(ui.images.is_empty());
+    }
+
+    #[test]
+    fn consecutive_path_pastes_separate_references_and_send_both_unchanged() {
+        for (first, second) in [
+            ("/tmp/a.png", "/tmp/b.png"),
+            ("\"/tmp/a.png\"", "\"/tmp/b.png\""),
+            ("'/tmp/中文 名称.png'", "/tmp/中文\\ 名称.png"),
+            ("/tmp/my images/a.png", "~/Pictures/b.png"),
+        ] {
+            for separator in ["", " ", "\n"] {
+                let mut ui = sample();
+                let mut hist = InputHist::default();
+                let (tx, mut rx) = mpsc::channel(1);
+                for text in [first, separator, second] {
+                    handle_key(
+                        &mut ui,
+                        Event::Paste(text.into()),
+                        &mut hist,
+                        Some(&tx),
+                        &mut None,
+                    );
+                }
+                let separator = if separator.is_empty() { " " } else { separator };
+                let expected = format!("{first}{separator}{second}");
+                assert_eq!(ui.input, expected);
+                assert_eq!(attachments::tags(&ui.input).len(), 2);
+                assert_eq!(ui.cursor, expected.chars().count());
+                assert!(rx.try_recv().is_err());
+                handle_key(
+                    &mut ui,
+                    Event::Key(enter()),
+                    &mut hist,
+                    Some(&tx),
+                    &mut None,
+                );
+                assert!(matches!(
+                    rx.try_recv().unwrap(),
+                    ClientMsg::Say { text, ask: true, .. } if text == expected
+                ));
+                assert_eq!(hist.items, vec![expected]);
+                assert!(ui.input.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn path_pastes_at_start_and_between_tags_keep_each_reference_editable() {
+        let mut ui = sample();
+        paste_text(&mut ui, "/tmp/b.png");
+        ui.cursor = 0;
+        apply_paste(&mut ui, Ok(clipboard::Content::Text("/tmp/a.png".into())));
+        assert_eq!(ui.input, "/tmp/a.png /tmp/b.png");
+        assert_eq!(ui.cursor, "/tmp/a.png".chars().count());
+        paste_text(&mut ui, "'/tmp/中文 名称.png'");
+        assert_eq!(ui.input, "/tmp/a.png '/tmp/中文 名称.png' /tmp/b.png");
+        assert_eq!(attachments::tags(&ui.input).len(), 3);
+        press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        );
+        assert_eq!(ui.input, "/tmp/a.png  /tmp/b.png");
+        assert_eq!(attachments::tags(&ui.input).len(), 2);
+        ui.cursor = ui.input.chars().count();
+        press(&mut ui, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        press(&mut ui, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(ui.input, "/tmp/a.png  ");
+        assert_eq!(attachments::tags(&ui.input).len(), 1);
+    }
+
+    #[test]
+    fn adjacent_quoted_paths_support_independent_keyboard_editing() {
+        let first = "\"/tmp/a.png\"";
+        let second = "\"/tmp/b.png\"";
+        let raw = format!("{first}{second}");
+        for key in [
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        ] {
+            let mut ui = sample();
+            paste_text(&mut ui, &raw);
+            press(&mut ui, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+            assert_eq!(ui.cursor, first.chars().count());
+            press(&mut ui, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+            assert_eq!(ui.cursor, raw.chars().count());
+            press(&mut ui, key);
+            assert_eq!(ui.input, first);
+            assert_eq!(ui.cursor, first.chars().count());
+        }
+        let mut ui = sample();
+        paste_text(&mut ui, &raw);
+        ui.cursor = 0;
+        press(&mut ui, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(ui.input, second);
+        assert_eq!(ui.cursor, 0);
+    }
+
+    #[test]
+    fn ordinary_paste_fragments_are_not_separated_or_rewritten() {
+        for (first, second, expected) in [
+            ("前", "后", "前后"),
+            ("/tmp/", "a.png", "/tmp/a.png"),
+            ("/tmp/a.png", "说明", "/tmp/a.png说明"),
+            ("/tmp/a.png", ".backup.png", "/tmp/a.png.backup.png"),
+            ("'/tmp/中文", " 名称.png'", "'/tmp/中文 名称.png'"),
+        ] {
+            let mut ui = sample();
+            paste_text(&mut ui, first);
+            paste_text(&mut ui, second);
+            assert_eq!(ui.input, expected);
+        }
+    }
+
+    #[test]
+    fn path_labels_edit_atomically_and_word_delete_keeps_surrounding_text() {
+        let mut ui = sample();
+        paste_text(&mut ui, "前 '/tmp/中文 名称.png'");
+        let end = ui.cursor;
+        press(&mut ui, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(ui.cursor, 2);
+        press(&mut ui, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(ui.cursor, end);
+        press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(ui.input, "前 ");
+        assert_eq!(ui.cursor, 2);
+        paste_text(&mut ui, "/tmp/a.png");
+        press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        );
+        assert_eq!(ui.input, "前 ");
+        paste_text(&mut ui, "/tmp/b.png");
+        press(&mut ui, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        press(&mut ui, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(ui.input, "前 ");
+    }
+
+    #[test]
+    fn original_path_and_clipboard_data_can_be_sent_together() {
+        let mut ui = sample();
+        let raw = "/tmp/中文 名称.png";
+        paste_text(&mut ui, raw);
+        apply_paste(&mut ui, Ok(clipboard::Content::Image(image())));
+        let (tx, mut rx) = mpsc::channel(1);
+        room_key(
+            &mut ui,
+            enter(),
+            &mut Vec::new(),
+            &mut None,
+            Some(&tx),
+            &mut None,
+        );
+        assert!(matches!(rx.try_recv().unwrap(),
+            ClientMsg::Ask { text, images, .. } if text == raw && images == vec![image()]));
         assert!(ui.input.is_empty());
         assert!(ui.images.is_empty());
     }
@@ -910,7 +1128,8 @@ mod boundary_tests {
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
-        assert!(text.contains("[图片 ×2]"), "{text}");
+        assert!(text.contains("[📷 clipboard-1.png]"), "{text}");
+        assert!(text.contains("[📷 clipboard-2.png]"), "{text}");
         assert!(!text.contains(&image().data), "{text}");
         let (tx, mut rx) = mpsc::channel(4);
         let mut history = Vec::new();
@@ -1045,7 +1264,7 @@ mod boundary_tests {
         let backend = TestBackend::new(72, 18);
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| draw(f, &mut ui)).unwrap();
-        assert!(frame_text(&term).contains("[图片 ×1]"));
+        assert!(frame_text(&term).contains("[📷 clipboard-1.png]"));
 
         let (tx, mut rx) = mpsc::channel(4);
         handle_key(

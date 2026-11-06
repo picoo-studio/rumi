@@ -36,6 +36,7 @@ use crate::protocol::{
 use crate::wire::{read_msg, skippable_frame, write_msg};
 
 mod activity;
+mod attachments;
 mod clipboard;
 mod composer;
 mod frame;

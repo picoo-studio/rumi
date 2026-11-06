@@ -8,7 +8,10 @@ pub(super) fn handle_cmd(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     inflight: &mut Option<Inflight>,
 ) -> bool {
-    if let Some(rest) = text.strip_prefix('/') {
+    if let Some(rest) = text
+        .strip_prefix('/')
+        .filter(|_| !attachments::starts_with_image(text))
+    {
         let mut parts = rest.splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap_or("");
         let arg = parts.next().unwrap_or("").trim();

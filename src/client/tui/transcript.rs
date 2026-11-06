@@ -342,7 +342,11 @@ fn push_bubble(
         if !speech_settled(b.phase) {
             continue;
         }
-        let body = b.text.clone();
+        let body = if b.kind == Kind::Human {
+            super::attachments::display(&b.text, 0).0
+        } else {
+            b.text.clone()
+        };
         let style = if b.phase == Phase::Error {
             Style::default().fg(ui.palette.err)
         } else {
@@ -943,6 +947,179 @@ mod tests {
             status: String::new(),
             phase: Phase::Done,
             ts,
+        }
+    }
+
+    #[test]
+    fn image_tags_format_live_and_replayed_messages_without_changing_references() {
+        let raw = "看 /tmp/a.png 和 '/tmp/中文 名称.jpg'\n/tmp/my images/截图.png 谢谢";
+        for replay in [false, true] {
+            for from in ["alice", "bob"] {
+                for scope in [Scope::Room, Scope::Dm] {
+                    let mut ui = sample();
+                    ui.bubbles.clear();
+                    if scope == Scope::Dm {
+                        ui.view = super::super::View::Dm("bob".into());
+                    }
+                    let to = (scope == Scope::Dm)
+                        .then(|| if from == "alice" { "bob" } else { "alice" }.to_string());
+                    if replay {
+                        apply_hist(
+                            &mut ui,
+                            Hist::Msg {
+                                id: "image".into(),
+                                scope,
+                                from: from.into(),
+                                to,
+                                text: raw.into(),
+                                ts: 1_700_000_000_000,
+                            },
+                        );
+                    } else {
+                        apply_server(
+                            &mut ui,
+                            ServerMsg::Msg {
+                                id: "image".into(),
+                                scope,
+                                from: from.into(),
+                                to,
+                                text: raw.into(),
+                                ts: 1_700_000_000_000,
+                            },
+                        );
+                    }
+                    let (rows, _, replies, _) = super::lines(&ui, 120);
+                    let shown = rows
+                        .iter()
+                        .map(|row| row.to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    for label in ["[📷 a.png]", "[📷 中文 名称.jpg]", "[📷 截图.png]"] {
+                        assert!(shown.contains(label), "{shown}");
+                    }
+                    assert!(!shown.contains("/tmp/"), "{shown}");
+                    assert!(shown.contains("谢谢"), "{shown}");
+                    assert_eq!(ui.bubbles[0].text, raw);
+                    assert_eq!(replies.len(), 1);
+                    assert!(replies[0].text.contains("'/tmp/中文 名称.jpg'"));
+                    assert!(replies[0].text.contains("/tmp/my images/截图.png"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_image_references_render_in_live_and_history_bubbles() {
+        for raw in [
+            "\"/tmp/a.png\"\"/tmp/b.png\"",
+            "'/tmp/a.png'/tmp/b.png",
+            "/tmp/a.png /tmp/b.png",
+            "/tmp/a.png\n/tmp/b.png",
+        ] {
+            for replay in [false, true] {
+                let mut ui = sample();
+                ui.bubbles.clear();
+                if replay {
+                    apply_hist(
+                        &mut ui,
+                        Hist::Msg {
+                            id: "adjacent-images".into(),
+                            scope: Scope::Room,
+                            from: "alice".into(),
+                            to: None,
+                            text: raw.into(),
+                            ts: 1_700_000_000_000,
+                        },
+                    );
+                } else {
+                    apply_server(
+                        &mut ui,
+                        ServerMsg::Msg {
+                            id: "adjacent-images".into(),
+                            scope: Scope::Room,
+                            from: "alice".into(),
+                            to: None,
+                            text: raw.into(),
+                            ts: 1_700_000_000_000,
+                        },
+                    );
+                }
+                for cols in [120, 24] {
+                    let mut term = Terminal::new(TestBackend::new(cols, 24)).unwrap();
+                    term.draw(|frame| draw(frame, &mut ui)).unwrap();
+                    let shown = frame_text(&term);
+                    let compact: String = shown.chars().filter(|ch| !ch.is_whitespace()).collect();
+                    assert_eq!(compact.matches("[📷").count(), 2, "{raw}: {shown}");
+                    assert!(compact.contains("[📷a.png][📷b.png]"), "{shown}");
+                    assert!(!shown.contains("/tmp"), "{shown}");
+                }
+                assert_eq!(ui.bubbles[0].text, raw);
+            }
+        }
+    }
+
+    #[test]
+    fn image_tags_wrap_in_narrow_bubbles_without_clipping() {
+        for from in ["alice", "bob"] {
+            let mut ui = sample();
+            ui.bubbles.clear();
+            apply_server(
+                &mut ui,
+                ServerMsg::Msg {
+                    id: "image".into(),
+                    scope: Scope::Room,
+                    from: from.into(),
+                    to: None,
+                    text: "'/tmp/中文 名称.png' /tmp/b.jpg".into(),
+                    ts: 1_700_000_000_000,
+                },
+            );
+            let (rows, _, _, _) = super::lines(&ui, 24);
+            assert!(rows.iter().all(|row| row.width() <= 24));
+            let body = rows[1..rows.len() - 1]
+                .iter()
+                .flat_map(|row| row.spans.iter())
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+                .replace(' ', "");
+            assert_eq!(body, "[📷中文名称.png][📷b.jpg]");
+            let mut term = Terminal::new(TestBackend::new(24, 20)).unwrap();
+            term.draw(|frame| draw(frame, &mut ui)).unwrap();
+            let shown = frame_text(&term);
+            assert!(!shown.contains("/tmp/"), "{shown}");
+            let compact: String = shown.chars().filter(|ch| !ch.is_whitespace()).collect();
+            assert!(compact.contains("[📷中文名称.png][📷b.jpg]"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn image_tags_leave_ordinary_messages_and_assistant_paths_unchanged() {
+        for (kind, raw) in [
+            (
+                Kind::Human,
+                "普通文本 @bob\nhttps://example.com/a.png /tmp/readme.txt",
+            ),
+            (Kind::Human, "[图片 ×2]"),
+            (Kind::Copilot, "路径 /tmp/a.png"),
+            (Kind::Sys, "请检查 /tmp/a.png"),
+        ] {
+            let mut ui = sample();
+            let mut bubble = ui.bubbles[0].clone();
+            bubble.kind = kind;
+            bubble.from = "bob".into();
+            bubble.text = raw.into();
+            bubble.phase = Phase::Done;
+            ui.bubbles = vec![bubble];
+            let (rows, _, _, _) = super::lines(&ui, 160);
+            let shown = rows
+                .iter()
+                .map(|row| row.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for line in raw.lines() {
+                assert!(shown.contains(line), "{shown}");
+            }
+            assert_eq!(ui.bubbles[0].text, raw);
         }
     }
 

@@ -11,11 +11,23 @@ const INPUT_MAX_ROWS: usize = 6;
 
 pub(super) fn lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
     let mut rows = input_lines(ui, cols);
-    if !ui.images.is_empty() {
-        rows.push(Line::styled(
-            format!("[图片 ×{}] Enter 发送", ui.images.len()),
-            Style::default().fg(ui.palette.dim),
-        ));
+    for i in 0..ui.images.len() {
+        let label = format!("[📷 clipboard-{}.png]", i + 1);
+        let mut row = String::new();
+        let mut width = 0;
+        for ch in label.chars() {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if width + w > cols.max(1) && !row.is_empty() {
+                rows.push(Line::styled(
+                    std::mem::take(&mut row),
+                    Style::default().fg(ui.palette.dim),
+                ));
+                width = 0;
+            }
+            row.push(ch);
+            width += w;
+        }
+        rows.push(Line::styled(row, Style::default().fg(ui.palette.dim)));
     }
     rows
 }
@@ -36,9 +48,10 @@ fn input_lines(ui: &UiState, cols: usize) -> Vec<Line<'static>> {
             Span::styled(hold, Style::default().fg(ui.palette.dim)),
         ])];
     }
-    let chars: Vec<char> = ui.input.chars().collect();
-    let cursor = ui.cursor.min(chars.len());
-    let ghost = if cursor == chars.len() {
+    let (text, cursor) = super::attachments::display(&ui.input, ui.cursor);
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = cursor.min(chars.len());
+    let ghost = if ui.cursor == ui.input.chars().count() {
         ghost_suffix(ui).unwrap_or_default()
     } else {
         String::new()
@@ -171,6 +184,88 @@ mod tests {
 
     use super::super::frame::draw;
     use super::super::tests::{cell_x, frame_text, sample};
+
+    #[test]
+    fn adjacent_image_references_render_as_two_tags_at_each_width() {
+        for raw in [
+            "\"/tmp/a.png\"\"/tmp/b.png\"",
+            "'/tmp/a.png'/tmp/b.png",
+            "/tmp/a.png /tmp/b.png",
+            "/tmp/a.png\n/tmp/b.png",
+        ] {
+            let mut ui = sample();
+            ui.input = raw.into();
+            ui.cursor = ui.input.chars().count();
+            for cols in [72, 22, 12] {
+                let rows = super::lines(&ui, cols);
+                let shown: String = rows
+                    .iter()
+                    .flat_map(|line| line.spans.iter().skip(1).map(|span| span.content.as_ref()))
+                    .collect();
+                assert_eq!(shown.matches("[📷 ").count(), 2, "{raw}: {shown}");
+                assert!(shown.contains("[📷 a.png]"), "{shown}");
+                assert!(shown.contains("[📷 b.png]"), "{shown}");
+                assert!(!shown.contains("/tmp"), "{shown}");
+                assert!(rows.iter().all(|line| line.width() <= cols), "{rows:?}");
+            }
+            assert_eq!(ui.input, raw);
+        }
+    }
+
+    #[test]
+    fn image_labels_render_without_paths_and_wrap_in_narrow_windows() {
+        let mut ui = sample();
+        ui.input = "看 '/tmp/private/中文 名称.png' /tmp/private/b.jpg".into();
+        ui.cursor = ui.input.chars().count();
+        for cols in [72, 22, 12] {
+            let rows = super::lines(&ui, cols);
+            let shown: String = rows
+                .iter()
+                .flat_map(|line| line.spans.iter().skip(1).map(|span| span.content.as_ref()))
+                .collect();
+            assert!(shown.contains("[📷 中文 名称.png]"), "{shown}");
+            assert!(shown.contains("[📷 b.jpg]"), "{shown}");
+            assert!(!shown.contains("private"), "{shown}");
+            assert!(!shown.contains("/tmp"), "{shown}");
+            assert!(rows.iter().all(|line| line.width() <= cols), "{rows:?}");
+        }
+        let rows = super::lines(&ui, 72);
+        assert!(rows[0].to_string().contains("[📷 中文 名称.png]"));
+        assert!(rows[0].to_string().contains("[📷 b.jpg]"));
+    }
+
+    #[test]
+    fn clipboard_labels_show_each_filename_and_preserve_image_data() {
+        let mut ui = sample();
+        ui.images = vec![super::super::tests::image(); 2];
+        let original = ui.images.clone();
+        for cols in [72, 12] {
+            let rows = super::lines(&ui, cols);
+            assert!(rows.iter().all(|line| line.width() <= cols), "{rows:?}");
+            let shown: String = rows.iter().map(ToString::to_string).collect();
+            assert!(shown.contains("[📷 clipboard-1.png]"), "{shown}");
+            assert!(shown.contains("[📷 clipboard-2.png]"), "{shown}");
+        }
+        assert_eq!(ui.images, original);
+    }
+
+    #[test]
+    fn cursor_tracks_tag_boundaries_in_the_rendered_input() {
+        let mut ui = sample();
+        ui.input = "/tmp/private/截图.png 后".into();
+        let tag_end = "/tmp/private/截图.png".chars().count();
+        for (cursor, expected) in [(0, "["), (tag_end, " ")] {
+            ui.cursor = cursor;
+            let rows = super::lines(&ui, 72);
+            let selected: Vec<_> = rows
+                .iter()
+                .flat_map(|line| &line.spans)
+                .filter(|span| span.style.bg == Some(ui.palette.accent))
+                .collect();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].content, expected);
+        }
+    }
 
     #[test]
     fn input_wraps_instead_of_clipping() {
