@@ -14,7 +14,7 @@
 //! - `handoff` 把 `task` 交给 `to`，房间留「从 X 收到：…」。
 //! - `blocked` 停下，把卡点告诉人。
 //!
-//! 开了闭环却没有这一行时：失败，或正文像没做完，就继续；否则当作验收。
+//! 任务收尾只认结构化核对；正文不决定验收，也不触发核对续派。
 //! 没开闭环又没有这一行，保持原来的 done / error。
 //! 停（`已停止`）和断线取消不进这里。轮数仅记录进度，不作为停止条件。
 
@@ -162,6 +162,7 @@ pub(crate) fn verification_verdict(
             .is_some_and(|v| field(&v, "decision") == "done");
     let check = terminal
         || explicit
+        || !has_marker(text)
         || !rec.acceptance_result.is_empty()
         || rec.verification_repair_attempted;
     if !check {
@@ -187,21 +188,19 @@ pub(crate) fn verification_verdict(
             reason: "核对存在未通过、未验证或缺证据项".into(),
         };
     }
-    if matches!(verdict, Verdict::Blocked { .. } | Verdict::Error { .. }) {
-        return verdict;
-    }
-    if !rec.pending.is_empty()
+    let question = match question(text) {
+        Ok(question) => question,
+        Err(reason) => return Verdict::Blocked { reason },
+    };
+    if question.is_some()
+        || !rec.pending.is_empty()
         || rec
             .confirmation
             .as_ref()
             .is_some_and(|c| c.answer.is_none())
     {
-        return if terminal {
-            Verdict::Blocked {
-                reason: "任务仍有待执行内容或待决问题，不能标记完成".into(),
-            }
-        } else {
-            verdict
+        return Verdict::Blocked {
+            reason: "任务仍有待执行内容或待决问题，不能标记完成".into(),
         };
     }
     let error =
@@ -361,6 +360,10 @@ mod verification_tests {
     fn verification_prose_or_malformed_results_get_only_one_persisted_repair() {
         for text in [
             "全部验收都通过了",
+            "已完成",
+            "无遗留",
+            "四项均过",
+            "尚未完成，请确认",
             r#"RUMI_LOOP {"decision":"done","acceptance_result":42}"#,
             r#"RUMI_LOOP {"decision":"done","acceptance_result":[]}"#,
         ] {
@@ -391,7 +394,11 @@ mod verification_tests {
     fn verification_unfinished_work_can_continue_before_reporting_results() {
         let mut rec = record();
         assert_eq!(
-            verification_verdict(&mut rec, "正在实现下一项", again()),
+            verification_verdict(
+                &mut rec,
+                r#"RUMI_LOOP {"decision":"continue","task":"实现下一项"}"#,
+                again(),
+            ),
             again()
         );
         assert!(!rec.verification_repair_attempted);
@@ -422,6 +429,63 @@ mod verification_tests {
             verification_verdict(&mut rec, &report("pass"), Verdict::Accept),
             Verdict::Blocked { .. }
         ));
+    }
+
+    #[test]
+    fn verification_table_overrides_prose_and_declared_terminal_decision() {
+        for prose in [
+            "已完成",
+            "无遗留",
+            "四项均过",
+            "等待用户确认",
+            "需要你提供资料",
+            "尚未完成，缺少工具",
+        ] {
+            for decision in ["done", "continue", "blocked", "handoff"] {
+                let mut rec = record();
+                let mut receipt = marked_value(&report("pass")).unwrap().unwrap();
+                receipt["decision"] = serde_json::json!(decision);
+                if decision == "blocked" {
+                    receipt["reason"] = serde_json::json!("需要你提供资料");
+                }
+                let text = format!("{prose}\nRUMI_LOOP {receipt}\n{prose}");
+                let verdict = review(&Input {
+                    failed: false,
+                    text: &text,
+                    loop_on: true,
+                    task: true,
+                    review: false,
+                    source_status: None,
+                });
+                assert_eq!(
+                    field(&marked_value(&text).unwrap().unwrap(), "decision"),
+                    decision,
+                );
+                if decision == "blocked" {
+                    assert!(matches!(verdict, Verdict::Blocked { .. }), "{verdict:?}");
+                }
+                assert_eq!(
+                    verification_verdict(&mut rec, &text, verdict),
+                    Verdict::Accept,
+                    "{prose}: {decision}",
+                );
+                assert!(!rec.verification_repair_attempted);
+            }
+        }
+    }
+
+    #[test]
+    fn verification_all_pass_keeps_structured_questions_blocked() {
+        let mut rec = record();
+        let text = report("pass").replace(
+            "\"decision\":\"continue\"",
+            "\"decision\":\"blocked\",\"question\":{\"prompt\":\"选择范围\",\"allow_input\":true}",
+        );
+        assert!(matches!(
+            verification_verdict(&mut rec, &text, Verdict::Accept),
+            Verdict::Blocked { .. },
+        ));
+        assert_eq!(rec.acceptance_result[0].result, "pass");
     }
 
     #[test]

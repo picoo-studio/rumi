@@ -275,9 +275,6 @@ pub(super) fn detail(
         })
         .or_else(|| steps.last().map(|s| s.n));
     let title = task.title.trim();
-    let mut recent_result = (!task.result.is_empty()
-        && !matches!(task.status.as_str(), "inflight" | "running" | "tool-wait"))
-    .then(|| task.result.trim().to_string());
     let mut out = Vec::new();
     if let Some(iteration) = task.iteration {
         out.push(Detail::Head(format!("[R{}]", iteration.current)));
@@ -346,6 +343,7 @@ pub(super) fn detail(
         }
         out.push(Detail::Blank);
         out.push(Detail::Head(format!("Todos {done}/{}", checks.len() / 2)));
+        out.push(Detail::Head("核对：".into()));
         out.extend(checks);
     }
     if (!task.no_go.is_empty() || !task.scope_note.is_empty()) && !steps.is_empty() {
@@ -417,15 +415,6 @@ pub(super) fn detail(
                 }
             }
             if target == Some(s.n) {
-                if let Some(result) = recent_result.take() {
-                    for line in result
-                        .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty() && visible_step_line(line))
-                    {
-                        out.push(Detail::Body(format!("  · 最近结果：{line}")));
-                    }
-                }
                 if let Some(confirmation) = &task.confirmation {
                     decision(&mut out, confirmation);
                 }
@@ -440,22 +429,6 @@ pub(super) fn detail(
     if !steps.iter().any(|s| Some(s.n) == target) {
         if let Some(confirmation) = &task.confirmation {
             decision(&mut out, confirmation);
-        }
-    }
-    if let Some(result) = recent_result {
-        if !out
-            .iter()
-            .any(|line| matches!(line, Detail::Head(title) if title.starts_with("步骤") || title == "步骤与进展"))
-        {
-            out.push(Detail::Blank);
-            out.push(Detail::Head("步骤与进展".into()));
-        }
-        for line in result
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && visible_step_line(line))
-        {
-            out.push(Detail::Body(format!("  · 最近结果：{line}")));
         }
     }
     out.push(Detail::Blank);
@@ -1228,7 +1201,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_result_renders_under_current_step_without_extra_title() {
+    fn recent_result_prose_has_no_task_detail_slot() {
         for status in [
             "inflight",
             "running",
@@ -1248,11 +1221,7 @@ mod tests {
             let rendered = details
                 .iter()
                 .any(|line| *line == Detail::Body("  · 最近结果：previous result".into()));
-            assert_eq!(
-                rendered,
-                !matches!(status, "inflight" | "running" | "tool-wait"),
-                "{status}"
-            );
+            assert!(!rendered, "{status}");
             assert!(!details.contains(&Detail::Head("最近结果".into())));
         }
     }
@@ -1285,7 +1254,7 @@ mod tests {
         for forbidden in ["验收结论：通过", "闭环继续", "acceptance_done", "RUMI_LOOP"] {
             assert!(!rendered.contains(forbidden));
         }
-        assert!(rendered.contains("真实结果"));
+        assert!(!rendered.contains("真实结果"));
         assert!(rendered.contains("仍在执行"));
         task.status = "inflight".into();
         let rows = detail(&task, &steps, None, "");
@@ -1298,6 +1267,35 @@ mod tests {
             "RUMI_LOOP",
         ] {
             assert!(!rendered.contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn verification_detail_only_renders_checks_not_terminal_prose() {
+        for status in ["done", "accepted", "blocked"] {
+            for result in ["pass", "fail", "unverified"] {
+                for prose in ["已完成", "无遗留", "四项均过", "复用证据"] {
+                    let mut task = task();
+                    task.status = status.into();
+                    task.result = prose.into();
+                    task.acceptance = vec!["original check".into()];
+                    task.acceptance_result = vec![crate::protocol::AcceptanceResult {
+                        text: task.acceptance[0].clone(),
+                        result: result.into(),
+                        evidence: "fixture:42".into(),
+                        ..Default::default()
+                    }];
+                    for steps in [Vec::new(), steps()] {
+                        let rows = detail(&task, &steps, None, "");
+                        assert!(rows.contains(&Detail::Head("核对：".into())));
+                        let check = &task.acceptance_result[0];
+                        assert!(rows
+                            .contains(&Detail::Meta(format!("  {}；fixture:42", check.label()))));
+                        assert!(!format!("{rows:?}").contains(prose));
+                        assert_eq!(task.result, prose);
+                    }
+                }
+            }
         }
     }
 

@@ -4376,7 +4376,7 @@ mod tests {
     fn task_columns_have_independent_scrollbars_and_clamp_at_both_ends() {
         let mut ui = super::super::tests::sample();
         let mut records: Vec<_> = (0..80).map(|id| task(&id.to_string(), "queued")).collect();
-        records[0].result = (0..100).map(|i| format!("detail-{i:03}\n")).collect();
+        records[0].acceptance = (0..40).map(|i| format!("detail-{i:03}")).collect();
         let mut other = task("other", "queued");
         other.runner = "helper".into();
         records.push(other);
@@ -4448,7 +4448,7 @@ mod tests {
             scrollbar_cell(&terminal, detail_body, detail_body.bottom() - 1),
             ("│".into(), ui.palette.accent)
         );
-        assert!(text(&terminal).contains("detail-099"));
+        assert!(text(&terminal).contains("detail-039"));
         let offsets = (ui.tasks.offset, ui.tasks.detail_scroll);
         set_page(&mut ui, Page::Current);
         terminal
@@ -5149,8 +5149,8 @@ mod tests {
         assert!(rendered.contains("goal-t1"), "{rendered}");
         assert!(!rendered.contains("目标"), "{rendered}");
         assert!(!rendered.contains("标题"), "{rendered}");
-        assert!(rendered.contains("最近结果"), "{rendered}");
-        assert!(rendered.contains("已完成"), "{rendered}");
+        assert!(!rendered.contains("最近结果"), "{rendered}");
+        assert!(!rendered.contains("已完成"), "{rendered}");
         assert!(!rendered.contains("步骤 4/4"), "{rendered}");
     }
 

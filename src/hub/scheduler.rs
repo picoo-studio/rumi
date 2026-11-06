@@ -478,7 +478,7 @@ mod tests {
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
-            for case in 0..8 {
+            for case in 0..10 {
                 let id = submit(&mut inner, "worker-fiction", 0, &[]);
                 let mut record = crate::jobs::task::load(&data, &id).unwrap();
                 record.acceptance = vec!["implemented and tested".into()];
@@ -495,13 +495,22 @@ mod tests {
                         "evidence": "fixture tests: 3 passed",
                     }],
                 });
+                if case == 8 {
+                    receipt["decision"] = serde_json::json!("blocked");
+                    receipt["reason"] = serde_json::json!("需要你提供资料");
+                }
                 if case == 6 {
                     receipt["checkpoint"] = serde_json::json!({
                         "verified": ["implementation and regression completed"],
                         "evidence": ["fixture-validation.json"],
                     });
                 }
-                let report = format!("都通过了，继续确认\nRUMI_LOOP {receipt}");
+                let prose = if case == 9 {
+                    "需要你提供资料，尚未完成"
+                } else {
+                    "都通过了，继续确认"
+                };
+                let report = format!("{prose}\nRUMI_LOOP {receipt}\n{prose}");
                 let evidence = format!(
                     "{}{}\n",
                     crate::evidence::MARK,

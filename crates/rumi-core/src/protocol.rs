@@ -647,8 +647,8 @@ pub fn validate_acceptance_results(results: &[AcceptanceResult]) -> Result<(), S
         if !matches!(result.result.as_str(), "pass" | "fail" | "unverified") {
             return Err("核对结果必须为 pass、fail 或 unverified".into());
         }
-        if result.result == "pass" && result.evidence.trim().is_empty() {
-            return Err("核对通过必须提供对应验证证据".into());
+        if result.evidence.trim().is_empty() {
+            return Err("每条核对必须提供对应证据或未验证原因".into());
         }
     }
     Ok(())
@@ -1515,6 +1515,27 @@ mod libc_tm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acceptance_records_require_text_verdict_and_evidence_without_a_conclusion() {
+        for result in ["pass", "fail", "unverified"] {
+            let record = AcceptanceResult {
+                text: "original check".into(),
+                result: result.into(),
+                evidence: "fixture:42".into(),
+                ..Default::default()
+            };
+            let encoded = serde_json::to_value(&record).unwrap();
+            assert_eq!(encoded.as_object().unwrap().len(), 3);
+            for field in ["text", "result", "evidence"] {
+                let mut missing = encoded.clone();
+                missing.as_object_mut().unwrap().remove(field);
+                let decoded: AcceptanceResult = serde_json::from_value(missing).unwrap();
+                assert!(validate_acceptance_results(&[decoded]).is_err());
+            }
+            validate_acceptance_results(&[record]).unwrap();
+        }
+    }
 
     #[test]
     fn image_total_limit_is_exact_and_invalid_data_is_rejected() {

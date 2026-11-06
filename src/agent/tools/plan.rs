@@ -127,7 +127,7 @@ impl super::Tool for Plan {
                 "acceptance": {"type": "array", "items": {"type": "string"}, "description": "可检查的验收项"},
                 "acceptance_result": {
                     "type": "array",
-                    "description": "完整核对结果快照；省略保留，空数组清除。pass必须有对应验证证据。",
+                    "description": "完整核对结果快照；省略保留，空数组清除。每项必须有证据或未验证原因；pass必须有对应验证证据。",
                     "items": {
                         "type": "object", "additionalProperties": false,
                         "properties": {
@@ -171,7 +171,7 @@ mod tests {
     use crate::agent::tools::Tool;
 
     #[test]
-    fn verification_snapshots_require_unique_checks_and_evidence_for_pass() {
+    fn verification_snapshots_require_unique_checks_and_evidence_for_each_result() {
         let result = json!({"text":"check","result":"pass","evidence":"cargo test","step":2});
         let update = parse(&json!({"acceptance_result":[result.clone()]})).unwrap();
         assert!(update.meta_only);
@@ -187,6 +187,8 @@ mod tests {
         for invalid in [
             json!([result.clone(), result.clone()]),
             json!([{"text":"check","result":"pass","evidence":" "}]),
+            json!([{"text":"check","result":"fail","evidence":""}]),
+            json!([{"text":"check","result":"unverified","evidence":""}]),
             json!([{"text":"","result":"pass","evidence":"check"}]),
             json!([{"text":"check","result":"done","evidence":"check"}]),
             json!(null),
@@ -194,7 +196,7 @@ mod tests {
             assert!(parse(&json!({"acceptance_result":invalid})).is_err());
         }
         assert!(parse(
-            &json!({"acceptance_result":[{"text":"check","result":"unverified","evidence":""}]})
+            &json!({"acceptance_result":[{"text":"check","result":"unverified","evidence":"fixture尚未运行"}]})
         )
         .is_ok());
     }
