@@ -453,6 +453,14 @@ pub(super) fn room_key(
                 tasks::move_selection(ui, 1);
                 return false;
             }
+            KeyCode::Left if key.modifiers.is_empty() => {
+                tasks::horizontal_pane_key(ui, false);
+                return false;
+            }
+            KeyCode::Right if key.modifiers.is_empty() => {
+                tasks::horizontal_pane_key(ui, true);
+                return false;
+            }
             KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc => {}
             _ => return false,
         }
@@ -1460,7 +1468,7 @@ mod boundary_tests {
         ui.view = View::Dm("bob".into());
         let dm = hint_text(&ui);
         assert!(dm.contains("私信 · bob"), "{dm}");
-        assert!(dm.contains("g 待决") && dm.contains("p 进展"), "{dm}");
+        assert!(!dm.contains("g 待决"), "{dm}");
         assert!(super::status::hint(&ui, 80).to_string().contains("/ 命令"));
         assert!(!dm.contains("已丢给"), "{dm}");
 

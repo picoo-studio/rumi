@@ -155,7 +155,7 @@ pub(super) fn sample() -> UiState {
 
 pub(super) fn running_pool(ui: &mut UiState) {
     ui.task_pool = Some(crate::protocol::TaskPool {
-        slots: [Some(crate::protocol::ExecutionState::Running), None, None],
+        slots: [Some(crate::protocol::ExecutionState::Running), None],
         queued: 0,
         turns: ui
             .bubbles

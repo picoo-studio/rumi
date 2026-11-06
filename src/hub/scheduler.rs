@@ -1010,8 +1010,14 @@ mod tests {
             assert!(inner.jobs[&same_workspace].life == Life::Inflight);
             assert_eq!(running(&inner), 2);
             let independent = submit(&mut inner, "c", -1, &[]);
-            assert!(inner.jobs[&independent].life == Life::Inflight);
-            assert_eq!(running(&inner), 3);
+            assert!(
+                if BACKGROUND_LIMIT > 2 {
+                    inner.jobs[&independent].life == Life::Inflight
+                } else {
+                    inner.jobs[&independent].life == Life::Queued
+                }
+            );
+            assert_eq!(running(&inner), BACKGROUND_LIMIT);
             for id in [&same_runner, &same_resource] {
                 assert!(inner.jobs[id].life == Life::Queued);
             }
@@ -1020,13 +1026,19 @@ mod tests {
             assert!(inner.jobs[&same_runner].life == Life::Inflight);
             assert!(inner.jobs[&same_workspace].life == Life::Inflight);
             assert!(inner.jobs[&same_resource].life == Life::Queued);
-            assert_eq!(running(&inner), 3);
+            assert_eq!(running(&inner), BACKGROUND_LIMIT);
             inner.jobs.remove(&same_runner);
             inner.promote("a");
-            for id in [&independent, &same_workspace, &same_resource] {
-                assert!(inner.jobs[id].life == Life::Inflight);
-            }
-            assert_eq!(running(&inner), 3);
+            assert!(inner.jobs[&same_workspace].life == Life::Inflight);
+            assert!(inner.jobs[&same_resource].life == Life::Inflight);
+            assert!(
+                if BACKGROUND_LIMIT > 2 {
+                    inner.jobs[&independent].life == Life::Inflight
+                } else {
+                    inner.jobs[&independent].life == Life::Queued
+                }
+            );
+            assert_eq!(running(&inner), BACKGROUND_LIMIT);
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -1741,17 +1753,17 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
     }
 
     #[tokio::test]
-    async fn three_background_slots_leave_one_independent_conversation_slot() {
+    async fn background_slots_leave_one_independent_conversation_slot() {
         let hub = hub().await;
         let data;
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
-            for name in ["a", "b", "c"] {
+            for name in ["a", "b", "c"].into_iter().take(BACKGROUND_LIMIT) {
                 submit(&mut inner, name, 0, &[]);
             }
             let pending = submit(&mut inner, "d", 100, &[]);
-            assert_eq!(running(&inner), 3);
+            assert_eq!(running(&inner), BACKGROUND_LIMIT);
             assert!(inner.jobs[&pending].life == Life::Queued);
             inner.clients.insert("dialogue".into(), Outbox::new());
             let mut flags = AskFlags::task(None);
@@ -1759,7 +1771,7 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             let front = inner
                 .assign("dialogue", Scope::Room, "owner", None, "进度".into(), flags)
                 .unwrap();
-            assert_eq!(running(&inner), 4);
+            assert_eq!(running(&inner), BACKGROUND_LIMIT + 1);
             assert!(inner.jobs[&front].life == Life::Inflight);
             assert!(inner.jobs[&pending].life == Life::Queued);
         }
@@ -1791,7 +1803,7 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             inner.jobs.remove(&a);
             inner.promote("a");
             assert!(inner.jobs[&conflicting].life == Life::Inflight);
-            assert_eq!(running(&inner), 3);
+            assert_eq!(running(&inner), BACKGROUND_LIMIT);
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -1847,7 +1859,7 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
                     "dialogue", &front, Phase::Done,
                     "RUMI_LOOP {\"decision\":\"continue\",\"kind\":\"task\",\"task\":\"执行新需求并验证\"}".into(),
                 );
-            assert_eq!(running(&inner), 3);
+            assert_eq!(running(&inner), BACKGROUND_LIMIT);
             let deferred = inner.jobs.values().find(|job| job.parent == front).unwrap();
             assert!(!deferred.foreground);
             assert!(deferred.life == Life::Queued);

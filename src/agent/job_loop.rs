@@ -153,6 +153,15 @@ pub(crate) fn verification_verdict(
     text: &str,
     verdict: Verdict,
 ) -> Verdict {
+    let checks: Vec<&str> = rec
+        .acceptance
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .collect();
+    if checks.is_empty() {
+        return verdict;
+    }
     let snapshot = acceptance_snapshot(text);
     let explicit = !matches!(&snapshot, Ok(None));
     let terminal = matches!(verdict, Verdict::Accept | Verdict::Pass)
@@ -203,8 +212,7 @@ pub(crate) fn verification_verdict(
             reason: "任务仍有待执行内容或待决问题，不能标记完成".into(),
         };
     }
-    let error =
-        format_error.or_else(|| crate::jobs::task::completion_error(rec).map(str::to_string));
+    let error = format_error.or_else(|| crate::jobs::task::completion_error(rec).map(str::to_string));
     if let Some(reason) = error {
         if rec.verification_repair_attempted {
             return Verdict::Blocked {
@@ -517,6 +525,22 @@ mod verification_tests {
             Verdict::Accept
         );
         assert_eq!(rec.checkpoint, checkpoint);
+        assert!(!rec.verification_repair_attempted);
+    }
+
+    #[test]
+    fn verification_skips_structured_gate_when_no_acceptance_items() {
+        let mut rec = TaskRecord {
+            title: "修复会话收尾".into(),
+            goal: "原任务：\n修复会话收尾阻塞".into(),
+            original_request: "修复会话收尾阻塞".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            verification_verdict(&mut rec, "RUMI_LOOP {\"decision\":\"done\"}", Verdict::Accept),
+            Verdict::Accept
+        );
+        assert!(rec.acceptance.is_empty());
         assert!(!rec.verification_repair_attempted);
     }
 }

@@ -4,8 +4,60 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use crate::protocol::{Scope, TaskAction};
+
 use super::paint::{align_right, fit};
 use super::{hits, online_label, UiState};
+
+fn visible_in_view(ui: &UiState, scope: Scope, peer: Option<&str>) -> bool {
+    match &ui.view {
+        super::View::Room => scope == Scope::Room,
+        super::View::Dm(name) => scope == Scope::Dm && peer == Some(name.as_str()),
+    }
+}
+
+fn pending_decision_count(ui: &UiState) -> usize {
+    ui.tasks
+        .records()
+        .iter()
+        .filter(|task| {
+            visible_in_view(ui, task.scope, task.peer.as_deref())
+                && (task.status == "blocked"
+                    || (task.status != "cancelled"
+                        && task
+                            .confirmation
+                            .as_ref()
+                            .is_some_and(|confirmation| confirmation.answer.is_none())))
+        })
+        .count()
+}
+
+fn selected_toggle_label(ui: &UiState) -> &'static str {
+    let Some(selected) = ui.tasks.selected_id() else {
+        return "不可用";
+    };
+    if super::cron::is_booking(selected) {
+        return "预约只读";
+    }
+    let Some(task) = ui.tasks.records().iter().find(|task| task.id == selected) else {
+        return "不可用";
+    };
+    if task.status != "cancelled"
+        && task
+            .confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.answer.is_none())
+    {
+        return "先答待决策";
+    }
+    match super::task_view::toggle_action(&task.status) {
+        Ok(TaskAction::Pause) => "暂停",
+        Ok(TaskAction::Resume) => "继续",
+        Ok(TaskAction::Start) if task.status == "cancelled" => "重启",
+        Ok(TaskAction::Start) => "启动",
+        _ => "不可用",
+    }
+}
 
 #[allow(dead_code)] // 在线人数还没做，先不画。
 pub(super) fn online(ui: &UiState, cols: usize) -> Line<'static> {
@@ -20,7 +72,8 @@ pub(super) fn online(ui: &UiState, cols: usize) -> Line<'static> {
 
 pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     let tasks = ui.tasks.page == super::tasks::Page::Tasks;
-    let pending = format!("待决 {}", ui.term_links.pending_count());
+    let pending_count = pending_decision_count(ui);
+    let pending = format!("待决 {pending_count}");
     let delete_confirm = tasks
         && ui
             .tasks
@@ -28,7 +81,12 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             .is_some_and(|id| ui.tasks.delete_confirm_for(id));
     if !ui.toast.is_empty() && !delete_confirm {
         if ui.tasks.page == super::tasks::Page::Current && !ui.name.is_empty() && !ui.busy {
-            let mut line = shortcuts(ui, cols, &[], &[("g", &pending), ("p", "进展")]);
+            let actions: Vec<(&str, &str)> = if pending_count > 0 {
+                vec![("g", &pending), ("p", "进展")]
+            } else {
+                Vec::new()
+            };
+            let mut line = shortcuts(ui, cols, &[], &actions);
             let remaining = cols.saturating_sub(line.width() + 3);
             if remaining > 0 {
                 line.spans.push(Span::styled(
@@ -59,34 +117,11 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
         }
         _ => None,
     };
-    let parts: &[(&str, &str)] = if tasks {
-        &[
-            ("n", "新任务"),
-            ("↑↓", "选择"),
-            ("␣", "暂停/继续"),
-            ("dd", "删除"),
-            ("tab", "切页"),
-        ]
-    } else if ui.tasks.page == super::tasks::Page::Cron {
-        &[
-            ("␣", "停用/继续"),
-            ("↑↓", "选择"),
-            ("enter", "看任务"),
-            ("tab", "切页"),
-            ("/cron", "对话管理"),
-        ]
-    } else if completing {
-        &[("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]
-    } else if holding {
-        &[("enter", "发送图片"), ("backspace", "移除")]
-    } else if ui.name.is_empty() && !ui.busy {
-        &[("/name", "起名"), ("tab", "本机名")]
-    } else if link.is_some() {
-        &[]
-    } else {
-        &[("tab", "切页"), ("/", "命令")]
-    };
+    let toggle = selected_toggle_label(ui);
     let mut labels = Vec::new();
+    if tasks {
+        labels.push(pending.as_str());
+    }
     if let Some(q) = queued.as_deref() {
         labels.push(q);
     }
@@ -98,9 +133,35 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     }
     let mut actions = Vec::new();
     if ui.tasks.page == super::tasks::Page::Current && !ui.name.is_empty() && link.is_none() {
-        actions.extend([("g", pending.as_str()), ("p", "进展")]);
+        if pending_count > 0 {
+            actions.extend([("g", pending.as_str()), ("p", "进展")]);
+        }
     }
-    actions.extend_from_slice(parts);
+    if tasks {
+        actions.extend([
+            ("n", "新任务"),
+            ("↑↓", "选择"),
+            ("␣", toggle),
+            ("dd", "删除"),
+            ("tab", "切页"),
+        ]);
+    } else if ui.tasks.page == super::tasks::Page::Cron {
+        actions.extend([
+            ("␣", "停用/继续"),
+            ("↑↓", "选择"),
+            ("enter", "看任务"),
+            ("tab", "切页"),
+            ("/cron", "对话管理"),
+        ]);
+    } else if completing {
+        actions.extend([("tab", "补全"), ("↑↓", "选择"), ("enter", "发送")]);
+    } else if holding {
+        actions.extend([("enter", "发送图片"), ("backspace", "移除")]);
+    } else if ui.name.is_empty() && !ui.busy {
+        actions.extend([("/name", "起名"), ("tab", "本机名")]);
+    } else if link.is_none() {
+        actions.extend([("tab", "切页"), ("/", "命令")]);
+    }
     shortcuts(ui, cols, &labels, &actions)
 }
 

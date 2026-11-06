@@ -977,7 +977,7 @@ impl TaskIteration {
     }
 }
 
-pub const BACKGROUND_SLOTS: usize = 3;
+pub const BACKGROUND_SLOTS: usize = 2;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -1317,7 +1317,6 @@ mod task_scheduling_tests {
                     tool: "view".into(),
                     started_ms: 42,
                 }),
-                None,
             ],
             queued: 4,
             turns: vec![LiveTurn {

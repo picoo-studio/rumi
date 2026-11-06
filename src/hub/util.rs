@@ -134,7 +134,7 @@ pub(super) fn hist_line(h: &Hist) -> Option<Line> {
             text,
             phase,
             ..
-        } if *phase == Phase::Done => Some(Line {
+        } if *phase == Phase::Done && !text.trim().is_empty() => Some(Line {
             from: format!("{runner}·copilot"),
             text: text.clone(),
         }),
@@ -191,5 +191,31 @@ mod tests {
         assert_eq!(requirement_line("  检查队列\n第二行"), "检查队列");
         assert_eq!(requirement_line("原任务：\n"), "");
         assert_eq!(requirement_line(""), "");
+    }
+
+    #[test]
+    fn hist_line_skips_empty_done_terminal() {
+        assert!(hist_line(&Hist::Prog {
+            job_id: "j".into(),
+            scope: Scope::Room,
+            asker: "a".into(),
+            runner: "worker".into(),
+            to: None,
+            phase: Phase::Done,
+            text: String::new(),
+            ts: 1,
+        })
+        .is_none());
+        assert!(hist_line(&Hist::Prog {
+            job_id: "j".into(),
+            scope: Scope::Room,
+            asker: "a".into(),
+            runner: "worker".into(),
+            to: None,
+            phase: Phase::Done,
+            text: "已完成".into(),
+            ts: 1,
+        })
+        .is_some());
     }
 }

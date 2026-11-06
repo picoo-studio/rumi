@@ -26,7 +26,7 @@ pub(super) fn list_status(task: &Task) -> &str {
     }
 }
 
-pub(super) const GROUPS: [&str; 4] = ["待裁断", "运行中", "待开始", "已结束"];
+pub(super) const GROUPS: [&str; 4] = ["待决", "运行中", "待开始", "已结束"];
 
 /// 列表里的一行。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +117,12 @@ fn visible_step_line(line: &str) -> bool {
     ]
     .iter()
     .any(|forbidden| line.contains(forbidden))
+}
+
+fn step_progress_text(line: &str) -> Option<String> {
+    let text = line.trim();
+    let text = text.strip_prefix("当前：").unwrap_or(text).trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// 只展示已记录的执行事件，不把待办计划冒充为已发生步骤。
@@ -394,14 +400,22 @@ pub(super) fn detail(
                 if passed { "x" } else { " " },
                 result.text
             )));
-            checks.push(Detail::Meta(format!(
-                "  {}；{}",
-                result.label(),
-                result.evidence
-            )));
+            if result.result != "unverified" {
+                checks.push(Detail::Meta(format!(
+                    "  {}；{}",
+                    result.label(),
+                    result.evidence
+                )));
+            }
         }
         out.push(Detail::Blank);
-        out.push(Detail::Head(format!("Todos {done}/{}", checks.len() / 2)));
+        out.push(Detail::Head(format!(
+            "Todos {done}/{}",
+            checks
+                .iter()
+                .filter(|row| matches!(row, Detail::Body(_)))
+                .count()
+        )));
         out.push(Detail::Head("核对：".into()));
         out.extend(checks);
     }
@@ -466,7 +480,9 @@ pub(super) fn detail(
             if s.status == StepStatus::Running {
                 if let Some(live) = live.take() {
                     for line in live.lines().filter(|line| visible_step_line(line)) {
-                        out.push(progress(line));
+                        if let Some(text) = step_progress_text(line) {
+                            out.push(progress(&text));
+                        }
                     }
                 }
             }
@@ -487,20 +503,19 @@ pub(super) fn detail(
         }
         if let Some(live) = live {
             if folded > 0 && steps.iter().any(|s| s.status == StepStatus::Running) {
-                out.push(Detail::Head("当前进展（步骤已折叠）".into()));
+                out.push(Detail::Head("进展（步骤已折叠）".into()));
             }
             for line in live.lines().filter(|line| visible_step_line(line)) {
-                out.push(progress(line));
+                if let Some(text) = step_progress_text(line) {
+                    out.push(progress(&text));
+                }
             }
         }
     }
     if !target_visible {
         if let Some(confirmation) = &task.confirmation {
             if steps.iter().any(|s| Some(s.n) == target) {
-                out.push(Detail::Head(format!(
-                    "当前决策（第 {} 步已折叠）",
-                    confirmation.step
-                )));
+                out.push(Detail::Head(format!("决策（第 {} 步已折叠）", confirmation.step)));
             }
             decision(&mut out, confirmation);
         }
@@ -536,6 +551,7 @@ pub(super) fn detail(
 
 /// 详情页按状态可用的操作。运行中：暂停；paused/blocked：继续；
 /// planned/queued：启动；cancelled：显式重启；其他已结束：无。
+#[cfg(test)]
 pub(super) fn actions(status: &str) -> Vec<(TaskAction, &'static str)> {
     match status {
         "inflight" | "running" | "tool-wait" => vec![(TaskAction::Pause, "暂停 ␣")],
@@ -629,7 +645,7 @@ mod tests {
         ];
         let groups: Vec<_> = statuses.iter().map(|status| group(status)).collect();
         assert_eq!(groups, [0, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3]);
-        assert_eq!(GROUPS, ["待裁断", "运行中", "待开始", "已结束"]);
+        assert_eq!(GROUPS, ["待决", "运行中", "待开始", "已结束"]);
         let (rows, at) = list_rows(&statuses);
         let headers: Vec<_> = rows
             .iter()
@@ -756,7 +772,7 @@ mod tests {
             .collect();
         task.cursor = 16;
         let rows = detail(&task, &task.steps, Some("实时进度"), "");
-        assert!(rows.contains(&Detail::Head("当前进展（步骤已折叠）".into())));
+        assert!(rows.contains(&Detail::Head("进展（步骤已折叠）".into())));
         assert_eq!(
             rows.iter()
                 .filter(|row| matches!(row, Detail::Progress(_)))
@@ -867,11 +883,19 @@ mod tests {
             let check =
                 crate::protocol::acceptance_checks(&task.acceptance, &task.acceptance_result)
                     .remove(0);
-            assert!(rows.contains(&Detail::Meta(format!(
-                "  {}；{}",
-                check.label(),
-                check.evidence
-            ))));
+            if check.result == "unverified" {
+                assert!(!rows.contains(&Detail::Meta(format!(
+                    "  {}；{}",
+                    check.label(),
+                    check.evidence
+                ))));
+            } else {
+                assert!(rows.contains(&Detail::Meta(format!(
+                    "  {}；{}",
+                    check.label(),
+                    check.evidence
+                ))));
+            }
         }
         task.acceptance_result
             .push(task.acceptance_result[0].clone());
@@ -1475,11 +1499,15 @@ mod tests {
                     for steps in [Vec::new(), steps()] {
                         let rows = detail(&task, &steps, None, "");
                         assert!(rows.contains(&Detail::Head("核对：".into())));
-                        let check = &task.acceptance_result[0];
-                        assert!(rows.contains(&Detail::Meta(format!(
-                            "  {}；fixture:42",
-                            check.label()
-                        ))));
+                        if result == "unverified" {
+                            assert!(!rows.contains(&Detail::Meta("  未验证；fixture:42".into())));
+                        } else {
+                            let check = &task.acceptance_result[0];
+                            assert!(rows.contains(&Detail::Meta(format!(
+                                "  {}；fixture:42",
+                                check.label()
+                            ))));
+                        }
                         assert!(!format!("{rows:?}").contains(prose));
                         assert_eq!(task.result, prose);
                     }

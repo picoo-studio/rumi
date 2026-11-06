@@ -364,16 +364,20 @@ mod tests {
             assert_eq!(*row.get_or_insert(y), y);
             let line = shown.lines().nth(y as usize).unwrap();
             assert!(
-                line.contains("●/○/○") && line.contains("最新过程"),
+                line.contains("●/○") && line.contains("最新过程"),
                 "{shown}"
             );
             assert!(!line.contains("g 待决"), "{shown}");
             assert!(
-                shown
-                    .lines()
-                    .last()
-                    .unwrap()
-                    .contains(&format!("g 待决 {count} · p 进展")),
+                if count == 0 {
+                    !shown.lines().last().unwrap().contains("g 待决")
+                } else {
+                    shown
+                        .lines()
+                        .last()
+                        .unwrap()
+                        .contains(&format!("g 待决 {count} · p 进展"))
+                },
                 "{shown}"
             );
             assert_eq!(
@@ -390,7 +394,11 @@ mod tests {
                 .hits
                 .iter()
                 .all(|(rect, _)| rect.y == y || rect.y == 24));
-            assert_eq!(ui.progress.pending_hit.unwrap().y, 24);
+            if count == 0 {
+                assert!(ui.progress.pending_hit.is_none());
+            } else {
+                assert_eq!(ui.progress.pending_hit.unwrap().y, 24);
+            }
             assert_eq!(transcript(&ui), before);
         }
 

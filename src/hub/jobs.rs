@@ -1755,6 +1755,8 @@ impl Inner {
                     for check in checks {
                         text.push_str(&format!("\n{}", check.display()));
                     }
+                } else if record.acceptance.iter().all(|item| item.trim().is_empty()) {
+                    text.push_str("\n提示：当前任务未设置验收项，已跳过结构化核对。");
                 }
             }
         }
@@ -2004,9 +2006,13 @@ impl Inner {
                 verdict,
                 crate::agent::job_loop::Verdict::Accept | crate::agent::job_loop::Verdict::Pass
             ) {
-                verdict = crate::agent::job_loop::Verdict::Blocked {
-                    reason: "任务尚无核对记录，不能标记完成".into(),
-                };
+                crate::log_err(
+                    &self.data,
+                    &format!(
+                        "任务 {} 缺少核对记录，跳过结构化核对门禁并按当前判定收口",
+                        job.id
+                    ),
+                );
             }
         }
         if verification_checked

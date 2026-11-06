@@ -510,18 +510,20 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
     {
         return Some("任务仍有待执行内容或待决问题，不能标记完成");
     }
-    if rec.acceptance.iter().all(|item| item.trim().is_empty()) {
-        return Some("任务尚无可检查的验收项，不能标记完成");
-    }
-    for check in rec
+    let checks: Vec<&str> = rec
         .acceptance
         .iter()
         .filter(|check| !check.trim().is_empty())
-    {
+        .map(|check| check.trim())
+        .collect();
+    if checks.is_empty() {
+        return None;
+    }
+    for check in &checks {
         let mut results = rec
             .acceptance_result
             .iter()
-            .filter(|result| result.text.trim() == check.trim());
+            .filter(|result| result.text.trim() == *check);
         let Some(result) = results.next() else {
             return Some("验收依据未逐条回报，不能标记完成");
         };
@@ -533,9 +535,7 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
         }
     }
     if rec.acceptance_result.iter().any(|result| {
-        !rec.acceptance
-            .iter()
-            .any(|check| !check.trim().is_empty() && check.trim() == result.text.trim())
+        !checks.iter().any(|check| *check == result.text.trim())
     }) {
         return Some("验收回报包含未约定依据，不能标记完成");
     }
@@ -1690,7 +1690,7 @@ mod tests {
         assert!(completion_error(&rec).is_some(), "待决问题仍须处理");
         rec.confirmation = None;
         rec.acceptance.clear();
-        assert!(completion_error(&rec).is_some(), "无约定验收不可完成");
+        assert_eq!(completion_error(&rec), None, "无验收项任务可直接收口");
     }
 
     #[test]
