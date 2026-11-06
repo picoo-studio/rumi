@@ -4391,6 +4391,7 @@ else if (msg.method === "session.create") {
                     failed: true,
                     text: &error,
                     loop_on: true,
+                    task: true,
                     review: false,
                     source_status: None,
                 }),

@@ -1736,7 +1736,24 @@ impl Inner {
         self.publish_result(job, phase, text);
     }
 
-    fn publish_result(&mut self, job: &Job, phase: Phase, text: String) {
+    fn publish_result(&mut self, job: &Job, phase: Phase, mut text: String) {
+        if job.task && job.review_of.is_empty() && matches!(phase, Phase::Accepted | Phase::Blocked)
+        {
+            if let Some(record) = crate::jobs::task::owner(&self.data, &job.id)
+                .and_then(|id| crate::jobs::task::load(&self.data, &id))
+            {
+                let checks = crate::protocol::acceptance_checks(
+                    &record.acceptance,
+                    &record.acceptance_result,
+                );
+                if !checks.is_empty() {
+                    text.push_str("\n核对：");
+                    for check in checks {
+                        text.push_str(&format!("\n{}", check.display()));
+                    }
+                }
+            }
+        }
         let watch = job.watch.clone();
         self.publish(
             &ServerMsg::Prog {
@@ -1850,6 +1867,7 @@ impl Inner {
         }
         let mut relation_error = None;
         let mut merged_into = None;
+        let mut checkpoint_evidence_changed = false;
         // A conversation answer must not become a terminal update of a live task.
         if !job.foreground {
             if let Ok(id) = crate::agent::job_loop::task_id(&full) {
@@ -1880,6 +1898,14 @@ impl Inner {
                     if let Some(mut record) = crate::jobs::task::owner(&self.data, &job.id)
                         .and_then(|id| crate::jobs::task::load(&self.data, &id))
                     {
+                        checkpoint_evidence_changed = checkpoint
+                            .evidence
+                            .iter()
+                            .any(|evidence| !record.checkpoint.evidence.contains(evidence))
+                            || checkpoint
+                                .verified
+                                .iter()
+                                .any(|fact| !record.checkpoint.verified.contains(fact));
                         record.checkpoint = checkpoint;
                         if let Err(error) = crate::jobs::task::save(&self.data, &record) {
                             let message = format!("迭代断点保存失败：{error}");
@@ -1895,6 +1921,7 @@ impl Inner {
                 }
             }
         }
+        let relation_invalid = relation_error.is_some();
         let verdict = relation_error
             .map(|reason| crate::agent::job_loop::Verdict::Blocked { reason })
             .or_else(|| {
@@ -1912,6 +1939,9 @@ impl Inner {
                     failed: phase == Phase::Error,
                     text: &full,
                     loop_on: job.loop_on,
+                    task: !job.foreground
+                        && job.review_of.is_empty()
+                        && (job.task || crate::agent::job_loop::is_task(&full)),
                     review: !job.review_of.is_empty(),
                     source_status,
                 })
@@ -1930,7 +1960,8 @@ impl Inner {
             self.note(&format!("{} 已并入 {id}", job.id));
         }
         let runner = job.runner.clone();
-        job.task |= (!short_conversation && crate::agent::job_loop::is_task(&full))
+        job.task |= (!job.foreground && job.managed)
+            || (!short_conversation && crate::agent::job_loop::is_task(&full))
             || matches!(
                 verdict,
                 crate::agent::job_loop::Verdict::Continue { .. }
@@ -1941,47 +1972,64 @@ impl Inner {
             job.task = false;
         }
         let mut verdict = verdict;
+        let mut verification_checked = false;
         if phase == Phase::Done
             && job.task
+            && !job.foreground
             && job.review_of.is_empty()
-            && matches!(
+            && merged_into.is_none()
+            && !relation_invalid
+        {
+            if let Some(mut rec) = crate::jobs::task::owner(&self.data, &job.id)
+                .and_then(|id| crate::jobs::task::load(&self.data, &id))
+            {
+                verification_checked = true;
+                let changed = crate::evidence::Store::new(&self.data).has_new_reports(&full);
+                verdict = match changed {
+                    Ok(new_evidence) => {
+                        let changed = new_evidence
+                            || checkpoint_evidence_changed
+                            || rec.events.iter().any(|event| {
+                                event.job_id == job.id
+                                    && event.status == crate::protocol::StepStatus::Done
+                                    && [
+                                        "修改文件",
+                                        "数据操作",
+                                        "网络取证",
+                                        "界面检查",
+                                        "浏览器检查",
+                                        "检查/测试",
+                                    ]
+                                    .iter()
+                                    .any(|action| event.title.split(' ').next() == Some(*action))
+                            });
+                        crate::agent::job_loop::verification_verdict(
+                            &mut rec, &full, verdict, changed,
+                        )
+                    }
+                    Err(error) => crate::agent::job_loop::Verdict::Blocked {
+                        reason: format!("核对证据读取失败：{error}"),
+                    },
+                };
+                if let crate::agent::job_loop::Verdict::Continue { checkpoint, .. } = &verdict {
+                    rec.checkpoint = checkpoint.clone();
+                }
+                if let Err(error) = crate::jobs::task::save(&self.data, &rec) {
+                    let reason = format!("逐条核对结果保存失败：{error}");
+                    crate::log_err(&self.data, &reason);
+                    verdict = crate::agent::job_loop::Verdict::Blocked { reason };
+                }
+            } else if matches!(
                 verdict,
                 crate::agent::job_loop::Verdict::Accept | crate::agent::job_loop::Verdict::Pass
-            )
-            && merged_into.is_none()
-        {
-            let mut rec = crate::jobs::task::owner(&self.data, &job.id)
-                .and_then(|id| crate::jobs::task::load(&self.data, &id));
-            let error = match rec.as_mut() {
-                Some(rec) => {
-                    let parse_error = match crate::agent::job_loop::acceptance_result(&full) {
-                        Ok(results) => {
-                            rec.acceptance_result = results;
-                            None
-                        }
-                        Err(error) => {
-                            rec.acceptance_result.clear();
-                            Some(error)
-                        }
-                    };
-                    match crate::jobs::task::save(&self.data, rec) {
-                        Ok(()) => parse_error.or_else(|| {
-                            crate::jobs::task::completion_error(rec).map(str::to_string)
-                        }),
-                        Err(error) => {
-                            let message = format!("逐条验收结果保存失败：{error}");
-                            crate::log_err(&self.data, &message);
-                            Some(message)
-                        }
-                    }
-                }
-                None => Some("任务尚无验收记录，不能标记完成".into()),
-            };
-            if let Some(reason) = error {
-                verdict = crate::agent::job_loop::Verdict::Blocked { reason };
+            ) {
+                verdict = crate::agent::job_loop::Verdict::Blocked {
+                    reason: "任务尚无核对记录，不能标记完成".into(),
+                };
             }
         }
-        if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
+        if verification_checked
+            || matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
             || (phase == Phase::Done
                 && matches!(
                     verdict,

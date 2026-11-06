@@ -39,6 +39,7 @@ pub(crate) struct Input<'a> {
     pub failed: bool,
     pub text: &'a str,
     pub loop_on: bool,
+    pub task: bool,
     /// 他人 agent 的 task_result 回传评审；禁止借机编造补查/缺口再派。
     pub review: bool,
     /// 评审信封上的源阶段（blocked/error/done…）；来自派给评审的 task_result。
@@ -125,17 +126,119 @@ pub(crate) fn checkpoint(text: &str) -> Result<Option<Checkpoint>, String> {
         .map_err(|error| format!("迭代检查点格式错误：{error}"))
 }
 
+#[cfg(test)]
 pub(crate) fn acceptance_result(
     text: &str,
 ) -> Result<Vec<crate::jobs::task::AcceptanceResult>, String> {
+    Ok(acceptance_snapshot(text)?.unwrap_or_default())
+}
+
+pub(crate) fn acceptance_snapshot(
+    text: &str,
+) -> Result<Option<Vec<crate::jobs::task::AcceptanceResult>>, String> {
     let Some(value) = marked_value(text)? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     match value.get("acceptance_result") {
         Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
             .map_err(|error| format!("逐条验收结果格式错误：{error}")),
-        None => Ok(Vec::new()),
+        None => Ok(None),
     }
+}
+
+/// The orchestrator owns termination; prose and repeated "continue" cannot override checks.
+pub(crate) fn verification_verdict(
+    rec: &mut crate::jobs::task::TaskRecord,
+    text: &str,
+    verdict: Verdict,
+    changed: bool,
+) -> Verdict {
+    let snapshot = acceptance_snapshot(text);
+    let explicit = !matches!(&snapshot, Ok(None));
+    let terminal = matches!(verdict, Verdict::Accept | Verdict::Pass)
+        || marked_value(text)
+            .ok()
+            .flatten()
+            .is_some_and(|v| field(&v, "decision") == "done");
+    let check = terminal
+        || explicit
+        || !rec.acceptance_result.is_empty()
+        || rec.verification_repair_attempted;
+    if !check {
+        return verdict;
+    }
+    let format_error = match snapshot {
+        Ok(Some(results)) => {
+            let error = crate::protocol::validate_acceptance_results(&results).err();
+            rec.acceptance_result = results;
+            error
+        }
+        Ok(None) => None,
+        Err(error) => {
+            rec.acceptance_result.clear();
+            Some(error)
+        }
+    };
+    if rec.acceptance_result.iter().any(|result| {
+        matches!(result.result.as_str(), "fail" | "unverified")
+            || (result.result == "pass" && result.evidence.trim().is_empty())
+    }) {
+        return Verdict::Blocked {
+            reason: "核对存在未通过、未验证或缺证据项".into(),
+        };
+    }
+    if matches!(verdict, Verdict::Blocked { .. } | Verdict::Error { .. }) {
+        return verdict;
+    }
+    if !rec.pending.is_empty()
+        || rec
+            .confirmation
+            .as_ref()
+            .is_some_and(|c| c.answer.is_none())
+    {
+        return if terminal {
+            Verdict::Blocked {
+                reason: "任务仍有待执行内容或待决问题，不能标记完成".into(),
+            }
+        } else {
+            verdict
+        };
+    }
+    let error =
+        format_error.or_else(|| crate::jobs::task::completion_error(rec).map(str::to_string));
+    if let Some(reason) = error {
+        if rec.verification_repair_attempted {
+            return Verdict::Blocked {
+                reason: format!("核对格式已补报一轮，仍无完整结构化结果：{reason}"),
+            };
+        }
+        rec.verification_repair_attempted = true;
+        return Verdict::Continue {
+            task: format!(
+                "只补一轮核对格式，不重做已验证工作。{reason}。按原验收项逐条提供 \
+                acceptance_result，每项固定为 text 原文、result（pass/fail/unverified）、\
+                evidence 一句证据；没有实际证据必须写 unverified。\
+                不设置人工点完成关口，但结构验收不可省略；仍缺结构化结果将 blocked。"
+            ),
+            checkpoint: Checkpoint {
+                acceptance: "原核对项均有结构化判定和一句证据".into(),
+                pending: vec!["补齐唯一一轮结构化核对".into()],
+                ..rec.checkpoint.clone()
+            },
+        };
+    }
+    if changed {
+        return Verdict::Continue {
+            task: "本轮出现新证据或实质改动；仅核对其对原核对结果的影响，无变化时复用证据和结构化结果，不重复整套测试或完成通知。".into(),
+            checkpoint: Checkpoint {
+                acceptance: "全部原核对通过，且本轮无新证据或实质改动".into(),
+                pending: vec!["核对新增证据或改动的影响".into()],
+                ..rec.checkpoint.clone()
+            },
+        };
+    }
+    Verdict::Accept
 }
 
 pub(crate) fn has_marker(text: &str) -> bool {
@@ -232,6 +335,144 @@ mod confirmation_tests {
     }
 }
 
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+    use crate::jobs::task::TaskRecord;
+
+    fn record() -> TaskRecord {
+        TaskRecord {
+            acceptance: vec!["修复已实施且回归通过".into()],
+            ..Default::default()
+        }
+    }
+
+    fn report(result: &str) -> String {
+        format!(
+            "全部都过了\nRUMI_LOOP {}",
+            serde_json::json!({
+                "decision": "continue", "task": "再确认一次",
+                "acceptance_result": [{
+                    "text": "修复已实施且回归通过",
+                    "result": result,
+                    "evidence": "fixture regression: 3 passed",
+                }],
+            })
+        )
+    }
+
+    fn again() -> Verdict {
+        Verdict::Continue {
+            task: "再确认一次".into(),
+            checkpoint: Checkpoint::default(),
+        }
+    }
+
+    #[test]
+    fn verification_prose_or_malformed_results_get_only_one_persisted_repair() {
+        for text in [
+            "全部验收都通过了",
+            r#"RUMI_LOOP {"decision":"done","acceptance_result":42}"#,
+            r#"RUMI_LOOP {"decision":"done","acceptance_result":[]}"#,
+        ] {
+            let mut rec = record();
+            let verdict = review(&Input {
+                failed: false,
+                text,
+                loop_on: true,
+                task: true,
+                review: false,
+                source_status: None,
+            });
+            assert!(matches!(
+                verification_verdict(&mut rec, text, verdict, false),
+                Verdict::Continue { .. }
+            ));
+            assert!(rec.verification_repair_attempted);
+            let mut restored: TaskRecord =
+                serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+            assert!(matches!(
+                verification_verdict(&mut restored, text, again(), false),
+                Verdict::Blocked { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn verification_work_with_new_evidence_can_continue_before_reporting_results() {
+        let mut rec = record();
+        assert_eq!(
+            verification_verdict(&mut rec, "正在实现下一项", again(), true),
+            again()
+        );
+        assert!(!rec.verification_repair_attempted);
+    }
+
+    #[test]
+    fn verification_all_pass_stops_despite_prose_or_continue_and_reuses_plan_results() {
+        let mut rec = record();
+        assert_eq!(
+            verification_verdict(&mut rec, &report("pass"), again(), false),
+            Verdict::Accept
+        );
+        assert_eq!(
+            verification_verdict(&mut rec, "还要再核对一次", again(), false),
+            Verdict::Accept
+        );
+        rec.checkpoint.pending = vec!["旧检查点不是新增要求".into()];
+        assert_eq!(
+            verification_verdict(
+                &mut rec,
+                r#"RUMI_LOOP {"decision":"done"}"#,
+                Verdict::Accept,
+                false
+            ),
+            Verdict::Accept
+        );
+        rec.pending.push(Default::default());
+        assert!(matches!(
+            verification_verdict(&mut rec, &report("pass"), Verdict::Accept, false),
+            Verdict::Blocked { .. }
+        ));
+    }
+
+    #[test]
+    fn verification_fail_unverified_or_missing_evidence_block_without_repair() {
+        for result in ["fail", "unverified"] {
+            let mut rec = record();
+            assert!(matches!(
+                verification_verdict(&mut rec, &report(result), again(), false),
+                Verdict::Blocked { .. }
+            ));
+            assert_eq!(rec.acceptance_result[0].result, result);
+            assert!(!rec.verification_repair_attempted);
+        }
+        let mut rec = record();
+        let text = report("pass").replace("fixture regression: 3 passed", "");
+        assert!(matches!(
+            verification_verdict(&mut rec, &text, Verdict::Accept, false),
+            Verdict::Blocked { .. }
+        ));
+    }
+
+    #[test]
+    fn verification_new_evidence_or_changes_preserve_checkpoint_then_settle_without_retesting() {
+        let mut rec = record();
+        rec.checkpoint.evidence = vec!["fixture-validation.json".into()];
+        let Verdict::Continue { checkpoint, .. } =
+            verification_verdict(&mut rec, &report("pass"), Verdict::Accept, true)
+        else {
+            panic!("changed execution must settle first")
+        };
+        assert_eq!(checkpoint.evidence, rec.checkpoint.evidence);
+        assert!(!checkpoint.pending.is_empty());
+        assert_eq!(
+            verification_verdict(&mut rec, "证据与改动未变化", again(), false),
+            Verdict::Accept
+        );
+    }
+}
+
 pub(crate) fn review(input: &Input<'_>) -> Verdict {
     let value = marked_value(input.text).ok().flatten();
     let reason = value
@@ -286,13 +527,21 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                             };
                         }
                     }
-                    return Verdict::Blocked {
-                        reason: public_text(input.text),
+                    return if input.task {
+                        verification_retry(&public_text(input.text))
+                    } else {
+                        Verdict::Blocked {
+                            reason: public_text(input.text),
+                        }
                     };
                 }
                 if input.loop_on && looks_incomplete(&public_text(input.text)) {
-                    return Verdict::Blocked {
-                        reason: public_text(input.text),
+                    return if input.task {
+                        verification_retry(&public_text(input.text))
+                    } else {
+                        Verdict::Blocked {
+                            reason: public_text(input.text),
+                        }
                     };
                 }
                 // The task gate checks each agreed acceptance item, not execution steps.
@@ -309,8 +558,21 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                     if external_blocker(blocked_reason)
                         || external_blocker(&reason)
                         || external_blocker(&public)
+                        || value.as_ref().is_some_and(|v| {
+                            matches!(
+                                field(v, "blocker_kind").as_str(),
+                                "information" | "authorization" | "product" | "external"
+                            )
+                        })
                     {
                         apply(decision)
+                    } else if value.as_ref().is_some_and(|v| {
+                        matches!(
+                            field(v, "blocker_kind").as_str(),
+                            "verification" | "routine"
+                        )
+                    }) {
+                        verification_retry(blocked_reason)
                     } else if value
                         .as_ref()
                         .is_some_and(|v| field(v, "blocker_kind") == "technical")
@@ -740,6 +1002,19 @@ fn terminal_failure_status(status: &str) -> bool {
     )
 }
 
+pub(crate) fn verification_retry(reason: &str) -> Verdict {
+    Verdict::Continue {
+        task: format!(
+            "按原目标继续实施并自主核验，不设置人工验收关口。当前未满足项：{reason}。\
+            恢复原任务的成功标准，补齐实际验证及逐条 acceptance_result；\
+            未通过则修复后复验，不得将缺项或无证据标为 pass，也不得等待用户确认完成。\
+            若确实缺少无法自行取得的必要信息、新增授权或必须由用户决定的实质取舍，\
+            写清具体缺项并 blocked，不按选项数量推断授权。"
+        ),
+        checkpoint: Checkpoint::default(),
+    }
+}
+
 fn recover(reason: &str) -> Verdict {
     if external_blocker(reason) {
         return Verdict::Blocked {
@@ -991,6 +1266,7 @@ mod tests {
             failed,
             text,
             loop_on,
+            task: true,
             review: false,
             source_status: None,
         }
@@ -1005,8 +1281,12 @@ RUMI_LOOP {"decision":"done","acceptance_result":[{"text":"check","result":"pass
         let results = acceptance_result(text).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].text, "check");
-        assert!(acceptance_result(r#"RUMI_LOOP {"decision":"done","acceptance_result":42}"#).is_err());
-        assert!(acceptance_result(r#"RUMI_LOOP {"decision":"done"}"#).unwrap().is_empty());
+        assert!(
+            acceptance_result(r#"RUMI_LOOP {"decision":"done","acceptance_result":42}"#).is_err()
+        );
+        assert!(acceptance_result(r#"RUMI_LOOP {"decision":"done"}"#)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1069,6 +1349,7 @@ RUMI_LOOP {"decision":"continue","task":"实施下一片","checkpoint":{"accepta
             failed: false,
             text,
             loop_on: true,
+            task: false,
             review: true,
             source_status: None,
         }
@@ -1079,6 +1360,7 @@ RUMI_LOOP {"decision":"continue","task":"实施下一片","checkpoint":{"accepta
             failed: false,
             text,
             loop_on: true,
+            task: false,
             review: true,
             source_status: Some(status),
         }
@@ -1096,6 +1378,50 @@ RUMI_LOOP {"decision":"continue","task":"实施下一片","checkpoint":{"accepta
                 matches!(review(&input(&text, true, false)), Verdict::Blocked { .. }),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn unfinished_verification_continues_without_human_acceptance() {
+        for text in [
+            r#"未验收，仍需回归测试。
+RUMI_LOOP {"decision":"done"}"#,
+            r#"RUMI_LOOP {"decision":"done","checkpoint":{"pending":[null]}}"#,
+            r#"RUMI_LOOP {"decision":"blocked","blocker_kind":"verification","reason":"等待人工验收"}"#,
+            r#"RUMI_LOOP {"decision":"blocked","blocker_kind":"routine","reason":"只有一条已授权实施路径，等待确认"}"#,
+        ] {
+            let Verdict::Continue { task, .. } = review(&input(text, true, false)) else {
+                panic!("self-verification must continue: {text}");
+            };
+            assert!(task.contains("自主核验"));
+            assert!(task.contains("不得等待用户确认完成"));
+        }
+    }
+
+    #[test]
+    fn single_option_does_not_bypass_missing_information_or_authorization() {
+        for (kind, reason) in [
+            ("authorization", "缺生产环境删除权限"),
+            ("authorization", "预览环境缺失，安装需新增授权"),
+            ("information", "请提供无法自行取得的复现地址"),
+            ("product", "请决定是否扩大到核心模块"),
+        ] {
+            let text = serde_json::json!({
+                "decision": "blocked",
+                "blocker_kind": kind,
+                "reason": reason,
+                "question": {
+                    "prompt": reason,
+                    "options": [{"id": "1", "label": "提供所需条件"}],
+                    "allow_input": true,
+                },
+            });
+            let text = format!("RUMI_LOOP {text}");
+            assert!(matches!(
+                review(&input(&text, true, false)),
+                Verdict::Blocked { .. }
+            ));
+            assert_eq!(question(&text).unwrap().unwrap().options.len(), 1);
         }
     }
 

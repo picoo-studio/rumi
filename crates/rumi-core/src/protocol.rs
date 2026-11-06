@@ -587,6 +587,53 @@ pub struct AcceptanceResult {
     pub step: u32,
 }
 
+impl AcceptanceResult {
+    pub fn label(&self) -> &'static str {
+        match self.result.as_str() {
+            "pass" => "通过",
+            "fail" => "未通过",
+            _ => "未验证",
+        }
+    }
+
+    pub fn display(&self) -> String {
+        format!("{} — {}；{}", self.text, self.label(), self.evidence)
+    }
+}
+
+/// Todos and terminal verification use the same ordered checks, including missing results.
+pub fn acceptance_checks(checks: &[String], results: &[AcceptanceResult]) -> Vec<AcceptanceResult> {
+    checks
+        .iter()
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| {
+            let mut matching = results
+                .iter()
+                .filter(|result| result.text.trim() == text.trim());
+            let result = matching.next();
+            let valid = matching.next().is_none()
+                && result.is_some_and(|result| {
+                    validate_acceptance_results(std::slice::from_ref(result)).is_ok()
+                });
+            if valid {
+                let mut result = result.unwrap().clone();
+                result.text = text.clone();
+                if result.evidence.trim().is_empty() {
+                    result.evidence = "未提供验证证据".into();
+                }
+                result
+            } else {
+                AcceptanceResult {
+                    text: text.clone(),
+                    result: "unverified".into(),
+                    evidence: "缺少有效的结构化核对结果".into(),
+                    ..Default::default()
+                }
+            }
+        })
+        .collect()
+}
+
 fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }

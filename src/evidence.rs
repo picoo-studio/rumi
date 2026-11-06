@@ -318,6 +318,27 @@ impl Store {
         self.writeback_task(job, runner, None, text)
     }
 
+    pub(crate) fn has_new_reports(&self, text: &str) -> io::Result<bool> {
+        let entries = self.read()?;
+        let mut changed = false;
+        for line in text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(MARK))
+        {
+            let report: Report = serde_json::from_str(line)
+                .map_err(|error| invalid(format!("RUMI_EVIDENCE：{error}")))?;
+            changed |= !entries.iter().any(|entry| {
+                entry.source == report.source
+                    && entry.object == report.object
+                    && entry.version == report.version
+                    && entry.cursor == report.cursor
+                    && entry.summary == report.summary
+                    && entry.expired != Some(true)
+            });
+        }
+        Ok(changed)
+    }
+
     pub(crate) fn writeback_task(
         &self,
         job: &str,

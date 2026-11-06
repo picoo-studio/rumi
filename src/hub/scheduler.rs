@@ -310,7 +310,7 @@ mod tests {
         record.acceptance.push("边界检查通过".into());
         record.checkpoint.pending.clear();
         crate::jobs::task::save(data, &record).unwrap();
-        crate::jobs::task::record_tool_event(data, job, "检查/测试", "边界检查", "过", runner)
+        crate::jobs::task::record_tool_event(data, job, "读取文件", "已有边界证据", "过", runner)
             .unwrap();
         let results: Vec<_> = record
             .acceptance
@@ -340,7 +340,8 @@ mod tests {
                 let id = submit(&mut inner, "worker-fiction", 0, &[]);
                 let mut record = crate::jobs::task::load(&data, &id).unwrap();
                 record.acceptance = vec!["正向通过".into(), "反向拒绝".into()];
-                let complete = case < 2;
+                let complete = case < 2 || case == 9;
+                let blocked = matches!(case, 3..=5);
                 record.steps = vec![crate::protocol::TaskStep {
                     status: if complete {
                         crate::protocol::StepStatus::Pending
@@ -350,7 +351,7 @@ mod tests {
                     ..Default::default()
                 }];
                 record.checkpoint.pending = vec!["旧步骤尚未执行".into()];
-                if case != 0 {
+                if case != 0 && case != 9 {
                     crate::jobs::task::record_tool_event(
                         &data,
                         &id,
@@ -398,7 +399,11 @@ mod tests {
                     if complete {
                         crate::jobs::task::TaskStatus::Done
                     } else {
-                        crate::jobs::task::TaskStatus::Blocked
+                        if blocked {
+                            crate::jobs::task::TaskStatus::Blocked
+                        } else {
+                            crate::jobs::task::TaskStatus::Running
+                        }
                     },
                     "case {case}: {}",
                     after.result
@@ -412,7 +417,154 @@ mod tests {
                             crate::protocol::StepStatus::Failed
                         );
                     }
+                } else {
+                    assert!(crate::jobs::task::completion_error(&after).is_some());
+                    assert!(after.confirmation.is_none());
+                    if blocked {
+                        assert!(!inner.jobs.values().any(|job| job.parent == id));
+                        continue;
+                    }
+                    let retry = inner
+                        .jobs
+                        .values()
+                        .find(|job| job.parent == id)
+                        .unwrap()
+                        .id
+                        .clone();
+                    assert!(inner.jobs[&retry].text.contains("只补一轮核对格式"));
+                    inner.finish_inflight(
+                        "worker-fiction",
+                        &retry,
+                        Phase::Done,
+                        format!(
+                            "RUMI_LOOP {}",
+                            serde_json::json!({"decision":"done","acceptance_result":pass})
+                        ),
+                    );
+                    assert_eq!(
+                        crate::jobs::task::load(&data, &id).unwrap().status,
+                        crate::jobs::task::TaskStatus::Done
+                    );
                 }
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn verification_checks_share_todo_text_state_and_evidence() {
+        let checks = crate::protocol::acceptance_checks(
+            &["implemented and tested".into(), "not yet tested".into()],
+            &[crate::protocol::AcceptanceResult {
+                text: "implemented and tested".into(),
+                result: "pass".into(),
+                evidence: "fixture tests: 3 passed".into(),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(
+            checks[0].display(),
+            "implemented and tested — 通过；fixture tests: 3 passed"
+        );
+        assert_eq!(checks[1].label(), "未验证");
+        assert!(!checks[1].evidence.is_empty());
+    }
+
+    #[tokio::test]
+    async fn verification_gate_bounds_format_repair_and_settles_without_model_done() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            for case in 0..7 {
+                let id = submit(&mut inner, "worker-fiction", 0, &[]);
+                let mut record = crate::jobs::task::load(&data, &id).unwrap();
+                record.acceptance = vec!["implemented and tested".into()];
+                crate::jobs::task::save(&data, &record).unwrap();
+                let state = match case {
+                    2 => "fail",
+                    3 => "unverified",
+                    _ => "pass",
+                };
+                let report = format!(
+                    "都通过了，继续确认\nRUMI_LOOP {}",
+                    serde_json::json!({
+                        "decision": "continue", "task": "再确认",
+                        "acceptance_result": [{
+                            "text": "implemented and tested", "result": state,
+                            "evidence": "fixture tests: 3 passed",
+                        }],
+                    })
+                );
+                let evidence = format!(
+                    "{}{}\n",
+                    crate::evidence::MARK,
+                    serde_json::json!({
+                        "source": "conclusion", "object": format!("fixture-{case}"),
+                        "version": "fixture-v1", "summary": "new regression evidence",
+                    })
+                );
+                if case == 5 {
+                    crate::jobs::task::record_tool_event(
+                        &data,
+                        &id,
+                        "修改文件",
+                        "fixture.rs",
+                        "过",
+                        "worker-fiction",
+                    )
+                    .unwrap();
+                }
+                let text = if case == 0 {
+                    "所有核对通过\nRUMI_LOOP {\"decision\":\"done\"}".to_string()
+                } else if case == 4 || case == 6 {
+                    format!("{evidence}{report}")
+                } else {
+                    report.clone()
+                };
+                inner.finish_inflight("worker-fiction", &id, Phase::Done, text);
+                let after = crate::jobs::task::load(&data, &id).unwrap();
+                if matches!(case, 0 | 4..=6) {
+                    assert_eq!(
+                        after.status,
+                        crate::jobs::task::TaskStatus::Running,
+                        "case {case}: {}",
+                        after.result
+                    );
+                    assert!(!after.checkpoint.pending.is_empty());
+                    let retry = inner
+                        .jobs
+                        .values()
+                        .find(|job| job.parent == id)
+                        .unwrap()
+                        .id
+                        .clone();
+                    let next_text = if case == 0 {
+                        "散文仍说全部通过\nRUMI_LOOP {\"decision\":\"done\"}".into()
+                    } else if case == 6 {
+                        // Re-reporting the same indexed evidence is not new evidence.
+                        format!("{evidence}{report}")
+                    } else {
+                        "没有新证据或实质改动\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"再确认\"}".into()
+                    };
+                    inner.finish_inflight("worker-fiction", &retry, Phase::Done, next_text);
+                }
+                let after = crate::jobs::task::load(&data, &id).unwrap();
+                assert_eq!(
+                    after.status,
+                    if matches!(case, 0 | 2 | 3) {
+                        crate::jobs::task::TaskStatus::Blocked
+                    } else {
+                        crate::jobs::task::TaskStatus::Done
+                    },
+                    "case {case}: {}",
+                    after.result
+                );
+                assert!(after.confirmation.is_none(), "结构验收不索要人工点完成");
+                assert!(!inner.jobs.values().any(|job| job.parent == id));
+                assert_eq!(running(&inner), 0);
             }
         }
         hub.shutdown().await;
@@ -1220,7 +1372,8 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"prompt":
             let id = submit(&mut inner, "worker-fiction", 0, &[]);
             inner.jobs.get_mut(&id).unwrap().task = true;
             let source = inner.jobs[&id].clone();
-            inner.finish_inflight("worker-fiction", &id, Phase::Done, "真实执行成功".into());
+            let verified = record_verification(&data, &id, "worker-fiction");
+            inner.finish_inflight("worker-fiction", &id, Phase::Done, verified);
             let before = crate::jobs::task::load(&data, &id).unwrap();
             inner.reviews.clear();
             inner.handoff(&source, &source.runner, "重复派发", "真实执行成功");

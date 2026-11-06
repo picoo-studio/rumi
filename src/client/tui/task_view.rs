@@ -325,28 +325,27 @@ pub(super) fn detail(
     if !task.acceptance.is_empty() {
         let mut checks = Vec::new();
         let mut done = 0;
-        for check in task
-            .acceptance
+        for result in crate::protocol::acceptance_checks(&task.acceptance, &task.acceptance_result)
             .iter()
-            .filter(|line| visible_step_line(line))
+            .filter(|result| visible_step_line(&result.text))
         {
-            let mut results = task
-                .acceptance_result
-                .iter()
-                .filter(|result| result.text.trim() == check.trim());
-            let passed = results.next().is_some_and(|result| {
-                result.result == "pass" && !result.evidence.trim().is_empty()
-            }) && results.next().is_none();
+            let passed = result.result == "pass";
             if passed {
                 done += 1;
             }
             checks.push(Detail::Body(format!(
-                "[{}]: {check}",
-                if passed { "x" } else { " " }
+                "[{}]: {}",
+                if passed { "x" } else { " " },
+                result.text
+            )));
+            checks.push(Detail::Meta(format!(
+                "  {}；{}",
+                result.label(),
+                result.evidence
             )));
         }
         out.push(Detail::Blank);
-        out.push(Detail::Head(format!("Todos {done}/{}", checks.len())));
+        out.push(Detail::Head(format!("Todos {done}/{}", checks.len() / 2)));
         out.extend(checks);
     }
     if (!task.no_go.is_empty() || !task.scope_note.is_empty()) && !steps.is_empty() {
@@ -705,6 +704,14 @@ mod tests {
                 if checked { "x" } else { " " }
             ))));
             assert!(rows.contains(&Detail::Body("[ ]: 反向".into())));
+            let check =
+                crate::protocol::acceptance_checks(&task.acceptance, &task.acceptance_result)
+                    .remove(0);
+            assert!(rows.contains(&Detail::Meta(format!(
+                "  {}；{}",
+                check.label(),
+                check.evidence
+            ))));
         }
         task.acceptance_result
             .push(task.acceptance_result[0].clone());

@@ -168,9 +168,10 @@ decision 只能是 continue、handoff、done、blocked。done 表示已经验收
 任务卡：rumi_plan 可用时，建任务或接手 handoff/continue 先记 goal、scope、no_go、acceptance；简单任务可无步骤，多阶段才列实际步骤 1..N，随真实事件更新状态和证据，同一时刻最多一个 running，需重做标 redo。\n";
 
 pub(crate) const ACCEPTANCE_CONTRACT: &str = "\
-任务完成仅由约定验收依据逐条满足决定，与计划步骤或工具事件是否全部成功、是否存在无关失败或未执行步骤无直接关系。任务 done 时在 RUMI_LOOP 增加 \"acceptance_result\":[{\"text\":\"约定验收项原文\",\"result\":\"pass|fail|unverified\",\"evidence\":\"实际核验的证据位置或摘要\"}]，覆盖每条非空验收项且不得重复、增删或替换原标准；任一缺项、非 pass 或缺证据均不可完成。检查点不是验收结果，旧 pending 也不能代替当前逐条核验；未处理的新要求或待决问题仍须保留。\n";
+Todos 和验收使用同一份核对数据，每项固定为原文、通过/未通过/未验证、一句证据；房间由编排层以“核对：”展示。任务在 RUMI_LOOP 提供 \"acceptance_result\":[{\"text\":\"约定验收项原文\",\"result\":\"pass|fail|unverified\",\"evidence\":\"一句实际验证证据\"}]，也可复用 rumi_plan 已保存的同一结果，覆盖每条非空原验收项且不得重复、增删或替换原标准。停止由编排层判定，不依赖收尾措辞：全部通过且本轮没有新证据或实质改动时完成；未通过、未验证或缺证据则 blocked。缺失或错误格式只补一轮，仍无完整结构化结果则 blocked，禁止因此无限 continue。不设置人工验收关口仅禁止等待人点完成，不禁止结构验收。检查点不是验收结果；未处理的新要求或待决问题仍须保留。\n";
 
 pub(crate) const BLOCKER_CONTRACT: &str = "\
+自主验收：需求、计划与最终产物不设置强制人工验收关口，不等待用户点完成；但必须结构验收。未通过、未验证或缺证据时 blocked 并保留结果，不将未验证当通过；结构缺失仅补报一轮。常规实施和验证不索要人工批准，技术恢复仍按下述契约执行。\n\
 结构化确认：确需人决定的 blocked task，在最后 RUMI_LOOP 增加 \
 \"question\":{\"prompt\":\"具体问题及取舍\",\
 \"options\":[{\"id\":\"1\",\"label\":\"方案、代价与验收（推荐）\"}],\"allow_input\":true}。\

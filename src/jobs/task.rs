@@ -257,6 +257,8 @@ pub struct TaskRecord {
     pub no_go: Vec<String>,
     pub acceptance: Vec<String>,
     pub acceptance_result: Vec<AcceptanceResult>,
+    /// A missing/malformed verification report gets one repair per execution chain.
+    pub verification_repair_attempted: bool,
     pub refs: Vec<String>,
     pub steps: Vec<TaskStep>,
     #[serde(default)]
@@ -841,9 +843,11 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     let confirmation_review = (ev.review || ev.kind == "review") && rec.confirmation.is_some();
     if !ev.review
         && ev.kind != "review"
-        && matches!(ev.phase, "queued" | "inflight" | "continue" | "handoff")
+        && ev.parent.is_empty()
+        && matches!(ev.phase, "queued" | "inflight")
     {
         rec.acceptance_result.clear();
+        rec.verification_repair_attempted = false;
     }
     let pause_receipt = rec.status == TaskStatus::Paused
         && (rec.pause_req || (ev.phase == "error" && ev.result == crate::protocol::STOPPED));
@@ -928,6 +932,8 @@ pub fn merge_requirement(
     if !update.acceptance.trim().is_empty() {
         rec.acceptance.push(update_check(&update));
     }
+    rec.acceptance_result.clear();
+    rec.verification_repair_attempted = false;
     rec.priority = rec.priority.max(infer_priority(&update.text));
     if rec.status == TaskStatus::Done {
         rec.status = TaskStatus::Planned;
@@ -1731,6 +1737,14 @@ mod tests {
         let resumed = on_job(&data, &ev("root", "", "inflight", "task")).unwrap();
         assert!(resumed.acceptance_result.is_empty(), "新执行必须重新核验");
         assert!(completion_error(&resumed).is_some());
+        rec.verification_repair_attempted = true;
+        save(&data, &rec).unwrap();
+        let next = on_job(&data, &ev("next", "root", "inflight", "task")).unwrap();
+        assert_eq!(next.acceptance_result, rec.acceptance_result);
+        assert!(
+            next.verification_repair_attempted,
+            "自动续派不得重置补格式次数"
+        );
         std::fs::remove_dir_all(data).unwrap();
     }
 

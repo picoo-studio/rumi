@@ -342,6 +342,8 @@ pub fn record(
             }
             TaskAction::Start | TaskAction::Resume => {
                 rec.pause_req = false;
+                rec.acceptance_result.clear();
+                rec.verification_repair_attempted = false;
                 rec.status = TaskStatus::Queued;
             }
             TaskAction::Delete => {

@@ -150,7 +150,8 @@ fn record_verification(data: &Path, job: &str, runner: &str) -> String {
     record.acceptance.push("边界检查通过".into());
     record.checkpoint.pending.clear();
     crate::jobs::task::save(data, &record).unwrap();
-    crate::jobs::task::record_tool_event(data, job, "检查/测试", "边界检查", "过", runner).unwrap();
+    crate::jobs::task::record_tool_event(data, job, "读取文件", "已有边界证据", "过", runner)
+        .unwrap();
     let results: Vec<_> = record
         .acceptance
         .iter()
@@ -482,11 +483,12 @@ async fn evidence_hub_prompt_and_done_resume_include_previous_round() {
         "source":"conclusion", "object":"fictional-finding", "version":"basis-a",
         "summary":"previous round key conclusion", "cursor":"increment-a",
     });
+    let verified = record_verification(&data, &job_id, "worker");
     result(
         &mut worker,
         &job_id,
         &format!(
-            "final body detail\n{}{conclusion}\nRUMI_LOOP {{\"decision\":\"done\"}}",
+            "final body detail\n{}{conclusion}\n{verified}",
             crate::evidence::MARK,
         ),
     )
@@ -504,6 +506,16 @@ async fn evidence_hub_prompt_and_done_resume_include_previous_round() {
     let entries = store.read().unwrap();
     let entry = entries.iter().find(|e| e.source == "conclusion").unwrap();
     assert_eq!(entry.task.as_deref(), Some(job_id.as_str()));
+    let ServerMsg::Job {
+        job_id: settled, ..
+    } = until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    result(&mut worker, &settled, r#"RUMI_LOOP {"decision":"done"}"#).await;
+    until(&mut requester, |msg| {
+        matches!(msg, ServerMsg::Prog { job_id, phase: Phase::Accepted, .. } if job_id == &settled)
+    }).await;
     assert_eq!(store.expire(None, Some("publish")).unwrap(), 1);
     requester
         .send(&ClientMsg::TaskControl {
@@ -545,8 +557,8 @@ async fn evidence_hub_prompt_and_done_resume_include_previous_round() {
 }
 
 #[tokio::test]
-async fn evidence_terminal_writeback_only_for_done_and_blocked() {
-    for (decision, expected) in [("done", true), ("blocked", true), ("continue", false)] {
+async fn evidence_verification_writeback_includes_new_evidence_before_settling() {
+    for (decision, expected) in [("done", true), ("blocked", true), ("continue", true)] {
         let data = scratch();
         let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
             .await
@@ -675,7 +687,8 @@ async fn silent_login_reports_only_live_queued_and_inflight_jobs() {
     ));
     drop(probe);
 
-    result(&mut worker, &first, "RUMI_LOOP {\"decision\":\"done\"}").await;
+    let verified = record_verification(&data, &first, "worker");
+    result(&mut worker, &first, &verified).await;
     let ServerMsg::Job { job_id: second, .. } =
         until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
     else {
@@ -690,7 +703,8 @@ async fn silent_login_reports_only_live_queued_and_inflight_jobs() {
         }
     ));
     drop(probe);
-    result(&mut worker, &second, "RUMI_LOOP {\"decision\":\"done\"}").await;
+    let verified = record_verification(&data, &second, "worker");
+    result(&mut worker, &second, &verified).await;
     until(&mut alice, |msg| {
         matches!(msg, ServerMsg::Prog {
         job_id, phase: Phase::Done, ..
@@ -886,6 +900,269 @@ async fn task_area_restores_interrupted_work_and_todos_without_replaying() {
     let ServerMsg::Tasks { tasks, .. } = until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|task| task.job_id == job_id))).await else { unreachable!() };
     assert_eq!(tasks.len(), 1, "continuations are one durable task");
     assert_eq!(tasks[0].id, "seed");
+    hub.shutdown().await;
+    drop((alice, worker));
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn task_self_verification_retries_and_finishes_without_user_review() {
+    let data = scratch();
+    let host = std::net::Ipv4Addr::LOCALHOST.to_string();
+    let hub = start_hub(&host, 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice
+        .send(&ClientMsg::Task {
+            text: "修复并自主验证".into(),
+            runner: "worker".into(),
+            to: None,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+        })
+        .await;
+    let ServerMsg::Job { job_id: root, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    let mut record = crate::jobs::task::load(&data, &root).unwrap();
+    record.acceptance = vec!["修复回归通过".into()];
+    crate::jobs::task::save(&data, &record).unwrap();
+    let mut current = root.clone();
+    for report in [r#"RUMI_LOOP {"decision":"done"}"#] {
+        let report = format!(
+            "{}{}\n{report}",
+            crate::evidence::MARK,
+            serde_json::json!({
+                "source": "conclusion", "object": current, "version": "verification",
+                "summary": "自验仍需补齐，保留本轮已查证内容",
+            }),
+        );
+        result(&mut worker, &current, &report).await;
+        let ServerMsg::Job { job_id, text, .. } =
+            until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_ne!(job_id, current);
+        assert!(text.contains("只补一轮核对格式"), "{text}");
+        assert!(data
+            .join("evidence/jobs")
+            .join(format!("{current}.md"))
+            .is_file());
+        assert_eq!(
+            crate::jobs::task::owner(&data, &job_id).as_ref(),
+            Some(&root)
+        );
+        let record = crate::jobs::task::load(&data, &root).unwrap();
+        assert_eq!(record.status, crate::jobs::task::TaskStatus::Running);
+        assert!(record.confirmation.is_none());
+        assert_eq!(record.acceptance, ["修复回归通过"]);
+        assert!(crate::jobs::task::completion_error(&record).is_some());
+        current = job_id;
+    }
+    result(
+        &mut worker,
+        &current,
+        r#"RUMI_LOOP {"decision":"done","acceptance_result":[{"text":"修复回归通过","result":"pass","evidence":"定向回归测试通过"}]}"#,
+    )
+    .await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::Prog { job_id, phase: Phase::Accepted, .. } if job_id == &current)
+    })
+    .await;
+    let record = crate::jobs::task::load(&data, &root).unwrap();
+    assert_eq!(record.status, crate::jobs::task::TaskStatus::Done);
+    assert!(record.confirmation.is_none());
+    assert!(crate::jobs::task::completion_error(&record).is_none());
+    hub.shutdown().await;
+    drop((alice, worker));
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn verification_gate_bounds_repairs_and_publishes_the_same_checks() {
+    for mode in [
+        "missing",
+        "malformed",
+        "pass",
+        "saved",
+        "fail",
+        "unverified",
+    ] {
+        let data = scratch();
+        let host = std::net::Ipv4Addr::LOCALHOST.to_string();
+        let hub = start_hub(&host, 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut worker = Conn::enter(hub.addr, "verifier", true, false).await;
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        let mut observer = Conn::join(hub.addr, "observer").await;
+        until(&mut observer, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        observer
+            .send(&ClientMsg::Task {
+                text: "修复闭环并复验".into(),
+                runner: "verifier".into(),
+                to: None,
+                priority: 0,
+                resources: Vec::new(),
+                depends_on: Vec::new(),
+            })
+            .await;
+        let ServerMsg::Job { job_id: root, .. } =
+            until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        let mut record = crate::jobs::task::load(&data, &root).unwrap();
+        record.acceptance = vec!["修复已实施且回归通过".into()];
+        let check = crate::protocol::AcceptanceResult {
+            text: record.acceptance[0].clone(),
+            result: match mode {
+                "fail" | "unverified" => mode,
+                _ => "pass",
+            }
+            .into(),
+            evidence: "fixture regression: 3 passed".into(),
+            ..Default::default()
+        };
+        if mode == "saved" {
+            record.acceptance_result = vec![check.clone()];
+        }
+        crate::jobs::task::save(&data, &record).unwrap();
+        let report = match mode {
+            "missing" => "全部都过了\nRUMI_LOOP {\"decision\":\"done\"}".into(),
+            "malformed" => {
+                "全部都过了\nRUMI_LOOP {\"decision\":\"done\",\"acceptance_result\":42}".into()
+            }
+            "saved" => {
+                "还要再核对\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"再核对一次\"}".into()
+            }
+            _ => format!(
+                "还要再核对\nRUMI_LOOP {}",
+                serde_json::json!({
+                    "decision": "continue", "task": "再核对一次",
+                    "acceptance_result": [check],
+                })
+            ),
+        };
+        let mut current = root.clone();
+        result(&mut worker, &current, &report).await;
+        if matches!(mode, "missing" | "malformed") {
+            let ServerMsg::Job { job_id, text, .. } =
+                until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+            else {
+                unreachable!()
+            };
+            assert!(text.contains("只补一轮核对格式"), "{mode}: {text}");
+            assert!(
+                crate::jobs::task::load(&data, &root)
+                    .unwrap()
+                    .verification_repair_attempted
+            );
+            current = job_id;
+            result(&mut worker, &current, &report).await;
+        }
+        let accepted = matches!(mode, "pass" | "saved");
+        let expected = if accepted {
+            Phase::Accepted
+        } else {
+            Phase::Blocked
+        };
+        let ServerMsg::Prog { text, .. } = until(&mut observer, |msg| {
+            matches!(msg, ServerMsg::Prog { job_id, phase, .. }
+                if job_id == &current && *phase == expected)
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        let record = crate::jobs::task::load(&data, &root).unwrap();
+        assert_eq!(
+            record.status,
+            if accepted {
+                crate::jobs::task::TaskStatus::Done
+            } else {
+                crate::jobs::task::TaskStatus::Blocked
+            },
+            "{mode}"
+        );
+        assert!(record.confirmation.is_none(), "核对不创建人工批准关口");
+        assert!(text.contains("\n核对："), "{mode}: {text}");
+        for check in
+            crate::protocol::acceptance_checks(&record.acceptance, &record.acceptance_result)
+        {
+            assert!(text.contains(&check.display()), "{mode}: {text}");
+        }
+        assert!(
+            timeout(Duration::from_millis(30), async {
+                loop {
+                    if matches!(
+                        read_msg(&mut worker.r).await.unwrap(),
+                        ServerMsg::Job { .. }
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .is_err(),
+            "{mode}: terminal verification dispatched another job"
+        );
+        hub.shutdown().await;
+        drop((observer, worker));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn task_single_authorization_option_still_waits_for_the_owner() {
+    let data = scratch();
+    let host = std::net::Ipv4Addr::LOCALHOST.to_string();
+    let hub = start_hub(&host, 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice
+        .send(&ClientMsg::Task {
+            text: "核对发布条件，未经授权不发布".into(),
+            runner: "worker".into(),
+            to: None,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+        })
+        .await;
+    let ServerMsg::Job { job_id, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    result(
+        &mut worker,
+        &job_id,
+        r#"RUMI_LOOP {"decision":"blocked","blocker_kind":"authorization","reason":"发布需要新增授权","question":{"prompt":"是否授权发布？","options":[{"id":"1","label":"授权发布"}],"allow_input":true}}"#,
+    )
+    .await;
+    until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::Prog { job_id: id, phase: Phase::Blocked, .. } if id == &job_id)
+    })
+    .await;
+    let record = crate::jobs::task::load(&data, &job_id).unwrap();
+    assert_eq!(record.status, crate::jobs::task::TaskStatus::Blocked);
+    let confirmation = record.confirmation.unwrap();
+    assert_eq!(confirmation.question.options.len(), 1);
+    assert!(confirmation.answer.is_none());
+    assert!(hub.inner.lock().await.jobs.is_empty());
     hub.shutdown().await;
     drop((alice, worker));
     std::fs::remove_dir_all(data).unwrap();
@@ -1175,7 +1452,7 @@ async fn task_result_returns_to_rumi_silently_without_replaying_terminal_worker(
         result(
             &mut coder,
             &worker,
-            "implemented\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}",
+            "implemented，发布缺新增授权\nRUMI_LOOP {\"decision\":\"blocked\",\"kind\":\"task\",\"blocker_kind\":\"authorization\",\"reason\":\"发布缺新增授权\"}",
         )
         .await;
         let ServerMsg::Job {
@@ -1264,7 +1541,7 @@ async fn task_result_returns_to_rumi_silently_without_replaying_terminal_worker(
             &mut coder,
             &job_id,
             if task {
-                "done\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}"
+                "RUMI_LOOP {\"decision\":\"blocked\",\"kind\":\"task\",\"blocker_kind\":\"authorization\",\"reason\":\"发布缺新增授权\"}"
             } else {
                 "answer\nRUMI_LOOP {\"decision\":\"done\"}"
             },
@@ -1498,7 +1775,7 @@ async fn task_review_waits_for_rumi_and_clear_discards_pending_and_late_results(
         result(
             &mut coder,
             &job_id,
-            "delivered\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}",
+            "RUMI_LOOP {\"decision\":\"blocked\",\"kind\":\"task\",\"blocker_kind\":\"authorization\",\"reason\":\"发布缺新增授权\"}",
         )
         .await;
         coder
@@ -1861,7 +2138,7 @@ async fn completed_notice_keeps_details_and_terminal_signal_in_room_and_dm() {
         until(&mut alice, |msg| {
             matches!(msg, ServerMsg::Prog {
                 job_id: id, phase: Phase::Accepted, scope: s, text, ..
-            } if id == &job_id && *s == scope && text == "更新后的任务标题 已完成")
+            } if id == &job_id && *s == scope && text.starts_with("更新后的任务标题 已完成\n核对："))
         })
         .await;
         let record = crate::jobs::task::load(&data, &job_id).unwrap();
@@ -1921,7 +2198,7 @@ async fn completed_notice_keeps_details_and_terminal_signal_in_room_and_dm() {
         let notice = |item: &&Hist| {
             matches!(item, Hist::Prog {
             job_id: id, phase: Phase::Accepted, text, ..
-        } if id == &job_id && text == "更新后的任务标题 已完成")
+        } if id == &job_id && text.starts_with("更新后的任务标题 已完成\n核对："))
         };
         assert_eq!(room.iter().filter(notice).count(), usize::from(!private));
         assert_eq!(dm.iter().filter(notice).count(), usize::from(private));
@@ -3985,6 +4262,7 @@ async fn room_agent_relay_ignores_non_addresses_errors_and_dms() {
             assert_ne!(again, job_id);
             assert!(text.contains("闭环继续"), "{text}");
             assert!(voice.is_empty(), "{voice}");
+            let verified = record_verification(&data, &again, "bob");
             runner
                 .send(&ClientMsg::Prog {
                     job_id: again,
@@ -3992,7 +4270,7 @@ async fn room_agent_relay_ignores_non_addresses_errors_and_dms() {
                     asker: "alice".into(),
                     to,
                     phase: Phase::Done,
-                    text: r#"RUMI_LOOP {"decision":"done"}"#.into(),
+                    text: verified,
                 })
                 .await;
             until(&mut asker, |m| {

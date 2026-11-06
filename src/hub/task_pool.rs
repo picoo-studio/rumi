@@ -89,6 +89,19 @@ mod tests {
             .unwrap()
     }
 
+    fn complete(inner: &mut Inner, runner: &str, id: &str) {
+        let mut record = crate::jobs::task::load(&inner.data, id).unwrap();
+        record.acceptance = vec!["fixture execution released".into()];
+        record.acceptance_result = vec![crate::protocol::AcceptanceResult {
+            text: record.acceptance[0].clone(),
+            result: "pass".into(),
+            evidence: "fixture completion".into(),
+            ..Default::default()
+        }];
+        crate::jobs::task::save(&inner.data, &record).unwrap();
+        inner.finish_inflight(runner, id, Phase::Done, "完成".into());
+    }
+
     fn pulse(inner: &mut Inner, runner: &str, id: &str, state: &ExecutionState) {
         inner.on_client(
             runner,
@@ -155,12 +168,12 @@ mod tests {
             assert_eq!(published(&inner).slots[0], Some(wait));
             pulse(&mut inner, "a", &a, &ExecutionState::Running);
             assert_eq!(published(&inner).slots[0], Some(ExecutionState::Running));
-            inner.finish_inflight("a", &a, Phase::Done, "完成".into());
+            complete(&mut inner, "a", &a);
             assert_eq!(published(&inner).queued, 0);
             assert_eq!(published(&inner).slots.iter().flatten().count(), 3);
             assert!(inner.jobs[&d].life == Life::Inflight);
             for (runner, id) in [("b", b), ("c", c), ("d", d)] {
-                inner.finish_inflight(runner, &id, Phase::Done, "完成".into());
+                complete(&mut inner, runner, &id);
             }
             assert!(published(&inner).slots.iter().all(Option::is_none));
             assert!(inner.jobs[&front].life == Life::Inflight);
