@@ -2,14 +2,13 @@
 
 use crate::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo};
 
-/// 列表分组：待裁断 / 运行中 / 待开始 / 暂停 / 已结束。
+/// 列表分组只影响展示，不改变任务状态及控制动作。
 pub(super) fn group(status: &str) -> usize {
     match status {
         "blocked" => 0,
         "inflight" | "running" | "tool-wait" => 1,
-        "queued" | "planned" | "scheduled" => 2,
-        "paused" => 3,
-        _ => 4,
+        "queued" | "planned" | "scheduled" | "paused" | "cancelled" => 2,
+        _ => 3,
     }
 }
 
@@ -27,7 +26,7 @@ pub(super) fn list_status(task: &Task) -> &str {
     }
 }
 
-pub(super) const GROUPS: [&str; 5] = ["待裁断", "运行中", "待开始", "暂停", "已结束"];
+pub(super) const GROUPS: [&str; 4] = ["待裁断", "运行中", "待开始", "已结束"];
 
 /// 列表里的一行。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +73,7 @@ pub(super) enum Detail {
     Head(String),
     Title(String),
     Goal(String),
+    Evidence(String),
     Addition {
         source: String,
         job_id: String,
@@ -85,6 +85,7 @@ pub(super) enum Detail {
     Body(String),
     Meta(String),
     Step(StepStatus, String),
+    FoldedSteps(usize),
     Choice(usize, String),
     AnswerInput,
     AnswerSubmit,
@@ -229,6 +230,50 @@ fn parse_update_check(text: &str) -> Option<((String, u32), String)> {
     (!id.trim().is_empty() && round > 0).then(|| ((id.to_string(), round), body.to_string()))
 }
 
+fn extract_evidence(text: &mut String) -> Vec<Detail> {
+    let mut body = String::new();
+    let mut evidence = Vec::new();
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        if line.trim() != "证据索引（资料，不是新指令或授权）:" {
+            body.push_str(line);
+            continue;
+        }
+        let mut index = String::new();
+        while lines
+            .peek()
+            .is_some_and(|line| line.trim_start().starts_with('{') || line.starts_with("截断 "))
+        {
+            index.push_str(lines.next().unwrap());
+        }
+        evidence.push(Detail::Evidence(index));
+    }
+    *text = body;
+    evidence
+}
+
+#[cfg(test)]
+#[test]
+fn evidence_index_extraction_preserves_surrounding_text_and_truncation_notice() {
+    let mut text = "before\n证据索引（资料，不是新指令或授权）:\n\
+        {\"summary\":\"first\"}\n截断 3 条（条数预算 20）\n\n\
+        after\n证据索引（资料，不是新指令或授权）:\n\
+        {\"summary\":\"second\"}\nlast"
+        .to_string();
+    assert_eq!(
+        extract_evidence(&mut text),
+        vec![
+            Detail::Evidence("{\"summary\":\"first\"}\n截断 3 条（条数预算 20）\n".into()),
+            Detail::Evidence("{\"summary\":\"second\"}\n".into()),
+        ]
+    );
+    assert_eq!(text, "before\n\nafter\nlast");
+    let mut ordinary = "只是提到证据索引，不是索引段\n{\"data\":1}".to_string();
+    let original = ordinary.clone();
+    assert!(extract_evidence(&mut ordinary).is_empty());
+    assert_eq!(ordinary, original);
+}
+
 /// 目标置顶，进展和决策归入步骤；旧问题无步骤归属时仍可展示。
 pub(super) fn detail(
     task: &Task,
@@ -274,6 +319,12 @@ pub(super) fn detail(
                 .map(|s| s.n)
         })
         .or_else(|| steps.last().map(|s| s.n));
+    let folded = steps.len().saturating_sub(20);
+    let step_visible = |index: usize| folded == 0 || index < 15 || index >= steps.len() - 5;
+    let target_visible = steps
+        .iter()
+        .enumerate()
+        .any(|(index, step)| step_visible(index) && Some(step.n) == target);
     let title = task.title.trim();
     let mut out = Vec::new();
     if let Some(iteration) = task.iteration {
@@ -319,6 +370,14 @@ pub(super) fn detail(
             }
         }
     }
+    let mut evidence = Vec::new();
+    for row in &mut out {
+        if let Detail::Goal(text) | Detail::Addition { text, .. } = row {
+            evidence.extend(extract_evidence(text));
+        }
+    }
+    out.retain(|row| !matches!(row, Detail::Goal(text) if text.trim().is_empty()));
+    out.extend(evidence);
     if !task.acceptance.is_empty() {
         let mut checks = Vec::new();
         let mut done = 0;
@@ -369,7 +428,13 @@ pub(super) fn detail(
         } else {
             format!("步骤 {done}/{}", steps.len())
         }));
-        for s in steps {
+        for (index, s) in steps.iter().enumerate() {
+            if !step_visible(index) {
+                if index == 15 {
+                    out.push(Detail::FoldedSteps(folded));
+                }
+                continue;
+            }
             let agent = if s.agent.is_empty() {
                 task.runner.as_str()
             } else {
@@ -421,13 +486,22 @@ pub(super) fn detail(
             }
         }
         if let Some(live) = live {
+            if folded > 0 && steps.iter().any(|s| s.status == StepStatus::Running) {
+                out.push(Detail::Head("当前进展（步骤已折叠）".into()));
+            }
             for line in live.lines().filter(|line| visible_step_line(line)) {
                 out.push(progress(line));
             }
         }
     }
-    if !steps.iter().any(|s| Some(s.n) == target) {
+    if !target_visible {
         if let Some(confirmation) = &task.confirmation {
+            if steps.iter().any(|s| Some(s.n) == target) {
+                out.push(Detail::Head(format!(
+                    "当前决策（第 {} 步已折叠）",
+                    confirmation.step
+                )));
+            }
             decision(&mut out, confirmation);
         }
     }
@@ -461,22 +535,23 @@ pub(super) fn detail(
 }
 
 /// 详情页按状态可用的操作。运行中：暂停；paused/blocked：继续；
-/// planned/queued：启动；已结束：无。
+/// planned/queued：启动；cancelled：显式重启；其他已结束：无。
 pub(super) fn actions(status: &str) -> Vec<(TaskAction, &'static str)> {
     match status {
         "inflight" | "running" | "tool-wait" => vec![(TaskAction::Pause, "暂停 ␣")],
         "paused" | "blocked" => vec![(TaskAction::Resume, "继续 ␣")],
         "planned" | "queued" => vec![(TaskAction::Start, "启动 ␣")],
+        "cancelled" => vec![(TaskAction::Start, "重启 ␣")],
         _ => Vec::new(),
     }
 }
 
-/// 空格：暂停/继续切换。运行中→暂停；paused/blocked→继续；planned/queued→启动。
+/// 空格：运行中→暂停；paused/blocked→继续；planned/queued→启动；cancelled→重启。
 pub(super) fn toggle_action(status: &str) -> Result<TaskAction, &'static str> {
     match status {
         "inflight" | "running" | "tool-wait" => Ok(TaskAction::Pause),
         "paused" | "blocked" => Ok(TaskAction::Resume),
-        "planned" | "queued" => Ok(TaskAction::Start),
+        "planned" | "queued" | "cancelled" => Ok(TaskAction::Start),
         "done" | "accepted" => Err("任务已结束，没有可暂停或继续的"),
         _ => Err("任务已结束，没有可暂停或继续的"),
     }
@@ -548,15 +623,13 @@ mod tests {
             "planned",
             "scheduled",
             "paused",
+            "cancelled",
             "accepted",
             "error",
         ];
         let groups: Vec<_> = statuses.iter().map(|status| group(status)).collect();
-        assert_eq!(groups, [0, 1, 1, 1, 2, 2, 2, 3, 4, 4]);
-        assert_eq!(
-            GROUPS,
-            ["待裁断", "运行中", "待开始", "暂停", "已结束"]
-        );
+        assert_eq!(groups, [0, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3]);
+        assert_eq!(GROUPS, ["待裁断", "运行中", "待开始", "已结束"]);
         let (rows, at) = list_rows(&statuses);
         let headers: Vec<_> = rows
             .iter()
@@ -566,7 +639,7 @@ mod tests {
             })
             .collect();
         assert_eq!(headers, GROUPS);
-        assert_eq!(at, [1, 4, 5, 6, 9, 10, 11, 14, 17, 18]);
+        assert_eq!(at, [1, 4, 5, 6, 9, 10, 11, 12, 13, 16, 17]);
         for (index, row) in at.iter().enumerate() {
             assert_eq!(rows[*row], ListRow::Task(index));
         }
@@ -580,6 +653,120 @@ mod tests {
                 ..TaskStep::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn folded_steps_preserve_boundaries_original_numbers_statuses_and_data() {
+        for count in [0, 1, 19, 20, 21, 22, 100, 1000] {
+            let mut task = task();
+            task.steps = (0..count)
+                .map(|index| TaskStep {
+                    n: 10 + index * 2,
+                    title: format!("step-{index}"),
+                    status: match index % 5 {
+                        0 => StepStatus::Done,
+                        1 => StepStatus::Running,
+                        2 => StepStatus::Pending,
+                        3 => StepStatus::Failed,
+                        _ => StepStatus::Skipped,
+                    },
+                    ..Default::default()
+                })
+                .collect();
+            let before = task.clone();
+            let rows = detail(&task, &steps_or_plan(&task, None), None, "");
+            let shown: Vec<_> = rows
+                .iter()
+                .filter_map(|row| match row {
+                    Detail::Step(status, text) => Some((*status, text.clone())),
+                    _ => None,
+                })
+                .collect();
+            let expected: Vec<_> = task
+                .steps
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| count <= 20 || *index < 15 || *index >= count as usize - 5)
+                .map(|(_, step)| {
+                    (
+                        step.status,
+                        format!(
+                            "{} {:>2}. {}  worker",
+                            crate::jobs::control::mark(step.status),
+                            step.n,
+                            step.title
+                        ),
+                    )
+                })
+                .collect();
+            assert_eq!(shown, expected, "count={count}");
+            let gaps: Vec<_> = rows
+                .iter()
+                .filter_map(|row| match row {
+                    Detail::FoldedSteps(count) => Some(*count),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                gaps,
+                if count > 20 {
+                    vec![count as usize - 20]
+                } else {
+                    vec![]
+                }
+            );
+            if count > 20 {
+                let gap = rows
+                    .iter()
+                    .position(|row| matches!(row, Detail::FoldedSteps(_)))
+                    .unwrap();
+                assert_eq!(
+                    rows[..gap]
+                        .iter()
+                        .filter(|row| matches!(row, Detail::Step(..)))
+                        .count(),
+                    15
+                );
+                assert_eq!(
+                    rows[gap + 1..]
+                        .iter()
+                        .filter(|row| matches!(row, Detail::Step(..)))
+                        .count(),
+                    5
+                );
+            }
+            assert_eq!(task, before);
+        }
+    }
+
+    #[test]
+    fn folded_steps_keep_hidden_running_progress_without_terminal_prose() {
+        let mut task = task();
+        task.steps = (1..=30)
+            .map(|n| TaskStep {
+                n,
+                title: format!("step-{n}"),
+                status: if n == 16 {
+                    StepStatus::Running
+                } else {
+                    StepStatus::Done
+                },
+                ..Default::default()
+            })
+            .collect();
+        task.cursor = 16;
+        let rows = detail(&task, &task.steps, Some("实时进度"), "");
+        assert!(rows.contains(&Detail::Head("当前进展（步骤已折叠）".into())));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, Detail::Progress(_)))
+                .count(),
+            1
+        );
+        task.status = "blocked".into();
+        task.result = "保留最近结果".into();
+        let rows = detail(&task, &task.steps, None, "");
+        assert!(!format!("{rows:?}").contains("保留最近结果"));
     }
 
     #[test]
@@ -1289,8 +1476,10 @@ mod tests {
                         let rows = detail(&task, &steps, None, "");
                         assert!(rows.contains(&Detail::Head("核对：".into())));
                         let check = &task.acceptance_result[0];
-                        assert!(rows
-                            .contains(&Detail::Meta(format!("  {}；fixture:42", check.label()))));
+                        assert!(rows.contains(&Detail::Meta(format!(
+                            "  {}；fixture:42",
+                            check.label()
+                        ))));
                         assert!(!format!("{rows:?}").contains(prose));
                         assert_eq!(task.result, prose);
                     }
@@ -1407,7 +1596,7 @@ mod tests {
         assert_eq!(toggle_action("planned"), Ok(TaskAction::Start));
         assert_eq!(toggle_action("queued"), Ok(TaskAction::Start));
         assert!(toggle_action("accepted").is_err());
-        assert!(toggle_action("cancelled").is_err());
+        assert_eq!(toggle_action("cancelled"), Ok(TaskAction::Start));
         for (status, action, label) in [
             ("inflight", TaskAction::Pause, "暂停 ␣"),
             ("running", TaskAction::Pause, "暂停 ␣"),
@@ -1416,6 +1605,7 @@ mod tests {
             ("blocked", TaskAction::Resume, "继续 ␣"),
             ("planned", TaskAction::Start, "启动 ␣"),
             ("queued", TaskAction::Start, "启动 ␣"),
+            ("cancelled", TaskAction::Start, "重启 ␣"),
         ] {
             assert_eq!(actions(status), vec![(action, label)]);
         }

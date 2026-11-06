@@ -123,10 +123,7 @@ impl Inner {
             if crate::jobs::task::answer_withdrawn(&record, &pending.submission_id) {
                 record.pending.remove(0);
                 if let Err(error) = crate::jobs::task::save(&self.data, &record) {
-                    self.review_error(
-                        &record.source.from,
-                        &format!("撤回待办清理失败：{error}"),
-                    );
+                    self.review_error(&record.source.from, &format!("撤回待办清理失败：{error}"));
                 }
                 continue;
             }
@@ -2362,9 +2359,7 @@ impl Inner {
         }
         if crate::jobs::task::owner(&self.data, &job.id)
             .and_then(|id| crate::jobs::task::load(&self.data, &id))
-            .is_some_and(|record| {
-                crate::jobs::task::answer_withdrawn(&record, &job.submission_id)
-            })
+            .is_some_and(|record| crate::jobs::task::answer_withdrawn(&record, &job.submission_id))
         {
             return false;
         }

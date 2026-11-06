@@ -40,16 +40,16 @@ pub(super) enum Slot {
 }
 
 pub(super) const CMDS: &[(&str, &str, bool)] = &[
-    ("update", "编译并重启", false),
-    ("restart", "重启", false),
-    ("reload", "重启本机 hub 和 TUI", false),
+    ("name", "起名或改名", true),
+    ("agent", "列出、挂载或卸载 agent", true),
     ("stop", "停掉当前任务", false),
     ("clear", "清空当前会话", false),
-    ("compact", "过滤闲聊、归并任务并压缩上下文", false),
-    ("name", "命名", true),
-    ("agent", "挂一个 agent", true),
-    ("help", "帮助", false),
-    ("quit", "退出", false),
+    ("compact", "压缩当前会话上下文", false),
+    ("restart", "只重启当前 TUI", false),
+    ("reload", "重启本机 hub 和 TUI，不编译", false),
+    ("update", "编译、安装并重启本机 hub 和 TUI", false),
+    ("help", "查看命令提示", false),
+    ("quit", "退出客户端", false),
 ];
 
 pub(super) fn hits(ui: &UiState) -> Vec<Hit> {

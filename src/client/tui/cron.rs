@@ -388,7 +388,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     }
     out.push(Line::from(""));
     out.push(Line::from(Span::styled(
-        "↑↓ 选择 · ␣ 停用/继续（输入为空时） · Enter 看任务 · Tab/BackTab 切页 · 其他管理请用对话 /cron",
+        "↑↓ 选择 · ␣ 停用/继续 · Enter 看任务 · Tab/BackTab 切页 · 其他管理请用对话 /cron",
         meta,
     )));
     frame.render_widget(Paragraph::new(out).wrap(Wrap { trim: false }), cols[2]);
@@ -769,7 +769,8 @@ mod tests {
                 .nth(cron_heading.1 as usize)
                 .unwrap()
                 .contains("待开始"));
-            assert_eq!(cron_selected.1 - cron_heading.1, selected.1 - heading.1);
+            assert_eq!(cron_selected.1 - cron_heading.1, 1);
+            assert_eq!(selected.1 - heading.1, 1, "Tasks keeps tabs in its header");
             assert_eq!(terminal.backend().buffer()[cron_title].style(), task_style);
             let (tx, mut rx) = tokio::sync::mpsc::channel(2);
             assert!(super::super::tasks::click(
@@ -992,13 +993,17 @@ mod tests {
     }
 
     #[test]
-    fn cron_characters_and_editing_go_to_input_without_actions() {
+    fn cron_ignores_typing_editing_and_paste_and_preserves_chat_draft() {
         let mut ui = super::super::tests::sample();
         ui.tasks.sync_crons(vec![item("a", 0, true)]);
+        ui.input = "/cron new 每天03:00 做什么".into();
+        ui.cursor = 5;
+        ui.images.push(super::super::tests::image());
+        let draft = ui.input.clone();
         open(&mut ui, None);
         let (tx, mut rx) = mpsc::channel(8);
         let mut hist = super::super::input::InputHist::default();
-        for ch in "/cron new r y a n dd R Y A N D 每天03:00 做什么".chars() {
+        for ch in "/cronnewryanddRYAND每天03:00做什么".chars() {
             assert!(!super::key(&mut ui, KeyCode::Char(ch)));
             assert!(!super::super::handle_key(
                 &mut ui,
@@ -1008,19 +1013,40 @@ mod tests {
                 &mut None,
             ));
         }
-        assert_eq!(ui.input, "/cron new r y a n dd R Y A N D 每天03:00 做什么");
-        assert_eq!(ui.cursor, ui.input.chars().count());
-        assert!(ui.tasks.page == Page::Cron);
-        assert!(ui.tasks.cron.wizard.is_none());
-        assert!(rx.try_recv().is_err());
         key(&mut ui, KeyCode::Left);
         key(&mut ui, KeyCode::Backspace);
         key(&mut ui, KeyCode::Delete);
-        assert!(ui.input.ends_with("做"));
         let ctrl_u = Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         super::super::handle_key(&mut ui, ctrl_u, &mut hist, Some(&tx), &mut None);
-        assert!(ui.input.is_empty());
+        super::super::handle_key(
+            &mut ui,
+            Event::Paste("不应加入草稿".into()),
+            &mut hist,
+            Some(&tx),
+            &mut None,
+        );
+        assert!(ui.toast.contains("Cron 页不接受输入"));
+        for content in [
+            Ok(super::super::clipboard::Content::Text("文本".into())),
+            Ok(super::super::clipboard::Content::Image(
+                super::super::tests::image(),
+            )),
+            Err("剪贴板失败".into()),
+        ] {
+            super::super::input::apply_paste(&mut ui, content);
+        }
+        assert_eq!(ui.toast, "剪贴板失败");
+        assert_eq!(ui.input, draft);
+        assert_eq!(ui.cursor, 5);
+        assert_eq!(ui.images.len(), 1);
+        assert!(ui.tasks.page == Page::Cron);
+        assert!(ui.tasks.cron.wizard.is_none());
+        assert!(hist.items.is_empty());
         assert!(rx.try_recv().is_err());
+        key(&mut ui, KeyCode::Tab);
+        assert!(ui.tasks.page == Page::Current);
+        key(&mut ui, KeyCode::Char('x'));
+        assert_eq!(ui.input, "/cronx new 每天03:00 做什么");
     }
 
     #[test]
@@ -1058,13 +1084,15 @@ mod tests {
     }
 
     #[test]
-    fn space_does_not_control_cron_while_composing_or_repeating() {
+    fn space_controls_cron_with_hidden_chat_draft_but_not_on_repeat() {
         use crossterm::event::KeyEventKind;
         let mut ui = super::super::tests::sample();
         ui.tasks.sync_crons(vec![item("a", 0, true)]);
         open(&mut ui, None);
         let (tx, mut rx) = mpsc::channel(8);
         let mut hist = super::super::input::InputHist::default();
+        ui.images.push(super::super::tests::image());
+        ui.tasks.cron.wizard = Some(crate::agent::cron_wizard::Wizard::new());
         for draft in ["草稿", " "] {
             ui.input = draft.into();
             ui.cursor = draft.chars().count();
@@ -1075,7 +1103,14 @@ mod tests {
                 Some(&tx),
                 &mut None,
             );
-            assert_eq!(ui.input, format!("{draft} "));
+            assert_eq!(ui.input, draft);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ClientMsg::CronControl {
+                    action: CronAction::Pause,
+                    ..
+                })
+            ));
         }
         ui.input.clear();
         ui.cursor = 0;
@@ -1093,30 +1128,6 @@ mod tests {
             );
             assert!(ui.input.is_empty());
         }
-        ui.images.push(super::super::tests::image());
-        super::super::handle_key(
-            &mut ui,
-            Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
-            &mut hist,
-            Some(&tx),
-            &mut None,
-        );
-        assert_eq!(ui.input, " ");
-        ui.images.clear();
-        ui.input.clear();
-        ui.cursor = 0;
-        ui.tasks.cron.wizard = Some(crate::agent::cron_wizard::Wizard::new());
-        super::super::handle_key(
-            &mut ui,
-            Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
-            &mut hist,
-            Some(&tx),
-            &mut None,
-        );
-        assert_eq!(ui.input, " ");
-        ui.tasks.cron.wizard = None;
-        ui.input.clear();
-        ui.cursor = 0;
         super::super::handle_key(
             &mut ui,
             Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL)),
@@ -1124,6 +1135,9 @@ mod tests {
             Some(&tx),
             &mut None,
         );
+        assert!(ui.input.is_empty());
+        assert_eq!(ui.images.len(), 1);
+        assert!(ui.tasks.cron.wizard.is_some());
         assert!(rx.try_recv().is_err());
     }
 
@@ -1159,6 +1173,7 @@ mod tests {
     }
 
     fn submit(ui: &mut UiState, tx: &mpsc::Sender<ClientMsg>, text: &str) {
+        set_page(ui, Page::Current);
         let mut hist = super::super::input::InputHist::default();
         ui.input.clear();
         ui.cursor = 0;
@@ -1180,7 +1195,7 @@ mod tests {
     }
 
     #[test]
-    fn cron_page_submits_wizard_answers_and_saves_only_after_confirmation() {
+    fn chat_submits_wizard_answers_and_saves_only_after_confirmation() {
         let mut ui = super::super::tests::sample();
         open(&mut ui, None);
         let (tx, mut rx) = mpsc::channel(8);
@@ -1197,7 +1212,7 @@ mod tests {
             Ok(ClientMsg::CronSave { from: None, .. })
         ));
         assert!(ui.tasks.cron.wizard.is_none());
-        assert!(ui.tasks.page == Page::Cron);
+        assert!(ui.tasks.page == Page::Current);
     }
 
     const ACTIONS: [(&str, CronAction); 6] = [
@@ -1294,6 +1309,46 @@ mod tests {
     }
 
     #[test]
+    fn cron_page_hides_composer_and_reclaims_space_with_empty_or_populated_list() {
+        use ratatui::{backend::TestBackend, Terminal};
+        for (width, height) in [(160, 30), (40, 12), (20, 6), (10, 3)] {
+            for populated in [false, true] {
+                let mut ui = super::super::tests::sample();
+                ui.input = "/cron draft".into();
+                ui.cursor = ui.input.chars().count();
+                ui.images.push(super::super::tests::image());
+                if populated {
+                    ui.tasks.sync_crons(vec![item("a", 0, true)]);
+                }
+                open(&mut ui, None);
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let text = super::super::tests::frame_text(&terminal);
+                assert!(!text.contains("/cron draft"));
+                assert!(!text.contains("图片 ×"));
+                assert!(!text.contains(super::super::paint::PROMPT));
+                if height >= 12 {
+                    assert_eq!(ui.tasks.cron.list.bottom(), height - 2);
+                }
+                assert_eq!(ui.input, "/cron draft");
+                assert_eq!(ui.images.len(), 1);
+                key(&mut ui, KeyCode::Tab);
+                assert!(ui.tasks.page == Page::Current);
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                if width >= 40 {
+                    let text = super::super::tests::frame_text(&terminal);
+                    assert!(text.contains("/cron draft"));
+                    assert!(text.contains("图片 ×1"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cron_page_keeps_navigation_mouse_selection_and_toggle_help() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut ui = super::super::tests::sample();
@@ -1316,7 +1371,7 @@ mod tests {
             .draw(|frame| draw(frame, &mut ui, frame.area()))
             .unwrap();
         let text = super::super::tests::frame_text(&terminal);
-        assert!(text.contains("␣ 停用/继续（输入为空时）"));
+        assert!(text.contains("␣ 停用/继续"));
         assert!(text.contains("其他管理请用对话 /cron"));
         for removed in ["只读", "r 立即运行", "dd 删除", "n 新建", "放行(a)"] {
             assert!(!text.contains(removed));
@@ -1343,7 +1398,10 @@ mod tests {
         terminal
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
-        assert!(super::super::tests::frame_text(&terminal).contains("enter 发送"));
+        let text = super::super::tests::frame_text(&terminal);
+        assert!(text.contains("enter 看任务"));
+        assert!(!text.contains("enter 发送"));
+        assert!(!text.contains("/cron new"));
         key(&mut ui, KeyCode::BackTab);
         assert!(ui.tasks.page == Page::Tasks);
     }
@@ -1364,6 +1422,9 @@ mod tests {
             crate::protocol::CronRunItem::default(),
         ];
         ui.tasks.sync_crons(vec![cron]);
+        ui.input = "保留草稿".into();
+        ui.cursor = 2;
+        ui.images.push(super::super::tests::image());
         open(&mut ui, None);
         let (tx, mut rx) = mpsc::channel(8);
         super::super::handle_key(
@@ -1375,6 +1436,9 @@ mod tests {
         );
         assert!(ui.tasks.page == Page::Tasks);
         assert_eq!(ui.tasks.selected_id(), Some("latest"));
+        assert_eq!(ui.input, "保留草稿");
+        assert_eq!(ui.cursor, 2);
+        assert_eq!(ui.images.len(), 1);
         assert!(rx.try_recv().is_err());
     }
 }

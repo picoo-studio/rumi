@@ -44,12 +44,12 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     };
     super::progress::draw_status(frame, ui, pool_area);
     let work = Rect {
-        height: work.height.saturating_sub(1),
+        height: work.height.saturating_sub(2),
         ..work
     };
     let scrollbar_area = work;
     let work = Rect {
-        width: work.width.saturating_sub(1),
+        width: work.width.saturating_sub(2),
         ..work
     };
     let (lines, marks, replies, names) = transcript::lines(ui, work.width);
@@ -268,7 +268,7 @@ pub(super) fn highlight_selection<'a>(
 
 fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     let cols = width as usize;
-    if ui.tasks.page == tasks::Page::Tasks {
+    if ui.tasks.page != tasks::Page::Current {
         let mut lines = Vec::new();
         if term_links::confirmation_pending(ui) {
             lines.extend(term_links::banner_line(ui, cols));
@@ -421,7 +421,7 @@ mod tests {
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
         let y = ui.transcript_origin.1;
         let bottom = y + ui.transcript_size.1 - 1;
-        assert_eq!(ui.transcript_size.0, 79);
+        assert_eq!(ui.transcript_size.0, 78);
         assert!(!super::in_transcript(&ui, 79, y));
         assert_eq!(
             scrollbar_cell(&terminal, bottom),
@@ -466,6 +466,62 @@ mod tests {
     }
 
     #[test]
+    fn current_scrollbar_has_blank_gutter_without_clipping_wrapped_text() {
+        for width in [80, 32, 12] {
+            let mut ui = sample();
+            ui.bubbles.truncate(1);
+            ui.bubbles[0].from = ui.name.clone();
+            ui.bubbles[0].text = "测Z".repeat(320);
+            let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+            for scroll in [0, usize::MAX, 3] {
+                ui.follow = false;
+                ui.scroll = scroll;
+                terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+                let (x, y) = ui.transcript_origin;
+                let (cols, rows) = ui.transcript_size;
+                assert_eq!(cols, width - 2);
+                let lines = super::transcript::lines(&ui, cols).0;
+                let text: String = lines
+                    .iter()
+                    .flat_map(|line| line.spans.iter().map(|span| span.content.as_ref()))
+                    .collect();
+                assert_eq!(text.matches('测').count(), 320);
+                assert_eq!(text.matches('Z').count(), 320);
+                assert!(lines.iter().all(|line| line.width() <= cols as usize));
+                let start = lines.len().saturating_sub(rows as usize + ui.scroll);
+                assert_eq!(ui.scroll, scroll.min(lines.len() - rows as usize));
+                let buffer = terminal.backend().buffer();
+                for (offset, line) in ui.selectable_lines.iter().enumerate() {
+                    let row = y + offset as u16;
+                    let mut col = x;
+                    for ch in line.chars() {
+                        assert_eq!(buffer[(col, row)].symbol(), ch.to_string());
+                        col += unicode_width::UnicodeWidthChar::width(ch).unwrap() as u16;
+                    }
+                    assert_eq!(buffer[(width - 2, row)].symbol(), " ");
+                    assert_eq!(buffer[(width - 1, row)].symbol(), "│");
+                    assert!(!super::in_transcript(&ui, width - 2, row));
+                    assert!(!super::in_transcript(&ui, width - 1, row));
+                    let expected: String = lines[start + offset]
+                        .spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect();
+                    assert_eq!(line, &expected);
+                }
+                assert!(ui
+                    .ask_marks
+                    .iter()
+                    .all(|hit| hit.x + hit.w <= x + cols));
+                assert!(ui
+                    .reply_marks
+                    .iter()
+                    .all(|hit| hit.x + hit.w <= x + cols));
+            }
+        }
+    }
+
+    #[test]
     fn offscreen_activity_uses_bottom_pool_and_clears_when_idle() {
         let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
         let mut ui = sample();
@@ -477,7 +533,7 @@ mod tests {
         assert!(!text.contains("正在执行"), "{text}");
         assert!(!text.contains("正在执行 正在"), "{text}");
         let y = cell_y(&term, "●/○/○").unwrap();
-        assert_eq!(y, ui.transcript_origin.1 + ui.transcript_size.1, "{text}");
+        assert_eq!(y, ui.transcript_origin.1 + ui.transcript_size.1 + 1, "{text}");
         assert_eq!(y + 2, cell_y(&term, "❯").unwrap(), "{text}");
         assert_static_transcript(&ui);
 
@@ -511,9 +567,19 @@ mod tests {
                 assert_eq!(cell_x(&term, "●/○/○"), Some(indent as u16), "{output}");
                 assert_eq!(
                     cell_y(&term, "●/○/○"),
-                    Some(ui.transcript_origin.1 + ui.transcript_size.1),
+                    Some(ui.transcript_origin.1 + ui.transcript_size.1 + 1),
                     "{output}"
                 );
+                let gap_y = ui.transcript_origin.1 + ui.transcript_size.1;
+                for x in 0..width {
+                    assert_eq!(term.backend().buffer()[(x, gap_y)].symbol(), " ");
+                    assert!(!super::in_transcript(&ui, x, gap_y));
+                    assert!(!ui
+                        .progress
+                        .hits
+                        .iter()
+                        .any(|(rect, _)| rect.contains((x, gap_y).into())));
+                }
                 if width >= 72 {
                     assert!(!pool_row.contains("g 待决"), "{output}");
                     assert!(
@@ -522,7 +588,7 @@ mod tests {
                     );
                 }
                 assert!(
-                    UnicodeWidthStr::width(pool_row.trim_end()) <= ui.transcript_size.0 as usize
+                    UnicodeWidthStr::width(pool_row.trim_end()) < width as usize
                 );
                 assert!(!output.contains("正在执行 正在"), "{output}");
                 assert_static_transcript(&ui);
@@ -539,7 +605,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let baseline = term.backend().buffer().clone();
-        let y = ui.transcript_origin.1 + ui.transcript_size.1;
+        let y = ui.transcript_origin.1 + ui.transcript_size.1 + 1;
         let speaker = ui.bubbles[0].from.clone();
         let name_x = ui
             .name_marks
@@ -586,14 +652,14 @@ mod tests {
             ui.input = input.into();
             ui.cursor = input.len();
             term.draw(|f| draw(f, &mut ui)).unwrap();
-            let pool_y = ui.transcript_origin.1 + ui.transcript_size.1;
+            let pool_y = ui.transcript_origin.1 + ui.transcript_size.1 + 1;
             assert_eq!(term.backend().buffer()[(name_x, pool_y)].symbol(), "●");
             assert_eq!(pool_y as usize + 1 + super::footer(&ui, 72).len(), 18);
         }
     }
 
     #[test]
-    fn current_pool_is_above_footer_without_top_gap_and_preserves_hit_targets() {
+    fn current_pool_has_blank_line_above_and_preserves_hit_targets() {
         for (width, height) in [(80, 20), (32, 12)] {
             let mut ui = sample();
             ui.bubbles.truncate(1);
@@ -604,12 +670,14 @@ mod tests {
             term.draw(|f| draw(f, &mut ui)).unwrap();
             let buffer = term.backend().buffer();
             assert_eq!(cell_y(&term, "Current"), Some(0));
-            let pool_y = ui.transcript_origin.1 + ui.transcript_size.1;
+            let pool_y = ui.transcript_origin.1 + ui.transcript_size.1 + 1;
             assert_eq!(cell_y(&term, "○/○/○"), Some(pool_y));
             assert_eq!(pool_y + 2, cell_y(&term, "❯").unwrap());
             assert_eq!(ui.transcript_origin.1, 2);
             for x in 0..width {
                 assert_eq!(buffer[(x, 1)].symbol(), " ");
+                assert_eq!(buffer[(x, pool_y - 1)].symbol(), " ");
+                assert!(!super::in_transcript(&ui, x, pool_y - 1));
                 assert!(!super::in_transcript(&ui, x, pool_y));
             }
             let speaker = &ui.bubbles[0].from;
@@ -670,7 +738,7 @@ mod tests {
             ui.spin = spin;
             term.clear().unwrap();
             term.draw(|f| draw(f, &mut ui)).unwrap();
-            let y = ui.transcript_origin.1 + ui.transcript_size.1;
+            let y = ui.transcript_origin.1 + ui.transcript_size.1 + 1;
             assert!(!super::in_transcript(&ui, 1, y));
             for kind in [
                 MouseEventKind::Down(MouseButton::Left),
@@ -713,11 +781,11 @@ mod tests {
         term.draw(|f| draw(f, &mut ui)).unwrap();
         assert_eq!(
             cell_y(&term, "●/○/○"),
-            Some(ui.transcript_origin.1 + ui.transcript_size.1)
+            Some(ui.transcript_origin.1 + ui.transcript_size.1 + 1)
         );
         ui.follow = true;
         term.draw(|f| draw(f, &mut ui)).unwrap();
-        let pool_y = ui.transcript_origin.1 + ui.transcript_size.1;
+        let pool_y = ui.transcript_origin.1 + ui.transcript_size.1 + 1;
         assert_eq!(cell_y(&term, "●/○/○"), Some(pool_y));
         ui.view = super::super::View::Dm(ui.bubbles.last().unwrap().from.clone());
         term.draw(|f| draw(f, &mut ui)).unwrap();
@@ -767,7 +835,7 @@ mod tests {
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let name_x =
             ui.transcript_origin.0 + UnicodeWidthStr::width(PROMPT).saturating_sub(1) as u16;
-        let pinned_y = ui.transcript_origin.1 + ui.transcript_size.1;
+        let pinned_y = ui.transcript_origin.1 + ui.transcript_size.1 + 1;
         assert_eq!(
             first_non_space_x(&term, pinned_y),
             name_x,
@@ -780,7 +848,7 @@ mod tests {
             term.draw(|f| draw(f, &mut ui)).unwrap();
             let output = frame_text(&term);
             let rows: Vec<_> = output.lines().collect();
-            let y = ui.transcript_origin.1 + ui.transcript_size.1;
+            let y = ui.transcript_origin.1 + ui.transcript_size.1 + 1;
             assert!(rows[y as usize].contains(SPIN[ui.spin]), "{output}");
             assert_static_transcript(&ui);
         }
@@ -838,7 +906,7 @@ mod tests {
         assert!(!text.contains("人在线"), "{text}");
         assert_eq!(
             cell_y(&term, "●/○/○"),
-            Some(ui.transcript_origin.1 + ui.transcript_size.1)
+            Some(ui.transcript_origin.1 + ui.transcript_size.1 + 1)
         );
         assert_static_transcript(&ui);
     }

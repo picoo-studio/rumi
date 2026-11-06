@@ -238,42 +238,112 @@ fn agent_entry(args: &[String]) -> i32 {
 pub(crate) fn print_help() {
     println!(
         "\
-rumi — 聊天室，本机 copilot 子进程回填
+rumi — 多客户端聊天室，驱动本机 Copilot
 
-  rumi                  进房间
-  rumi serve            前台 hub
-  rumi send TEXT        系统通知派任务，等 runner 跑完
-  rumi jobs             最近派发。rumi jobs ID 看一条。rumi log 相同
-  rumi device sync      从 tailscale 同步设备到 rumi 配置
-  rumi evidence         证据 get/put/list/expire，--help 查看参数
-  rumi open URI         将终端词条链接交回来源窗口，不直接提交 Hub
+用法
+  rumi [选项]           进入房间
+  rumi serve [选项]     前台运行 hub
+  rumi send [选项] TEXT 派发任务，默认等待执行完成
 
-  --name NAME           用这个名字。没有就进房间后 /name 起名
-  --host HOST           默认 127.0.0.1
-  --port PORT           默认 8787
-  --http-port PORT      本机 HTTP 派发，默认 0（关闭）；未配白名单时只绑 127.0.0.1
-  --http-allow-ip IP    HTTP 客户端 IP 白名单，可重复；为空表示不限制
+命令
+  rumi task             查看、控制任务；--help 查看参数
+  rumi cron             查看、管理定时任务；--help 查看参数
+  rumi jobs [ID]        最近派发 / 查看一条记录，rumi log 为别名
+  rumi agent pull       从 git 拉取 agent 规则
+  rumi agent publish NAME
+                        发布指定 agent 规则
+  rumi device sync      从 Tailscale 同步设备到 rumi 配置
+  rumi evidence         管理证据（get/put/list/expire）；--help 查看参数
+  rumi open URI         将终端词条链接交回来源窗口，不直接提交 hub
+
+连接与数据
+  --host HOST           hub 地址，默认 127.0.0.1
+  --port PORT           hub 端口，默认 8787
   --token TOKEN         共享口令
-  --allow-tools         启动即可改文件、跑命令（默认就是这样）
-  --edit                这台是 rumi 工作空间（默认就是）
+  --data DIR            数据目录，默认 ~/.rumi，也可用 RUMI_DATA
+
+客户端选项
+  --name NAME           使用指定名字；未指定时在房间用 /name 起名
+  --edit                作为 rumi 工作空间（默认）
   --chat                只聊天，不占 rumi 工作空间
-  --no-accept-dm        不接受私信触发本机 copilot
-  --data DIR            历史目录，默认 ~/.rumi，也可用 RUMI_DATA
+  --allow-tools         允许改文件、跑命令（默认开启，仍受权限控制）
+  --no-accept-dm        不接受私信触发本机 Copilot
+  -h, --help            显示帮助
 
-rumi send：--from SOURCE（默认 Grok Bot，只写在通知里，不进房间）、--to RUNNER（不给且只有一个在线 agent 就用它，否则列出）、--dm PEER（改发私信，不看 --to）、--no-wait（派出去就退出）、--timeout SECS（默认 600）、--loop / --no-loop（默认开闭环，不限制轮数；--loop-max 已废弃，请移除此参数）。房间留一行「从 SOURCE 收到：…」，过长会截断，完整任务进 Job。不写进入/离开。进度打在 stdout。闭环会等到验收、交接或卡住，不再停在第一轮。退出码 0 完成或已交接，1 失败或卡住，2 超时。
-rumi jobs：列出数据目录里的派发，默认最近 20 条。rumi jobs ID 看一条，id 写开头且唯一即可。记录在 log/jobs，不改 log/chat，不改 hist.json。rumi log 相同。
-rumi device sync：读取 tailscale status --json，把当前 tailnet 设备名写入 {{data}}/linked-devices.json（默认 ~/.rumi）。可加 --data DIR。
+服务端选项（rumi serve）
+  --http-port PORT      HTTP 派发端口，默认 0（关闭）
+  --http-allow-ip IP    HTTP 客户端 IP 白名单，可重复
+                        未配白名单时只监听 127.0.0.1，不限制客户端 IP；
+                        配置白名单后监听 0.0.0.0，仅放行指定 IP
 
---http-port 开启后只绑 127.0.0.1。POST /assign 的 JSON：text、from（默认 HTTP）、runner、to（私信对方）、wait（默认 false）。鉴权 Authorization: Bearer 口令，或 X-Rumi-Token，或 ?token=，口令与 --token 相同。不等待时 202，有 job id 就带上；wait 为 true 则等到完成、失败或超时（600 秒）。POST /webhook 把 text、message、content 或纯文本转成同样的派发，from 默认 Webhook。
+房间：聊天与会话
+  Enter                发送；房间消息未写 @ 时交给 rumi-bot
+  @名字 内容           发给指定对象；@rumi、@copilot 为 @rumi-bot 的别名
+  Tab                  补全 /命令、@名字；未起名时补全本机名
+  /name [名字]         起名或改名，记住后下次直接进入
+  /stop                停止当前执行并清空待执行队列
+  /clear               清空当前会话，重开一列
+  /compact             过滤闲聊、归并任务摘要并压缩上下文；
+                        保留聊天展示和原始任务记录
+  /help                显示房间命令提示
+  /quit                退出客户端（别名 /q）
 
-回车发送给 rumi-bot。进房间就能 @。
-房间里没写 @ 的话交给 rumi-bot。@rumi、@copilot 是 @rumi-bot 的兼容别名，同一执行池，不再先分类或限制只能改编辑器。工具仍按修改授权和 permissions.json 放行。@名字 问对方。
-/agent 列出挂载。/agent 名字 在这台机器挂一个独立 copilot，写入 agents.json，断线、重启都还在。agents/名字.md 有正文才算这个 agent，正文是职责，缺一边不算。/agent 名字 --cwd 目录 --context 文件 给它单独的工作目录和角色文件（都要存在，~ 会展开）。角色正文不进房间，列表只显示目录和有没有上下文。/agent -名字 卸下。就绪是进程已起来，在线是主人在、进程还在拉起，已挂是主人不在。对 rumi 说「建一个叫名字的 agent」同样挂上，没名字会问。
-/update 编译、安装到 PATH/当前落点，并重启本机 hub 和 TUI；hub 重启失败仍会重启 TUI并提示原因。/restart 只重启 TUI。/reload 重启本机 hub 和当前 TUI，不编译；其他客户端会断线重连，执行中的任务会中断。/stop 停下。/clear 清空当前这列，重开一列。/compact 过滤闲聊、归并同类 task 摘要并压缩当前列上下文；保留聊天展示和原始任务记录。
-/ 和 @ 用 Tab 补全。自己的话在右边。
-没名字时，输入 /name 起名，Tab 补本机名。记住之后下次直接进。/name 可改。本机连不上 hub 时，会在后台拉起一个。本机 hub 比当前二进制旧时只提示，不自动替换或重启；需要更新时由用户显式执行 /reload 或 /update。
-同一台机器上再开一个客户端是另一个座位，不会把先开的踢掉。已提交还没入账的话会留到重连后补发，同一句不会记两次。
-断线原因写在 error.log，房间里留一行。对话在 log/chat，每轮 copilot 全文在 log/t/。断了会重连，未完成的任务会重新向 hub 申请。/reconnect 手动重连。/stop 才清队列。"
+房间：agent
+  /agent               列出挂载
+  /agent 名字          在本机挂载独立 Copilot
+  /agent 名字 --cwd 目录 --context 文件
+                        指定工作目录和角色文件；均须存在，支持 ~
+  /agent -名字         卸载 agent
+
+  挂载写入 agents.json，断线、重启后保留；agents/名字.md 须有职责正文。
+  角色正文不进房间，列表只显示目录和上下文状态。
+  状态：就绪 = 进程已启动；在线 = 主人在、进程拉起中；已挂 = 主人不在。
+  也可对 rumi 说「建一个叫名字的 agent」，未提供名字时会询问。
+  rumi-bot 及其别名共用执行池；工具按修改授权和 permissions.json 放行。
+
+房间：连接与更新
+  /reconnect           手动重连
+  /restart             只重启当前 TUI
+  /reload              重启本机 hub 和当前 TUI，不编译
+  /update              编译、安装到 PATH/当前落点，再重启本机 hub 和 TUI
+
+  注意：重启 hub 会中断执行中的任务，其他客户端会断线重连。
+  /update 的 hub 重启失败时仍会重启 TUI，并提示原因。
+  本机连不上 hub 时自动后台拉起；发现旧版 hub 仅提示，不自动替换或重启。
+
+派发选项（rumi send）
+  --from SOURCE        通知来源，默认 Grok Bot；仅写通知，不进入房间
+  --to RUNNER          指定执行 agent；省略时选唯一在线 agent，否则列出
+  --dm PEER            改发私信，忽略 --to
+  --no-wait            派发后立即退出
+  --timeout SECS       等待超时，默认 600 秒
+  --loop / --no-loop   开启 / 关闭闭环，默认开启，不限制轮数
+                        --loop-max 已废弃，请移除此参数
+
+  连接与数据选项同上。进度写入 stdout；闭环等待验收、交接或卡住。
+  房间仅留「从 SOURCE 收到：…」通知，过长截断；完整任务写入 Job，
+  不写进入/离开记录。退出码：0 完成或已交接，1 失败或卡住，2 超时。
+
+HTTP 派发
+  POST /assign         JSON：text、from（默认 HTTP）、runner、
+                        to（私信对象）、wait（默认 false）
+  POST /webhook        接收 text、message、content 或纯文本；
+                        转为相同派发，from 默认 Webhook
+
+  鉴权：Authorization: Bearer 口令、X-Rumi-Token 或 ?token=，与 --token 相同。
+  不等待时返回 202，有 job id 则带上；wait=true 等到完成、失败或超时（600 秒）。
+
+记录与恢复
+  rumi jobs [ID]       默认最近 20 条；ID 可用唯一前缀，rumi log 相同
+  log/jobs             派发记录，不改 log/chat 或 hist.json
+  log/chat             对话记录
+  log/t/               每轮 Copilot 全文
+  error.log            断线原因，房间也会留一行提示
+
+  断线后自动重连，未完成任务重新向 hub 申请；已提交未入账的消息重连后补发，
+  同一句不会记两次。同机可开多个客户端，互不踢出。
+  rumi device sync 读取 tailscale status --json，将设备名写入
+  {{data}}/linked-devices.json（默认 ~/.rumi），可用 --data DIR 指定目录。"
     );
 }
 

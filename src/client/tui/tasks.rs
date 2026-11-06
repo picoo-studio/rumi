@@ -24,6 +24,8 @@ pub(super) struct State {
     agent: Option<String>,
     agents: Vec<String>,
     agent_bar: Rect,
+    pending_filter: usize,
+    pending_bar: Rect,
     selected: Option<String>,
     delete_confirm: Option<String>,
     offset: usize,
@@ -32,6 +34,7 @@ pub(super) struct State {
     detail_max: usize,
     expanded_goal: Option<String>,
     goal_toggle: bool,
+    expanded_evidence: Option<String>,
     tabs: [Rect; 3],
     page_area: Rect,
     list: Rect,
@@ -71,15 +74,81 @@ struct Plan {
 #[derive(Clone)]
 enum Action {
     Filter(Option<String>),
+    PendingFilter(usize),
     Select(String),
     Control(String, TaskAction),
     AnswerChoice(usize),
     AnswerInput,
     AnswerSubmit,
     ToggleGoal,
+    ToggleEvidence,
+}
+
+const PENDING_FILTERS: [(&str, Option<&str>); 6] = [
+    ("全部", None),
+    ("排队", Some("queued")),
+    ("计划", Some("planned")),
+    ("预约", Some("scheduled")),
+    ("暂停", Some("paused")),
+    ("已取消", Some("cancelled")),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ListRow {
+    Header(&'static str),
+    Blank,
+    Task(usize),
 }
 
 impl State {
+    fn pending_filters(records: &[&Task]) -> Vec<usize> {
+        PENDING_FILTERS
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, status))| {
+                status
+                    .is_none_or(|status| {
+                        records
+                            .iter()
+                            .any(|task| super::task_view::list_status(task) == status)
+                    })
+                    .then_some(index)
+            })
+            .collect()
+    }
+
+    fn matches_pending(&self, task: &Task) -> bool {
+        let status = super::task_view::list_status(task);
+        super::task_view::group(status) != super::task_view::group("queued")
+            || PENDING_FILTERS[self.pending_filter]
+                .1
+                .is_none_or(|filter| status == filter)
+    }
+
+    fn list_rows(&self, records: &[&Task]) -> Vec<ListRow> {
+        use super::task_view::ListRow as Row;
+
+        let statuses: Vec<_> = records
+            .iter()
+            .map(|task| super::task_view::list_status(task))
+            .collect();
+        let (rows, _) = super::task_view::list_rows(&statuses);
+        let mut out = Vec::new();
+        for row in rows {
+            match row {
+                Row::Header(name) => {
+                    out.push(ListRow::Header(name));
+                }
+                Row::Blank => out.push(ListRow::Blank),
+                Row::Task(index) if self.matches_pending(records[index]) => {
+                    out.push(ListRow::Task(index));
+                }
+                Row::Task(_) => {}
+            }
+        }
+        out
+    }
+
     fn set_agent(&mut self, agent: Option<String>) {
         self.agent = agent;
         self.selected = None;
@@ -87,6 +156,7 @@ impl State {
         self.offset = 0;
         self.detail_scroll = 0;
         self.expanded_goal = None;
+        self.expanded_evidence = None;
         self.goal_toggle = false;
         self.hits.clear();
         self.answer_focus = None;
@@ -429,6 +499,17 @@ pub(super) fn toggle_back(ui: &mut UiState) {
     );
 }
 
+fn tab_style(ui: &UiState, selected: bool) -> Style {
+    if selected {
+        Style::default()
+            .fg(ui.palette.ink)
+            .bg(ui.palette.accent)
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    } else {
+        Style::default().fg(ui.palette.dim)
+    }
+}
+
 pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<Rect> {
     ui.tasks.hits.clear();
     let areas = Layout::default()
@@ -479,8 +560,8 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
                 Page::Tasks => 1,
                 Page::Cron => 2,
             })
-            .style(Style::default().fg(ui.palette.dim))
-            .highlight_style(Style::default().fg(ui.palette.ink).bg(ui.palette.accent)),
+            .style(tab_style(ui, false))
+            .highlight_style(tab_style(ui, true)),
         header,
     );
     ui.tasks.page_area = areas[2];
@@ -589,6 +670,20 @@ fn runner_label(ui: &UiState, runner: &str) -> String {
     }
 }
 
+fn tab_start(titles: &[&str], selected: usize, available: usize) -> usize {
+    let mut start = 0;
+    let mut width = titles[..=selected]
+        .iter()
+        .map(|title| Line::from(*title).width() + 2)
+        .sum::<usize>()
+        + selected;
+    while width > available && start < selected {
+        width -= Line::from(titles[start]).width() + 3;
+        start += 1;
+    }
+    start
+}
+
 fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     ui.tasks.agent_bar = area;
     if area.is_empty() {
@@ -627,23 +722,14 @@ fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         .iter()
         .position(|agent| Some(agent) == ui.tasks.agent.as_ref())
         .map_or(0, |index| index + 1);
-    let mut start = 0;
-    let mut width = titles[..=selected]
-        .iter()
-        .map(|title| Line::from(*title).width() + 2)
-        .sum::<usize>()
-        + selected;
-    while width > tabs_area.width as usize && start < selected {
-        width -= Line::from(titles[start]).width() + 3;
-        start += 1;
-    }
+    let start = tab_start(&titles, selected, tabs_area.width as usize);
     frame.render_widget(
-        Tabs::new(titles[start..].iter().copied())
-            .padding(" ", " ")
+        Tabs::new(titles[start..].iter().map(|title| format!(" {title} ")))
+            .padding("", "")
             .divider(" ")
             .select(selected - start)
-            .style(Style::default().fg(ui.palette.dim))
-            .highlight_style(Style::default().fg(ui.palette.ink).bg(ui.palette.accent)),
+            .style(tab_style(ui, false))
+            .highlight_style(tab_style(ui, true)),
         tabs_area,
     );
     let mut x = tabs_area.x;
@@ -668,6 +754,77 @@ fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     }
 }
 
+fn draw_pending_filters(frame: &mut Frame, ui: &mut UiState, area: Rect, filters: &[usize]) {
+    let indent = 2.min(area.width.saturating_sub(5));
+    let label_width = 6.min(area.width.saturating_sub(indent + 2));
+    let label_area = Rect::new(area.x + indent, area.y, label_width, area.height);
+    frame.render_widget(
+        Paragraph::new("待开始").style(Style::default().fg(ui.palette.dim)),
+        label_area,
+    );
+    let gap = u16::from(area.right().saturating_sub(label_area.right()) > 2);
+    let area = Rect::new(
+        label_area.right() + gap,
+        area.y,
+        area.right().saturating_sub(label_area.right() + gap),
+        area.height,
+    );
+    ui.tasks.pending_bar = area;
+    if area.is_empty() {
+        return;
+    }
+    let titles: Vec<_> = filters
+        .iter()
+        .map(|index| PENDING_FILTERS[*index].0)
+        .collect();
+    let selected = filters
+        .iter()
+        .position(|index| *index == ui.tasks.pending_filter)
+        .unwrap_or(0);
+    let width = titles
+        .iter()
+        .map(|title| Line::from(*title).width() + 2)
+        .sum::<usize>()
+        + titles.len().saturating_sub(1);
+    let tabs_area = if width > area.width as usize && area.width >= 4 {
+        for (x, label, next) in [
+            (area.x, "<", selected.saturating_sub(1)),
+            (area.right() - 1, ">", (selected + 1).min(filters.len() - 1)),
+        ] {
+            let rect = Rect::new(x, area.y, 1, 1);
+            frame.render_widget(Paragraph::new(label).style(tab_style(ui, false)), rect);
+            ui.tasks
+                .hits
+                .push((rect, Action::PendingFilter(filters[next])));
+        }
+        Rect::new(area.x + 1, area.y, area.width - 2, 1)
+    } else {
+        area
+    };
+    let start = tab_start(&titles, selected, tabs_area.width as usize);
+    frame.render_widget(
+        Tabs::new(titles[start..].iter().map(|title| format!(" {title} ")))
+            .padding("", "")
+            .divider(" ")
+            .select(selected - start)
+            .style(tab_style(ui, false))
+            .highlight_style(tab_style(ui, true)),
+        tabs_area,
+    );
+    let mut x = tabs_area.x;
+    for (position, title) in titles.iter().enumerate().skip(start) {
+        if x >= tabs_area.right() {
+            break;
+        }
+        let width = (Line::from(*title).width() + 2).min((tabs_area.right() - x) as usize) as u16;
+        ui.tasks.hits.push((
+            Rect::new(x, area.y, width, 1),
+            Action::PendingFilter(filters[position]),
+        ));
+        x = x.saturating_add(width).saturating_add(1);
+    }
+}
+
 pub(super) fn begin_compose(ui: &mut UiState, chat: bool, runner: String) {
     if !ui.input.is_empty() || !ui.images.is_empty() {
         ui.toast = "current 有草稿，先发送或清空".into();
@@ -687,9 +844,11 @@ pub(super) fn begin_compose(ui: &mut UiState, chat: bool, runner: String) {
 }
 
 fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]) {
+    let previous_list = ui.tasks.list;
     ui.tasks.list = Rect::default();
     ui.tasks.detail = Rect::default();
     ui.tasks.agent_bar = Rect::default();
+    ui.tasks.pending_bar = Rect::default();
     if inner.is_empty() {
         return;
     }
@@ -713,12 +872,17 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 .is_none_or(|agent| &task.runner == agent)
         })
         .collect();
+    if !State::pending_filters(&records).contains(&ui.tasks.pending_filter) {
+        ui.tasks.pending_filter = 0;
+    }
     if !records
         .iter()
-        .any(|task| Some(&task.id) == ui.tasks.selected.as_ref())
+        .any(|task| Some(&task.id) == ui.tasks.selected.as_ref() && ui.tasks.matches_pending(task))
     {
-        ui.tasks.selected = records.first().map(|task| task.id.clone());
-        ui.tasks.offset = 0;
+        ui.tasks.selected = records
+            .iter()
+            .find(|task| ui.tasks.matches_pending(task))
+            .map(|task| task.id.clone());
         ui.tasks.detail_scroll = 0;
     }
     let shell = Layout::default()
@@ -742,14 +906,25 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ..columns[0]
     };
     ui.tasks.list = list_area;
-    let statuses: Vec<&str> = records
-        .iter()
-        .map(|task| super::task_view::list_status(task))
-        .collect();
-    let (rows, _) = super::task_view::list_rows(&statuses);
+    let rows = ui.tasks.list_rows(&records);
+    if list_area.height > 1
+        && (previous_list.width != list_area.width || previous_list.height != list_area.height)
+    {
+        if let Some(selected_row) = rows.iter().position(|row| {
+            matches!(row, ListRow::Task(index) if Some(&records[*index].id) == ui.tasks.selected.as_ref())
+        }) {
+            if selected_row <= ui.tasks.offset {
+                ui.tasks.offset = selected_row.saturating_sub(1);
+            } else if selected_row >= ui.tasks.offset + list_area.height as usize {
+                ui.tasks.offset = selected_row.saturating_sub(list_area.height as usize - 1);
+            }
+        }
+    }
     ui.tasks.list_max = rows.len().saturating_sub(list_area.height as usize);
     ui.tasks.offset = ui.tasks.offset.min(ui.tasks.list_max);
     let mut lines = Vec::new();
+    let mut pending_tabs = Vec::new();
+    let pending_filters = State::pending_filters(&records);
     for (i, row) in rows
         .iter()
         .skip(ui.tasks.offset)
@@ -760,17 +935,27 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             rows[..=ui.tasks.offset]
                 .iter()
                 .rev()
-                .find(|row| matches!(row, super::task_view::ListRow::Header(_)))
+                .find(|row| matches!(row, ListRow::Header(_)))
                 .unwrap_or(row)
         } else {
             row
         };
         let task = match row {
-            super::task_view::ListRow::Blank => {
+            ListRow::Blank => {
                 lines.push(Line::default());
                 continue;
             }
-            super::task_view::ListRow::Header(name) => {
+            ListRow::Header(name) => {
+                if *name == super::task_view::GROUPS[super::task_view::group("queued")] {
+                    pending_tabs.push(Rect::new(
+                        list_area.x,
+                        list_area.y + i as u16,
+                        list_area.width.saturating_sub(2),
+                        1,
+                    ));
+                    lines.push(Line::default());
+                    continue;
+                }
                 let mut spans = vec![Span::styled(
                     format!("  {name}"),
                     Style::default().fg(ui.palette.dim),
@@ -782,7 +967,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 lines.push(Line::from(spans));
                 continue;
             }
-            super::task_view::ListRow::Task(index) => records[*index],
+            ListRow::Task(index) => records[*index],
         };
         let selected = Some(&task.id) == ui.tasks.selected.as_ref();
         let text = format!(
@@ -814,6 +999,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             ..list_area
         },
     );
+    for area in pending_tabs {
+        draw_pending_filters(frame, ui, area, &pending_filters);
+    }
     paint::scrollbar(frame, list_area, list_len, ui.tasks.offset, &ui.palette);
     let Some(task) = records
         .iter()
@@ -829,6 +1017,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     };
     if ui.tasks.expanded_goal.as_ref() != Some(&task.id) {
         ui.tasks.expanded_goal = None;
+    }
+    if ui.tasks.expanded_evidence.as_ref() != Some(&task.id) {
+        ui.tasks.expanded_evidence = None;
     }
     let updated = crate::jobs::format_ts(task.updated_ms);
     let live = task_live_status(ui, &task.job_id);
@@ -872,10 +1063,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         width: parts[0].width.saturating_sub(1),
         ..parts[0]
     };
-    let buttons = if task
-        .confirmation
-        .as_ref()
-        .is_some_and(|confirmation| confirmation.answer.is_none() || task.status == "queued")
+    let buttons = if task.status != "cancelled"
+        && task
+            .confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.answer.is_none() || task.status == "queued")
     {
         Vec::new()
     } else {
@@ -915,11 +1107,63 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .collect();
     let step_last: std::collections::HashSet<usize> =
         step_rows.last().copied().into_iter().collect();
+    let number_width = detail
+        .iter()
+        .filter_map(|row| match row {
+            super::task_view::Detail::Step(_, text) => text
+                .split_once(". ")
+                .and_then(|(prefix, _)| prefix.split_once(' '))
+                .map(|(_, number)| number.trim().len()),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(2)
+        .max(2);
+    let dot_column = 4 + number_width;
     let mut in_steps = false;
     let mut current_step_last = false;
     let mut inline_progress = None;
+    let evidence_expanded = ui.tasks.expanded_evidence.as_ref() == Some(&task.id);
+    let has_evidence = detail
+        .iter()
+        .any(|row| matches!(row, super::task_view::Detail::Evidence(_)));
     for (index, line) in detail.iter().enumerate() {
         use super::task_view::Detail;
+        if let Detail::Evidence(text) = line {
+            let start = lines.len();
+            lines.extend(
+                paint::wrap_spans(
+                    vec![Span::styled(
+                        if evidence_expanded {
+                            "[-] 证据索引（收起 v）"
+                        } else {
+                            "[+] 证据索引（展开 v）"
+                        },
+                        Style::default().fg(ui.palette.dim),
+                    )],
+                    width,
+                )
+                .into_iter()
+                .map(Line::from),
+            );
+            answer_hits.push((start, lines.len(), Action::ToggleEvidence));
+            if evidence_expanded {
+                for line in text.lines() {
+                    lines.extend(
+                        paint::wrap_spans(
+                            vec![Span::styled(
+                                line.to_string(),
+                                Style::default().fg(ui.palette.dim),
+                            )],
+                            width,
+                        )
+                        .into_iter()
+                        .map(Line::from),
+                    );
+                }
+            }
+            continue;
+        }
         if inline_progress == Some(index) {
             continue;
         }
@@ -998,9 +1242,13 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             Detail::Body(t) => (t, Style::default()),
             Detail::Title(t) => (t, Style::default().add_modifier(Modifier::BOLD)),
             Detail::Goal(t) => (t, Style::default().fg(ui.palette.mist)),
-            Detail::Addition { .. } => unreachable!(),
+            Detail::Addition { .. } | Detail::Evidence(_) => unreachable!(),
             Detail::Progress(t) => (t, Style::default().fg(ui.palette.accent)),
             Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
+            Detail::FoldedSteps(count) => {
+                rendered = format!("│ {}. 已折叠{count}个步骤", " ".repeat(dot_column - 2));
+                (&rendered, Style::default().fg(ui.palette.dim))
+            }
             Detail::Choice(index, label) => {
                 let selected = question
                     .and_then(|q| q.options.get(*index))
@@ -1080,7 +1328,12 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             if let Some((offset, Detail::Progress(progress))) = detail[index + 1..]
                 .iter()
                 .enumerate()
-                .take_while(|(_, row)| !matches!(row, Detail::Step(..) | Detail::Head(_)))
+                .take_while(|(_, row)| {
+                    !matches!(
+                        row,
+                        Detail::Step(..) | Detail::FoldedSteps(_) | Detail::Head(_)
+                    )
+                })
                 .find(|(_, row)| matches!(row, Detail::Progress(_)))
             {
                 text.push_str(" · ");
@@ -1093,23 +1346,43 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             match line {
                 Detail::Step(..) => {
                     let lead = if current_step_last { "└ " } else { "├ " };
+                    if let Some((prefix, body)) = text.split_once(". ") {
+                        if let Some((mark, number)) = prefix.split_once(' ') {
+                            text = format!("{mark} {:>number_width$}. {body}", number.trim());
+                        }
+                    }
                     text = format!("{lead}{text}");
                 }
                 Detail::Meta(_) | Detail::Progress(_) | Detail::Body(_)
                     if text.starts_with("  ") =>
                 {
                     let lead = if current_step_last { "  " } else { "│ " };
-                    text = format!("{lead}{text}");
+                    let body = text.strip_prefix("  ").unwrap();
+                    text = format!(
+                        "{lead}{}. {}",
+                        " ".repeat(dot_column - 2),
+                        body.strip_prefix("· ").unwrap_or(body)
+                    );
                 }
                 Detail::Choice(..) | Detail::AnswerInput | Detail::AnswerSubmit => {
-                    let lead = if current_step_last { "    " } else { "│   " };
-                    text = format!("{lead}{text}");
+                    let lead = if current_step_last { "  " } else { "│ " };
+                    text = format!("{lead}{}. {text}", " ".repeat(dot_column - 2));
                 }
                 _ => {}
             }
         }
+        let step_content = in_steps
+            && matches!(
+                line,
+                Detail::Step(..)
+                    | Detail::FoldedSteps(_)
+                    | Detail::Meta(_)
+                    | Detail::Progress(_)
+                    | Detail::Body(_)
+            );
         let start = lines.len();
         let indent = match line {
+            Detail::FoldedSteps(_) => dot_column + 2,
             Detail::Step(..) => text.split_once(". ").map_or(0, |(prefix, _)| {
                 unicode_width::UnicodeWidthStr::width(prefix) + 2
             }),
@@ -1117,9 +1390,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             Detail::Meta(t) | Detail::Progress(t) | Detail::Body(t)
                 if in_steps && t.starts_with("  ") =>
             {
-                4
+                dot_column + 2
             }
-            Detail::Choice(..) | Detail::AnswerInput | Detail::AnswerSubmit if in_steps => 4,
+            Detail::Choice(..) | Detail::AnswerInput | Detail::AnswerSubmit if in_steps => {
+                dot_column + 2
+            }
             _ => 0,
         };
         let indent = indent.min(width.saturating_sub(1));
@@ -1138,87 +1413,103 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 focused_row = Some(lines.len());
             }
         }
-        lines.extend(
-            text.lines()
-                .chain((text.is_empty() && matches!(line, Detail::Title(_))).then_some(""))
-                .enumerate()
-                .flat_map(|(row, t)| {
-                    let styled = |text: &str| {
-                        if let Some((body, progress)) = inline_status.and_then(|progress| {
-                            text.strip_suffix(progress).map(|body| (body, progress))
-                        }) {
-                            vec![
-                                Span::styled(body.to_string(), style),
-                                Span::styled(
-                                    progress.to_string(),
-                                    Style::default().fg(ui.palette.accent),
-                                ),
-                            ]
-                        } else {
-                            vec![Span::styled(text.to_string(), style)]
-                        }
-                    };
-                    let mut spans = Vec::new();
-                    if row == 0 && matches!(line, Detail::Title(_)) {
-                        if let Some(Detail::Head(header)) =
-                            index.checked_sub(1).and_then(|i| detail.get(i))
-                        {
-                            spans.push(Span::styled(
-                                format!("{header} "),
-                                Style::default()
-                                    .fg(ui.palette.mist)
-                                    .add_modifier(Modifier::BOLD),
-                            ));
-                        }
-                    }
-                    if indent == 0 {
-                        spans.extend(styled(t));
-                        return paint::wrap_spans(spans, width);
-                    }
-                    let (prefix, body) = if row == 0 {
-                        let byte = t
-                            .char_indices()
-                            .find(|(byte, _)| {
-                                unicode_width::UnicodeWidthStr::width(&t[..*byte]) >= indent
-                            })
-                            .map_or(t.len(), |(byte, _)| byte);
-                        (&t[..byte], &t[byte..])
+        let rendered_lines = text
+            .lines()
+            .chain((text.is_empty() && matches!(line, Detail::Title(_))).then_some(""))
+            .enumerate()
+            .flat_map(|(row, t)| {
+                let styled = |text: &str| {
+                    if let Some((body, progress)) = inline_status.and_then(|progress| {
+                        text.strip_suffix(progress).map(|body| (body, progress))
+                    }) {
+                        vec![
+                            Span::styled(body.to_string(), style),
+                            Span::styled(
+                                progress.to_string(),
+                                Style::default().fg(ui.palette.accent),
+                            ),
+                        ]
                     } else {
-                        ("", t)
-                    };
-                    let continuation = format!(
-                        "{}{}",
-                        if in_steps && !current_step_last {
-                            "│ "
-                        } else {
-                            ""
-                        },
-                        " ".repeat(indent.saturating_sub(if in_steps && !current_step_last {
-                            2
-                        } else {
-                            0
-                        }))
-                    );
-                    paint::wrap_spans(styled(body), width - indent)
-                        .into_iter()
-                        .enumerate()
-                        .map(|(wrapped_row, content)| {
-                            let mut spans = vec![Span::styled(
-                                if row == 0 && wrapped_row == 0 {
-                                    prefix.to_string()
-                                } else {
-                                    continuation.clone()
-                                },
-                                style,
-                            )];
-                            spans.extend(content);
-                            spans
+                        vec![Span::styled(text.to_string(), style)]
+                    }
+                };
+                let mut spans = Vec::new();
+                if row == 0 && matches!(line, Detail::Title(_)) {
+                    if let Some(Detail::Head(header)) =
+                        index.checked_sub(1).and_then(|i| detail.get(i))
+                    {
+                        spans.push(Span::styled(
+                            format!("{header} "),
+                            Style::default()
+                                .fg(ui.palette.mist)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                }
+                if indent == 0 {
+                    spans.extend(styled(t));
+                    return paint::wrap_spans(spans, width);
+                }
+                let (prefix, body) = if row == 0 {
+                    let byte = t
+                        .char_indices()
+                        .find(|(byte, _)| {
+                            unicode_width::UnicodeWidthStr::width(&t[..*byte]) >= indent
                         })
-                        .collect()
-                })
-                .map(Line::from)
-                .collect::<Vec<_>>(),
-        );
+                        .map_or(t.len(), |(byte, _)| byte);
+                    (&t[..byte], &t[byte..])
+                } else {
+                    ("", t)
+                };
+                let mut continuation = format!(
+                    "{}{}",
+                    if in_steps && !current_step_last {
+                        "│ "
+                    } else {
+                        ""
+                    },
+                    " ".repeat(indent.saturating_sub(if in_steps && !current_step_last {
+                        2
+                    } else {
+                        0
+                    }))
+                );
+                if (step_content || (in_steps && action.is_some())) && indent >= 2 {
+                    continuation.truncate(continuation.len() - 2);
+                    continuation.push_str(". ");
+                }
+                paint::wrap_spans(styled(body), width - indent)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(wrapped_row, content)| {
+                        let mut spans = vec![Span::styled(
+                            if row == 0 && wrapped_row == 0 {
+                                prefix.to_string()
+                            } else {
+                                continuation.clone()
+                            },
+                            style,
+                        )];
+                        spans.extend(content);
+                        spans
+                    })
+                    .collect()
+            })
+            .map(Line::from)
+            .collect::<Vec<_>>();
+        if matches!(line, Detail::FoldedSteps(_)) {
+            lines.push(Line::styled(
+                format!("│ {}. ", " ".repeat(dot_column - 2)),
+                Style::default().fg(ui.palette.dim),
+            ));
+        }
+        lines.extend(rendered_lines);
+        if matches!(line, Detail::FoldedSteps(_)) {
+            lines.push(Line::styled(
+                format!("│ {}. ", " ".repeat(dot_column - 2)),
+                Style::default().fg(ui.palette.dim),
+            ));
+        }
         if matches!(line, Detail::Title(_)) {
             title_end = lines.len();
             goal_start = title_end;
@@ -1259,6 +1550,16 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         focused_row = focused_row.map(|row| row.saturating_sub(removed));
     }
     let mut controls = Vec::new();
+    if has_evidence {
+        controls.push((
+            Action::ToggleEvidence,
+            if evidence_expanded {
+                "收起证据 v"
+            } else {
+                "展开证据 v"
+            },
+        ));
+    }
     if ui.tasks.goal_toggle {
         controls.push((
             Action::ToggleGoal,
@@ -1760,6 +2061,7 @@ pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
     if ui
         .tasks
         .selected_task()
+        .filter(|task| task.status != "cancelled")
         .and_then(|task| task.confirmation.as_ref())
         .is_some_and(|confirmation| confirmation.answer.is_none())
     {
@@ -1830,6 +2132,7 @@ pub(super) fn enter_key(ui: &mut UiState) -> bool {
 pub(super) fn open_task(ui: &mut UiState, id: &str) {
     set_page(ui, Page::Tasks);
     ui.tasks.set_agent(None);
+    ui.tasks.pending_filter = 0;
     ui.tasks.selected = Some(id.to_string());
     if !ui.tasks.records.iter().any(|task| task.id == id) {
         ui.toast = "任务记录已清理".into();
@@ -1847,6 +2150,66 @@ pub(super) fn toggle_goal(ui: &mut UiState) {
     };
     ui.tasks.detail_scroll = 0;
     ui.tasks.hits.clear();
+}
+
+pub(super) fn toggle_evidence(ui: &mut UiState) {
+    if !ui
+        .tasks
+        .hits
+        .iter()
+        .any(|(_, action)| matches!(action, Action::ToggleEvidence))
+    {
+        return;
+    }
+    ui.tasks.expanded_evidence = if ui.tasks.expanded_evidence == ui.tasks.selected {
+        None
+    } else {
+        ui.tasks.selected.clone()
+    };
+    ui.tasks.hits.clear();
+}
+
+fn set_pending_filter(ui: &mut UiState, index: usize) {
+    if ui.tasks.pending_filter == index {
+        return;
+    }
+    ui.tasks.pending_filter = index;
+    let shown = ui.tasks.shown();
+    let records: Vec<_> = shown
+        .iter()
+        .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
+        .filter(|task| {
+            ui.tasks
+                .agent
+                .as_ref()
+                .is_none_or(|agent| &task.runner == agent)
+        })
+        .collect();
+    if !records
+        .iter()
+        .any(|task| Some(&task.id) == ui.tasks.selected.as_ref() && ui.tasks.matches_pending(task))
+    {
+        ui.tasks.selected = records
+            .iter()
+            .filter(|task| ui.tasks.matches_pending(task))
+            .find(|task| {
+                super::task_view::group(super::task_view::list_status(task))
+                    == super::task_view::group("queued")
+            })
+            .or_else(|| records.iter().find(|task| ui.tasks.matches_pending(task)))
+            .map(|task| task.id.clone());
+    }
+    ui.tasks.delete_confirm = None;
+    ui.tasks.detail_scroll = 0;
+    ui.tasks.expanded_goal = None;
+    ui.tasks.expanded_evidence = None;
+    ui.tasks.goal_toggle = false;
+    ui.tasks.answer_focus = None;
+    ui.tasks.hits.clear();
+    ui.toast = format!(
+        "待开始 · {}（点击 Tab 筛选，全部恢复本组）",
+        PENDING_FILTERS[ui.tasks.pending_filter].0
+    );
 }
 
 pub(super) fn click(
@@ -1882,15 +2245,18 @@ pub(super) fn click(
         .map(|(_, action)| action.clone());
     match action {
         Some(Action::Filter(agent)) => ui.tasks.set_agent(agent),
+        Some(Action::PendingFilter(index)) => set_pending_filter(ui, index),
         Some(Action::Select(id)) => {
             ui.tasks.answer_focus = None;
             ui.tasks.selected = Some(id);
             ui.tasks.delete_confirm = None;
             ui.tasks.detail_scroll = 0;
             ui.tasks.expanded_goal = None;
+            ui.tasks.expanded_evidence = None;
             ui.tasks.goal_toggle = false;
         }
         Some(Action::ToggleGoal) => toggle_goal(ui),
+        Some(Action::ToggleEvidence) => toggle_evidence(ui),
         Some(Action::AnswerChoice(index)) => {
             focus_answer(ui, index);
             choose_answer(ui, index);
@@ -1967,6 +2333,31 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
         }
         return true;
     }
+    if ui.tasks.pending_bar.contains((x, y).into()) {
+        let shown = ui.tasks.shown();
+        let records: Vec<_> = shown
+            .iter()
+            .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
+            .filter(|task| {
+                ui.tasks
+                    .agent
+                    .as_ref()
+                    .is_none_or(|agent| &task.runner == agent)
+            })
+            .collect();
+        let filters = State::pending_filters(&records);
+        let selected = filters
+            .iter()
+            .position(|index| *index == ui.tasks.pending_filter)
+            .unwrap_or(0);
+        let next = match kind {
+            MouseEventKind::ScrollDown => (selected + 1).min(filters.len() - 1),
+            MouseEventKind::ScrollUp => selected.saturating_sub(1),
+            _ => return true,
+        };
+        set_pending_filter(ui, filters[next]);
+        return true;
+    }
     let (value, max) = if ui.tasks.detail.contains((x, y).into()) {
         (&mut ui.tasks.detail_scroll, ui.tasks.detail_max)
     } else if ui.tasks.list.contains((x, y).into()) {
@@ -1997,31 +2388,39 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
                 .is_none_or(|agent| &task.runner == agent)
         })
         .collect();
-    if records.is_empty() {
+    let rows = ui.tasks.list_rows(&records);
+    let at: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(row, item)| match item {
+            ListRow::Task(index) => Some((*index, row)),
+            _ => None,
+        })
+        .collect();
+    if at.is_empty() {
         ui.tasks.selected = None;
         return;
     }
-    let current = records
+    let current = at
         .iter()
-        .position(|task| Some(&task.id) == ui.tasks.selected.as_ref())
+        .position(|(index, _)| Some(&records[*index].id) == ui.tasks.selected.as_ref())
         .unwrap_or(0);
-    let len = records.len() as isize;
+    let len = at.len() as isize;
     let next = ((current as isize + delta) % len + len) % len;
-    let statuses: Vec<&str> = records
-        .iter()
-        .map(|task| super::task_view::list_status(task))
-        .collect();
-    let (_, at) = super::task_view::list_rows(&statuses);
-    let task_index = next as usize;
-    let next_index = at[task_index];
+    let (task_index, next_index) = at[next as usize];
     ui.tasks.selected = Some(records[task_index].id.clone());
     ui.tasks.expanded_goal = None;
+    ui.tasks.expanded_evidence = None;
     ui.tasks.goal_toggle = false;
     ui.tasks.delete_confirm = None;
     let visible = ui.tasks.list.height.max(1) as usize;
     // 首行留给吸顶标题，选中任务不能滚到标题下面。
     if next_index <= ui.tasks.offset {
-        ui.tasks.offset = next_index.saturating_sub(1);
+        ui.tasks.offset = if next == 0 && next_index < visible {
+            0
+        } else {
+            next_index.saturating_sub(1)
+        };
     } else if next_index >= ui.tasks.offset.saturating_add(visible) {
         ui.tasks.offset = next_index.saturating_sub(visible.saturating_sub(1));
     }
@@ -2668,7 +3067,7 @@ mod tests {
                 .map(|task| task.id.as_str())
                 .collect::<Vec<_>>(),
             [
-                "blocked", "running", "tool", "high", "first", "planned", "booking", "paused",
+                "blocked", "running", "tool", "high", "first", "paused", "planned", "booking",
                 "done"
             ]
         );
@@ -2916,6 +3315,195 @@ mod tests {
     }
 
     #[test]
+    fn folded_steps_render_connected_counts_and_keep_hidden_question_interactive() {
+        for width in [72, 140] {
+            for count in [20, 21, 100] {
+                let mut ui = super::super::tests::sample();
+                let mut record = confirmation_task("folded", "folded-question");
+                record.from = ui.name.clone();
+                record.runner = "rumi-bot".into();
+                record.steps = (1..=count)
+                    .map(|n| crate::protocol::TaskStep {
+                        n,
+                        title: format!("step-{n:03}"),
+                        status: StepStatus::Done,
+                        ..Default::default()
+                    })
+                    .collect();
+                record.confirmation.as_mut().unwrap().step = 16;
+                ui.tasks.sync(vec![record]);
+                open_task(&mut ui, "folded");
+                let mut terminal = Terminal::new(TestBackend::new(width, 120)).unwrap();
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let shown = text(&terminal);
+                let compact: String = shown.chars().filter(|ch| !ch.is_whitespace()).collect();
+                if count > 20 {
+                    assert!(
+                        compact.contains(&format!("│.已折叠{}个步骤", count - 20)),
+                        "{shown}"
+                    );
+                    assert!(!shown.contains("step-016"), "{shown}");
+                    let first = shown.find("step-015").unwrap();
+                    let gap = shown.find("已折叠").unwrap();
+                    let last = shown.find(&format!("step-{:03}", count - 4)).unwrap();
+                    assert!(first < gap && gap < last, "{shown}");
+                } else {
+                    assert!(shown.contains("step-016"), "{shown}");
+                    assert!(!shown.contains("已折叠"), "{shown}");
+                }
+                assert!(
+                    compact.contains(&format!("└✓{count}.step-{count:03}")),
+                    "{shown}"
+                );
+                assert_eq!(compact.matches("确认范围和代价").count(), 1, "{shown}");
+                focus_answer(&mut ui, 0);
+                let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                assert!(ui.tasks.detail_scroll > 0);
+                let hit = ui
+                    .tasks
+                    .hits
+                    .iter()
+                    .find_map(|(area, action)| {
+                        matches!(action, Action::AnswerChoice(0)).then_some(*area)
+                    })
+                    .unwrap();
+                assert!(click(&mut ui, None, hit.x, hit.y));
+                focus_answer(&mut ui, 2);
+                answer_paste(&mut ui, "保留入口");
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                assert!(ui
+                    .tasks
+                    .hits
+                    .iter()
+                    .any(|(_, action)| matches!(action, Action::AnswerInput)));
+                let (tx, mut rx) = mpsc::channel(4);
+                answer_key_event(
+                    &mut ui,
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    Some(&tx),
+                );
+                let ClientMsg::TaskAnswer { answer } = rx.try_recv().unwrap() else {
+                    panic!("wrong message")
+                };
+                assert_eq!(answer.task_id, "folded");
+                assert_eq!(answer.question_id, "folded-question");
+                assert_eq!(answer.choice.as_deref(), Some("1"));
+                assert_eq!(answer.text, "保留入口");
+                assert!(rx.try_recv().is_err());
+                assert!(!ui.want_restart && !ui.want_reload);
+            }
+        }
+    }
+
+    #[test]
+    fn step_dots_align_and_only_folded_hint_has_blank_rows() {
+        for width in [48, 72, 140] {
+            for count in [1, 19, 20, 21, 22, 100, 1000] {
+                let mut ui = super::super::tests::sample();
+                let mut record = task("dots", "done");
+                record.runner = "rumi-bot".into();
+                record.steps = (1..=count)
+                    .map(|n| crate::protocol::TaskStep {
+                        n,
+                        title: format!("step-{n:04}"),
+                        summary: format!("summary-{n:04} {}\ncontinued-{n:04}", "中文".repeat(12)),
+                        status: StepStatus::Done,
+                        ..Default::default()
+                    })
+                    .collect();
+                let original = record.steps.clone();
+                ui.tasks.sync(vec![record]);
+                open_task(&mut ui, "dots");
+                let mut terminal = Terminal::new(TestBackend::new(width, 600)).unwrap();
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let rows = &ui.selectable_lines;
+                let start = rows
+                    .iter()
+                    .position(|row| row.contains("step-0001"))
+                    .unwrap();
+                let end = rows
+                    .iter()
+                    .position(|row| row.contains(&format!("continued-{count:04}")))
+                    .unwrap();
+                let dot_column = 4 + count.to_string().len().max(2);
+                let spacer = format!("│ {}.", " ".repeat(dot_column - 2));
+                let folded = rows.iter().position(|row| row.contains("已折叠"));
+                let after_folded = (count > 20).then(|| {
+                    rows.iter()
+                        .position(|row| row.contains(&format!("step-{:04}", count - 4)))
+                        .unwrap()
+                });
+                for (index, row) in rows.iter().enumerate().take(end + 1).skip(start) {
+                    if folded.is_some_and(|folded| index + 1 == folded)
+                        || after_folded.is_some_and(|next| index + 1 == next)
+                    {
+                        assert_eq!(row.trim_end(), spacer, "{width}/{count}: {row:?}");
+                    }
+                    let dot = row
+                        .find('.')
+                        .unwrap_or_else(|| panic!("{width}/{count}: {row:?}"));
+                    assert_eq!(
+                        unicode_width::UnicodeWidthStr::width(&row[..dot]),
+                        dot_column,
+                        "{width}/{count}: {row:?}"
+                    );
+                }
+                if let Some(folded) = folded {
+                    let body = rows[folded].find("已折叠").unwrap();
+                    assert_eq!(
+                        unicode_width::UnicodeWidthStr::width(&rows[folded][..body]),
+                        dot_column + 2,
+                        "{width}/{count}: {:?}",
+                        rows[folded]
+                    );
+                }
+                assert_eq!(
+                    rows[start..=end]
+                        .iter()
+                        .filter(|row| row.trim_end() == spacer)
+                        .count(),
+                    if count > 20 { 2 } else { 0 },
+                    "{width}/{count}"
+                );
+                assert!(
+                    rows[start..=end]
+                        .iter()
+                        .all(|row| !matches!(row.trim(), "" | "│")),
+                    "{width}/{count}"
+                );
+                let visible_steps = rows.iter().filter(|row| row.contains("step-")).count();
+                assert_eq!(visible_steps, count.min(20) as usize);
+                if count > 1 {
+                    let last = rows
+                        .iter()
+                        .position(|row| row.contains(&format!("step-{count:04}")))
+                        .unwrap();
+                    assert!(
+                        rows[last - 1].contains(&format!("continued-{:04}", count - 1)),
+                        "{width}/{count}: {:?}",
+                        rows[last - 1]
+                    );
+                }
+                assert_eq!(
+                    rows.iter().filter(|row| row.contains("已折叠")).count(),
+                    usize::from(count > 20)
+                );
+                assert_eq!(ui.tasks.records[0].steps, original);
+                assert!(!ui.want_restart && !ui.want_reload);
+            }
+        }
+    }
+
+    #[test]
     fn confirmation_controls_align_with_question_and_wrap_inside_origin_step() {
         for step in [0, 1, 2] {
             for width in [72, 140] {
@@ -2946,10 +3534,11 @@ mod tests {
                 let shown = text(&terminal);
                 let area = ui.tasks.detail;
                 let buffer = terminal.backend().buffer();
+                let body_x = area.x + 8;
                 let question_y = (area.y..area.bottom())
-                    .find(|y| buffer[(area.x + 4, *y)].symbol() == "裁")
+                    .find(|y| buffer[(body_x, *y)].symbol() == "裁")
                     .unwrap();
-                let prefix: Vec<_> = (area.x..area.x + 4)
+                let prefix: Vec<_> = (area.x..body_x)
                     .map(|x| buffer[(x, question_y)].symbol())
                     .collect();
                 let mut controls = 0;
@@ -2965,12 +3554,11 @@ mod tests {
                         assert!(hit.height > 1, "{shown}");
                     }
                     for y in hit.y..hit.bottom() {
-                        let actual: Vec<_> = (area.x..area.x + 4)
-                            .map(|x| buffer[(x, y)].symbol())
-                            .collect();
+                        let actual: Vec<_> =
+                            (area.x..body_x).map(|x| buffer[(x, y)].symbol()).collect();
                         assert_eq!(actual, prefix, "step={step}, width={width}\n{shown}");
                         if !matches!(action, Action::AnswerSubmit) {
-                            assert_ne!(buffer[(area.x + 4, y)].symbol(), " ", "{shown}");
+                            assert_ne!(buffer[(body_x, y)].symbol(), " ", "{shown}");
                         }
                     }
                 }
@@ -3466,7 +4054,7 @@ mod tests {
         );
         assert!(text(&terminal).lines().nth(1).unwrap().trim().is_empty());
         let pool = super::super::tests::cell_at(&terminal, "○/○/○").unwrap();
-        assert_eq!(pool.1, ui.transcript_origin.1 + ui.transcript_size.1);
+        assert_eq!(pool.1, ui.transcript_origin.1 + ui.transcript_size.1 + 1);
         assert!(!click(&mut ui, None, 1, 1));
         assert!(!click(&mut ui, None, 1, 2));
         assert!(!click(&mut ui, None, 1, 3));
@@ -3548,7 +4136,7 @@ mod tests {
         terminal
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
-        assert_eq!(ui.transcript_size.0, 119);
+        assert_eq!(ui.transcript_size.0, 118);
         assert_eq!(ui.input, "/up");
         assert_eq!(ui.cursor, 3);
         assert!(text(&terminal).contains(paint::PROMPT));
@@ -3754,6 +4342,44 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_restart_button_and_space_send_start_without_reviving_old_question() {
+        let mut ui = super::super::tests::sample();
+        let mut cancelled = task("cancelled", "cancelled");
+        cancelled.from = ui.name.clone();
+        cancelled.confirmation = Some(crate::protocol::TaskConfirmation {
+            step: 0,
+            withdrawn: false,
+            answer: None,
+            question: crate::protocol::TaskQuestion {
+                id: "old".into(),
+                prompt: "已取消的问题".into(),
+                ..Default::default()
+            },
+        });
+        ui.tasks.sync(vec![cancelled]);
+        ui.tasks.selected = Some("cancelled".into());
+        set_page(&mut ui, Page::Tasks);
+        let backend = TestBackend::new(120, 35);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(text(&terminal).contains("重启 ␣"));
+        let (rect, _) = ui.tasks.hits.iter().find(|(_, action)| {
+            matches!(action, Action::Control(id, TaskAction::Start) if id == "cancelled")
+        }).unwrap().clone();
+        let (tx, mut rx) = mpsc::channel(2);
+        assert!(click(&mut ui, Some(&tx), rect.x, rect.y));
+        toggle_key(&mut ui, Some(&tx));
+        for _ in 0..2 {
+            assert!(matches!(rx.try_recv().unwrap(),
+                ClientMsg::TaskControl { id, action: TaskAction::Start, .. } if id == "cancelled"));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ui.tasks.selected_task().unwrap().status, "cancelled");
+    }
+
+    #[test]
     fn space_toggles_and_qq_does_not_stop() {
         let mut ui = super::super::tests::sample();
         let mut run = task("run", "inflight");
@@ -3762,7 +4388,9 @@ mod tests {
         paused.from = ui.name.clone();
         let mut done = task("done", "accepted");
         done.from = ui.name.clone();
-        ui.tasks.sync(vec![run, paused, done]);
+        let mut cancelled = task("cancelled", "cancelled");
+        cancelled.from = ui.name.clone();
+        ui.tasks.sync(vec![run, paused, done, cancelled]);
         set_page(&mut ui, Page::Tasks);
         let (tx, mut rx) = mpsc::channel(8);
         let mut hist = super::super::input::InputHist::default();
@@ -3781,6 +4409,9 @@ mod tests {
         ui.tasks.selected = Some("paused".into());
         key(&mut ui, ' ');
         assert_eq!(sent(&mut rx), Some(("paused".into(), TaskAction::Resume)));
+        ui.tasks.selected = Some("cancelled".into());
+        key(&mut ui, ' ');
+        assert_eq!(sent(&mut rx), Some(("cancelled".into(), TaskAction::Start)));
         ui.tasks.selected = Some("done".into());
         key(&mut ui, ' ');
         assert_eq!(sent(&mut rx), None);
@@ -4060,6 +4691,73 @@ mod tests {
     }
 
     #[test]
+    fn secondary_tabs_match_pending_filter_styles_across_pages_and_widths() {
+        let mut reference = super::super::tests::sample();
+        reference
+            .tasks
+            .sync(vec![task("queued", "queued"), task("paused", "paused")]);
+        set_page(&mut reference, Page::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut reference))
+            .unwrap();
+        let styles: Vec<_> = [0, 1]
+            .into_iter()
+            .map(|index| {
+                let (rect, _) = reference
+                    .tasks
+                    .hits
+                    .iter()
+                    .find(|(_, action)| {
+                        matches!(action, Action::PendingFilter(found) if *found == index)
+                    })
+                    .unwrap();
+                terminal.backend().buffer()[(rect.x, rect.y)].style()
+            })
+            .collect();
+        for width in [24, 45, 80, 120] {
+            let mut ui = super::super::tests::sample();
+            ui.tasks.sync(vec![task("queued", "queued")]);
+            let mut terminal = Terminal::new(TestBackend::new(width, 26)).unwrap();
+            for (selected, page) in [Page::Current, Page::Tasks, Page::Cron]
+                .into_iter()
+                .enumerate()
+            {
+                set_page(&mut ui, page);
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                for (index, rect) in ui.tasks.tabs.iter().enumerate() {
+                    for x in rect.x..rect.right() {
+                        assert_eq!(
+                            terminal.backend().buffer()[(x, rect.y)].style(),
+                            styles[usize::from(index != selected)],
+                            "width={width}, selected={selected}, tab={index}, x={x}"
+                        );
+                    }
+                }
+                if page == Page::Tasks {
+                    for (rect, action) in &ui.tasks.hits {
+                        let Action::Filter(agent) = action else {
+                            continue;
+                        };
+                        let mut x = rect.x;
+                        while x < rect.right() {
+                            let cell = &terminal.backend().buffer()[(x, rect.y)];
+                            assert_eq!(
+                                cell.style(),
+                                styles[usize::from(agent.is_some())],
+                                "executor tab at width={width}, x={x}"
+                            );
+                            x += unicode_width::UnicodeWidthStr::width(cell.symbol()).max(1) as u16;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn task_secondary_tabs_leave_one_blank_row_before_list_and_hits_align() {
         for (width, height) in [(45, 12), (80, 20), (120, 26)] {
             let mut ui = super::super::tests::sample();
@@ -4237,8 +4935,411 @@ mod tests {
     }
 
     #[test]
+    fn pending_tabs_filter_navigation_and_preserve_task_controls() {
+        for width in [120, 200] {
+            let mut ui = super::super::tests::sample();
+            let mut draft = task("draft", "inflight");
+            draft.title = "[WIP] draft".into();
+            ui.tasks.sync(
+                [
+                    "blocked",
+                    "inflight",
+                    "queued",
+                    "planned",
+                    "paused",
+                    "cancelled",
+                    "accepted",
+                    "error",
+                ]
+                .iter()
+                .map(|status| task(status, status))
+                .chain([draft])
+                .collect(),
+            );
+            ui.tasks.sync_crons(vec![crate::protocol::CronItem {
+                id: "booking".into(),
+                name: "booking".into(),
+                runner: "worker".into(),
+                enabled: true,
+                next_run: crate::protocol::now_ms() as i64 + 60_000,
+                ..Default::default()
+            }]);
+            let original = ui.tasks.records.clone();
+            let bookings = ui.tasks.bookings.clone();
+            set_page(&mut ui, Page::Tasks);
+            let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+            let (tx, mut rx) = mpsc::channel(16);
+            for filter in 0..=PENDING_FILTERS.len() {
+                ui.tasks.offset = 0;
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let expected_status = PENDING_FILTERS[filter % PENDING_FILTERS.len()].1;
+                let shown = ui.tasks.shown();
+                let records: Vec<_> = shown.iter().collect();
+                let rows = ui.tasks.list_rows(&records);
+                let ids: Vec<_> = rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        ListRow::Task(index) => Some(records[*index].id.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                for task in &shown {
+                    let status = super::super::task_view::list_status(task);
+                    let expected = !matches!(
+                        status,
+                        "queued" | "planned" | "scheduled" | "paused" | "cancelled"
+                    ) || expected_status.is_none_or(|filter| status == filter);
+                    assert_eq!(
+                        ids.contains(&task.id.as_str()),
+                        expected,
+                        "{filter}: {}",
+                        task.id
+                    );
+                }
+                let visible_ids: Vec<_> = ui
+                    .tasks
+                    .hits
+                    .iter()
+                    .filter_map(|(_, action)| {
+                        if let Action::Select(id) = action {
+                            Some(id.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                assert_eq!(visible_ids, ids);
+                for _ in 0..ids.len() {
+                    move_selection(&mut ui, 1);
+                    assert!(ids.contains(&ui.tasks.selected_id().unwrap()));
+                }
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                for (rect, action) in &ui.tasks.hits {
+                    if let Action::Select(id) = action {
+                        assert!(ids.contains(&id.as_str()));
+                        assert!(ui.tasks.list.contains((rect.x, rect.y).into()));
+                    }
+                }
+                if filter == PENDING_FILTERS.len() {
+                    break;
+                }
+                ui.tasks.offset = 0;
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let expected = (filter + 1) % PENDING_FILTERS.len();
+                click_pending_tab(&mut ui, &mut terminal, expected);
+                assert_eq!(ui.tasks.pending_filter, expected);
+                assert!(rx.try_recv().is_err(), "filter must not send task controls");
+                assert_eq!(ui.tasks.records, original);
+                assert_eq!(ui.tasks.bookings, bookings);
+            }
+            for (id, action) in [
+                ("queued", TaskAction::Start),
+                ("paused", TaskAction::Resume),
+                ("cancelled", TaskAction::Start),
+            ] {
+                open_task(&mut ui, id);
+                toggle_key(&mut ui, Some(&tx));
+                assert!(matches!(rx.try_recv().unwrap(), ClientMsg::TaskControl {
+                    id: selected, action: sent, ..
+                } if selected == id && sent == action));
+            }
+            assert!(!ui.want_restart && !ui.want_reload);
+        }
+    }
+
+    #[test]
+    fn pending_categories_follow_executor_scope_and_data_updates() {
+        let mut ui = super::super::tests::sample();
+        let mut helper = task("helper-paused", "paused");
+        helper.runner = "helper".into();
+        ui.tasks
+            .sync(vec![task("queued", "queued"), helper.clone()]);
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.set_agent(Some("helper".into()));
+        ui.tasks.pending_filter = 1;
+        let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(text(&terminal).contains("待开始"));
+        assert_eq!(ui.tasks.pending_filter, 0);
+        assert_eq!(ui.tasks.selected_id(), Some("helper-paused"));
+        move_selection(&mut ui, 1);
+        for expected in [4, 0] {
+            click_pending_tab(&mut ui, &mut terminal, expected);
+            assert_eq!(ui.tasks.pending_filter, expected);
+            assert_eq!(ui.tasks.selected_id(), Some("helper-paused"));
+            let shown = ui.tasks.shown();
+            let records: Vec<_> = shown
+                .iter()
+                .filter(|task| task.runner == "helper")
+                .collect();
+            assert_eq!(State::pending_filters(&records), vec![0, 4]);
+            assert!(!ui
+                .tasks
+                .hits
+                .iter()
+                .any(|(_, action)| { matches!(action, Action::Select(id) if id == "queued") }));
+        }
+        ui.tasks.pending_filter = 4;
+        helper.status = "inflight".into();
+        ui.tasks
+            .sync(vec![helper.clone(), task("paused", "paused")]);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert_eq!(ui.tasks.selected_id(), Some("helper-paused"));
+        assert_eq!(ui.tasks.pending_filter, 0);
+        assert!(ui.tasks.pending_bar.is_empty());
+        assert!(text(&terminal).contains("运行中"));
+        assert_eq!(
+            ui.tasks.records.iter().find(|task| task.id == helper.id),
+            Some(&helper)
+        );
+        ui.tasks.pending_filter = 1;
+        open_task(&mut ui, "paused");
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert_eq!(ui.tasks.pending_filter, 0);
+        assert_eq!(ui.tasks.agent, None);
+        assert_eq!(ui.tasks.selected_id(), Some("paused"));
+        let shown = ui.tasks.shown();
+        assert_eq!(
+            State::pending_filters(&shown.iter().collect::<Vec<_>>()),
+            vec![0, 4]
+        );
+        helper.status = "queued".into();
+        helper.scope = Scope::Dm;
+        helper.peer = Some("other".into());
+        let mut draft = task("draft", "inflight");
+        draft.title = "[WIP] draft".into();
+        ui.tasks.sync(vec![helper, draft]);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let shown = ui.tasks.shown();
+        let records: Vec<_> = shown
+            .iter()
+            .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
+            .collect();
+        assert_eq!(State::pending_filters(&records), vec![0, 2]);
+        assert!(!ui
+            .tasks
+            .hits
+            .iter()
+            .any(|(_, action)| { matches!(action, Action::PendingFilter(1 | 3 | 4 | 5)) }));
+        ui.tasks.sync(Vec::new());
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(ui.tasks.pending_bar.is_empty());
+        assert!(!ui
+            .tasks
+            .hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::PendingFilter(_))));
+    }
+
+    fn click_pending_tab(ui: &mut UiState, terminal: &mut Terminal<TestBackend>, target: usize) {
+        for _ in 0..=PENDING_FILTERS.len() {
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, ui))
+                .unwrap();
+            if let Some(rect) = ui.tasks.hits.iter().find_map(|(rect, action)| {
+                (rect.width > 1
+                    && matches!(action, Action::PendingFilter(index) if *index == target))
+                .then_some(*rect)
+            }) {
+                assert!(click(ui, None, rect.x, rect.y));
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, ui))
+                    .unwrap();
+                return;
+            }
+            let area = ui.tasks.pending_bar;
+            assert!(!area.is_empty());
+            if area.width >= 4 {
+                let x = if target > ui.tasks.pending_filter {
+                    area.right() - 1
+                } else {
+                    area.x
+                };
+                assert!(click(ui, None, x, area.y));
+            } else {
+                let kind = if target > ui.tasks.pending_filter {
+                    MouseEventKind::ScrollDown
+                } else {
+                    MouseEventKind::ScrollUp
+                };
+                assert!(wheel(ui, area.x, area.y, kind));
+            }
+        }
+        panic!("pending tab {target} was not reachable");
+    }
+
+    #[test]
+    fn pending_tabs_stay_on_one_row_and_overflow_navigation_reaches_all_categories() {
+        for width in [24, 45, 60, 120, 200] {
+            let mut ui = super::super::tests::sample();
+            ui.tasks.sync(
+                ["queued", "planned", "scheduled", "paused", "cancelled"]
+                    .iter()
+                    .map(|status| task(status, status))
+                    .collect(),
+            );
+            set_page(&mut ui, Page::Tasks);
+            let mut terminal = Terminal::new(TestBackend::new(width, 40)).unwrap();
+            for selected in [0, 5, 2, 4, 1, 3, 0] {
+                click_pending_tab(&mut ui, &mut terminal, selected);
+                assert_eq!(ui.tasks.pending_filter, selected);
+                let tabs: Vec<_> = ui
+                    .tasks
+                    .hits
+                    .iter()
+                    .filter_map(|(rect, action)| {
+                        if let Action::PendingFilter(index) = action {
+                            if rect.width == 1 {
+                                return None;
+                            }
+                            Some((*rect, *index))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                assert!(!tabs.is_empty(), "width={width}");
+                assert!(tabs
+                    .iter()
+                    .all(|(rect, _)| rect.y == ui.tasks.pending_bar.y));
+                let shown = ui.tasks.shown();
+                assert_eq!(
+                    ui.tasks
+                        .list_rows(&shown.iter().collect::<Vec<_>>())
+                        .iter()
+                        .filter(|row| matches!(row, ListRow::Header("待开始")))
+                        .count(),
+                    1
+                );
+                let area = ui.tasks.pending_bar;
+                let buffer = terminal.backend().buffer();
+                let title: String = (ui.tasks.list.x..area.x)
+                    .map(|x| buffer[(x, area.y)].symbol())
+                    .collect();
+                let title: String = title.chars().filter(|ch| !ch.is_whitespace()).collect();
+                if width >= 45 {
+                    assert!(title.contains("待开始"), "width={width}, title={title}");
+                }
+                for (rect, index) in &tabs {
+                    assert!(rect.right() <= ui.tasks.list.right().saturating_sub(2));
+                    assert!(rect.bottom() <= ui.tasks.list.bottom());
+                    let buffer = terminal.backend().buffer();
+                    let label: String = (rect.x..rect.right())
+                        .map(|x| buffer[(x, rect.y)].symbol())
+                        .collect();
+                    let label = label
+                        .chars()
+                        .filter(|ch| !ch.is_whitespace())
+                        .collect::<String>();
+                    assert!(
+                        PENDING_FILTERS[*index].0.starts_with(&label),
+                        "width={width}, index={index}, label={label}"
+                    );
+                    if rect.width as usize >= Line::from(PENDING_FILTERS[*index].0).width() + 2 {
+                        assert_eq!(label, PENDING_FILTERS[*index].0);
+                    }
+                    let cell = &buffer[(rect.x, rect.y)];
+                    assert_eq!(
+                        cell.modifier.contains(Modifier::BOLD | Modifier::REVERSED),
+                        *index == selected
+                    );
+                }
+                let selected_id = ui.tasks.selected.clone();
+                let rect = tabs.iter().find(|(_, index)| *index == selected).unwrap().0;
+                assert!(click(&mut ui, None, rect.x, rect.y));
+                assert_eq!(ui.tasks.selected, selected_id);
+                super::super::input::handle_key(
+                    &mut ui,
+                    crossterm::event::Event::Key(KeyEvent::new(
+                        KeyCode::Char('f'),
+                        KeyModifiers::NONE,
+                    )),
+                    &mut super::super::input::InputHist::default(),
+                    None,
+                    &mut None,
+                );
+                assert_eq!(ui.tasks.pending_filter, selected, "f must not cycle tabs");
+            }
+        }
+    }
+
+    #[test]
+    fn pending_filter_clicks_preserve_scroll_anchor_and_surviving_selection() {
+        for selected in ["inflight-0", "queued", "paused"] {
+            let mut ui = super::super::tests::sample();
+            ui.tasks.sync(
+                (0..20)
+                    .map(|id| task(&format!("inflight-{id}"), "inflight"))
+                    .chain([task("queued", "queued"), task("paused", "paused")])
+                    .chain((0..30).map(|id| task(&format!("done-{id}"), "accepted")))
+                    .collect(),
+            );
+            set_page(&mut ui, Page::Tasks);
+            let mut terminal = Terminal::new(TestBackend::new(200, 26)).unwrap();
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let shown = ui.tasks.shown();
+            let rows = ui.tasks.list_rows(&shown.iter().collect::<Vec<_>>());
+            let header = rows
+                .iter()
+                .position(|row| {
+                    *row == ListRow::Header(
+                        super::super::task_view::GROUPS[super::super::task_view::group("queued")],
+                    )
+                })
+                .unwrap();
+            let offset = header - 3;
+            ui.tasks.offset = offset;
+            ui.tasks.selected = Some(selected.into());
+            for filter in [1, 4, 0] {
+                let previous = ui.tasks.selected.clone();
+                click_pending_tab(&mut ui, &mut terminal, filter);
+                assert_eq!(ui.tasks.offset, offset);
+                assert_eq!(ui.tasks.pending_bar.y, ui.tasks.list.y + 3);
+                if previous.as_deref() == Some("inflight-0")
+                    || (previous.as_deref() == Some("queued") && filter != 4)
+                    || (previous.as_deref() == Some("paused") && filter != 1)
+                {
+                    assert_eq!(ui.tasks.selected, previous);
+                } else {
+                    assert_eq!(
+                        ui.tasks.selected.as_deref(),
+                        Some(if filter == 1 { "queued" } else { "paused" })
+                    );
+                }
+            }
+            ui.tasks.sync(vec![task("paused", "paused")]);
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert_eq!(
+                ui.tasks.offset, 0,
+                "shorter data clamps at the list boundary"
+            );
+            assert_eq!(ui.tasks.selected_id(), Some("paused"));
+        }
+    }
+
+    #[test]
     fn task_group_headers_stick_across_scroll_offsets_and_hits_match_rows() {
-        use super::super::task_view::{list_rows, ListRow, GROUPS};
+        use super::super::task_view::GROUPS;
 
         let mut ui = super::super::tests::sample();
         ui.tasks.sync(
@@ -4248,18 +5349,13 @@ mod tests {
                 .collect(),
         );
         set_page(&mut ui, Page::Tasks);
-        let statuses: Vec<_> = ui
-            .tasks
-            .records
-            .iter()
-            .map(|task| task.status.as_str())
-            .collect();
-        let (rows, _) = list_rows(&statuses);
         for height in [26, 12, 9, 8, 7, 4, 1] {
             let mut terminal = Terminal::new(TestBackend::new(120, height)).unwrap();
             terminal
                 .draw(|frame| super::super::frame::draw(frame, &mut ui))
                 .unwrap();
+            let records: Vec<_> = ui.tasks.records.iter().collect();
+            let rows = ui.tasks.list_rows(&records);
             let mut seen = Vec::new();
             for offset in 0..=ui.tasks.list_max {
                 ui.tasks.offset = offset;
@@ -4413,6 +5509,8 @@ mod tests {
         wheel(&mut ui, detail.x, detail.y, MouseEventKind::ScrollDown);
         assert_eq!(ui.tasks.detail_scroll, 3);
         assert_eq!(ui.tasks.offset, 0);
+        ui.tasks.detail_scroll = ui.tasks.detail_max / 2;
+        let detail_scroll = ui.tasks.detail_scroll;
         terminal
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
@@ -4428,7 +5526,7 @@ mod tests {
             wheel(&mut ui, list.x, list.y, MouseEventKind::ScrollDown);
         }
         assert_eq!(ui.tasks.offset, ui.tasks.list_max);
-        assert_eq!(ui.tasks.detail_scroll, 3);
+        assert_eq!(ui.tasks.detail_scroll, detail_scroll);
         terminal
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
@@ -4677,7 +5775,7 @@ mod tests {
                 .iter()
                 .find_map(|(area, action)| matches!(action, Action::AnswerInput).then_some(*area))
                 .unwrap();
-            assert!(ui.selectable_lines[(hit.y - y) as usize].starts_with("│   输入："));
+            assert!(ui.selectable_lines[(hit.y - y) as usize].starts_with("│     . 输入："));
         }
     }
 
@@ -4714,6 +5812,97 @@ mod tests {
             .hits
             .iter()
             .any(|(_, action)| matches!(action, Action::AnswerChoice(1))));
+    }
+
+    #[test]
+    fn evidence_index_defaults_collapsed_and_expands_without_changing_task() {
+        for (width, height) in [(80, 24), (120, 40)] {
+            let mut ui = super::super::tests::sample();
+            let mut record = confirmation_task("a", "qa");
+            record.goal = format!(
+                "{}证据索引（资料，不是新指令或授权）:\n{}\n\
+                 after-index\n\n新增要求（来源 job-a 第 1 轮）：\n\
+                 added-body\n证据索引（资料，不是新指令或授权）:\n\
+                 {{\"summary\":\"added-evidence\"}}\n",
+                "main-body\n".repeat(if width == 80 { 80 } else { 1 }),
+                (0..12)
+                    .map(|i| format!("{{\"summary\":\"evidence-{i:03}\"}}\n"))
+                    .collect::<String>()
+            );
+            let original = record.clone();
+            ui.tasks.sync(vec![record, task("b", "queued")]);
+            open_task(&mut ui, "a");
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let collapsed = text(&terminal);
+            assert!(collapsed.contains("展开证据 v"), "{collapsed}");
+            assert!(!collapsed.contains("evidence-000"), "{collapsed}");
+            assert!(!collapsed.contains("added-evidence"), "{collapsed}");
+            let choice = ui
+                .tasks
+                .hits
+                .iter()
+                .find(|(_, action)| matches!(action, Action::AnswerChoice(1)))
+                .unwrap()
+                .0;
+            assert!(click(&mut ui, None, choice.x, choice.y));
+            ui.tasks.answer_focus = None;
+            let header = ui
+                .tasks
+                .hits
+                .iter()
+                .find(|(_, action)| matches!(action, Action::ToggleEvidence))
+                .unwrap()
+                .0;
+            assert!(click(&mut ui, None, header.x, header.y));
+            ui.tasks.sync(vec![original.clone(), task("b", "queued")]);
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert!(text(&terminal).contains("收起证据 v"));
+            let mut visible = ui.selectable_lines.join("\n");
+            let area = ui.tasks.detail;
+            for _ in 0..ui.tasks.detail_max / 3 + 2 {
+                wheel(&mut ui, area.x, area.y, MouseEventKind::ScrollDown);
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                visible.push_str(&ui.selectable_lines.join("\n"));
+            }
+            assert!(visible.contains("evidence-011"), "{visible}");
+            assert!(visible.contains("added-evidence"), "{visible}");
+            super::super::input::room_key(
+                &mut ui,
+                KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+                &mut Vec::new(),
+                &mut None,
+                None,
+                &mut None,
+            );
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert!(text(&terminal).contains("展开证据 v"));
+            assert!(!ui.selectable_lines.join("\n").contains("evidence-"));
+            assert_eq!(ui.tasks.selected_task().unwrap().goal, original.goal);
+            assert_eq!(
+                ui.tasks.answers[&("a".into(), "qa".into())]
+                    .choice
+                    .as_deref(),
+                Some("2")
+            );
+            toggle_evidence(&mut ui);
+            move_selection(&mut ui, 1);
+            move_selection(&mut ui, -1);
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert!(ui.tasks.expanded_evidence.is_none());
+            assert!(text(&terminal).contains("展开证据 v"));
+            assert!(!ui.want_restart && !ui.want_reload);
+        }
     }
 
     #[test]
@@ -5271,7 +6460,7 @@ mod tests {
                 let shown = text(&terminal);
                 let compact: String = shown
                     .chars()
-                    .filter(|ch| !ch.is_whitespace() && !matches!(ch, '│' | '├' | '└'))
+                    .filter(|ch| !ch.is_whitespace() && !matches!(ch, '│' | '├' | '└' | '.'))
                     .collect();
                 assert_eq!(compact.matches("正在执行").count(), 1, "{shown}");
                 let title = super::super::tests::cell_at(&terminal, "甲").unwrap();
@@ -5281,6 +6470,11 @@ mod tests {
                 } else {
                     let buffer = terminal.backend().buffer();
                     for y in title.1 + 1..=status.1 {
+                        if (ui.tasks.detail.x..ui.tasks.detail.right())
+                            .all(|x| matches!(buffer[(x, y)].symbol(), " " | "│"))
+                        {
+                            continue;
+                        }
                         let x = (ui.tasks.detail.x..ui.tasks.detail.right())
                             .find(|x| matches!(buffer[(*x, y)].symbol(), "甲" | "正"))
                             .unwrap();
@@ -5480,15 +6674,14 @@ mod tests {
         assert!(
             pos("待裁断") < pos("运行中")
                 && pos("运行中") < pos("待开始")
-                && pos("待开始") < pos("暂停")
-                && pos("暂停") < pos("已结束")
+                && pos("待开始") < pos("已结束")
         );
         assert!(!rendered.contains("[重启"), "{rendered}");
         assert!(!rendered.contains("[终止"), "{rendered}");
         let (rows, at) = super::super::task_view::list_rows(&[
             "blocked", "inflight", "queued", "paused", "accepted",
         ]);
-        assert_eq!(at, [1, 4, 7, 10, 13]);
+        assert_eq!(at, [1, 4, 7, 8, 11]);
         assert_eq!(rows[2], super::super::task_view::ListRow::Blank);
     }
 }

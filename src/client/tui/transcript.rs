@@ -10,7 +10,7 @@ use crate::protocol::{hhmm, valid_name, Phase, RUMI, STOPPED};
 use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, PROMPT};
 use super::{lead_boundary, token_start, trail_boundary, visible, Bubble, Kind, UiState, View};
 
-pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+pub(super) const SPIN: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
 /// 别人的气泡右缘停在屏宽的 8/10，右边留 2/10。
 /// 普通连发在五分钟内算一段；rumi 按任务归属连接，不限轮次和时间。
@@ -20,9 +20,10 @@ pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "
 /// 当前动作和转圈只在底部任务池指示展示，不进入会话记录。
 /// 半截和中途替换都会被终稿盖掉，先露再盖就是闪。
 /// 带时间的新段前面空一行。
-/// 系统行为单行、灰字：进入、离开、改名、挂上卸下、授权、断线、收到消息。
+/// 系统行为单行、灰字：进入、离开、改名、挂上卸下、授权、断线、收到消息；完成通知前置绿色 ✓。
+/// 待确认记录首行用黄色 ? 标记，续行保持原缩进。
 /// 对话里的话不灰。跟 rumi 说的、rumi 说的，都是正常正文。
-/// 名字可点。点了往输入框补 @名字，光标留在后面。
+/// 名字（含 rumi-bot）可点。点了往输入框补 @名字，光标留在后面。
 /// 一段定稿的尾巴有 ↩。点了把这段引用进输入框，不发送。
 /// 报错还有 ⚠，点了丢给 rumi。三点菜单要点两次，这里不放。
 const CLUSTER: u64 = 5 * 60 * 1000;
@@ -212,9 +213,14 @@ fn system_action(text: &str) -> bool {
         || t.starts_with("连接断了")
         || t.starts_with("断线任务")
         || t.starts_with("已重连")
-        || t.strip_suffix(" 待确认")
-            .is_some_and(|title| !title.trim().is_empty())
+        || confirmation_notice(t)
         || t.contains("两段都在跑，这句先排队")
+}
+
+fn confirmation_notice(text: &str) -> bool {
+    text.trim()
+        .strip_suffix(" 待确认")
+        .is_some_and(|title| !title.trim().is_empty())
 }
 
 fn presence_tail(text: &str) -> bool {
@@ -233,9 +239,16 @@ fn push_record(lines: &mut Vec<Line<'static>>, ui: &UiState, b: &Bubble, cols: u
     let indent = UnicodeWidthStr::width(PROMPT);
     let wrap_w = cols.saturating_sub(indent).max(1);
     let text = format!("{}  {}", b.text.trim(), hhmm(b.ts));
-    for row in wrap_spans(vec![Span::styled(text, style)], wrap_w) {
+    for (index, row) in wrap_spans(vec![Span::styled(text, style)], wrap_w)
+        .into_iter()
+        .enumerate()
+    {
         let mut spans = Vec::new();
-        if indent > 0 {
+        if index == 0 && b.phase == Phase::Accepted {
+            spans.push(Span::styled("✓ ", Style::default().fg(ui.palette.online)));
+        } else if index == 0 && confirmation_notice(&b.text) {
+            spans.push(Span::styled("? ", Style::default().fg(ui.palette.gold)));
+        } else if indent > 0 {
             spans.push(Span::raw(" ".repeat(indent)));
         }
         spans.extend(row);
@@ -285,7 +298,7 @@ fn push_bubble(
     let color = speaker_color(&ui.palette);
     let own = head.from == ui.name;
     let name = if crate::protocol::is_rumi(&head.from) {
-        String::new()
+        RUMI.to_string()
     } else if head.kind == Kind::Copilot && own {
         "copilot".into()
     } else if head.kind == Kind::Copilot {
@@ -421,8 +434,7 @@ fn push_bubble(
             let mut rows = rows;
             let last_row = rows.pop();
             for (r, row) in rows.into_iter().enumerate() {
-                let mut spans =
-                    peer_lead(indent, link_glyph(merged, end && !linked.1, r), color);
+                let mut spans = peer_lead(indent, link_glyph(merged, end && !linked.1, r), color);
                 spans.extend(row);
                 push_side(lines, spans, cols, false);
             }
@@ -444,8 +456,7 @@ fn push_bubble(
                     continue;
                 }
                 let at = indent + width + 1;
-                let mut tail =
-                    peer_lead(indent, linked.1.then_some("│"), color);
+                let mut tail = peer_lead(indent, linked.1.then_some("│"), color);
                 pad_spans(&mut tail, at);
                 tail.push(Span::styled("╯", Style::default().fg(color)));
                 let icons = tail_icons(ui, quote.clone(), ask);
@@ -1243,7 +1254,7 @@ mod tests {
             .unwrap() as u16;
         assert!(text_y > name_y, "{text}");
         assert!(spin_y > text_y, "{text}");
-        assert_eq!(spin_y, ui.transcript_origin.1 + ui.transcript_size.1);
+        assert_eq!(spin_y, ui.transcript_origin.1 + ui.transcript_size.1 + 1);
         assert!(!text.contains("分钟"), "{text}");
         assert!(!text.contains('╯'), "{text}");
         assert_static_transcript(&ui);
@@ -1287,11 +1298,11 @@ mod tests {
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let col = UnicodeWidthStr::width(PROMPT) as u16;
         let x = cell_x(&term, "SYSMSG").unwrap();
-        assert!(cell_x(&term, "rumi").is_none());
+        assert!(cell_x(&term, RUMI).is_some());
         assert!(ui
             .name_marks
             .iter()
-            .all(|mark| mark.name != RUMI && mark.name != "rumi"));
+            .any(|mark| mark.name == RUMI));
         assert_eq!(x, col, "body {x}");
         let body = cell_at(&term, "SYSMSG").unwrap();
         assert_eq!(fg_at(&term, body.0, body.1), Some(ui.palette.self_corner));
@@ -1445,38 +1456,113 @@ mod tests {
 
     #[test]
     fn completed_notice_is_a_single_system_record_in_conversation_view() {
-        let mut ui = sample();
-        ui.bubbles.clear();
-        apply_server(
-            &mut ui,
-            ServerMsg::Prog {
-                job_id: "completed-job".into(),
-                scope: Scope::Room,
-                asker: "alice".into(),
-                runner: "coder".into(),
-                to: None,
-                phase: Phase::Accepted,
-                text: "修复登录 已完成".into(),
-                ts: 1_700_000_000_000,
-            },
-        );
-        let (lines, asks, replies, names) = super::lines(&ui, 72);
-        assert_eq!(lines.len(), 1);
-        assert!(asks.is_empty() && replies.is_empty() && names.is_empty());
-        let mut term = Terminal::new(TestBackend::new(72, 16)).unwrap();
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let text = frame_text(&term);
-        assert_eq!(text.matches("修复登录 已完成").count(), 1, "{text}");
-        for absent in ["coder", "╯", "↩"] {
-            assert!(cell_x(&term, absent).is_none(), "{text}");
+        let ts = 1_700_000_000_000;
+        for replay in [false, true] {
+            let mut ui = sample();
+            ui.bubbles.clear();
+            if replay {
+                apply_hist(
+                    &mut ui,
+                    Hist::Prog {
+                        job_id: "completed-job".into(),
+                        scope: Scope::Room,
+                        asker: "alice".into(),
+                        runner: "coder".into(),
+                        to: None,
+                        phase: Phase::Accepted,
+                        text: "修复登录 已完成".into(),
+                        ts,
+                    },
+                );
+            } else {
+                apply_server(
+                    &mut ui,
+                    ServerMsg::Prog {
+                        job_id: "completed-job".into(),
+                        scope: Scope::Room,
+                        asker: "alice".into(),
+                        runner: "coder".into(),
+                        to: None,
+                        phase: Phase::Accepted,
+                        text: "修复登录 已完成".into(),
+                        ts,
+                    },
+                );
+            }
+            for width in [72, 16] {
+                let (lines, asks, replies, names) = super::lines(&ui, width);
+                assert!(asks.is_empty() && replies.is_empty() && names.is_empty());
+                let mut text = String::new();
+                for line in &lines {
+                    assert!(line.width() <= width as usize);
+                    for span in &line.spans {
+                        if span.style == Style::default() {
+                            continue;
+                        }
+                        text.push_str(&span.content);
+                        let color = if span.content.contains('✓') {
+                            ui.palette.online
+                        } else {
+                            ui.palette.dim
+                        };
+                        assert_eq!(span.style.fg, Some(color));
+                    }
+                }
+                assert_eq!(text, format!("✓ 修复登录 已完成  {}", hhmm(ts)));
+                if width == 72 {
+                    assert_eq!(lines.len(), 1);
+                } else {
+                    assert!(lines.len() > 1);
+                }
+            }
+            let mut term = Terminal::new(TestBackend::new(72, 16)).unwrap();
+            term.draw(|f| draw(f, &mut ui)).unwrap();
+            let text = frame_text(&term);
+            assert_eq!(text.matches("✓ 修复登录 已完成").count(), 1, "{text}");
+            for absent in ["coder", "╯", "↩"] {
+                assert!(cell_x(&term, absent).is_none(), "{text}");
+            }
+            let y = line_of(&text, "修复登录 已完成") as u16;
+            let x = first_glyph(&term, y).unwrap();
+            assert_eq!(fg_at(&term, x, y), Some(ui.palette.online));
+            assert_eq!(fg_at(&term, x + 2, y), Some(ui.palette.dim));
+            let mut ordinary = ui.bubbles[0].clone();
+            for kind in [Kind::Human, Kind::Copilot] {
+                ordinary.kind = kind;
+                assert!(!super::is_record(&ordinary));
+            }
         }
-        let y = line_of(&text, "修复登录 已完成") as u16;
-        let x = first_glyph(&term, y).unwrap();
-        assert_eq!(fg_at(&term, x, y), Some(ui.palette.dim));
-        let mut ordinary = ui.bubbles[0].clone();
-        for kind in [Kind::Human, Kind::Copilot] {
-            ordinary.kind = kind;
-            assert!(!super::is_record(&ordinary));
+    }
+
+    #[test]
+    fn other_system_records_keep_their_text_and_color_without_completion_mark() {
+        let mut ui = sample();
+        let ts = 1_700_000_000_000;
+        for notice in ["bob 进入", "连接断了", "修复登录 已完成"] {
+            let bubble = presence(notice, ts);
+            let mut lines = Vec::new();
+            super::push_record(&mut lines, &ui, &bubble, 72);
+            let text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+            let prefix = if super::confirmation_notice(notice) {
+                "? "
+            } else {
+                "  "
+            };
+            assert_eq!(text, format!("{prefix}{notice}  {}", hhmm(ts)));
+            assert_eq!(
+                lines[0].spans.last().unwrap().style.fg,
+                Some(ui.palette.dim)
+            );
+        }
+        for phase in [Phase::Done, Phase::Error, Phase::Blocked] {
+            let mut bubble = presence("修复登录 已完成", ts);
+            bubble.phase = phase;
+            ui.bubbles = vec![bubble];
+            let (lines, _, _, _) = super::lines(&ui, 72);
+            assert!(lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| !span.content.contains('✓')));
         }
     }
 
@@ -1567,7 +1653,80 @@ mod tests {
             assert!(cell_x(&term, "↩").is_none(), "{text}");
             let y = line_of(&text, notice) as u16;
             let x = first_glyph(&term, y).unwrap();
-            assert_eq!(fg_at(&term, x, y), Some(ui.palette.dim));
+            assert!(text
+                .lines()
+                .nth(y as usize)
+                .unwrap()
+                .trim_start()
+                .starts_with("? "));
+            assert_eq!(fg_at(&term, x, y), Some(ui.palette.gold));
+            assert_eq!(fg_at(&term, x + 2, y), Some(ui.palette.dim));
+            assert!(text
+                .lines()
+                .nth(y as usize)
+                .unwrap()
+                .contains(&hhmm(ts + 1)));
+        }
+    }
+
+    #[test]
+    fn blocked_notice_marker_preserves_wrapped_body_and_time() {
+        let ts = 1_700_000_000_000;
+        let notice = "核对实时历史和窄屏展示 待确认";
+        for replay in [false, true] {
+            let mut ui = sample();
+            ui.bubbles.clear();
+            if replay {
+                apply_hist(
+                    &mut ui,
+                    Hist::Sys {
+                        text: notice.into(),
+                        ts,
+                    },
+                );
+            } else {
+                apply_server(
+                    &mut ui,
+                    ServerMsg::Sys {
+                        text: notice.into(),
+                        ts,
+                    },
+                );
+            }
+            for width in [12, 24, 72] {
+                let (lines, asks, replies, names) = super::lines(&ui, width);
+                assert!(asks.is_empty() && replies.is_empty() && names.is_empty());
+                let rows: Vec<String> = lines
+                    .iter()
+                    .map(|line| {
+                        line.spans
+                            .iter()
+                            .map(|span| span.content.as_ref())
+                            .collect()
+                    })
+                    .collect();
+                assert!(rows[0].starts_with("? "));
+                assert_eq!(
+                    rows.iter()
+                        .map(|row| row.matches('?').count())
+                        .sum::<usize>(),
+                    1
+                );
+                assert_eq!(lines[0].spans[0].style.fg, Some(ui.palette.gold));
+                assert_eq!(
+                    rows.iter().map(|row| &row[2..]).collect::<String>(),
+                    format!("{notice}  {}", hhmm(ts))
+                );
+                for (index, line) in lines.iter().enumerate() {
+                    assert!(line.width() <= width as usize);
+                    if index > 0 {
+                        assert!(rows[index].starts_with("  "));
+                    }
+                    for span in &line.spans[1..] {
+                        assert_eq!(span.style.fg, Some(ui.palette.dim));
+                    }
+                }
+            }
         }
     }
 
@@ -1580,6 +1739,26 @@ mod tests {
         for kind in [Kind::Human, Kind::Copilot] {
             bubble.kind = kind;
             assert!(!super::is_record(&bubble));
+            let mut ui = sample();
+            ui.bubbles = vec![bubble.clone()];
+            let (lines, _, _, _) = super::lines(&ui, 72);
+            assert!(!lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.content.contains('?')));
+        }
+        for text in [
+            "bob 进入",
+            "从 Grok Bot 收到：修复登录 待确认后再实施",
+            "修复登录 待确认后再实施",
+        ] {
+            let mut ui = sample();
+            ui.bubbles = vec![presence(text, 1_700_000_000_000)];
+            let (lines, _, _, _) = super::lines(&ui, 72);
+            assert!(!lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.content.contains('?')));
         }
     }
 
@@ -1709,14 +1888,14 @@ mod tests {
             peer: None,
             kind: Kind::Human,
             from: "alice".into(),
-            text: format!("{}BBBBBBBB", "A".repeat(21)),
+            text: format!("{}BBBBBBBB", "A".repeat(20)),
             status: String::new(),
             phase: Phase::Done,
             ts: 1_700_000_000_000,
         }];
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let corner = cell_at(&term, "╰").unwrap();
-        let top = cell_at(&term, &"A".repeat(21)).unwrap();
+        let top = cell_at(&term, &"A".repeat(20)).unwrap();
         let bot = cell_at(&term, "BBBBBBBB").unwrap();
         assert_eq!(
             corner.1,
@@ -1775,7 +1954,7 @@ mod tests {
             phase: Phase::Done,
             ts: 1_700_000_000_000,
         }];
-        let cols = term.backend().buffer().area.width as usize - 1;
+        let cols = term.backend().buffer().area.width as usize - 2;
         let edge = cols * 8 / 10;
         let peer_at = UnicodeWidthStr::width(PROMPT);
         let wrap = edge - peer_at - 2;
@@ -1872,6 +2051,241 @@ mod tests {
         assert_eq!(tail.0, two.0);
         assert_eq!(fg_at(&term, 0, one.1), fg_at(&term, name.0, name.1));
         assert_eq!(fg_at(&term, 0, two.1), Some(ui.palette.mention));
+    }
+
+    fn topic_task(id: &str, jobs: &[&str]) -> crate::protocol::Task {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "job_id": jobs.last().unwrap(), "jobs": jobs,
+            "scope": "room", "peer": null, "from": "alice", "runner": RUMI,
+            "title": id, "status": "done", "result": "", "updated_ms": 1
+        }))
+        .unwrap()
+    }
+
+    fn topic_reply(ui: &mut super::UiState, replay: bool, job: &str, text: &str, ts: u64) {
+        if replay {
+            apply_hist(
+                ui,
+                Hist::Prog {
+                    job_id: job.into(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    runner: RUMI.into(),
+                    to: None,
+                    phase: Phase::Done,
+                    text: text.into(),
+                    ts,
+                },
+            );
+        } else {
+            apply_server(
+                ui,
+                ServerMsg::Prog {
+                    job_id: job.into(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    runner: RUMI.into(),
+                    to: None,
+                    phase: Phase::Done,
+                    text: text.into(),
+                    ts,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn task_topic_connects_continuations_after_snapshot_without_a_time_limit() {
+        let ts = 1_700_000_000_000;
+        for replay in [false, true] {
+            let mut ui = sample();
+            ui.bubbles.clear();
+            topic_reply(&mut ui, replay, "root", "FIRST\n\n完整正文", ts);
+            topic_reply(&mut ui, replay, "next", "SECOND\n末行", ts + CLUSTER + 1);
+            ui.bubbles.last_mut().unwrap().from = "rumi".into();
+            let (_, _, replies, names) = super::lines(&ui, 72);
+            assert_eq!(names.len(), 2);
+            assert_eq!(replies.len(), 2);
+            let snapshot = ServerMsg::Tasks {
+                tasks: vec![topic_task("root", &["first", "next"])],
+                pool: None,
+            };
+            let encoded = serde_json::to_string(&snapshot).unwrap();
+            apply_server(&mut ui, serde_json::from_str(&encoded).unwrap());
+            let original: Vec<_> = ui.bubbles.iter().map(|b| b.text.clone()).collect();
+            for width in [16, 72] {
+                let (lines, asks, replies, names) = super::lines(&ui, width);
+                assert!(asks.is_empty());
+                assert_eq!(names.len(), 1);
+                assert_eq!(replies.len(), 1);
+                assert!(replies[0].text.contains("FIRST 完整正文"));
+                assert!(replies[0].text.contains("SECOND 末行"));
+                let rows: Vec<String> = lines
+                    .iter()
+                    .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+                    .collect();
+                let first = line_of(&rows.join("\n"), "FIRST");
+                let second = line_of(&rows.join("\n"), "SECOND");
+                assert!(rows[first].starts_with('│'));
+                assert!(rows[second].starts_with('└'));
+                let bodies: Vec<_> = rows[first..second + 2]
+                    .iter()
+                    .map(|row| row.chars().skip(2).collect::<String>())
+                    .collect();
+                assert_eq!(bodies.join("\n"), "FIRST\n\n完整正文\nSECOND\n末行");
+                assert_eq!(rows.join("\n").matches('╯').count(), 1);
+                assert!(lines.iter().all(|line| line.width() <= width as usize));
+            }
+            assert_eq!(
+                ui.bubbles
+                    .iter()
+                    .map(|b| b.text.clone())
+                    .collect::<Vec<_>>(),
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn task_topic_links_interleaved_replies_without_reordering_or_merging_quotes() {
+        for replay in [false, true] {
+            let mut ui = sample();
+            ui.bubbles.clear();
+            ui.tasks.sync(vec![
+                topic_task("a", &["a1", "a2"]),
+                topic_task("b", &["b1", "b2"]),
+            ]);
+            for (index, (job, text)) in [
+                ("a1", "ALPHA1"),
+                ("b1", "BETA1"),
+                ("a2", "ALPHA2"),
+                ("b2", "BETA2"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                topic_reply(&mut ui, replay, job, text, 1_700_000_000_000 + index as u64);
+                if index == 0 {
+                    ui.bubbles.push(presence("bob 进入", 1_700_000_000_000));
+                    let mut human = presence("USER", 1_700_000_000_000);
+                    human.kind = Kind::Human;
+                    human.from = "bob".into();
+                    ui.bubbles.push(human);
+                }
+            }
+            for width in [16, 72] {
+                let (lines, _, replies, _) = super::lines(&ui, width);
+                let rows: Vec<String> = lines
+                    .iter()
+                    .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+                    .collect();
+                let text = rows.join("\n");
+                let sequence = ["ALPHA1", "bob 进入", "USER", "BETA1", "ALPHA2", "BETA2"];
+                let positions: Vec<_> = sequence.iter().map(|s| line_of(&text, s)).collect();
+                assert!(positions.windows(2).all(|p| p[0] < p[1]), "{text}");
+                for (body, glyph) in [
+                    ("ALPHA1", '│'),
+                    ("BETA1", '│'),
+                    ("ALPHA2", '└'),
+                    ("BETA2", '└'),
+                ] {
+                    assert!(rows[line_of(&text, body)].starts_with(glyph), "{text}");
+                    assert_eq!(text.matches(body).count(), 1);
+                    let quote = replies.iter().find(|r| r.text.contains(body)).unwrap();
+                    for other in ["ALPHA1", "BETA1", "ALPHA2", "BETA2"] {
+                        assert_eq!(quote.text.contains(other), other == body);
+                    }
+                }
+                assert!(!rows[line_of(&text, "USER")].starts_with('│'));
+                assert!(lines.iter().all(|line| line.width() <= width as usize));
+            }
+        }
+    }
+
+    #[test]
+    fn task_topic_does_not_guess_from_body_job_or_another_scope() {
+        let ts = 1_700_000_000_000;
+        let mut ui = sample();
+        let mut task = topic_task("a", &["job"]);
+        for scope in [None, Some(Scope::Dm), Some(Scope::Room)] {
+            ui.bubbles.clear();
+            let mut tasks = Vec::new();
+            if let Some(scope) = scope {
+                task.scope = scope;
+                task.peer = Some("bob".into());
+                tasks.push(task.clone());
+            }
+            ui.tasks.sync(tasks);
+            for index in 0..2 {
+                let mut bubble = presence("SAME BODY", ts + index);
+                bubble.job_id = Some("job".into());
+                ui.bubbles.push(bubble);
+            }
+            let (lines, _, replies, names) = super::lines(&ui, 72);
+            assert_eq!(names.len(), 2);
+            assert_eq!(replies.len(), 2);
+            assert!(lines
+                .iter()
+                .flat_map(|l| &l.spans)
+                .all(|s| !s.content.contains('│') && !s.content.contains('└')));
+        }
+        ui.tasks
+            .sync(vec![topic_task("a", &["job1"]), topic_task("b", &["job2"])]);
+        for (index, b) in ui.bubbles.iter_mut().enumerate() {
+            b.job_id = Some(format!("job{}", index + 1));
+        }
+        let (_, _, replies, names) = super::lines(&ui, 72);
+        assert_eq!(names.len(), 2);
+        assert_eq!(replies.len(), 2);
+    }
+
+    #[test]
+    fn task_topic_keeps_room_and_private_threads_isolated() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        let mut tasks = Vec::new();
+        for (id, peer) in [
+            ("ROOM", None),
+            ("BOB", Some("bob")),
+            ("CAROL", Some("carol")),
+        ] {
+            let mut task = topic_task(id, &["j1", "j2"]);
+            if let Some(peer) = peer {
+                task.scope = Scope::Dm;
+                task.peer = Some(peer.into());
+            }
+            for (index, job) in ["j1", "j2"].into_iter().enumerate() {
+                let mut bubble = presence(&format!("{id}{index}"), index as u64);
+                bubble.scope = task.scope;
+                bubble.peer = task.peer.clone();
+                bubble.job_id = Some(job.into());
+                ui.bubbles.push(bubble);
+            }
+            tasks.push(task);
+        }
+        ui.tasks.sync(tasks);
+        for (id, view) in [
+            ("ROOM", super::View::Room),
+            ("BOB", super::View::Dm("bob".into())),
+            ("CAROL", super::View::Dm("carol".into())),
+        ] {
+            ui.view = view;
+            for width in [16, 72] {
+                let (lines, _, replies, names) = super::lines(&ui, width);
+                assert_eq!(names.len(), 1);
+                assert_eq!(replies.len(), 1);
+                let text: String = lines
+                    .iter()
+                    .flat_map(|l| &l.spans)
+                    .map(|s| s.content.as_ref())
+                    .collect();
+                assert!(text.contains('│') && text.contains('└'));
+                for other in ["ROOM", "BOB", "CAROL"] {
+                    assert_eq!(text.contains(other), id == other);
+                    assert_eq!(replies[0].text.contains(other), id == other);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2038,6 +2452,36 @@ mod tests {
         let ts = hhmm(1_700_000_000_000);
         let time = cell_at(&term, &ts).unwrap();
         assert!(ui.name_marks.iter().all(|m| m.x != time.0 || m.y != time.1));
+    }
+
+    #[test]
+    fn rumi_name_is_visible_and_clickable_for_dialogue_and_legacy_alias() {
+        for from in [RUMI, "rumi"] {
+            for kind in [Kind::Sys, Kind::Copilot] {
+                for width in [24, 72] {
+                    let mut ui = sample();
+                    let mut bubble = presence("回答正文", 1_700_000_000_000);
+                    bubble.from = from.into();
+                    bubble.kind = kind;
+                    ui.bubbles = vec![bubble];
+                    let mut term = Terminal::new(TestBackend::new(width, 18)).unwrap();
+                    term.draw(|f| draw(f, &mut ui)).unwrap();
+                    let name = cell_at(&term, RUMI).expect("rumi-bot name");
+                    assert_eq!(fg_at(&term, name.0, name.1), Some(ui.palette.mention));
+                    let hit = ui.name_marks.iter().find(|m| m.name == RUMI).unwrap();
+                    assert_eq!((hit.x, hit.y, hit.w), (name.0, name.1, 8));
+                    assert!(frame_text(&term).contains("回答正文"));
+                    let body = cell_at(&term, "回").unwrap();
+                    assert_eq!(body.0, UnicodeWidthStr::width(PROMPT) as u16);
+                    assert_eq!(fg_at(&term, body.0, body.1), Some(ui.palette.self_corner));
+                    assert!(body.1 > name.1);
+                    assert!(cell_x(&term, "copilot").is_none());
+                    super::super::input::click_name(&mut ui, name.0 + 7, name.1);
+                    assert_eq!(ui.input, "@rumi-bot ");
+                    assert_eq!(ui.cursor, ui.input.chars().count());
+                }
+            }
+        }
     }
 
     #[test]

@@ -96,6 +96,13 @@ pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, 
         };
         return;
     }
+    if ui.tasks.page == tasks::Page::Cron {
+        ui.toast = match content {
+            Err(error) => error,
+            Ok(_) => "Cron 页不接受输入；Tab 返回对话管理".into(),
+        };
+        return;
+    }
     match content {
         Ok(clipboard::Content::Text(text)) => paste_text(ui, &text),
         Ok(clipboard::Content::Image(image)) => {
@@ -303,6 +310,10 @@ pub(super) fn handle_key(
             tasks::answer_paste(ui, &text);
             false
         }
+        Event::Paste(text) if ui.tasks.page == tasks::Page::Cron => {
+            apply_paste(ui, Ok(clipboard::Content::Text(text)));
+            false
+        }
         Event::Paste(text) => {
             paste_text(ui, &text);
             hist.pos = None;
@@ -372,22 +383,20 @@ pub(super) fn room_key(
                 cron::key(ui, code);
                 return false;
             }
-            KeyCode::Enter if ui.input.trim().is_empty() && ui.images.is_empty() => {
+            KeyCode::Enter => {
                 cron::key(ui, KeyCode::Enter);
                 return false;
             }
             KeyCode::Char(' ')
-                if ui.input.is_empty()
-                    && ui.images.is_empty()
-                    && ui.tasks.cron.wizard.is_none()
-                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
             {
                 if key.kind == KeyEventKind::Press {
                     cron::toggle_key(ui, net_tx);
                 }
                 return false;
             }
-            _ => {}
+            KeyCode::Esc => {}
+            _ => return false,
         }
     }
     if ui.tasks.page == tasks::Page::Tasks {
@@ -418,6 +427,12 @@ pub(super) fn room_key(
             KeyCode::Char('e') if key.modifiers.is_empty() => {
                 if key.kind == KeyEventKind::Press {
                     tasks::toggle_goal(ui);
+                }
+                return false;
+            }
+            KeyCode::Char('v') if key.modifiers.is_empty() => {
+                if key.kind == KeyEventKind::Press {
+                    tasks::toggle_evidence(ui);
                 }
                 return false;
             }
