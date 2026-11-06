@@ -137,6 +137,7 @@ pub(super) fn restore_pending_send(ui: &mut UiState) {
 }
 
 pub(super) fn restore_pending_sends(ui: &mut UiState) {
+    ui.progress.submission = None;
     let drafts = ui
         .pending_send
         .iter()

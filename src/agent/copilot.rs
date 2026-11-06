@@ -2921,9 +2921,10 @@ custom-context
             let prompt = prompt_for(agent, scope, "ada", "继续验收", &[], true, false).unwrap();
             let prompt = crate::agent::prompt::voice_lead("max-aide", "验证预览流程") + &prompt;
             assert!(prompt.contains(crate::agent::prompt::BLOCKER_CONTRACT));
-            assert!(prompt.contains("已有授权且范围内的修复"));
-            assert!(prompt.contains("已挂载 agent 交接直接推进"));
-            assert!(prompt.contains("每项说清谁做什么"));
+            assert!(prompt.contains("已有授权且范围内的唯一可行下一步直接执行"));
+            assert!(prompt.contains("不设置强制人工验收关口"));
+            assert!(prompt.contains("缺少验证或证据时 continue 自行补齐"));
+            assert!(prompt.contains("只有确需永杰决定时"));
             assert!(prompt.contains(crate::agent::prompt::EXECUTION_CONTRACT));
         }
     }
@@ -4391,6 +4392,7 @@ else if (msg.method === "session.create") {
                     failed: true,
                     text: &error,
                     loop_on: true,
+                    task: true,
                     review: false,
                     source_status: None,
                 }),

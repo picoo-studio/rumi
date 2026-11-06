@@ -874,6 +874,7 @@ impl Inner {
         crate::jobs::control::check(action, status, alive)?;
         let rec = crate::jobs::task::load(&self.data, &task.id);
         if matches!(action, TaskAction::Resume | TaskAction::Start)
+            && status != "cancelled"
             && rec
                 .as_ref()
                 .and_then(|rec| rec.confirmation.as_ref())
@@ -882,6 +883,7 @@ impl Inner {
             return Err("请先回答进展区的待确认问题".into());
         }
         if matches!(action, TaskAction::Resume | TaskAction::Start)
+            && status != "cancelled"
             && rec.as_ref().is_some_and(|record| {
                 record
                     .confirmation
@@ -1912,6 +1914,9 @@ impl Inner {
                     failed: phase == Phase::Error,
                     text: &full,
                     loop_on: job.loop_on,
+                    task: !job.foreground
+                        && job.review_of.is_empty()
+                        && (job.task || crate::agent::job_loop::is_task(&full)),
                     review: !job.review_of.is_empty(),
                     source_status,
                 })
@@ -1941,6 +1946,7 @@ impl Inner {
             job.task = false;
         }
         let mut verdict = verdict;
+        let mut verification_retried = false;
         if phase == Phase::Done
             && job.task
             && job.review_of.is_empty()
@@ -1952,6 +1958,7 @@ impl Inner {
         {
             let mut rec = crate::jobs::task::owner(&self.data, &job.id)
                 .and_then(|id| crate::jobs::task::load(&self.data, &id));
+            let mut retry_verification = rec.is_none();
             let error = match rec.as_mut() {
                 Some(rec) => {
                     let parse_error = match crate::agent::job_loop::acceptance_result(&full) {
@@ -1965,9 +1972,16 @@ impl Inner {
                         }
                     };
                     match crate::jobs::task::save(&self.data, rec) {
-                        Ok(()) => parse_error.or_else(|| {
-                            crate::jobs::task::completion_error(rec).map(str::to_string)
-                        }),
+                        Ok(()) => {
+                            retry_verification = rec.pending.is_empty()
+                                && !rec
+                                    .confirmation
+                                    .as_ref()
+                                    .is_some_and(|confirmation| confirmation.answer.is_none());
+                            parse_error.or_else(|| {
+                                crate::jobs::task::completion_error(rec).map(str::to_string)
+                            })
+                        }
                         Err(error) => {
                             let message = format!("逐条验收结果保存失败：{error}");
                             crate::log_err(&self.data, &message);
@@ -1978,10 +1992,16 @@ impl Inner {
                 None => Some("任务尚无验收记录，不能标记完成".into()),
             };
             if let Some(reason) = error {
-                verdict = crate::agent::job_loop::Verdict::Blocked { reason };
+                verdict = if retry_verification {
+                    verification_retried = true;
+                    crate::agent::job_loop::verification_retry(&reason)
+                } else {
+                    crate::agent::job_loop::Verdict::Blocked { reason }
+                };
             }
         }
-        if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
+        if verification_retried
+            || matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
             || (phase == Phase::Done
                 && matches!(
                     verdict,
@@ -2583,6 +2603,156 @@ mod pause_tests {
             panic!("expected tasks snapshot");
         };
         tasks.into_iter().find(|task| task.id == id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelled_start_preserves_progress_and_isolates_old_receipts() {
+        use crate::jobs::task::{self, TaskStatus};
+        use crate::protocol::{StepStatus, TaskStep};
+
+        for queued in [false, true] {
+            let data = std::env::temp_dir().join(format!("rumi-restart-{}", nid()));
+            let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+                .await
+                .unwrap();
+            {
+                let mut inner = hub.inner.lock().await;
+                inner.clients.insert("owner".into(), Outbox::new());
+                if queued {
+                    for runner in ["busy-a", "busy-b", "busy-c"] {
+                        submit(&mut inner, runner);
+                    }
+                }
+                let id = submit(&mut inner, "worker");
+                let mut before = task::load(&data, &id).unwrap();
+                before.acceptance = vec!["原验收".into()];
+                before.cursor = 2;
+                before.steps = vec![
+                    TaskStep {
+                        n: 1,
+                        title: "已完成".into(),
+                        status: StepStatus::Done,
+                        summary: "完成证据".into(),
+                        ..Default::default()
+                    },
+                    TaskStep {
+                        n: 2,
+                        title: "待完成".into(),
+                        ..Default::default()
+                    },
+                ];
+                before.checkpoint.acceptance = "原检查点".into();
+                task::save(&data, &before).unwrap();
+                inner.control_task("owner", &id, TaskAction::Stop).unwrap();
+                if !queued {
+                    assert!(inner.control_task("owner", &id, TaskAction::Start).is_err());
+                    inner.finish_inflight("worker", &id, Phase::Error, STOPPED.into());
+                }
+                assert_eq!(snapshot(&inner, &id).status, "cancelled");
+                inner.schedule();
+                assert!(inner.task_job(&id).unwrap().is_none(), "取消后不自动派发");
+                assert!(inner
+                    .control_task("owner", &id, TaskAction::Resume)
+                    .is_err());
+                let mut stopped = task::load(&data, &id).unwrap();
+                stopped.confirmation = Some(crate::protocol::TaskConfirmation {
+                    step: 2,
+                    withdrawn: false,
+                    answer: None,
+                    question: crate::protocol::TaskQuestion {
+                        id: "cancelled-question".into(),
+                        version: "v1".into(),
+                        prompt: "旧问题".into(),
+                        allow_input: true,
+                        ..Default::default()
+                    },
+                });
+                task::save(&data, &stopped).unwrap();
+                let old_answer = crate::protocol::TaskAnswer {
+                    task_id: id.clone(),
+                    question_id: "cancelled-question".into(),
+                    version: "v1".into(),
+                    submission_id: "old-answer".into(),
+                    choice: None,
+                    text: "旧回答不能恢复执行".into(),
+                };
+                assert!(
+                    crate::jobs::control::check_answer(&stopped, "owner", &old_answer).is_err()
+                );
+                let worker = inner.clients.remove("worker").unwrap();
+                assert!(inner.control_task("owner", &id, TaskAction::Start).is_err());
+                assert_eq!(task::load(&data, &id).unwrap(), stopped);
+                inner.clients.insert("worker".into(), worker);
+                let tmp = data.join("log/queue.json.tmp");
+                std::fs::create_dir(&tmp).unwrap();
+                assert!(inner.control_task("owner", &id, TaskAction::Start).is_err());
+                assert_eq!(task::load(&data, &id).unwrap(), stopped);
+                assert!(inner.task_job(&id).unwrap().is_none());
+                std::fs::remove_dir(&tmp).unwrap();
+
+                inner.control_task("owner", &id, TaskAction::Start).unwrap();
+                let restarted = snapshot(&inner, &id);
+                assert_ne!(restarted.job_id, id);
+                assert_eq!(restarted.status, if queued { "queued" } else { "inflight" });
+                let job = &inner.jobs[&restarted.job_id];
+                assert_eq!(job.parent, id);
+                assert!(job.text.contains("从第 2 步开始"));
+                assert!(job.text.contains("✓ 1. 已完成 — 完成证据"));
+                let after = task::load(&data, &id).unwrap();
+                assert_eq!(
+                    after.status,
+                    if queued {
+                        TaskStatus::Queued
+                    } else {
+                        TaskStatus::Running
+                    }
+                );
+                assert_eq!(after.steps, before.steps);
+                assert_eq!(after.cursor, before.cursor);
+                assert_eq!(after.goal, before.goal);
+                assert_eq!(after.original_request, before.original_request);
+                assert_eq!(after.acceptance, before.acceptance);
+                assert_eq!(after.checkpoint, before.checkpoint);
+                assert!(after.confirmation.is_none());
+                assert!(crate::jobs::control::check_answer(&after, "owner", &old_answer).is_err());
+                assert_eq!(after.jobs, [id.clone(), restarted.job_id.clone()]);
+                assert!(inner.control_task("owner", &id, TaskAction::Start).is_err());
+                assert!(inner
+                    .control_task("owner", &restarted.job_id, TaskAction::Start)
+                    .is_err());
+                for (phase, text) in [(Phase::Error, STOPPED), (Phase::Done, "旧执行结果")] {
+                    inner.finish_inflight("worker", &id, phase, text.into());
+                    assert_eq!(task::load(&data, &id).unwrap(), after);
+                    assert!(inner.jobs.contains_key(&restarted.job_id));
+                }
+                assert!(task::read_log(&data, &id)
+                    .iter()
+                    .any(|e| e["event"] == "control:stop"));
+                assert!(task::read_log(&data, &id)
+                    .iter()
+                    .any(|e| e["event"] == "control:start"));
+                if queued {
+                    let restored = super::super::scheduler::load_queue(&data).unwrap();
+                    assert!(restored.contains_key(&restarted.job_id));
+                }
+                inner.control_task("owner", &id, TaskAction::Stop).unwrap();
+                if !queued {
+                    inner.finish_inflight(
+                        "worker",
+                        &restarted.job_id,
+                        Phase::Error,
+                        STOPPED.into(),
+                    );
+                }
+                inner
+                    .control_task("owner", &id, TaskAction::Delete)
+                    .unwrap();
+                assert!(inner.control_task("owner", &id, TaskAction::Start).is_err());
+                assert!(task::load(&data, &id).unwrap().deleted);
+            }
+            hub.shutdown().await;
+            std::fs::remove_dir_all(data).unwrap();
+        }
     }
 
     #[tokio::test]
