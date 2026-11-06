@@ -983,65 +983,6 @@ impl Inner {
         Ok(())
     }
 
-    pub(super) fn resume_context(
-        &mut self,
-        asker: &str,
-        runner: &str,
-        text: String,
-        flags: &mut AskFlags,
-    ) -> Result<String, String> {
-        let pending: Vec<_> = crate::jobs::pending_tasks(&self.data, Some(asker))
-            .into_iter()
-            .filter(|row| {
-                row.runner == runner
-                    && text
-                        .split(|c: char| {
-                            !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.')
-                        })
-                        .any(|word| word == row.id)
-            })
-            .collect();
-        let [pending] = pending.as_slice() else {
-            return Ok(text);
-        };
-        if self
-            .jobs
-            .values()
-            .any(|job| job.id == pending.id || job.parent == pending.id)
-        {
-            return Ok(text);
-        }
-        flags.parent = pending.id.clone();
-        flags.task = true;
-        flags.managed = pending.kind == "managed_task";
-        flags.iter = crate::jobs::task::owner(&self.data, &pending.id)
-            .and_then(|id| crate::jobs::task::load(&self.data, &id))
-            .and_then(|record| record.iteration)
-            .map_or(pending.iter, |progress| progress.current)
-            .saturating_add(1);
-        let rows = crate::jobs::query(
-            &self.data,
-            &crate::jobs::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        if let Some(origin) = crate::jobs::root(&rows, &pending.id) {
-            let record = crate::jobs::task::merge_requirement(
-                &self.data,
-                &origin.id,
-                crate::jobs::task::RequirementUpdate {
-                    source: pending.id.clone(),
-                    round: flags.iter,
-                    text: text.clone(),
-                    acceptance: String::new(),
-                },
-            )?;
-            flags.goal = Some(record.goal);
-        }
-        Ok(crate::agent::job_loop::resume_task(&pending, &text))
-    }
-
     /// 关联续派/合并目标。返回值区分：普通挂链、目标已在本链内（无需改动）、
     /// 同一提出人跨链显式并入（本任务收尾，不再续跑）。
     pub(super) fn link_task(&self, job: &mut Job, id: &str) -> Result<Link, String> {

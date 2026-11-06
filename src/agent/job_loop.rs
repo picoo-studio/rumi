@@ -219,21 +219,6 @@ mod confirmation_tests {
     }
 }
 
-pub(crate) fn resume_task(job: &crate::jobs::JobRecord, update: &str) -> String {
-    format!(
-        "未完成 task（{}）：\n{}\n\n上次结果或卡点：\n{}\n\n来自 {} 的新消息：\n{}\n\n\
-         优先重评这项未完成任务。新消息是条件更新，不代表已经验收。\
-         先确认它是否补齐卡点；条件具备就继续执行并按原任务验收，\
-         仍缺条件或新消息与任务无关则保持 blocked，不盲目重跑，不把新消息的答复当作原任务验收。\
-         用户明确停止或改方向时遵从当前消息。原验收标准不能被摘要或本次答复替代。",
-        job.id,
-        crate::agent::prompt::clip_head(&job.task, 6_000),
-        crate::agent::prompt::clip_head(&job.result, 1_200),
-        job.from,
-        update,
-    )
-}
-
 pub(crate) fn review(input: &Input<'_>) -> Verdict {
     let value = marked_value(input.text).ok().flatten();
     let reason = value
@@ -1213,31 +1198,6 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
         assert!(cleaned.contains("原因与修正已记录"));
         assert!(!cleaned.contains("验收结论"));
         assert!(!cleaned.contains("通过"));
-    }
-
-    #[test]
-    fn resume_task_preserves_original_task_result_and_correction() {
-        let job = crate::jobs::JobRecord {
-            submission_id: String::new(),
-            id: "j-1".into(),
-            from: "requester-fiction".into(),
-            runner: String::new(),
-            phase: String::new(),
-            snippet: String::new(),
-            task: "原任务".into(),
-            result: "上次结果".into(),
-            created_ms: 0,
-            updated_ms: 0,
-            parent: String::new(),
-            iter: 0,
-            kind: String::new(),
-            scope: String::new(),
-        };
-        let text = resume_task(&job, "检查重复步骤并修复回归");
-        assert!(text.contains("原任务"));
-        assert!(text.contains("上次结果"));
-        assert!(text.contains("检查重复步骤并修复回归"));
-        assert!(!text.contains("纠偏消息路由"));
     }
 
     #[test]

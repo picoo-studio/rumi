@@ -7,6 +7,11 @@ use std::path::PathBuf;
 use tokio::net::TcpStream;
 use tokio::time::{timeout, Duration};
 
+/// 等待「必然会到」的帧/通知的上限。只在失败时才会真等满，
+/// 所以放宽不拖慢通过的用例；并行全量跑时机器负载高，2s 会随机超时。
+/// 「确认没有消息」的短等待不走这个常量。
+const WAIT: Duration = Duration::from_secs(15);
+
 struct Conn {
     r: tokio::net::tcp::OwnedReadHalf,
     w: tokio::net::tcp::OwnedWriteHalf,
@@ -98,7 +103,7 @@ impl Conn {
     }
 
     async fn recv(&mut self) -> ServerMsg {
-        timeout(Duration::from_secs(2), read_msg(&mut self.r))
+        timeout(WAIT, read_msg(&mut self.r))
             .await
             .expect("timeout")
             .expect("read")
@@ -109,7 +114,7 @@ async fn until<F>(conn: &mut Conn, mut pred: F) -> ServerMsg
 where
     F: FnMut(&ServerMsg) -> bool,
 {
-    timeout(Duration::from_secs(2), async {
+    timeout(WAIT, async {
         loop {
             let msg = conn.recv().await;
             if pred(&msg) {
@@ -2094,118 +2099,6 @@ async fn addressed_followup_exposes_candidates_without_picking_newest_or_private
 }
 
 #[tokio::test]
-async fn dispatch_resumes_only_explicitly_identified_pending_tasks_with_the_loop_enabled() {
-    let data = scratch();
-    crate::agent::archive::append_job_context(
-        &data,
-        1,
-        "prior",
-        "alice",
-        "coder",
-        "blocked",
-        "original acceptance",
-        "missing address",
-        "",
-        1,
-        "task",
-        "room",
-    );
-    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
-        .await
-        .unwrap();
-    let mut runner = Conn::edit(hub.addr, "coder").await;
-    until(&mut runner, |m| matches!(m, ServerMsg::Ok { .. })).await;
-    let mut ghost = Conn::ghost(hub.addr).await;
-    until(&mut ghost, |m| matches!(m, ServerMsg::Ok { .. })).await;
-    for (loop_on, linked) in [(false, false), (true, false), (true, true)] {
-        ghost
-            .send(&ClientMsg::Assign {
-                text: if linked {
-                    "prior new address"
-                } else {
-                    "new address"
-                }
-                .into(),
-                runner: Some("coder".into()),
-                from: Some("alice".into()),
-                to: None,
-                loop_on: Some(loop_on),
-                loop_max: None,
-            })
-            .await;
-        let ServerMsg::Job {
-            mut job_id, text, ..
-        } = until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
-        else {
-            unreachable!()
-        };
-        if linked {
-            let progress = crate::jobs::task::load(&data, "prior")
-                .unwrap()
-                .iteration
-                .unwrap();
-            assert_eq!(progress.current, 2);
-            assert_eq!(progress.total, None);
-            assert!(text.contains("original acceptance"), "{text}");
-            assert!(text.contains("missing address"), "{text}");
-            assert!(text.contains("new address"), "{text}");
-            runner
-                .send(&ClientMsg::Prog {
-                    job_id,
-                    scope: Scope::Room,
-                    asker: "alice".into(),
-                    to: None,
-                    phase: Phase::Done,
-                    text: "RUMI_LOOP {\"decision\":\"continue\",\"task\":\"verify\"}".into(),
-                })
-                .await;
-            let ServerMsg::Job {
-                job_id: next, text, ..
-            } = until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
-            else {
-                unreachable!()
-            };
-            assert!(text.contains("original acceptance"), "{text}");
-            assert!(text.contains("new address"), "{text}");
-            assert!(!text.contains("未完成 task"), "{text}");
-            job_id = next;
-        } else {
-            assert_eq!(text, "new address");
-        }
-        if linked {
-            record_verification(&data, &job_id, "coder");
-        }
-        runner
-            .send(&ClientMsg::Prog {
-                job_id,
-                scope: Scope::Room,
-                asker: "alice".into(),
-                to: None,
-                phase: Phase::Done,
-                text: if loop_on {
-                    "RUMI_LOOP {\"decision\":\"done\"}".into()
-                } else {
-                    "plain reply".into()
-                },
-            })
-            .await;
-        until(&mut ghost, |m| {
-            matches!(
-                m,
-                ServerMsg::Prog {
-                    phase: Phase::Done,
-                    ..
-                }
-            )
-        })
-        .await;
-    }
-    assert!(crate::jobs::pending_tasks(&data, Some("alice")).is_empty());
-    hub.shutdown().await;
-    std::fs::remove_dir_all(data).unwrap();
-}
-
-#[tokio::test]
 async fn task_scheduling_input_update_and_order_are_published_over_the_wire() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
@@ -2985,61 +2878,6 @@ RUMI_LOOP {"decision":"continue","task":"下一片","checkpoint":{"acceptance":"
             std::fs::remove_dir_all(data).unwrap();
         }
     }
-}
-
-#[tokio::test]
-async fn iteration_legacy_exhausted_budget_resumes_through_explicit_dispatch() {
-    let data = scratch();
-    crate::agent::archive::append_job_context(
-        &data,
-        1,
-        "legacy-budget",
-        "alice",
-        "worker",
-        "blocked",
-        "旧任务",
-        "未完成",
-        "",
-        4,
-        "task",
-        "room",
-    );
-    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
-        .await
-        .unwrap();
-    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
-    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
-    let mut ghost = Conn::ghost(hub.addr).await;
-    until(&mut ghost, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
-    ghost
-        .send(&ClientMsg::Assign {
-            text: "legacy-budget 新入口".into(),
-            runner: Some("worker".into()),
-            from: Some("alice".into()),
-            to: None,
-            loop_on: Some(true),
-            loop_max: Some(32),
-        })
-        .await;
-    let ServerMsg::Job {
-        job_id, transcript, ..
-    } = until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
-    else {
-        unreachable!()
-    };
-    assert_eq!(task_state(&transcript)["iteration"]["current"], 5);
-    let rows = crate::jobs::query(
-        &data,
-        &crate::jobs::JobQuery {
-            id: Some(job_id),
-            limit: 1,
-        },
-    );
-    assert_eq!(rows[0].parent, "legacy-budget");
-    assert_eq!(rows[0].iter, 5);
-    hub.shutdown().await;
-    drop((ghost, worker));
-    std::fs::remove_dir_all(data).unwrap();
 }
 
 #[tokio::test]
@@ -6132,7 +5970,7 @@ async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks(
             id: String::new(),
         })
         .await;
-        timeout(Duration::from_secs(2), started.notified())
+        timeout(WAIT, started.notified())
             .await
             .unwrap();
         if selected == 1 {
@@ -6194,7 +6032,7 @@ async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks(
         id: String::new(),
     })
     .await;
-    timeout(Duration::from_secs(2), started.notified())
+    timeout(WAIT, started.notified())
         .await
         .unwrap();
     owner
@@ -6235,7 +6073,7 @@ async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks(
         id: String::new(),
     })
     .await;
-    timeout(Duration::from_secs(2), started.notified())
+    timeout(WAIT, started.notified())
         .await
         .unwrap();
     owner.send(&ClientMsg::Clear { to: None }).await;
@@ -6276,7 +6114,7 @@ async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks(
         id: String::new(),
     })
     .await;
-    timeout(Duration::from_secs(2), started.notified())
+    timeout(WAIT, started.notified())
         .await
         .unwrap();
     let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -6817,7 +6655,7 @@ async fn prog_flood_does_not_drop_peer() {
             id: String::new(),
         })
         .await;
-    let saw = timeout(Duration::from_secs(3), async {
+    let saw = timeout(WAIT, async {
         loop {
             let msg: ServerMsg = read_msg(&mut bob.r).await.expect("bob dropped");
             if matches!(msg, ServerMsg::Msg { text, .. } if text == "还在") {
@@ -6888,7 +6726,7 @@ RUMI_LOOP {"decision":"blocked","reason":"请决定范围","question":{"id":"unt
 RUMI_LOOP {"decision":"blocked","reason":"请原提出人决定"}"#,
     )
     .await;
-    timeout(Duration::from_secs(2), async {
+    timeout(WAIT, async {
         while hub.inner.lock().await.jobs.contains_key(&review) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
