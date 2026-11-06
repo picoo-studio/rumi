@@ -118,7 +118,7 @@ pub(super) fn sample() -> UiState {
         scroll: 0,
         follow: true,
         toast: String::new(),
-        pending_send: None,
+        pending_send: VecDeque::new(),
         accept_dm: true,
         allow_tools: false,
         queued: 0,

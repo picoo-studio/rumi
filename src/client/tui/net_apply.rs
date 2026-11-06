@@ -188,10 +188,18 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ts,
         } => {
             if from == ui.name {
-                super::activity::acknowledged(ui, &id, scope, &text);
-                super::activity::sync_submission(ui);
-                if ui.pending_send.as_deref() == Some(text.as_str()) {
-                    ui.pending_send = None;
+                if let Some(i) = ui.pending_send.iter().position(|pending| pending.id == id) {
+                    ui.pending_send.remove(i);
+                    if let Some(bubble) = ui.bubbles.iter_mut().find(|bubble| {
+                        bubble.kind == Kind::Human && bubble.job_id.as_deref() == Some(&id)
+                    }) {
+                        bubble.text = text.clone();
+                        bubble.ts = ts;
+                        bubble.scope = scope;
+                        bubble.peer = dm_peer(&ui.name, scope, &from, to.as_deref());
+                    }
+                    super::activity::acknowledged(ui, &id, scope);
+                    super::activity::sync_submission(ui);
                 }
             }
             if ui.bubbles.iter().any(|bubble| {
@@ -239,8 +247,9 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             };
             let _ = to;
             if phase == Phase::Accepted && !text.trim().is_empty() {
-                ui.bubbles
-                    .retain(|bubble| bubble.job_id.as_deref() != Some(job_id.as_str()));
+                ui.bubbles.retain(|bubble| {
+                    bubble.kind == Kind::Human || bubble.job_id.as_deref() != Some(job_id.as_str())
+                });
                 note_unread(ui, scope, peer.as_deref());
                 park_above_live(
                     ui,

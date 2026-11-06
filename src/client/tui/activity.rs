@@ -1,5 +1,6 @@
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use std::hash::BuildHasher;
 
 use crate::protocol::{Phase, Scope, BACKGROUND_SLOTS};
 
@@ -8,11 +9,17 @@ use super::{paint, visible, Bubble, Kind, UiState};
 pub(super) struct Submission {
     scope: Scope,
     peer: Option<String>,
-    text: String,
+    local_id: String,
     id: Option<String>,
 }
 
-pub(super) fn sending(ui: &mut UiState, text: &str, room: bool) {
+pub(super) fn message_id() -> String {
+    let id = crate::protocol::nid();
+    let random = std::collections::hash_map::RandomState::new().hash_one(&id);
+    format!("{id}-{random:x}")
+}
+
+pub(super) fn sending(ui: &mut UiState, text: &str, room: bool, id: &str) {
     let peer = if room {
         None
     } else {
@@ -21,27 +28,53 @@ pub(super) fn sending(ui: &mut UiState, text: &str, room: bool) {
             super::View::Dm(peer) => Some(peer.clone()),
         }
     };
-    ui.progress.submission = Some(Submission {
-        scope: if peer.is_some() {
-            Scope::Dm
-        } else {
-            Scope::Room
+    let scope = if peer.is_some() {
+        Scope::Dm
+    } else {
+        Scope::Room
+    };
+    super::park_above_live(
+        ui,
+        Bubble {
+            job_id: Some(id.into()),
+            scope,
+            peer: peer.clone(),
+            kind: Kind::Human,
+            from: ui.name.clone(),
+            text: text.into(),
+            status: String::new(),
+            phase: Phase::Done,
+            ts: crate::protocol::now_ms(),
         },
+    );
+    ui.progress.submission = Some(Submission {
+        scope,
         peer,
-        text: text.into(),
+        local_id: id.into(),
         id: None,
     });
 }
 
-pub(super) fn acknowledged(ui: &mut UiState, id: &str, scope: Scope, text: &str) {
+pub(super) fn acknowledged(ui: &mut UiState, id: &str, scope: Scope) {
     if let Some(submission) = &mut ui.progress.submission {
-        if submission.scope == scope && submission.text == text {
+        if submission.local_id == id && submission.scope == scope {
             submission.id = Some(id.into());
             // 普通私信没有启动执行者；回音只确认发送，不伪造任务。
             if scope == Scope::Dm {
                 ui.progress.submission = None;
             }
         }
+    }
+}
+
+pub(super) fn forget_submission(ui: &mut UiState, id: &str) {
+    if ui
+        .progress
+        .submission
+        .as_ref()
+        .is_some_and(|s| s.local_id == id)
+    {
+        ui.progress.submission = None;
     }
 }
 
@@ -154,12 +187,245 @@ mod tests {
     }
 
     #[test]
+    fn local_human_bubble_survives_echo_reply_and_terminal_phases() {
+        for phase in [Phase::Done, Phase::Accepted] {
+            let mut ui = sample();
+            ui.bubbles.clear();
+            ui.input = "hey".into();
+            ui.cursor = 3;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            super::super::input::room_key(
+                &mut ui,
+                super::super::tests::enter(),
+                &mut Vec::new(),
+                &mut None,
+                Some(&tx),
+                &mut None,
+            );
+            let crate::protocol::ClientMsg::Say { id, .. } = rx.try_recv().unwrap() else {
+                panic!("expected Say");
+            };
+            assert!(ui.input.is_empty());
+            assert!(text(&ui).contains("hey"));
+            assert_static_transcript(&ui);
+            let receipt = || ServerMsg::Msg {
+                id: id.clone(),
+                scope: Scope::Room,
+                from: "alice".into(),
+                to: None,
+                text: "hey".into(),
+                ts: now_ms(),
+            };
+            apply_server(&mut ui, receipt());
+            apply_server(&mut ui, receipt());
+            assert_eq!(
+                ui.bubbles
+                    .iter()
+                    .filter(|b| b.kind == Kind::Human && b.text == "hey")
+                    .count(),
+                1
+            );
+            assert!(ui.pending_send.is_empty());
+            apply_server(
+                &mut ui,
+                ServerMsg::Prog {
+                    job_id: "reply-job".into(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    runner: "rumi".into(),
+                    to: None,
+                    phase: Phase::Done,
+                    text: "在。".into(),
+                    ts: now_ms(),
+                },
+            );
+            apply_server(
+                &mut ui,
+                ServerMsg::Prog {
+                    job_id: id,
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    runner: "rumi".into(),
+                    to: None,
+                    phase,
+                    text: "已处理".into(),
+                    ts: now_ms(),
+                },
+            );
+            assert!(text(&ui).contains("hey"));
+            assert!(text(&ui).contains("在。"));
+            assert_eq!(
+                ui.bubbles
+                    .iter()
+                    .filter(|b| b.kind == Kind::Human && b.text == "hey")
+                    .count(),
+                1
+            );
+            assert_static_transcript(&ui);
+        }
+    }
+
+    #[test]
+    fn pending_bubbles_restore_without_touching_confirmed_or_other_sends() {
+        for disconnect in [false, true] {
+            let mut ui = sample();
+            ui.bubbles.clear();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            super::super::commands::handle_cmd(&mut ui, "已确认", Some(&tx), &mut None);
+            let crate::protocol::ClientMsg::Say { id, .. } = rx.try_recv().unwrap() else {
+                panic!("expected Say");
+            };
+            apply_server(
+                &mut ui,
+                ServerMsg::Msg {
+                    id,
+                    scope: Scope::Room,
+                    from: "alice".into(),
+                    to: None,
+                    text: "已确认".into(),
+                    ts: now_ms(),
+                },
+            );
+            super::super::commands::handle_cmd(&mut ui, "未确认", Some(&tx), &mut None);
+            rx.try_recv().unwrap();
+            assert!(text(&ui).contains("未确认"));
+            if disconnect {
+                super::super::commands::restore_pending_sends(&mut ui);
+            } else {
+                apply_server(
+                    &mut ui,
+                    ServerMsg::Err {
+                        message: "拒收".into(),
+                    },
+                );
+            }
+            assert_eq!(ui.input, "未确认");
+            assert!(!text(&ui).contains("未确认"));
+            assert!(text(&ui).contains("已确认"));
+        }
+    }
+
+    #[test]
+    fn overlapping_sends_match_by_id_and_disconnect_restores_all_unconfirmed() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        for _ in 0..3 {
+            super::super::commands::handle_cmd(&mut ui, "相同", Some(&tx), &mut None);
+        }
+        let ids = (0..3)
+            .map(|_| match rx.try_recv().unwrap() {
+                crate::protocol::ClientMsg::Say { id, .. } => id,
+                _ => panic!("expected Say"),
+            })
+            .collect::<Vec<_>>();
+        apply_server(
+            &mut ui,
+            ServerMsg::Msg {
+                id: ids[1].clone(),
+                scope: Scope::Room,
+                from: "alice".into(),
+                to: None,
+                text: "相同".into(),
+                ts: now_ms(),
+            },
+        );
+        assert_eq!(ui.pending_send.len(), 2);
+        super::super::commands::restore_pending_sends(&mut ui);
+        assert_eq!(ui.input, "相同\n相同");
+        assert_eq!(
+            ui.bubbles
+                .iter()
+                .filter(|b| b.kind == Kind::Human && b.text == "相同")
+                .count(),
+            1
+        );
+        assert_eq!(ui.bubbles[0].job_id.as_deref(), Some(ids[1].as_str()));
+    }
+
+    #[test]
+    fn rejection_removes_only_the_oldest_unconfirmed_send() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        for message in ["第一条", "第二条"] {
+            super::super::commands::handle_cmd(&mut ui, message, Some(&tx), &mut None);
+            rx.try_recv().unwrap();
+        }
+        apply_server(
+            &mut ui,
+            ServerMsg::Err {
+                message: "拒收".into(),
+            },
+        );
+        assert_eq!(ui.input, "第一条");
+        assert!(!text(&ui).contains("第一条"));
+        assert!(text(&ui).contains("第二条"));
+        assert!(pool_line(&ui, 100).to_string().contains("发送中"));
+        assert_eq!(ui.pending_send.len(), 1);
+    }
+
+    #[test]
+    fn image_and_dm_sends_use_the_same_local_bubble_and_echo_id() {
+        for image in [false, true] {
+            let mut ui = sample();
+            ui.bubbles.clear();
+            ui.view = View::Dm("bob".into());
+            ui.input = "看一下".into();
+            ui.cursor = ui.input.chars().count();
+            if image {
+                ui.images.push(super::super::tests::image());
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            super::super::input::room_key(
+                &mut ui,
+                super::super::tests::enter(),
+                &mut Vec::new(),
+                &mut None,
+                Some(&tx),
+                &mut None,
+            );
+            let id = match rx.try_recv().unwrap() {
+                crate::protocol::ClientMsg::Dm { id, .. }
+                | crate::protocol::ClientMsg::Ask { id, .. } => id,
+                _ => panic!("expected DM or image request"),
+            };
+            assert!(text(&ui).contains("看一下"));
+            apply_server(
+                &mut ui,
+                ServerMsg::Msg {
+                    id,
+                    scope: Scope::Dm,
+                    from: "alice".into(),
+                    to: Some("bob".into()),
+                    text: if image {
+                        "看一下 [图片]"
+                    } else {
+                        "看一下"
+                    }
+                    .into(),
+                    ts: now_ms(),
+                },
+            );
+            assert_eq!(
+                ui.bubbles.iter().filter(|b| b.kind == Kind::Human).count(),
+                1
+            );
+            assert!(ui.pending_send.is_empty());
+            assert!(ui.progress.submission.is_none());
+            assert!(text(&ui).contains("看一下"));
+        }
+    }
+
+    #[test]
     fn sending_feedback_bridges_ack_to_its_execution_without_claiming_a_slot() {
         let mut ui = sample();
         ui.bubbles.clear();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         super::super::commands::handle_cmd(&mut ui, "新问题", Some(&tx), &mut None);
-        assert!(rx.try_recv().is_ok());
+        let crate::protocol::ClientMsg::Say { id, .. } = rx.try_recv().unwrap() else {
+            panic!("expected Say");
+        };
         let line = pool_line(&ui, 100).to_string();
         assert!(
             line.starts_with(" ○/○/○") && line.contains("发送中"),
@@ -168,7 +434,7 @@ mod tests {
         apply_server(
             &mut ui,
             ServerMsg::Msg {
-                id: "request".into(),
+                id: id.clone(),
                 scope: Scope::Room,
                 from: "alice".into(),
                 to: None,
@@ -182,7 +448,7 @@ mod tests {
         ui.view = View::Dm("bob".into());
         assert!(!pool_line(&ui, 100).to_string().contains("等待处理"));
         ui.view = View::Room;
-        snapshot(&mut ui, &[("job", "request")]);
+        snapshot(&mut ui, &[("job", &id)]);
         apply_server(
             &mut ui,
             ServerMsg::Prog {
@@ -213,7 +479,7 @@ mod tests {
             super::super::commands::handle_cmd(&mut ui, "保留消息", Some(&tx), &mut None);
             rx.try_recv().unwrap();
             if disconnect {
-                super::super::commands::restore_pending_send(&mut ui);
+                super::super::commands::restore_pending_sends(&mut ui);
             } else {
                 apply_server(
                     &mut ui,
@@ -228,11 +494,13 @@ mod tests {
         }
         ui.input.clear();
         super::super::commands::handle_cmd(&mut ui, "重复消息", Some(&tx), &mut None);
-        rx.try_recv().unwrap();
+        let crate::protocol::ClientMsg::Say { id, .. } = rx.try_recv().unwrap() else {
+            panic!("expected Say");
+        };
         apply_server(
             &mut ui,
             ServerMsg::Msg {
-                id: "duplicate".into(),
+                id: id.clone(),
                 scope: Scope::Room,
                 from: "alice".into(),
                 to: None,
@@ -243,7 +511,7 @@ mod tests {
         apply_server(
             &mut ui,
             ServerMsg::Prog {
-                job_id: "duplicate".into(),
+                job_id: id,
                 scope: Scope::Room,
                 asker: "alice".into(),
                 runner: "rumi-bot".into(),

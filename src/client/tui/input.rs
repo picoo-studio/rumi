@@ -125,12 +125,13 @@ pub(super) fn submit_images(
         },
     };
     let room = to.is_none();
+    let id = super::activity::message_id();
     let msg = ClientMsg::Ask {
         text: text.clone(),
         to,
         runner,
         images: ui.images.clone(),
-        id: String::new(),
+        id: id.clone(),
     };
     if let Err(e) = crate::wire::frame_of(&msg) {
         ui.toast = format!("图片消息无法发送: {e}");
@@ -142,8 +143,8 @@ pub(super) fn submit_images(
     }
     history.push(text.clone());
     *hist_pos = None;
-    super::activity::sending(ui, &text, room);
-    ui.pending_send = Some(text);
+    super::activity::sending(ui, &text, room, &id);
+    ui.pending_send.push_back(PendingSend { id, text });
     ui.input.clear();
     ui.images.clear();
     ui.cursor = 0;
@@ -791,7 +792,7 @@ mod boundary_tests {
             assert!(ui.comp_key.is_empty());
             assert_eq!(hist.pos, None);
             assert_eq!(hist.items, vec!["旧消息"]);
-            assert!(ui.pending_send.is_none());
+            assert!(ui.pending_send.is_empty());
             assert!(matches!(
                 rx.try_recv(),
                 Err(mpsc::error::TryRecvError::Empty)
@@ -817,7 +818,7 @@ mod boundary_tests {
         assert_eq!(ui.input, "前\n后");
         assert_eq!(ui.images, vec![image()]);
         assert!(hist.items.is_empty());
-        assert!(ui.pending_send.is_none());
+        assert!(ui.pending_send.is_empty());
         assert!(matches!(
             rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)

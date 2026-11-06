@@ -114,7 +114,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         scroll: 0,
         follow: true,
         toast: String::new(),
-        pending_send: None,
+        pending_send: VecDeque::new(),
         accept_dm: opts.accept_dm,
         allow_tools: opts.allow_tools,
         queued: 0,
@@ -648,7 +648,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             Note::Down(why) => {
                 ui.task_pool = None;
-                commands::restore_pending_send(&mut ui);
+                commands::restore_pending_sends(&mut ui);
                 let had_voices = !voices.is_empty();
                 if suspend(&mut inflight, &mut side, &mut backgrounds, &mut queue) || had_voices {
                     reissue_wait = 0;

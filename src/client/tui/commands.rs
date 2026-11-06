@@ -94,7 +94,6 @@ pub(super) fn handle_cmd(
         } else {
             "还没连上，发不出去".into()
         };
-        ui.pending_send = None;
         restore_draft(ui, text);
         return false;
     }
@@ -102,24 +101,20 @@ pub(super) fn handle_cmd(
         match route {
             AgentRoute::Bad(msg) => {
                 ui.toast = msg;
-                ui.pending_send = None;
-                ui.progress.submission = None;
                 restore_draft(ui, text);
             }
-            AgentRoute::Mine => sent(ui, text, send_ask(net_tx, text, None), true),
-            AgentRoute::Peer(to) => sent(ui, text, send_ask(net_tx, text, Some(&to)), true),
-            AgentRoute::Rumi => sent(ui, text, send_ask(net_tx, text, Some(RUMI)), true),
+            AgentRoute::Mine => send_chat(ui, text, net_tx, None, true),
+            AgentRoute::Peer(to) => send_chat(ui, text, net_tx, Some(&to), true),
+            AgentRoute::Rumi => send_chat(ui, text, net_tx, Some(RUMI), true),
         }
         return false;
     }
     // 房间里没写 @ 的话，当作 @rumi。斜杠命令和已有 @ 走上面。私信仍发给对方。
     if matches!(ui.view, View::Room) {
-        let ok = send_ask(net_tx, text, Some(RUMI));
-        sent(ui, text, ok, true);
+        send_chat(ui, text, net_tx, Some(RUMI), true);
         return false;
     }
-    let ok = send_current(ui, net_tx, text, false);
-    sent(ui, text, ok, false);
+    send_chat(ui, text, net_tx, None, false);
     false
 }
 
@@ -132,21 +127,59 @@ pub(super) fn restore_draft(ui: &mut UiState, text: &str) {
 
 /// hub 拒收或断线时：把尚未确认的原文放回输入框。
 pub(super) fn restore_pending_send(ui: &mut UiState) {
-    ui.progress.submission = None;
-    if let Some(draft) = ui.pending_send.take() {
-        restore_draft(ui, &draft);
+    if let Some(pending) = ui.pending_send.pop_front() {
+        ui.bubbles.retain(|bubble| {
+            bubble.kind != Kind::Human || bubble.job_id.as_deref() != Some(&pending.id)
+        });
+        super::activity::forget_submission(ui, &pending.id);
+        restore_draft(ui, &pending.text);
     }
+}
+
+pub(super) fn restore_pending_sends(ui: &mut UiState) {
+    let drafts = ui
+        .pending_send
+        .iter()
+        .map(|p| p.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    while let Some(pending) = ui.pending_send.pop_front() {
+        ui.bubbles.retain(|bubble| {
+            bubble.kind != Kind::Human || bubble.job_id.as_deref() != Some(&pending.id)
+        });
+        super::activity::forget_submission(ui, &pending.id);
+    }
+    if !drafts.is_empty() {
+        restore_draft(ui, &drafts);
+    }
+}
+
+fn send_chat(
+    ui: &mut UiState,
+    text: &str,
+    net_tx: Option<&mpsc::Sender<ClientMsg>>,
+    runner: Option<&str>,
+    room: bool,
+) {
+    let id = super::activity::message_id();
+    let ok = if room {
+        send_ask(net_tx, text, runner, &id)
+    } else {
+        send_current(ui, net_tx, text, false, &id)
+    };
+    sent(ui, text, ok, room, id);
 }
 
 /// 发送失败不静默：提示并把原文放回输入框。
 /// 本地入队成功则记下 pending，等 Msg 回音或 Err/断线再处理。
-fn sent(ui: &mut UiState, text: &str, ok: bool, room: bool) {
+fn sent(ui: &mut UiState, text: &str, ok: bool, room: bool, id: String) {
     if ok {
-        ui.pending_send = Some(text.to_string());
-        super::activity::sending(ui, text, room);
+        super::activity::sending(ui, text, room, &id);
+        ui.pending_send.push_back(PendingSend {
+            id,
+            text: text.into(),
+        });
     } else {
-        ui.pending_send = None;
-        ui.progress.submission = None;
         ui.toast = "没发出去（还没连上或队列满），消息留在输入框".into();
         restore_draft(ui, text);
     }
@@ -192,6 +225,7 @@ pub(super) fn send_current(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     text: &str,
     ask: bool,
+    id: &str,
 ) -> bool {
     let Some(tx) = net_tx else {
         return false;
@@ -201,13 +235,13 @@ pub(super) fn send_current(
             text: text.into(),
             ask,
             runner: None,
-            id: String::new(),
+            id: id.into(),
         },
         View::Dm(peer) => ClientMsg::Dm {
             to: peer.clone(),
             text: text.into(),
             ask,
-            id: String::new(),
+            id: id.into(),
         },
     };
     tx.try_send(msg).is_ok()
@@ -231,7 +265,7 @@ pub(super) fn hand_error(
         ui.toast = "还没连上，丢不出去".into();
         return true;
     }
-    ui.toast = if send_ask(net_tx, &text, Some(RUMI)) {
+    ui.toast = if send_ask(net_tx, &text, Some(RUMI), "") {
         "已丢给 rumi"
     } else {
         "没丢出去，稍后再试"
@@ -246,6 +280,7 @@ pub(super) fn send_ask(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     text: &str,
     runner: Option<&str>,
+    id: &str,
 ) -> bool {
     let Some(tx) = net_tx else {
         return false;
@@ -254,7 +289,7 @@ pub(super) fn send_ask(
         text: text.into(),
         ask: true,
         runner: runner.map(str::to_string),
-        id: String::new(),
+        id: id.into(),
     })
     .is_ok()
 }
@@ -621,7 +656,10 @@ mod boundary_tests {
     #[test]
     fn hub_err_restores_pending_send_into_empty_input() {
         let mut ui = sample();
-        ui.pending_send = Some("被 hub 拒收的话".into());
+        ui.pending_send.push_back(PendingSend {
+            id: "1".into(),
+            text: "被 hub 拒收的话".into(),
+        });
         ui.input.clear();
         ui.cursor = 0;
         apply_server(
@@ -632,14 +670,17 @@ mod boundary_tests {
         );
         assert_eq!(ui.input, "被 hub 拒收的话");
         assert_eq!(ui.cursor, ui.input.chars().count());
-        assert!(ui.pending_send.is_none());
+        assert!(ui.pending_send.is_empty());
         assert!(ui.toast.contains("不在线"));
     }
 
     #[test]
     fn hub_err_does_not_clobber_typed_input() {
         let mut ui = sample();
-        ui.pending_send = Some("旧消息".into());
+        ui.pending_send.push_back(PendingSend {
+            id: "1".into(),
+            text: "旧消息".into(),
+        });
         ui.input = "正在改".into();
         ui.cursor = ui.input.chars().count();
         apply_server(
@@ -649,14 +690,17 @@ mod boundary_tests {
             },
         );
         assert_eq!(ui.input, "正在改");
-        assert!(ui.pending_send.is_none());
+        assert!(ui.pending_send.is_empty());
     }
 
     #[test]
     fn own_msg_ack_clears_pending_send() {
         let mut ui = sample();
         ui.name = "永杰".into();
-        ui.pending_send = Some("已发出".into());
+        ui.pending_send.push_back(PendingSend {
+            id: "1".into(),
+            text: "已发出".into(),
+        });
         apply_server(
             &mut ui,
             ServerMsg::Msg {
@@ -668,7 +712,7 @@ mod boundary_tests {
                 ts: 1,
             },
         );
-        assert!(ui.pending_send.is_none());
+        assert!(ui.pending_send.is_empty());
         assert!(ui.input.is_empty());
     }
 
@@ -678,7 +722,10 @@ mod boundary_tests {
         let mut ui = sample();
         ui.input.clear();
         handle_cmd(&mut ui, "房间默认问 rumi", Some(&tx), &mut None);
-        assert_eq!(ui.pending_send.as_deref(), Some("房间默认问 rumi"));
+        assert_eq!(
+            ui.pending_send.front().map(|p| p.text.as_str()),
+            Some("房间默认问 rumi")
+        );
         assert!(ui.input.is_empty());
         assert!(matches!(
             rx.try_recv(),
