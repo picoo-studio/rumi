@@ -21,7 +21,6 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::Frame;
 use ratatui::Terminal;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -41,6 +40,7 @@ mod clipboard;
 mod composer;
 mod frame;
 mod paint;
+mod progress;
 mod status;
 mod suggest;
 mod task_view;
@@ -147,8 +147,21 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         active_toggle: None,
         tasks: tasks::State::default(),
         term_links: term_links::State::default(),
+        progress: progress::State::default(),
     };
     let mut net_tx: Option<mpsc::Sender<ClientMsg>> = None;
+    let (link_tx, mut link_rx) = mpsc::channel(8);
+    let link_bridge = match crate::client::term_uri::Bridge::start(link_tx) {
+        Ok(bridge) => {
+            ui.term_links.source = Some(bridge.source().into());
+            Some(bridge)
+        }
+        Err(error) => {
+            crate::log_err(&opts.data, &format!("外部终端链接入口不可用: {error}"));
+            ui.toast = "外部链接入口不可用；可用应用内单击与键盘".into();
+            None
+        }
+    };
     let mut recon_fails: u32 = 0;
     let mut up_at: Option<Instant> = None;
     let recon_gen = Arc::new(AtomicU64::new(0));
@@ -185,14 +198,18 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     }
 
     loop {
-        term.draw(|f| draw(f, &mut ui))?;
+        term.draw(&mut ui)?;
         let thinking = ui
             .bubbles
             .iter()
             .any(|b| visible(b, &ui) && matches!(b.phase, Phase::Thinking | Phase::Streaming));
+        let confirmation_wait = term_links::confirmation_wait(&ui);
         let note = tokio::select! {
             biased;
             note = rx.recv() => note,
+            request = link_rx.recv(), if link_bridge.is_some() && !link_rx.is_closed() => {
+                request.map(Note::TermOpen)
+            }
             _ = voice_rx.changed() => {
                 let pulse = voice_rx.borrow().clone();
                 if !pulse.name.is_empty() {
@@ -209,10 +226,19 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 ui.spin = ui.spin.wrapping_add(1);
                 continue;
             }
+            _ = tokio::time::sleep(Duration::from_secs(1)), if progress::enabled(&ui) => {
+                continue;
+            }
+            _ = tokio::time::sleep(confirmation_wait.unwrap_or_default()), if confirmation_wait.is_some() => {
+                continue;
+            }
         };
         ui.spin = ui.spin.wrapping_add(1);
         let Some(note) = note else { break };
         match note {
+            Note::TermOpen(request) => {
+                term_links::handle_external_request(&mut ui, net_tx.as_ref(), request);
+            }
             Note::Key(ev) => {
                 if handle_key(&mut ui, ev, &mut input_hist, net_tx.as_ref(), &mut inflight) {
                     break;
@@ -220,7 +246,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 if ui.want_reload {
                     ui.want_reload = false;
                     ui.toast = "重启 hub 和 TUI".into();
-                    term.draw(|f| draw(f, &mut ui))?;
+                    term.draw(&mut ui)?;
                     match crate::cli::reload_hub_force(
                         &opts.host,
                         opts.port,

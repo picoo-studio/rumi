@@ -920,12 +920,20 @@ async fn task_titles_publish_repeated_plan_updates_and_reload_on_reconnect() {
     };
     for (title, meta_only) in [("A", true), ("B", false), ("C", true)] {
         let goal = format!("{title}\ncomplete goal");
+        let results = vec![crate::protocol::AcceptanceResult {
+            text: "verified check".into(),
+            result: if title == "A" { "unverified" } else { "pass" }.into(),
+            evidence: if title == "A" { "" } else { "targeted test:42" }.into(),
+            ..Default::default()
+        }];
         worker
             .send(&ClientMsg::Plan {
                 job_id: job_id.clone(),
                 items: Vec::new(),
                 meta: Some(crate::protocol::PlanMeta {
                     goal: goal.clone(),
+                    acceptance: vec!["verified check".into(), "pending check".into()],
+                    acceptance_result: Some(results.clone()),
                     ..Default::default()
                 }),
                 meta_only,
@@ -941,9 +949,11 @@ async fn task_titles_publish_repeated_plan_updates_and_reload_on_reconnect() {
         };
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].goal, goal);
+        assert_eq!(tasks[0].acceptance_result, results);
         let rec = crate::jobs::task::load(&data, &tasks[0].id).unwrap();
         assert_eq!(rec.title, title);
         assert_eq!(rec.original_request, "original request");
+        assert_eq!(rec.acceptance_result, results);
     }
     drop(alice);
     let mut alice = Conn::join(hub.addr, "alice").await;
@@ -957,6 +967,10 @@ async fn task_titles_publish_repeated_plan_updates_and_reload_on_reconnect() {
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].title, "C");
     assert_eq!(tasks[0].goal, "C\ncomplete goal");
+    assert_eq!(tasks[0].acceptance.len(), 2);
+    assert_eq!(tasks[0].acceptance_result.len(), 1);
+    assert_eq!(tasks[0].acceptance_result[0].result, "pass");
+    assert_eq!(tasks[0].acceptance_result[0].evidence, "targeted test:42");
     hub.shutdown().await;
     drop((alice, worker));
     std::fs::remove_dir_all(data).unwrap();
@@ -1440,7 +1454,7 @@ async fn task_link_rejects_other_users_private_cleared_and_cyclic_targets() {
         .await;
         until(
             &mut alice,
-            |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("卡住了")),
+            |m| matches!(m, ServerMsg::Sys { text, .. } if text == "followup 待确认"),
         )
         .await;
         let rows = crate::jobs::query(
@@ -1791,6 +1805,228 @@ async fn rumi_question_keeps_other_agents_idle_until_explicit_handoff_and_allows
 }
 
 #[tokio::test]
+async fn completed_notice_keeps_details_and_terminal_signal_in_room_and_dm() {
+    for private in [false, true] {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        let mut coordinator = if private {
+            None
+        } else {
+            let mut conn = Conn::edit(hub.addr, "coordinator").await;
+            until(&mut conn, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+            Some(conn)
+        };
+        let mut alice = Conn::join(hub.addr, "alice").await;
+        until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+        alice
+            .send(&ClientMsg::Task {
+                text: "原始长目标".into(),
+                runner: "worker".into(),
+                to: private.then(|| "worker".into()),
+                priority: 2,
+                resources: Vec::new(),
+                depends_on: Vec::new(),
+            })
+            .await;
+        let ServerMsg::Job { job_id, scope, .. } =
+            until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(scope, if private { Scope::Dm } else { Scope::Room });
+        let mut record = crate::jobs::task::load(&data, &job_id).unwrap();
+        record.goal = "更新后的任务标题\n范围说明".into();
+        crate::jobs::task::save(&data, &record).unwrap();
+        let verified = record_verification(&data, &job_id, "worker");
+        worker
+            .send(&ClientMsg::Prog {
+                job_id: job_id.clone(),
+                scope,
+                asker: "alice".into(),
+                to: private.then(|| "worker".into()),
+                phase: Phase::Streaming,
+                text: "详细执行结果".into(),
+            })
+            .await;
+        result(&mut worker, &job_id, &format!("详细执行结果\n{verified}")).await;
+        let terminal = until(&mut alice, |msg| {
+            matches!(msg, ServerMsg::Prog { job_id: id, phase: Phase::Done, .. } if id == &job_id)
+        })
+        .await;
+        assert!(matches!(terminal, ServerMsg::Prog { text, .. } if text.is_empty()));
+        until(&mut alice, |msg| {
+            matches!(msg, ServerMsg::Prog {
+                job_id: id, phase: Phase::Accepted, scope: s, text, ..
+            } if id == &job_id && *s == scope && text == "更新后的任务标题 已完成")
+        })
+        .await;
+        let record = crate::jobs::task::load(&data, &job_id).unwrap();
+        assert_eq!(record.result.trim(), "详细执行结果");
+        let mut review_id = None;
+        if let Some(coordinator) = coordinator.as_mut() {
+            let ServerMsg::Job {
+                job_id: id, review, ..
+            } = until(coordinator, |msg| matches!(msg, ServerMsg::Job { .. })).await
+            else {
+                unreachable!()
+            };
+            assert!(review);
+            result(
+                coordinator,
+                &id,
+                "重复的完成回传\nRUMI_LOOP {\"decision\":\"done\"}",
+            )
+            .await;
+            timeout(WAIT, async {
+                loop {
+                    let rows = crate::jobs::query(
+                        &data,
+                        &crate::jobs::JobQuery {
+                            id: Some(id.clone()),
+                            limit: 1,
+                        },
+                    );
+                    if rows.first().is_some_and(|row| row.phase == "accepted") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            review_id = Some(id);
+        }
+        let record = crate::jobs::task::load(&data, &job_id).unwrap();
+        assert_eq!(record.status, crate::jobs::task::TaskStatus::Done);
+        assert!(crate::jobs::task::completion_error(&record).is_none());
+        let source = crate::jobs::query(
+            &data,
+            &crate::jobs::JobQuery {
+                id: Some(job_id.clone()),
+                limit: 1,
+            },
+        );
+        assert_eq!(source[0].result.trim(), "详细执行结果");
+        let mut replay =
+            Conn::enter_device(hub.addr, "alice", false, "replay", ClientKind::Desktop).await;
+        let ServerMsg::Ok { room, dm, .. } =
+            until(&mut replay, |msg| matches!(msg, ServerMsg::Ok { .. })).await
+        else {
+            unreachable!()
+        };
+        let notice = |item: &&Hist| {
+            matches!(item, Hist::Prog {
+            job_id: id, phase: Phase::Accepted, text, ..
+        } if id == &job_id && text == "更新后的任务标题 已完成")
+        };
+        assert_eq!(room.iter().filter(notice).count(), usize::from(!private));
+        assert_eq!(dm.iter().filter(notice).count(), usize::from(private));
+        assert!(!room.iter().chain(&dm).any(|item| matches!(
+            item, Hist::Prog { job_id: id, phase: Phase::Done | Phase::Error, text, .. }
+                if id == &job_id && !text.is_empty()
+        )));
+        assert!(!room.iter().any(|item| matches!(
+            item, Hist::Prog { job_id: id, text, .. }
+                if Some(id) == review_id.as_ref() && !text.is_empty()
+        )));
+        let mut outsider = Conn::join(hub.addr, "outsider").await;
+        let ServerMsg::Ok { room, dm, .. } =
+            until(&mut outsider, |msg| matches!(msg, ServerMsg::Ok { .. })).await
+        else {
+            unreachable!()
+        };
+        if private {
+            assert!(!room.iter().chain(&dm).any(|item| matches!(
+                item, Hist::Prog { job_id: id, .. } if id == &job_id
+            )));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn blocked_notice_uses_plan_title_and_keeps_terminal_reason_without_dialogue() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
+    until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut alice = Conn::join(hub.addr, "alice").await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    alice
+        .send(&ClientMsg::Task {
+            text: "原始长目标".into(),
+            runner: "worker".into(),
+            to: None,
+            priority: 2,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+        })
+        .await;
+    let ServerMsg::Job { job_id, .. } =
+        until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    let mut record = crate::jobs::task::load(&data, &job_id).unwrap();
+    record.goal = "更新后的任务标题\n范围说明".into();
+    crate::jobs::task::save(&data, &record).unwrap();
+    result(
+        &mut worker,
+        &job_id,
+        "重复助手正文\nRUMI_LOOP {\"decision\":\"blocked\",\"reason\":\"需要确认实施范围\"}",
+    )
+    .await;
+    let terminal = until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::Prog { job_id: id, phase: Phase::Done, .. } if id == &job_id)
+    })
+    .await;
+    assert!(matches!(terminal, ServerMsg::Prog { text, .. } if text.is_empty()));
+    until(
+        &mut alice,
+        |msg| matches!(msg, ServerMsg::Sys { text, .. } if text == "更新后的任务标题 待确认"),
+    )
+    .await;
+    let terminal = until(&mut alice, |msg| {
+        matches!(msg, ServerMsg::Prog { job_id: id, phase: Phase::Blocked, .. } if id == &job_id)
+    })
+    .await;
+    assert!(matches!(terminal, ServerMsg::Prog { text, .. } if text == "需要确认实施范围"));
+    let record = crate::jobs::task::load(&data, &job_id).unwrap();
+    assert_eq!(record.result, "需要确认实施范围");
+    assert_eq!(record.status, crate::jobs::task::TaskStatus::Blocked);
+    let mut replay = Conn::join(hub.addr, "replay").await;
+    let ServerMsg::Ok { room, .. } =
+        until(&mut replay, |msg| matches!(msg, ServerMsg::Ok { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        room.iter()
+            .filter(|item| matches!(item, Hist::Sys { text, .. }
+                if text == "更新后的任务标题 待确认"))
+            .count(),
+        1
+    );
+    assert!(!room.iter().any(|item| matches!(
+        item,
+        Hist::Prog { job_id: id, phase: Phase::Done | Phase::Error, text, .. }
+            if id == &job_id && !text.is_empty()
+    )));
+    assert!(!room.iter().any(|item| matches!(
+        item, Hist::Prog { text, .. } if text.contains("重复助手正文")
+    )));
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
 async fn pending_task_links_only_after_model_selection_and_stops_after_acceptance() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
@@ -1826,7 +2062,7 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
         .await;
     until(
         &mut asker,
-        |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("卡住了")),
+        |m| matches!(m, ServerMsg::Sys { text, .. } if text == "完成 TV 配置并验收 待确认"),
     )
     .await;
     assert!(!saw_job(&mut runner).await);
@@ -6088,9 +6324,7 @@ async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks(
             id: String::new(),
         })
         .await;
-        timeout(WAIT, started.notified())
-            .await
-            .unwrap();
+        timeout(WAIT, started.notified()).await.unwrap();
         if selected == 1 {
             owner
                 .send(&ClientMsg::Ready {
@@ -6150,9 +6384,7 @@ async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks(
         id: String::new(),
     })
     .await;
-    timeout(WAIT, started.notified())
-        .await
-        .unwrap();
+    timeout(WAIT, started.notified()).await.unwrap();
     owner
         .send(&ClientMsg::Mount {
             name: "coder".into(),
@@ -6191,9 +6423,7 @@ async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks(
         id: String::new(),
     })
     .await;
-    timeout(WAIT, started.notified())
-        .await
-        .unwrap();
+    timeout(WAIT, started.notified()).await.unwrap();
     owner.send(&ClientMsg::Clear { to: None }).await;
     until(&mut owner, |m| {
         matches!(
@@ -6232,9 +6462,7 @@ async fn local_agent_router_dispatches_once_and_preserves_coordinator_fallbacks(
         id: String::new(),
     })
     .await;
-    timeout(WAIT, started.notified())
-        .await
-        .unwrap();
+    timeout(WAIT, started.notified()).await.unwrap();
     let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
     assert!(matches!(&job, ServerMsg::Job { rumi: true, .. }));
     release.notify_one();
@@ -7088,6 +7316,7 @@ async fn confirmation_offline_answer_is_durable_and_reconnect_resumes_once() {
         budget: 4,
     });
     rec.confirmation = Some(TaskConfirmation {
+        withdrawn: false,
         step: 0,
         question: TaskQuestion {
             id: "confirm-root".into(),

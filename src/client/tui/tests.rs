@@ -151,6 +151,7 @@ pub(super) fn sample() -> UiState {
         active_toggle: None,
         tasks: tasks::State::default(),
         term_links: term_links::State::default(),
+        progress: super::progress::State::default(),
     }
 }
 

@@ -43,6 +43,14 @@ pub(crate) fn parse(args: &Value) -> Result<PlanUpdate, String> {
                 ok.ok_or(format!("Invalid rumi_plan: {key}"))?;
             }
         }
+        if let Some(value) = args.get("acceptance_result") {
+            let results: Vec<crate::protocol::AcceptanceResult> =
+                serde_json::from_value(value.clone())
+                    .map_err(|error| format!("Invalid rumi_plan acceptance_result: {error}"))?;
+            crate::protocol::validate_acceptance_results(&results)?;
+            m.acceptance_result = Some(results);
+            any = true;
+        }
         (any && !m.is_empty()).then_some(m)
     };
     let Some(raw) = args.get("items") else {
@@ -106,7 +114,7 @@ impl super::Tool for Plan {
     }
 
     fn description(&self) -> &'static str {
-        "Record the task in Rumi's task area. Simple task: set only goal + acceptance, no items. Multi-stage task: also send items as steps 1..N (complete list, not a diff) and update each step's status as you go (running/done/failed/skipped); at most one running. Done steps never go back to pending unless you set redo."
+        "Record the task in Rumi's task area. Simple task: set goal + acceptance, no items. Multi-stage task: send items as steps 1..N (complete list) and update statuses; at most one running. Done steps only reset with redo. Report acceptance_result as a complete verification snapshot: exact acceptance text, pass/fail/unverified, evidence, optional corresponding step number. Only evidence-backed pass checks an item; completing a step does not. Omit results to preserve them; [] clears them."
     }
 
     fn parameters(&self) -> Value {
@@ -117,6 +125,20 @@ impl super::Tool for Plan {
                 "scope": {"type": "string", "description": "范围：改哪里、落点"},
                 "no_go": {"type": "array", "items": {"type": "string"}, "description": "禁区"},
                 "acceptance": {"type": "array", "items": {"type": "string"}, "description": "可检查的验收项"},
+                "acceptance_result": {
+                    "type": "array",
+                    "description": "完整核对结果快照；省略保留，空数组清除。pass必须有对应验证证据。",
+                    "items": {
+                        "type": "object", "additionalProperties": false,
+                        "properties": {
+                            "text": {"type": "string", "description": "约定验收项原文"},
+                            "result": {"type": "string", "enum": ["pass", "fail", "unverified"]},
+                            "evidence": {"type": "string"},
+                            "step": {"type": "integer", "minimum": 1, "description": "对应任务步骤序号；任务级验证可省略"}
+                        },
+                        "required": ["text", "result", "evidence"]
+                    }
+                },
                 "items": {
                     "type": "array", "maxItems": 32,
                     "items": {
@@ -147,6 +169,35 @@ impl super::Tool for Plan {
 mod tests {
     use super::*;
     use crate::agent::tools::Tool;
+
+    #[test]
+    fn verification_snapshots_require_unique_checks_and_evidence_for_pass() {
+        let result = json!({"text":"check","result":"pass","evidence":"cargo test","step":2});
+        let update = parse(&json!({"acceptance_result":[result.clone()]})).unwrap();
+        assert!(update.meta_only);
+        assert_eq!(update.meta.unwrap().acceptance_result.unwrap()[0].step, 2);
+        assert_eq!(
+            parse(&json!({"acceptance_result":[]}))
+                .unwrap()
+                .meta
+                .unwrap()
+                .acceptance_result,
+            Some(vec![])
+        );
+        for invalid in [
+            json!([result.clone(), result.clone()]),
+            json!([{"text":"check","result":"pass","evidence":" "}]),
+            json!([{"text":"","result":"pass","evidence":"check"}]),
+            json!([{"text":"check","result":"done","evidence":"check"}]),
+            json!(null),
+        ] {
+            assert!(parse(&json!({"acceptance_result":invalid})).is_err());
+        }
+        assert!(parse(
+            &json!({"acceptance_result":[{"text":"check","result":"unverified","evidence":""}]})
+        )
+        .is_ok());
+    }
 
     #[test]
     fn task_area_plan_validates_structured_updates_and_can_clear() {

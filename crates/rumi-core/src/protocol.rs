@@ -137,6 +137,9 @@ pub enum ClientMsg {
     TaskAnswer {
         answer: TaskAnswer,
     },
+    TaskAnswerWithdraw {
+        answer: TaskAnswer,
+    },
     Task {
         text: String,
         runner: String,
@@ -359,6 +362,11 @@ pub struct Backend {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    TaskAnswerWithdrawReceipt {
+        answer: TaskAnswer,
+        accepted: bool,
+        error: Option<String>,
+    },
     TaskAnswerReceipt {
         task_id: String,
         question_id: String,
@@ -553,6 +561,9 @@ pub struct PlanMeta {
     pub scope: String,
     pub no_go: Vec<String>,
     pub acceptance: Vec<String>,
+    /// Omitted preserves results; an empty list clears them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceptance_result: Option<Vec<AcceptanceResult>>,
 }
 
 impl PlanMeta {
@@ -561,7 +572,39 @@ impl PlanMeta {
             && self.scope.trim().is_empty()
             && self.no_go.is_empty()
             && self.acceptance.is_empty()
+            && self.acceptance_result.is_none()
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcceptanceResult {
+    pub text: String,
+    pub result: String,
+    pub evidence: String,
+    /// Corresponding task step; zero means task-level verification.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub step: u32,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+pub fn validate_acceptance_results(results: &[AcceptanceResult]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for result in results {
+        if result.text.trim().is_empty() || !seen.insert(result.text.trim()) {
+            return Err("核对结果必须使用非空、不重复的验收项".into());
+        }
+        if !matches!(result.result.as_str(), "pass" | "fail" | "unverified") {
+            return Err("核对结果必须为 pass、fail 或 unverified".into());
+        }
+        if result.result == "pass" && result.evidence.trim().is_empty() {
+            return Err("核对通过必须提供对应验证证据".into());
+        }
+    }
+    Ok(())
 }
 
 /// 任务步骤状态。
@@ -795,6 +838,8 @@ impl std::error::Error for TaskAnswerError {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskConfirmation {
     #[serde(default)]
+    pub withdrawn: bool,
+    #[serde(default)]
     pub step: u32,
     pub question: TaskQuestion,
     pub answer: Option<TaskAnswer>,
@@ -843,6 +888,8 @@ pub struct Task {
     pub no_go: Vec<String>,
     #[serde(default)]
     pub acceptance: Vec<String>,
+    #[serde(default)]
+    pub acceptance_result: Vec<AcceptanceResult>,
     /// 定时任务 id（source=cron 时）；其它来源为空。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cron: String,

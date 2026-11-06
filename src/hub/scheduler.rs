@@ -31,6 +31,12 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
         if job.life != Life::Queued || job.foreground || job.chat || queue.contains_key(&job.id) {
             return Err(std::io::Error::other("待处理队列快照无效"));
         }
+        if crate::jobs::task::owner(data, &job.id)
+            .and_then(|id| crate::jobs::task::load(data, &id))
+            .is_some_and(|record| crate::jobs::task::answer_withdrawn(&record, &job.submission_id))
+        {
+            continue;
+        }
         queue.insert(job.id.clone(), job);
     }
     Ok(queue)
@@ -114,6 +120,16 @@ impl Inner {
             let Some(pending) = record.pending.first().cloned() else {
                 continue;
             };
+            if crate::jobs::task::answer_withdrawn(&record, &pending.submission_id) {
+                record.pending.remove(0);
+                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                    self.review_error(
+                        &record.source.from,
+                        &format!("撤回待办清理失败：{error}"),
+                    );
+                }
+                continue;
+            }
             // 确认回执与待办已落盘，但消费待办失败时，终态/重启后也不能再派一次。
             if record
                 .confirmation
@@ -2104,6 +2120,14 @@ impl Inner {
 
     pub(super) fn eligible(&self, job: &Job) -> bool {
         if job.held {
+            return false;
+        }
+        if crate::jobs::task::owner(&self.data, &job.id)
+            .and_then(|id| crate::jobs::task::load(&self.data, &id))
+            .is_some_and(|record| {
+                crate::jobs::task::answer_withdrawn(&record, &job.submission_id)
+            })
+        {
             return false;
         }
         let runner = if job.rumi { RUMI } else { &job.runner };

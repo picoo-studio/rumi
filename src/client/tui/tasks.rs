@@ -38,6 +38,8 @@ pub(super) struct State {
     detail: Rect,
     hits: Vec<(Rect, Action)>,
     answers: HashMap<(String, String), AnswerDraft>,
+    last_answer: Option<crate::protocol::TaskAnswer>,
+    withdrawing: bool,
     answer_focus: Option<(String, String, usize)>,
 }
 #[derive(Default, Clone)]
@@ -261,7 +263,24 @@ impl State {
         {
             draft.sent_ms = Some(crate::protocol::now_ms());
             draft.error.clear();
+            self.last_answer = draft.submission.clone();
+            self.withdrawing = false;
         }
+    }
+
+    pub(super) fn withdraw_receipt(
+        &mut self,
+        answer: &crate::protocol::TaskAnswer,
+        accepted: bool,
+    ) -> bool {
+        if self.last_answer.as_ref() != Some(answer) || !self.withdrawing {
+            return false;
+        }
+        self.withdrawing = false;
+        if accepted {
+            self.last_answer = None;
+        }
+        true
     }
 
     pub(super) fn clear_term_answer_submission(&mut self, task_id: &str, question_id: &str) {
@@ -882,12 +901,10 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let mut lines: Vec<Line> = Vec::new();
     let mut answer_hits = Vec::new();
     let mut focused_row = None;
-    let goal_last = detail.iter().rposition(|row| {
-        matches!(
-            row,
-            super::task_view::Detail::Title(_) | super::task_view::Detail::Goal(_)
-        )
-    });
+    let goal_last = detail
+        .iter()
+        .rposition(|row| matches!(row, super::task_view::Detail::Goal(_)));
+    let mut title_end = 0;
     let mut goal_start = 0;
     let mut goal_end = 0;
     let step_rows: Vec<usize> = detail
@@ -907,9 +924,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             && matches!(detail.get(index + 1), Some(Detail::Title(_)))
         {
             continue;
-        }
-        if matches!(line, Detail::Title(_)) {
-            goal_start = lines.len();
         }
         if let Detail::Addition {
             source, text, last, ..
@@ -1058,6 +1072,19 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             }
         }
         let start = lines.len();
+        let indent = match line {
+            Detail::Step(..) => text.split_once(". ").map_or(0, |(prefix, _)| {
+                unicode_width::UnicodeWidthStr::width(prefix) + 2
+            }),
+            Detail::Body(t) if !in_steps && (t.starts_with("[ ]: ") || t.starts_with("[x]: ")) => 5,
+            Detail::Meta(t) | Detail::Progress(t) | Detail::Body(t)
+                if in_steps && t.starts_with("  ") =>
+            {
+                4
+            }
+            _ => 0,
+        };
+        let indent = indent.min(width.saturating_sub(1));
         if let Some((_, index)) = &action {
             if ui
                 .tasks
@@ -1091,12 +1118,58 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                             ));
                         }
                     }
-                    spans.push(Span::styled(t.to_string(), style));
-                    paint::wrap_spans(spans, width)
+                    if indent == 0 {
+                        spans.push(Span::styled(t.to_string(), style));
+                        return paint::wrap_spans(spans, width);
+                    }
+                    let (prefix, body) = if row == 0 {
+                        let byte = t
+                            .char_indices()
+                            .find(|(byte, _)| {
+                                unicode_width::UnicodeWidthStr::width(&t[..*byte]) >= indent
+                            })
+                            .map_or(t.len(), |(byte, _)| byte);
+                        (&t[..byte], &t[byte..])
+                    } else {
+                        ("", t)
+                    };
+                    let continuation = format!(
+                        "{}{}",
+                        if in_steps && !current_step_last {
+                            "│ "
+                        } else {
+                            ""
+                        },
+                        " ".repeat(indent.saturating_sub(if in_steps && !current_step_last {
+                            2
+                        } else {
+                            0
+                        }))
+                    );
+                    paint::wrap_spans(vec![Span::styled(body.to_string(), style)], width - indent)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(wrapped_row, content)| {
+                            let mut spans = vec![Span::styled(
+                                if row == 0 && wrapped_row == 0 {
+                                    prefix.to_string()
+                                } else {
+                                    continuation.clone()
+                                },
+                                style,
+                            )];
+                            spans.extend(content);
+                            spans
+                        })
+                        .collect()
                 })
                 .map(Line::from)
                 .collect::<Vec<_>>(),
         );
+        if matches!(line, Detail::Title(_)) {
+            title_end = lines.len();
+            goal_start = title_end;
+        }
         if Some(index) == goal_last {
             goal_end = lines.len();
         }
@@ -1105,10 +1178,16 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         }
     }
     let goal_rows = goal_end.saturating_sub(goal_start);
-    let height = detail_area.height as usize;
+    let title_height = title_end.min(detail_area.height as usize);
+    let body_area = Rect {
+        y: detail_area.y + title_height as u16,
+        height: detail_area.height.saturating_sub(title_height as u16),
+        ..detail_area
+    };
+    let height = body_area.height as usize;
     let preview = (height / 3).clamp(1, 6).min(
         height
-            .saturating_sub(lines.len().saturating_sub(goal_rows))
+            .saturating_sub(lines.len().saturating_sub(title_end + goal_rows))
             .max(1),
     );
     ui.tasks.goal_toggle = goal_rows > preview;
@@ -1164,37 +1243,47 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), parts[1]);
     ui.tasks.detail = columns[2];
+    let mut title_lines = lines;
+    let lines = title_lines.split_off(title_end);
     let content_length = lines.len();
-    ui.tasks.detail_max = content_length.saturating_sub(detail_area.height as usize);
+    ui.tasks.detail_max = if height == 0 {
+        0
+    } else {
+        content_length.saturating_sub(height)
+    };
     ui.tasks.detail_scroll = ui.tasks.detail_scroll.min(ui.tasks.detail_max);
-    if let Some(row) = focused_row {
+    if let Some(row) = focused_row
+        .filter(|_| height > 0)
+        .map(|row| row.saturating_sub(title_end))
+    {
         if row < ui.tasks.detail_scroll {
             ui.tasks.detail_scroll = row;
-        } else if row >= ui.tasks.detail_scroll + detail_area.height as usize {
-            ui.tasks.detail_scroll =
-                row.saturating_sub(detail_area.height.saturating_sub(1) as usize);
+        } else if row >= ui.tasks.detail_scroll + height {
+            ui.tasks.detail_scroll = row.saturating_sub(height - 1);
         }
     }
     for (start, end, action) in answer_hits {
-        let start = start.max(ui.tasks.detail_scroll);
-        let end = end.min(ui.tasks.detail_scroll + detail_area.height as usize);
+        let start = start.saturating_sub(title_end).max(ui.tasks.detail_scroll);
+        let end = end
+            .saturating_sub(title_end)
+            .min(ui.tasks.detail_scroll + height);
         if start < end {
             let y = start - ui.tasks.detail_scroll;
             ui.tasks.hits.push((
                 Rect {
-                    x: detail_area.x,
-                    y: detail_area.y + y as u16,
-                    width: detail_area.width,
+                    x: body_area.x,
+                    y: body_area.y + y as u16,
+                    width: body_area.width,
                     height: (end - start) as u16,
                 },
                 action,
             ));
         }
     }
-    let visible_lines: Vec<Line> = lines
+    let visible_lines: Vec<Line> = title_lines
         .into_iter()
-        .skip(ui.tasks.detail_scroll)
-        .take(detail_area.height as usize)
+        .take(title_height)
+        .chain(lines.into_iter().skip(ui.tasks.detail_scroll).take(height))
         .collect();
     ui.transcript_origin = (detail_area.x, detail_area.y);
     ui.transcript_size = (detail_area.width, detail_area.height);
@@ -1215,7 +1304,10 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     frame.render_widget(Paragraph::new(visible_lines), detail_area);
     paint::scrollbar(
         frame,
-        columns[2],
+        Rect {
+            width: columns[2].width,
+            ..body_area
+        },
         content_length,
         ui.tasks.detail_scroll,
         &ui.palette,
@@ -1275,6 +1367,40 @@ fn choose_answer(ui: &mut UiState, index: usize) {
 }
 
 fn submit_answer(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    submit_answer_inner(ui, net, false);
+}
+
+pub(super) fn submit_confirmed_answer(
+    ui: &mut UiState,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    target: &super::term_links::TermTarget,
+    text: &str,
+) -> Result<(), String> {
+    let key = (target.task_id.clone(), target.question_id.clone());
+    if answer_key(ui).as_ref() != Some(&key)
+        || !ui
+            .tasks
+            .answers
+            .get(&key)
+            .is_some_and(|draft| draft.choice == target.option_id && draft.text == text)
+    {
+        return Err("回答已变更，请重新确认".into());
+    }
+    submit_answer_inner(ui, net, true);
+    let draft = &ui.tasks.answers[&key];
+    if draft.sent_ms.is_some() {
+        Ok(())
+    } else {
+        Err(if draft.error.is_empty() {
+            "回答未提交，请重新确认".into()
+        } else {
+            draft.error.clone()
+        })
+    }
+}
+
+fn submit_answer_inner(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, confirmed: bool) {
+    super::term_links::sync(ui);
     let Some(key) = answer_key(ui) else { return };
     let Some(task) = ui.tasks.selected_task() else {
         return;
@@ -1291,6 +1417,10 @@ fn submit_answer(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
     }
     if task.status != "blocked" {
         ui.toast = "任务不处于等待确认状态".into();
+        return;
+    }
+    if let Err(message) = super::term_links::check_queue(ui, &key.0, &key.1, &question.version) {
+        ui.toast = message;
         return;
     }
     let draft = ui.tasks.answers.entry(key.clone()).or_default();
@@ -1310,6 +1440,18 @@ fn submit_answer(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
             draft.error = "回答不允许文本或超过16000字节".into();
             return;
         }
+    }
+    let choice = draft.choice.clone();
+    let text = draft.text.clone();
+    if !confirmed
+        && choice.as_ref().is_some_and(|option_id| {
+            super::term_links::confirm_option(ui, &key.0, option_id, Some(text.clone()))
+        })
+    {
+        return;
+    }
+    let draft = ui.tasks.answers.entry(key.clone()).or_default();
+    if draft.submission.is_none() {
         draft.submission = Some(crate::protocol::TaskAnswer {
             task_id: key.0,
             question_id: key.1,
@@ -1321,15 +1463,48 @@ fn submit_answer(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
     }
     let answer = draft.submission.as_ref().unwrap().clone();
     match net {
-        Some(net) if net.try_send(ClientMsg::TaskAnswer { answer }).is_ok() => {
+        Some(net) if net.try_send(ClientMsg::TaskAnswer { answer: answer.clone() }).is_ok() => {
             draft.sent_ms = Some(crate::protocol::now_ms());
             draft.error.clear();
+            ui.tasks.last_answer = Some(answer);
+            ui.tasks.withdrawing = false;
         }
         _ => {
             draft.sent_ms = None;
             draft.error = "回答没发出去，输入已保留，请重试".into();
         }
     }
+}
+
+pub(super) fn withdraw_key(
+    ui: &mut UiState,
+    key: KeyEvent,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+) -> bool {
+    if key.code != KeyCode::Char('u')
+        || !key.modifiers.is_empty()
+        || !ui.input.is_empty()
+        || !ui.images.is_empty()
+        || ui.tasks.page == Page::Cron
+        || ui.tasks.answer_focus.is_some()
+    {
+        return false;
+    }
+    if key.kind != KeyEventKind::Press {
+        return true;
+    }
+    let Some(answer) = ui.tasks.last_answer.clone() else {
+        ui.toast = "没有可撤回的上一次回复".into();
+        return true;
+    };
+    match net {
+        Some(net) if net.try_send(ClientMsg::TaskAnswerWithdraw { answer }).is_ok() => {
+            ui.tasks.withdrawing = true;
+            ui.toast = "正在撤回上一次回复；已执行的回复不能撤回".into();
+        }
+        _ => ui.toast = "撤回未送达，上一次回复已保留，请重试".into(),
+    }
+    true
 }
 
 pub(super) fn answer_paste(ui: &mut UiState, text: &str) {
@@ -2285,9 +2460,7 @@ mod tests {
                     assert_eq!(rendered.matches(&label).count(), 1, "{rendered}");
                     assert!(!list_text.contains(&label), "{list_text}");
                     assert!(!rendered.contains(&progress.label()), "{rendered}");
-                    assert!(
-                        ui.selectable_lines[0].starts_with(&format!("{label} goal-counter"))
-                    );
+                    assert!(ui.selectable_lines[0].starts_with(&format!("{label} goal-counter")));
                 } else {
                     assert!(!rendered.contains("轮"), "{rendered}");
                     assert_eq!(ui.selectable_lines[0], "goal-counter");
@@ -2354,8 +2527,7 @@ mod tests {
                         let copied = ui.selectable_lines.join("\n");
                         let unwrapped = copied.replace('\n', "");
                         assert!(
-                            unwrapped
-                                .starts_with(&format!("{prefix}{}", title.replace('\n', ""))),
+                            unwrapped.starts_with(&format!("{prefix}{}", title.replace('\n', ""))),
                             "{copied}"
                         );
                         assert!(copied.contains("正文完整保留"), "{copied}");
@@ -2431,7 +2603,7 @@ mod tests {
             .unwrap();
         let text = super::super::tests::frame_text(&terminal);
         assert_eq!(ui.tasks.selected.as_deref(), Some("blocked"));
-        assert!(text.find("待确认·卡住").unwrap() < text.find("运行中").unwrap());
+        assert!(text.find("待裁断").unwrap() < text.find("运行中").unwrap());
         assert!(text.find("运行中").unwrap() < text.find("待开始").unwrap());
         ui.tasks.selected = Some("high".into());
         terminal
@@ -2520,6 +2692,7 @@ mod tests {
             scope_note: String::new(),
             no_go: Vec::new(),
             acceptance: Vec::new(),
+            acceptance_result: Vec::new(),
             cron: String::new(),
             confirmation: None,
             iteration: None,
@@ -2638,6 +2811,7 @@ mod tests {
     fn confirmation_task(id: &str, question_id: &str) -> Task {
         let mut task = task(id, "blocked");
         task.confirmation = Some(crate::protocol::TaskConfirmation {
+            withdrawn: false,
             step: 0,
             question: crate::protocol::TaskQuestion {
                 id: question_id.into(),
@@ -2660,6 +2834,84 @@ mod tests {
             answer: None,
         });
         task
+    }
+
+    #[test]
+    fn dangerous_detail_answer_confirms_without_losing_text_or_creating_early_submission() {
+        let mut ui = super::super::tests::sample();
+        let mut question = super::super::term_links::sample_question();
+        question.allow_input = true;
+        question.options[0].cost = "会覆盖配置".into();
+        ui.tasks.sync(vec![super::super::term_links::sample_task(
+            "a", "alice", question,
+        )]);
+        open_task(&mut ui, "a");
+        choose_answer(&mut ui, 0);
+        let key = ("a".into(), "q-sample".into());
+        ui.tasks.answers.get_mut(&key).unwrap().text = "附加说明".into();
+        let (tx, mut rx) = mpsc::channel(8);
+        submit_answer(&mut ui, Some(&tx));
+        assert!(super::super::term_links::confirmation_pending(&ui));
+        assert!(ui.tasks.answers[&key].submission.is_none());
+        assert!(rx.try_recv().is_err());
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(
+            super::super::tests::frame_text(&terminal).contains("将执行：拆分模块（会覆盖配置）")
+        );
+        assert!(super::super::term_links::confirmation_key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Some(&tx),
+        ));
+        let ClientMsg::TaskAnswer { answer } = rx.try_recv().unwrap() else {
+            panic!("expected bound detail answer");
+        };
+        assert_eq!(answer.task_id, "a");
+        assert_eq!(answer.question_id, "q-sample");
+        assert_eq!(answer.version, "v1");
+        assert_eq!(answer.choice.as_deref(), Some("small"));
+        assert_eq!(answer.text, "附加说明");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dangerous_detail_answer_cancel_or_changed_draft_never_sends() {
+        for changed in [false, true] {
+            let mut ui = super::super::tests::sample();
+            let mut question = super::super::term_links::sample_question();
+            question.options[0].cost = "不可恢复".into();
+            ui.tasks.sync(vec![super::super::term_links::sample_task(
+                "a", "alice", question,
+            )]);
+            open_task(&mut ui, "a");
+            choose_answer(&mut ui, 0);
+            let (tx, mut rx) = mpsc::channel(8);
+            submit_answer(&mut ui, Some(&tx));
+            if changed {
+                choose_answer(&mut ui, 1);
+            }
+            assert!(super::super::term_links::confirmation_key(
+                &mut ui,
+                KeyEvent::new(
+                    if changed {
+                        KeyCode::Enter
+                    } else {
+                        KeyCode::Esc
+                    },
+                    KeyModifiers::NONE
+                ),
+                Some(&tx),
+            ));
+            assert!(rx.try_recv().is_err());
+            assert!(ui.tasks.answers[&("a".into(), "q-sample".into())]
+                .submission
+                .is_none());
+            assert!(ui.toast.contains(if changed { "已变更" } else { "取消" }));
+        }
     }
 
     #[test]
@@ -2784,6 +3036,40 @@ mod tests {
         assert!(ui.tasks.answers[&("a".into(), "new".into())]
             .text
             .is_empty());
+    }
+
+    #[test]
+    fn queued_term_question_cannot_submit_from_task_detail() {
+        let mut ui = super::super::tests::sample();
+        let records = ["a", "b", "c"]
+            .map(|id| {
+                super::super::term_links::sample_task(
+                    id,
+                    "alice",
+                    super::super::term_links::sample_question(),
+                )
+            })
+            .to_vec();
+        ui.tasks.sync(records.clone());
+        super::super::term_links::sync(&mut ui);
+        open_task(&mut ui, "c");
+        choose_answer(&mut ui, 0);
+        let (tx, mut rx) = mpsc::channel(4);
+        submit_answer(&mut ui, Some(&tx));
+        assert_eq!(ui.toast, "排队中，前面还有 2 个");
+        assert!(rx.try_recv().is_err());
+        assert!(ui.tasks.answers[&("c".into(), "q-sample".into())]
+            .submission
+            .is_none());
+        let mut records = records;
+        records[0].status = "running".into();
+        ui.tasks.sync(records);
+        submit_answer(&mut ui, Some(&tx));
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer }
+            if answer.task_id == "c" && answer.choice.as_deref() == Some("small"))
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -2980,7 +3266,15 @@ mod tests {
         assert!(!click(&mut ui, None, 1, 1));
         assert!(!click(&mut ui, None, 1, 2));
         assert!(!click(&mut ui, None, 1, 3));
-        assert!(!text(&terminal).contains("goal-first"));
+        let current_transcript = super::super::transcript::lines(&ui, 120).0;
+        assert!(!current_transcript
+            .iter()
+            .any(|line| line.to_string().contains("goal-first")));
+        assert!(
+            text(&terminal).contains("goal-first"),
+            "current page needs task status, not task details"
+        );
+        assert!(!text(&terminal).contains("␣ 暂停/继续"));
         let tab = ui.tasks.tabs[1];
         assert!(click(&mut ui, None, tab.x, tab.y));
         terminal
@@ -3059,7 +3353,14 @@ mod tests {
             "{}",
             text(&terminal)
         );
-        assert!(!text(&terminal).contains("goal-first"));
+        assert!(
+            text(&terminal).contains("goal-first"),
+            "current status remains visible after returning"
+        );
+        assert!(!super::super::transcript::lines(&ui, 120)
+            .0
+            .iter()
+            .any(|line| line.to_string().contains("goal-first")));
         let mut hist = super::super::input::InputHist::default();
         for (chat, expected) in [(false, "/task "), (true, "/chat @worker ")] {
             ui.input.clear();
@@ -3886,11 +4187,16 @@ mod tests {
         assert!(list.right() < detail.x);
         assert_eq!(list.y, detail.y + 1);
         assert_eq!(list.height + 2, detail.height);
+        let detail_body = Rect {
+            y: detail.y + 1,
+            height: detail.height - 2,
+            ..detail
+        };
         let scrollbar_cell = |terminal: &Terminal<TestBackend>, area: Rect, row: u16| {
             let cell = &terminal.backend().buffer()[(area.right() - 1, row)];
             (cell.symbol().to_string(), cell.fg)
         };
-        for area in [list, detail] {
+        for area in [list, detail_body] {
             assert_eq!(
                 scrollbar_cell(&terminal, area, area.y),
                 ("│".into(), ui.palette.accent)
@@ -3907,7 +4213,7 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         assert_eq!(
-            scrollbar_cell(&terminal, detail, detail.y),
+            scrollbar_cell(&terminal, detail_body, detail_body.y),
             ("│".into(), ui.palette.dim)
         );
         assert_eq!(
@@ -3935,7 +4241,7 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         assert_eq!(
-            scrollbar_cell(&terminal, detail, detail.bottom() - 1),
+            scrollbar_cell(&terminal, detail_body, detail_body.bottom() - 1),
             ("│".into(), ui.palette.accent)
         );
         assert!(text(&terminal).contains("detail-099"));
@@ -4025,6 +4331,185 @@ mod tests {
         assert_eq!(row_style(&p, false, "done").fg, Some(p.dim));
         assert_eq!(row_style(&p, false, "accepted").fg, Some(p.dim));
         assert_ne!(p.mist, p.dim);
+    }
+
+    #[test]
+    fn sticky_goal_title_keeps_all_rows_while_body_scrolls_and_resizes() {
+        let mut ui = super::super::tests::sample();
+        let mut record = task("sticky", "inflight");
+        record.title = format!("{}\n第二行标题", "目标标题".repeat(12));
+        record.goal = (0..80).map(|i| format!("body-{i:03}\n")).collect();
+        record.iteration = Some(crate::protocol::TaskIteration {
+            current: 12,
+            total: None,
+            budget: 1,
+        });
+        let original = record.clone();
+        ui.tasks.sync(vec![record]);
+        open_task(&mut ui, "sticky");
+        let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+        for (width, height) in [(120, 35), (72, 28), (100, 24), (120, 35)] {
+            terminal.backend_mut().resize(width, height);
+            terminal.autoresize().unwrap();
+            ui.tasks.detail_scroll = 0;
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let expected: Vec<String> = format!("[R12] {}", original.title)
+                .lines()
+                .flat_map(|line| {
+                    paint::wrap_spans(
+                        vec![Span::raw(line.to_string())],
+                        ui.transcript_size.0 as usize,
+                    )
+                })
+                .map(|spans| spans.iter().map(|span| span.content.as_ref()).collect())
+                .collect();
+            assert!(expected.len() > 1);
+            assert_eq!(ui.selectable_lines[..expected.len()], expected);
+            assert!(ui.tasks.goal_toggle);
+            assert!(text(&terminal).contains("展开目标 e"));
+            if ui.tasks.expanded_goal.is_none() {
+                toggle_goal(&mut ui);
+            }
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let body_height = ui.transcript_size.1 as usize - expected.len();
+            let max_scroll = ui.tasks.detail_max;
+            assert!(max_scroll > 0);
+            let area = ui.tasks.detail;
+            for _ in 0..max_scroll / 3 + 2 {
+                wheel(&mut ui, area.x, area.y, MouseEventKind::ScrollDown);
+            }
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert_eq!(ui.tasks.detail_scroll, max_scroll);
+            assert_eq!(ui.selectable_lines[..expected.len()], expected);
+            let copied = ui.selectable_lines.join("\n");
+            assert!(copied.contains("body-079"), "{copied}");
+            assert!(!copied.contains("body-000"), "{copied}");
+            assert_eq!(ui.selectable_lines.len(), expected.len() + body_height);
+            let (x, y) = ui.transcript_origin;
+            for row in 0..expected.len() {
+                assert!(terminal.backend().buffer()[(x, y + row as u16)]
+                    .modifier
+                    .contains(Modifier::BOLD));
+                assert_eq!(
+                    terminal.backend().buffer()[(area.right() - 1, y + row as u16)].symbol(),
+                    " ",
+                    "scrollbar must not overlap the title"
+                );
+            }
+            toggle_goal(&mut ui);
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert_eq!(ui.selectable_lines[..expected.len()], expected);
+            assert_eq!(ui.tasks.detail_scroll, 0);
+        }
+        assert_eq!(ui.tasks.selected_task().unwrap().title, original.title);
+        assert_eq!(ui.tasks.selected_task().unwrap().goal, original.goal);
+        assert!(!ui.want_restart && !ui.want_reload);
+    }
+
+    #[test]
+    fn sticky_goal_title_preserves_confirmation_focus_and_hit_coordinates() {
+        let mut ui = super::super::tests::sample();
+        let mut record = confirmation_task("sticky", "qa");
+        record.from = ui.name.clone();
+        record.title = "多行固定标题\n第二行标题".into();
+        record.goal = "正文\n".repeat(80);
+        ui.tasks.sync(vec![record]);
+        open_task(&mut ui, "sticky");
+        ui.tasks.expanded_goal = Some("sticky".into());
+        let mut terminal = Terminal::new(TestBackend::new(120, 28)).unwrap();
+        for (width, height) in [(120, 28), (80, 24), (140, 35)] {
+            terminal.backend_mut().resize(width, height);
+            terminal.autoresize().unwrap();
+            focus_answer(&mut ui, 1);
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert!(ui.tasks.detail_scroll > 0);
+            let hit = ui
+                .tasks
+                .hits
+                .iter()
+                .find_map(|(area, action)| {
+                    matches!(action, Action::AnswerChoice(1)).then_some(*area)
+                })
+                .unwrap();
+            let (x, y) = ui.transcript_origin;
+            assert!(hit.y >= y + 2);
+            let row = (hit.y - y) as usize;
+            assert!(ui.selectable_lines[row].contains("其他范围"));
+            assert!(terminal.backend().buffer()[(x, hit.y)]
+                .modifier
+                .contains(Modifier::REVERSED));
+            let draft = ui.tasks.answers[&("sticky".into(), "qa".into())]
+                .choice
+                .clone();
+            assert!(click(&mut ui, None, x, y));
+            assert_eq!(
+                ui.tasks.answers[&("sticky".into(), "qa".into())].choice,
+                draft
+            );
+            assert!(click(&mut ui, None, hit.x, hit.y));
+            assert_eq!(
+                ui.tasks.answers[&("sticky".into(), "qa".into())]
+                    .choice
+                    .as_deref(),
+                Some("2")
+            );
+            focus_answer(&mut ui, 2);
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let hit = ui
+                .tasks
+                .hits
+                .iter()
+                .find_map(|(area, action)| matches!(action, Action::AnswerInput).then_some(*area))
+                .unwrap();
+            assert!(ui.selectable_lines[(hit.y - y) as usize].starts_with("输入："));
+        }
+    }
+
+    #[test]
+    fn sticky_goal_title_taller_than_viewport_clips_without_body_hits_and_recovers() {
+        let mut ui = super::super::tests::sample();
+        let mut record = confirmation_task("tall", "qa");
+        record.title = (0..30).map(|i| format!("title-{i:02}\n")).collect();
+        record.goal = "body-after-title".into();
+        ui.tasks.sync(vec![record]);
+        open_task(&mut ui, "tall");
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        focus_answer(&mut ui, 1);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert_eq!((ui.tasks.detail_scroll, ui.tasks.detail_max), (0, 0));
+        assert!(ui.selectable_lines[0].starts_with("title-00"));
+        assert!(!ui.selectable_lines.join("\n").contains("body-after-title"));
+        assert!(!ui.tasks.hits.iter().any(|(_, action)| matches!(
+            action,
+            Action::AnswerChoice(_) | Action::AnswerInput | Action::AnswerSubmit
+        )));
+        terminal.backend_mut().resize(120, 70);
+        terminal.autoresize().unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let copied = ui.selectable_lines.join("\n");
+        assert!(copied.contains("title-29"), "{copied}");
+        assert!(copied.contains("body-after-title"), "{copied}");
+        assert!(ui
+            .tasks
+            .hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::AnswerChoice(1))));
     }
 
     #[test]
@@ -4531,6 +5016,74 @@ mod tests {
     }
 
     #[test]
+    fn step_titles_and_checks_keep_hanging_indent_after_reconnect() {
+        use crate::protocol::{AcceptanceResult, TaskStep};
+        for width in [72, 100, 140] {
+            let mut ui = super::super::tests::sample();
+            let mut record = task("aligned", "inflight");
+            record.from = ui.name.clone();
+            record.runner = "rumi-bot".into();
+            record.acceptance = vec!["丙".repeat(60), "未验证".into()];
+            record.acceptance_result = vec![AcceptanceResult {
+                text: record.acceptance[0].clone(),
+                result: "pass".into(),
+                evidence: "test:42".into(),
+                step: 10,
+            }];
+            record.steps = vec![
+                TaskStep {
+                    n: 9,
+                    title: format!("{}\n{}", "甲".repeat(60), "甲".repeat(12)),
+                    ..Default::default()
+                },
+                TaskStep {
+                    n: 10,
+                    title: "乙".repeat(60),
+                    ..Default::default()
+                },
+            ];
+            let snapshot = ServerMsg::Tasks {
+                tasks: vec![record],
+                pool: None,
+            };
+            let encoded = serde_json::to_string(&snapshot).unwrap();
+            for _ in 0..2 {
+                super::super::net_apply::apply_server(
+                    &mut ui,
+                    serde_json::from_str(&encoded).unwrap(),
+                );
+                open_task(&mut ui, "aligned");
+                let mut terminal = Terminal::new(TestBackend::new(width, 70)).unwrap();
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let rendered = text(&terminal);
+                assert!(rendered.contains("[x]: "), "{rendered}");
+                assert!(rendered.contains("[ ]: 未验证"), "{rendered}");
+                let buffer = terminal.backend().buffer();
+                for symbol in ["甲", "乙", "丙"] {
+                    let mut positions = Vec::new();
+                    for y in 0..buffer.area.height {
+                        if let Some(x) =
+                            (0..buffer.area.width).find(|x| buffer[(*x, y)].symbol() == symbol)
+                        {
+                            positions.push(x);
+                        }
+                    }
+                    assert!(positions.len() > 1, "{symbol} should wrap\n{rendered}");
+                    assert!(
+                        positions.iter().all(|x| *x == positions[0]),
+                        "{symbol}: {positions:?}"
+                    );
+                }
+                let first = super::super::tests::cell_at(&terminal, "甲").unwrap();
+                let second = super::super::tests::cell_at(&terminal, "乙").unwrap();
+                assert_eq!(first.0, second.0, "9 and 10 align");
+            }
+        }
+    }
+
+    #[test]
     fn five_step_detail_renders_sections_marks_and_buttons() {
         let mut ui = super::super::tests::sample();
         ui.tasks.sync(vec![five_step("inflight")]);
@@ -4547,11 +5100,11 @@ mod tests {
             "范围与禁区",
             "不改 CI 配置",
             "步骤 2/5",
-            "├ ✓ 1. 第1步  worker",
-            "├ ● 3. 第3步",
-            "├ ✗ 4. 第4步",
-            "└ ○ 5. 第5步",
-            "核对：cargo test 通过",
+            "├ ✓  1. 第1步  worker",
+            "├ ●  3. 第3步",
+            "├ ✗  4. 第4步",
+            "└ ○  5. 第5步",
+            "[ ]: cargo test 通过",
             "[暂停 ␣]",
             "运行中",
             "来源 slash",
@@ -4584,10 +5137,10 @@ mod tests {
             }
             panic!("找不到 {needle}");
         };
-        assert_eq!(fg_of("✓ 1."), ui.palette.dim);
-        assert_eq!(fg_of("○ 5."), ui.palette.mist);
-        assert_eq!(fg_of("✗ 4."), ui.palette.err);
-        assert_eq!(fg_of("● 3."), ratatui::style::Color::Reset);
+        assert_eq!(fg_of("✓  1."), ui.palette.dim);
+        assert_eq!(fg_of("○  5."), ui.palette.mist);
+        assert_eq!(fg_of("✗  4."), ui.palette.err);
+        assert_eq!(fg_of("●  3."), ratatui::style::Color::Reset);
     }
 
     #[test]
@@ -4605,7 +5158,7 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         assert!(
-            rendered.contains("简单目标") && rendered.contains("核对：页面能打开"),
+            rendered.contains("简单目标") && rendered.contains("[ ]: 页面能打开"),
             "{rendered}"
         );
         assert!(!rendered.contains("步骤 1/4"), "{rendered}");
@@ -4649,7 +5202,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{n}\n{rendered}"))
         };
         assert!(
-            pos("待确认·卡住") < pos("运行中")
+            pos("待裁断") < pos("运行中")
                 && pos("运行中") < pos("待开始")
                 && pos("待开始") < pos("暂停")
                 && pos("暂停") < pos("已结束")
@@ -4870,6 +5423,7 @@ mod boundary_tests {
             scope_note: String::new(),
             no_go: Vec::new(),
             acceptance: Vec::new(),
+            acceptance_result: Vec::new(),
             cron: String::new(),
             confirmation: None,
             iteration: None,

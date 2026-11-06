@@ -726,6 +726,102 @@ impl Inner {
         Ok(())
     }
 
+    pub(super) fn withdraw_task_answer(
+        &mut self,
+        who: &str,
+        answer: &crate::protocol::TaskAnswer,
+    ) -> Result<(), String> {
+        use crate::jobs::task;
+        let mut record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
+        if record.source.from != who {
+            return Err("只能由原任务提出人撤回".into());
+        }
+        if record.deleted || record.status == task::TaskStatus::Cancelled {
+            return Err("任务已删除或停止，不能撤回".into());
+        }
+        let confirmation = record.confirmation.as_ref().ok_or("该问题已处理")?;
+        if confirmation.question.id != answer.question_id
+            || confirmation.question.version != answer.version
+        {
+            return Err("问题已更新，不能撤回旧回复".into());
+        }
+        if confirmation.answer.as_ref() != Some(answer) {
+            return Err("回复绑定不匹配，不能撤回".into());
+        }
+        if confirmation.withdrawn {
+            return Ok(());
+        }
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let matching: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| job.submission_id == answer.submission_id)
+            .collect();
+        // 与 launch 共用 Hub 锁；发出 Job 之前即视为执行开始，不猜远端是否已动手。
+        if matching.iter().any(|job| job.life != Life::Queued)
+            || rows.iter().any(|row| {
+                row.submission_id == answer.submission_id && row.phase != "queued"
+            })
+            || (matching.is_empty()
+                && !record
+                    .pending
+                    .iter()
+                    .any(|pending| pending.submission_id == answer.submission_id))
+        {
+            return Err("任务已执行，不能撤回".into());
+        }
+        let queued: Vec<_> = matching.iter().map(|job| job.id.clone()).collect();
+        record.confirmation.as_mut().unwrap().withdrawn = true;
+        for confirmation in record
+            .steps
+            .iter_mut()
+            .flat_map(|step| &mut step.confirmations)
+        {
+            if confirmation.answer.as_ref() == Some(answer) {
+                confirmation.withdrawn = true;
+            }
+        }
+        record
+            .pending
+            .retain(|pending| pending.submission_id != answer.submission_id);
+        record.status = if record.pending.is_empty() {
+            task::TaskStatus::Paused
+        } else {
+            task::TaskStatus::Queued
+        };
+        record.result = "回复已撤回，旧链接已失效".into();
+        record.updated_ms = now_ms();
+        task::save(&self.data, &record).map_err(|error| {
+            let message = format!("撤回保存失败：{error}");
+            crate::log_err(&self.data, &message);
+            message
+        })?;
+        // 撤回标记是持久化提交点；即使队列清理失败，恢复和派发也会拒绝该提交。
+        for id in queued {
+            self.jobs.remove(&id);
+        }
+        if let Err(message) = self.save_queue() {
+            self.review_error(who, &format!("撤回已保存，队列清理失败：{message}"));
+        }
+        task::append_log(
+            &self.data,
+            &record.id,
+            "confirmation:withdraw",
+            None,
+            "",
+            &answer.submission_id,
+        );
+        self.schedule();
+        self.publish_tasks();
+        Ok(())
+    }
+
     pub(super) fn control_task(
         &mut self,
         who: &str,
@@ -1630,6 +1726,10 @@ impl Inner {
         if !job.review_of.is_empty() && text.is_empty() {
             return;
         }
+        self.publish_result(job, phase, text);
+    }
+
+    fn publish_result(&mut self, job: &Job, phase: Phase, text: String) {
         let watch = job.watch.clone();
         self.publish(
             &ServerMsg::Prog {
@@ -1643,6 +1743,21 @@ impl Inner {
                 ts: now_ms(),
             },
             watch.as_deref(),
+        );
+    }
+
+    fn emit_completed(&mut self, job: &Job, text: String) {
+        self.archive(job, "done", &text);
+        if !job.review_of.is_empty() {
+            self.tell(job, Phase::Done, "");
+            return;
+        }
+        // Done still releases the executor; Accepted replaces its dialogue with a scoped record.
+        self.publish_result(job, Phase::Done, String::new());
+        self.publish_result(
+            job,
+            Phase::Accepted,
+            format!("{} 已完成", self.task_title(job)),
         );
     }
 
@@ -1894,6 +2009,8 @@ impl Inner {
                 );
                 if merged_into.is_some() {
                     self.emit_result(&job, phase, shown, "merged");
+                } else if phase == Phase::Done && job.task {
+                    self.emit_completed(&job, shown);
                 } else {
                     self.emit_terminal(&job, phase, shown);
                 }
@@ -1920,7 +2037,11 @@ impl Inner {
                     let progress = crate::agent::job_loop::progress_text(&full);
                     progress
                 };
-                self.emit_terminal(&job, phase, shown.clone());
+                if phase == Phase::Done && job.task {
+                    self.emit_completed(&job, shown);
+                } else {
+                    self.emit_terminal(&job, phase, shown);
+                }
                 if job.loop_on || job.task {
                     self.archive(&job, "accepted", "");
                     self.tell(&job, Phase::Accepted, "");
@@ -1976,15 +2097,8 @@ impl Inner {
                     self.promote(&runner);
                     return;
                 }
-                let shown = {
-                    let progress = crate::agent::job_loop::progress_text(&full);
-                    if progress.trim().is_empty() {
-                        crate::agent::job_loop::progress_text(&reason)
-                    } else {
-                        progress
-                    }
-                };
-                self.emit_result(&job, phase, shown, "blocked");
+                // 保留执行结束信号，卡点正文只留在任务详情。
+                self.emit_result(&job, phase, String::new(), "blocked");
                 self.mark_blocked(&job, &reason);
                 let question = crate::agent::job_loop::question(&full);
                 let owner = crate::jobs::task::owner(&self.data, &job.id);
@@ -2001,6 +2115,7 @@ impl Inner {
                                 question.id = job.id.clone();
                                 question.version = job.id.clone();
                                 crate::protocol::TaskConfirmation {
+                                    withdrawn: false,
                                     step,
                                     question,
                                     answer: None,
@@ -2273,8 +2388,27 @@ impl Inner {
 
     pub(super) fn mark_blocked(&mut self, job: &Job, reason: &str) {
         self.archive(job, "blocked", reason);
-        self.note(&format!("{} 卡住了：{reason}", shown_runner(job)));
-        self.tell(job, Phase::Blocked, reason);
+        self.note(&format!("{} 待确认", self.task_title(job)));
+        self.publish_result(job, Phase::Blocked, reason.to_string());
+    }
+
+    fn task_title(&self, job: &Job) -> String {
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let root = crate::jobs::root(&rows, &job.id);
+        crate::jobs::task::view(&self.data, &rows, &job.asker)
+            .into_iter()
+            .find(|task| root.is_some_and(|root| task.id == root.id))
+            .map(|task| task.title)
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| {
+                crate::agent::prompt::clip_head(job.goal.lines().next().unwrap_or(&job.id), 200)
+            })
     }
 
     /// 只打给静默派发方。房间正文仍是 Done / Error 那一行。

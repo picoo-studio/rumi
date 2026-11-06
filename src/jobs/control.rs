@@ -59,6 +59,12 @@ pub fn check_answer(
             message: "问题已更新，旧链接已过期，请刷新任务".into(),
         });
     }
+    if confirmation.withdrawn {
+        return Err(TaskAnswerError {
+            kind: TaskAnswerRejection::Processed,
+            message: "该回复已撤回，旧链接已失效".into(),
+        });
+    }
     if let Some(previous) = &confirmation.answer {
         return if previous == answer {
             Ok(true)
@@ -366,6 +372,7 @@ mod tests {
         rec.original_request = rec.goal.clone();
         rec.acceptance = vec!["原验收不变".into()];
         rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            withdrawn: false,
             step: 0,
             question: crate::protocol::TaskQuestion {
                 id: "q1".into(),

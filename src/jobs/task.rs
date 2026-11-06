@@ -228,13 +228,7 @@ pub struct PendingContinuation {
     pub to: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AcceptanceResult {
-    pub text: String,
-    pub result: String,
-    pub evidence: String,
-}
+pub use crate::protocol::AcceptanceResult;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -337,6 +331,21 @@ pub fn archive_confirmation(rec: &mut TaskRecord) {
             step.confirmations.push(confirmation.clone());
         }
     }
+}
+
+pub fn answer_withdrawn(rec: &TaskRecord, submission_id: &str) -> bool {
+    !submission_id.is_empty()
+        && rec
+            .confirmation
+            .iter()
+            .chain(rec.steps.iter().flat_map(|step| &step.confirmations))
+            .any(|confirmation| {
+                confirmation.withdrawn
+                    && confirmation
+                        .answer
+                        .as_ref()
+                        .is_some_and(|answer| answer.submission_id == submission_id)
+            })
 }
 
 fn dir(data: &Path) -> PathBuf {
@@ -1119,6 +1128,50 @@ pub fn on_plan(data: &Path, job_id: &str, agent: &str, items: &[Todo]) -> Option
     on_plan_update(data, job_id, agent, Some(items), None)
 }
 
+pub fn validate_plan_results(
+    data: &Path,
+    job_id: &str,
+    items: Option<&[Todo]>,
+    meta: Option<&crate::protocol::PlanMeta>,
+) -> Result<(), String> {
+    let Some(results) = meta.and_then(|meta| meta.acceptance_result.as_ref()) else {
+        return Ok(());
+    };
+    crate::protocol::validate_acceptance_results(results)?;
+    let rec = owner(data, job_id)
+        .and_then(|id| load(data, &id))
+        .ok_or("核对结果没有对应任务记录")?;
+    let checks = meta
+        .filter(|meta| !meta.acceptance.is_empty())
+        .map_or(&rec.acceptance, |meta| &meta.acceptance);
+    for result in results {
+        if !checks
+            .iter()
+            .any(|check| check.trim() == result.text.trim())
+            && !(!rec.requirement_updates.is_empty()
+                && rec
+                    .acceptance
+                    .iter()
+                    .any(|check| check.trim() == result.text.trim()))
+        {
+            return Err("核对结果包含未约定验收项".into());
+        }
+        if result.step != 0
+            && !rec.events.iter().any(|step| step.n == result.step)
+            && !match items {
+                Some(items) => items
+                    .iter()
+                    .enumerate()
+                    .any(|(i, item)| item.n.unwrap_or(i as u32 + 1) == result.step),
+                None => rec.steps.iter().any(|step| step.n == result.step),
+            }
+        {
+            return Err("核对结果关联的步骤不存在".into());
+        }
+    }
+    Ok(())
+}
+
 /// 一次 rumi_plan：items 为 None 时只写内容（简单任务）。
 pub fn on_plan_update(
     data: &Path,
@@ -1127,6 +1180,10 @@ pub fn on_plan_update(
     items: Option<&[Todo]>,
     meta: Option<&crate::protocol::PlanMeta>,
 ) -> Option<TaskRecord> {
+    if let Err(error) = validate_plan_results(data, job_id, items, meta) {
+        crate::log_err(data, &format!("任务核对更新失败：{error}"));
+        return None;
+    }
     let id = owner(data, job_id)?;
     let mut rec = load(data, &id)?;
     let now = crate::protocol::now_ms();
@@ -1175,9 +1232,24 @@ pub fn on_plan_update(
             job_id,
             &format!("验收 {} 项", rec.acceptance.len()),
         );
+        if let Some(results) = &meta.acceptance_result {
+            rec.acceptance_result = results.clone();
+        }
+        rec.acceptance_result.retain(|result| {
+            rec.acceptance
+                .iter()
+                .any(|check| check.trim() == result.text.trim())
+        });
     }
     let mut kept = Vec::new();
     if let Some(items) = items {
+        rec.acceptance_result.retain(|result| {
+            result.step == 0
+                || !items
+                    .iter()
+                    .enumerate()
+                    .any(|(i, item)| item.redo && item.n.unwrap_or(i as u32 + 1) == result.step)
+        });
         let (mut steps, cursor, k) = steps_from_plan(&rec.steps, items, job_id, agent, now);
         if let Some(step) = rec
             .confirmation
@@ -1277,6 +1349,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             task.scope_note = rec.scope_note.clone();
             task.no_go = rec.no_go.clone();
             task.acceptance = rec.acceptance.clone();
+            task.acceptance_result = rec.acceptance_result.clone();
             task.confirmation = rec.confirmation.clone();
             task.iteration = rec.iteration.or(task.iteration);
             if rec.confirmation.is_some() {
@@ -1339,6 +1412,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             scope_note: String::new(),
             no_go: Vec::new(),
             acceptance: Vec::new(),
+            acceptance_result: Vec::new(),
             cron: String::new(),
             confirmation: None,
             iteration: Some(crate::protocol::TaskIteration {
@@ -1475,6 +1549,7 @@ mod tests {
         let data = tmp("confirmation-review");
         let mut rec = on_job(&data, &ev("root", "", "blocked", "task")).unwrap();
         rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            withdrawn: false,
             step: 0,
             question: crate::protocol::TaskQuestion {
                 id: "root".into(),
@@ -1546,6 +1621,7 @@ mod tests {
             text: "测试命令通过".into(),
             result: "pass".into(),
             evidence: "cargo test: 通过".into(),
+            ..Default::default()
         });
         save(&data, &record).unwrap();
         event.phase = "done";
@@ -1566,6 +1642,7 @@ mod tests {
                     text: text.into(),
                     result: "pass".into(),
                     evidence: "targeted regression".into(),
+                    ..Default::default()
                 })
                 .collect(),
             ..Default::default()
@@ -1608,6 +1685,7 @@ mod tests {
             text: "未知标准".into(),
             result: "pass".into(),
             evidence: "check".into(),
+            ..Default::default()
         });
         assert!(completion_error(&rec).is_some());
         rec.acceptance_result.pop();
@@ -1615,6 +1693,7 @@ mod tests {
         assert!(completion_error(&rec).is_some(), "新要求不能被吞掉");
         rec.pending.clear();
         rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            withdrawn: false,
             step: 0,
             question: crate::protocol::TaskQuestion::default(),
             answer: None,
@@ -1634,6 +1713,7 @@ mod tests {
             text: "check".into(),
             result: "pass".into(),
             evidence: "file:42".into(),
+            ..Default::default()
         });
         let restored: TaskRecord =
             serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
@@ -1645,6 +1725,81 @@ mod tests {
         let resumed = on_job(&data, &ev("root", "", "inflight", "task")).unwrap();
         assert!(resumed.acceptance_result.is_empty(), "新执行必须重新核验");
         assert!(completion_error(&resumed).is_some());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn live_verification_persists_partial_checks_and_invalidates_redone_steps() {
+        use crate::protocol::PlanMeta;
+        let data = tmp("live-verification");
+        on_job(&data, &ev("verify", "", "inflight", "task")).unwrap();
+        let mut items = vec![Todo {
+            id: "1".into(),
+            n: Some(1),
+            title: "验证".into(),
+            status: TodoStatus::Completed,
+            ..Default::default()
+        }];
+        let meta = PlanMeta {
+            acceptance: vec!["正向".into(), "反向".into()],
+            acceptance_result: Some(vec![AcceptanceResult {
+                text: "正向".into(),
+                result: "pass".into(),
+                evidence: "test:42".into(),
+                step: 1,
+            }]),
+            ..Default::default()
+        };
+        let rec = on_plan_update(&data, "verify", "w", Some(&items), Some(&meta)).unwrap();
+        assert_eq!(rec.acceptance_result.len(), 1);
+        assert!(
+            completion_error(&rec).is_some(),
+            "partial pass is not completion"
+        );
+        assert_eq!(
+            load(&data, "verify").unwrap().acceptance_result,
+            rec.acceptance_result
+        );
+        let snapshot = view(&data, &[row("verify", "task", "inflight", "room")], "alice");
+        let restored: crate::protocol::Task =
+            serde_json::from_slice(&serde_json::to_vec(&snapshot[0]).unwrap()).unwrap();
+        assert_eq!(restored.acceptance_result, rec.acceptance_result);
+        for change in ["unknown", "step", "evidence", "duplicate"] {
+            let mut invalid = meta.clone();
+            let results = invalid.acceptance_result.as_mut().unwrap();
+            match change {
+                "unknown" => results[0].text = "未约定".into(),
+                "step" => results[0].step = 99,
+                "evidence" => results[0].evidence.clear(),
+                _ => results.push(results[0].clone()),
+            }
+            assert!(validate_plan_results(&data, "verify", None, Some(&invalid)).is_err());
+            assert!(on_plan_update(&data, "verify", "w", None, Some(&invalid)).is_none());
+            assert_eq!(
+                load(&data, "verify").unwrap().acceptance_result,
+                rec.acceptance_result
+            );
+        }
+        assert_eq!(
+            on_plan(&data, "verify", "w", &items)
+                .unwrap()
+                .acceptance_result,
+            rec.acceptance_result
+        );
+        items[0].redo = true;
+        items[0].status = TodoStatus::InProgress;
+        assert!(on_plan(&data, "verify", "w", &items)
+            .unwrap()
+            .acceptance_result
+            .is_empty());
+        let clear = PlanMeta {
+            acceptance_result: Some(vec![]),
+            ..Default::default()
+        };
+        assert!(on_plan_update(&data, "verify", "w", None, Some(&clear))
+            .unwrap()
+            .acceptance_result
+            .is_empty());
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -1661,6 +1816,7 @@ mod tests {
             .collect();
         rec.cursor = 2;
         rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            withdrawn: false,
             step: 0,
             question: crate::protocol::TaskQuestion {
                 id: "q1".into(),
@@ -1691,6 +1847,7 @@ mod tests {
         save(&data, &rec).unwrap();
         let mut rec = on_job(&data, &ev("next", "root", "blocked", "task")).unwrap();
         rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            withdrawn: false,
             step: 0,
             question: crate::protocol::TaskQuestion {
                 id: "q2".into(),
@@ -2248,6 +2405,7 @@ mod tests {
             scope: "src/jobs".into(),
             no_go: vec!["不改 CI".into()],
             acceptance: vec!["测试通过".into()],
+            ..Default::default()
         };
         // 简单任务：只写内容，不出步骤。
         let rec = on_plan_update(&data, "m-1", "w", None, Some(&meta)).unwrap();

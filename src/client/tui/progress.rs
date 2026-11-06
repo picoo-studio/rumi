@@ -1,0 +1,672 @@
+//! Task progress stays outside the transcript; snapshots remain the source of truth.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Paragraph};
+use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
+
+use crate::protocol::{now_ms, Phase, Scope, Task};
+
+use super::{paint, tasks, Bubble, Kind, UiState, View};
+
+#[derive(Default)]
+pub(super) struct State {
+    jobs: std::collections::HashSet<String>,
+    pub(super) hits: Vec<(Rect, String)>,
+    selected: Option<String>,
+    scroll: usize,
+    max_scroll: usize,
+}
+
+fn visible(task: &Task, ui: &UiState) -> bool {
+    match &ui.view {
+        View::Room => task.scope == Scope::Room,
+        View::Dm(peer) => task.scope == Scope::Dm && task.peer.as_ref() == Some(peer),
+    }
+}
+
+pub(super) fn managed(ui: &UiState, bubble: &Bubble) -> bool {
+    bubble.kind == Kind::Copilot
+        && (bubble
+            .job_id
+            .as_ref()
+            .is_some_and(|id| ui.progress.jobs.contains(id))
+            || ui
+                .tasks
+                .records()
+                .iter()
+                .any(|task| bubble.job_id.as_deref() == Some(task.job_id.as_str())))
+}
+
+pub(super) fn sync(ui: &mut UiState) {
+    ui.progress
+        .jobs
+        .extend(ui.tasks.records().iter().map(|task| task.job_id.clone()));
+}
+
+pub(super) fn quiet(ui: &UiState, bubble: &Bubble) -> bool {
+    managed(ui, bubble)
+        && matches!(
+            bubble.phase,
+            Phase::Thinking | Phase::Note | Phase::Streaming | Phase::Replace
+        )
+}
+
+fn current<'a>(ui: &'a UiState, task: &Task) -> Option<&'a Bubble> {
+    ui.bubbles.iter().rev().find(|bubble| {
+        bubble.kind == Kind::Copilot
+            && bubble.job_id.as_deref() == Some(task.job_id.as_str())
+            && bubble.scope == task.scope
+            && bubble.peer == task.peer
+    })
+}
+
+fn label(ui: &UiState, task: &Task) -> String {
+    match task.status.as_str() {
+        "done" | "accepted" => "完成".into(),
+        "blocked" => "待决".into(),
+        "paused" => "暂停".into(),
+        "queued" | "planned" => "排队中".into(),
+        "error" | "failed" => "异常".into(),
+        _ => {
+            let bubble = current(ui, task);
+            let status = bubble
+                .and_then(|b| b.status.lines().next())
+                .unwrap_or("执行中")
+                .trim_start_matches("当前：");
+            let elapsed = now_ms().saturating_sub(bubble.map_or(task.updated_ms, |b| b.ts)) / 1000;
+            format!("{} {elapsed}s", paint::fit(status, 24))
+        }
+    }
+}
+
+pub(super) fn enabled(ui: &UiState) -> bool {
+    ui.tasks.page == tasks::Page::Current && ui.tasks.records().iter().any(|task| visible(task, ui))
+}
+
+pub(super) fn draw_status(frame: &mut Frame, ui: &mut UiState, area: Rect) {
+    ui.progress.hits.clear();
+    let area = area.intersection(frame.area());
+    if !enabled(ui) || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (line, hits) = status(ui, area);
+    ui.progress.hits = hits;
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn status(ui: &UiState, area: Rect) -> (Line<'static>, Vec<(Rect, String)>) {
+    let style = Style::default().fg(ui.palette.accent);
+    let count = format!("待决 {}｜p 进展", ui.term_links.pending_count());
+    let tail = paint::fit(&count, area.width as usize);
+    let available = (area.width as usize).saturating_sub(tail.width());
+    let mut spans = Vec::new();
+    let mut hits = Vec::new();
+    let mut col = 0;
+    for task in ui.tasks.records().iter().filter(|task| visible(task, ui)) {
+        if col >= available {
+            break;
+        }
+        let text = paint::fit(
+            &format!(
+                "{} ▸ {}｜",
+                task.title.lines().next().unwrap_or(&task.id),
+                label(ui, task)
+            ),
+            available.saturating_sub(col),
+        );
+        let width = text.width();
+        if width == 0 {
+            break;
+        }
+        hits.push((
+            Rect::new(area.x + col as u16, area.y, width as u16, 1),
+            task.id.clone(),
+        ));
+        col += width;
+        spans.push(Span::styled(text, style));
+    }
+    spans.push(Span::raw(" ".repeat(available.saturating_sub(col))));
+    spans.push(Span::styled(tail, Style::default().fg(ui.palette.dim)));
+    (Line::from(spans), hits)
+}
+
+#[cfg(test)]
+pub(super) fn status_text(ui: &UiState) -> String {
+    status(ui, Rect::new(0, 0, 500, 1)).0.to_string()
+}
+
+pub(super) fn open(ui: &UiState) -> bool {
+    ui.progress.selected.is_some()
+}
+
+pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {
+    if open(ui) {
+        return true;
+    }
+    let Some((_, id)) = ui.progress.hits.iter().find(|(rect, id)| {
+        rect.contains((x, y).into())
+            && ui
+                .tasks
+                .records()
+                .iter()
+                .any(|task| task.id == *id && visible(task, ui))
+    }) else {
+        return false;
+    };
+    ui.progress.selected = Some(id.clone());
+    ui.progress.scroll = 0;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        apply_hist, apply_server, frame,
+        tests::{frame_text, sample},
+    };
+    use super::*;
+    use crate::protocol::{Hist, ServerMsg};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn task(id: &str, scope: Scope) -> Task {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "job_id": id, "scope": scope, "peer": if scope == Scope::Dm { Some("bob") } else { None },
+            "from": "alice", "runner": "bob", "title": format!("任务-{id}"),
+            "status": "inflight", "result": "", "updated_ms": now_ms()
+        })).unwrap()
+    }
+
+    fn progress(ui: &mut UiState, id: &str, scope: Scope, phase: Phase, text: &str, history: bool) {
+        let event = ServerMsg::Prog {
+            job_id: id.into(),
+            scope,
+            asker: "alice".into(),
+            runner: "bob".into(),
+            to: Some("bob".into()),
+            phase,
+            text: text.into(),
+            ts: now_ms(),
+        };
+        if history {
+            let ServerMsg::Prog {
+                job_id,
+                scope,
+                asker,
+                runner,
+                to,
+                phase,
+                text,
+                ts,
+            } = event
+            else {
+                unreachable!()
+            };
+            apply_hist(
+                ui,
+                Hist::Prog {
+                    job_id,
+                    scope,
+                    asker,
+                    runner,
+                    to,
+                    phase,
+                    text,
+                    ts,
+                },
+            );
+        } else {
+            apply_server(ui, event);
+        }
+    }
+
+    fn transcript(ui: &UiState) -> String {
+        super::super::transcript::lines(ui, 120)
+            .0
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn task_progress_updates_in_place_without_transcript_or_unread_notifications() {
+        for history in [false, true] {
+            let mut ui = sample();
+            ui.bubbles.truncate(1);
+            ui.tasks
+                .sync(vec![task("room", Scope::Room), task("private", Scope::Dm)]);
+            let before = transcript(&ui);
+            for scope in [Scope::Room, Scope::Dm] {
+                let id = if scope == Scope::Room {
+                    "room"
+                } else {
+                    "private"
+                };
+                for n in 0..50 {
+                    for phase in [
+                        Phase::Thinking,
+                        Phase::Note,
+                        Phase::Streaming,
+                        Phase::Replace,
+                    ] {
+                        progress(
+                            &mut ui,
+                            id,
+                            scope,
+                            phase,
+                            &format!("当前：测试中 {n}"),
+                            history,
+                        );
+                        assert_eq!(transcript(&ui), before);
+                        assert!(ui.unread.is_empty());
+                        assert!(ui.toast.is_empty());
+                    }
+                }
+            }
+            assert_eq!(ui.bubbles.len(), 3, "one internal buffer per job");
+            let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+            terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+            let shown = frame_text(&terminal);
+            assert!(shown.contains("任务-room ▸ 测试中 49"), "{shown}");
+            assert!(!shown.contains("任务-private"), "{shown}");
+            assert_eq!(transcript(&ui), before);
+        }
+    }
+
+    #[test]
+    fn status_click_opens_bound_live_drawer_and_blank_click_does_nothing() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        ui.tasks
+            .sync(vec![task("a", Scope::Room), task("b", Scope::Room)]);
+        progress(
+            &mut ui,
+            "a",
+            Scope::Room,
+            Phase::Thinking,
+            "当前：编译中",
+            false,
+        );
+        let mut terminal = Terminal::new(TestBackend::new(120, 27)).unwrap();
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        let first = ui.progress.hits[0].0;
+        assert!(!click(&mut ui, 119, first.y));
+        assert!(!open(&ui));
+        assert!(click(&mut ui, first.x, first.y));
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        let shown = frame_text(&terminal);
+        assert!(shown.contains("进展：任务-a"), "{shown}");
+        assert!(shown.contains("当前：编译中"), "{shown}");
+        let before = transcript(&ui);
+        progress(
+            &mut ui,
+            "a",
+            Scope::Room,
+            Phase::Note,
+            "当前：测试中",
+            false,
+        );
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        assert!(frame_text(&terminal).contains("当前：测试中"));
+        assert_eq!(transcript(&ui), before);
+        key(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!open(&ui));
+    }
+
+    #[test]
+    fn progress_keyboard_is_modal_preserves_composer_and_reaches_clipped_tasks() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        ui.tasks.sync(vec![
+            task("a", Scope::Room),
+            task("b", Scope::Room),
+            task("private", Scope::Dm),
+        ]);
+        ui.input = "p is ordinary input".into();
+        assert!(!key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)
+        ));
+        ui.input.clear();
+        assert!(key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)
+        ));
+        ui.input = "保留输入".into();
+        assert!(key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
+        ));
+        assert_eq!(ui.progress.selected.as_deref(), Some("b"));
+        assert!(key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+        ));
+        assert_eq!(ui.input, "保留输入");
+        key(&mut ui, KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));
+        assert_eq!(ui.progress.selected.as_deref(), Some("a"));
+        key(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!open(&ui));
+        assert_eq!(ui.input, "保留输入");
+    }
+
+    #[test]
+    fn drawer_scrolls_and_closes_safely_after_task_removal_or_scope_change() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        ui.tasks
+            .sync(vec![task("room", Scope::Room), task("private", Scope::Dm)]);
+        progress(
+            &mut ui,
+            "room",
+            Scope::Room,
+            Phase::Replace,
+            &"内部细节\n".repeat(40),
+            false,
+        );
+        key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        assert!(ui.progress.max_scroll > 0);
+        for _ in 0..100 {
+            key(&mut ui, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert_eq!(ui.progress.scroll, ui.progress.max_scroll);
+        ui.view = View::Dm("bob".into());
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        let shown = frame_text(&terminal);
+        assert!(!shown.contains("内部细节"), "{shown}");
+        assert!(shown.contains("任务已不可见"));
+        key(&mut ui, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(ui.progress.selected.as_deref(), Some("private"));
+        ui.tasks.sync(Vec::new());
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        assert!(frame_text(&terminal).contains("任务已不可见"));
+        key(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!open(&ui));
+    }
+
+    #[test]
+    fn final_delivery_errors_and_ordinary_answers_remain_in_chat() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        ui.tasks.sync(vec![task("managed", Scope::Room)]);
+        for (id, phase, text) in [
+            ("managed", Phase::Thinking, "当前：内部过程"),
+            ("ordinary", Phase::Streaming, "普通问答"),
+            ("ordinary", Phase::Done, ""),
+            ("managed", Phase::Done, "最终交付"),
+        ] {
+            progress(&mut ui, id, Scope::Room, phase, text, false);
+        }
+        let shown = transcript(&ui);
+        assert!(
+            shown.contains("普通问答") && shown.contains("最终交付"),
+            "{shown}"
+        );
+        assert!(!shown.contains("内部过程"), "{shown}");
+        progress(
+            &mut ui,
+            "managed",
+            Scope::Room,
+            Phase::Error,
+            "异常说明",
+            false,
+        );
+        assert!(transcript(&ui).contains("异常说明"));
+    }
+
+    #[test]
+    fn status_geometry_and_hits_stay_stable_and_clamped_on_narrow_screens() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        ui.tasks.sync(vec![
+            task("中文标题", Scope::Room),
+            task("second", Scope::Room),
+        ]);
+        for (width, height) in [(120, 25), (30, 12), (8, 8), (1, 1), (0, 0)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut row = None;
+            for status in ["当前：测试中", "当前：较长工具名称 12345s"] {
+                progress(
+                    &mut ui,
+                    "中文标题",
+                    Scope::Room,
+                    Phase::Thinking,
+                    status,
+                    false,
+                );
+                terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+                for (rect, _) in &ui.progress.hits {
+                    assert!(rect.x + rect.width <= width);
+                    assert!(rect.y < height);
+                    assert_eq!(*row.get_or_insert(rect.y), rect.y);
+                }
+            }
+            key(
+                &mut ui,
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            );
+            terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+            key(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+    }
+
+    #[test]
+    fn snapshot_replacement_and_removal_do_not_resurrect_old_task_progress() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        let mut record = task("chain", Scope::Room);
+        for job in ["first", "next"] {
+            record.job_id = job.into();
+            apply_server(
+                &mut ui,
+                ServerMsg::Tasks {
+                    tasks: vec![record.clone()],
+                    pool: None,
+                },
+            );
+            progress(
+                &mut ui,
+                job,
+                Scope::Room,
+                Phase::Thinking,
+                "当前：内部过程",
+                false,
+            );
+            assert!(!transcript(&ui).contains("内部过程"));
+        }
+        apply_server(
+            &mut ui,
+            ServerMsg::Tasks {
+                tasks: Vec::new(),
+                pool: None,
+            },
+        );
+        assert!(!transcript(&ui).contains("内部过程"));
+    }
+
+    #[test]
+    fn input_dispatch_opens_mouse_drawer_and_keeps_modal_paste_and_enter_read_only() {
+        use super::super::{handle_key, input, InputHist};
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        let mut ui = sample();
+        ui.bubbles.clear();
+        ui.tasks.sync(vec![task("managed", Scope::Room)]);
+        let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        let rect = ui.progress.hits[0].0;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut hist = InputHist::default();
+        handle_key(
+            &mut ui,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut hist,
+            Some(&tx),
+            &mut None,
+        );
+        assert!(open(&ui));
+        ui.input = "保留输入".into();
+        handle_key(
+            &mut ui,
+            Event::Paste("不要写入".into()),
+            &mut hist,
+            Some(&tx),
+            &mut None,
+        );
+        input::apply_paste(
+            &mut ui,
+            Ok(super::super::clipboard::Content::Text("不要写入".into())),
+        );
+        handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut hist,
+            Some(&tx),
+            &mut None,
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(ui.input, "保留输入");
+        handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &mut hist,
+            Some(&tx),
+            &mut None,
+        );
+        assert!(!open(&ui));
+    }
+}
+
+pub(super) fn key(ui: &mut UiState, key: KeyEvent) -> bool {
+    if open(ui) {
+        match key.code {
+            KeyCode::Esc => ui.progress.selected = None,
+            KeyCode::Up => ui.progress.scroll = ui.progress.scroll.saturating_sub(1),
+            KeyCode::Down => {
+                ui.progress.scroll = (ui.progress.scroll + 1).min(ui.progress.max_scroll)
+            }
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+                let ids: Vec<_> = ui
+                    .tasks
+                    .records()
+                    .iter()
+                    .filter(|task| visible(task, ui))
+                    .map(|task| task.id.clone())
+                    .collect();
+                if !ids.is_empty() {
+                    let at = ids
+                        .iter()
+                        .position(|id| Some(id) == ui.progress.selected.as_ref())
+                        .unwrap_or(0);
+                    let back = matches!(key.code, KeyCode::BackTab | KeyCode::Left)
+                        || key.modifiers.contains(KeyModifiers::SHIFT);
+                    let at = if back {
+                        (at + ids.len() - 1) % ids.len()
+                    } else {
+                        (at + 1) % ids.len()
+                    };
+                    ui.progress.selected = Some(ids[at].clone());
+                    ui.progress.scroll = 0;
+                }
+            }
+            _ => {}
+        }
+        return true;
+    }
+    if key.code == KeyCode::Char('p')
+        && key.modifiers.is_empty()
+        && enabled(ui)
+        && ui.input.is_empty()
+        && ui.images.is_empty()
+        && !super::term_links::drawer_open(ui)
+    {
+        ui.progress.selected = ui
+            .tasks
+            .records()
+            .iter()
+            .find(|task| visible(task, ui))
+            .map(|task| task.id.clone());
+        ui.progress.scroll = 0;
+        return true;
+    }
+    false
+}
+
+pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
+    let Some(id) = ui.progress.selected.as_deref() else {
+        return;
+    };
+    let task = ui
+        .tasks
+        .records()
+        .iter()
+        .find(|task| task.id == id && visible(task, ui));
+    let mut rows = Vec::new();
+    let area = frame.area();
+    let height = (area.height / 3).max(1).min(area.height);
+    let drawer = Rect::new(
+        area.x,
+        area.y + area.height.saturating_sub(height),
+        area.width,
+        height,
+    );
+    let title = task.map_or_else(
+        || "任务已不可见".into(),
+        |task| format!("{} · {}", task.title, label(ui, task)),
+    );
+    let header = Line::from(Span::styled(
+        paint::fit(
+            &format!("进展：{title}｜Tab 切换 · ↑↓ 滚动 · Esc 关闭"),
+            area.width as usize,
+        ),
+        Style::default()
+            .fg(ui.palette.accent)
+            .add_modifier(Modifier::BOLD),
+    ));
+    if let Some(task) = task {
+        let mut contents = Vec::new();
+        if let Some(bubble) = current(ui, task) {
+            if !bubble.status.is_empty() {
+                contents.push(bubble.status.clone());
+            }
+            if !bubble.text.is_empty() {
+                contents.push(bubble.text.clone());
+            }
+        }
+        for step in &task.steps {
+            contents.push(format!("{}. {} · {}", step.n, step.title, step.summary));
+        }
+        if !task.result.is_empty() && !contents.iter().any(|text| text == &task.result) {
+            contents.push(task.result.clone());
+        }
+        for text in contents {
+            for line in text.lines() {
+                rows.extend(
+                    paint::wrap_spans(vec![Span::raw(line.to_string())], area.width as usize)
+                        .into_iter()
+                        .map(Line::from),
+                );
+            }
+        }
+    }
+    let body_height = height.saturating_sub(1) as usize;
+    ui.progress.max_scroll = rows.len().saturating_sub(body_height);
+    ui.progress.scroll = ui.progress.scroll.min(ui.progress.max_scroll);
+    frame.render_widget(Clear, drawer);
+    let mut lines = vec![header];
+    lines.extend(rows.into_iter().skip(ui.progress.scroll).take(body_height));
+    frame.render_widget(Paragraph::new(lines), drawer);
+}

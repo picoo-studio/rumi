@@ -84,7 +84,11 @@ pub(super) fn lines(
     let shown: Vec<&Bubble> = ui
         .bubbles
         .iter()
-        .filter(|b| visible(b, ui) && super::activity::show_process(ui, b, latest))
+        .filter(|b| {
+            visible(b, ui)
+                && !super::progress::quiet(ui, b)
+                && super::activity::show_process(ui, b, latest)
+        })
         .collect();
     let mut i = 0;
     let mut prev_record = false;
@@ -172,7 +176,7 @@ fn same_turn(a: &Bubble, b: &Bubble) -> bool {
 
 /// 系统行为不进气泡。对话，包括存在 Sys 里的 rumi 回话，仍是气泡。
 fn is_record(b: &Bubble) -> bool {
-    b.kind == Kind::Sys && system_action(&b.text)
+    b.kind == Kind::Sys && (b.phase == Phase::Accepted || system_action(&b.text))
 }
 
 /// `{name} 进入` / `{name} 离开` / `{name} 离开: …`，以及改名、挂上卸下、授权、断线、收到消息。
@@ -197,6 +201,8 @@ fn system_action(text: &str) -> bool {
         || t.starts_with("连接断了")
         || t.starts_with("断线任务")
         || t.starts_with("已重连")
+        || t.strip_suffix(" 待确认")
+            .is_some_and(|title| !title.trim().is_empty())
         || t.contains("两段都在跑，这句先排队")
 }
 
@@ -1268,6 +1274,146 @@ mod tests {
         assert!(!system_action("我从 Grok Bot 收到：检查完成"));
         assert!(!system_action("从 Grok Bot 收到消息"));
         let mut bubble = presence(&text, 1_700_000_000_000);
+        assert!(super::is_record(&bubble));
+        for kind in [Kind::Human, Kind::Copilot] {
+            bubble.kind = kind;
+            assert!(!super::is_record(&bubble));
+        }
+    }
+
+    #[test]
+    fn completed_notice_is_a_single_system_record_in_conversation_view() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        apply_server(
+            &mut ui,
+            ServerMsg::Prog {
+                job_id: "completed-job".into(),
+                scope: Scope::Room,
+                asker: "alice".into(),
+                runner: "coder".into(),
+                to: None,
+                phase: Phase::Accepted,
+                text: "修复登录 已完成".into(),
+                ts: 1_700_000_000_000,
+            },
+        );
+        let (lines, asks, replies, names, active) = super::lines(&ui, 72);
+        assert_eq!(lines.len(), 1);
+        assert!(asks.is_empty() && replies.is_empty() && names.is_empty() && active.is_empty());
+        let mut term = Terminal::new(TestBackend::new(72, 16)).unwrap();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let text = frame_text(&term);
+        assert_eq!(text.matches("修复登录 已完成").count(), 1, "{text}");
+        for absent in ["coder", "╯", "↩"] {
+            assert!(cell_x(&term, absent).is_none(), "{text}");
+        }
+        let y = line_of(&text, "修复登录 已完成") as u16;
+        let x = first_glyph(&term, y).unwrap();
+        assert_eq!(fg_at(&term, x, y), Some(ui.palette.dim));
+        let mut ordinary = ui.bubbles[0].clone();
+        for kind in [Kind::Human, Kind::Copilot] {
+            ordinary.kind = kind;
+            assert!(!super::is_record(&ordinary));
+        }
+    }
+
+    #[test]
+    fn blocked_notices_are_records_live_and_replayed() {
+        let ts = 1_700_000_000_000;
+        let notice = "修复登录 待确认";
+        for replay in [false, true] {
+            let mut ui = sample();
+            ui.bubbles.clear();
+            let events = [
+                Hist::Prog {
+                    job_id: "blocked-job".into(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    runner: "coder".into(),
+                    to: None,
+                    phase: Phase::Streaming,
+                    text: "需要选择实施范围".into(),
+                    ts,
+                },
+                Hist::Prog {
+                    job_id: "blocked-job".into(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    runner: "coder".into(),
+                    to: None,
+                    phase: Phase::Done,
+                    text: String::new(),
+                    ts,
+                },
+                Hist::Sys {
+                    text: notice.into(),
+                    ts: ts + 1,
+                },
+                Hist::Prog {
+                    job_id: "blocked-job".into(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    runner: "coder".into(),
+                    to: None,
+                    phase: Phase::Blocked,
+                    text: "请确认实施范围".into(),
+                    ts: ts + 2,
+                },
+            ];
+            for event in events {
+                if replay {
+                    apply_hist(&mut ui, event);
+                } else {
+                    let msg = match event {
+                        Hist::Sys { text, ts } => ServerMsg::Sys { text, ts },
+                        Hist::Prog {
+                            job_id,
+                            scope,
+                            asker,
+                            runner,
+                            to,
+                            phase,
+                            text,
+                            ts,
+                        } => ServerMsg::Prog {
+                            job_id,
+                            scope,
+                            asker,
+                            runner,
+                            to,
+                            phase,
+                            text,
+                            ts,
+                        },
+                        _ => unreachable!(),
+                    };
+                    apply_server(&mut ui, msg);
+                }
+            }
+            assert_eq!(ui.bubbles.len(), 1);
+            let (lines, asks, replies, names, active) = super::lines(&ui, 72);
+            assert_eq!(lines.len(), 1);
+            assert!(asks.is_empty() && replies.is_empty() && names.is_empty() && active.is_empty());
+            let mut term = Terminal::new(TestBackend::new(72, 16)).unwrap();
+            term.draw(|f| draw(f, &mut ui)).unwrap();
+            let text = frame_text(&term);
+            assert_eq!(text.matches(notice).count(), 1, "{text}");
+            assert!(!text.contains("实施范围"), "{text}");
+            assert!(cell_x(&term, "coder").is_none(), "{text}");
+            assert!(cell_x(&term, "╯").is_none(), "{text}");
+            assert!(cell_x(&term, "↩").is_none(), "{text}");
+            let y = line_of(&text, notice) as u16;
+            let x = first_glyph(&term, y).unwrap();
+            assert_eq!(fg_at(&term, x, y), Some(ui.palette.dim));
+        }
+    }
+
+    #[test]
+    fn blocked_notice_matching_keeps_chat_as_dialogue() {
+        assert!(!system_action(" 待确认"));
+        assert!(!system_action("修复登录 待确认后再实施"));
+        let mut bubble = presence("修复登录 待确认", 1_700_000_000_000);
         assert!(super::is_record(&bubble));
         for kind in [Kind::Human, Kind::Copilot] {
             bubble.kind = kind;

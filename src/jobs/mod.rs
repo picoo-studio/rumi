@@ -188,6 +188,7 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
                 scope_note: String::new(),
                 no_go: Vec::new(),
                 acceptance: Vec::new(),
+                acceptance_result: Vec::new(),
                 cron: String::new(),
                 confirmation: None,
                 iteration: Some(crate::protocol::TaskIteration {
@@ -564,7 +565,11 @@ fn push_hist(out: &mut Vec<Ev>, item: &Hist) {
         runner: runner.clone(),
         phase: phase_name(*phase).to_string(),
         task: String::new(),
-        result: text.clone(),
+        result: if *phase == Phase::Accepted {
+            String::new()
+        } else {
+            text.clone()
+        },
         parent: String::new(),
         iter: 0,
         kind: String::new(),

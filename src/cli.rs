@@ -32,6 +32,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if raw.first().map(String::as_str) == Some("evidence") {
         return crate::evidence_cli::entry(&raw[1..]);
     }
+    if raw.first().map(String::as_str) == Some("open") {
+        return crate::client::term_uri::entry(&raw[1..])
+            .await
+            .map_err(Into::into);
+    }
     if raw.first().map(String::as_str) == Some("send") {
         let code = crate::client::send::entry(&raw[1..]).await;
         std::process::exit(code);
@@ -241,6 +246,7 @@ rumi — 聊天室，本机 copilot 子进程回填
   rumi jobs             最近派发。rumi jobs ID 看一条。rumi log 相同
   rumi device sync      从 tailscale 同步设备到 rumi 配置
   rumi evidence         证据 get/put/list/expire，--help 查看参数
+  rumi open URI         将终端词条链接交回来源窗口，不直接提交 Hub
 
   --name NAME           用这个名字。没有就进房间后 /name 起名
   --host HOST           默认 127.0.0.1

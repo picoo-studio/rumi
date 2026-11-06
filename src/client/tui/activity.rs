@@ -353,7 +353,14 @@ mod tests {
                 .send(progress(&id, Phase::Thinking, status))
                 .await
                 .unwrap();
-            pump(&mut room, &mut ui, |ui| text(ui).contains(status)).await;
+            pump(&mut room, &mut ui, |ui| {
+                super::super::progress::status_text(ui).contains(status)
+            })
+            .await;
+            assert!(
+                !text(&ui).contains(status),
+                "task progress leaked into chat"
+            );
             jobs.push(id);
         }
         let pool = ui.task_pool.as_ref().unwrap();
@@ -366,7 +373,12 @@ mod tests {
         b.send(progress(&jobs[1], Phase::Thinking, "最新任务继续"))
             .await
             .unwrap();
-        pump(&mut room, &mut ui, |ui| text(ui).contains("最新任务继续")).await;
+        pump(&mut room, &mut ui, |ui| {
+            let status = super::super::progress::status_text(ui);
+            status.contains("最新任务继续") && status.contains("旧任务仍在跑")
+        })
+        .await;
+        assert!(!text(&ui).contains("最新任务继续"));
         assert!(!text(&ui).contains("旧任务仍在跑"));
         a.send(progress(&jobs[0], Phase::Done, "旧任务终稿"))
             .await
@@ -484,6 +496,7 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
         .iter()
         .filter(|bubble| {
             bubble.kind == Kind::Copilot
+                && !super::progress::managed(ui, bubble)
                 && matches!(
                     bubble.phase,
                     Phase::Thinking | Phase::Streaming | Phase::Note

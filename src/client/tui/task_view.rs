@@ -2,7 +2,7 @@
 
 use crate::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo};
 
-/// 列表分组：待确认·卡住 / 运行中 / 待开始 / 暂停 / 已结束。
+/// 列表分组：待裁断 / 运行中 / 待开始 / 暂停 / 已结束。
 pub(super) fn group(status: &str) -> usize {
     match status {
         "blocked" => 0,
@@ -27,7 +27,7 @@ pub(super) fn list_status(task: &Task) -> &str {
     }
 }
 
-pub(super) const GROUPS: [&str; 5] = ["待确认·卡住", "运行中", "待开始", "暂停", "已结束"];
+pub(super) const GROUPS: [&str; 5] = ["待裁断", "运行中", "待开始", "暂停", "已结束"];
 
 /// 列表里的一行。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,12 +91,17 @@ pub(super) enum Detail {
     Blank,
 }
 
-fn span(step: &TaskStep) -> String {
-    let t = |ms: u64| crate::protocol::hhmm(ms);
-    match (step.started_ms, step.ended_ms) {
-        (0, _) => String::new(),
-        (a, 0) => format!(" · {}–", t(a)),
-        (a, b) => format!(" · {}–{}", t(a), t(b)),
+fn span(step: &TaskStep, now: u64) -> String {
+    let end = if step.ended_ms == 0 {
+        now
+    } else {
+        step.ended_ms
+    };
+    let elapsed = end.saturating_sub(step.started_ms);
+    if step.started_ms > 0 && elapsed > 60_000 {
+        format!(" · {} s", elapsed / 1000)
+    } else {
+        String::new()
     }
 }
 
@@ -311,6 +316,27 @@ pub(super) fn detail(
             }
         }
     }
+    if !task.acceptance.is_empty() {
+        out.push(Detail::Blank);
+        out.push(Detail::Head("核对".into()));
+        for check in task
+            .acceptance
+            .iter()
+            .filter(|line| visible_step_line(line))
+        {
+            let mut results = task
+                .acceptance_result
+                .iter()
+                .filter(|result| result.text.trim() == check.trim());
+            let passed = results.next().is_some_and(|result| {
+                result.result == "pass" && !result.evidence.trim().is_empty()
+            }) && results.next().is_none();
+            out.push(Detail::Body(format!(
+                "[{}]: {check}",
+                if passed { "x" } else { " " }
+            )));
+        }
+    }
     if (!task.no_go.is_empty() || !task.scope_note.is_empty()) && !steps.is_empty() {
         out.push(Detail::Blank);
         out.push(Detail::Head("范围与禁区".into()));
@@ -328,7 +354,6 @@ pub(super) fn detail(
         || task.confirmation.is_some()
         || !rounds_fallback.is_empty()
     {
-        let last_step = steps.last().map(|s| s.n);
         let done = steps
             .iter()
             .filter(|s| s.status == StepStatus::Done)
@@ -345,14 +370,19 @@ pub(super) fn detail(
             } else {
                 s.agent.as_str()
             };
+            let agent = if agent.is_empty() || crate::protocol::is_rumi(agent) {
+                String::new()
+            } else {
+                format!("  {agent}")
+            };
             out.push(Detail::Step(
                 s.status,
                 format!(
-                    "{} {}. {}  {agent}{}",
+                    "{} {:>2}. {}{agent}{}",
                     crate::jobs::control::mark(s.status),
                     s.n,
                     s.title,
-                    span(s)
+                    span(s, crate::protocol::now_ms())
                 ),
             ));
             if !s.summary.is_empty()
@@ -408,14 +438,6 @@ pub(super) fn detail(
                     decision(&mut out, confirmation);
                 }
             }
-            if Some(s.n) == last_step {
-                out.extend(
-                    task.acceptance
-                        .iter()
-                        .filter(|line| visible_step_line(line))
-                        .map(|x| Detail::Body(format!("  · 核对：{x}"))),
-                );
-            }
         }
         if !rounds_fallback.is_empty() {
             for (job_id, round, input, output, last) in rounds_fallback {
@@ -440,17 +462,6 @@ pub(super) fn detail(
     if !steps.iter().any(|s| Some(s.n) == target) {
         if let Some(confirmation) = &task.confirmation {
             decision(&mut out, confirmation);
-        }
-    }
-    if steps.is_empty() {
-        if !task.acceptance.is_empty() {
-            out.push(Detail::Blank);
-            out.extend(
-                task.acceptance
-                    .iter()
-                    .filter(|line| visible_step_line(line))
-                    .map(|x| Detail::Body(format!("· 核对：{x}"))),
-            );
         }
     }
     if let Some(result) = recent_result {
@@ -550,6 +561,7 @@ mod tests {
             scope_note: String::new(),
             no_go: Vec::new(),
             acceptance: Vec::new(),
+            acceptance_result: Vec::new(),
             cron: String::new(),
             confirmation: None,
             iteration: None,
@@ -576,12 +588,23 @@ mod tests {
     #[test]
     fn running_precedes_pending_with_stable_group_counts_and_task_rows() {
         let statuses = [
-            "blocked", "inflight", "running", "tool-wait", "queued", "planned", "scheduled",
-            "paused", "accepted", "error",
+            "blocked",
+            "inflight",
+            "running",
+            "tool-wait",
+            "queued",
+            "planned",
+            "scheduled",
+            "paused",
+            "accepted",
+            "error",
         ];
         let groups: Vec<_> = statuses.iter().map(|status| group(status)).collect();
         assert_eq!(groups, [0, 1, 1, 1, 2, 2, 2, 3, 4, 4]);
-        assert_eq!(GROUPS, ["待确认·卡住", "运行中", "待开始", "暂停", "已结束"]);
+        assert_eq!(
+            GROUPS,
+            ["待裁断", "运行中", "待开始", "暂停", "已结束"]
+        );
         let (rows, at) = list_rows(&statuses);
         let headers: Vec<_> = rows
             .iter()
@@ -608,6 +631,109 @@ mod tests {
     }
 
     #[test]
+    fn step_numbers_are_two_columns_and_rumi_is_not_repeated() {
+        let mut task = task();
+        task.runner = "rumi-bot".into();
+        let steps: Vec<_> = [1, 9, 10, 99, 100]
+            .into_iter()
+            .map(|n| TaskStep {
+                n,
+                title: "执行".into(),
+                agent: "rumi-bot".into(),
+                ..Default::default()
+            })
+            .collect();
+        let rows = detail(&task, &steps, None, "");
+        for n in [1, 9, 10, 99, 100] {
+            assert!(rows.contains(&Detail::Step(
+                StepStatus::Pending,
+                format!("○ {n:>2}. 执行")
+            )));
+        }
+        assert!(!format!("{rows:?}").contains("rumi-bot"));
+    }
+
+    #[test]
+    fn elapsed_only_appears_above_sixty_seconds_for_running_and_finished_steps() {
+        for elapsed in [0, 59_000, 60_000, 60_001, 61_000, 75_000] {
+            for ended_ms in [0, 1_000 + elapsed] {
+                let step = TaskStep {
+                    started_ms: 1_000,
+                    ended_ms,
+                    ..Default::default()
+                };
+                let expected = if elapsed > 60_000 {
+                    format!(" · {} s", elapsed / 1000)
+                } else {
+                    String::new()
+                };
+                assert_eq!(span(&step, 1_000 + elapsed), expected);
+            }
+        }
+        assert_eq!(span(&TaskStep::default(), u64::MAX), "");
+        assert_eq!(
+            span(
+                &TaskStep {
+                    started_ms: 100,
+                    ended_ms: 50,
+                    ..Default::default()
+                },
+                100
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn checkboxes_require_one_matching_pass_with_evidence_not_finished_steps() {
+        let mut task = task();
+        task.goal = "完整目标".into();
+        task.acceptance = vec!["正向".into(), "反向".into()];
+        let mut steps = steps();
+        steps
+            .iter_mut()
+            .for_each(|step| step.status = StepStatus::Done);
+        for (result, evidence, checked) in [
+            ("pass", "test:42", true),
+            ("pass", " ", false),
+            ("fail", "test:42", false),
+            ("unverified", "", false),
+        ] {
+            task.acceptance_result = vec![crate::protocol::AcceptanceResult {
+                text: "正向".into(),
+                result: result.into(),
+                evidence: evidence.into(),
+                step: 1,
+            }];
+            let rows = detail(&task, &steps, None, "");
+            assert_eq!(rows[1], Detail::Blank);
+            let goal = rows
+                .iter()
+                .position(|row| matches!(row, Detail::Goal(..)))
+                .unwrap();
+            let checks = rows
+                .iter()
+                .position(|row| *row == Detail::Head("核对".into()))
+                .unwrap();
+            let first_step = rows
+                .iter()
+                .position(|row| matches!(row, Detail::Step(..)))
+                .unwrap();
+            assert!(goal < checks && checks < first_step);
+            assert!(rows.contains(&Detail::Body(format!(
+                "[{}]: 正向",
+                if checked { "x" } else { " " }
+            ))));
+            assert!(rows.contains(&Detail::Body("[ ]: 反向".into())));
+        }
+        task.acceptance_result
+            .push(task.acceptance_result[0].clone());
+        assert!(detail(&task, &[], None, "").contains(&Detail::Body("[ ]: 正向".into())));
+        task.acceptance_result.clear();
+        assert!(detail(&task, &steps, None, "").contains(&Detail::Body("[ ]: 正向".into())));
+    }
+
+    #[test]
     fn step_summary_hides_pass_word_without_changing_content_or_status() {
         let task = task();
         for status in [
@@ -629,7 +755,7 @@ mod tests {
                 assert!(rows.contains(&Detail::Step(
                     status,
                     format!(
-                        "{} 1. 检查通过路径  worker",
+                        "{}  1. 检查通过路径  worker",
                         crate::jobs::control::mark(status)
                     ),
                 )));
@@ -675,7 +801,7 @@ mod tests {
             let rows = detail(&task, &steps, Some("失败"), "");
             assert!(rows.contains(&Detail::Step(
                 StepStatus::Failed,
-                "✗ 1. 检查失败路径  worker".into(),
+                "✗  1. 检查失败路径  worker".into(),
             )));
             assert_eq!(
                 rows.contains(&Detail::Meta(format!("  {summary}"))),
@@ -730,7 +856,7 @@ mod tests {
                     .draw(|frame| super::super::frame::draw(frame, &mut ui))
                     .unwrap();
                 let baseline = terminal.backend().buffer().clone();
-                assert!(super::super::tests::frame_text(&terminal).contains("✗ 1. 保留正文"));
+                assert!(super::super::tests::frame_text(&terminal).contains("✗  1. 保留正文"));
 
                 for summary in ["失败", " 失败\n"] {
                     record.steps[0].summary = summary.into();
@@ -787,7 +913,7 @@ mod tests {
         let rendered = super::super::tests::frame_text(&terminal);
         for (index, mark) in ["✓", "●", "○", "✗", "–"].into_iter().enumerate() {
             assert!(
-                rendered.contains(&format!("{mark} {}. 保留正文-{index}", index + 1)),
+                rendered.contains(&format!("{mark} {:>2}. 保留正文-{index}", index + 1)),
                 "{rendered}"
             );
         }
@@ -966,6 +1092,7 @@ mod tests {
         let mut task = task();
         task.cursor = 3;
         let confirmation = crate::protocol::TaskConfirmation {
+            withdrawn: false,
             step: 2,
             question: crate::protocol::TaskQuestion {
                 id: "q".into(),
@@ -1051,7 +1178,7 @@ mod tests {
     }
 
     #[test]
-    fn acceptance_uses_final_step_check_wording_without_internal_flags() {
+    fn acceptance_has_own_section_below_goal_without_internal_flags() {
         let mut task = task();
         task.status = "accepted".into();
         task.result = "RUMI_LOOP {...}\nacceptance_done\n闭环继续\n验收结论：通过\n真实结果".into();
@@ -1064,7 +1191,16 @@ mod tests {
             Some("闭环继续\n验收结论：通过\n仍在执行"),
             "",
         );
-        assert!(rows.contains(&Detail::Body("  · 核对：构建命令成功".into())));
+        assert!(rows.contains(&Detail::Body("[ ]: 构建命令成功".into())));
+        let checks = rows
+            .iter()
+            .position(|row| *row == Detail::Head("核对".into()))
+            .unwrap();
+        let step = rows
+            .iter()
+            .position(|row| matches!(row, Detail::Step(..)))
+            .unwrap();
+        assert!(checks < step);
         let rendered = format!("{rows:?}");
         for forbidden in ["验收结论：通过", "闭环继续", "acceptance_done", "RUMI_LOOP"] {
             assert!(!rendered.contains(forbidden));
@@ -1074,7 +1210,13 @@ mod tests {
         task.status = "inflight".into();
         let rows = detail(&task, &steps, None, "");
         let rendered = format!("{rows:?}");
-        for forbidden in ["验收结论", "验收完成标志", "闭环继续", "acceptance_done", "RUMI_LOOP"] {
+        for forbidden in [
+            "验收结论",
+            "验收完成标志",
+            "闭环继续",
+            "acceptance_done",
+            "RUMI_LOOP",
+        ] {
             assert!(!rendered.contains(forbidden));
         }
     }

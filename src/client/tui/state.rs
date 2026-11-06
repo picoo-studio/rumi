@@ -82,6 +82,7 @@ pub(super) struct JobReq {
 
 pub(super) enum Note {
     Key(Event),
+    TermOpen(crate::client::term_uri::Request),
     Clipboard(Result<clipboard::Content, String>),
     Boot(
         Result<
@@ -157,6 +158,7 @@ pub(super) struct UiState {
     pub(super) active_toggle: Option<ratatui::layout::Rect>,
     pub(super) tasks: tasks::State,
     pub(super) term_links: super::term_links::State,
+    pub(super) progress: super::progress::State,
 }
 
 pub(super) struct AskHit {

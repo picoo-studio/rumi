@@ -46,6 +46,17 @@ pub(super) fn paste_text(ui: &mut UiState, text: &str) {
 }
 
 pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, String>) {
+    if term_links::confirmation_pending(ui) {
+        ui.toast = "请先按 Enter 确认或 Esc 取消".into();
+        return;
+    }
+    if super::progress::open(ui) {
+        ui.toast = match content {
+            Err(error) => error,
+            Ok(_) => "进展抽屉只读；Esc 返回输入".into(),
+        };
+        return;
+    }
     if ui.tasks.page == tasks::Page::Tasks {
         match content {
             Ok(clipboard::Content::Text(text)) => tasks::answer_paste(ui, &text),
@@ -162,6 +173,38 @@ pub(super) fn handle_key(
             }
             room_key(ui, key, &mut hist.items, &mut hist.pos, net_tx, inflight)
         }
+        Event::Mouse(_) if term_links::confirmation_pending(ui) => false,
+        Event::Mouse(mouse) if super::progress::open(ui) => {
+            if matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ) {
+                let code = if mouse.kind == MouseEventKind::ScrollUp {
+                    KeyCode::Up
+                } else {
+                    KeyCode::Down
+                };
+                super::progress::key(ui, KeyEvent::new(code, KeyModifiers::NONE));
+            }
+            false
+        }
+        Event::Mouse(mouse) if term_links::drawer_open(ui) => {
+            match mouse.kind {
+                MouseEventKind::Up(MouseButton::Left) => {
+                    term_links::click(ui, net_tx, mouse.column, mouse.row);
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    let code = if mouse.kind == MouseEventKind::ScrollUp {
+                        KeyCode::Up
+                    } else {
+                        KeyCode::Down
+                    };
+                    term_links::key(ui, KeyEvent::new(code, KeyModifiers::NONE), net_tx);
+                }
+                _ => {}
+            }
+            false
+        }
         Event::Mouse(mouse) => {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left)
@@ -192,6 +235,7 @@ pub(super) fn handle_key(
                     }
                     if !moved
                         && (tasks::click(ui, net_tx, mouse.column, mouse.row)
+                            || super::progress::click(ui, mouse.column, mouse.row)
                             || frame::click_active(ui, mouse.column, mouse.row)
                             || term_links::click(ui, net_tx, mouse.column, mouse.row))
                     {
@@ -214,6 +258,10 @@ pub(super) fn handle_key(
             false
         }
         Event::Resize(_, _) => false,
+        Event::Paste(text) if term_links::confirmation_pending(ui) || super::progress::open(ui) => {
+            apply_paste(ui, Ok(clipboard::Content::Text(text)));
+            false
+        }
         Event::Paste(text) if ui.tasks.page == tasks::Page::Tasks => {
             tasks::answer_paste(ui, &text);
             false
@@ -257,7 +305,16 @@ pub(super) fn room_key(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     inflight: &mut Option<Inflight>,
 ) -> bool {
+    if term_links::confirmation_key(ui, key, net_tx) {
+        return false;
+    }
+    if super::progress::key(ui, key) {
+        return false;
+    }
     if term_links::key(ui, key, net_tx) {
+        return false;
+    }
+    if tasks::withdraw_key(ui, key, net_tx) {
         return false;
     }
 
@@ -355,6 +412,10 @@ pub(super) fn room_key(
                 && hits(ui).is_empty() =>
         {
             tasks::toggle(ui);
+        }
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            paste_text(ui, "\n");
+            *hist_pos = None;
         }
         KeyCode::Enter => {
             if !ui.images.is_empty() {
@@ -685,6 +746,145 @@ mod boundary_tests {
     use super::*;
     use crate::client::tui::tests::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn shift_enter_inserts_at_unicode_cursor_without_submitting() {
+        for (text, cursor, expected) in [
+            ("", 0, "\n"),
+            ("ab", 0, "\nab"),
+            ("ab", 2, "ab\n"),
+            ("前🙂后", 2, "前🙂\n后"),
+            ("前\n后", 2, "前\n\n后"),
+            ("/he", 3, "/he\n"),
+            ("@b", 2, "@b\n"),
+        ] {
+            let mut ui = sample();
+            ui.input = text.into();
+            ui.cursor = cursor;
+            ui.comp_key = text.into();
+            let mut hist = InputHist {
+                items: vec!["旧消息".into()],
+                pos: Some(0),
+            };
+            let (tx, mut rx) = mpsc::channel(4);
+            assert!(!handle_key(
+                &mut ui,
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+                &mut hist,
+                Some(&tx),
+                &mut None,
+            ));
+            assert_eq!(ui.input, expected, "{text}");
+            assert_eq!(ui.cursor, cursor + 1, "{text}");
+            assert!(ui.comp_key.is_empty());
+            assert_eq!(hist.pos, None);
+            assert_eq!(hist.items, vec!["旧消息"]);
+            assert!(ui.pending_send.is_none());
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+    }
+
+    #[test]
+    fn shift_enter_preserves_images_and_plain_enter_sends_multiline_draft() {
+        let mut ui = sample();
+        ui.input = "前后".into();
+        ui.cursor = 1;
+        ui.images.push(image());
+        let mut hist = InputHist::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            &mut hist,
+            Some(&tx),
+            &mut None,
+        );
+        assert_eq!(ui.input, "前\n后");
+        assert_eq!(ui.images, vec![image()]);
+        assert!(hist.items.is_empty());
+        assert!(ui.pending_send.is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
+        term.draw(|f| draw(f, &mut ui)).unwrap();
+        let rendered = frame_text(&term);
+        assert!(rendered.contains('前'), "{rendered}");
+        assert!(rendered.contains('后'), "{rendered}");
+        assert!(!rendered.contains("前后"), "{rendered}");
+        assert!(rendered.contains("[图片 ×1]"), "{rendered}");
+
+        handle_key(
+            &mut ui,
+            Event::Key(enter()),
+            &mut hist,
+            Some(&tx),
+            &mut None,
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::Ask { text, images, .. } if text == "前\n后" && images == vec![image()]
+        ));
+        assert_eq!(hist.items, vec!["前\n后"]);
+        assert!(ui.input.is_empty());
+        assert!(ui.images.is_empty());
+    }
+
+    #[test]
+    fn plain_enter_sends_text_with_inserted_newline() {
+        let mut ui = sample();
+        ui.input = "前后".into();
+        ui.cursor = 1;
+        let mut hist = InputHist::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        for key in [KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), enter()] {
+            assert!(!handle_key(
+                &mut ui,
+                Event::Key(key),
+                &mut hist,
+                Some(&tx),
+                &mut None,
+            ));
+        }
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::Say { text, .. } if text == "前\n后"
+        ));
+        assert_eq!(hist.items, vec!["前\n后"]);
+        assert!(ui.input.is_empty());
+        assert_eq!(ui.cursor, 0);
+    }
+
+    #[test]
+    fn shift_enter_ignores_release_and_accepts_repeat() {
+        let mut ui = sample();
+        let mut hist = InputHist::default();
+        for (kind, expected) in [
+            (KeyEventKind::Release, ""),
+            (KeyEventKind::Press, "\n"),
+            (KeyEventKind::Repeat, "\n\n"),
+        ] {
+            handle_key(
+                &mut ui,
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Enter,
+                    KeyModifiers::SHIFT,
+                    kind,
+                )),
+                &mut hist,
+                None,
+                &mut None,
+            );
+            assert_eq!(ui.input, expected);
+            assert_eq!(ui.cursor, expected.chars().count());
+            assert!(hist.items.is_empty());
+        }
+    }
 
     #[test]
     fn image_only_paste_and_enter_sends_multiple_images_without_preview() {

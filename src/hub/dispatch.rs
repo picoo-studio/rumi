@@ -99,6 +99,17 @@ impl Inner {
             msg => (msg, Vec::new()),
         };
         match msg {
+            ClientMsg::TaskAnswerWithdraw { answer } => {
+                let reply = self.withdraw_task_answer(&who, &answer);
+                self.send_to(
+                    name,
+                    &ServerMsg::TaskAnswerWithdrawReceipt {
+                        answer,
+                        accepted: reply.is_ok(),
+                        error: reply.err(),
+                    },
+                );
+            }
             ClientMsg::TaskAnswer { answer } => {
                 let reply = self.answer_task(&who, &answer);
                 self.send_to(
@@ -185,17 +196,35 @@ impl Inner {
                 if self.jobs.get(&job_id).is_some_and(|job| {
                     job_host(job) == name && job.life == Life::Inflight && !job.chat
                 }) {
-                    match crate::agent::tools::plan::validate(&items) {
+                    let validation = crate::agent::tools::plan::validate(&items).and_then(|()| {
+                        crate::jobs::task::validate_plan_results(
+                            &self.data,
+                            &job_id,
+                            (!meta_only).then_some(items.as_slice()),
+                            meta.as_ref(),
+                        )
+                    });
+                    match validation {
                         Ok(()) if meta_only => {
                             if let Some(job) = self.jobs.get(&job_id) {
                                 let agent = super::util::shown_runner(job);
-                                crate::jobs::task::on_plan_update(
+                                if crate::jobs::task::on_plan_update(
                                     &self.data,
                                     &job_id,
                                     &agent,
                                     None,
                                     meta.as_ref(),
-                                );
+                                )
+                                .is_none()
+                                {
+                                    self.send_to(
+                                        name,
+                                        &ServerMsg::Err {
+                                            message: "任务核对与计划保存失败，详见错误日志".into(),
+                                        },
+                                    );
+                                    return name.to_string();
+                                }
                             }
                             self.publish_tasks();
                         }
@@ -211,13 +240,24 @@ impl Inner {
                             } else {
                                 if let Some(job) = self.jobs.get(&job_id) {
                                     let agent = super::util::shown_runner(job);
-                                    crate::jobs::task::on_plan_update(
+                                    if crate::jobs::task::on_plan_update(
                                         &self.data,
                                         &job_id,
                                         &agent,
                                         Some(&items),
                                         meta.as_ref(),
-                                    );
+                                    )
+                                    .is_none()
+                                    {
+                                        self.send_to(
+                                            name,
+                                            &ServerMsg::Err {
+                                                message: "任务核对与计划保存失败，详见错误日志"
+                                                    .into(),
+                                            },
+                                        );
+                                        return name.to_string();
+                                    }
                                 }
                                 self.relay_plan(&job_id, items);
                                 self.publish_tasks();

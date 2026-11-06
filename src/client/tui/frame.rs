@@ -11,6 +11,9 @@ use super::paint::{fit, scrollbar, span_width, PROMPT};
 use super::{composer, status, suggest, sync_comp, tasks, term_links, transcript, UiState};
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
+    term_links::expire_confirmation(ui);
+    ui.term_links.hits.clear();
+    ui.progress.hits.clear();
     sync_comp(ui);
     let area = frame.area();
     let foot = footer(ui, area.width);
@@ -45,6 +48,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     };
     let (mut lines, marks, replies, names, active) = transcript::lines(ui, work.width);
     term_links::append_cards(ui, &mut lines, work.width as usize);
+    term_links::reveal_focus(ui, lines.len(), work.height as usize);
     if ui.follow {
         ui.scroll = 0;
     }
@@ -168,7 +172,16 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         &ui.palette,
     );
     frame.render_widget(Paragraph::new(foot), chunks[1]);
+    super::progress::draw_status(
+        frame,
+        ui,
+        Rect {
+            height: 1,
+            ..chunks[1]
+        },
+    );
     term_links::draw_drawer(frame, ui);
+    super::progress::draw_drawer(frame, ui);
 }
 
 fn active_lines(
@@ -356,7 +369,12 @@ pub(super) fn highlight_selection<'a>(
 fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     let cols = width as usize;
     if ui.tasks.page == tasks::Page::Tasks {
-        return vec![status::hint(ui, cols)];
+        let mut lines = Vec::new();
+        if term_links::confirmation_pending(ui) {
+            lines.extend(term_links::banner_line(ui, cols));
+        }
+        lines.push(status::hint(ui, cols));
+        return lines;
     }
     let rule = Line::from(Span::styled(
         "─".repeat(cols),
@@ -365,14 +383,25 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     // 在线人数还没做，先不画。恢复时换回 status::online。
     // let mut lines = vec![status::online(ui, cols)];
     let mut lines = Vec::new();
+    if super::progress::enabled(ui) {
+        lines.push(Line::from(""));
+    }
     let suggest = suggest::lines(ui, width);
     if !suggest.is_empty() {
         lines.push(Line::from(""));
         lines.extend(suggest);
     }
-    lines.push(rule.clone());
     if let Some(banner) = term_links::banner_line(ui, cols) {
-        lines.push(banner);
+        let mut spans = vec![Span::styled("─ ", Style::default().fg(ui.palette.rule))];
+        spans.extend(banner.spans);
+        let padding = cols.saturating_sub(span_width(&spans));
+        spans.push(Span::styled(
+            "─".repeat(padding),
+            Style::default().fg(ui.palette.rule),
+        ));
+        lines.push(Line::from(super::paint::clip_spans(spans, cols)));
+    } else {
+        lines.push(rule.clone());
     }
     lines.extend(composer::lines(ui, cols));
     lines.push(rule);
