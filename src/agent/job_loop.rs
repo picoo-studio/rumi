@@ -160,6 +160,21 @@ pub(crate) fn verification_verdict(
         .filter(|item| !item.is_empty())
         .collect();
     if checks.is_empty() {
+        let question = match question(text) {
+            Ok(question) => question,
+            Err(reason) => return Verdict::Blocked { reason },
+        };
+        if question.is_some()
+            || !rec.pending.is_empty()
+            || rec
+                .confirmation
+                .as_ref()
+                .is_some_and(|c| c.answer.is_none())
+        {
+            return Verdict::Blocked {
+                reason: "任务仍有待执行内容或待决问题，不能标记完成".into(),
+            };
+        }
         return verdict;
     }
     let snapshot = acceptance_snapshot(text);
@@ -195,21 +210,6 @@ pub(crate) fn verification_verdict(
     }) {
         return Verdict::Blocked {
             reason: "核对存在未通过、未验证或缺证据项".into(),
-        };
-    }
-    let question = match question(text) {
-        Ok(question) => question,
-        Err(reason) => return Verdict::Blocked { reason },
-    };
-    if question.is_some()
-        || !rec.pending.is_empty()
-        || rec
-            .confirmation
-            .as_ref()
-            .is_some_and(|c| c.answer.is_none())
-    {
-        return Verdict::Blocked {
-            reason: "任务仍有待执行内容或待决问题，不能标记完成".into(),
         };
     }
     let error = format_error.or_else(|| crate::jobs::task::completion_error(rec).map(str::to_string));
@@ -537,11 +537,36 @@ mod verification_tests {
             ..Default::default()
         };
         assert_eq!(
-            verification_verdict(&mut rec, "RUMI_LOOP {\"decision\":\"done\"}", Verdict::Accept),
+            verification_verdict(
+                &mut rec,
+                "RUMI_LOOP {\"decision\":\"done\"}",
+                Verdict::Accept
+            ),
             Verdict::Accept
         );
         assert!(rec.acceptance.is_empty());
         assert!(!rec.verification_repair_attempted);
+
+        rec.acceptance.push("  ".into());
+        assert_eq!(
+            verification_verdict(
+                &mut rec,
+                "RUMI_LOOP {\"decision\":\"done\"}",
+                Verdict::Accept
+            ),
+            Verdict::Accept
+        );
+        assert!(!rec.verification_repair_attempted);
+
+        rec.pending.push(Default::default());
+        assert!(matches!(
+            verification_verdict(
+                &mut rec,
+                "RUMI_LOOP {\"decision\":\"done\"}",
+                Verdict::Accept
+            ),
+            Verdict::Blocked { .. }
+        ));
     }
 }
 

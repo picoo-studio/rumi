@@ -1395,14 +1395,14 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     let lead = if current_step_last { "  " } else { "│ " };
                     let body = text.strip_prefix("  ").unwrap();
                     text = format!(
-                        "{lead}{}. {}",
+                        "{lead}{}  {}",
                         " ".repeat(dot_column - 2),
                         body.strip_prefix("· ").unwrap_or(body)
                     );
                 }
                 Detail::Choice(..) | Detail::AnswerInput | Detail::AnswerSubmit => {
                     let lead = if current_step_last { "  " } else { "│ " };
-                    text = format!("{lead}{}. {text}", " ".repeat(dot_column - 2));
+                    text = format!("{lead}{}  {text}", " ".repeat(dot_column - 2));
                 }
                 _ => {}
             }
@@ -1512,7 +1512,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 );
                 if (step_content || (in_steps && action.is_some())) && indent >= 2 {
                     continuation.truncate(continuation.len() - 2);
-                    continuation.push_str(". ");
+                    continuation.push_str("  ");
                 }
                 paint::wrap_spans(styled(body), width - indent)
                     .into_iter()
@@ -3475,15 +3475,24 @@ mod tests {
                         || after_folded.is_some_and(|next| index + 1 == next)
                     {
                         assert_eq!(row.trim_end(), spacer, "{width}/{count}: {row:?}");
+                        continue;
                     }
-                    let dot = row
-                        .find('.')
-                        .unwrap_or_else(|| panic!("{width}/{count}: {row:?}"));
-                    assert_eq!(
-                        unicode_width::UnicodeWidthStr::width(&row[..dot]),
-                        dot_column,
-                        "{width}/{count}: {row:?}"
-                    );
+                    if row.contains("step-") || row.contains("已折叠") {
+                        let dot = row
+                            .find('.')
+                            .unwrap_or_else(|| panic!("{width}/{count}: {row:?}"));
+                        assert_eq!(
+                            unicode_width::UnicodeWidthStr::width(&row[..dot]),
+                            dot_column,
+                            "{width}/{count}: {row:?}"
+                        );
+                    } else {
+                        assert!(
+                            row.starts_with(&format!("│ {}", " ".repeat(dot_column)))
+                                || row.starts_with(&format!("  {}", " ".repeat(dot_column))),
+                            "{width}/{count}: {row:?}"
+                        );
+                    }
                 }
                 if let Some(folded) = folded {
                     let body = rows[folded].find("已折叠").unwrap();
@@ -5859,7 +5868,7 @@ mod tests {
                 .iter()
                 .find_map(|(area, action)| matches!(action, Action::AnswerInput).then_some(*area))
                 .unwrap();
-            assert!(ui.selectable_lines[(hit.y - y) as usize].starts_with("│     . 输入："));
+            assert!(ui.selectable_lines[(hit.y - y) as usize].starts_with("│       输入："));
         }
     }
 
@@ -6012,7 +6021,8 @@ mod tests {
             let rendered = text(&terminal);
             assert!(rendered.contains("展开目标 e"), "{rendered}");
             assert!(rendered.contains("bottom-check"), "{rendered}");
-            assert!(rendered.contains("发起"), "{rendered}");
+            assert!(rendered.contains("alice"), "{rendered}");
+            assert!(!rendered.contains("发起 "), "{rendered}");
             assert_eq!((ui.tasks.detail_scroll, ui.tasks.detail_max), (0, 0));
             let hit = ui
                 .tasks
@@ -6083,7 +6093,9 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         assert_eq!(ui.tasks.detail_max, 0);
-        assert!(text(&terminal).contains("发起"));
+        let rendered = text(&terminal);
+        assert!(rendered.contains("alice"));
+        assert!(!rendered.contains("发起 "));
         toggle_goal(&mut ui);
         move_selection(&mut ui, 1);
         terminal
@@ -6661,10 +6673,11 @@ mod tests {
             "└ ○  5. 第5步",
             "[ ]: cargo test 通过",
             "运行中",
-            "来源 slash",
+            "alice",
         ] {
             assert!(rendered.contains(needle), "缺 {needle}\n{rendered}");
         }
+        assert!(!rendered.contains("来源 slash"));
         assert!(!rendered.contains("验收结论"));
         assert!(!rendered.contains("验收标识"));
         assert!(!rendered.contains("acceptance_done"));

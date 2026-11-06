@@ -336,7 +336,12 @@ pub(super) fn detail(
     if let Some(iteration) = task.iteration {
         out.push(Detail::Head(format!("[R{}]", iteration.current)));
     }
-    out.push(Detail::Title(title.to_string()));
+    let display_title = if task.status.trim().is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} · {}", task.status)
+    };
+    out.push(Detail::Title(display_title));
     goal(&mut out, title, task.goal.trim());
     let additions: Vec<_> = out
         .iter()
@@ -537,14 +542,9 @@ pub(super) fn detail(
             task.depends_on.join(", ")
         )));
     }
-    let source = if task.source.is_empty() {
-        String::new()
-    } else {
-        format!(" · 来源 {}", task.source)
-    };
     out.push(Detail::Meta(format!(
-        "{} · 发起 {}{source} · 更新 {updated} · {}",
-        task.status, task.from, task.id
+        "{} · 更新 {updated} · {}",
+        task.from, task.id
     )));
     out
 }
@@ -1149,7 +1149,7 @@ mod tests {
             task.title = title.into();
             task.goal = "原始需求\n\n追加要求".into();
             let rows = detail(&task, &[], None, "");
-            assert_eq!(rows[0], Detail::Title(title.into()));
+            assert_eq!(rows[0], Detail::Title(format!("{title} · {}", task.status)));
             assert!(rows.contains(&Detail::Goal(task.goal.clone())));
             assert_eq!(
                 rows.iter()
@@ -1162,7 +1162,7 @@ mod tests {
         for goal in ["", "C", " C \n"] {
             task.goal = goal.into();
             let rows = detail(&task, &[], None, "");
-            assert_eq!(rows[0], Detail::Title("C".into()));
+            assert_eq!(rows[0], Detail::Title(format!("C · {}", task.status)));
             assert!(!rows.iter().any(|row| matches!(row, Detail::Goal(_))));
         }
     }
@@ -1181,7 +1181,10 @@ mod tests {
                 let before = serde_json::to_value(&task).unwrap();
                 let rows = detail(&task, &[], None, "");
                 assert_eq!(rows[0], Detail::Head(format!("[R{current}]")));
-                assert_eq!(rows[1], Detail::Title(task.title.clone()));
+                assert_eq!(
+                    rows[1],
+                    Detail::Title(format!("{} · {}", task.title, task.status))
+                );
                 assert!(rows.contains(&Detail::Goal("完整正文".into())));
                 assert!(!rows.contains(&Detail::Body(task.iteration.unwrap().label())));
                 assert_eq!(serde_json::to_value(&task).unwrap(), before);
@@ -1201,7 +1204,10 @@ mod tests {
         ] {
             task.goal = goal.into();
             let rows = detail(&task, &[], None, "");
-            assert_eq!(rows[0], Detail::Title(task.title.clone()));
+            assert_eq!(
+                rows[0],
+                Detail::Title(format!("{} · {}", task.title, task.status))
+            );
             assert!(rows.contains(&Detail::Goal(body.into())), "{rows:?}");
         }
         task.title.clear();
@@ -1221,7 +1227,7 @@ mod tests {
         task.acceptance = vec!["[来源 job-a 第 1 轮] 已完成第一轮输出摘要".into()];
         let before = task.clone();
         let rows = detail(&task, &steps_or_plan(&task, None), None, "");
-        assert_eq!(rows[0], Detail::Title("主目标".into()));
+        assert_eq!(rows[0], Detail::Title(format!("主目标 · {}", task.status)));
         assert!(rows.contains(&Detail::Goal("原始正文".into())), "{rows:?}");
         assert!(!rows.contains(&Detail::Head("轮次输入 / 输出".into())));
         assert!(rows.iter().any(|row| matches!(row,

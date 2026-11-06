@@ -6,11 +6,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::protocol::MAX_FRAME;
 
+fn oversized_frame_error(len: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("frame too big: {len} bytes exceeds {MAX_FRAME} byte limit"),
+    )
+}
+
 pub fn frame_of(msg: &impl Serialize) -> io::Result<Bytes> {
     let body =
         serde_json::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if body.len() > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too big"));
+        return Err(oversized_frame_error(body.len()));
     }
     let mut buf = Vec::with_capacity(4 + body.len());
     buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -44,7 +51,7 @@ pub async fn read_msg<T: DeserializeOwned>(r: &mut (impl AsyncReadExt + Unpin)) 
     r.read_exact(&mut len_buf).await?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too big"));
+        return Err(oversized_frame_error(len));
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await?;
@@ -75,6 +82,18 @@ mod tests {
         assert!(matches!(decoded, ClientMsg::Ask { images, .. } if images == vec![image]));
         let err = frame_of(&"x".repeat(MAX_FRAME)).unwrap_err();
         assert!(err.to_string().contains("frame too big"));
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_error_reports_declared_length_without_reading_body() {
+        let declared_len = MAX_FRAME + 1;
+        let header = (declared_len as u32).to_le_bytes();
+        let err = read_msg::<serde_json::Value>(&mut &header[..])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains(&declared_len.to_string()));
+        assert!(err.to_string().contains(&MAX_FRAME.to_string()));
     }
 
     #[test]
