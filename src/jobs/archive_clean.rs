@@ -507,13 +507,7 @@ mod tests {
     use crate::jobs::task::{TaskSource, TaskStatus};
 
     fn scratch() -> PathBuf {
-        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rumi-ac-{}-{}-{n}",
-            std::process::id(),
-            crate::protocol::now_ms()
-        ));
+        let dir = crate::test_util::scratch();
         std::fs::create_dir_all(dir.join("log/t")).unwrap();
         dir
     }

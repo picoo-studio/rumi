@@ -59,9 +59,7 @@ mod tests {
 
     #[test]
     fn snapshot_adapter_preserves_metadata_and_does_not_touch_chat() {
-        let data = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("job-persist-boundary-{}", crate::protocol::nid()));
+        let data = crate::test_util::scratch();
         persist_meta(
             &data,
             "job",

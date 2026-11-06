@@ -208,15 +208,7 @@ mod tests {
     use super::*;
     use crate::jobs::{persist, JobRecord};
 
-    fn scratch() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rumi-jobs-cli-{}-{}",
-            std::process::id(),
-            crate::protocol::nid()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_util::scratch;
 
     #[test]
     fn list_and_show_read_the_data_dir() {

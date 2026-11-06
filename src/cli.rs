@@ -683,15 +683,7 @@ fn spawn_serve(
 mod tests {
     use super::*;
 
-    fn scratch() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rumi-hub-meta-{}-{}",
-            std::process::id(),
-            crate::protocol::nid()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_util::scratch;
 
     #[test]
     fn build_stamp_joins_mtime_ms_and_size() {
