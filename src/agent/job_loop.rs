@@ -125,6 +125,19 @@ pub(crate) fn checkpoint(text: &str) -> Result<Option<Checkpoint>, String> {
         .map_err(|error| format!("迭代检查点格式错误：{error}"))
 }
 
+pub(crate) fn acceptance_result(
+    text: &str,
+) -> Result<Vec<crate::jobs::task::AcceptanceResult>, String> {
+    let Some(value) = marked_value(text)? else {
+        return Ok(Vec::new());
+    };
+    match value.get("acceptance_result") {
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|error| format!("逐条验收结果格式错误：{error}")),
+        None => Ok(Vec::new()),
+    }
+}
+
 pub(crate) fn has_marker(text: &str) -> bool {
     text.contains(MARK)
 }
@@ -264,6 +277,12 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                 return recover(&error);
             }
             if matches!(decision, Decision::Done) {
+                if value
+                    .as_ref()
+                    .is_some_and(|value| value.get("acceptance_result").is_some())
+                {
+                    return Verdict::Accept;
+                }
                 let pending = value
                     .as_ref()
                     .and_then(|v| v.get("checkpoint"))
@@ -291,7 +310,7 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                         reason: public_text(input.text),
                     };
                 }
-                // Persisted task events, not a model flag, decide whether this was accepted.
+                // The task gate checks each agreed acceptance item, not execution steps.
                 return Verdict::Accept;
             }
             match decision {
@@ -990,6 +1009,19 @@ mod tests {
             review: false,
             source_status: None,
         }
+    }
+
+    #[test]
+    fn itemized_acceptance_is_checked_by_task_gate_not_checkpoint_or_step_prose() {
+        let text = r#"部分步骤失败或未完成。
+RUMI_LOOP {"decision":"done","acceptance_result":[{"text":"check","result":"pass","evidence":"file:42"}],"checkpoint":{"pending":["旧步骤"]}}"#;
+        assert_eq!(review(&input(text, true, false)), Verdict::Accept);
+        assert_ne!(review(&input(text, true, true)), Verdict::Accept);
+        let results = acceptance_result(text).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].text, "check");
+        assert!(acceptance_result(r#"RUMI_LOOP {"decision":"done","acceptance_result":42}"#).is_err());
+        assert!(acceptance_result(r#"RUMI_LOOP {"decision":"done"}"#).unwrap().is_empty());
     }
 
     #[test]

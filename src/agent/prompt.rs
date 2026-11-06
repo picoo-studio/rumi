@@ -165,7 +165,10 @@ pub(crate) const LOOP_FALLBACK: &str = "\
 RUMI_LOOP {\"decision\":\"continue|handoff|done|blocked\",\"task\":\"\",\"to\":\"\",\"reason\":\"\"}\n\
 迭代计数：轮数仅记录进度，不设轮数硬上限。总数明确时仅首轮可加 \"iteration\":{\"total\":N}（正整数），固定后显示第 i/N 轮（计划参考），不得修改；未知总数显示第 i 轮。超过旧预算或计划总数仍可继续、交接和恢复，不代表业务验收成功，未完成保留检查点。保留人工停止、超时及重复失败换路机制。cron 每次调度独立计数，同一次触发去重，内部重试不新增调度次数。\n\
 decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。handoff/continue 的 task 用一段写全，依次含：动作与目标；沿用的决定、约束与落点；先从来源任务记录恢复完整上下文、不猜截断内容；依据（需求、设计或证据）；产出；验收（写入后回读核验覆盖范围、内容与落点）。明确指派且目标已挂载时框架直派优先；handoff 留给目标不清、编排/多人或评审，以及「它/他」需上下文；禁止先自答再 handoff或用角色说明代答。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。答复已完成、上下文已清空、或仅在等待用户给出新目标时必须 done；禁止 continue 且 task/reason 写成“等待新目标/无待办”，也禁止无下一步的空 continue 复读同一答复。\n\
-任务卡：rumi_plan 可用时，建任务或接手 handoff/continue 先记 goal、scope、no_go、acceptance，并列实际步骤 1..N；最简单任务也至少一步，步骤与任务具体动作对应，随真实事件更新状态和证据，同一时刻最多一个 running，需重做标 redo。\n";
+任务卡：rumi_plan 可用时，建任务或接手 handoff/continue 先记 goal、scope、no_go、acceptance；简单任务可无步骤，多阶段才列实际步骤 1..N，随真实事件更新状态和证据，同一时刻最多一个 running，需重做标 redo。\n";
+
+pub(crate) const ACCEPTANCE_CONTRACT: &str = "\
+任务完成仅由约定验收依据逐条满足决定，与计划步骤或工具事件是否全部成功、是否存在无关失败或未执行步骤无直接关系。任务 done 时在 RUMI_LOOP 增加 \"acceptance_result\":[{\"text\":\"约定验收项原文\",\"result\":\"pass|fail|unverified\",\"evidence\":\"实际核验的证据位置或摘要\"}]，覆盖每条非空验收项且不得重复、增删或替换原标准；任一缺项、非 pass 或缺证据均不可完成。检查点不是验收结果，旧 pending 也不能代替当前逐条核验；未处理的新要求或待决问题仍须保留。\n";
 
 pub(crate) const BLOCKER_CONTRACT: &str = "\
 结构化确认：确需人决定的 blocked task，在最后 RUMI_LOOP 增加 \
@@ -208,6 +211,9 @@ pub(crate) fn loop_contract(agent: &str) -> String {
     contract.push_str(BLOCKER_CONTRACT);
     contract.push_str(TASK_CONTRACT);
     contract.push_str(CHECKPOINT_CONTRACT);
+    if !contract.contains(ACCEPTANCE_CONTRACT.trim()) {
+        contract.push_str(ACCEPTANCE_CONTRACT);
+    }
     contract.push_str(crate::evidence::CONTRACT);
     contract
 }
@@ -978,6 +984,7 @@ mod tests {
             assert_eq!(contract.matches(BLOCKER_CONTRACT).count(), 1);
             assert_eq!(contract.matches(TASK_CONTRACT).count(), 1);
             assert_eq!(contract.matches(CHECKPOINT_CONTRACT).count(), 1);
+            assert_eq!(contract.matches(ACCEPTANCE_CONTRACT.trim()).count(), 1);
             assert!(contract.contains("2–3 个真正可执行"));
             assert!(contract.contains("推荐项不是默认授权"));
             assert!(contract.contains("只有一条可行路径"));

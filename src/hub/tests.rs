@@ -147,13 +147,24 @@ fn task_state(transcript: &[Line]) -> serde_json::Value {
     .unwrap()
 }
 
-fn record_verification(data: &Path, job: &str, runner: &str) {
+fn record_verification(data: &Path, job: &str, runner: &str) -> String {
     let id = crate::jobs::task::owner(data, job).unwrap();
     let mut record = crate::jobs::task::load(data, &id).unwrap();
     record.acceptance.push("边界检查通过".into());
     record.checkpoint.pending.clear();
     crate::jobs::task::save(data, &record).unwrap();
     crate::jobs::task::record_tool_event(data, job, "检查/测试", "边界检查", "过", runner).unwrap();
+    let results: Vec<_> = record
+        .acceptance
+        .iter()
+        .map(|text| serde_json::json!({"text": text, "result": "pass", "evidence": "边界检查回归"}))
+        .collect();
+    format!(
+        "RUMI_LOOP {}",
+        serde_json::json!({
+            "decision": "done", "acceptance_result": results,
+        })
+    )
 }
 
 async fn result(conn: &mut Conn, id: &str, text: &str) {
@@ -566,7 +577,7 @@ async fn evidence_terminal_writeback_only_for_done_and_blocked() {
             "source": "baseline", "object": data, "version": "head+lock",
             "summary": "cargo test: failures = [known_failure]",
         });
-        let verdict = serde_json::json!({
+        let mut verdict = serde_json::json!({
             "decision": decision,
             "reason": if decision == "blocked" { "需要选择产品方向" } else { "" },
             "task": if decision == "continue" { "实现下一验收点" } else { "" },
@@ -574,7 +585,10 @@ async fn evidence_terminal_writeback_only_for_done_and_blocked() {
                 "pending": if decision == "continue" { vec!["实现下一切片"] } else { vec![] }},
         });
         if decision == "done" {
-            record_verification(&data, &job_id, "worker");
+            let verified = record_verification(&data, &job_id, "worker");
+            let report: serde_json::Value =
+                serde_json::from_str(verified.strip_prefix("RUMI_LOOP ").unwrap()).unwrap();
+            verdict["acceptance_result"] = report["acceptance_result"].clone();
         }
         result(
             &mut worker,
@@ -1897,7 +1911,7 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
         .any(|task| task["id"] == first
             && task["detail"] == true
             && task["result"].as_str().unwrap().contains("缺预览入口")));
-    record_verification(&data, &verification, "coder");
+    let verified = record_verification(&data, &verification, "coder");
     runner
         .send(&ClientMsg::Prog {
             job_id: verification.clone(),
@@ -1905,7 +1919,7 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
             asker: "alice".into(),
             to: None,
             phase: Phase::Done,
-            text: "TV 验收通过\nRUMI_LOOP {\"decision\":\"done\"}".into(),
+            text: format!("TV 验收通过\n{verified}"),
         })
         .await;
     until(&mut asker, |m| {
@@ -2172,9 +2186,7 @@ async fn dispatch_resumes_only_explicitly_identified_pending_tasks_with_the_loop
         } else {
             assert_eq!(text, "new address");
         }
-        if linked {
-            record_verification(&data, &job_id, "coder");
-        }
+        let verified = linked.then(|| record_verification(&data, &job_id, "coder"));
         runner
             .send(&ClientMsg::Prog {
                 job_id,
@@ -2182,7 +2194,9 @@ async fn dispatch_resumes_only_explicitly_identified_pending_tasks_with_the_loop
                 asker: "alice".into(),
                 to: None,
                 phase: Phase::Done,
-                text: if loop_on {
+                text: if let Some(verified) = verified {
+                    verified
+                } else if loop_on {
                     "RUMI_LOOP {\"decision\":\"done\"}".into()
                 } else {
                     "plain reply".into()
@@ -3167,8 +3181,8 @@ async fn iteration_plans_and_legacy_budgets_do_not_limit_continuation_or_recover
         assert_eq!(task_state(&transcript)["iteration"]["current"], rounds + 3);
         assert!(text.contains("Missing sessionId"));
         assert!(text.contains("两次") && text.contains("副作用未知不得盲目重放"));
-        record_verification(&data, &recovered, "worker");
-        result(&mut worker, &recovered, r#"RUMI_LOOP {"decision":"done"}"#).await;
+        let verified = record_verification(&data, &recovered, "worker");
+        result(&mut worker, &recovered, &verified).await;
         until(&mut alice, |msg| {
             matches!(msg, ServerMsg::Tasks { tasks, .. }
             if tasks.iter().any(|task| task.id == root && task.status == "done"))
@@ -3675,7 +3689,7 @@ async fn loop_continues_and_hands_off_beyond_legacy_budget_then_accepts() {
     };
     assert_eq!(voice, "verifier");
     assert_eq!(task_state(&transcript)["iteration"]["current"], 5);
-    record_verification(&data, &final_job, "verifier");
+    let verified = record_verification(&data, &final_job, "verifier");
     owner
         .send(&ClientMsg::Prog {
             job_id: final_job.clone(),
@@ -3683,7 +3697,7 @@ async fn loop_continues_and_hands_off_beyond_legacy_budget_then_accepts() {
             asker: "scribe".into(),
             to: None,
             phase: Phase::Done,
-            text: "验收通过\nRUMI_LOOP {\"decision\":\"done\"}".into(),
+            text: format!("验收通过\n{verified}"),
         })
         .await;
     until(
@@ -7436,8 +7450,8 @@ async fn cron_tick_creates_cron_task_once_and_records_result() {
     let saved = cron::load(&log, "c-t").unwrap();
     assert_eq!(saved.runs.len(), 1, "同一应运行时刻只触发一次");
     assert_eq!(saved.runs[0].task_id, job_id);
-    record_verification(&data, &job_id, "worker");
-    result(&mut worker, &job_id, "完成").await;
+    let verified = record_verification(&data, &job_id, "worker");
+    result(&mut worker, &job_id, &format!("完成\n{verified}")).await;
     until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|t| t.job_id == job_id && t.status == "done"))).await;
     hub.inner.lock().await.cron_tick(now + 2_000);
     let saved = cron::load(&log, "c-t").unwrap();
@@ -7488,8 +7502,8 @@ RUMI_LOOP {"decision":"continue","task":"实施下一片","iteration":{"total":6
     assert_eq!(record.iteration.unwrap().total, Some(6));
     assert_eq!(record.source.kind, crate::jobs::task::SourceKind::Cron);
     assert!(!saw_job(&mut worker).await);
-    record_verification(&data, &child, "worker");
-    result(&mut worker, &child, r#"RUMI_LOOP {"decision":"done"}"#).await;
+    let verified = record_verification(&data, &child, "worker");
+    result(&mut worker, &child, &verified).await;
     worker.send(&ClientMsg::Tasks).await;
     until(&mut worker, |msg| {
         matches!(msg, ServerMsg::Tasks { tasks, .. }

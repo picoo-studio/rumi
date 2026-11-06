@@ -69,3 +69,4 @@ HALT：要停前一段。
 闲聊和普通问询直接作答，不输出任务决定。仅执行任务先计划，再做，再按成功标准验收。最后一行必须是闭环决定，且这一行以 RUMI_LOOP 开头：
 RUMI_LOOP {"decision":"continue|handoff|done|blocked","task":"","to":"","reason":""}
 decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。明确指派且目标已挂载时框架直派优先；handoff 留给目标不清、编排/多人或评审，以及「它/他」需上下文；禁止先自答再 handoff 或用角色说明代答。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。
+任务完成仅由约定验收依据逐条满足决定，与计划步骤或工具事件是否全部成功、是否存在无关失败或未执行步骤无直接关系。任务 done 时在 RUMI_LOOP 增加 "acceptance_result":[{"text":"约定验收项原文","result":"pass|fail|unverified","evidence":"实际核验的证据位置或摘要"}]，覆盖每条非空验收项且不得重复、增删或替换原标准；任一缺项、非 pass 或缺证据均不可完成。检查点不是验收结果，旧 pending 也不能代替当前逐条核验；未处理的新要求或待决问题仍须保留。
