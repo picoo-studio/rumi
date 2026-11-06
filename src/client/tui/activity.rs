@@ -25,7 +25,7 @@ pub(super) fn latest_dialogue(ui: &UiState) -> Option<&Bubble> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::tui::tests::{frame_text, sample};
+    use crate::client::tui::tests::{assert_static_transcript, frame_text, sample};
     use crate::client::tui::{apply_server, frame, View};
     use crate::protocol::{now_ms, ExecutionState, LiveTurn, Scope, ServerMsg, TaskPool};
     use ratatui::{backend::TestBackend, Terminal};
@@ -65,13 +65,21 @@ mod tests {
             .join("\n")
     }
 
+    fn process_shown(ui: &UiState, status: &str) -> bool {
+        let latest = latest_dialogue(ui);
+        assert_static_transcript(ui);
+        ui.bubbles
+            .iter()
+            .any(|b| b.status.contains(status) && visible(b, ui) && show_process(ui, b, latest))
+    }
+
     #[test]
     fn latest_dialogue_hides_old_process_but_keeps_history_and_late_results() {
         let mut ui = sample();
         ui.bubbles[0].job_id = Some("old-request".into());
         ui.bubbles[1].status = "旧任务过程".into();
         snapshot(&mut ui, &[("j", "old-request"), ("new-job", "new-request")]);
-        assert!(text(&ui).contains("旧任务过程"));
+        assert!(process_shown(&ui, "旧任务过程"));
         let mut latest = ui.bubbles[0].clone();
         latest.job_id = Some("new-request".into());
         latest.text = "最新问题".into();
@@ -85,14 +93,14 @@ mod tests {
         ui.bubbles.push(live);
         let shown = text(&ui);
         assert!(
-            shown.contains("最新过程") && shown.contains("最新问题"),
+            process_shown(&ui, "最新过程") && shown.contains("最新问题"),
             "{shown}"
         );
         assert!(
             shown.contains("登录态用什么存"),
             "normal history disappeared"
         );
-        assert!(!shown.contains("旧任务过程"), "{shown}");
+        assert!(!process_shown(&ui, "旧任务过程"), "{shown}");
         assert_eq!(
             ui.bubbles[2].phase,
             Phase::Thinking,
@@ -119,21 +127,22 @@ mod tests {
         let mut private = ui.bubbles[0].clone();
         private.job_id = Some("dm-request".into());
         private.scope = Scope::Dm;
-        private.peer = Some("bob".into());
+        private.peer = Some(ui.bubbles[1].from.clone());
         private.ts += 100;
         ui.bubbles.push(private);
-        assert!(text(&ui).contains("正在思考中"));
-        ui.view = View::Dm("bob".into());
-        assert!(!text(&ui).contains("正在思考中"));
+        let status = ui.bubbles[1].status.clone();
+        assert!(process_shown(&ui, &status));
+        ui.view = View::Dm(ui.bubbles[1].from.clone());
+        assert!(!process_shown(&ui, &status));
         ui.view = View::Room;
         // An older request arriving later must not take over the current process.
         let mut older = ui.bubbles[0].clone();
         older.job_id = Some("older".into());
         older.ts -= 100;
         ui.bubbles.push(older);
-        assert!(text(&ui).contains("正在思考中"));
+        assert!(process_shown(&ui, &status));
         snapshot(&mut ui, &[("continued", "older")]);
-        assert!(!text(&ui).contains("正在思考中"));
+        assert!(!process_shown(&ui, &status));
     }
 
     #[test]
@@ -152,7 +161,8 @@ mod tests {
         ];
         pool.queued = 7;
         let line = pool_line(&ui, 80).to_string();
-        assert_eq!(line, " ●/●/○");
+        assert!(line.starts_with(" ●/●/○"));
+        assert!(line.contains(super::super::transcript::SPIN[ui.spin]));
         assert!(!line.contains("后台"), "{line}");
         for width in 0..30 {
             let row = pool_line(&ui, width);
@@ -185,7 +195,8 @@ mod tests {
                     let pool = ui.task_pool.as_mut().unwrap();
                     pool.slots = [first.clone(), second.clone(), third.clone()];
                     pool.queued = usize::MAX;
-                    let line = pool_line(&ui, 80).to_string();
+                    let line: String = pool_spans(&ui).iter().map(|s| s.content.as_ref()).collect();
+                    let line = format!(" {line}");
                     assert_eq!(line.width(), 6, "{line}");
                     assert_eq!(line.chars().count(), 6, "{line}");
                     assert!(line.chars().all(|c| matches!(c, ' ' | '/' | '○' | '●')));
@@ -207,7 +218,52 @@ mod tests {
     }
 
     #[test]
-    fn progress_stays_with_live_bubble_while_pool_geometry_is_constant() {
+    fn idle_or_unknown_pool_never_animates_even_with_stale_progress_or_a_queue() {
+        let mut ui = sample();
+        let mut baseline = None;
+        for known in [false, true] {
+            snapshot(&mut ui, &[("j", "latest")]);
+            let pool = ui.task_pool.as_mut().unwrap();
+            pool.slots = [None, None, None];
+            pool.queued = usize::MAX;
+            if !known {
+                ui.task_pool = None;
+            }
+            for spin in 0..super::super::transcript::SPIN.len() {
+                ui.spin = spin;
+                let row = pool_line(&ui, 80).to_string();
+                assert_eq!(row, " ○/○/○");
+                assert_eq!(baseline.get_or_insert(row.clone()), &row);
+                assert!(super::super::transcript::SPIN
+                    .iter()
+                    .all(|s| !row.contains(s)));
+                assert_static_transcript(&ui);
+            }
+        }
+    }
+
+    #[test]
+    fn occupied_pool_animates_without_a_correlated_bubble_and_stops_when_released() {
+        let mut ui = sample();
+        snapshot(&mut ui, &[]);
+        let mut previous = None;
+        for spin in 0..super::super::transcript::SPIN.len() {
+            ui.spin = spin;
+            let row = pool_line(&ui, 80).to_string();
+            assert!(row.starts_with(" ●/○/○"));
+            assert!(row.contains(super::super::transcript::SPIN[spin]));
+            assert!(row.contains("正在思考中"));
+            if let Some(previous) = previous.replace(row.clone()) {
+                assert_ne!(previous, row);
+            }
+            assert_static_transcript(&ui);
+        }
+        ui.task_pool.as_mut().unwrap().slots = [None, None, None];
+        assert_eq!(pool_line(&ui, 80).to_string(), " ○/○/○");
+    }
+
+    #[test]
+    fn progress_stays_in_bottom_pool_while_geometry_is_constant() {
         let mut ui = sample();
         ui.bubbles[0].job_id = Some("latest".into());
         snapshot(&mut ui, &[("j", "latest")]);
@@ -236,6 +292,7 @@ mod tests {
                     ui.spin = spin;
                     ui.bubbles[1].status = status.into();
                     let pool = ui.task_pool.as_mut().unwrap();
+                    let running = state.is_some();
                     pool.slots = [state, None, None];
                     pool.queued = spin * 100;
                     term.draw(|f| frame::draw(f, &mut ui)).unwrap();
@@ -249,17 +306,22 @@ mod tests {
                     let x = rows[y].find(&symbol).unwrap();
                     let current = (x, y, symbol.width(), 1);
                     assert_eq!(*geometry.get_or_insert(current), current);
-                    assert_eq!(y + 2, ui.transcript_origin.1 as usize);
+                    assert_eq!(y, (ui.transcript_origin.1 + ui.transcript_size.1) as usize);
+                    assert_eq!(
+                        y + 2,
+                        super::super::tests::cell_y(&term, "❯").unwrap() as usize
+                    );
                     let progress_y = rows
                         .iter()
                         .position(|row| row.contains(super::super::transcript::SPIN[spin]));
                     if width >= 20 {
-                        assert_eq!(progress_y, Some(y), "{output}");
+                        assert_eq!(progress_y, running.then_some(y), "{output}");
                     }
-                    if width >= 40 {
+                    if width >= 40 && running {
                         assert!(output.contains(status), "{output}");
                     }
                     assert!(!output.contains("正在执行 正在"), "{output}");
+                    assert_static_transcript(&ui);
                 }
             }
         }
@@ -353,21 +415,21 @@ mod tests {
                 .send(progress(&id, Phase::Thinking, status))
                 .await
                 .unwrap();
-            pump(&mut room, &mut ui, |ui| text(ui).contains(status)).await;
+            pump(&mut room, &mut ui, |ui| process_shown(ui, status)).await;
             jobs.push(id);
         }
         let pool = ui.task_pool.as_ref().unwrap();
         assert_eq!(pool.slots.iter().flatten().count(), 2);
         assert!(pool.turns.iter().any(|turn| turn.job_id == jobs[0]));
-        assert!(!text(&ui).contains("旧任务过程"));
+        assert!(!process_shown(&ui, "旧任务过程"));
         a.send(progress(&jobs[0], Phase::Thinking, "旧任务仍在跑"))
             .await
             .unwrap();
         b.send(progress(&jobs[1], Phase::Thinking, "最新任务继续"))
             .await
             .unwrap();
-        pump(&mut room, &mut ui, |ui| text(ui).contains("最新任务继续")).await;
-        assert!(!text(&ui).contains("旧任务仍在跑"));
+        pump(&mut room, &mut ui, |ui| process_shown(ui, "最新任务继续")).await;
+        assert!(!process_shown(&ui, "旧任务仍在跑"));
         a.send(progress(&jobs[0], Phase::Done, "旧任务终稿"))
             .await
             .unwrap();
@@ -427,7 +489,14 @@ mod tests {
                     .lines()
                     .position(|row| row.contains("●/●/○"))
                     .unwrap();
-                assert_eq!(circle_y + 2, ui.transcript_origin.1 as usize);
+                assert_eq!(
+                    circle_y,
+                    (ui.transcript_origin.1 + ui.transcript_size.1) as usize
+                );
+                assert_eq!(
+                    circle_y + 2,
+                    super::super::tests::cell_y(&term, "❯").unwrap() as usize
+                );
                 let buffer = term.backend().buffer();
                 let right = ui.transcript_origin.0 + ui.transcript_size.0;
                 let row = output.lines().nth(circle_y).unwrap();
@@ -447,6 +516,7 @@ mod tests {
                 assert!(row.trim_end().width() <= ui.transcript_size.0 as usize);
                 assert!(buffer[(right, circle_y as u16)].symbol().trim().is_empty());
                 assert!(!row.contains("后台"));
+                assert_static_transcript(&ui);
             }
         }
     }
@@ -479,32 +549,38 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
     let indent = unicode_width::UnicodeWidthStr::width(paint::PROMPT).saturating_sub(1);
     let mut spans = vec![Span::raw(" ".repeat(indent))];
     spans.extend(pool_spans(ui));
-    if let Some(bubble) = ui
-        .bubbles
-        .iter()
-        .filter(|bubble| {
-            bubble.kind == Kind::Copilot
-                && matches!(
-                    bubble.phase,
-                    Phase::Thinking | Phase::Streaming | Phase::Note
-                )
-                && ui.task_pool.as_ref().is_some_and(|pool| {
-                    pool.turns
-                        .iter()
-                        .any(|turn| bubble.job_id.as_deref() == Some(turn.job_id.as_str()))
-                })
-        })
-        .max_by_key(|bubble| bubble.ts)
+    if ui
+        .task_pool
+        .as_ref()
+        .is_some_and(|pool| pool.slots.iter().any(Option::is_some))
     {
+        let bubble = ui
+            .bubbles
+            .iter()
+            .filter(|bubble| {
+                bubble.kind == Kind::Copilot
+                    && matches!(
+                        bubble.phase,
+                        Phase::Thinking | Phase::Streaming | Phase::Replace | Phase::Note
+                    )
+                    && ui.task_pool.as_ref().is_some_and(|pool| {
+                        pool.turns
+                            .iter()
+                            .any(|turn| bubble.job_id.as_deref() == Some(turn.job_id.as_str()))
+                    })
+            })
+            .max_by_key(|bubble| bubble.ts);
         spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
         spans.push(Span::styled(
-            format!(
-                "{} {}",
-                bubble.from,
-                super::transcript::working_line(ui, &bubble.status)
-            ),
+            super::transcript::working_line(ui, bubble.map(|b| b.status.as_str()).unwrap_or("")),
             Style::default().fg(ui.palette.self_corner),
         ));
+        if let Some(bubble) = bubble {
+            spans.push(Span::styled(
+                format!(" · {}", bubble.from),
+                Style::default().fg(ui.palette.self_corner),
+            ));
+        }
     }
     Line::from(paint::clip_spans(spans, cols)).left_aligned()
 }

@@ -147,10 +147,44 @@ pub(super) fn sample() -> UiState {
         ask_marks: Vec::new(),
         reply_marks: Vec::new(),
         name_marks: Vec::new(),
-        active_expanded: false,
-        active_toggle: None,
         tasks: tasks::State::default(),
         term_links: term_links::State::default(),
+    }
+}
+
+pub(super) fn running_pool(ui: &mut UiState) {
+    ui.task_pool = Some(crate::protocol::TaskPool {
+        slots: [Some(crate::protocol::ExecutionState::Running), None, None],
+        queued: 0,
+        turns: ui
+            .bubbles
+            .iter()
+            .filter(|b| matches!(b.phase, Phase::Thinking | Phase::Streaming))
+            .filter_map(|b| {
+                b.job_id.as_ref().map(|id| crate::protocol::LiveTurn {
+                    job_id: id.clone(),
+                    submission_id: id.clone(),
+                })
+            })
+            .collect(),
+    });
+}
+
+pub(super) fn assert_static_transcript(ui: &UiState) {
+    let rows = transcript::lines(ui, 100).0;
+    for row in rows {
+        let text = row.to_string();
+        assert!(
+            transcript::SPIN.iter().all(|spin| !text.contains(spin)),
+            "{text}"
+        );
+        for bubble in &ui.bubbles {
+            if matches!(bubble.phase, Phase::Thinking | Phase::Streaming)
+                && !bubble.status.is_empty()
+            {
+                assert!(!text.contains(&bubble.status), "{text}");
+            }
+        }
     }
 }
 

@@ -565,8 +565,15 @@ mod boundary_tests {
                             Scope::Dm => View::Dm("worker".into()),
                         };
                         let rendered = transcript::lines(&ui, 100);
-                        assert!(rendered.4.is_empty());
-                        assert!(!rendered.0.iter().any(|line| line.to_string().contains("断线取消")));
+                        assert!(rendered.0.iter().all(|line| {
+                            !transcript::SPIN
+                                .iter()
+                                .any(|spin| line.to_string().contains(spin))
+                        }));
+                        assert!(!rendered
+                            .0
+                            .iter()
+                            .any(|line| line.to_string().contains("断线取消")));
                         ui.view = View::Room;
                     }
                 }
@@ -753,6 +760,8 @@ mod boundary_tests {
         ui.name = "sender-fiction".into();
         while !matches!(room.recv().await.unwrap().unwrap(), ServerMsg::Ok { .. }) {}
         room.send(ClientMsg::Tasks).await.unwrap();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         for (request, text, expected) in [
             ("first-fiction", "fictional work", "正在处理"),
             ("parallel-fiction", "unrelated chore", "正在处理"),
@@ -769,13 +778,10 @@ mod boundary_tests {
                 .unwrap();
                 loop {
                     apply_server(&mut ui, room.recv().await.unwrap().unwrap());
-                    let rendered = transcript::lines(&ui, 100)
-                        .0
-                        .iter()
-                        .map(|row| row.to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    terminal.draw(|frame| frame::draw(frame, &mut ui)).unwrap();
+                    let rendered = frame_text(&terminal);
                     if rendered.contains(text) && rendered.contains(expected) {
+                        assert_static_transcript(&ui);
                         break;
                     }
                 }
@@ -921,14 +927,15 @@ mod boundary_tests {
             .iter()
             .position(|b| b.text == "后来的话")
             .unwrap();
-        let spin = ui
+        let live = ui
             .bubbles
             .iter()
             .position(|b| b.phase == Phase::Thinking)
             .unwrap();
-        assert!(sys < spin, "system message should sit above the spinner");
-        assert!(msg < spin, "history should not land under the spinner");
+        assert!(sys < live, "system message should precede the live turn");
+        assert!(msg < live, "history should precede the live turn");
         assert!(sys < msg);
+        super::super::tests::assert_static_transcript(&ui);
     }
 
     #[test]

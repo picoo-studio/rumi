@@ -384,7 +384,6 @@ pub(super) fn set_page(ui: &mut UiState, page: Page) {
     ui.ask_marks.clear();
     ui.reply_marks.clear();
     ui.name_marks.clear();
-    ui.active_toggle = None;
     ui.tasks.hits.clear();
 }
 
@@ -2976,7 +2975,7 @@ mod tests {
         );
         assert!(text(&terminal).lines().nth(1).unwrap().trim().is_empty());
         let pool = super::super::tests::cell_at(&terminal, "○/○/○").unwrap();
-        assert!(pool.1 < ui.transcript_origin.1);
+        assert_eq!(pool.1, ui.transcript_origin.1 + ui.transcript_size.1);
         assert!(!click(&mut ui, None, 1, 1));
         assert!(!click(&mut ui, None, 1, 2));
         assert!(!click(&mut ui, None, 1, 3));
@@ -4674,12 +4673,14 @@ mod boundary_tests {
     #[test]
     fn task_plan_stays_in_working_area_and_summaries_stay_separate() {
         let mut ui = sample();
+        let asker = ui.name.clone();
+        let runner = ui.bubbles[1].from.clone();
         ui.bubbles.clear();
         let update = |id: &str, phase, text: &str| ServerMsg::Prog {
             job_id: id.into(),
             scope: Scope::Room,
-            asker: "ada".into(),
-            runner: "bob".into(),
+            asker: asker.clone(),
+            runner: runner.clone(),
             to: None,
             phase,
             text: text.into(),
@@ -4698,6 +4699,7 @@ mod boundary_tests {
             &mut ui,
             update("first", Phase::Thinking, "检索 · templates"),
         );
+        running_pool(&mut ui);
         let mut term = Terminal::new(TestBackend::new(72, 20)).unwrap();
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
@@ -4708,7 +4710,9 @@ mod boundary_tests {
             .lines()
             .find(|line| line.contains("检索 · templates"))
             .unwrap();
-        assert!(progress.contains("bob · copilot"), "{text}");
+        assert!(progress.contains(&runner), "{text}");
+        assert!(progress.contains("●/○/○"), "{text}");
+        assert_static_transcript(&ui);
         assert!(!text.contains("接下来："), "{text}");
         assert_eq!(ui.bubbles.len(), 1);
         assert!(ui.bubbles[0].text.is_empty());
@@ -4720,7 +4724,11 @@ mod boundary_tests {
         apply_server(&mut ui, update("second", Phase::Done, "第二份总结"));
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
-        assert_eq!(text.matches("bob · copilot").count(), 2, "{text}");
+        assert_eq!(
+            text.matches(&format!("{runner} · copilot")).count(),
+            2,
+            "{text}"
+        );
         assert!(!text.contains("接下来："), "{text}");
         assert!(!text.contains("收到："), "{text}");
         assert_eq!(ui.reply_marks.len(), 2, "每个任务总结单独引用");

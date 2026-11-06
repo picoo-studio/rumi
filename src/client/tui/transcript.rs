@@ -15,9 +15,9 @@ pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "
 /// 别人的气泡右缘停在屏宽的 8/10，右边留 2/10。
 /// 同一人五分钟内的连发算一段，只留一次名字和时间。
 /// 连发用连接线接上，不用拐角分隔。一段只在尾行留一个右拐角。
-/// 没出话时不画正文，也不画拐角。进度跟人名同一行，这一行不出钟点。
-/// 有话之后，进度落到最新一条下面，钟点跟在文案后面。没定稿仍不画拐角。
-/// 转圈同一行只显示当前动作，不展示后续计划，不写进会话正文。
+/// 没出话时不画正文，也不画拐角。没定稿时不出钟点。
+/// 有话之后，钟点跟在文案后面。没定稿仍不画拐角。
+/// 当前动作和转圈只在底部任务池指示展示，不进入会话记录。
 /// 半截和中途替换都会被终稿盖掉，先露再盖就是闪。
 /// 带时间的新段前面空一行。
 /// 系统行为单行、灰字：进入、离开、改名、挂上卸下、授权、断线、收到消息。
@@ -49,12 +49,6 @@ pub(super) struct NameMark {
     pub name: String,
 }
 
-pub(super) struct ActiveMark {
-    pub line: usize,
-    pub name: String,
-    pub text: String,
-}
-
 struct NameChip {
     name: String,
     at: usize,
@@ -72,14 +66,12 @@ pub(super) fn lines(
     Vec<AskMark>,
     Vec<ReplyMark>,
     Vec<NameMark>,
-    Vec<ActiveMark>,
 ) {
     let cols = width as usize;
     let mut lines = Vec::new();
     let mut marks = Vec::new();
     let mut replies = Vec::new();
     let mut names = Vec::new();
-    let mut active = Vec::new();
     let latest = super::activity::latest_dialogue(ui);
     let shown: Vec<&Bubble> = ui
         .bubbles
@@ -112,7 +104,6 @@ pub(super) fn lines(
         if !lines.is_empty() {
             lines.push(Line::from(""));
         }
-        let head_line = lines.len();
         let group = &shown[i..j];
         push_bubble(
             &mut lines,
@@ -125,24 +116,6 @@ pub(super) fn lines(
             cap,
             mine,
         );
-        if let Some(b) = group
-            .iter()
-            .rev()
-            .find(|b| matches!(b.phase, Phase::Thinking | Phase::Streaming))
-        {
-            let parked = group
-                .iter()
-                .any(|b| speech_settled(b.phase) && !b.text.trim().is_empty());
-            active.push(ActiveMark {
-                line: if parked && !mine {
-                    lines.len().saturating_sub(1)
-                } else {
-                    head_line
-                },
-                name: b.from.clone(),
-                text: format!("{}  {}", b.from, working_line(ui, &b.status)),
-            });
-        }
         i = j;
     }
     if lines.is_empty() {
@@ -155,7 +128,7 @@ pub(super) fn lines(
             Style::default().fg(ui.palette.dim),
         )));
     }
-    (lines, marks, replies, names, active)
+    (lines, marks, replies, names)
 }
 
 fn same_turn(a: &Bubble, b: &Bubble) -> bool {
@@ -226,7 +199,7 @@ fn push_record(lines: &mut Vec<Line<'static>>, ui: &UiState, b: &Bubble, cols: u
     }
 }
 
-/// 系统消息和后来的历史插在整段执行前面。转圈留在系统消息下面，不把历史压到转圈下面。
+/// 系统消息和后来的历史插在整段执行前面，保留会话顺序。
 pub(super) fn insert_at_before_live(
     bubbles: &[Bubble],
     scope: crate::protocol::Scope,
@@ -277,38 +250,15 @@ fn push_bubble(
     } else {
         head.from.clone()
     };
-    // 没出话：进度跟人名同一行，不出钟点。有话后进度落到最新一条下面，钟点跟文案。
     let open = group.iter().any(|b| !speech_settled(b.phase));
-    let open_b = group.iter().rev().find(|b| !speech_settled(b.phase));
     let spoken = group
         .iter()
         .rev()
         .find(|b| speech_settled(b.phase) && !b.text.trim().is_empty());
     let parked = open && spoken.is_some();
     let spoken_ts = spoken.map(|b| b.ts).unwrap_or(head.ts);
-    let live = if open {
-        fit(
-            &working_line(ui, open_b.map(|b| b.status.as_str()).unwrap_or("")),
-            cap.saturating_sub(UnicodeWidthStr::width(name.as_str()) + 2)
-                .max(1),
-        )
-    } else {
-        String::new()
-    };
-    let beat = if parked {
-        String::new()
-    } else if open {
-        live.clone()
-    } else {
-        hhmm(head.ts)
-    };
-    let reserve = if beat.is_empty() {
-        0
-    } else if open {
-        2 + UnicodeWidthStr::width(beat.as_str())
-    } else {
-        8
-    };
+    let beat = if open { String::new() } else { hhmm(head.ts) };
+    let reserve = if beat.is_empty() { 0 } else { 8 };
     let shown = if name.is_empty() {
         String::new()
     } else {
@@ -328,11 +278,7 @@ fn push_bubble(
         } else {
             format!("  {beat}")
         };
-        let beat_style = Style::default().fg(if open {
-            ui.palette.mist
-        } else {
-            ui.palette.dim
-        });
+        let beat_style = Style::default().fg(ui.palette.dim);
         meta.push(Span::styled(beat, beat_style));
     }
     let indent = UnicodeWidthStr::width(PROMPT);
@@ -497,9 +443,6 @@ fn push_bubble(
                     remember(marks, lines, indent, ask_w, text);
                 }
             }
-        }
-        if parked {
-            push_live(lines, ui, &live, cols);
         }
     }
 }
@@ -927,22 +870,6 @@ pub(super) fn working_line(ui: &UiState, status: &str) -> String {
     format!("{spin} {text}")
 }
 
-fn push_live(lines: &mut Vec<Line<'static>>, ui: &UiState, live: &str, cols: usize) {
-    if live.is_empty() {
-        return;
-    }
-    let indent = UnicodeWidthStr::width(PROMPT).saturating_sub(1);
-    let mut spans = Vec::new();
-    if indent > 0 {
-        spans.push(Span::raw(" ".repeat(indent)));
-    }
-    spans.push(Span::styled(
-        live.to_string(),
-        Style::default().fg(ui.palette.self_corner),
-    ));
-    push_side(lines, spans, cols, false);
-}
-
 #[cfg(test)]
 mod tests {
     use ratatui::backend::TestBackend;
@@ -952,7 +879,10 @@ mod tests {
 
     use super::super::frame::draw;
     use super::super::paint::PROMPT;
-    use super::super::tests::{cell_at, cell_x, cell_y, fg_at, first_glyph, frame_text, sample};
+    use super::super::tests::{
+        assert_static_transcript, cell_at, cell_x, cell_y, fg_at, first_glyph, frame_text,
+        running_pool, sample,
+    };
     use super::super::{apply_hist, apply_server, Bubble, Kind};
     use super::{name_chips, paint_mentions, presence_tail, system_action, CLUSTER};
     use crate::protocol::{dispatch_notice, hhmm, Hist, Phase, Scope, ServerMsg, RUMI};
@@ -972,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_stream_shows_step_not_ellipsis() {
+    fn empty_stream_shows_step_only_in_bottom_pool() {
         let backend = TestBackend::new(72, 18);
         let mut term = Terminal::new(backend).unwrap();
         let mut ui = sample();
@@ -980,30 +910,33 @@ mod tests {
         b.phase = Phase::Streaming;
         b.text.clear();
         b.status = "正在读文件中".into();
+        running_pool(&mut ui);
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
         assert!(text.contains("正在读文件中"), "{text}");
         assert!(!text.contains('…'), "{text}");
         assert!(!text.contains("..."), "{text}");
+        assert_static_transcript(&ui);
     }
 
     #[test]
-    fn spinner_keeps_live_status_without_a_minute_mark() {
+    fn live_status_is_absent_from_transcript_name_line() {
         let backend = TestBackend::new(72, 18);
         let mut term = Terminal::new(backend).unwrap();
         let mut ui = sample();
         let now = crate::protocol::now_ms();
         ui.bubbles[1].ts = now.saturating_sub(70_000);
         ui.bubbles[1].status = "正在读文件中".into();
+        running_pool(&mut ui);
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
-        let head = text
-            .lines()
-            .find(|l| l.contains("bob · copilot"))
-            .unwrap_or("");
-        assert!(head.contains("正在读文件中"), "{head}\n{text}");
+        let speaker = format!("{} · copilot", ui.bubbles[1].from);
+        let head = text.lines().find(|l| l.contains(&speaker)).unwrap_or("");
+        assert!(!head.contains("正在读文件中"), "{head}\n{text}");
+        assert!(text.contains("正在读文件中"), "{text}");
         assert!(!text.contains("分钟"), "{text}");
         assert!(!head.contains(&hhmm(now)), "{head}");
+        assert_static_transcript(&ui);
     }
 
     #[test]
@@ -1015,36 +948,41 @@ mod tests {
     }
 
     #[test]
-    fn long_current_action_is_truncated_on_the_name_line() {
+    fn long_current_action_does_not_enter_transcript() {
         let mut ui = sample();
         let mut live = ui.bubbles[1].clone();
         live.status = format!("当前：{}\n接下来：不展开", "核对响应".repeat(30));
         ui.bubbles = vec![live];
-        let (rows, _, _, _, _) = super::lines(&ui, 48);
+        let (rows, _, _, _) = super::lines(&ui, 48);
         assert_eq!(rows.len(), 1);
         let text: String = rows[0].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(text.contains("bob · copilot"), "{text}");
-        assert!(text.contains("核对响应"), "{text}");
-        assert!(text.contains('…'), "{text}");
+        assert!(
+            text.contains(&format!("{} · copilot", ui.bubbles[0].from)),
+            "{text}"
+        );
+        assert!(!text.contains("核对响应"), "{text}");
+        assert!(!text.contains('…'), "{text}");
         assert!(
             !text.contains("接下来：") && !text.contains("不展开"),
             "{text}"
         );
+        assert_static_transcript(&ui);
     }
 
     #[test]
-    fn spoken_turn_parks_spinner_under_latest_and_time_after_text() {
+    fn spoken_turn_keeps_text_and_time_without_a_live_progress_row() {
         let backend = TestBackend::new(72, 18);
         let mut term = Terminal::new(backend).unwrap();
         let mut ui = sample();
         let ts = 1_700_000_000_000;
+        let speaker = ui.bubbles[1].from.clone();
         ui.bubbles = vec![
             Bubble {
                 job_id: Some("j".into()),
                 scope: Scope::Room,
                 peer: None,
                 kind: Kind::Copilot,
-                from: "bob".into(),
+                from: speaker.clone(),
                 text: "先看输入框".into(),
                 status: String::new(),
                 phase: Phase::Done,
@@ -1055,20 +993,19 @@ mod tests {
                 scope: Scope::Room,
                 peer: None,
                 kind: Kind::Copilot,
-                from: "bob".into(),
+                from: speaker.clone(),
                 text: String::new(),
                 status: "正在读文件中".into(),
                 phase: Phase::Thinking,
                 ts: ts + 1_000,
             },
         ];
+        running_pool(&mut ui);
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
         let clock = hhmm(ts);
-        let head = text
-            .lines()
-            .find(|l| l.contains("bob · copilot"))
-            .unwrap_or("");
+        let speaker = format!("{speaker} · copilot");
+        let head = text.lines().find(|l| l.contains(&speaker)).unwrap_or("");
         assert!(!head.contains("正在读文件中"), "{head}");
         assert!(!head.contains(&clock), "{head}");
         let body = text
@@ -1076,7 +1013,7 @@ mod tests {
             .find(|l| l.contains("先看输入框"))
             .unwrap_or("");
         assert!(body.contains(&clock), "{body}\n{text}");
-        let name_y = cell_y(&term, "bob · copilot").unwrap();
+        let name_y = cell_y(&term, &speaker).unwrap();
         let text_y = text.lines().position(|l| l.contains("先看输入框")).unwrap() as u16;
         let spin_y = text
             .lines()
@@ -1084,18 +1021,26 @@ mod tests {
             .unwrap() as u16;
         assert!(text_y > name_y, "{text}");
         assert!(spin_y > text_y, "{text}");
+        assert_eq!(spin_y, ui.transcript_origin.1 + ui.transcript_size.1);
         assert!(!text.contains("分钟"), "{text}");
         assert!(!text.contains('╯'), "{text}");
+        assert_static_transcript(&ui);
+        assert_eq!(super::lines(&ui, 72).0.len(), 2);
     }
 
     #[test]
-    fn live_status_aligns_with_name_column_not_body() {
-        let ui = sample();
-        let mut rows = Vec::new();
-        super::push_live(&mut rows, &ui, "正在读文件中", 24);
-        let text: String = rows[0].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text.chars().take_while(|c| *c == ' ').count(), 1, "{text}");
-        assert!(text.contains("正在读文件中"), "{text}");
+    fn transcript_is_unchanged_across_every_spinner_tick_and_live_phase() {
+        let mut ui = sample();
+        for phase in [Phase::Thinking, Phase::Streaming] {
+            ui.bubbles[1].phase = phase;
+            let baseline = super::lines(&ui, 72).0;
+            for spin in 0..super::SPIN.len() {
+                ui.spin = spin;
+                ui.bubbles[1].status = format!("当前：核对步骤 {spin}");
+                assert_eq!(super::lines(&ui, 72).0, baseline);
+                assert_static_transcript(&ui);
+            }
+        }
     }
 
     #[test]
@@ -1233,7 +1178,7 @@ mod tests {
                     apply_server(&mut ui, ServerMsg::Sys { text, ts });
                 }
             }
-            let (lines, asks, replies, names, _) = super::lines(&ui, 72);
+            let (lines, asks, replies, names) = super::lines(&ui, 72);
             assert_eq!(lines.len(), 4);
             assert!(asks.is_empty());
             assert!(replies.is_empty());
@@ -1650,29 +1595,30 @@ mod tests {
     }
 
     #[test]
-    fn unsettled_reply_shows_status_until_final() {
+    fn unsettled_reply_keeps_status_only_in_pool_until_final() {
         let backend = TestBackend::new(72, 16);
         let mut term = Terminal::new(backend).unwrap();
         let mut ui = sample();
+        let speaker = ui.bubbles[1].from.clone();
         ui.bubbles = vec![Bubble {
             job_id: Some("j".into()),
             scope: Scope::Room,
             peer: None,
             kind: Kind::Copilot,
-            from: "bob".into(),
+            from: speaker.clone(),
             text: "HALF".into(),
             status: "正在读文件中".into(),
             phase: Phase::Streaming,
             ts: 1_700_000_000_000,
         }];
+        running_pool(&mut ui);
+        let speaker = format!("{speaker} · copilot");
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
         let ts = hhmm(1_700_000_000_000);
-        let head = text
-            .lines()
-            .find(|l| l.contains("bob · copilot"))
-            .unwrap_or("");
-        assert!(head.contains("正在读文件中"), "{head}");
+        let head = text.lines().find(|l| l.contains(&speaker)).unwrap_or("");
+        assert!(!head.contains("正在读文件中"), "{head}");
+        assert_static_transcript(&ui);
         assert!(!head.contains(&ts), "{head}");
         assert!(!text.contains(&ts), "{text}");
         assert_eq!(text.matches("正在读文件中").count(), 1, "{text}");
@@ -1690,20 +1636,19 @@ mod tests {
 
         ui.bubbles[0].phase = Phase::Done;
         ui.bubbles[0].text = "FINAL".into();
+        ui.task_pool.as_mut().unwrap().slots = [None, None, None];
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let body = cell_at(&term, "FINAL").unwrap();
         let corner = cell_at(&term, "╯").unwrap();
         assert_eq!(corner.1, body.1 + 1, "corner waits until the reply settles");
         let text = frame_text(&term);
-        let head = text
-            .lines()
-            .find(|l| l.contains("bob · copilot"))
-            .unwrap_or("");
+        let head = text.lines().find(|l| l.contains(&speaker)).unwrap_or("");
         assert!(head.contains(&ts), "{head}");
         assert!(!head.contains("正在读文件中"), "{head}");
         assert!(!text.contains("HALF"), "{text}");
         assert!(!text.contains("DRAFT"), "{text}");
         assert!(!text.contains('▍'), "{text}");
+        assert!(super::SPIN.iter().all(|spin| !text.contains(spin)));
     }
 
     #[test]

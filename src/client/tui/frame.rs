@@ -5,9 +5,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
-use super::paint::{fit, scrollbar, span_width, PROMPT};
+use super::paint::scrollbar;
 use super::{composer, status, suggest, sync_comp, tasks, term_links, transcript, UiState};
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
@@ -24,7 +24,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         return;
     };
     let pool_area = Rect {
-        y: work.y,
+        y: work.y + work.height.saturating_sub(1),
         height: work.height.min(1),
         width: work.width.saturating_sub(1),
         ..work
@@ -34,8 +34,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         pool_area,
     );
     let work = Rect {
-        y: work.y + work.height.min(2),
-        height: work.height.saturating_sub(2),
+        height: work.height.saturating_sub(1),
         ..work
     };
     let scrollbar_area = work;
@@ -43,55 +42,15 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         width: work.width.saturating_sub(1),
         ..work
     };
-    let (mut lines, marks, replies, names, active) = transcript::lines(ui, work.width);
+    let (mut lines, marks, replies, names) = transcript::lines(ui, work.width);
     term_links::append_cards(ui, &mut lines, work.width as usize);
     if ui.follow {
         ui.scroll = 0;
     }
-    let mut height = work.height as usize;
-    let mut pinned;
-    let mut start;
-    let mut hidden_count;
-    loop {
-        let scroll = ui.scroll.min(lines.len().saturating_sub(height));
-        start = lines.len().saturating_sub(height + scroll);
-        let mut hidden = Vec::new();
-        for mark in active.iter().rev() {
-            if (mark.line < start || mark.line >= start + height)
-                && !hidden
-                    .iter()
-                    .any(|m: &&transcript::ActiveMark| m.name == mark.name)
-            {
-                hidden.push(mark);
-            }
-        }
-        hidden.reverse();
-        hidden_count = hidden.len();
-        pinned = active_lines(ui, &hidden, work.width);
-        pinned.truncate(work.height as usize);
-        let next_height = work.height as usize - pinned.len();
-        if next_height == height {
-            ui.scroll = scroll;
-            break;
-        }
-        height = next_height;
-    }
-    if hidden_count <= 1 {
-        ui.active_expanded = false;
-    }
-    let transcript_area = Rect {
-        height: height as u16,
-        ..work
-    };
-    let pinned_area = Rect {
-        y: work.y + height as u16,
-        height: pinned.len() as u16,
-        ..work
-    };
-    ui.active_toggle = (!pinned.is_empty() && hidden_count > 1).then_some(Rect {
-        height: 1,
-        ..pinned_area
-    });
+    let height = work.height as usize;
+    ui.scroll = ui.scroll.min(lines.len().saturating_sub(height));
+    let start = lines.len().saturating_sub(height + ui.scroll);
+    let transcript_area = work;
     ui.view_h = transcript_area.height;
     ui.transcript_origin = (transcript_area.x, transcript_area.y);
     ui.transcript_size = (transcript_area.width, transcript_area.height);
@@ -156,7 +115,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .map(|(line, line_content)| highlight_selection(ui, line, line_content))
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(window), transcript_area);
-    frame.render_widget(Paragraph::new(pinned), pinned_area);
     scrollbar(
         frame,
         Rect {
@@ -169,71 +127,6 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     );
     frame.render_widget(Paragraph::new(foot), chunks[1]);
     term_links::draw_drawer(frame, ui);
-}
-
-fn active_lines(
-    ui: &UiState,
-    hidden: &[&transcript::ActiveMark],
-    width: u16,
-) -> Vec<Line<'static>> {
-    let indent = UnicodeWidthStr::width(PROMPT).saturating_sub(1);
-    let style = Style::default().fg(ui.palette.self_corner);
-    let cols = width as usize;
-    let mut header = Vec::new();
-    if indent > 0 {
-        header.push(Span::raw(" ".repeat(indent)));
-    }
-    let summary = match hidden {
-        [] => None,
-        [mark] => Some(mark.text.clone()),
-        _ => Some(format!(
-            "{} {} 人正在执行 · {}",
-            if ui.active_expanded { "▼" } else { "▶" },
-            hidden.len(),
-            if ui.active_expanded {
-                "收起".to_string()
-            } else {
-                hidden
-                    .iter()
-                    .map(|m| m.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("、")
-            }
-        )),
-    };
-    if let Some(summary) = summary {
-        let remaining = cols.saturating_sub(span_width(&header));
-        if remaining > 0 {
-            header.push(Span::styled(fit(&summary, remaining), style));
-        }
-    }
-    let mut rows = vec![Line::from(super::paint::clip_spans(header, cols))];
-    if hidden.len() > 1 && ui.active_expanded {
-        rows.extend(hidden.iter().map(|mark| {
-            let mut spans = Vec::new();
-            if indent > 0 {
-                spans.push(Span::raw(" ".repeat(indent)));
-            }
-            spans.push(Span::styled(
-                fit(&mark.text, cols.saturating_sub(indent).max(1)),
-                style,
-            ));
-            Line::from(spans)
-        }));
-    }
-    rows
-}
-
-pub(super) fn click_active(ui: &mut UiState, x: u16, y: u16) -> bool {
-    if ui
-        .active_toggle
-        .is_some_and(|area| area.contains((x, y).into()))
-    {
-        ui.active_expanded = !ui.active_expanded;
-        true
-    } else {
-        false
-    }
 }
 
 pub(super) fn in_transcript(ui: &UiState, x: u16, y: u16) -> bool {
@@ -389,9 +282,11 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     use super::super::paint::PROMPT;
-    use super::super::tests::{cell_x, cell_y, frame_text, sample};
+    use super::super::tests::{
+        assert_static_transcript, cell_x, cell_y, frame_text, running_pool, sample,
+    };
     use super::super::transcript::SPIN;
-    use super::super::{handle_key, Bubble, InputHist, Kind, View};
+    use super::super::{handle_key, Bubble, InputHist, Kind};
     use super::draw;
     use crate::protocol::{hhmm, Phase, Scope};
 
@@ -538,28 +433,34 @@ mod tests {
     }
 
     #[test]
-    fn offscreen_activity_pins_above_input_and_clears_when_done() {
+    fn offscreen_activity_uses_bottom_pool_and_clears_when_idle() {
         let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
         let mut ui = sample();
+        running_pool(&mut ui);
         add_history(&mut ui);
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
         assert!(text.contains("正在思考中"), "{text}");
         assert!(!text.contains("正在执行"), "{text}");
         assert!(!text.contains("正在执行 正在"), "{text}");
-        let y = cell_y(&term, "bob").unwrap();
+        let y = cell_y(&term, "●/○/○").unwrap();
         assert_eq!(y, ui.transcript_origin.1 + ui.transcript_size.1, "{text}");
-        assert!(y < cell_y(&term, "❯").unwrap(), "{text}");
-        assert!(ui.active_toggle.is_none());
+        assert_eq!(y + 2, cell_y(&term, "❯").unwrap(), "{text}");
+        assert_static_transcript(&ui);
 
         ui.bubbles[1].phase = Phase::Done;
+        ui.task_pool.as_mut().unwrap().slots = [None, None, None];
         term.draw(|f| draw(f, &mut ui)).unwrap();
-        assert!(!frame_text(&term).contains("正在思考中"));
+        let output = frame_text(&term);
+        assert!(!output.contains("正在思考中"));
+        assert!(SPIN.iter().all(|spin| !output.contains(spin)));
+        assert_eq!(cell_y(&term, "○/○/○"), Some(y));
     }
 
     #[test]
-    fn pinned_activity_keeps_running_text_without_redrawing_pool_circles() {
+    fn bottom_pool_is_the_only_progress_row_at_all_widths() {
         let mut ui = sample();
+        running_pool(&mut ui);
         add_history(&mut ui);
         for width in [8, 20, 32, 72] {
             let mut term = Terminal::new(TestBackend::new(width, 18)).unwrap();
@@ -568,17 +469,17 @@ mod tests {
                 ui.bubbles[1].status = status.into();
                 term.draw(|f| draw(f, &mut ui)).unwrap();
                 let output = frame_text(&term);
-                let pool = super::super::activity::pool_line(&ui, width).to_string();
+                let pool = super::super::activity::pool_line(&ui, width - 1).to_string();
                 let indent = UnicodeWidthStr::width(PROMPT).saturating_sub(1);
                 let pool_row = output.lines().find(|row| row.contains(&pool)).unwrap();
                 assert_eq!(output.matches(&pool).count(), 1, "{output}");
                 if width >= 32 && status == "正在思考中" {
                     assert!(output.contains(status), "{output}");
                 }
-                assert_eq!(cell_x(&term, "○/○/○"), Some(indent as u16), "{output}");
+                assert_eq!(cell_x(&term, "●/○/○"), Some(indent as u16), "{output}");
                 assert_eq!(
-                    cell_y(&term, &pool),
-                    Some(ui.transcript_origin.1 - 2),
+                    cell_y(&term, "●/○/○"),
+                    Some(ui.transcript_origin.1 + ui.transcript_size.1),
                     "{output}"
                 );
                 assert_eq!(pool_row.trim_end(), pool.trim_end(), "{output}");
@@ -586,6 +487,7 @@ mod tests {
                     UnicodeWidthStr::width(pool_row.trim_end()) <= ui.transcript_size.0 as usize
                 );
                 assert!(!output.contains("正在执行 正在"), "{output}");
+                assert_static_transcript(&ui);
             }
         }
     }
@@ -599,19 +501,15 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let baseline = term.backend().buffer().clone();
-        let y = ui.transcript_origin.1 - 2;
+        let y = ui.transcript_origin.1 + ui.transcript_size.1;
+        let speaker = ui.bubbles[0].from.clone();
         let name_x = ui
             .name_marks
             .iter()
-            .find(|mark| mark.name == "bob")
+            .find(|mark| mark.name == speaker)
             .unwrap()
             .x;
-        assert!(y > 0 && y + 1 < ui.transcript_origin.1);
-        for row in [y - 1, y + 1] {
-            for col in 0..72 {
-                assert_eq!(baseline[(col, row)].symbol(), " ");
-            }
-        }
+        assert_eq!(y + 2, cell_y(&term, "❯").unwrap());
         assert_eq!(baseline[(name_x, y)].symbol(), "○");
         let geometry = (ui.transcript_origin, ui.transcript_size);
         for state in [
@@ -646,16 +544,18 @@ mod tests {
                 }
             }
         }
-        for input in ["@", "多行\n输入\n保持顶部位置", ""] {
+        for input in ["@", "多行\n输入\n保持底部位置", ""] {
             ui.input = input.into();
             ui.cursor = input.len();
             term.draw(|f| draw(f, &mut ui)).unwrap();
-            assert_eq!(term.backend().buffer()[(name_x, y)].symbol(), "●");
+            let pool_y = ui.transcript_origin.1 + ui.transcript_size.1;
+            assert_eq!(term.backend().buffer()[(name_x, pool_y)].symbol(), "●");
+            assert_eq!(pool_y as usize + 1 + super::footer(&ui, 72).len(), 18);
         }
     }
 
     #[test]
-    fn current_pool_has_one_blank_row_above_and_below_and_hit_targets() {
+    fn current_pool_is_above_footer_without_top_gap_and_preserves_hit_targets() {
         for (width, height) in [(80, 20), (32, 12)] {
             let mut ui = sample();
             ui.bubbles.truncate(1);
@@ -666,18 +566,18 @@ mod tests {
             term.draw(|f| draw(f, &mut ui)).unwrap();
             let buffer = term.backend().buffer();
             assert_eq!(cell_y(&term, "Current"), Some(0));
-            assert_eq!(cell_y(&term, "○/○/○"), Some(2));
-            assert_eq!(ui.transcript_origin.1, 4);
-            assert_eq!(cell_y(&term, "bob"), Some(4));
-            for y in [1, 3] {
-                for x in 0..width {
-                    assert_eq!(buffer[(x, y)].symbol(), " ");
-                    assert!(!super::in_transcript(&ui, x, y));
-                }
+            let pool_y = ui.transcript_origin.1 + ui.transcript_size.1;
+            assert_eq!(cell_y(&term, "○/○/○"), Some(pool_y));
+            assert_eq!(pool_y + 2, cell_y(&term, "❯").unwrap());
+            assert_eq!(ui.transcript_origin.1, 2);
+            for x in 0..width {
+                assert_eq!(buffer[(x, 1)].symbol(), " ");
+                assert!(!super::in_transcript(&ui, x, pool_y));
             }
-            let name = ui.name_marks.iter().find(|m| m.name == "bob").unwrap();
-            assert_eq!(name.y, 4);
-            assert_eq!(buffer[(name.x, name.y)].symbol(), "b");
+            let speaker = &ui.bubbles[0].from;
+            let name = ui.name_marks.iter().find(|m| &m.name == speaker).unwrap();
+            assert_eq!(name.y, ui.transcript_origin.1);
+            assert_eq!(cell_y(&term, speaker), Some(name.y));
             let reply = &ui.reply_marks[0];
             assert_eq!(buffer[(reply.x + 1, reply.y)].symbol(), "↩");
             let ask = &ui.ask_marks[0];
@@ -713,25 +613,27 @@ mod tests {
     }
 
     #[test]
-    fn multiple_offscreen_people_expand_and_collapse_on_click() {
+    fn multiple_offscreen_workers_do_not_add_pinned_rows_or_click_targets() {
         let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
         let mut ui = sample();
         let mut other = ui.bubbles[1].clone();
-        other.from = "carol".into();
+        other.from = crate::protocol::nid();
         other.job_id = Some("other".into());
         other.phase = Phase::Streaming;
         other.status = "正在验证".into();
         ui.bubbles.push(other);
+        running_pool(&mut ui);
         add_history(&mut ui);
         let mut hist = InputHist {
             items: Vec::new(),
             pos: None,
         };
-        for expanded in [true, false] {
+        for spin in 0..SPIN.len() {
+            ui.spin = spin;
             term.clear().unwrap();
             term.draw(|f| draw(f, &mut ui)).unwrap();
-            let toggle = ui.active_toggle.unwrap();
-            assert!(!super::in_transcript(&ui, toggle.x, toggle.y));
+            let y = ui.transcript_origin.1 + ui.transcript_size.1;
+            assert!(!super::in_transcript(&ui, 1, y));
             for kind in [
                 MouseEventKind::Down(MouseButton::Left),
                 MouseEventKind::Up(MouseButton::Left),
@@ -740,8 +642,8 @@ mod tests {
                     &mut ui,
                     Event::Mouse(MouseEvent {
                         kind,
-                        column: toggle.x,
-                        row: toggle.y,
+                        column: 1,
+                        row: y,
                         modifiers: KeyModifiers::NONE,
                     }),
                     &mut hist,
@@ -749,50 +651,56 @@ mod tests {
                     &mut None,
                 );
             }
-            assert_eq!(ui.active_expanded, expanded);
             term.clear().unwrap();
             term.draw(|f| draw(f, &mut ui)).unwrap();
             let text = frame_text(&term);
-            assert!(text.contains("2 人正在执行"), "{text}");
-            assert_eq!(text.contains("正在验证"), expanded, "{text}");
-            assert_eq!(text.contains("正在思考中"), expanded, "{text}");
+            assert!(!text.contains("人正在执行"), "{text}");
+            assert_eq!(text.matches(SPIN[spin]).count(), 1, "{text}");
+            assert_eq!(cell_y(&term, "●/○/○"), Some(y));
+            assert_static_transcript(&ui);
             assert!(ui.input.is_empty());
         }
     }
 
     #[test]
-    fn scrolling_back_pins_activity_below_view_and_respects_current_column() {
+    fn scrolling_and_view_changes_keep_global_activity_in_bottom_pool() {
         let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
         let mut ui = sample();
         let active = ui.bubbles.pop().unwrap();
         add_history(&mut ui);
         ui.bubbles.push(active);
+        running_pool(&mut ui);
         ui.follow = false;
         ui.scroll = 20;
         term.draw(|f| draw(f, &mut ui)).unwrap();
         assert_eq!(
-            cell_y(&term, "bob"),
+            cell_y(&term, "●/○/○"),
             Some(ui.transcript_origin.1 + ui.transcript_size.1)
         );
         ui.follow = true;
         term.draw(|f| draw(f, &mut ui)).unwrap();
-        assert!(cell_y(&term, "bob").unwrap() < ui.transcript_origin.1 + ui.transcript_size.1);
-        ui.view = View::Dm("bob".into());
+        let pool_y = ui.transcript_origin.1 + ui.transcript_size.1;
+        assert_eq!(cell_y(&term, "●/○/○"), Some(pool_y));
+        ui.view = super::super::View::Dm(ui.bubbles.last().unwrap().from.clone());
         term.draw(|f| draw(f, &mut ui)).unwrap();
-        assert!(!frame_text(&term).contains("正在思考中"));
+        assert_eq!(cell_y(&term, "●/○/○"), Some(pool_y));
+        assert!(frame_text(&term).contains("正在思考中"));
+        assert_static_transcript(&ui);
     }
 
     #[test]
-    fn pinned_activity_deduplicates_people_and_handles_small_windows() {
+    fn bottom_pool_deduplicates_progress_and_handles_small_windows() {
         let mut term = Terminal::new(TestBackend::new(32, 9)).unwrap();
         let mut ui = sample();
         let mut other = ui.bubbles[1].clone();
         other.job_id = Some("second".into());
         ui.bubbles.push(other);
+        running_pool(&mut ui);
         add_history(&mut ui);
         term.draw(|f| draw(f, &mut ui)).unwrap();
         assert!(frame_text(&term).contains("正在思考中"));
-        assert!(ui.active_toggle.is_none());
+        assert_eq!(frame_text(&term).matches(SPIN[ui.spin]).count(), 1);
+        assert_static_transcript(&ui);
         for height in 0..8 {
             term.resize(ratatui::layout::Rect::new(0, 0, 8, height))
                 .unwrap();
@@ -801,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_activity_rows_align_with_name_column_for_multi_and_long_names() {
+    fn bottom_pool_aligns_with_names_and_keeps_spinner_before_long_worker_name() {
         fn first_non_space_x(term: &Terminal<TestBackend>, y: u16) -> u16 {
             (0..96u16)
                 .find(|&x| term.backend().buffer()[(x, y)].symbol() != " ")
@@ -811,11 +719,12 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(96, 22)).unwrap();
         let mut ui = sample();
         let mut other = ui.bubbles[1].clone();
-        other.from = "very_very_long_agent_name_for_alignment_check".into();
+        other.from = crate::protocol::nid().repeat(10);
         other.job_id = Some("other".into());
         other.phase = Phase::Streaming;
         other.status = "正在执行很长很长的校验步骤".into();
         ui.bubbles.push(other);
+        running_pool(&mut ui);
         add_history(&mut ui);
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let name_x =
@@ -826,17 +735,16 @@ mod tests {
             name_x,
             "collapsed pinned summary must align with name column"
         );
-        assert!(frame_text(&term).contains("2 人正在执行"));
-
-        ui.active_expanded = true;
-        term.draw(|f| draw(f, &mut ui)).unwrap();
-        let pinned_y = ui.transcript_origin.1 + ui.transcript_size.1;
-        for row in [pinned_y, pinned_y + 1, pinned_y + 2] {
-            assert_eq!(
-                first_non_space_x(&term, row),
-                name_x,
-                "expanded pinned row {row} must align with name column"
-            );
+        assert!(!frame_text(&term).contains("人正在执行"));
+        for width in [20, 32, 96] {
+            term.resize(ratatui::layout::Rect::new(0, 0, width, 22))
+                .unwrap();
+            term.draw(|f| draw(f, &mut ui)).unwrap();
+            let output = frame_text(&term);
+            let rows: Vec<_> = output.lines().collect();
+            let y = ui.transcript_origin.1 + ui.transcript_size.1;
+            assert!(rows[y as usize].contains(SPIN[ui.spin]), "{output}");
+            assert_static_transcript(&ui);
         }
     }
 
@@ -856,10 +764,11 @@ mod tests {
     }
 
     #[test]
-    fn room_frame_shows_thinking() {
+    fn room_frame_shows_thinking_only_in_bottom_pool() {
         let backend = TestBackend::new(72, 18);
         let mut term = Terminal::new(backend).unwrap();
         let mut ui = sample();
+        running_pool(&mut ui);
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let mut text = String::new();
         let buf = term.backend().buffer();
@@ -880,18 +789,20 @@ mod tests {
         assert!(!text.contains("..."), "{text}");
         assert!(!text.contains('…'), "{text}");
         assert!(SPIN.iter().any(|s| text.contains(s)), "{text}");
-        assert!(text.contains("bob · copilot"), "{text}");
-        let head = text
-            .lines()
-            .find(|l| l.contains("bob · copilot"))
-            .unwrap_or("");
-        assert!(head.contains("正在思考中"), "{head}");
+        let speaker = format!("{} · copilot", ui.bubbles[1].from);
+        assert!(text.contains(&speaker), "{text}");
+        let head = text.lines().find(|l| l.contains(&speaker)).unwrap_or("");
+        assert!(!head.contains("正在思考中"), "{head}");
         assert!(!head.contains(&hhmm(1_700_000_000_000)), "{head}");
         assert!(!text.contains("任务开"), "{text}");
         let col = UnicodeWidthStr::width(PROMPT) as u16;
-        assert_eq!(cell_x(&term, "bob · copilot").unwrap(), col - 1, "{text}");
+        assert_eq!(cell_x(&term, &speaker).unwrap(), col - 1, "{text}");
         assert!(!text.contains("人在线"), "{text}");
-        assert!(!text.contains('●'), "{text}");
+        assert_eq!(
+            cell_y(&term, "●/○/○"),
+            Some(ui.transcript_origin.1 + ui.transcript_size.1)
+        );
+        assert_static_transcript(&ui);
     }
 
     #[test]
