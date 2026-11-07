@@ -880,7 +880,7 @@ impl Inner {
                 .and_then(|rec| rec.confirmation.as_ref())
                 .is_some_and(|confirmation| confirmation.answer.is_none())
         {
-            return Err("请先回答进展区的待确认问题".into());
+            return Err("请先回答进展区的待决问题".into());
         }
         if matches!(action, TaskAction::Resume | TaskAction::Start)
             && status != "cancelled"
@@ -2437,7 +2437,7 @@ impl Inner {
 
     pub(super) fn mark_blocked(&mut self, job: &Job, reason: &str) {
         self.archive(job, "blocked", reason);
-        self.note(&format!("{} 待确认", self.task_title(job)));
+        self.note(&format!("{} 待决", self.task_title(job)));
         self.publish_result(job, Phase::Blocked, reason.to_string());
     }
 

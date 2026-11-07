@@ -21,7 +21,7 @@ pub(super) const SPIN: [&str; 4] = ["◐", "◓", "◑", "◒"];
 /// 半截和中途替换都会被终稿盖掉，先露再盖就是闪。
 /// 带时间的新段前面空一行。
 /// 系统行为单行、灰字：进入、离开、改名、挂上卸下、授权、断线、收到消息；完成通知前置绿色 ✓。
-/// 待确认记录首行用黄色 ? 标记，续行保持原缩进。
+/// 待决记录首行用黄色 ? 标记，续行保持原缩进。
 /// 对话里的话不灰。跟 rumi 说的、rumi 说的，都是正常正文。
 /// 名字（含 rumi-bot）可点。点了往输入框补 @名字，光标留在后面。
 /// 一段定稿的尾巴有 ↩。点了把这段引用进输入框，不发送。
@@ -218,9 +218,10 @@ fn system_action(text: &str) -> bool {
 }
 
 fn confirmation_notice(text: &str) -> bool {
-    text.trim()
-        .strip_suffix(" 待确认")
-        .is_some_and(|title| !title.trim().is_empty())
+    let t = text.trim();
+    [" 待决", " 待确认"]
+        .into_iter()
+        .any(|suffix| t.strip_suffix(suffix).is_some_and(|title| !title.trim().is_empty()))
 }
 
 fn presence_tail(text: &str) -> bool {
@@ -1569,7 +1570,7 @@ mod tests {
     #[test]
     fn blocked_notices_are_records_live_and_replayed() {
         let ts = 1_700_000_000_000;
-        let notice = "修复登录 待确认";
+        let notice = "修复登录 待决";
         for replay in [false, true] {
             let mut ui = sample();
             ui.bubbles.clear();
@@ -1672,7 +1673,7 @@ mod tests {
     #[test]
     fn blocked_notice_marker_preserves_wrapped_body_and_time() {
         let ts = 1_700_000_000_000;
-        let notice = "核对实时历史和窄屏展示 待确认";
+        let notice = "核对实时历史和窄屏展示 待决";
         for replay in [false, true] {
             let mut ui = sample();
             ui.bubbles.clear();
@@ -1732,9 +1733,9 @@ mod tests {
 
     #[test]
     fn blocked_notice_matching_keeps_chat_as_dialogue() {
-        assert!(!system_action(" 待确认"));
-        assert!(!system_action("修复登录 待确认后再实施"));
-        let mut bubble = presence("修复登录 待确认", 1_700_000_000_000);
+        assert!(!system_action(" 待决"));
+        assert!(!system_action("修复登录 待决后再实施"));
+        let mut bubble = presence("修复登录 待决", 1_700_000_000_000);
         assert!(super::is_record(&bubble));
         for kind in [Kind::Human, Kind::Copilot] {
             bubble.kind = kind;
@@ -1749,8 +1750,8 @@ mod tests {
         }
         for text in [
             "bob 进入",
-            "从 Grok Bot 收到：修复登录 待确认后再实施",
-            "修复登录 待确认后再实施",
+            "从 Grok Bot 收到：修复登录 待决后再实施",
+            "修复登录 待决后再实施",
         ] {
             let mut ui = sample();
             ui.bubbles = vec![presence(text, 1_700_000_000_000)];

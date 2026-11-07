@@ -230,7 +230,7 @@ impl State {
             );
         }
         self.records = records;
-        // 卡住待确认置顶；组内按 hub 排队顺序，其余保持原顺序。
+        // 卡住待决置顶；组内按 hub 排队顺序，其余保持原顺序。
         self.records.sort_by_key(Self::task_order);
         if self
             .selected
@@ -1801,7 +1801,7 @@ fn submit_answer_inner(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, 
         return;
     }
     if task.status != "blocked" {
-        ui.toast = "任务不处于等待确认状态".into();
+        ui.toast = "任务不处于待决状态".into();
         return;
     }
     if let Err(message) = super::term_links::check_queue(ui, &key.0, &key.1, &question.version) {

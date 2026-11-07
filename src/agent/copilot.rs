@@ -441,9 +441,17 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                     (None, _) => "结束（结果未报告）",
                 };
                 out.push(Ev::Activity(format!("{}{state}", run.label)));
+                let fallback = tool_step(data);
                 out.push(Ev::ToolEvent {
                     action: run.label.to_string(),
-                    target: run.path.clone().or_else(|| run.keyword.clone()).unwrap_or_default(),
+                    target: run
+                        .path
+                        .clone()
+                        .or_else(|| {
+                            let target = tool_target(&run, fallback);
+                            (!target.is_empty()).then(|| target.to_string())
+                        })
+                        .unwrap_or_default(),
                     result: match state {
                         "完成" => "过",
                         "失败" => "失败",
@@ -453,7 +461,7 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
                 });
                 if acc.tools.is_empty() {
                     let elapsed = run.started.map(|started| started.elapsed());
-                    push_status(acc, out, tool_status(&run, elapsed, tool_step(data)));
+                    push_status(acc, out, tool_status(&run, elapsed, fallback));
                 }
                 let file_edits = data
                     .and_then(|d| d.get("fileEdits"))
@@ -612,14 +620,14 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
         {
             "浏览器检查"
         }
-        _ if check.is_some() => "检查/测试",
+        _ if check.is_some() => "测试",
         _ => match tool_step(data) {
             "正在读文件中" => "读取文件",
             "正在搜索中" => "检索",
-            "正在改文件中" => "修改文件",
-            "正在跑命令中" => "执行命令",
+            "正在改文件中" => "修改",
+            "正在跑命令中" => "执行",
             "正在查资料中" => "查询资料",
-            _ => "工具执行",
+            _ => "调用",
         },
     };
     let path = if tool_step(data) == "正在改文件中" {
@@ -641,24 +649,83 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
 }
 
 fn tool_status(run: &ToolRun, elapsed: Option<Duration>, fallback: &'static str) -> String {
-    let mut status = match run.keyword.as_deref() {
-        Some(keyword) => {
-            let mut status = run.label.to_string();
-            if run.label == "读取文件" || keyword.chars().any(|ch| !ch.is_ascii()) {
-                status.push(' ');
-            } else {
-                status.push_str(" · ");
-            }
-            status.push_str(keyword);
-            status
-        }
-        None => fallback.to_string(),
-    };
+    let action = short_action(run.label, fallback);
+    let mut target = tool_target(run, fallback);
+    if matches!(action, "检索" | "执行" | "调用") && (target.is_empty() || target == action) {
+        target = fallback_target(run.label, fallback);
+    }
+    let mut status = action.to_string();
+    if !target.is_empty() {
+        status.push(' ');
+        status.push_str(target);
+    }
     if let Some(duration) = elapsed.filter(|elapsed| *elapsed >= Duration::from_secs(3)) {
-        status.push_str(" · ");
+        status.push(' ');
         status.push_str(&format_duration(duration));
     }
     status
+}
+
+fn tool_target<'a>(run: &'a ToolRun, fallback: &str) -> &'a str {
+    run.keyword
+        .as_deref()
+        .unwrap_or(fallback_target(run.label, fallback))
+}
+
+fn short_action(label: &str, fallback: &str) -> &'static str {
+    match label {
+        "待办同步" => "待办",
+        "数据操作" => "数据",
+        "子代理派发" => "派发",
+        "子代理状态核对" => "核对",
+        "子代理协调" => "协调",
+        "网络取证" => "网证",
+        "界面检查" => "界检",
+        "浏览器检查" => "浏检",
+        "测试" => "测试",
+        "读取文件" => "读取",
+        "检索" => "检索",
+        "修改" => "修改",
+        "执行" => "执行",
+        "查询资料" => "查资",
+        "调用" | "工具执行" => "调用",
+        _ => match fallback {
+            "正在读文件中" => "读取",
+            "正在搜索中" => "检索",
+            "正在跑命令中" => "执行",
+            "正在改文件中" => "修改",
+            "正在查资料中" => "查资",
+            _ => "工具",
+        },
+    }
+}
+
+fn fallback_target(label: &str, fallback: &str) -> &'static str {
+    match label {
+        "待办同步" => "待办",
+        "数据操作" => "数据",
+        "子代理派发" => "任务",
+        "子代理状态核对" => "状态",
+        "子代理协调" => "协调",
+        "网络取证" => "抓包",
+        "界面检查" => "界面",
+        "浏览器检查" => "浏览",
+        "测试" => "",
+        "执行" => "命令",
+        "读取文件" => "",
+        "修改" => "",
+        "检索" => "关键词",
+        "查询资料" => "资料",
+        "调用" | "工具执行" => "工具",
+        _ => match fallback {
+            "正在读文件中" => "",
+            "正在改文件中" => "",
+            "正在搜索中" => "关键词",
+            "正在跑命令中" => "命令",
+            "正在查资料中" => "资料",
+            _ => "工具",
+        },
+    }
 }
 
 fn format_duration(duration: Duration) -> String {
@@ -824,6 +891,11 @@ fn is_shell_prefix(segment: &str) -> bool {
 }
 
 fn tool_keyword(data: Option<&Value>, name: &str, command: &str) -> Option<String> {
+    if matches!(name, "apply_patch" | "patch") {
+        if let Some(target) = patch_target(data) {
+            return Some(target);
+        }
+    }
     for key in ["path", "file", "filePath"] {
         if let Some(path) = arg_str(data, key) {
             return Path::new(&path)
@@ -869,6 +941,36 @@ fn tool_keyword(data: Option<&Value>, name: &str, command: &str) -> Option<Strin
     name.contains(['_', '-'])
         .then(|| name.rsplit('-').next().unwrap_or(name))
         .and_then(safe_keyword)
+}
+
+fn patch_target(data: Option<&Value>) -> Option<String> {
+    let args = data
+        .and_then(|d| d.get("arguments"))
+        .or_else(|| data.and_then(|d| d.get("input")));
+    let text = args.and_then(Value::as_str)?;
+    patch_target_from_text(text)
+}
+
+fn patch_target_from_text(text: &str) -> Option<String> {
+    for line in text.lines().map(str::trim) {
+        let target = line
+            .strip_prefix("*** Move to: ")
+            .or_else(|| line.strip_prefix("*** Update File: "))
+            .or_else(|| line.strip_prefix("*** Add File: "))
+            .or_else(|| line.strip_prefix("*** Delete File: "));
+        let Some(target) = target.map(str::trim).filter(|target| !target.is_empty()) else {
+            continue;
+        };
+        if safe_report_path(target) {
+            return Some(target.to_string());
+        }
+        if let Some(name) = Path::new(target).file_name().and_then(|s| s.to_str()) {
+            if safe_report_path(name) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn safe_keyword(text: &str) -> Option<String> {
@@ -3089,7 +3191,7 @@ custom-context
             .any(|e| matches!(e, Ev::Replace(s) if s.is_empty())));
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "正在读文件中")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "读取")));
         assert!(out
             .iter()
             .all(|e| !matches!(e, Ev::Status(s) if s.contains("先看输入框"))));
@@ -3161,15 +3263,15 @@ custom-context
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "正在读文件中")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "读取")));
         assert!(out
             .iter()
             .any(|e| matches!(e, Ev::Trace(s) if s.contains("看 auth"))));
         for (name, want) in [
-            ("bash", "正在跑命令中"),
-            ("grep", "正在搜索中"),
-            ("edit", "正在改文件中"),
-            ("mystery", "正在调用工具中"),
+            ("bash", "执行 命令"),
+            ("grep", "检索 关键词"),
+            ("edit", "修改"),
+            ("mystery", "调用 工具"),
         ] {
             let mut acc = Acc::default();
             let mut out = Vec::new();
@@ -3196,7 +3298,7 @@ custom-context
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "读取文件 mod.rs")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "读取 mod.rs")));
         assert!(out
             .iter()
             .all(|e| !matches!(e, Ev::Status(s) if s.contains("/Users/"))));
@@ -3270,7 +3372,7 @@ custom-context
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "正在跑命令中")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "执行 命令")));
         assert!(out.iter().all(|e| match e {
             Ev::Status(s) => !s.contains("ghp_") && !s.contains("TOKEN"),
             _ => true,
@@ -3397,7 +3499,7 @@ custom-context
         );
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Status(s) if s == "正在改文件中")));
+            .any(|e| matches!(e, Ev::Status(s) if s == "修改")));
         assert!(out
             .iter()
             .all(|e| !matches!(e, Ev::Status(s) if s.contains("查完了"))));
@@ -4624,22 +4726,27 @@ else if (msg.method === "session.create") {
     #[test]
     fn tool_keywords_show_targets_without_echoing_commands_or_secrets() {
         for (name, arguments, expected) in [
-            ("rg", json!({"pattern": "templates"}), "检索 · templates"),
+            ("rg", json!({"pattern": "templates"}), "检索 templates"),
             (
                 "bash",
                 json!({"command": "cargo test --token ghp_PRIVATE && echo PRIVATE"}),
-                "检查/测试 · cargo test",
+                "测试 cargo test",
+            ),
+            (
+                "apply_patch",
+                json!("*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-a\n+b\n*** End Patch\n"),
+                "修改 src/lib.rs",
             ),
             (
                 "view",
                 json!({"path": "/Users/PRIVATE/.env"}),
-                "正在读文件中",
+                "读取",
             ),
-            ("rg", json!({"pattern": "token=PRIVATE"}), "正在搜索中"),
+            ("rg", json!({"pattern": "token=PRIVATE"}), "检索 关键词"),
             (
                 "max-bridge-get_aide_session",
                 json!({"session_id": "PRIVATE"}),
-                "工具执行 · get_aide_session",
+                "工具 get_aide_session",
             ),
         ] {
             let mut acc = Acc::default();
@@ -4725,7 +4832,7 @@ else if (msg.method === "session.create") {
         assert_eq!(acc.checks, ["Cargo 检查：通过"]);
         assert!(out
             .iter()
-            .any(|e| matches!(e, Ev::Activity(s) if s == "修改文件失败")));
+            .any(|e| matches!(e, Ev::Activity(s) if s == "修改失败")));
         assert!(out.iter().all(|e| match e {
             Ev::Activity(s) | Ev::Status(s) => !s.contains("PRIVATE"),
             _ => true,
@@ -4760,7 +4867,7 @@ else if (msg.method === "session.create") {
         assert!(out.iter().any(|event| matches!(
             event,
             Ev::ToolEvent { action, target, result }
-                if action == "检查/测试" && target == "cargo test" && result == "过"
+                if action == "测试" && target == "cargo test" && result == "过"
         )));
         assert!(out.iter().all(|event| match event {
             Ev::ToolEvent {
@@ -4770,6 +4877,72 @@ else if (msg.method === "session.create") {
             } => ![action, target, result].iter().any(|part| part.contains("PRIVATE")),
             _ => true,
         }));
+
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"search","toolName":"grep","arguments":{}}}"#,
+            &mut out,
+        );
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"search","success":true}}"#,
+            &mut out,
+        );
+        assert!(out.iter().any(|event| matches!(
+            event,
+            Ev::ToolEvent { action, target, result }
+                if action == "检索" && target == "关键词" && result == "过"
+        )));
+
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_start","data":{"toolCallId":"unknown","toolName":"mystery","arguments":{}}}"#,
+            &mut out,
+        );
+        feed(
+            &mut acc,
+            r#"{"type":"tool.execution_complete","data":{"toolCallId":"unknown","success":true}}"#,
+            &mut out,
+        );
+        assert!(out.iter().any(|event| matches!(
+            event,
+            Ev::ToolEvent { action, target, result }
+                if action == "调用" && target == "工具" && result == "过"
+        )));
+    }
+
+    #[test]
+    fn tool_status_uses_placeholder_when_target_duplicates_action() {
+        let search = ToolRun {
+            label: "检索",
+            keyword: Some("检索".into()),
+            path: None,
+            check: None,
+            started: None,
+        };
+        assert_eq!(tool_status(&search, None, "正在搜索中"), "检索 关键词");
+
+        let exec = ToolRun {
+            label: "执行",
+            keyword: Some("执行".into()),
+            path: None,
+            check: None,
+            started: None,
+        };
+        assert_eq!(tool_status(&exec, None, "正在跑命令中"), "执行 命令");
+
+        let call = ToolRun {
+            label: "调用",
+            keyword: Some("调用".into()),
+            path: None,
+            check: None,
+            started: None,
+        };
+        assert_eq!(tool_status(&call, None, "正在调用工具中"), "调用 工具");
     }
 
     #[test]
@@ -4814,7 +4987,7 @@ else if (msg.method === "session.create") {
         assert_eq!(acc.checks, ["npm 检查：失败", "npm 检查：通过"]);
         assert!(out
             .iter()
-            .any(|event| matches!(event, Ev::Activity(text) if text == "检查/测试失败")));
+            .any(|event| matches!(event, Ev::Activity(text) if text == "测试失败")));
         assert_eq!(with_changes(&acc, "已复核".into(), false), "已复核");
     }
 

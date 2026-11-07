@@ -615,12 +615,16 @@ pub fn record_tool_event(
                 | "网络取证"
                 | "界面检查"
                 | "浏览器检查"
+                | "测试"
                 | "检查/测试"
                 | "读取文件"
                 | "检索"
+                | "修改"
                 | "修改文件"
+                | "执行"
                 | "执行命令"
                 | "查询资料"
+                | "调用"
                 | "工具执行"
         )
         || target.chars().count() > 96
@@ -1590,14 +1594,14 @@ mod tests {
     #[test]
     fn tool_events_before_task_creation_are_hydrated_and_keep_repeated_actions() {
         let data = tmp("tool-events");
-        record_tool_event(&data, "job-1", "执行命令", "cargo test", "失败", "worker").unwrap();
-        record_tool_event(&data, "job-1", "执行命令", "cargo test", "过", "worker").unwrap();
-        record_tool_event(&data, "job-1", "执行命令", "cargo test", "过", "worker").unwrap();
+        record_tool_event(&data, "job-1", "执行", "cargo test", "失败", "worker").unwrap();
+        record_tool_event(&data, "job-1", "执行", "cargo test", "过", "worker").unwrap();
+        record_tool_event(&data, "job-1", "执行", "cargo test", "过", "worker").unwrap();
 
         let mut event = ev("job-1", "", "inflight", "task");
         let record = on_job(&data, &event).unwrap();
         assert_eq!(record.events.len(), 3);
-        assert_eq!(record.events[0].title, "执行命令 cargo test");
+        assert_eq!(record.events[0].title, "执行 cargo test");
         assert_eq!(record.events[0].status, StepStatus::Failed);
         assert!(record.events[1..]
             .iter()

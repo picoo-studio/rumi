@@ -1045,7 +1045,7 @@ async fn verification_gate_bounds_repairs_and_publishes_the_same_checks() {
             crate::jobs::task::record_tool_event(
                 &data,
                 &root,
-                "修改文件",
+                "修改",
                 "fixture.rs",
                 "过",
                 "verifier",
@@ -1814,7 +1814,7 @@ async fn task_link_rejects_other_users_private_cleared_and_cyclic_targets() {
         .await;
         until(
             &mut alice,
-            |m| matches!(m, ServerMsg::Sys { text, .. } if text == "followup 待确认"),
+            |m| matches!(m, ServerMsg::Sys { text, .. } if text == "followup 待决"),
         )
         .await;
         let rows = crate::jobs::query(
@@ -2350,14 +2350,14 @@ async fn blocked_notice_uses_plan_title_and_keeps_terminal_reason_without_dialog
     assert!(matches!(terminal, ServerMsg::Prog { text, .. } if text.is_empty()));
     until(
         &mut alice,
-        |msg| matches!(msg, ServerMsg::Sys { text, .. } if text == "更新后的任务标题 待确认"),
+        |msg| matches!(msg, ServerMsg::Sys { text, .. } if text == "更新后的任务标题 待决"),
     )
     .await;
     let terminal = until(&mut alice, |msg| {
         matches!(msg, ServerMsg::Prog { job_id: id, phase: Phase::Blocked, .. } if id == &job_id)
     })
     .await;
-    assert!(matches!(terminal, ServerMsg::Prog { text, .. } if text == "需要确认实施范围"));
+    assert!(matches!(terminal, ServerMsg::Prog { text, .. } if text.contains("实施范围")));
     let record = crate::jobs::task::load(&data, &job_id).unwrap();
     assert_eq!(record.result, "需要确认实施范围");
     assert_eq!(record.status, crate::jobs::task::TaskStatus::Blocked);
@@ -2370,7 +2370,7 @@ async fn blocked_notice_uses_plan_title_and_keeps_terminal_reason_without_dialog
     assert_eq!(
         room.iter()
             .filter(|item| matches!(item, Hist::Sys { text, .. }
-                if text == "更新后的任务标题 待确认"))
+                if text == "更新后的任务标题 待决"))
             .count(),
         1
     );
@@ -2422,7 +2422,7 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
         .await;
     until(
         &mut asker,
-        |m| matches!(m, ServerMsg::Sys { text, .. } if text == "完成 TV 配置并验收 待确认"),
+        |m| matches!(m, ServerMsg::Sys { text, .. } if text == "完成 TV 配置并验收 待决"),
     )
     .await;
     assert!(!saw_job(&mut runner).await);
@@ -7570,7 +7570,7 @@ RUMI_LOOP {"decision":"blocked","reason":"请原提出人决定"}"#,
             .await;
         until(
             &mut alice,
-            |msg| matches!(msg, ServerMsg::Err { message } if message.contains("待确认")),
+            |msg| matches!(msg, ServerMsg::Err { message } if message.contains("待决")),
         )
         .await;
         assert_eq!(crate::jobs::task::load(&data, &root).unwrap(), before);

@@ -13,7 +13,7 @@ fn tool_status_keeps_the_plan_and_a_new_plan_replaces_it() {
     let status = work_status(&plan, "读取文件 prompt.rs");
     assert_eq!(
         status,
-        "当前：读取文件 prompt.rs\n接下来：核对 templates\n接下来：复验列表"
+        "当前：读取 prompt.rs\n接下来：核对 templates\n接下来：复验列表"
     );
     assert_eq!(
         work_status(&status, "当前：已拿到响应\n接下来：复验列表"),

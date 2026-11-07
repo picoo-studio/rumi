@@ -1134,7 +1134,7 @@ fn submit_option(
         return Err("该问题已处理".into());
     }
     if task.status != "blocked" {
-        return Err("任务不处于等待确认状态".into());
+        return Err("任务不处于待决状态".into());
     }
     if !confirmation
         .question
@@ -1308,10 +1308,14 @@ pub(super) fn drawer_open(ui: &UiState) -> bool {
         || ui.term_links.locate.is_some()
 }
 
-pub(super) fn open_pending(ui: &mut UiState) {
+pub(super) fn open_pending(ui: &mut UiState) -> bool {
     sync(ui);
+    if ui.term_links.pending_count() == 0 {
+        return false;
+    }
     ui.term_links.list = Some(PendingList::default());
     ui.term_links.focus = None;
+    true
 }
 
 fn list_target(card: &TermCard, kind: TermKind) -> TermTarget {
@@ -1357,7 +1361,7 @@ fn pending_list_key(
         KeyCode::Esc => {
             close_drawer_layer(ui);
         }
-        KeyCode::Tab | KeyCode::BackTab => {
+        KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
             let targets = list_targets(ui);
             let list = ui.term_links.list.as_mut().unwrap();
             let n = targets.len();
@@ -1365,8 +1369,11 @@ fn pending_list_key(
                 list.focus = None;
                 return;
             }
-            let reverse =
-                key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+            let reverse = match key.code {
+                KeyCode::BackTab | KeyCode::Left => true,
+                KeyCode::Right => false,
+                _ => key.modifiers.contains(KeyModifiers::SHIFT),
+            };
             let current = list
                 .focus
                 .as_ref()
@@ -1564,7 +1571,7 @@ fn draw_pending_list(frame: &mut Frame, ui: &mut UiState) {
                 cols,
                 &[],
                 &[
-                    ("tab", "词条"),
+                    ("←→", "词条"),
                     ("↑↓", "滚动"),
                     ("enter", "选择"),
                     ("esc", "关闭"),
@@ -1818,7 +1825,7 @@ pub(super) fn key(
         && ui.input.is_empty()
         && ui.images.is_empty()
     {
-        open_pending(ui);
+        let _ = open_pending(ui);
         return true;
     }
     if ui.term_links.locate.is_some() {
@@ -2500,7 +2507,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_list_g_is_modal_and_preserves_composer_and_empty_state() {
+    fn pending_list_g_with_zero_pending_does_not_open_drawer() {
         let mut ui = sample();
         ui.input = "git".into();
         assert!(!key(
@@ -2510,9 +2517,7 @@ mod tests {
         ));
         ui.input.clear();
         press(&mut ui, KeyCode::Char('g'));
-        let term = render(&mut ui, 100, 24);
-        let text = super::super::tests::frame_text(&term);
-        assert!(text.contains("暂无待决问题"));
+        assert!(!drawer_open(&ui));
         let mut hist = super::super::input::InputHist::default();
         let mut inflight = None;
         super::super::input::handle_key(
@@ -2522,8 +2527,7 @@ mod tests {
             None,
             &mut inflight,
         );
-        assert!(ui.input.is_empty());
-        press(&mut ui, KeyCode::Esc);
+        assert_eq!(ui.input, "x");
         assert!(!drawer_open(&ui));
         assert!(ui.term_links.list_hits.is_empty());
     }

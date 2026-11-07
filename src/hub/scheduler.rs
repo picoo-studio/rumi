@@ -352,7 +352,7 @@ mod tests {
                     crate::jobs::task::record_tool_event(
                         &data,
                         &id,
-                        "检查/测试",
+                        "测试",
                         "可替代的尝试",
                         if complete { "失败" } else { "过" },
                         "worker-fiction",
@@ -520,7 +520,7 @@ mod tests {
                     crate::jobs::task::record_tool_event(
                         &data,
                         &id,
-                        "修改文件",
+                        "修改",
                         "fixture.rs",
                         "过",
                         "worker-fiction",

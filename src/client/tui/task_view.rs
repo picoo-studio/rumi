@@ -120,8 +120,7 @@ fn visible_step_line(line: &str) -> bool {
 }
 
 fn step_progress_text(line: &str) -> Option<String> {
-    let text = line.trim();
-    let text = text.strip_prefix("当前：").unwrap_or(text).trim();
+    let text = super::net_apply::normalize_step_progress_text(line);
     (!text.is_empty()).then(|| text.to_string())
 }
 
@@ -469,13 +468,19 @@ pub(super) fn detail(
             } else {
                 format!("  {agent}")
             };
+            let title = super::net_apply::normalize_step_progress_text(&s.title);
+            let title = if title.is_empty() {
+                s.title.as_str()
+            } else {
+                title.as_str()
+            };
             out.push(Detail::Step(
                 s.status,
                 format!(
                     "{} {:>2}. {}{agent}{}",
                     crate::jobs::control::mark(s.status),
                     s.n,
-                    s.title,
+                    title,
                     span(s, crate::protocol::now_ms())
                 ),
             ));
@@ -674,6 +679,53 @@ mod tests {
                 ..TaskStep::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn step_progress_text_uses_reading_verb_and_optional_filename() {
+        assert_eq!(
+            step_progress_text("当前：读取文件 prompt.rs"),
+            Some("读取 prompt.rs".into())
+        );
+        assert_eq!(step_progress_text("当前：读文 文件"), Some("读取".into()));
+        assert_eq!(step_progress_text("当前：读取"), Some("读取".into()));
+        assert_eq!(
+            step_progress_text("当前：修改文件 src/main.rs"),
+            Some("修改 src/main.rs".into())
+        );
+        assert_eq!(
+            step_progress_text("当前：执行命令 cargo test"),
+            Some("执行 cargo test".into())
+        );
+        assert_eq!(step_progress_text("当前：执行"), Some("执行 命令".into()));
+        assert_eq!(step_progress_text("当前：执行 执行"), Some("执行 命令".into()));
+        assert_eq!(step_progress_text("当前：调用"), Some("调用 工具".into()));
+        assert_eq!(step_progress_text("当前：调用 调用"), Some("调用 工具".into()));
+        assert_eq!(step_progress_text("当前：调用工具"), Some("调用 工具".into()));
+        assert_eq!(
+            step_progress_text("当前：检测测试 cargo test"),
+            Some("测试 cargo test".into())
+        );
+        assert_eq!(step_progress_text("当前：检索"), Some("检索 关键词".into()));
+        assert_eq!(step_progress_text("当前：检索 检索"), Some("检索 关键词".into()));
+    }
+
+    #[test]
+    fn step_titles_follow_the_same_normalization_rules() {
+        let mut task = task();
+        task.steps = vec![TaskStep {
+            n: 1,
+            title: "执行命令 cargo test".into(),
+            status: StepStatus::Running,
+            ..TaskStep::default()
+        }];
+        let rows = detail(&task, &steps_or_plan(&task, None), None, "");
+        assert!(rows.iter().any(|row| {
+            matches!(
+                row,
+                Detail::Step(StepStatus::Running, text) if text.contains("执行 cargo test")
+            )
+        }));
     }
 
     #[test]

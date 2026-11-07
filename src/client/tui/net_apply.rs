@@ -409,8 +409,8 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
     } else {
         current
     };
-    let current = current.strip_prefix("当前：").unwrap_or(current);
-    let mut result = format!("当前：{}", crate::agent::prompt::clip_head(current, 96));
+    let current = normalize_step_progress_text(current);
+    let mut result = format!("当前：{}", crate::agent::prompt::clip_head(&current, 96));
     let next: Vec<_> = text
         .lines()
         .map(str::trim)
@@ -431,6 +431,63 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
         }
     }
     result
+}
+
+pub(super) fn normalize_step_progress_text(text: &str) -> String {
+    let text = text.trim();
+    let text = text.strip_prefix("当前：").unwrap_or(text).trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut words = text.split_whitespace();
+    let action = words.next().unwrap_or("");
+    let mut rest: Vec<&str> = words.collect();
+    let render = |verb: &str, rest: Vec<&str>| {
+        if rest.is_empty() {
+            verb.to_string()
+        } else {
+            format!("{verb} {}", rest.join(" "))
+        }
+    };
+    let render_with_target = |verb: &str, fallback: &str, rest: Vec<&str>| {
+        if rest.is_empty() {
+            format!("{verb} {fallback}")
+        } else if rest.len() == 1 && (rest[0] == verb || rest[0] == fallback) {
+            format!("{verb} {fallback}")
+        } else {
+            format!("{verb} {}", rest.join(" "))
+        }
+    };
+    if matches!(
+        action,
+        "读取文件" | "读文" | "读取" | "修改文件" | "改文" | "修改" | "执行命令" | "命令"
+            | "执行" | "调用工具" | "调用" | "检查/测试" | "检测测试" | "测试" | "检索"
+            | "搜索"
+    ) && rest
+        .first()
+        .is_some_and(|first| matches!(*first, "文件" | "命令" | "关键词" | "工具"))
+    {
+        rest.remove(0);
+    }
+    if matches!(action, "读取文件" | "读文" | "读取") {
+        return render("读取", rest);
+    }
+    if matches!(action, "修改文件" | "改文" | "修改") {
+        return render("修改", rest);
+    }
+    if matches!(action, "执行命令" | "命令" | "执行") {
+        return render_with_target("执行", "命令", rest);
+    }
+    if matches!(action, "调用工具" | "调用") {
+        return render_with_target("调用", "工具", rest);
+    }
+    if matches!(action, "检索" | "搜索") {
+        return render_with_target("检索", "关键词", rest);
+    }
+    if matches!(action, "检查/测试" | "检测测试" | "测试") {
+        return render("测试", rest);
+    }
+    text.to_string()
 }
 
 pub(super) fn park_above_live(ui: &mut UiState, bubble: Bubble) {
@@ -818,15 +875,25 @@ mod boundary_tests {
             ts: 2,
         };
         apply_server(&mut ui, receipt("request-fiction"));
-        for text in [
-            "runner-fiction 正在处理（排队中）",
-            "冷启动中：加载 MCP 与索引",
-            "正在运行中",
-            "读取文件 fictional.rs",
+        for (text, expected) in [
+            ("runner-fiction 正在处理（排队中）", "runner-fiction 正在处理（排队中）"),
+            ("冷启动中：加载 MCP 与索引", "冷启动中：加载 MCP 与索引"),
+            ("正在运行中", "正在运行中"),
+            ("读取文件 fictional.rs", "读取 fictional.rs"),
+            ("修改文件 src/main.rs", "修改 src/main.rs"),
+            ("执行命令 cargo test", "执行 cargo test"),
+            ("执行", "执行 命令"),
+            ("执行 执行", "执行 命令"),
+            ("调用", "调用 工具"),
+            ("调用 调用", "调用 工具"),
+            ("调用工具", "调用 工具"),
+            ("检测测试 cargo test", "测试 cargo test"),
+            ("检索", "检索 关键词"),
+            ("检索 检索", "检索 关键词"),
         ] {
             apply_server(&mut ui, progress("job-fiction", Phase::Thinking, text));
             assert_eq!(ui.bubbles.len(), 2);
-            assert_eq!(ui.bubbles[1].status, format!("当前：{text}"));
+            assert_eq!(ui.bubbles[1].status, format!("当前：{expected}"));
         }
         apply_server(
             &mut ui,

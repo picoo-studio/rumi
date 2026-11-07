@@ -49,7 +49,7 @@ pub fn check_answer(
     }
     let confirmation = rec.confirmation.as_ref().ok_or_else(|| TaskAnswerError {
         kind: TaskAnswerRejection::Processed,
-        message: "该问题已处理，任务没有待确认问题".into(),
+        message: "该问题已处理，任务没有待决问题".into(),
     })?;
     if confirmation.question.id != answer.question_id
         || confirmation.question.version != answer.version
@@ -76,7 +76,7 @@ pub fn check_answer(
         };
     }
     if rec.status != TaskStatus::Blocked || !rec.pending.is_empty() {
-        return Err("任务不处于等待确认状态".into());
+        return Err("任务不处于待决状态".into());
     }
     if answer.submission_id.trim().is_empty() || answer.submission_id.len() > 128 {
         return Err("提交ID不能为空或过长".into());
