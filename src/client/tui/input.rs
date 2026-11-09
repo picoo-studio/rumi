@@ -83,7 +83,11 @@ pub(super) fn apply_paste(ui: &mut UiState, content: Result<clipboard::Content, 
     }
     if ui.tasks.page == tasks::Page::Tasks {
         match content {
-            Ok(clipboard::Content::Text(text)) => tasks::answer_paste(ui, &text),
+            Ok(clipboard::Content::Text(text)) => {
+                if !tasks::merge_paste(ui, &text) {
+                    tasks::answer_paste(ui, &text);
+                }
+            }
             Ok(clipboard::Content::Image(_)) => ui.toast = "确认回答只接受文本".into(),
             Err(error) => ui.toast = error,
         }
@@ -275,8 +279,13 @@ pub(super) fn handle_key(
                         ui.selection_end = None;
                     }
                     if !moved
-                        && (tasks::click(ui, net_tx, mouse.column, mouse.row)
-                            || super::progress::click(ui, mouse.column, mouse.row)
+                        && (tasks::click_modified(
+                            ui,
+                            net_tx,
+                            mouse.column,
+                            mouse.row,
+                            mouse.modifiers,
+                        ) || super::progress::click(ui, mouse.column, mouse.row)
                             || term_links::click(ui, net_tx, mouse.column, mouse.row))
                     {
                         return false;
@@ -307,7 +316,9 @@ pub(super) fn handle_key(
             false
         }
         Event::Paste(text) if ui.tasks.page == tasks::Page::Tasks => {
-            tasks::answer_paste(ui, &text);
+            if !tasks::merge_paste(ui, &text) {
+                tasks::answer_paste(ui, &text);
+            }
             false
         }
         Event::Paste(text) if ui.tasks.page == tasks::Page::Cron => {
@@ -353,6 +364,9 @@ pub(super) fn room_key(
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     inflight: &mut Option<Inflight>,
 ) -> bool {
+    if ui.tasks.page == tasks::Page::Tasks && tasks::merge_key(ui, key, net_tx) {
+        return false;
+    }
     if term_links::confirmation_key(ui, key, net_tx) {
         return false;
     }
@@ -400,6 +414,16 @@ pub(super) fn room_key(
         }
     }
     if ui.tasks.page == tasks::Page::Tasks {
+        if matches!(key.code, KeyCode::Char('g' | 'G'))
+            && key
+                .modifiers
+                .intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL)
+        {
+            if key.kind == KeyEventKind::Press {
+                tasks::begin_merge(ui);
+            }
+            return false;
+        }
         if tasks::answer_key_event(ui, key, net_tx) {
             return false;
         }
@@ -461,6 +485,7 @@ pub(super) fn room_key(
                 tasks::horizontal_pane_key(ui, true);
                 return false;
             }
+            KeyCode::Esc if tasks::clear_marks(ui) => return false,
             KeyCode::PageUp | KeyCode::PageDown | KeyCode::Esc => {}
             _ => return false,
         }
@@ -760,7 +785,14 @@ pub(super) fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHa
     std::thread::spawn(move || loop {
         match crossterm::event::poll(Duration::from_millis(200)) {
             Ok(true) => {
-                if let Ok(ev) = crossterm::event::read() {
+                if let Ok(mut ev) = crossterm::event::read() {
+                    if super::terminal::command_down() {
+                        match &mut ev {
+                            Event::Mouse(mouse) => mouse.modifiers.insert(KeyModifiers::SUPER),
+                            Event::Key(key) => key.modifiers.insert(KeyModifiers::SUPER),
+                            _ => {}
+                        }
+                    }
                     if let Event::Mouse(mouse) = &ev {
                         let scroll = matches!(
                             mouse.kind,
@@ -796,6 +828,159 @@ mod boundary_tests {
     use super::*;
     use crate::client::tui::tests::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn pending_shortcut_opens_blocked_tasks_without_rich_questions() {
+        for kind in ["no-question", "simple-question", "mixed"] {
+            let mut ui = sample();
+            let mut task =
+                term_links::sample_task("pending", "alice", term_links::sample_question());
+            if kind == "simple-question" {
+                let question = &mut task.confirmation.as_mut().unwrap().question;
+                question.title.clear();
+                question.default_option = None;
+                question.explanations.clear();
+                for option in &mut question.options {
+                    option.cost.clear();
+                    option.explanation = None;
+                }
+            } else {
+                task.confirmation = None;
+            }
+            let mut records = vec![task];
+            if kind == "mixed" {
+                records.push(term_links::sample_task(
+                    "rich",
+                    "alice",
+                    term_links::sample_question(),
+                ));
+            }
+            ui.tasks.sync(records);
+            assert!(status::hint(&ui, 100).to_string().contains("g 待决"));
+            let (tx, mut rx) = mpsc::channel(1);
+            handle_key(
+                &mut ui,
+                Event::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)),
+                &mut InputHist::default(),
+                Some(&tx),
+                &mut None,
+            );
+            assert!(ui.tasks.page == tasks::Page::Tasks, "{kind}");
+            assert_eq!(ui.tasks.selected_id(), Some("pending"), "{kind}");
+            assert!(ui.input.is_empty());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn pending_shortcut_preserves_typing_and_matches_current_view() {
+        let mut ui = sample();
+        let mut task = term_links::sample_task("private", "alice", term_links::sample_question());
+        task.scope = Scope::Dm;
+        task.peer = Some("bob".into());
+        ui.tasks.sync(vec![task]);
+        let g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE);
+        assert!(!status::hint(&ui, 100).to_string().contains("待决"));
+        press(&mut ui, g);
+        assert_eq!(ui.input, "g");
+        assert!(!term_links::drawer_open(&ui));
+
+        ui.view = View::Dm("bob".into());
+        ui.input = "草稿".into();
+        ui.cursor = 2;
+        let hint = status::hint(&ui, 100).to_string();
+        assert!(hint.contains("待决 1"), "{hint}");
+        assert!(!hint.contains("g 待决"), "{hint}");
+        press(&mut ui, g);
+        assert_eq!(ui.input, "草稿g");
+        assert!(!term_links::drawer_open(&ui));
+
+        ui.input.clear();
+        ui.cursor = 0;
+        press(&mut ui, g);
+        assert!(term_links::drawer_open(&ui));
+        press(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!term_links::drawer_open(&ui));
+        assert!(ui.tasks.page == tasks::Page::Current);
+    }
+
+    #[test]
+    fn pending_shortcut_keeps_rich_lists_scoped_across_view_changes() {
+        let mut ui = sample();
+        let room = term_links::sample_task("room", "alice", term_links::sample_question());
+        let mut private = room.clone();
+        private.id = "private".into();
+        private.title = "私信待决".into();
+        private.scope = Scope::Dm;
+        private.peer = Some("bob".into());
+        ui.tasks.sync(vec![room, private]);
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).unwrap();
+        for view in [View::Room, View::Dm("bob".into()), View::Room] {
+            let private = matches!(view, View::Dm(_));
+            ui.view = view;
+            press(
+                &mut ui,
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            );
+            terminal.draw(|frame| frame::draw(frame, &mut ui)).unwrap();
+            let shown = frame_text(&terminal);
+            assert!(shown.contains("待决清单 · 1 个"), "{shown}");
+            assert_eq!(shown.contains("私信待决"), private, "{shown}");
+            assert_eq!(ui.term_links.pending_count(), 1);
+            press(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(!term_links::drawer_open(&ui));
+        }
+    }
+
+    #[test]
+    fn pending_shortcut_hint_gates_drafts_but_mouse_keeps_them() {
+        for images in [false, true] {
+            let mut ui = sample();
+            let mut task =
+                term_links::sample_task("pending", "alice", term_links::sample_question());
+            task.confirmation = None;
+            ui.tasks.sync(vec![task]);
+            if images {
+                ui.images.push(image());
+            } else {
+                ui.input = "草稿".into();
+                ui.cursor = 2;
+            }
+            for toast in ["", "保留提示"] {
+                ui.toast = toast.into();
+                let hint = status::hint(&ui, 100).to_string();
+                assert!(hint.contains("待决 1"), "{hint}");
+                assert!(!hint.contains("g 待决"), "{hint}");
+            }
+            press(
+                &mut ui,
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            );
+            assert_eq!(ui.input, if images { "g" } else { "草稿g" });
+            let draft = ui.input.clone();
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|frame| frame::draw(frame, &mut ui)).unwrap();
+            let pending_x = (0..80)
+                .find(|x| terminal.backend().buffer()[(*x, 23)].symbol() == "待")
+                .unwrap();
+            handle_key(
+                &mut ui,
+                Event::Mouse(crossterm::event::MouseEvent {
+                    kind: MouseEventKind::Up(crossterm::event::MouseButton::Left),
+                    column: pending_x,
+                    row: 23,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &mut InputHist::default(),
+                None,
+                &mut None,
+            );
+            assert!(ui.tasks.page == tasks::Page::Tasks);
+            assert_eq!(ui.tasks.selected_id(), Some("pending"));
+            assert_eq!(ui.input, draft);
+            assert_eq!(ui.images.len(), usize::from(images));
+        }
+    }
 
     #[test]
     fn shift_enter_inserts_at_unicode_cursor_without_submitting() {

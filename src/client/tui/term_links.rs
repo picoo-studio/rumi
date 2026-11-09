@@ -84,6 +84,7 @@ struct TermCard {
     task_title: String,
     question: TaskQuestion,
     stale: bool,
+    visible: bool,
     waiting_since_ms: u64,
 }
 
@@ -130,7 +131,7 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn pending_count(&self) -> usize {
-        self.cards.iter().filter(|c| !c.stale).count()
+        self.pending_cards().count()
     }
 
     pub(super) fn focus_label(&self) -> Option<String> {
@@ -177,7 +178,7 @@ impl State {
         self.queue
             .iter()
             .map(|&index| &self.cards[index])
-            .filter(|card| !card.stale)
+            .filter(|card| !card.stale && card.visible)
     }
 
     pub(super) fn clear_frame_marks(&mut self) {
@@ -258,6 +259,7 @@ pub(super) fn sync(ui: &mut UiState) {
                 confirmation.question.clone(),
                 confirmation.answer.is_some() || task.status != "blocked",
                 task.updated_ms,
+                super::status::visible_in_view(ui, task.scope, task.peer.as_deref()),
             ))
         })
         .collect();
@@ -267,8 +269,9 @@ pub(super) fn sync(ui: &mut UiState) {
             task_id == &card.task_id && question_id == &card.question_id && version == &card.version
         });
         match still {
-            Some((_, _, _, _, question, answered, _)) => {
+            Some((_, _, _, _, question, answered, _, visible)) => {
                 card.question = question.clone();
+                card.visible = *visible;
                 if *answered {
                     card.stale = true;
                 }
@@ -277,7 +280,17 @@ pub(super) fn sync(ui: &mut UiState) {
         }
     }
 
-    for (task_id, question_id, version, task_title, question, answered, waiting_since_ms) in live {
+    for (
+        task_id,
+        question_id,
+        version,
+        task_title,
+        question,
+        answered,
+        waiting_since_ms,
+        visible,
+    ) in live
+    {
         let exists = ui.term_links.cards.iter().any(|card| {
             card.task_id == task_id && card.question_id == question_id && card.version == version
         });
@@ -290,6 +303,7 @@ pub(super) fn sync(ui: &mut UiState) {
                 task_title,
                 question,
                 stale: answered,
+                visible,
                 waiting_since_ms,
             });
         }
@@ -448,7 +462,7 @@ pub(super) fn confirmation_key(
 pub(super) fn append_cards(ui: &mut UiState, lines: &mut Vec<Line<'static>>, width: usize) {
     ui.term_links.clear_frame_marks();
     let cards = ui.term_links.cards.clone();
-    for card in &cards {
+    for card in cards.iter().filter(|card| card.visible) {
         if ui.term_links.locate.as_ref().is_some_and(|target| {
             target.task_id != card.task_id
                 || target.question_id != card.question_id
@@ -1310,6 +1324,17 @@ pub(super) fn drawer_open(ui: &UiState) -> bool {
 
 pub(super) fn open_pending(ui: &mut UiState) -> bool {
     sync(ui);
+    let fallback = super::status::pending_tasks(ui)
+        .find(|task| {
+            !ui.term_links
+                .pending_cards()
+                .any(|card| card.task_id == task.id)
+        })
+        .map(|task| task.id.clone());
+    if let Some(id) = fallback {
+        super::tasks::open_task(ui, &id);
+        return true;
+    }
     if ui.term_links.pending_count() == 0 {
         return false;
     }
@@ -1825,8 +1850,7 @@ pub(super) fn key(
         && ui.input.is_empty()
         && ui.images.is_empty()
     {
-        let _ = open_pending(ui);
-        return true;
+        return open_pending(ui) || drawer_open(ui);
     }
     if ui.term_links.locate.is_some() {
         match key.code {
@@ -2516,7 +2540,11 @@ mod tests {
             None
         ));
         ui.input.clear();
-        press(&mut ui, KeyCode::Char('g'));
+        assert!(!key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            None
+        ));
         assert!(!drawer_open(&ui));
         let mut hist = super::super::input::InputHist::default();
         let mut inflight = None;
@@ -2530,6 +2558,28 @@ mod tests {
         assert_eq!(ui.input, "x");
         assert!(!drawer_open(&ui));
         assert!(ui.term_links.list_hits.is_empty());
+    }
+
+    #[test]
+    fn pending_shortcut_keeps_removed_question_detail_read_only() {
+        let mut ui = sample();
+        ui.tasks
+            .sync(vec![sample_task("pending", "alice", sample_question())]);
+        press(&mut ui, KeyCode::Char('g'));
+        render(&mut ui, 80, 24);
+        press(&mut ui, KeyCode::Enter);
+        ui.tasks.sync(Vec::new());
+        super::super::input::handle_key(
+            &mut ui,
+            crossterm::event::Event::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)),
+            &mut super::super::input::InputHist::default(),
+            None,
+            &mut None,
+        );
+        assert!(drawer_open(&ui));
+        assert!(ui.input.is_empty());
+        press(&mut ui, KeyCode::Esc);
+        assert!(!drawer_open(&ui));
     }
 
     #[test]

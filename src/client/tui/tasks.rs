@@ -2,7 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Tabs};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs};
 use ratatui::Frame;
 use std::collections::{BTreeSet, HashMap};
 use tokio::sync::mpsc;
@@ -27,6 +27,8 @@ pub(super) struct State {
     pending_filter: usize,
     pending_bar: Rect,
     selected: Option<String>,
+    marked: Vec<String>,
+    merge: Option<MergeForm>,
     delete_confirm: Option<String>,
     offset: usize,
     list_max: usize,
@@ -45,6 +47,13 @@ pub(super) struct State {
     last_answer: Option<crate::protocol::TaskAnswer>,
     withdrawing: bool,
     answer_focus: Option<(String, String, usize)>,
+}
+
+struct MergeForm {
+    ids: Vec<String>,
+    choice: usize,
+    text: String,
+    cursor: usize,
 }
 #[derive(Default, Clone)]
 struct AnswerDraft {
@@ -90,6 +99,9 @@ enum Action {
     AnswerSubmit,
     ToggleGoal,
     ToggleEvidence,
+    MergeGoal(usize),
+    MergeSubmit,
+    MergeCancel,
 }
 
 const PENDING_FILTERS: [(&str, Option<&str>); 6] = [
@@ -160,6 +172,8 @@ impl State {
     fn set_agent(&mut self, agent: Option<String>) {
         self.agent = agent;
         self.selected = None;
+        self.marked.clear();
+        self.merge = None;
         self.delete_confirm = None;
         self.offset = 0;
         self.detail_scroll = 0;
@@ -230,6 +244,8 @@ impl State {
             );
         }
         self.records = records;
+        self.marked
+            .retain(|id| self.records.iter().any(|task| &task.id == id));
         // 卡住待决置顶；组内按 hub 排队顺序，其余保持原顺序。
         self.records.sort_by_key(Self::task_order);
         if self
@@ -473,6 +489,10 @@ fn row_style(palette: &crate::client::theme::Palette, selected: bool, status: &s
 }
 
 pub(super) fn set_page(ui: &mut UiState, page: Page) {
+    if ui.tasks.page != page {
+        ui.tasks.marked.clear();
+        ui.tasks.merge = None;
+    }
     ui.tasks.page = page;
     ui.tasks.delete_confirm = None;
     ui.selection_anchor = None;
@@ -602,6 +622,9 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
             .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
             .collect();
         draw_tasks(frame, ui, areas[2], &records);
+        if ui.tasks.merge.is_some() {
+            draw_merge(frame, ui, areas[2]);
+        }
         return None;
     }
     Some(areas[2])
@@ -861,6 +884,297 @@ pub(super) fn begin_compose(ui: &mut UiState, chat: bool, runner: String) {
     set_page(ui, Page::Current);
 }
 
+pub(super) fn begin_merge(ui: &mut UiState) {
+    if !ui.input.is_empty() || !ui.images.is_empty() {
+        ui.toast = "current 有草稿，先发送或清空".into();
+        return;
+    }
+    let ids: Vec<_> =
+        ui.tasks
+            .marked
+            .iter()
+            .filter(|id| {
+                ui.tasks.records.iter().any(|task| {
+                    &task.id == *id && visible(&ui.view, task.scope, task.peer.as_deref())
+                })
+            })
+            .cloned()
+            .collect();
+    if ids.len() < 2 {
+        ui.toast = "按住 Cmd 点击至少两个任务，再按 Cmd+G 合并（Ctrl 也可）".into();
+        return;
+    }
+    ui.tasks.answer_focus = None;
+    ui.tasks.delete_confirm = None;
+    ui.tasks.merge = Some(MergeForm {
+        ids,
+        choice: 0,
+        text: String::new(),
+        cursor: 0,
+    });
+    ui.toast = "选择主题目标，Enter 提交合并请求；Esc 取消".into();
+}
+
+fn merge_goal(task: &Task) -> &str {
+    if task.goal.trim().is_empty() {
+        &task.title
+    } else {
+        &task.goal
+    }
+}
+
+fn submit_merge(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
+    let result = (|| {
+        let form = ui.tasks.merge.as_ref().ok_or("没有待合并任务")?;
+        if ui.name.is_empty() {
+            return Err("先起名，再合并任务".to_string());
+        }
+        let sources: Vec<_> = form
+            .ids
+            .iter()
+            .map(|id| {
+                ui.tasks
+                    .records
+                    .iter()
+                    .find(|task| {
+                        &task.id == id && visible(&ui.view, task.scope, task.peer.as_deref())
+                    })
+                    .ok_or_else(|| format!("来源任务 {id} 已失效；Esc 返回重新选择"))
+            })
+            .collect::<Result<_, _>>()?;
+        let goal = sources
+            .get(form.choice)
+            .map_or(form.text.as_str(), |task| merge_goal(task))
+            .trim();
+        if goal.is_empty() {
+            return Err("请先选择或填写主题目标".into());
+        }
+        let mut text = format!(
+            "合并任务\n主题目标：{goal}\n\n\
+             请按现有合并任务流程围绕主题目标整合以下任务，保留来源 ID、原范围、约束、已有进度和每条原验收标准。\
+             冲突工作排队，不抢占在途任务；本次合并请求本身不授权暂停、取消或删除来源任务。\n"
+        );
+        for (index, task) in sources.iter().enumerate() {
+            let snapshot = serde_json::to_string(task)
+                .map_err(|error| format!("来源任务无法序列化：{error}"))?;
+            text.push_str(&format!(
+                "\n<< #{} {}\n来源任务 ID：{}\n来源快照：{}\n",
+                index + 1,
+                merge_goal(task),
+                task.id,
+                snapshot
+            ));
+        }
+        let (runner, to) = match &ui.view {
+            View::Room => (RUMI.to_string(), None),
+            View::Dm(peer) => (peer.clone(), Some(peer.clone())),
+        };
+        let msg = ClientMsg::Task {
+            text,
+            runner,
+            to,
+            priority: crate::jobs::task::AUTO_PRIORITY,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+        };
+        crate::wire::frame_of(&msg).map_err(|error| format!("合并请求无法发送：{error}"))?;
+        net.ok_or("没有发出去，请检查连接")?
+            .try_send(msg)
+            .map_err(|_| "没有发出去，请检查连接".to_string())?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            ui.tasks.merge = None;
+            ui.tasks.marked.clear();
+            set_page(ui, Page::Current);
+            ui.toast = "已提交合并任务请求；来源任务状态未改动".into();
+        }
+        Err(error) => ui.toast = error,
+    }
+}
+
+pub(super) fn merge_paste(ui: &mut UiState, text: &str) -> bool {
+    let Some(form) = &mut ui.tasks.merge else {
+        return false;
+    };
+    form.choice = form.ids.len();
+    let at = super::input::byte_at(&form.text, form.cursor);
+    let text = text.replace(['\r', '\n'], " ");
+    form.text.insert_str(at, &text);
+    form.cursor += text.chars().count();
+    true
+}
+
+pub(super) fn clear_marks(ui: &mut UiState) -> bool {
+    if ui.tasks.marked.is_empty() {
+        return false;
+    }
+    ui.tasks.marked.clear();
+    ui.toast = "已清空多选".into();
+    true
+}
+
+pub(super) fn merge_key(
+    ui: &mut UiState,
+    key: KeyEvent,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+) -> bool {
+    let Some(form) = &mut ui.tasks.merge else {
+        return false;
+    };
+    if key.kind != KeyEventKind::Press {
+        return true;
+    }
+    match key.code {
+        KeyCode::Esc => ui.tasks.merge = None,
+        KeyCode::Enter => submit_merge(ui, net),
+        KeyCode::Up | KeyCode::BackTab => {
+            form.choice = form.choice.checked_sub(1).unwrap_or(form.ids.len());
+        }
+        KeyCode::Down | KeyCode::Tab => {
+            form.choice = (form.choice + 1) % (form.ids.len() + 1);
+        }
+        KeyCode::Char(ch)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT) =>
+        {
+            merge_paste(ui, &ch.to_string());
+        }
+        code if form.choice == form.ids.len() => {
+            let mut chars: Vec<_> = form.text.chars().collect();
+            match code {
+                KeyCode::Backspace if form.cursor > 0 => {
+                    form.cursor -= 1;
+                    chars.remove(form.cursor);
+                }
+                KeyCode::Delete if form.cursor < chars.len() => {
+                    chars.remove(form.cursor);
+                }
+                KeyCode::Left => form.cursor = form.cursor.saturating_sub(1),
+                KeyCode::Right => form.cursor = (form.cursor + 1).min(chars.len()),
+                KeyCode::Home => form.cursor = 0,
+                KeyCode::End => form.cursor = chars.len(),
+                _ => {}
+            }
+            form.text = chars.into_iter().collect();
+        }
+        _ => {}
+    }
+    true
+}
+
+fn draw_merge(frame: &mut Frame, ui: &mut UiState, area: Rect) {
+    let Some(form) = &ui.tasks.merge else {
+        return;
+    };
+    ui.tasks.hits.clear();
+    ui.transcript_size = (0, 0);
+    ui.selectable_lines.clear();
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title("合并任务 · 选择主题目标");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let parts = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+    frame.render_widget(
+        Paragraph::new(format!("已选 {} 项；↑↓ 选择，或输入新目标", form.ids.len())),
+        parts[0],
+    );
+    let start = form
+        .choice
+        .min(form.ids.len().saturating_sub(1))
+        .saturating_sub(parts[1].height.saturating_sub(1) as usize);
+    let mut lines = Vec::new();
+    for (index, id) in form
+        .ids
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(parts[1].height as usize)
+    {
+        let title = ui
+            .tasks
+            .records
+            .iter()
+            .find(|task| &task.id == id)
+            .map_or("来源任务已失效", |task| merge_goal(task));
+        lines.push(Line::styled(
+            format!(
+                "{} #{} {}",
+                if form.choice == index { "›" } else { " " },
+                index + 1,
+                crate::agent::copilot::one_line(title)
+            ),
+            row_style(&ui.palette, form.choice == index, ""),
+        ));
+        ui.tasks.hits.push((
+            Rect::new(
+                parts[1].x,
+                parts[1].y + lines.len() as u16 - 1,
+                parts[1].width,
+                1,
+            ),
+            Action::MergeGoal(index),
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), parts[1]);
+    let custom = form.choice == form.ids.len();
+    let prefix = if custom {
+        "› 新目标："
+    } else {
+        "  新目标："
+    };
+    let line = format!("{prefix}{}", form.text);
+    let cursor = unicode_width::UnicodeWidthStr::width(prefix)
+        + unicode_width::UnicodeWidthStr::width(
+            &form.text[..super::input::byte_at(&form.text, form.cursor)],
+        );
+    let scroll = if custom {
+        cursor.saturating_sub(parts[2].width.saturating_sub(1) as usize)
+    } else {
+        0
+    };
+    frame.render_widget(
+        Paragraph::new(line).scroll((0, scroll.min(u16::MAX as usize) as u16)),
+        parts[2],
+    );
+    if custom && !parts[2].is_empty() {
+        frame.set_cursor_position((parts[2].x + (cursor - scroll) as u16, parts[2].y));
+    }
+    ui.tasks
+        .hits
+        .push((parts[2], Action::MergeGoal(form.ids.len())));
+    frame.render_widget(Paragraph::new("[Enter 提交合并]  [Esc 取消]"), parts[3]);
+    let submit_width = 16.min(parts[3].width);
+    ui.tasks.hits.push((
+        Rect {
+            width: submit_width,
+            ..parts[3]
+        },
+        Action::MergeSubmit,
+    ));
+    if parts[3].width > submit_width {
+        ui.tasks.hits.push((
+            Rect::new(
+                parts[3].x + submit_width,
+                parts[3].y,
+                parts[3].width - submit_width,
+                parts[3].height,
+            ),
+            Action::MergeCancel,
+        ));
+    }
+}
+
 fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]) {
     let previous_list = ui.tasks.list;
     ui.tasks.list = Rect::default();
@@ -991,6 +1305,19 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                         format!("  {name}"),
                         Style::default().fg(ui.palette.dim),
                     )];
+                    if *name == super::task_view::GROUPS[super::task_view::group("blocked")] {
+                        let count = records
+                            .iter()
+                            .filter(|task| {
+                                super::task_view::group(super::task_view::list_status(task))
+                                    == super::task_view::group("blocked")
+                            })
+                            .count();
+                        spans.push(Span::styled(
+                            format!(" {count}"),
+                            Style::default().fg(ui.palette.dim),
+                        ));
+                    }
                     if *name == super::task_view::GROUPS[super::task_view::group("inflight")] {
                         spans.push(Span::raw(" "));
                         spans.extend(super::activity::pool_spans(ui));
@@ -1001,9 +1328,16 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 ListRow::Task(index) => records[*index],
             };
             let selected = Some(&task.id) == ui.tasks.selected.as_ref();
+            let marked = ui.tasks.marked.contains(&task.id);
             let text = format!(
                 "{} {} {}{}",
-                if selected { "›" } else { " " },
+                if marked {
+                    "✓"
+                } else if selected {
+                    "›"
+                } else {
+                    " "
+                },
                 label(&task.status),
                 if task.queue_order > 0 {
                     format!(
@@ -1019,7 +1353,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
             lines.push(Line::from(Span::styled(
                 text,
-                row_style(&ui.palette, selected, &task.status),
+                row_style(&ui.palette, selected || marked, &task.status),
             )));
         }
         let list_len = rows.len();
@@ -1596,15 +1930,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             },
         ));
     }
-    if ui.tasks.goal_toggle {
-        controls.push((
-            Action::ToggleGoal,
-            if expanded {
-                "收起目标 e"
-            } else {
-                "展开目标 e"
-            },
-        ));
+    if ui.tasks.goal_toggle && expanded {
+        controls.push((Action::ToggleGoal, "收起目标 e"));
     }
     let mut spans = Vec::new();
     let mut x = 0u16;
@@ -2243,12 +2570,42 @@ fn set_pending_filter(ui: &mut UiState, index: usize) {
     );
 }
 
+#[cfg(test)]
 pub(super) fn click(
     ui: &mut UiState,
     net: Option<&mpsc::Sender<ClientMsg>>,
     x: u16,
     y: u16,
 ) -> bool {
+    click_modified(ui, net, x, y, KeyModifiers::NONE)
+}
+
+pub(super) fn click_modified(
+    ui: &mut UiState,
+    net: Option<&mpsc::Sender<ClientMsg>>,
+    x: u16,
+    y: u16,
+    modifiers: KeyModifiers,
+) -> bool {
+    if ui.tasks.merge.is_some() {
+        let action = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(rect, _)| rect.contains((x, y).into()))
+            .map(|(_, action)| action.clone());
+        match action {
+            Some(Action::MergeGoal(index)) => {
+                if let Some(form) = &mut ui.tasks.merge {
+                    form.choice = index;
+                }
+            }
+            Some(Action::MergeSubmit) => submit_merge(ui, net),
+            Some(Action::MergeCancel) => ui.tasks.merge = None,
+            _ => {}
+        }
+        return true;
+    }
     for (index, rect) in ui.tasks.tabs.iter().enumerate() {
         if rect.contains((x, y).into()) {
             set_page(
@@ -2278,6 +2635,30 @@ pub(super) fn click(
         Some(Action::Filter(agent)) => ui.tasks.set_agent(agent),
         Some(Action::PendingFilter(index)) => set_pending_filter(ui, index),
         Some(Action::Select(id)) => {
+            if modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL) {
+                if super::cron::is_booking(&id) {
+                    ui.toast = "预约行只读，不能合并".into();
+                    return true;
+                }
+                if ui.tasks.marked.is_empty() {
+                    if let Some(selected) = ui
+                        .tasks
+                        .selected_task()
+                        .filter(|task| task.id != id && !super::cron::is_booking(&task.id))
+                        .map(|task| task.id.clone())
+                    {
+                        ui.tasks.marked.push(selected);
+                    }
+                }
+                if ui.tasks.marked.contains(&id) {
+                    ui.tasks.marked.retain(|marked| marked != &id);
+                } else {
+                    ui.tasks.marked.push(id.clone());
+                }
+                ui.toast = format!("已选 {} 项；Cmd+G 合并，Esc 清空", ui.tasks.marked.len());
+            } else {
+                ui.tasks.marked.clear();
+            }
             ui.tasks.answer_focus = None;
             ui.tasks.selected = Some(id);
             ui.tasks.delete_confirm = None;
@@ -2301,6 +2682,7 @@ pub(super) fn click(
             focus_answer(ui, index);
         }
         Some(Action::AnswerSubmit) => submit_answer(ui, net),
+        Some(Action::MergeGoal(_) | Action::MergeSubmit | Action::MergeCancel) => {}
         None => return ui.tasks.page == Page::Tasks && ui.tasks.page_area.contains((x, y).into()),
     }
     true
@@ -2309,6 +2691,15 @@ pub(super) fn click(
 pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> bool {
     if ui.tasks.page != Page::Tasks {
         return false;
+    }
+    if ui.tasks.merge.is_some() {
+        let code = match kind {
+            MouseEventKind::ScrollUp => KeyCode::Up,
+            MouseEventKind::ScrollDown => KeyCode::Down,
+            _ => return true,
+        };
+        merge_key(ui, KeyEvent::new(code, KeyModifiers::NONE), None);
+        return true;
     }
     if !ui.tasks.page_area.contains((x, y).into()) {
         return true;
@@ -2660,6 +3051,365 @@ mod tests {
     use crate::protocol::{Backend, ClientKind, Device, ServerMsg, TodoStatus};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{backend::TestBackend, Terminal};
+
+    fn merge_ui() -> (UiState, Terminal<TestBackend>) {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.page = Page::Tasks;
+        let mut first = task("first", "planned");
+        first.goal = "完整主题甲\n不能丢的边界".into();
+        first.acceptance = vec!["原验收甲".into()];
+        first.no_go = vec!["不重启".into()];
+        let mut second = task("second", "blocked");
+        second.result = "已有进度".into();
+        second.acceptance = vec!["原验收乙".into()];
+        ui.tasks.sync(vec![first, second]);
+        let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        (ui, terminal)
+    }
+
+    fn merge_click(ui: &mut UiState, id: &str, modifiers: KeyModifiers) {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let rect = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Action::Select(found) if found == id))
+            .unwrap()
+            .0;
+        super::super::input::handle_key(
+            ui,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: rect.x,
+                row: rect.y,
+                modifiers,
+            }),
+            &mut super::super::input::InputHist::default(),
+            None,
+            &mut None,
+        );
+    }
+
+    fn merge_press(ui: &mut UiState, key: KeyEvent, tx: Option<&mpsc::Sender<ClientMsg>>) {
+        super::super::input::handle_key(
+            ui,
+            Event::Key(key),
+            &mut super::super::input::InputHist::default(),
+            tx,
+            &mut None,
+        );
+    }
+
+    #[test]
+    fn task_merge_first_modified_click_includes_current_selection() {
+        for modifiers in [KeyModifiers::SUPER, KeyModifiers::CONTROL] {
+            let (mut ui, mut terminal) = merge_ui();
+            merge_click(&mut ui, "first", KeyModifiers::NONE);
+            assert!(ui.tasks.marked.is_empty());
+            merge_click(&mut ui, "second", modifiers);
+            assert_eq!(ui.tasks.marked, ["first", "second"]);
+            assert_eq!(ui.tasks.selected_id(), Some("second"));
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert_eq!(text(&terminal).matches('✓').count(), 2);
+
+            merge_click(&mut ui, "first", modifiers);
+            assert_eq!(ui.tasks.marked, ["second"]);
+            merge_click(&mut ui, "second", modifiers);
+            assert!(ui.tasks.marked.is_empty());
+        }
+    }
+
+    #[test]
+    fn task_merge_cmd_click_toggles_marks_and_plain_click_resets() {
+        let (mut ui, mut terminal) = merge_ui();
+        merge_click(&mut ui, "first", KeyModifiers::NONE);
+        merge_click(&mut ui, "first", KeyModifiers::SUPER);
+        merge_click(&mut ui, "second", KeyModifiers::SUPER);
+        assert_eq!(ui.tasks.marked, ["first", "second"]);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert_eq!(text(&terminal).matches('✓').count(), 2);
+        merge_click(&mut ui, "first", KeyModifiers::SUPER);
+        assert_eq!(ui.tasks.marked, ["second"]);
+        merge_click(&mut ui, "first", KeyModifiers::NONE);
+        assert!(ui.tasks.marked.is_empty());
+        assert_eq!(ui.tasks.selected_id(), Some("first"));
+        merge_click(&mut ui, "first", KeyModifiers::CONTROL);
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            None,
+        );
+        assert!(ui.tasks.marked.is_empty());
+        assert!(ui.tasks.page == Page::Tasks);
+    }
+
+    #[test]
+    fn task_merge_cmd_g_submits_ordered_intents_and_full_snapshots_without_control() {
+        let (mut ui, mut terminal) = merge_ui();
+        let original = ui.tasks.records.clone();
+        merge_click(&mut ui, "first", KeyModifiers::NONE);
+        merge_click(&mut ui, "second", KeyModifiers::SUPER);
+        let (tx, mut rx) = mpsc::channel(8);
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::SUPER),
+            Some(&tx),
+        );
+        assert!(ui.tasks.merge.is_some());
+        assert!(rx.try_recv().is_err());
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        assert!(text(&terminal).contains("选择主题目标"));
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Some(&tx),
+        );
+        let ClientMsg::Task {
+            text, runner, to, ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("must use the existing task submission flow, not task control");
+        };
+        assert_eq!(runner, RUMI);
+        assert_eq!(to, None);
+        assert!(text.contains("主题目标：完整主题甲\n不能丢的边界"));
+        assert!(text.contains("<< #1 完整主题甲\n不能丢的边界"));
+        assert!(text.contains("<< #2 goal-second"));
+        assert!(text.find("<< #1 ").unwrap() < text.find("<< #2 ").unwrap());
+        for task in &original {
+            assert!(text.contains(&serde_json::to_string(task).unwrap()));
+        }
+        assert_eq!(ui.tasks.records, original);
+        assert!(ui.tasks.merge.is_none());
+        assert!(ui.tasks.marked.is_empty());
+        assert!(ui.tasks.page == Page::Current);
+        assert!(rx.try_recv().is_err());
+        assert!(!ui.want_restart && !ui.want_reload);
+    }
+
+    #[test]
+    fn task_merge_custom_goal_paste_unicode_edit_and_retry_preserve_chat_draft() {
+        let (mut ui, _) = merge_ui();
+        ui.tasks.marked = vec!["first".into(), "second".into()];
+        ui.input = "未发送草稿".into();
+        begin_merge(&mut ui);
+        assert!(ui.tasks.merge.is_none());
+        assert_eq!(ui.input, "未发送草稿");
+        ui.input.clear();
+        begin_merge(&mut ui);
+        super::super::input::apply_paste(
+            &mut ui,
+            Ok(super::super::clipboard::Content::Text(
+                "新的主题\n乙".into(),
+            )),
+        );
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            None,
+        );
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            None,
+        );
+        assert_eq!(ui.tasks.merge.as_ref().unwrap().text, "新的主题乙");
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            None,
+        );
+        assert!(ui.tasks.merge.is_some());
+        assert!(ui.toast.contains("检查连接"));
+        assert!(ui.input.is_empty());
+        let (tx, mut rx) = mpsc::channel(8);
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Some(&tx),
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::Task { text, .. }
+            if text.contains("主题目标：新的主题乙"))
+        );
+    }
+
+    #[test]
+    fn task_merge_rejects_missing_sources_and_uses_latest_progress() {
+        let (mut ui, _) = merge_ui();
+        ui.tasks.marked = vec!["first".into(), "second".into()];
+        begin_merge(&mut ui);
+        let mut records = ui.tasks.records.clone();
+        records
+            .iter_mut()
+            .find(|task| task.id == "second")
+            .unwrap()
+            .result = "最新进度".into();
+        ui.tasks.sync(records);
+        let (tx, mut rx) = mpsc::channel(8);
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Some(&tx),
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::Task { text, .. }
+            if text.contains("\"result\":\"最新进度\"") && !text.contains("\"result\":\"已有进度\""))
+        );
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.marked = vec!["first".into(), "second".into()];
+        begin_merge(&mut ui);
+        ui.tasks.sync(vec![task("first", "planned")]);
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Some(&tx),
+        );
+        assert!(ui.tasks.merge.is_some());
+        assert!(ui.toast.contains("已失效"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn task_merge_cancel_is_modal_and_repeat_does_not_submit() {
+        let (mut ui, mut terminal) = merge_ui();
+        ui.tasks.marked = vec!["first".into(), "second".into()];
+        begin_merge(&mut ui);
+        let (tx, mut rx) = mpsc::channel(8);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        // Existing controls and page tabs cannot execute behind the merge form.
+        click(&mut ui, Some(&tx), 1, 0);
+        assert!(ui.tasks.page == Page::Tasks);
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            Some(&tx),
+        );
+        assert_eq!(ui.tasks.merge.as_ref().unwrap().text, "d");
+        let mut repeat = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        repeat.kind = KeyEventKind::Repeat;
+        merge_press(&mut ui, repeat, Some(&tx));
+        assert!(rx.try_recv().is_err());
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            Some(&tx),
+        );
+        assert!(ui.tasks.merge.is_none());
+        assert_eq!(ui.tasks.marked, ["first", "second"]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn task_merge_requires_two_visible_tasks_and_routes_dm_to_its_peer() {
+        let (mut ui, _) = merge_ui();
+        ui.tasks.marked = vec!["first".into()];
+        begin_merge(&mut ui);
+        assert!(ui.tasks.merge.is_none());
+        ui.tasks.marked.push("second".into());
+        ui.view = View::Dm("peer".into());
+        begin_merge(&mut ui);
+        assert!(ui.tasks.merge.is_none());
+        let records = ui
+            .tasks
+            .records
+            .iter()
+            .cloned()
+            .map(|mut task| {
+                task.scope = Scope::Dm;
+                task.peer = Some("peer".into());
+                task
+            })
+            .collect();
+        ui.tasks.sync(records);
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            None,
+        );
+        assert!(ui.tasks.merge.is_some());
+        let (tx, mut rx) = mpsc::channel(8);
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Some(&tx),
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::Task { runner, to: Some(peer), .. }
+            if runner == "peer" && peer == "peer")
+        );
+    }
+
+    #[test]
+    fn task_merge_narrow_layout_mouse_goal_and_full_queue_are_safe() {
+        let (mut ui, _) = merge_ui();
+        ui.tasks.marked = vec!["first".into(), "second".into()];
+        begin_merge(&mut ui);
+        for (width, height) in [(1, 1), (12, 7), (30, 12), (100, 26)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert!(ui.tasks.merge.is_some());
+        }
+        let hit = |ui: &UiState, submit: bool| {
+            ui.tasks
+                .hits
+                .iter()
+                .find(|(_, action)| {
+                    if submit {
+                        matches!(action, Action::MergeSubmit)
+                    } else {
+                        matches!(action, Action::MergeGoal(1))
+                    }
+                })
+                .unwrap()
+                .0
+        };
+        let goal = hit(&ui, false);
+        click(&mut ui, None, goal.x, goal.y);
+        assert_eq!(ui.tasks.merge.as_ref().unwrap().choice, 1);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(ClientMsg::Tasks).unwrap();
+        let submit = hit(&ui, true);
+        click(&mut ui, Some(&tx), submit.x, submit.y);
+        assert!(ui.tasks.merge.is_some());
+        assert!(ui.toast.contains("检查连接"));
+        assert!(matches!(rx.try_recv().unwrap(), ClientMsg::Tasks));
+        merge_paste(&mut ui, "  ");
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Some(&tx),
+        );
+        assert!(ui.toast.contains("填写主题目标"));
+        assert!(rx.try_recv().is_err());
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            Some(&tx),
+        );
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Some(&tx),
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::Task { text, .. }
+            if text.contains("主题目标：goal-second"))
+        );
+    }
 
     #[test]
     fn task_submission_options_and_exact_commands_do_not_control_by_inference() {
@@ -3062,6 +3812,87 @@ mod tests {
                         assert!(!ui.want_restart && !ui.want_reload);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_group_count_tracks_scope_executor_and_snapshot_updates() {
+        use crate::client::theme::{ColorLevel, Palette, ThemeKind};
+
+        let name = super::super::task_view::GROUPS[super::super::task_view::group("blocked")];
+        for theme in [ThemeKind::Color, ThemeKind::Gray] {
+            for width in [32, 120] {
+                let mut ui = super::super::tests::sample();
+                ui.palette = Palette::resolve(theme, ColorLevel::TrueColor);
+                let mut records: Vec<_> = (0..12)
+                    .map(|index| task(&format!("blocked-{index}"), "blocked"))
+                    .collect();
+                let mut helper = task("helper", "blocked");
+                helper.runner = "helper".into();
+                records.push(helper);
+                let mut dm = task("dm", "blocked");
+                dm.scope = Scope::Dm;
+                dm.peer = Some("bob".into());
+                records.push(dm);
+                records.push(task("running", "inflight"));
+                records.push(task("queued", "queued"));
+                ui.tasks.sync(records.clone());
+                set_page(&mut ui, Page::Tasks);
+                ui.tasks.pane_mode = PaneMode::ListOnly;
+                let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+                for (view, agent, expected) in [
+                    (View::Room, None, 13),
+                    (View::Room, Some("worker"), 12),
+                    (View::Dm("bob".into()), None, 1),
+                ] {
+                    ui.view = view;
+                    ui.tasks.set_agent(agent.map(str::to_string));
+                    terminal
+                        .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                        .unwrap();
+                    assert!(text(&terminal).contains(&format!("{name} {expected}")));
+                }
+                ui.view = View::Room;
+                ui.tasks.set_agent(Some("worker".into()));
+                for remaining in [2, 1, 0] {
+                    for (index, record) in records[..12].iter_mut().enumerate() {
+                        record.status = if index < remaining {
+                            "blocked"
+                        } else {
+                            "inflight"
+                        }
+                        .into();
+                    }
+                    super::super::net_apply::apply_server(
+                        &mut ui,
+                        ServerMsg::Tasks {
+                            tasks: records.clone(),
+                            pool: None,
+                        },
+                    );
+                    terminal
+                        .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                        .unwrap();
+                    let list = ui.tasks.list;
+                    let buffer = terminal.backend().buffer();
+                    let rendered = text(&terminal)
+                        .lines()
+                        .skip(list.y as usize)
+                        .take(list.height as usize)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if remaining == 0 {
+                        assert!(!rendered.contains(name), "{rendered}");
+                    } else {
+                        assert!(
+                            rendered.contains(&format!("{name} {remaining}")),
+                            "{rendered}"
+                        );
+                        assert_eq!(buffer[(list.x + 2, list.y)].fg, ui.palette.dim);
+                    }
+                }
+                assert!(!ui.want_restart && !ui.want_reload);
             }
         }
     }
@@ -5763,7 +6594,7 @@ mod tests {
             assert!(expected.len() > 1);
             assert_eq!(ui.selectable_lines[..expected.len()], expected);
             assert!(ui.tasks.goal_toggle);
-            assert!(text(&terminal).contains("展开目标 e"));
+            assert!(!text(&terminal).contains("展开目标 e"));
             if ui.tasks.expanded_goal.is_none() {
                 toggle_goal(&mut ui);
             }
@@ -6019,19 +6850,24 @@ mod tests {
                 .draw(|frame| super::super::frame::draw(frame, &mut ui))
                 .unwrap();
             let rendered = text(&terminal);
-            assert!(rendered.contains("展开目标 e"), "{rendered}");
+            assert!(!rendered.contains("展开目标 e"), "{rendered}");
             assert!(rendered.contains("bottom-check"), "{rendered}");
             assert!(rendered.contains("alice"), "{rendered}");
             assert!(!rendered.contains("发起 "), "{rendered}");
             assert_eq!((ui.tasks.detail_scroll, ui.tasks.detail_max), (0, 0));
-            let hit = ui
+            assert!(!ui
                 .tasks
                 .hits
                 .iter()
-                .find(|(_, action)| matches!(action, Action::ToggleGoal))
-                .unwrap()
-                .0;
-            assert!(click(&mut ui, None, hit.x, hit.y));
+                .any(|(_, action)| matches!(action, Action::ToggleGoal)));
+            super::super::input::room_key(
+                &mut ui,
+                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+                &mut Vec::new(),
+                &mut None,
+                None,
+                &mut None,
+            );
             terminal
                 .draw(|frame| super::super::frame::draw(frame, &mut ui))
                 .unwrap();
@@ -6058,7 +6894,7 @@ mod tests {
                 .draw(|frame| super::super::frame::draw(frame, &mut ui))
                 .unwrap();
             assert_eq!((ui.tasks.detail_scroll, ui.tasks.detail_max), (0, 0));
-            assert!(text(&terminal).contains("展开目标 e"));
+            assert!(!text(&terminal).contains("展开目标 e"));
             assert_eq!(ui.tasks.selected_task().unwrap().goal, original.goal);
             assert_eq!(ui.tasks.selected_task().unwrap().title, original.title);
             assert!(!ui.want_restart && !ui.want_reload);
@@ -6109,7 +6945,7 @@ mod tests {
         terminal
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
-        assert!(text(&terminal).contains("展开目标 e"));
+        assert!(!text(&terminal).contains("展开目标 e"));
         toggle_goal(&mut ui);
         ui.tasks.sync(vec![task("long", "queued")]);
         terminal

@@ -6,6 +6,22 @@ use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 
+pub(super) fn command_down() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGEventSourceFlagsState(state: i32) -> u64;
+        }
+        // SGR mouse reports omit Cmd. Query the local modifier at event capture time.
+        // Remote terminals must use their own reported modifiers (or Ctrl).
+        if std::env::var_os("SSH_CONNECTION").is_none() {
+            return unsafe { CGEventSourceFlagsState(1) & (1 << 20) != 0 };
+        }
+    }
+    false
+}
+
 pub(super) struct RawTerm {
     pub(super) terminal: Terminal<CrosstermBackend<Stdout>>,
     pub(super) keyboard_enhancement: bool,

@@ -9,27 +9,23 @@ use crate::protocol::{Scope, TaskAction};
 use super::paint::{align_right, fit};
 use super::{hits, online_label, UiState};
 
-fn visible_in_view(ui: &UiState, scope: Scope, peer: Option<&str>) -> bool {
+pub(super) fn visible_in_view(ui: &UiState, scope: Scope, peer: Option<&str>) -> bool {
     match &ui.view {
         super::View::Room => scope == Scope::Room,
         super::View::Dm(name) => scope == Scope::Dm && peer == Some(name.as_str()),
     }
 }
 
-fn pending_decision_count(ui: &UiState) -> usize {
-    ui.tasks
-        .records()
-        .iter()
-        .filter(|task| {
-            visible_in_view(ui, task.scope, task.peer.as_deref())
-                && (task.status == "blocked"
-                    || (task.status != "cancelled"
-                        && task
-                            .confirmation
-                            .as_ref()
-                            .is_some_and(|confirmation| confirmation.answer.is_none())))
-        })
-        .count()
+pub(super) fn pending_tasks(ui: &UiState) -> impl Iterator<Item = &crate::protocol::Task> {
+    ui.tasks.records().iter().filter(|task| {
+        visible_in_view(ui, task.scope, task.peer.as_deref())
+            && (task.status == "blocked"
+                || (task.status != "cancelled"
+                    && task
+                        .confirmation
+                        .as_ref()
+                        .is_some_and(|confirmation| confirmation.answer.is_none())))
+    })
 }
 
 fn selected_toggle_label(ui: &UiState) -> &'static str {
@@ -72,8 +68,9 @@ pub(super) fn online(ui: &UiState, cols: usize) -> Line<'static> {
 
 pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     let tasks = ui.tasks.page == super::tasks::Page::Tasks;
-    let pending_count = pending_decision_count(ui);
+    let pending_count = pending_tasks(ui).count();
     let pending = format!("待决 {pending_count}");
+    let pending_shortcut = ui.input.is_empty() && ui.images.is_empty();
     let delete_confirm = tasks
         && ui
             .tasks
@@ -81,12 +78,17 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
             .is_some_and(|id| ui.tasks.delete_confirm_for(id));
     if !ui.toast.is_empty() && !delete_confirm {
         if ui.tasks.page == super::tasks::Page::Current && !ui.name.is_empty() && !ui.busy {
-            let actions: Vec<(&str, &str)> = if pending_count > 0 {
+            let actions: Vec<(&str, &str)> = if pending_count > 0 && pending_shortcut {
                 vec![("g", &pending)]
             } else {
                 Vec::new()
             };
-            let mut line = shortcuts(ui, cols, &[], &actions);
+            let labels: Vec<&str> = if pending_count > 0 && !pending_shortcut {
+                vec![&pending]
+            } else {
+                Vec::new()
+            };
+            let mut line = shortcuts(ui, cols, &labels, &actions);
             let remaining = cols.saturating_sub(line.width() + 3);
             if remaining > 0 {
                 line.spans.push(Span::styled(
@@ -134,7 +136,11 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     let mut actions = Vec::new();
     if ui.tasks.page == super::tasks::Page::Current && !ui.name.is_empty() && link.is_none() {
         if pending_count > 0 {
-            actions.push(("g", pending.as_str()));
+            if pending_shortcut {
+                actions.push(("g", pending.as_str()));
+            } else {
+                labels.insert(0, pending.as_str());
+            }
         }
     }
     if tasks {

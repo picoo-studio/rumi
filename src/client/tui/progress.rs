@@ -155,6 +155,9 @@ pub(super) fn draw_hint(frame: &mut Frame, ui: &mut UiState, area: Rect) {
                 .sum();
             match span.content.as_ref() {
                 "g" => ui.progress.pending_hit = Some(Rect::new(x, area.y, hit_width, 1)),
+                text if text.starts_with("待决 ") && ui.progress.pending_hit.is_none() => {
+                    ui.progress.pending_hit = Some(Rect::new(x, area.y, width, 1));
+                }
                 _ => {}
             }
             x += width;
@@ -368,7 +371,7 @@ mod tests {
                         .lines()
                         .last()
                         .unwrap()
-                        .contains(&format!("g 待决 {count}"))
+                        .contains(&format!("待决 {count}"))
                 },
                 "{shown}"
             );
