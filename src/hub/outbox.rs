@@ -158,8 +158,65 @@ pub(super) fn classify(msg: &ServerMsg) -> (Option<String>, bool) {
     }
 }
 
+fn delivery_frame(msg: &ServerMsg) -> std::io::Result<(Bytes, Option<String>)> {
+    let error = match frame_of(msg) {
+        Ok(frame) => return Ok((frame, None)),
+        Err(error) => error,
+    };
+    let ServerMsg::Tasks { tasks, pool } = msg else {
+        return Err(error);
+    };
+
+    #[derive(Serialize)]
+    #[serde(tag = "t", rename_all = "snake_case")]
+    enum Snapshot<'a> {
+        Tasks {
+            tasks: &'a [&'a crate::protocol::Task],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pool: &'a Option<crate::protocol::TaskPool>,
+        },
+    }
+
+    // send_tasks orders newest first. Only the wire snapshot is shortened;
+    // persisted tasks and their evidence are never changed.
+    let mut kept: Vec<_> = tasks.iter().filter(|task| frame_of(task).is_ok()).collect();
+    loop {
+        match frame_of(&Snapshot::Tasks { tasks: &kept, pool }) {
+            Ok(frame) => {
+                let omitted = tasks.len() - kept.len();
+                return Ok((
+                    frame,
+                    Some(format!(
+                        "任务快照已裁剪：省略 {omitted} 条旧记录或超大记录，持久记录未改动；{error}"
+                    )),
+                ));
+            }
+            Err(error) if kept.is_empty() => return Err(error),
+            Err(_) => {
+                kept.truncate(kept.len() / 2);
+            }
+        }
+    }
+}
+
+fn delivery_notice(out: &Outbox, message: String) -> Option<String> {
+    crate::log_err_here(&message);
+    match frame_of(&ServerMsg::Err { message }) {
+        Ok(frame) => out.push(frame, None, false).err(),
+        Err(error) => Some(format!("发送错误通知失败：{error}")),
+    }
+}
+
 pub(super) fn deliver(out: &Outbox, msg: &ServerMsg) -> Option<String> {
-    let frame = frame_of(msg).ok()?;
+    let (frame, notice) = match delivery_frame(msg) {
+        Ok(framed) => framed,
+        Err(error) => return delivery_notice(out, format!("发送载荷被拒绝：{error}")),
+    };
+    if let Some(notice) = notice {
+        if let Some(error) = delivery_notice(out, notice) {
+            return Some(error);
+        }
+    }
     let (job, droppable) = classify(msg);
     out.push(frame, job, droppable).err()
 }
@@ -171,5 +228,109 @@ pub(super) fn leave_text(data: &Path, name: &str, why: Option<&str>) -> String {
             format!("{name} 离开: {w} · {path}")
         }
         None => format!("{name} 离开"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Task, MAX_FRAME};
+
+    fn task(id: &str, result: String) -> Task {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "job_id": id, "scope": "room", "peer": null,
+            "from": "fictional-requester", "runner": "fictional-worker",
+            "title": id, "status": "done", "result": result, "updated_ms": 0
+        }))
+        .unwrap()
+    }
+
+    fn queued(out: &Outbox) -> Vec<ServerMsg> {
+        out.inner
+            .lock()
+            .unwrap()
+            .q
+            .iter()
+            .map(|item| {
+                assert!(item.frame.len() <= MAX_FRAME + 4);
+                serde_json::from_slice(&item.frame[4..]).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn oversized_tasks_snapshot_omits_large_records_without_mutating_source() {
+        let out = Outbox::new();
+        let msg = ServerMsg::Tasks {
+            tasks: vec![
+                task(
+                    "fictional-large",
+                    "证据".repeat(MAX_FRAME / "证据".len() + 1),
+                ),
+                task("fictional-small", "完整结果".into()),
+            ],
+            pool: Some(crate::protocol::TaskPool {
+                slots: Default::default(),
+                queued: 0,
+                turns: vec![],
+            }),
+        };
+        assert!(deliver(&out, &msg).is_none());
+        let messages = queued(&out);
+        assert!(matches!(&messages[0], ServerMsg::Err { message }
+            if message.contains("省略 1 条") && message.contains("frame too big")));
+        assert!(
+            matches!(&messages[1], ServerMsg::Tasks { tasks, pool: Some(_) }
+            if tasks.len() == 1 && tasks[0].id == "fictional-small"
+                && tasks[0].result == "完整结果")
+        );
+        assert!(matches!(&msg, ServerMsg::Tasks { tasks, .. }
+            if tasks.len() == 2 && tasks[0].result.len() > MAX_FRAME));
+        assert!(out.inner.lock().unwrap().dead.is_none());
+    }
+
+    #[test]
+    fn aggregate_snapshot_keeps_newest_records_and_normal_snapshot_is_unchanged() {
+        let tasks: Vec<_> = (0..3)
+            .map(|n| task(&format!("fictional-{n}"), "x".repeat(MAX_FRAME / 2)))
+            .collect();
+        let msg = ServerMsg::Tasks { tasks, pool: None };
+        let (frame, notice) = delivery_frame(&msg).unwrap();
+        assert!(notice.unwrap().contains("省略 2 条"));
+        assert!(
+            matches!(serde_json::from_slice::<ServerMsg>(&frame[4..]).unwrap(),
+            ServerMsg::Tasks { tasks, pool: None } if tasks.len() == 1 && tasks[0].id == "fictional-0")
+        );
+
+        let small = ServerMsg::Tasks {
+            tasks: vec![task("fictional-normal", "unchanged".into())],
+            pool: None,
+        };
+        let (frame, notice) = delivery_frame(&small).unwrap();
+        assert!(notice.is_none());
+        assert_eq!(frame, frame_of(&small).unwrap());
+    }
+
+    #[test]
+    fn rejected_payload_reports_error_and_connection_can_deliver_next_message() {
+        let out = Outbox::new();
+        let huge = ServerMsg::Sys {
+            text: "x".repeat(MAX_FRAME),
+            ts: 0,
+        };
+        assert!(deliver(&out, &huge).is_none());
+        assert!(deliver(
+            &out,
+            &ServerMsg::Sys {
+                text: "next".into(),
+                ts: 0
+            }
+        )
+        .is_none());
+        let messages = queued(&out);
+        assert!(matches!(&messages[0], ServerMsg::Err { message }
+            if message.contains("发送载荷被拒绝") && message.contains("frame too big")));
+        assert!(matches!(&messages[1], ServerMsg::Sys { text, .. } if text == "next"));
+        assert!(out.inner.lock().unwrap().dead.is_none());
     }
 }
