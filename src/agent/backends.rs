@@ -242,36 +242,69 @@ pub fn check_paths(
 
 fn check_dir(raw: &str) -> Result<String, String> {
     let path = expand_tilde(raw)?;
-    let shown = crate::short_path(&path);
-    let meta = std::fs::metadata(&path).map_err(|_| format!("工作目录不存在：{shown}"))?;
+    let shown = shown_place(&path, current_home().as_deref());
+    let meta = std::fs::metadata(&path).map_err(|_| missing_place_error("工作目录", &shown))?;
     if !meta.is_dir() {
         return Err(format!("工作目录不是文件夹：{shown}"));
     }
-    let canon = std::fs::canonicalize(&path).map_err(|_| format!("工作目录不存在：{shown}"))?;
-    Ok(canon.display().to_string())
+    let canon = std::fs::canonicalize(&path).map_err(|_| missing_place_error("工作目录", &shown))?;
+    Ok(shown_place(&canon, current_home().as_deref()))
 }
 
 fn check_file(raw: &str) -> Result<String, String> {
     let path = expand_tilde(raw)?;
-    let shown = crate::short_path(&path);
-    let meta = std::fs::metadata(&path).map_err(|_| format!("上下文文件不存在：{shown}"))?;
+    let shown = shown_place(&path, current_home().as_deref());
+    let meta = std::fs::metadata(&path).map_err(|_| missing_place_error("上下文文件", &shown))?;
     if !meta.is_file() {
         return Err(format!("上下文不是文件：{shown}"));
     }
-    let canon = std::fs::canonicalize(&path).map_err(|_| format!("上下文文件不存在：{shown}"))?;
-    Ok(canon.display().to_string())
+    let canon =
+        std::fs::canonicalize(&path).map_err(|_| missing_place_error("上下文文件", &shown))?;
+    Ok(shown_place(&canon, current_home().as_deref()))
+}
+
+pub fn resolve_place_dir(raw: &str) -> Result<PathBuf, String> {
+    resolve_place_dir_with_home(raw, current_home().as_deref())
+}
+
+fn resolve_place_dir_with_home(raw: &str, home: Option<&Path>) -> Result<PathBuf, String> {
+    let path = expand_tilde_with_home(raw, home)?;
+    let shown = shown_place(&path, home);
+    let meta = std::fs::metadata(&path).map_err(|_| missing_place_error("工作目录", &shown))?;
+    if !meta.is_dir() {
+        return Err(format!("工作目录不是文件夹：{shown}"));
+    }
+    std::fs::canonicalize(&path).map_err(|_| missing_place_error("工作目录", &shown))
+}
+
+pub fn resolve_place_file(raw: &str) -> Result<PathBuf, String> {
+    resolve_place_file_with_home(raw, current_home().as_deref())
+}
+
+fn resolve_place_file_with_home(raw: &str, home: Option<&Path>) -> Result<PathBuf, String> {
+    let path = expand_tilde_with_home(raw, home)?;
+    let shown = shown_place(&path, home);
+    let meta = std::fs::metadata(&path).map_err(|_| missing_place_error("上下文文件", &shown))?;
+    if !meta.is_file() {
+        return Err(format!("上下文不是文件：{shown}"));
+    }
+    std::fs::canonicalize(&path).map_err(|_| missing_place_error("上下文文件", &shown))
 }
 
 pub fn expand_tilde(raw: &str) -> Result<PathBuf, String> {
+    expand_tilde_with_home(raw, current_home().as_deref())
+}
+
+fn expand_tilde_with_home(raw: &str, home: Option<&Path>) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("路径是空的".into());
     }
     if raw == "~" || raw.starts_with("~/") {
-        let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        let Some(home) = home else {
             return Err("无法展开 ~".into());
         };
-        let home = PathBuf::from(home);
+        let home = home.to_path_buf();
         if raw == "~" {
             return Ok(home);
         }
@@ -282,14 +315,50 @@ pub fn expand_tilde(raw: &str) -> Result<PathBuf, String> {
 
 /// Role text for one session. The error names the path, not the file body.
 pub fn read_context(path: &str) -> Result<String, String> {
-    let label = crate::short_path(Path::new(path));
-    let file = std::fs::File::open(path).map_err(|_| format!("上下文读不了：{label}"))?;
+    let resolved = resolve_place_file(path)?;
+    let label = shown_place(&resolved, current_home().as_deref());
+    let file = std::fs::File::open(&resolved).map_err(|_| format!("上下文读不了：{label}"))?;
     let mut limited = file.take(CONTEXT_BYTES);
     let mut buf = Vec::new();
     limited
         .read_to_end(&mut buf)
         .map_err(|_| format!("上下文读不了：{label}"))?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn current_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn shown_place(path: &Path, home: Option<&Path>) -> String {
+    if let Some(home) = home {
+        if let Some(text) = tilde_path(path, home) {
+            return text;
+        }
+        if let Ok(canon_home) = std::fs::canonicalize(home) {
+            if let Some(text) = tilde_path(path, &canon_home) {
+                return text;
+            }
+        }
+    }
+    path.display().to_string()
+}
+
+fn tilde_path(path: &Path, home: &Path) -> Option<String> {
+    let rest = path.strip_prefix(home).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        "~".into()
+    } else {
+        format!("~/{}", rest.display())
+    })
+}
+
+fn missing_place_error(kind: &str, shown: &str) -> String {
+    format!(
+        "{kind}不存在：{shown}。请在执行设备上确认路径；若这是其他设备的绝对路径，请改用 ~/... 重新挂载"
+    )
 }
 
 fn keep_name(name: &str) -> bool {
@@ -884,7 +953,7 @@ mod tests {
         let body = read_context(&loaded["max-restaurant"].context).unwrap();
         assert!(body.contains("SECRET_ROLE_BODY"));
         let missing = read_context(dir.join("gone.md").to_str().unwrap()).unwrap_err();
-        assert!(missing.contains("上下文读不了"), "{missing}");
+        assert!(missing.contains("上下文文件不存在"), "{missing}");
         assert!(!missing.contains("SECRET_ROLE_BODY"), "{missing}");
     }
 
@@ -968,11 +1037,11 @@ mod tests {
         let (cwd, context) = check_paths(Some(work.to_str().unwrap()), Some(&typed)).unwrap();
         assert_eq!(
             cwd.as_deref(),
-            Some(std::fs::canonicalize(&work).unwrap().to_str().unwrap())
+            Some(crate::short_path(&std::fs::canonicalize(&work).unwrap()).as_str())
         );
         assert_eq!(
             context.as_deref(),
-            Some(std::fs::canonicalize(&file).unwrap().to_str().unwrap())
+            Some(crate::short_path(&std::fs::canonicalize(&file).unwrap()).as_str())
         );
         let _ = std::fs::remove_dir_all(&nested);
 
@@ -1027,5 +1096,49 @@ mod tests {
         assert!(merge_place(&mut kept, Some("/new".into()), None));
         assert_eq!(kept.cwd, "/new");
         assert_eq!(kept.context, "/role.md");
+    }
+
+    #[test]
+    fn place_resolve_uses_execution_home_and_rejects_foreign_absolute_path() {
+        let root = dir();
+        let mount_home = root.join("fiction-home-mount");
+        let run_home = root.join("fiction-home-run");
+        let rel_repo = std::path::PathBuf::from("workspace/repo");
+        let rel_role = std::path::PathBuf::from("roles/max-restaurant.md");
+        std::fs::create_dir_all(mount_home.join(&rel_repo)).unwrap();
+        if let Some(parent) = mount_home.join(&rel_role).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(mount_home.join(&rel_role), "role").unwrap();
+        std::fs::create_dir_all(run_home.join(&rel_repo)).unwrap();
+        if let Some(parent) = run_home.join(&rel_role).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(run_home.join(&rel_role), "role-run").unwrap();
+
+        let canonical_repo = std::fs::canonicalize(mount_home.join(&rel_repo)).unwrap();
+        let canonical_role = std::fs::canonicalize(mount_home.join(&rel_role)).unwrap();
+        let saved_repo = shown_place(&canonical_repo, Some(&mount_home));
+        let saved_role = shown_place(&canonical_role, Some(&mount_home));
+        assert_eq!(saved_repo, "~/workspace/repo");
+        assert_eq!(saved_role, "~/roles/max-restaurant.md");
+
+        let resolved_repo = resolve_place_dir_with_home(&saved_repo, Some(&run_home)).unwrap();
+        let resolved_role = resolve_place_file_with_home(&saved_role, Some(&run_home)).unwrap();
+        assert_eq!(
+            resolved_repo,
+            std::fs::canonicalize(run_home.join("workspace/repo")).unwrap()
+        );
+        assert_eq!(
+            resolved_role,
+            std::fs::canonicalize(run_home.join("roles/max-restaurant.md")).unwrap()
+        );
+
+        let foreign_abs = canonical_repo.display().to_string();
+        let _ = std::fs::remove_dir_all(&mount_home);
+        let err = resolve_place_dir_with_home(&foreign_abs, Some(&run_home)).unwrap_err();
+        assert!(err.contains("工作目录不存在"), "{err}");
+        assert!(err.contains("改用 ~/... 重新挂载"), "{err}");
+        assert!(!err.contains("sm0397") && !err.contains("briefguo"), "{err}");
     }
 }

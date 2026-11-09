@@ -90,13 +90,21 @@ pub(super) fn warm_mounted(name: &str, cwd: &std::path::Path) {
     if name == RUMI || !local_agent(name) {
         return;
     }
+    let shown = crate::short_path(cwd);
+    let resolved = match crate::agent::backends::resolve_place_dir(&cwd.display().to_string()) {
+        Ok(path) => path,
+        Err(e) => {
+            crate::log_err_here(&format!("{name} 挂进程前路径校验失败：{e}"));
+            return;
+        }
+    };
     let bin = copilot::which_bin();
     let voice = name.to_string();
-    let cwd = cwd.to_path_buf();
+    let cwd = resolved;
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
             if let Err(e) = copilot::warm_voice(&voice, bin, &cwd).await {
-                crate::log_err_here(&format!("{voice} 挂进程失败: {e}"));
+                crate::log_err_here(&format!("{voice} 挂进程失败（{shown}）: {e}"));
             }
         });
     }
@@ -107,12 +115,21 @@ pub(super) fn voice_dir(
     name: &str,
     fallback: &std::path::Path,
 ) -> std::path::PathBuf {
-    ui.places
+    let Some(raw) = ui
+        .places
         .get(name)
         .map(|p| p.cwd.as_str())
         .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| fallback.to_path_buf())
+    else {
+        return fallback.to_path_buf();
+    };
+    match crate::agent::backends::resolve_place_dir(raw) {
+        Ok(path) => path,
+        Err(e) => {
+            crate::log_err_here(&format!("{name} Place 解析失败：{e}"));
+            std::path::PathBuf::from(raw)
+        }
+    }
 }
 
 pub(super) fn voice_context(ui: &UiState, name: &str) -> Option<String> {
@@ -489,11 +506,11 @@ mod boundary_tests {
                 assert!(on);
                 assert_eq!(
                     cwd.as_deref(),
-                    Some(std::fs::canonicalize(&work).unwrap().to_str().unwrap())
+                    Some(crate::short_path(&std::fs::canonicalize(&work).unwrap()).as_str())
                 );
                 assert_eq!(
                     context.as_deref(),
-                    Some(std::fs::canonicalize(&role).unwrap().to_str().unwrap())
+                    Some(crate::short_path(&std::fs::canonicalize(&role).unwrap()).as_str())
                 );
             }
             other => panic!("{other:?}"),

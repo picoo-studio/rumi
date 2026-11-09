@@ -61,6 +61,8 @@ ssh -N -o ExitOnForwardFailure=yes -L 18787:localhost:8787 pool-hub
 
 ## 设备与派活
 
+Duty 只描述职责语义；Place（cwd/context）按领取任务的执行设备在本机解析（含 `~` 展开与存在性校验），两者分离。
+
 `rumi device sync` 从当前 tailnet 同步 linked-devices（展示候选），不启动远端执行席，
 也不证明在线或连通。随后在权威 Hub 的会话中调用 `rumi_devices list`，
 复制实际返回的精确 target；用 `ping` 获取定向回执，再用 `assign` 指定设备/agent。
