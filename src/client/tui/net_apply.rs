@@ -56,39 +56,12 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
 
 pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
     match msg {
-        ServerMsg::TaskAnswerWithdrawReceipt {
-            answer,
-            accepted,
-            error,
-        } => {
-            if ui.tasks.withdraw_receipt(&answer, accepted) {
-                ui.toast = if accepted {
-                    "上一次回复已撤回，旧链接已失效".into()
-                } else {
-                    error.unwrap_or_else(|| "撤回被拒绝，请刷新任务".into())
-                };
-            }
-        }
-        ServerMsg::TaskAnswerReceipt {
-            task_id,
-            question_id,
-            submission_id,
-            accepted,
-            error,
-            ..
-        } => {
-            ui.tasks
-                .answer_receipt(task_id, question_id, submission_id, accepted, error);
-        }
         ServerMsg::Tasks {
             tasks: records,
             pool,
         } => {
             ui.task_pool = pool;
-            super::activity::sync_submission(ui);
             ui.tasks.sync(records);
-            super::progress::sync(ui);
-            term_links::sync(ui);
         }
         ServerMsg::Crons { crons } => {
             ui.tasks.sync_crons(crons);
@@ -188,19 +161,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ts,
         } => {
             if from == ui.name {
-                if let Some(i) = ui.pending_send.iter().position(|pending| pending.id == id) {
-                    ui.pending_send.remove(i);
-                    if let Some(bubble) = ui.bubbles.iter_mut().find(|bubble| {
-                        bubble.kind == Kind::Human && bubble.job_id.as_deref() == Some(&id)
-                    }) {
-                        bubble.text = text.clone();
-                        bubble.ts = ts;
-                        bubble.scope = scope;
-                        bubble.peer = dm_peer(&ui.name, scope, &from, to.as_deref());
-                    }
-                    super::activity::acknowledged(ui, &id, scope);
-                    super::activity::sync_submission(ui);
-                }
+                ui.pending_send = None;
             }
             if ui.bubbles.iter().any(|bubble| {
                 bubble.kind == Kind::Human && bubble.job_id.as_deref() == Some(id.as_str())
@@ -234,9 +195,6 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             text,
             ts,
         } => {
-            if asker == ui.name {
-                super::activity::settle_submission(ui, &job_id, phase);
-            }
             let peer = match scope {
                 Scope::Room => None,
                 Scope::Dm => Some(if ui.name == runner {
@@ -246,34 +204,6 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }),
             };
             let _ = to;
-            if phase == Phase::Accepted && !text.trim().is_empty() {
-                ui.bubbles.retain(|bubble| {
-                    bubble.kind == Kind::Human || bubble.job_id.as_deref() != Some(job_id.as_str())
-                });
-                note_unread(ui, scope, peer.as_deref());
-                park_above_live(
-                    ui,
-                    Bubble {
-                        job_id: Some(job_id),
-                        scope,
-                        peer,
-                        kind: Kind::Sys,
-                        from: RUMI.into(),
-                        text,
-                        status: String::new(),
-                        phase,
-                        ts,
-                    },
-                );
-                return;
-            }
-            if phase == Phase::Blocked {
-                ui.bubbles.retain(|bubble| {
-                    bubble.kind != Kind::Copilot
-                        || bubble.job_id.as_deref() != Some(job_id.as_str())
-                });
-                return;
-            }
             if matches!(
                 phase,
                 Phase::Other
@@ -285,30 +215,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ) {
                 return;
             }
-            // 内部断线终态仍收尾运行，但不覆盖正文或产生聊天通知。
-            if phase == Phase::Error && text == "断线取消" {
-                if let Some(i) = ui.bubbles.iter().rposition(|b| {
-                    b.kind == Kind::Copilot
-                        && b.job_id.as_deref() == Some(job_id.as_str())
-                        && matches!(b.phase, Phase::Thinking | Phase::Streaming)
-                }) {
-                    let mut bubble = ui.bubbles.remove(i);
-                    if !bubble.text.trim().is_empty() {
-                        bubble.phase = Phase::Done;
-                        bubble.status.clear();
-                        bubble.ts = ts;
-                        park_above_live(ui, bubble);
-                    }
-                }
-                return;
-            }
-            let quiet_progress = matches!(
-                phase,
-                Phase::Thinking | Phase::Note | Phase::Streaming | Phase::Replace
-            ) && ui.tasks.records().iter().any(|task| task.job_id == job_id);
-            if !quiet_progress {
-                note_unread(ui, scope, peer.as_deref());
-            }
+            note_unread(ui, scope, peer.as_deref());
             if let Some(i) = ui.bubbles.iter().rposition(|b| {
                 b.kind == Kind::Copilot && b.job_id.as_deref() == Some(job_id.as_str())
             }) {
@@ -409,8 +316,8 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
     } else {
         current
     };
-    let current = normalize_step_progress_text(current);
-    let mut result = format!("当前：{}", crate::agent::prompt::clip_head(&current, 96));
+    let current = current.strip_prefix("当前：").unwrap_or(current);
+    let mut result = format!("当前：{}", crate::agent::prompt::clip_head(current, 96));
     let next: Vec<_> = text
         .lines()
         .map(str::trim)
@@ -431,63 +338,6 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
         }
     }
     result
-}
-
-pub(super) fn normalize_step_progress_text(text: &str) -> String {
-    let text = text.trim();
-    let text = text.strip_prefix("当前：").unwrap_or(text).trim();
-    if text.is_empty() {
-        return String::new();
-    }
-    let mut words = text.split_whitespace();
-    let action = words.next().unwrap_or("");
-    let mut rest: Vec<&str> = words.collect();
-    let render = |verb: &str, rest: Vec<&str>| {
-        if rest.is_empty() {
-            verb.to_string()
-        } else {
-            format!("{verb} {}", rest.join(" "))
-        }
-    };
-    let render_with_target = |verb: &str, fallback: &str, rest: Vec<&str>| {
-        if rest.is_empty() {
-            format!("{verb} {fallback}")
-        } else if rest.len() == 1 && (rest[0] == verb || rest[0] == fallback) {
-            format!("{verb} {fallback}")
-        } else {
-            format!("{verb} {}", rest.join(" "))
-        }
-    };
-    if matches!(
-        action,
-        "读取文件" | "读文" | "读取" | "修改文件" | "改文" | "修改" | "执行命令" | "命令"
-            | "执行" | "调用工具" | "调用" | "检查/测试" | "检测测试" | "测试" | "检索"
-            | "搜索"
-    ) && rest
-        .first()
-        .is_some_and(|first| matches!(*first, "文件" | "命令" | "关键词" | "工具"))
-    {
-        rest.remove(0);
-    }
-    if matches!(action, "读取文件" | "读文" | "读取") {
-        return render("读取", rest);
-    }
-    if matches!(action, "修改文件" | "改文" | "修改") {
-        return render("修改", rest);
-    }
-    if matches!(action, "执行命令" | "命令" | "执行") {
-        return render_with_target("执行", "命令", rest);
-    }
-    if matches!(action, "调用工具" | "调用") {
-        return render_with_target("调用", "工具", rest);
-    }
-    if matches!(action, "检索" | "搜索") {
-        return render_with_target("检索", "关键词", rest);
-    }
-    if matches!(action, "检查/测试" | "检测测试" | "测试") {
-        return render("测试", rest);
-    }
-    text.to_string()
 }
 
 pub(super) fn park_above_live(ui: &mut UiState, bubble: Bubble) {
@@ -582,275 +432,6 @@ mod boundary_tests {
     use super::*;
     use crate::client::tui::tests::*;
 
-    fn disconnect_progress(scope: Scope, phase: Phase, text: &str) -> ServerMsg {
-        ServerMsg::Prog {
-            job_id: "disconnect-fiction".into(),
-            scope,
-            asker: "alice".into(),
-            runner: "worker".into(),
-            to: Some("worker".into()),
-            phase,
-            text: text.into(),
-            ts: 2,
-        }
-    }
-
-    fn apply_disconnect_progress(ui: &mut UiState, msg: ServerMsg, history: bool) {
-        if history {
-            let ServerMsg::Prog {
-                job_id,
-                scope,
-                asker,
-                runner,
-                to,
-                phase,
-                text,
-                ts,
-            } = msg
-            else {
-                panic!("expected progress");
-            };
-            apply_hist(
-                ui,
-                Hist::Prog {
-                    job_id,
-                    scope,
-                    asker,
-                    runner,
-                    to,
-                    phase,
-                    text,
-                    ts,
-                },
-            );
-        } else {
-            apply_server(ui, msg);
-        }
-    }
-
-    #[test]
-    fn completed_notice_replaces_only_its_job_live_and_replayed() {
-        for history in [false, true] {
-            for scope in [Scope::Room, Scope::Dm] {
-                for initial in [None, Some(Phase::Thinking), Some(Phase::Streaming)] {
-                    let mut ui = sample();
-                    ui.bubbles.clear();
-                    apply_server(
-                        &mut ui,
-                        ServerMsg::Msg {
-                            id: "request-fiction".into(),
-                            scope,
-                            from: "alice".into(),
-                            to: Some("worker".into()),
-                            text: "保留用户请求".into(),
-                            ts: 1,
-                        },
-                    );
-                    if let Some(phase) = initial {
-                        apply_disconnect_progress(
-                            &mut ui,
-                            disconnect_progress(scope, phase, "详细执行结果"),
-                            history,
-                        );
-                    }
-                    apply_disconnect_progress(
-                        &mut ui,
-                        disconnect_progress(scope, Phase::Done, ""),
-                        history,
-                    );
-                    let completion = disconnect_progress(scope, Phase::Accepted, "修复登录 已完成");
-                    for _ in 0..2 {
-                        apply_disconnect_progress(&mut ui, completion.clone(), history);
-                    }
-                    assert_eq!(ui.bubbles.len(), 2);
-                    assert!(ui.bubbles[0].kind == Kind::Human);
-                    let notice = &ui.bubbles[1];
-                    assert!(notice.kind == Kind::Sys);
-                    assert_eq!(notice.phase, Phase::Accepted);
-                    assert_eq!(notice.text, "修复登录 已完成");
-                    assert_eq!(notice.scope, scope);
-                    assert_eq!(
-                        notice.peer.as_deref(),
-                        (scope == Scope::Dm).then_some("worker")
-                    );
-                    assert!(seen_hist(
-                        &ui,
-                        &Hist::Prog {
-                            job_id: "disconnect-fiction".into(),
-                            scope,
-                            asker: "alice".into(),
-                            runner: "worker".into(),
-                            to: Some("worker".into()),
-                            phase: Phase::Accepted,
-                            text: "修复登录 已完成".into(),
-                            ts: 2,
-                        }
-                    ));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn ordinary_answer_and_empty_acceptance_keep_dialogue() {
-        for history in [false, true] {
-            let mut ui = sample();
-            ui.bubbles.clear();
-            for (phase, text) in [
-                (Phase::Streaming, "普通回答"),
-                (Phase::Done, ""),
-                (Phase::Accepted, ""),
-            ] {
-                apply_disconnect_progress(
-                    &mut ui,
-                    disconnect_progress(Scope::Room, phase, text),
-                    history,
-                );
-            }
-            assert_eq!(ui.bubbles.len(), 1);
-            assert!(ui.bubbles[0].kind == Kind::Copilot);
-            assert_eq!(ui.bubbles[0].text, "普通回答");
-            assert_eq!(ui.bubbles[0].phase, Phase::Done);
-        }
-    }
-
-    #[test]
-    fn disconnect_terminal_is_silent_for_live_and_history() {
-        for history in [false, true] {
-            for scope in [Scope::Room, Scope::Dm] {
-                for initial in [None, Some(Phase::Thinking), Some(Phase::Streaming)] {
-                    let mut ui = sample();
-                    ui.bubbles.clear();
-                    apply_server(
-                        &mut ui,
-                        ServerMsg::Msg {
-                            id: "request-fiction".into(),
-                            scope,
-                            from: "alice".into(),
-                            to: Some("worker".into()),
-                            text: "fictional request".into(),
-                            ts: 1,
-                        },
-                    );
-                    if let Some(phase) = initial {
-                        apply_disconnect_progress(
-                            &mut ui,
-                            disconnect_progress(scope, phase, "fictional partial"),
-                            history,
-                        );
-                    }
-                    ui.unread.clear();
-                    ui.toast = "unchanged".into();
-                    for _ in 0..2 {
-                        apply_disconnect_progress(
-                            &mut ui,
-                            disconnect_progress(scope, Phase::Error, "断线取消"),
-                            history,
-                        );
-                        assert_eq!(ui.toast, "unchanged");
-                        assert!(ui.unread.is_empty());
-                        assert!(!ui.want_restart && !ui.want_reload);
-                        assert_eq!(
-                            ui.bubbles.iter().filter(|b| b.kind == Kind::Human).count(),
-                            1
-                        );
-                        assert!(ui.bubbles.iter().all(|b| b.phase == Phase::Done));
-                        assert!(ui.bubbles.iter().all(|b| b.status.is_empty()));
-                        let output = ui
-                            .bubbles
-                            .iter()
-                            .filter(|b| b.kind == Kind::Copilot)
-                            .collect::<Vec<_>>();
-                        if initial == Some(Phase::Streaming) {
-                            assert_eq!(output.len(), 1);
-                            assert_eq!(output[0].text, "fictional partial");
-                        } else {
-                            assert!(output.is_empty());
-                        }
-                        ui.view = match scope {
-                            Scope::Room => View::Room,
-                            Scope::Dm => View::Dm("worker".into()),
-                        };
-                        let rendered = transcript::lines(&ui, 100);
-                        assert!(rendered.0.iter().all(|line| {
-                            !transcript::SPIN
-                                .iter()
-                                .any(|spin| line.to_string().contains(spin))
-                        }));
-                        assert!(!rendered
-                            .0
-                            .iter()
-                            .any(|line| line.to_string().contains("断线取消")));
-                        ui.view = View::Room;
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn disconnect_preserves_settled_output_and_other_errors() {
-        for history in [false, true] {
-            for scope in [Scope::Room, Scope::Dm] {
-                for (phase, text) in [
-                    (Phase::Done, "fictional final"),
-                    (Phase::Error, "fictional error"),
-                    (Phase::Error, "已停止"),
-                    (Phase::Error, "断线取消：其他错误"),
-                    (Phase::Done, "断线取消"),
-                ] {
-                    let mut ui = sample();
-                    ui.bubbles.clear();
-                    apply_disconnect_progress(
-                        &mut ui,
-                        disconnect_progress(scope, phase, text),
-                        history,
-                    );
-                    assert_eq!(ui.bubbles.len(), 1);
-                    assert_eq!(ui.bubbles[0].phase, phase);
-                    assert_eq!(ui.bubbles[0].text, text);
-                    assert_eq!(ui.unread.contains("worker"), scope == Scope::Dm);
-                    ui.unread.clear();
-                    ui.toast = "unchanged".into();
-                    apply_disconnect_progress(
-                        &mut ui,
-                        disconnect_progress(scope, Phase::Error, "断线取消"),
-                        history,
-                    );
-                    assert_eq!(ui.bubbles.len(), 1);
-                    assert_eq!(ui.bubbles[0].phase, phase);
-                    assert_eq!(ui.bubbles[0].text, text);
-                    assert!(ui.unread.is_empty());
-                    assert_eq!(ui.toast, "unchanged");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn task_completion_and_failure_never_request_restart() {
-        let mut ui = sample();
-        for scope in [Scope::Room, Scope::Dm] {
-            for phase in [Phase::Thinking, Phase::Done, Phase::Error] {
-                apply_server(
-                    &mut ui,
-                    ServerMsg::Prog {
-                        job_id: "no-auto-restart".into(),
-                        scope,
-                        asker: "alice".into(),
-                        runner: "worker".into(),
-                        to: Some("worker".into()),
-                        phase,
-                        text: "result mentions /reload /restart /update".into(),
-                        ts: 1,
-                    },
-                );
-                assert!(!ui.want_restart);
-                assert!(!ui.want_reload);
-            }
-        }
-    }
-
     #[test]
     fn receipt_status_replaces_one_row_and_duplicate_notice_keeps_user_text() {
         let mut ui = sample();
@@ -875,25 +456,15 @@ mod boundary_tests {
             ts: 2,
         };
         apply_server(&mut ui, receipt("request-fiction"));
-        for (text, expected) in [
-            ("runner-fiction 正在处理（排队中）", "runner-fiction 正在处理（排队中）"),
-            ("冷启动中：加载 MCP 与索引", "冷启动中：加载 MCP 与索引"),
-            ("正在运行中", "正在运行中"),
-            ("读取文件 fictional.rs", "读取 fictional.rs"),
-            ("修改文件 src/main.rs", "修改 src/main.rs"),
-            ("执行命令 cargo test", "执行 cargo test"),
-            ("执行", "执行 命令"),
-            ("执行 执行", "执行 命令"),
-            ("调用", "调用 工具"),
-            ("调用 调用", "调用 工具"),
-            ("调用工具", "调用 工具"),
-            ("检测测试 cargo test", "测试 cargo test"),
-            ("检索", "检索 关键词"),
-            ("检索 检索", "检索 关键词"),
+        for text in [
+            "runner-fiction 正在处理（排队中）",
+            "冷启动中：加载 MCP 与索引",
+            "正在运行中",
+            "读取文件 · fictional.rs",
         ] {
             apply_server(&mut ui, progress("job-fiction", Phase::Thinking, text));
             assert_eq!(ui.bubbles.len(), 2);
-            assert_eq!(ui.bubbles[1].status, format!("当前：{expected}"));
+            assert_eq!(ui.bubbles[1].status, format!("当前：{text}"));
         }
         apply_server(
             &mut ui,
@@ -977,11 +548,9 @@ mod boundary_tests {
         ui.name = "sender-fiction".into();
         while !matches!(room.recv().await.unwrap().unwrap(), ServerMsg::Ok { .. }) {}
         room.send(ClientMsg::Tasks).await.unwrap();
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
         for (request, text, expected) in [
             ("first-fiction", "fictional work", "正在处理"),
-            ("parallel-fiction", "unrelated chore", "正在处理"),
+            ("queued-fiction", "different fictional work", "排队中"),
             ("duplicate-fiction", "fictional work", "已有相同任务在处理"),
         ] {
             tokio::time::timeout(std::time::Duration::from_secs(1), async {
@@ -995,16 +564,13 @@ mod boundary_tests {
                 .unwrap();
                 loop {
                     apply_server(&mut ui, room.recv().await.unwrap().unwrap());
-                    terminal
-                        .draw(|frame| super::super::frame::draw(frame, &mut ui))
-                        .unwrap();
-                    let rendered = frame_text(&terminal);
+                    let rendered = transcript::lines(&ui, 100)
+                        .0
+                        .iter()
+                        .map(|row| row.to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     if rendered.contains(text) && rendered.contains(expected) {
-                        assert!(
-                            !ui.progress.hits.is_empty(),
-                            "receipt needs a clickable task status"
-                        );
-                        assert_static_transcript(&ui);
                         break;
                     }
                 }
@@ -1029,7 +595,7 @@ mod boundary_tests {
             text: text.into(),
         };
         worker
-            .send(progress(Phase::Thinking, "读取文件 fictional.rs"))
+            .send(progress(Phase::Thinking, "读取文件 · fictional.rs"))
             .await
             .unwrap();
         worker
@@ -1150,15 +716,14 @@ mod boundary_tests {
             .iter()
             .position(|b| b.text == "后来的话")
             .unwrap();
-        let live = ui
+        let spin = ui
             .bubbles
             .iter()
             .position(|b| b.phase == Phase::Thinking)
             .unwrap();
-        assert!(sys < live, "system message should precede the live turn");
-        assert!(msg < live, "history should precede the live turn");
+        assert!(sys < spin, "system message should sit above the spinner");
+        assert!(msg < spin, "history should not land under the spinner");
         assert!(sys < msg);
-        super::super::tests::assert_static_transcript(&ui);
     }
 
     #[test]

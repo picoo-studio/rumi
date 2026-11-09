@@ -24,115 +24,52 @@ can use the conservative no-tool lane described below.
 Editing grants and `permissions.json` still apply. A completed answer is
 published once, without a second copy as a system notice.
 Identity prompts tell agents not to prefix or sign replies with their names;
-the interface omits the redundant rumi sender label, while keeping timestamps,
-reply links, and other agents' names.
+the interface already displays the sender.
 
 ### 任务报告
 
-桌面提供 **current / tasks / cron** 三个页签：current 显示会话与当前计划，
+桌面仅保留 **current / tasks** 两个页签：current 显示会话与当前计划，
 tasks 页左侧显示任务列表，右侧显示选中任务的详情，不占用 current 页空间。
 列表仅展示状态与事项；上方「全部 / agent」页签按执行者筛选，页签较多时可在页签行滚轮切换。
 列表上下各留一行空白，内容与右侧滚动条之间留一列空白；当前分组标题吸顶，滚到下一组时替换。
 Cron 列表沿用 tasks 的列宽、留白、分组、滚动条和 `›` 加粗选中态；
-保留启用/暂停圆标、计划摘要及右侧定时详情，↑↓ 选择、空格停用/继续、Enter 查看最近任务。
-Cron 页不显示输入框、不接收输入或粘贴；Tab 返回 current 后可用 `/cron` 对话管理，切页保留草稿及图片。
+保留启用/暂停圆标、计划摘要及右侧定时详情，↑↓ 选择、空输入时空格停用/继续、Enter 查看最近任务。
 Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可点击页签或用 `/tasks` 切页。
-仅 current 显示聊天输入区；tasks 与 cron 底部只保留状态提示，Tab / Shift-Tab 循环切页。
+仅 current 显示输入区；tasks 不接收输入或粘贴，底部只保留状态提示，Tab / Shift-Tab 直接切回 current。
 切页保留草稿与聊天滚动位置；Ctrl-Space 也可补全（↑↓ 选择），未登录仍可用 Tab 补本机名。
-发送前，图片路径显示为 `[📷 文件名.png]`，发送仍保留原始路径；支持中文、引号或反斜杠转义的空格路径。
-连续粘贴独立图片路径时自动补空格分隔；相邻引号引用也分别显示、移动和删除。
-不按扩展名拆分单一路径（如 `/目录.png/图片.png`）；路径内容保持不变。
-左右键跨过整张路径标签，Backspace / Delete 整张删除。剪贴板图片逐张显示为 `[📷 clipboard-1.png]` 等标签，
-保留原始图片数据；清空文字后按 Backspace 逐张移除。标签随窄窗口换行。
-发送后的用户消息（包括历史消息）也将图片路径显示为相同标签，不修改原文、真实路径或引用内容；
-助手回复中的路径及剪贴板图片的历史计数保持原样，不增加缩略图。
 任务页的列表、详情独立滚动，PageUp / PageDown 翻动列表。
-详情的目标标题（含轮次）固定在顶部，所有折行一起吸顶；正文、Todos 与步骤在下方独立滚动，缩放时重新折行。
-标题本身超过可用屏高时按视口裁切，不折叠标题；扩大窗口可显示更多标题行。
-长目标正文默认收起，摘要随窗口高度调整，优先留出步骤及底部信息；点击底部「展开目标 / 收起目标」或按 `e` 查看全文、恢复摘要，切换任务默认收起。短目标保持原样。
 列表、详情及 current 会话在内容溢出时显示竖向滚动条；滚轮按悬停区域滚动。
 
 - `/task [@agent] 内容` 新建独立任务；房间默认交给 `rumi-bot`，私信交给当前对方。
-  后台全局最多 3 项并行；仅同任务链、显式共享资源冲突或前置依赖未完成时等待，执行者相同、工作区相同或路径重叠本身不互斥。
-  相似的新任务会并入同提出人、同执行者的未终态任务（排队/执行/暂停），追加为新增要求并提示「已并入 <task id>」；判不准不并。
-  自动认不出时可手动指定：在任务里写「并入 <task id>」，执行者结果带该 `task_id` 即走显式合并：
-  同一提出人、目标为房间内未结束任务时放行，本任务按完成收尾、不再续跑；目标已是本任务后代按成功处理；
-  跨提出人、私信、已清空/停止/结束的任务或链数据成环仍拒绝。
-  依赖／资源冲突项不阻塞独立任务，也不会把任务转交给无关的空闲执行者。
+  后台全局最多 3 项并行，同执行者、同工作区或同资源的任务串行；任务链合为一项。
+  空闲槽不等于同一执行者可多开：客户端的主执行通道一次只运行一项任务。
+  独立执行者且无工作区、资源或任务链冲突时立即利用空闲槽，不因其他冲突项排队而阻塞；
+  排队原因区分执行者占用与工作区／资源冲突，不把任务转交给无关的空闲执行者。
   待执行数量不设上限，持久化到 `log/queue.json`，重启恢复排队，出队重检冲突，不抢占。
-  `/task --priority 0 --resource project-x @agent 内容` 设置优先级和共享资源标识；
-  实际文件和共享设备等继续用 `--resource` 显式声明，例如 `file:/repo/src/lib.rs`、
-  `device:fixture`；资源键去首尾空白、去重后按精确字符串互斥，不自动推测文件归属或父子路径，
-  协作任务须使用一致的键。
-  优先级固定三档：`P0 阻塞问题`、`P1 功能问题`、`P2 体验优化`；
-  未显式指定时会按任务事项自动挂载，调度同档按提交顺序，冲突项等待但不挡住独立任务。
-  列表显示 `#排队序号 Pn`（如 `#1 P0`），详情显示「优先级 Pn（事项分级）」及资源。
-  `/task priority 完整任务id 0|1|2` 修改优先级（支持整数输入，按 P0/P1/P2 三档归一），
+  `/task --priority 10 --resource project-x @agent 内容` 设置优先级和共享资源标识；
+  数值越大越优先（默认 P0），同优先级按提交顺序，冲突项等待但不挡住独立任务。
+  Tasks 中优先级统一显示为 `P{n}`，即字面 `P` 加调度整数（如 P0、P12、P-5），不做分档映射；
+  列表显示 `#排队序号 Pn`（如 `#1 P12`），详情显示「优先级 Pn（数值越大越先执行）」及资源。
+  `/task priority 完整任务id 20` 修改优先级（命令参数仍使用整数），
   `/task resources 完整任务id project-x,device-y` 更新资源（`-` 清空，执行中不可修改资源）。
   `/task pause|stop|resume|start|delete 完整任务id` 只控制指定任务；指代不明不执行。
-  `cancelled` 任务不会自动续跑；用 `/task start 完整任务id`、`rumi task start ID`，
-  或在 Tasks 中点击「重启」／按空格显式重启，保留原 ID、历史、验收及完成步骤，从未完成处接着做。
-  旧执行尚未退出时拒绝重启；`resume` 不重启已取消任务，已删除任务不能重启。
   命令行同样支持 `rumi task update ID --priority 20 --resource project-x`，
   `rumi task list/show` 可读取持久化的优先级和资源。
-  `/task --depends-on 完整前置任务id @agent 内容` 声明跨任务依赖，可重复指定多个；
-  `/task depends_on 完整任务id 依赖id1,依赖id2` 更新，`-` 清空。
-  命令行使用 `rumi task update ID --depends-on 前置id`（可重复）或 `--clear-depends-on`；
-  未传依赖更新表示保留，空列表表示清空；旧协议、任务记录和队列默认无依赖。
-  只接受可见的完整正式 task ID，不接受 job ID、无效引用、自依赖或间接循环；
-  仅提出人可更新，执行中须先显式暂停并等执行者取消回执才能改资源或依赖，保存失败不留下半更新。
-  所有前置任务整链完成、无待续派或活动 job 才放行；暂停、失败、取消、删除或记录缺失均不满足，
-  等待不挡住其他独立任务。依赖随任务／队列落盘，重启、续跑保留，详情与 `rumi task show` 可查看。
 - Tasks 列表按「待确认·卡住 → 待开始 → 运行中 → 暂停 → 已结束」展示；
-  卡点在会话中仅显示「<任务标题> 待确认」系统记录，不生成助手对话气泡；原因与确认选项保留在任务详情。
-  任务完成仅显示「<任务标题> 已完成」系统记录，替换该次执行的对话气泡；详细结果保留在任务记录，
-  实时与历史回放一致，普通问答仍用对话展示，私信完成信息保留在原私信会话。
   `blocked` 任务优先置顶等待用户确认，组内沿用原排序；待执行任务仍按 Hub 的
   优先级排队顺序展示，其余任务保持原相对顺序。仅改变展示，不改变调度。
-  尚未归入正式任务链的临时派发在排队／执行时显示 `[WIP] ` 标题前缀，不重复添加；
-  形成正式任务后不再添加，普通对话结束后撤下；不改持久标题、协议或调度状态。
 - `/chat [@agent] 内容` 走独立只读模型通道，执行长任务时也能讨论；
   不调用工具、不自动修改、恢复或验收任务。要影响原执行，须明确指定任务并操作，普通追问不再中断后台。
 - `@rumi-bot` 使用独立前台槽，只回答与路由；执行需求转入共享三槽后台池。
-  满载或与在途工作冲突时持久排队，不抢占；实际出队时重检执行者在线状态、任务链、前置依赖及显式资源冲突。
+  满载或与在途工作冲突时持久排队，不抢占；实际出队时重检执行者、工作目录及资源冲突。
 - `/task` 创建的任务不随 `/clear` 清除或中断。断线／Hub 重启后从任务账本恢复展示，
   不自动重放未知副作用；检查已有工作后手动继续。既有普通 `@` 与清空行为保持不变。
-  暂停任务在详情步骤内显示具体原因：手动暂停注明操作者，断线和 Hub 重启分别说明；
-  原因落盘，取消回执不覆盖，重新打开仍可见。旧记录缺原因时显示「原因未记录」，
-  不沿用运行中进展；续跑后不再显示暂停进展，步骤和续跑游标保持不变。
 - 会话 todos 由可选本地工具 `rumi_plan` 结构化上报：顶部显示当前步骤与完成比例，
   面板显示清单。不解析任意 SQL 或正文猜状态，不自动把清单完成当作任务验收。
   该工具同样遵守 `permissions.json`；使用工具白名单时需允许 `rumi_plan` 或 `rumi_*`。
-  最新非空 `goal` 的首行作为任务标题，连续更新后列表与详情同步；仅更新步骤不改名。
-  详情顶部不再显示 agent；标题与完整目标合并为置顶的「目标」，相同内容不重复。
-  续派任务只更新展示标题，不覆盖原始需求、追加要求和验收。
-  步骤统一承载摘要、实时进展和待决策，不另设重复的进展区。
-  步骤序号至少占两字符，折行与正文对齐；不重复显示 `rumi-bot`，
-  当前运行步骤的首条实时状态紧跟步骤文字，窄屏续行与步骤正文对齐；
-  详细进展和暂停原因仍保留原层级。
-  不显示起止时间，仅耗时超过 60 秒时显示秒数（如 `75 s`）。
-  目标下方独立显示「Todos n/total」：`n` 为已勾选数，`total` 为显示条目总数；
-  未验证为 `[ ]: `，有对应通过证据才为 `[x]: `。
-  `rumi_plan.acceptance_result` 上报完整核对快照（`text` 为原验收项，
-  `result` 为 `pass/fail/unverified`，`evidence` 为验证证据，`step` 可选关联步骤序号）；
-  省略保留既有结果，空数组清除。步骤完成不会自动勾选；重做关联步骤或新一轮执行会清除旧验证。
-  结果随任务记录持久化并实时推送，客户端重连从同一快照恢复。
-  待决策绑定产生它的步骤；选项、输入与提交和问题保持同层缩进，换行对齐；提出人可用方向键、空格或自由输入回答。
-  提交成功后题目、所选选项及输入固化为只读，不再显示选项控件或输入框；
-  回答与续接待办、步骤决策同一快照落盘，刷新、重开、后续问题及计划更新均保留。
-  相同提交可幂等重试，不允许改写已提交答案；旧数据缺步骤归属时按当前游标兼容。
 
 任务复用 `log/jobs`，todo 快照存于 `log/plan/<job-id>.json`，不挤进聊天正文。
 私信任务、结果和 todos 只向双方发送；仅发起人可操作任务。此任务面板仅实现桌面端。
-
-迭代与验收分开：执行者仅在首轮 `RUMI_LOOP` 可声明 `"iteration":{"total":N}`（正整数）。
-明确总数显示「第 i/N 轮（计划参考）」；总数一旦声明不可修改，续跑、交接和恢复均继承。
-未声明则显示「第 i 轮」，不允许中途改为明确总数。轮数仅记录进度，不设硬上限；
-超过旧预算或计划总数仍可继续、交接、技术恢复、回答确认和手动续跑，不代表业务验收成功。
-未完成保留任务状态和最新 `checkpoint`，恢复时注入原检查点。暂停、断线中断的轮次恢复不额外计数。
-旧预算字段兼容读取但不再拦截，已耗尽任务可由用户主动续跑，不批量恢复旧任务。
-人工停止、超时和重复失败换路机制保留。cron 每次到点创建独立任务、从第 1 轮开始；
-同一次触发按 `last_due` 去重，任务内部续跑不会新增 cron 运行记录。
 需更新 Hub 与桌面客户端后生效；不会自动重启当前运行实例。
 
 Hub 受理提交时同步将用户原话写入 `log/chat` 并回推各客户端，无须等 Copilot 首个事件。
@@ -144,20 +81,10 @@ Hub 受理提交时同步将用户原话写入 `log/chat` 并回推各客户端�
 「已有相同任务在处理（本句未派发）」，不静默重复派发、不自动合并到旧任务；
 私信只在同一双方范围内检查和提示。相同提交 ID 的断线重发仍按既有幂等确认处理。
 
-桌面对话区保留正常历史消息和终稿，未结束气泡不显示转圈或进行中提示行；
-切换新对话后，旧任务继续运行，历史任务仍在 Tasks 查询。
-Current 页在会话区与输入底栏之间固定显示一行任务池指示，左缘与人名对齐：
-三个圆形槽以 `/` 分隔（如 `○/●/●`），仅 `○` 未运行、`●` 运行两态；工具等待仍属运行。
-有槽位运行时，圆标后展示半圆旋转动画与当前动作，优先使用实时任务对应的最新进度；工具等待的安全工具名和已等待秒数保留。
-该行是会话页唯一的主动态运行指示，不随会话滚动，不另设离屏人员 pinned 行。
-本机发言入队后即在该行显示「发送中」，Hub 回音后隐藏发送反馈，不显示「等待处理」，
-实际进度到达后原地衔接当前动作，前台问答至 WIP／正式任务形成期间也保持反馈；
-仅有快照时不额外显示等待状态，但保留关联信息。对应问答结束或任务创建失败时清理反馈并保留结果／错误；
-拒收或断线清理对应反馈，只有未确认的原文回填输入框，不把等待或前台处理伪装成后台运行槽位。
-除此之外，无运行槽位时保持静态 `○/○/○`，不显示旋转或进行中文案，布局高度不变。
-`g 待决` 与其他快捷操作合并在底部提示行，进展可通过点击任务状态打开；
-任务页、待决清单、说明和进展抽屉共用底部提示的缩进、按键色与分隔样式。
-排队状态在关联对话及 Tasks 页可见，排队与前台对话不占后台槽。
+桌面对话区只展示最新一条对话关联的执行过程；切换新对话后，旧任务继续运行，
+过程不再混入聊天。正常历史消息和终稿保留，历史任务仍在 Tasks 查询。
+对话区左上角固定显示三个圆形槽，左缘与人名对齐，以 `/` 分隔（如 `○/●/●`），圆标固定五列一行（另加一列人名缩进，不足时裁剪），不显示“后台”、计数或进度文案，不覆盖输入框与滚动条：仅 `○` 未运行、`●` 运行两态；工具等待仍属运行，不随动画、进度长度或滚动跳动。
+动作进度始终随进行中气泡展示，滚出视口时仍吸底到输入框上方，与顶部圆标互不挤动；工具等待的安全工具名和已等待秒数保留在动作进度中，排队状态同时在关联对话及 Tasks 页可见，排队与前台对话不占后台槽。
 槽位来自 Hub 的实时调度快照，不从 agent 的 ready 状态或任务历史推断；
 旧 Hub 未提供快照或连接断开时也显示 `○/○/○`，仅表示未观测到运行，不据此判断设备在线或调度槽空闲。
 只显示当前正在做的事情（例如「检索 · templates」）；过长截断，不换行、不提示下一步。
@@ -168,10 +95,7 @@ Current 页在会话区与输入底栏之间固定显示一行任务池指示，
 读取/修改显示安全文件名，检索显示安全关键词，命令只显示已识别的程序/子命令，
 其他工具显示工具名；不回显完整命令、绝对路径、描述、输出或隐藏推理。
 无法安全提取关键词时保留动作类别，不猜测、不泄露敏感参数。
-终稿替换处理区，保留每个 Job 的完整正文。`rumi-bot` 同任务链的回复复用 `│/└`
-连接线，不受轮次或五分钟间隔限制；交错消息保持原顺序，仅连接同链的回复。
-不同任务或无任务关联的回复独立展示，不按正文猜测话题；其他 agent 保持原有连发规则。
-任务归属由 Hub 快照透传，实时与重连历史共用；旧 Hub 未提供完整链时只连接可确认的归属。
+终稿替换处理区，每个 Job 单独成条，不再把同一 agent 的多个任务总结合成一段。
 终态仍发送完整回答一次，不再追加 `Changes：路径；验证：结果` 尾行；
 正文中已展示的变更与验证不重复堆在最后一段，以免重复拼接和误导阅读。
 只有关联 `toolCallId` 且明确成功的文件工具写入才计入正文中的安全相对路径，
@@ -216,59 +140,19 @@ cargo test --workspace milestone
 用户可回复编号或填写其他方案。编号上下文不明确时先回查记录，不猜测、不把推荐当授权，
 收到选择后仍须完成原任务验收。缺必要信息则问具体缺项，不编造候选方案。
 这是参考 Copilot CLI 选择式问询的**聊天交互**，尚未接入原生 `ask_user` 或方向键选择菜单。
-结构化词条问题（`title`、选项 `cost`、`default_option`、`explanations`）
-在终端正文中显示选项与独立的全角括号代价；只有词条本身可点击。
-输入框上沿常显待决数；`Tab` / `Shift-Tab` 聚焦并显示回复对象，`Enter`
-提交绑定任务、问题及版本的选择，`→` 打开选项说明，旧问题置灰且不提交。
-窄屏按显示宽度折行，鼠标命中与焦点共用词条边界，不包含括号代价。
-说明从底部抽屉展开，不发聊天消息；抽屉内 `Tab` / `Enter` 或鼠标可查看相关位置，
-`↑` / `↓`、滚轮滚动，`Esc` 逐层返回，最多两层。文件与命令只预览、不读取或执行。
-终端同时写出带任务、问题、版本的 OSC 8 URI；应用内单击与键盘导航不依赖
-终端的超链接支持。macOS/Linux 的 `rumi open 'rumi://term/v1/…'` 将外部链接
-交回产生该链接的 TUI 窗口，复用同一回复校验和回显，不直接向 Hub 提交。
-每个窗口使用独立的本机私有套接字；来源退出、绑定失效或说明已切换时明确拒绝，
-不猜测其他窗口，也不自动重放结果未知的点击。窗口正常退出时清理入口。
-修饰键点击仍需用户手动配置系统 URL handler，将完整 URI 作为一个参数交给
-`rumi open`（不经过 shell 拼接）；本程序不自动注册、安装或重启任何实例。
-未配置时可继续应用内单击与键盘操作；OSC 8 输出及隔离转发测试不等于外部终端实机验收。
-上述仅为第一阶段；并发排队、待决清单、二次确认、撤回与自动重试不在本阶段。
 契约由框架给所有 agent 的房间、私信任务补充，已有自定义 `LOOP` 和旧角色文件同样生效，
 不覆盖职责文件；代码更新需运行实例重载后生效。
 
-The project [agents/rumi.md](agents/rumi.md) is the single source for rumi's
-definition. `AGENTS.md` contains project-wide rules and references that definition,
-not another copy. The hub and client read `agents/rumi.md` in the data directory
-(`~/.rumi` by default); link that entry to the project file to reuse the same
-definition for engineering and conversation. Project `.rumi` and `~/.rumi` are
-different data directories, not different definitions.
-
-On macOS/Linux, from the project root, create an entry only when none exists:
-
-```sh
-mkdir -p ~/.rumi/agents
-ln -s "$PWD/agents/rumi.md" ~/.rumi/agents/rumi.md
-# For --data .rumi instead:
-mkdir -p .rumi/agents
-ln -s ../../agents/rumi.md .rumi/agents/rumi.md
-```
-
-For an existing regular file, first merge its unique rules into the project
-definition and preserve a recovery copy before replacing the entry with a link.
-Do not overwrite an existing custom file or link. On Windows use a file symbolic
-link (which may require Developer Mode or elevated privileges). Initialization
-preserves existing links. Without an entry, standalone installations still seed
-the embedded default; that is a compatibility fallback, not project single-source
-setup. Both loaders follow the link on each read, so editing the project file
-changes the next job without rebuilding or restarting the TUI/hub. Move or repair
-the link if the project moves; unreadable required descriptions fail explicitly.
-Its `ROOM_TOOLS`,
+Its description is `agents/rumi.md` in the data directory (`~/.rumi` by default).
+The repository's [agents/rumi.md](agents/rumi.md) seeds that file on first start;
+existing descriptions are never overwritten. Edit the data-directory file to
+change the next job without rebuilding. Its `ROOM_TOOLS`,
 `ROOM_ONLY`, `STEER`, and `CONTEXT` sections hold the
 behavior prompts; code only selects modes and assembles context. Templates use
 `{asker}` and `{prior}` where applicable. Missing or empty required
 sections fail the job explicitly. A legacy nonempty `intent.txt` is migrated
-into `INTENT` when a standalone description is first created; merge that custom
-section before linking. Later changes belong in the project's `agents/rumi.md`,
-not `intent.txt`. The filename is retained for compatibility.
+into `INTENT` when the description is first created; later changes belong in
+`agents/rumi.md`, not `intent.txt`. The filename is retained for compatibility.
 `ROOM_TOOLS`, `ROOM_ONLY`, `STEER`, and `CONTEXT` drive `rumi-bot`; old
 `RUMI_CHAT` and `CLASSIFY` sections in existing files are ignored.
 `DISPATCH` holds rumi-bot's collaboration policy: decide whether to answer or
@@ -401,18 +285,15 @@ location, then restarts the local hub and TUI (as with `/reload`, running jobs
 are interrupted). If hub reload fails, the TUI still restarts and the failure
 is logged. `/reload` is also available in Ctrl-Space completion and `/help`.
 
-Connecting or reconnecting with a newer local binary never replaces a running
-hub, even when it is idle. A same-installation build mismatch only shows a
-manual-update notice; no live task-count query is needed. Starting a missing
-local hub is unchanged. Task completion, builds, tests, and acceptance checks
-must not restart the hub or TUI, including through scripts. The user must
-explicitly request `/reload`, `/restart`, or `/update`.
+When a newer local binary connects, automatic hub replacement checks the hub's
+live queued/inflight count, not archived job records. Busy hubs stay running.
+If an older hub cannot report that count, or the check fails, the client quietly
+keeps the hub without guessing a task count or showing a startup warning.
+Query failures are still recorded in `error.log`.
 
 `rumi send` does not join the room. It posts one system line and starts a job on an online agent. The default source is `Grok Bot` (`--from`); that label is not a peer. The room shows `从 Grok Bot 收到：…` (long text is truncated; the job keeps the full task). The dispatcher never appears in presence and never writes enter/leave.
 
-For room and private Assign dispatches, `rumi-bot` (including `rumi` / `copilot` aliases) receives edit permission only when `--from` is in the hub's existing local editors list. Other sources and non-rumi runners keep edit disabled; the notification label is unchanged.
-
-By default the dispatch stays in a closed loop (`--no-loop` turns it off). Rounds track progress without a hard cap; `--loop-max` is deprecated and returns a migration error asking you to remove it. Legacy wire and stored budget fields remain readable but no longer limit execution. After each Copilot turn the hub reads a `RUMI_LOOP` decision and either continues the same chain, hands the task to another mounted agent, accepts it, or stops with a blocker. Manual stop, timeouts, and switching paths after repeated failures remain in place. `rumi send` waits for accept, handoff, or blocked instead of the first `done`.
+By default the dispatch stays in a closed loop (`--no-loop` turns it off, `--loop-max N` caps the chain, default 4). After each Copilot turn the hub reads a `RUMI_LOOP` decision and either continues the same chain, hands the task to another mounted agent, accepts it, or stops with a blocker. `rumi send` waits for accept, handoff, or blocked instead of the first `done`.
 
 ### Several named agents
 
@@ -719,16 +600,6 @@ cannot silently restore a cleared conversation. Private task records are unchang
 id  来源  runner  类型  阶段  时间  摘要
 19a3c-1  Grok Bot  mac  task  accepted  10-26 15:04  修一下登录
 ```
-
-### Multiline input
-
-In the TUI chat input, **Shift+Enter** inserts a newline at the cursor without
-sending the draft, including any attached images. **Enter** keeps its existing
-completion and send behavior.
-
-The terminal must report Shift+Enter separately from Enter (for example, through
-the enhanced keyboard protocol). If it sends the same event for both keys, the
-TUI cannot distinguish them and the usual Enter behavior applies.
 
 ### Paste images
 

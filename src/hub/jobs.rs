@@ -3,15 +3,32 @@
 const DISCONNECTED: &str = "断线取消";
 use super::*;
 
-/// `link_task` 的关联结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Link {
-    /// 挂到目标链上（同链续派或前台关联）。
-    Linked,
-    /// 目标已是本任务后代，链关系不变。
-    SameChain,
-    /// 同一提出人跨链显式并入：本任务收尾，不再续跑。
-    Merged,
+fn looks_like_code_delivery(full: &str) -> bool {
+    let text = crate::agent::job_loop::public_text(full);
+    let lower = text.to_lowercase();
+    if !(text.contains("改动路径")
+        || text.contains("修改文件")
+        || text.contains("实际改动")
+        || lower.contains("changes"))
+    {
+        return false;
+    }
+    text.lines().map(str::trim).any(|line| {
+        let trimmed = line
+            .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | ' '))
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.')
+            .trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let looks_path = (trimmed.contains('/') || trimmed.contains('\\'))
+            && trimmed.chars().any(|c| c.is_ascii_alphabetic())
+            && trimmed.contains('.');
+        looks_path
+            && !trimmed.starts_with("http://")
+            && !trimmed.starts_with("https://")
+            && !trimmed.starts_with("RUMI_")
+    })
 }
 
 impl Inner {
@@ -33,7 +50,6 @@ impl Inner {
             return;
         };
         job.status = text;
-        crate::jobs::task::on_progress(&self.data, id, &job.status);
         let msg = Self::status_event(job);
         let watch = job.watch.clone();
         self.relay_prog(&msg, watch.as_deref());
@@ -197,16 +213,13 @@ impl Inner {
                 text: &job.text,
                 result,
                 kind,
-                review: !job.review_of.is_empty(),
                 scope,
                 submission_id: &job.submission_id,
                 ts,
             },
         );
         if let Some(mut record) = record {
-            let confirmation_review = !job.review_of.is_empty() && record.confirmation.is_some();
-            if !confirmation_review
-                && phase == "queued"
+            if phase == "queued"
                 && self.jobs.values().any(|other| {
                     other.id != job.id
                         && other.life == Life::Inflight
@@ -217,23 +230,9 @@ impl Inner {
             {
                 record.status = crate::jobs::task::TaskStatus::Running;
             }
-            if !confirmation_review {
-                record.priority = job.priority;
-                record.resources = job.resources.clone();
-                record.depends_on = job.depends_on.clone();
-                record.queue_seq = job.seq;
-                if job.review_of.is_empty() && !job.foreground {
-                    let progress = record
-                        .iteration
-                        .get_or_insert(crate::protocol::TaskIteration {
-                            current: job.iter,
-                            total: job.loop_total,
-                            budget: job.loop_max,
-                        });
-                    progress.current = progress.current.max(job.iter);
-                    progress.total = progress.total.or(job.loop_total);
-                }
-            }
+            record.priority = job.priority;
+            record.resources = job.resources.clone();
+            record.queue_seq = job.seq;
             if let Err(error) = crate::jobs::task::save(&self.data, &record) {
                 crate::log_err(&self.data, &format!("任务调度信息保存失败：{error}"));
             }
@@ -269,41 +268,22 @@ impl Inner {
             let mut tasks = crate::jobs::task::view(&self.data, &rows, &self.person_of(name));
             for task in &mut tasks {
                 if let Some(active) = self.jobs.values().find(|job| {
-                    task.status != "paused"
-                        && job.life == Life::Inflight
+                    job.life == Life::Inflight
                         && !job.foreground
                         && !job.chat
-                        && (task.confirmation.is_none() || job.review_of.is_empty())
                         && crate::jobs::task::owner(&self.data, &job.id).as_deref()
                             == Some(&task.id)
                 }) {
                     task.job_id = active.id.clone();
                     task.status = "inflight".into();
                 }
-                if let Some(job) = self
-                    .jobs
-                    .get(&task.job_id)
-                    .filter(|job| task.confirmation.is_none() || job.review_of.is_empty())
-                {
+                if let Some(job) = self.jobs.get(&task.job_id) {
                     task.priority = job.priority;
                     task.resources = job.resources.clone();
-                    task.depends_on = job.depends_on.clone();
                 }
                 task.queue_order = self.queue_order(&task.job_id);
                 task.todos = crate::jobs::load_plan(&self.data, &task.job_id);
-                let pending_answer = task
-                    .confirmation
-                    .as_ref()
-                    .and_then(|confirmation| confirmation.answer.as_ref())
-                    .is_some_and(|answer| {
-                        crate::jobs::task::load(&self.data, &task.id).is_some_and(|record| {
-                            record
-                                .pending
-                                .iter()
-                                .any(|pending| pending.submission_id == answer.submission_id)
-                        })
-                    });
-                let alive = self.jobs.contains_key(&task.job_id) || pending_answer;
+                let alive = self.jobs.contains_key(&task.job_id);
                 if crate::jobs::task::pause_orphan(task, alive) {
                     crate::jobs::task::mark_paused(&self.data, &task.id);
                 }
@@ -366,15 +346,9 @@ impl Inner {
         chat: bool,
         priority: i32,
         resources: Vec<String>,
-        depends_on: Vec<String>,
     ) {
         let text = text.trim().to_string();
         let runner = runner.trim();
-        let runner = if crate::protocol::is_rumi(runner) {
-            RUMI
-        } else {
-            runner
-        };
         let resources = match super::scheduler::normalize_resources(resources) {
             Ok(resources) => resources,
             Err(message) => {
@@ -400,25 +374,13 @@ impl Inner {
             );
             return;
         }
-        let depends_on = match self.validate_dependencies(who, "", depends_on) {
-            Ok(dependencies) => dependencies,
-            Err(message) => {
-                self.send_to(name, &ServerMsg::Err { message });
-                return;
-            }
-        };
         let mut flags = AskFlags::task(None);
         flags.task = !chat;
         flags.managed = !chat;
         flags.chat = chat;
         flags.loop_on = !chat;
-        flags.priority = if priority == crate::jobs::task::AUTO_PRIORITY {
-            crate::jobs::task::infer_priority(&text)
-        } else {
-            priority
-        };
+        flags.priority = priority;
         flags.resources = resources;
-        flags.depends_on = depends_on;
         flags.edit = crate::protocol::is_rumi(runner) && self.editors.contains(who) && !chat;
         let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
         let line = ServerMsg::Msg {
@@ -467,359 +429,7 @@ impl Inner {
         ) {
             return;
         }
-        if !chat
-            && flags.depends_on.is_empty()
-            && self.merge_similar_task(
-                name,
-                runner,
-                scope,
-                who,
-                to.as_deref(),
-                &text,
-                &flags.submission_id,
-            )
-        {
-            return;
-        }
         self.assign(runner, scope, who, to, text, flags);
-    }
-
-    fn merge_similar_task(
-        &mut self,
-        session: &str,
-        runner: &str,
-        scope: Scope,
-        asker: &str,
-        to: Option<&str>,
-        text: &str,
-        submission_id: &str,
-    ) -> bool {
-        use crate::jobs::task::{self, RequirementUpdate, TaskStatus};
-
-        let scope_name = if scope == Scope::Room { "room" } else { "dm" };
-        let mut candidates: Vec<_> = task::list(&self.data)
-            .into_iter()
-            .filter(|record| {
-                !record.deleted
-                    && record.source.from == asker
-                    && record.scope == scope_name
-                    && record.runner == runner
-                    && matches!(
-                        record.status,
-                        TaskStatus::Queued | TaskStatus::Running | TaskStatus::Paused
-                    )
-                    && (task::similar_request(&record.original_request, text)
-                        || record
-                            .requirement_updates
-                            .iter()
-                            .any(|update| task::similar_request(&update.text, text)))
-            })
-            .collect();
-        if candidates.len() != 1 {
-            return false;
-        }
-        let record = candidates.pop().unwrap();
-        let previous = record.clone();
-        let update = RequirementUpdate {
-            source: submission_id.to_string(),
-            round: record.requirement_updates.len().saturating_add(1) as u32,
-            text: text.to_string(),
-            acceptance: String::new(),
-        };
-        let mut merged = match task::merge_requirement(&self.data, &record.id, update) {
-            Ok(record) => record,
-            Err(message) => {
-                self.send_to(session, &ServerMsg::Err { message });
-                return true;
-            }
-        };
-        let mut related: Vec<_> = self
-            .jobs
-            .values()
-            .filter(|job| {
-                !job.foreground
-                    && !job.chat
-                    && job.review_of.is_empty()
-                    && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
-            })
-            .cloned()
-            .collect();
-        related.sort_by_key(|job| job.seq);
-
-        if let Some(job) = related.iter().rev().find(|job| job.life == Life::Queued) {
-            let id = job.id.clone();
-            let old_text = job.text.clone();
-            let old_goal = job.goal.clone();
-            let queued = self.jobs.get_mut(&id).unwrap();
-            queued.text = merged.goal.clone();
-            queued.goal = merged.goal.clone();
-            queued.priority = merged.priority;
-            if let Err(message) = self.save_queue() {
-                let queued = self.jobs.get_mut(&id).unwrap();
-                queued.text = old_text;
-                queued.goal = old_goal;
-                queued.priority = record.priority;
-                if let Err(error) = task::save(&self.data, &previous) {
-                    crate::log_err(&self.data, &format!("归并回滚失败：{error}"));
-                }
-                self.send_to(session, &ServerMsg::Err { message });
-                return true;
-            }
-            self.remember_job(&id, "queued", "");
-        } else if let Some(job) = related.iter().rev().find(|job| job.life == Life::Inflight) {
-            let mut flags = AskFlags::task(None);
-            flags.parent = job.id.clone();
-            flags.iter = job.iter.saturating_add(1);
-            flags.loop_on = job.loop_on;
-            flags.loop_max = job.loop_max;
-            flags.loop_total = job.loop_total;
-            flags.edit = job.edit;
-            flags.task = true;
-            flags.managed = true;
-            flags.goal = Some(merged.goal.clone());
-            flags.priority = merged.priority;
-            flags.resources = record.resources.clone();
-            flags.depends_on = record.depends_on.clone();
-            flags.submission_id = submission_id.to_string();
-            let followup = format!(
-                "同一任务新增要求：\n{text}\n\n完整任务目标：\n{}",
-                merged.goal
-            );
-            if self
-                .assign(
-                    runner,
-                    scope,
-                    asker,
-                    to.map(str::to_string),
-                    followup,
-                    flags,
-                )
-                .is_none()
-            {
-                if let Err(error) = task::save(&self.data, &previous) {
-                    crate::log_err(&self.data, &format!("归并回滚失败：{error}"));
-                }
-                return true;
-            }
-        }
-
-        let notice = format!("已并入 {}", record.id);
-        let ts = now_ms();
-        if scope == Scope::Room {
-            self.note(&notice);
-        } else {
-            if let Some(peer) = to {
-                self.push_dm(
-                    asker,
-                    peer,
-                    Hist::Sys {
-                        text: notice.clone(),
-                        ts,
-                    },
-                );
-                let message = ServerMsg::Sys { text: notice, ts };
-                self.send_person(asker, &message);
-                self.send_person(peer, &message);
-            }
-        }
-        self.publish_tasks();
-        true
-    }
-
-    pub(super) fn answer_task(
-        &mut self,
-        who: &str,
-        answer: &crate::protocol::TaskAnswer,
-    ) -> Result<(), crate::protocol::TaskAnswerError> {
-        use crate::jobs::{control, task};
-        let record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
-        // 已收取的同一提交可以重试，不受续接后的运行状态影响。
-        if control::check_answer(&record, who, answer)? {
-            self.schedule();
-            self.publish_tasks();
-            return Ok(());
-        }
-        let confirmation = record.confirmation.as_ref().unwrap();
-        if self.jobs.values().any(|job| {
-            !job.foreground
-                && !job.chat
-                && job.review_of.is_empty()
-                && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
-        }) {
-            return Err("原任务仍在执行或排队，不能回答".into());
-        }
-        let rows = crate::jobs::query(
-            &self.data,
-            &crate::jobs::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        let parent = &confirmation.question.id;
-        let source = rows
-            .iter()
-            .find(|row| &row.id == parent)
-            .ok_or("任务链不完整")?;
-        let progress = record.iteration.unwrap_or(crate::protocol::TaskIteration {
-            current: source.iter.max(1),
-            ..Default::default()
-        });
-        let option = answer.choice.as_ref().and_then(|id| {
-            confirmation
-                .question
-                .options
-                .iter()
-                .find(|option| &option.id == id)
-        });
-        let mut text =
-            control::resume_prompt(&record.id, &record.goal, &record.result, Some(&record));
-        text.push_str(&format!(
-            "\n\n原任务确认回答（task_id={}，question_id={}，version={}，submission_id={}）：\n问题：{}\n",
-            record.id, answer.question_id, answer.version, answer.submission_id, confirmation.question.prompt,
-        ));
-        if let Some(option) = option {
-            text.push_str(&format!("选择：{} — {}\n", option.id, option.label));
-            if !option.cost.is_empty() {
-                text.push_str(&format!("已确认代价：{}\n", option.cost));
-            }
-        }
-        if !answer.text.trim().is_empty() {
-            text.push_str(&format!("输入：{}\n", answer.text));
-        }
-        text.push_str(&format!(
-            "原验收标准不变：{}\n仅按本次明确回答的范围续接；回答已接收不代表任务完成。",
-            record.acceptance.join("；"),
-        ));
-        let reroute = rows
-            .iter()
-            .find(|row| row.id == record.id)
-            .is_some_and(|root| source.from != root.from);
-        let runner = if reroute {
-            text.push_str(
-                "\n这条任务来自交接链。先重做一次意图识别，再交给最合适的执行者；不要从头重跑。",
-            );
-            RUMI.to_string()
-        } else {
-            source.runner.clone()
-        };
-        control::answer(
-            &self.data,
-            who,
-            answer,
-            task::PendingContinuation {
-                parent: parent.clone(),
-                runner: runner.clone(),
-                text,
-                iter: progress.current.saturating_add(1),
-                loop_on: true,
-                loop_max: progress.budget,
-                loop_total: progress.total,
-                edit: crate::protocol::is_rumi(&runner) && self.editors.contains(who),
-                rumi: crate::protocol::is_rumi(&runner),
-                submission_id: answer.submission_id.clone(),
-                to: (record.scope == "dm").then(|| record.runner.clone()),
-                ..Default::default()
-            },
-        )?;
-        self.schedule();
-        self.publish_tasks();
-        Ok(())
-    }
-
-    pub(super) fn withdraw_task_answer(
-        &mut self,
-        who: &str,
-        answer: &crate::protocol::TaskAnswer,
-    ) -> Result<(), String> {
-        use crate::jobs::task;
-        let mut record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
-        if record.source.from != who {
-            return Err("只能由原任务提出人撤回".into());
-        }
-        if record.deleted || record.status == task::TaskStatus::Cancelled {
-            return Err("任务已删除或停止，不能撤回".into());
-        }
-        let confirmation = record.confirmation.as_ref().ok_or("该问题已处理")?;
-        if confirmation.question.id != answer.question_id
-            || confirmation.question.version != answer.version
-        {
-            return Err("问题已更新，不能撤回旧回复".into());
-        }
-        if confirmation.answer.as_ref() != Some(answer) {
-            return Err("回复绑定不匹配，不能撤回".into());
-        }
-        if confirmation.withdrawn {
-            return Ok(());
-        }
-        let rows = crate::jobs::query(
-            &self.data,
-            &crate::jobs::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        let matching: Vec<_> = self
-            .jobs
-            .values()
-            .filter(|job| job.submission_id == answer.submission_id)
-            .collect();
-        // 与 launch 共用 Hub 锁；发出 Job 之前即视为执行开始，不猜远端是否已动手。
-        if matching.iter().any(|job| job.life != Life::Queued)
-            || rows
-                .iter()
-                .any(|row| row.submission_id == answer.submission_id && row.phase != "queued")
-            || (matching.is_empty()
-                && !record
-                    .pending
-                    .iter()
-                    .any(|pending| pending.submission_id == answer.submission_id))
-        {
-            return Err("任务已执行，不能撤回".into());
-        }
-        let queued: Vec<_> = matching.iter().map(|job| job.id.clone()).collect();
-        record.confirmation.as_mut().unwrap().withdrawn = true;
-        for confirmation in record
-            .steps
-            .iter_mut()
-            .flat_map(|step| &mut step.confirmations)
-        {
-            if confirmation.answer.as_ref() == Some(answer) {
-                confirmation.withdrawn = true;
-            }
-        }
-        record
-            .pending
-            .retain(|pending| pending.submission_id != answer.submission_id);
-        record.status = if record.pending.is_empty() {
-            task::TaskStatus::Paused
-        } else {
-            task::TaskStatus::Queued
-        };
-        record.result = "回复已撤回，旧链接已失效".into();
-        record.updated_ms = now_ms();
-        task::save(&self.data, &record).map_err(|error| {
-            let message = format!("撤回保存失败：{error}");
-            crate::log_err(&self.data, &message);
-            message
-        })?;
-        // 撤回标记是持久化提交点；即使队列清理失败，恢复和派发也会拒绝该提交。
-        for id in queued {
-            self.jobs.remove(&id);
-        }
-        if let Err(message) = self.save_queue() {
-            self.review_error(who, &format!("撤回已保存，队列清理失败：{message}"));
-        }
-        task::append_log(
-            &self.data,
-            &record.id,
-            "confirmation:withdraw",
-            None,
-            "",
-            &answer.submission_id,
-        );
-        self.schedule();
-        self.publish_tasks();
-        Ok(())
     }
 
     pub(super) fn control_task(
@@ -873,40 +483,6 @@ impl Inner {
         };
         crate::jobs::control::check(action, status, alive)?;
         let rec = crate::jobs::task::load(&self.data, &task.id);
-        if matches!(action, TaskAction::Resume | TaskAction::Start)
-            && status != "cancelled"
-            && rec
-                .as_ref()
-                .and_then(|rec| rec.confirmation.as_ref())
-                .is_some_and(|confirmation| confirmation.answer.is_none())
-        {
-            return Err("请先回答进展区的待决问题".into());
-        }
-        if matches!(action, TaskAction::Resume | TaskAction::Start)
-            && status != "cancelled"
-            && rec.as_ref().is_some_and(|record| {
-                record
-                    .confirmation
-                    .as_ref()
-                    .and_then(|confirmation| confirmation.answer.as_ref())
-                    .is_some_and(|answer| {
-                        record
-                            .pending
-                            .iter()
-                            .any(|pending| pending.submission_id == answer.submission_id)
-                    })
-            })
-        {
-            if rec
-                .as_ref()
-                .is_some_and(|record| record.status == crate::jobs::task::TaskStatus::Paused)
-            {
-                crate::jobs::control::record(&self.data, &task.id, action, who, &task.job_id)?;
-            }
-            self.schedule();
-            self.publish_tasks();
-            return Ok(());
-        }
         match action {
             TaskAction::Delete => {
                 // 链上记 cleared（task_list / view / pending_tasks 都认），记录标 deleted；落盘后重启也不回来。
@@ -1024,36 +600,17 @@ impl Inner {
                 flags.task = true;
                 flags.managed = true;
                 flags.parent = task.job_id.clone();
-                let replay = matches!(
-                    task.status.as_str(),
-                    "paused" | "planned" | "queued" | "inflight"
-                );
-                let current = rows
+                flags.iter = rows
                     .iter()
                     .find(|row| row.id == task.job_id)
-                    .map_or(1, |row| row.iter.max(1));
-                flags.iter = if replay {
-                    current
-                } else {
-                    current.saturating_add(1)
-                };
+                    .map_or(1, |row| row.iter.saturating_add(1));
                 let goal = rec
                     .as_ref()
                     .map_or(origin.task.as_str(), |record| record.goal.as_str());
                 flags.goal = Some(goal.to_string());
                 if let Some(record) = &rec {
-                    if let Some(progress) = record.iteration {
-                        flags.loop_max = progress.budget;
-                        flags.loop_total = progress.total;
-                        flags.iter = if replay {
-                            progress.current
-                        } else {
-                            progress.current.saturating_add(1)
-                        };
-                    }
                     flags.priority = record.priority;
                     flags.resources = record.resources.clone();
-                    flags.depends_on = record.depends_on.clone();
                 }
                 flags.edit = crate::protocol::is_rumi(&task.runner) && self.editors.contains(who);
                 let text =
@@ -1081,9 +638,54 @@ impl Inner {
         Ok(())
     }
 
-    /// 关联续派/合并目标。返回值区分：普通挂链、目标已在本链内（无需改动）、
-    /// 同一提出人跨链显式并入（本任务收尾，不再续跑）。
-    pub(super) fn link_task(&self, job: &mut Job, id: &str) -> Result<Link, String> {
+    pub(super) fn resume_context(
+        &self,
+        asker: &str,
+        runner: &str,
+        text: String,
+        flags: &mut AskFlags,
+    ) -> String {
+        let pending: Vec<_> = crate::jobs::pending_tasks(&self.data, Some(asker))
+            .into_iter()
+            .filter(|row| {
+                row.runner == runner
+                    && text
+                        .split(|c: char| {
+                            !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.')
+                        })
+                        .any(|word| word == row.id)
+            })
+            .collect();
+        let [pending] = pending.as_slice() else {
+            return text;
+        };
+        if self
+            .jobs
+            .values()
+            .any(|job| job.id == pending.id || job.parent == pending.id)
+        {
+            return text;
+        }
+        flags.parent = pending.id.clone();
+        flags.task = true;
+        flags.managed = pending.kind == "managed_task";
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        if let Some(origin) = crate::jobs::root(&rows, &pending.id) {
+            flags.goal = Some(format!(
+                "{}\n\n来自 {asker} 的条件更新（不替代原验收标准）：\n{text}",
+                origin.task,
+            ));
+        }
+        crate::agent::job_loop::resume_task(&pending, &text)
+    }
+
+    pub(super) fn link_task(&self, job: &mut Job, id: &str) -> Result<(), String> {
         if job.scope != Scope::Room {
             return Err("私信不能关联房间任务".into());
         }
@@ -1100,6 +702,12 @@ impl Inner {
             .find(|row| row.id == id)
             .ok_or("关联任务不存在")?;
         let origin = crate::jobs::root(&rows, id).ok_or("关联任务链无效")?;
+        if !job.foreground
+            && owner.id != origin.id
+            && matches!(owner.kind.as_str(), "task" | "managed_task" | "review")
+        {
+            return Err("续派 task_id 不属于当前任务链".into());
+        }
         if target.scope != "room"
             || origin.from != owner.from
             || !matches!(target.kind.as_str(), "task" | "review" | "managed_task")
@@ -1114,8 +722,7 @@ impl Inner {
                 return Err("不能关联已清空的任务链".into());
             }
             if cursor.id == job.id {
-                // 目标是自己的后代（追加要求挂成了子任务）：已在同一链内，按成功收尾。
-                return Ok(Link::SameChain);
+                return Err("任务关联不能形成环".into());
             }
             if cursor.parent.is_empty() {
                 break;
@@ -1125,65 +732,16 @@ impl Inner {
                 .find(|row| row.id == cursor.parent)
                 .ok_or("关联任务链无效")?;
         }
-        let cross = owner.id != origin.id;
-        let explicit = cross
-            && !job.foreground
-            && matches!(owner.kind.as_str(), "task" | "managed_task" | "review");
-        if explicit {
-            // 跨链只允许同一提出人显式并入未终态任务。
-            use crate::jobs::task::TaskStatus;
-            if crate::jobs::task::load(&self.data, &origin.id).is_some_and(|record| {
-                record.deleted
-                    || matches!(
-                        record.status,
-                        TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled
-                    )
-            }) {
-                return Err("不能并入已结束的任务".into());
-            }
-        }
         job.parent = id.to_string();
         job.task = true;
         job.managed |= origin.kind == "managed_task" || target.kind == "managed_task";
-        if cross {
-            let progress = crate::jobs::task::load(&self.data, &origin.id)
-                .and_then(|record| record.iteration)
-                .unwrap_or(crate::protocol::TaskIteration {
-                    current: rows
-                        .iter()
-                        .filter(|row| {
-                            row.kind != "review"
-                                && crate::jobs::root(&rows, &row.id)
-                                    .is_some_and(|root| root.id == origin.id)
-                        })
-                        .map(|row| row.iter)
-                        .max()
-                        .unwrap_or(1)
-                        .max(1),
-                    ..Default::default()
-                });
-            job.iter = progress.current;
-            job.loop_total = progress.total;
-            job.loop_max = progress.budget;
+        if owner.id != origin.id {
             job.goal = format!(
                 "{}\n\n本次请求（不替代原验收标准）：\n{}",
                 origin.task, job.goal,
             );
-            if !job.foreground && !explicit {
-                job.goal = crate::jobs::task::merge_requirement(
-                    &self.data,
-                    &origin.id,
-                    crate::jobs::task::RequirementUpdate {
-                        source: job.id.clone(),
-                        round: job.iter,
-                        text: job.text.clone(),
-                        acceptance: String::new(),
-                    },
-                )?
-                .goal;
-            }
         }
-        Ok(if explicit { Link::Merged } else { Link::Linked })
+        Ok(())
     }
 
     pub(super) fn queue_review(&mut self, job: &Job, phase: Phase, result: &str) {
@@ -1392,9 +950,6 @@ impl Inner {
         text: String,
         mut flags: AskFlags,
     ) -> Option<String> {
-        if flags.priority == crate::jobs::task::AUTO_PRIORITY {
-            flags.priority = crate::jobs::task::infer_priority(&text);
-        }
         let runner = if flags.rumi || crate::protocol::is_rumi(runner) {
             flags.rumi = true;
             RUMI
@@ -1408,18 +963,6 @@ impl Inner {
             );
             return None;
         };
-        // Restore the chain's immutable plan, including explicit user resumptions.
-        if !flags.parent.is_empty() && flags.review_of.is_empty() && !flags.foreground {
-            if let Some(progress) = crate::jobs::task::owner(&self.data, &flags.parent)
-                .and_then(|id| crate::jobs::task::load(&self.data, &id))
-                .and_then(|record| record.iteration)
-            {
-                flags.loop_total = progress.total;
-                flags.loop_max = progress.budget;
-            } else if flags.loop_total.is_none() {
-                flags.loop_max = crate::agent::job_loop::DEFAULT_MAX;
-            }
-        }
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         let job_id = nid();
@@ -1437,7 +980,6 @@ impl Inner {
                 to,
                 goal: flags.goal.unwrap_or_else(|| text.clone()),
                 text,
-                sent_text: String::new(),
                 images: flags.images,
                 answer: String::new(),
                 status: String::new(),
@@ -1449,8 +991,7 @@ impl Inner {
                 watch: flags.watch,
                 relay_path: flags.relay_path,
                 loop_on: flags.loop_on,
-                loop_max: flags.loop_max,
-                loop_total: flags.loop_total,
+                loop_max: crate::agent::job_loop::clamp_max(flags.loop_max),
                 parent: flags.parent,
                 iter: flags.iter.max(1),
                 task: flags.task,
@@ -1463,7 +1004,6 @@ impl Inner {
                 foreground: flags.foreground,
                 priority: flags.priority,
                 resources: flags.resources,
-                depends_on: flags.depends_on,
                 held: false,
             },
         );
@@ -1519,28 +1059,6 @@ impl Inner {
     }
 
     pub(super) fn launch(&mut self, id: &str) {
-        let record = crate::jobs::task::owner(&self.data, id)
-            .and_then(|owner| crate::jobs::task::load(&self.data, &owner));
-        if self.jobs.get(id).is_some_and(|job| {
-            record.as_ref().is_some_and(|record| {
-                crate::jobs::task::answer_withdrawn(record, &job.submission_id)
-            })
-        }) {
-            return;
-        }
-        // A follow-up may have been queued before its predecessor declared the plan.
-        if let Some(job) = self
-            .jobs
-            .get(id)
-            .filter(|job| !job.foreground && job.review_of.is_empty())
-        {
-            if let Some(progress) = record.as_ref().and_then(|record| record.iteration) {
-                let job_id = job.id.clone();
-                let job = self.jobs.get_mut(&job_id).unwrap();
-                job.loop_total = progress.total;
-                job.loop_max = progress.budget;
-            }
-        }
         let Some(job) = self.jobs.get(id) else {
             return;
         };
@@ -1570,12 +1088,6 @@ impl Inner {
         let chat = job.chat;
         let task = job.managed;
         let foreground = job.foreground;
-        let iteration =
-            (!chat && !review && !foreground).then_some(crate::protocol::TaskIteration {
-                current: job.iter,
-                total: job.loop_total,
-                budget: job.loop_max,
-            });
         if !chat {
             let rows = crate::jobs::query(
                 &self.data,
@@ -1649,19 +1161,7 @@ impl Inner {
                 text: serde_json::json!({
                     "request_id": id, "from": owner,
                     "related_task": job.parent, "goal": job.goal,
-                    "iteration": iteration,
-                    "checkpoint": record.as_ref().map(|record| &record.checkpoint),
                     "tasks": tasks, "agents": agents,
-                })
-                .to_string(),
-            });
-        } else if let Some(iteration) = iteration {
-            transcript.push(Line {
-                from: crate::agent::prompt::TASK_FROM.into(),
-                text: serde_json::json!({
-                    "iteration": iteration,
-                    "checkpoint": record.as_ref().map(|record| &record.checkpoint),
-                    "tasks": []
                 })
                 .to_string(),
             });
@@ -1669,7 +1169,6 @@ impl Inner {
         if let Some(job) = self.jobs.get_mut(id) {
             job.life = Life::Inflight;
             job.host = host.clone();
-            job.sent_text = text.clone();
         }
         if queued {
             if let Err(message) = self.save_queue() {
@@ -1681,7 +1180,11 @@ impl Inner {
         if queued {
             self.remember_job(id, "inflight", "");
         }
-        let prior = String::new();
+        let prior = if rumi && !review && !task && !chat {
+            self.peer_progress(id, &runner)
+        } else {
+            String::new()
+        };
         let duty = if rumi {
             crate::agent::backends::duty(&self.data, RUMI).unwrap_or_default()
         } else if voice.is_empty() {
@@ -1689,6 +1192,9 @@ impl Inner {
         } else {
             crate::agent::backends::duty(&self.data, &voice).unwrap_or_default()
         };
+        if !prior.is_empty() {
+            self.note(&format!("{asker}，前一段走到：{prior}。"));
+        }
         self.update_status(
             id,
             format!(
@@ -1720,6 +1226,15 @@ impl Inner {
         );
     }
 
+    pub(super) fn peer_progress(&self, id: &str, runner: &str) -> String {
+        self.jobs
+            .values()
+            .filter(|j| j.id != id && j.runner == runner && j.rumi && j.life == Life::Inflight)
+            .min_by_key(|j| j.seq)
+            .map(progress_line)
+            .unwrap_or_default()
+    }
+
     pub(super) fn promote(&mut self, _runner: &str) {
         if let Err(message) = self.save_queue() {
             self.note(&message);
@@ -1729,36 +1244,9 @@ impl Inner {
     }
 
     pub(super) fn emit_terminal(&mut self, job: &Job, phase: Phase, text: String) {
-        self.emit_result(job, phase, text, crate::jobs::phase_name(phase));
-    }
-
-    fn emit_result(&mut self, job: &Job, phase: Phase, text: String, record_phase: &str) {
-        self.archive(job, record_phase, &text);
+        self.archive(job, crate::jobs::phase_name(phase), &text);
         if !job.review_of.is_empty() && text.is_empty() {
             return;
-        }
-        self.publish_result(job, phase, text);
-    }
-
-    fn publish_result(&mut self, job: &Job, phase: Phase, mut text: String) {
-        if job.task && job.review_of.is_empty() && matches!(phase, Phase::Accepted | Phase::Blocked)
-        {
-            if let Some(record) = crate::jobs::task::owner(&self.data, &job.id)
-                .and_then(|id| crate::jobs::task::load(&self.data, &id))
-            {
-                let checks = crate::protocol::acceptance_checks(
-                    &record.acceptance,
-                    &record.acceptance_result,
-                );
-                if !checks.is_empty() {
-                    text.push_str("\n核对：");
-                    for check in checks {
-                        text.push_str(&format!("\n{}", check.display()));
-                    }
-                } else if record.acceptance.iter().all(|item| item.trim().is_empty()) {
-                    text.push_str("\n提示：当前任务未设置验收项，已跳过结构化核对。");
-                }
-            }
         }
         let watch = job.watch.clone();
         self.publish(
@@ -1773,21 +1261,6 @@ impl Inner {
                 ts: now_ms(),
             },
             watch.as_deref(),
-        );
-    }
-
-    fn emit_completed(&mut self, job: &Job, text: String) {
-        self.archive(job, "done", &text);
-        if !job.review_of.is_empty() {
-            self.tell(job, Phase::Done, "");
-            return;
-        }
-        // Done still releases the executor; Accepted replaces its dialogue with a scoped record.
-        self.publish_result(job, Phase::Done, String::new());
-        self.publish_result(
-            job,
-            Phase::Accepted,
-            format!("{} 已完成", self.task_title(job)),
         );
     }
 
@@ -1855,24 +1328,12 @@ impl Inner {
     }
 
     pub(super) fn settle(&mut self, mut job: Job, phase: Phase, full: String) {
-        // A verbatim continuation prompt is not a new execution report.
-        let full = if phase == Phase::Done
-            && !job.foreground
-            && job.review_of.is_empty()
-            && !job.parent.is_empty()
-            && (full.trim() == job.text.trim()
-                || (!job.sent_text.is_empty() && full.trim() == job.sent_text.trim()))
-        {
-            String::new()
-        } else {
-            full
-        };
         if let Some(reason) = crate::agent::job_loop::guard_reason(&full) {
             self.record_guard(&job, &reason);
             return;
         }
         if job.chat {
-            self.emit_terminal(&job, phase, crate::agent::job_loop::progress_text(&full));
+            self.emit_terminal(&job, phase, crate::agent::job_loop::public_text(&full));
             self.promote(&job.runner);
             return;
         }
@@ -1884,7 +1345,6 @@ impl Inner {
             return;
         }
         let mut relation_error = None;
-        let mut merged_into = None;
         // A conversation answer must not become a terminal update of a live task.
         if !job.foreground {
             if let Ok(id) = crate::agent::job_loop::task_id(&full) {
@@ -1892,85 +1352,36 @@ impl Inner {
                     && id != job.parent
                     && !(id == job.id && crate::agent::job_loop::is_continuation(&full))
                 {
-                    match self.link_task(&mut job, &id) {
-                        Ok(Link::Merged) => merged_into = Some(id),
-                        Ok(Link::Linked | Link::SameChain) => {}
-                        Err(error) => relation_error = Some(error),
+                    if let Err(error) = self.link_task(&mut job, &id) {
+                        relation_error = Some(error);
                     }
                 }
             }
         }
         let marked = crate::agent::job_loop::has_marker(&full);
-        let short_conversation = job.foreground
-            && !job.task
-            && !marked
-            && crate::agent::job_loop::is_short_conversation(&job.text);
-        if !short_conversation && job.review_of.is_empty() && !job.foreground {
-            match crate::agent::job_loop::planned_total(&full, job.iter, job.loop_total) {
-                Ok(total) => job.loop_total = total,
-                Err(reason) => relation_error = Some(reason),
-            }
-            match crate::agent::job_loop::checkpoint(&full) {
-                Ok(Some(checkpoint)) => {
-                    if let Some(mut record) = crate::jobs::task::owner(&self.data, &job.id)
-                        .and_then(|id| crate::jobs::task::load(&self.data, &id))
-                    {
-                        record.checkpoint = checkpoint;
-                        if let Err(error) = crate::jobs::task::save(&self.data, &record) {
-                            let message = format!("迭代断点保存失败：{error}");
-                            self.review_error(&job.asker, &message);
-                            relation_error = Some(message);
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(message) => {
-                    self.review_error(&job.asker, &message);
-                    relation_error = Some(message);
-                }
-            }
-        }
-        let relation_invalid = relation_error.is_some();
         let verdict = relation_error
             .map(|reason| crate::agent::job_loop::Verdict::Blocked { reason })
-            .or_else(|| {
-                (phase == Phase::Done && short_conversation)
-                    .then_some(crate::agent::job_loop::Verdict::Pass)
-            })
             .unwrap_or_else(|| {
-                let source_status = if job.review_of.is_empty() {
-                    None
-                } else {
-                    crate::agent::job_loop::task_result_status(&job.text)
-                };
-                let source_status = source_status.as_deref();
-                crate::agent::job_loop::review(&crate::agent::job_loop::Input {
-                    failed: phase == Phase::Error,
-                    text: &full,
-                    loop_on: job.loop_on,
-                    task: !job.foreground
-                        && job.review_of.is_empty()
-                        && (job.task || crate::agent::job_loop::is_task(&full)),
-                    review: !job.review_of.is_empty(),
-                    source_status,
-                })
+                {
+                    let source_status = if job.review_of.is_empty() {
+                        None
+                    } else {
+                        crate::agent::job_loop::task_result_status(&job.text)
+                    };
+                    let source_status = source_status.as_deref();
+                    crate::agent::job_loop::review(&crate::agent::job_loop::Input {
+                        failed: phase == Phase::Error,
+                        text: &full,
+                        loop_on: job.loop_on,
+                        iter: job.iter,
+                        max: job.loop_max,
+                        review: !job.review_of.is_empty(),
+                        source_status,
+                    })
+                }
             });
-        // 显式并入后本任务到此收尾：不续跑、不转交，也不因关联标 blocked。
-        let verdict = match (&merged_into, verdict) {
-            (
-                Some(_),
-                crate::agent::job_loop::Verdict::Continue { .. }
-                | crate::agent::job_loop::Verdict::Handoff { .. }
-                | crate::agent::job_loop::Verdict::Blocked { .. },
-            ) => crate::agent::job_loop::Verdict::Pass,
-            (_, verdict) => verdict,
-        };
-        if let Some(id) = &merged_into {
-            self.note(&format!("{} 已并入 {id}", job.id));
-        }
         let runner = job.runner.clone();
-        job.task |= (!job.foreground && job.managed)
-            || (!short_conversation && crate::agent::job_loop::is_task(&full))
+        job.task |= crate::agent::job_loop::is_task(&full)
             || matches!(
                 verdict,
                 crate::agent::job_loop::Verdict::Continue { .. }
@@ -1980,43 +1391,8 @@ impl Inner {
         if job.foreground && crate::agent::job_loop::task_id(&full).is_ok_and(|id| !id.is_empty()) {
             job.task = false;
         }
-        let mut verdict = verdict;
-        let mut verification_checked = false;
-        if phase == Phase::Done
-            && job.task
-            && !job.foreground
-            && job.review_of.is_empty()
-            && merged_into.is_none()
-            && !relation_invalid
-        {
-            if let Some(mut rec) = crate::jobs::task::owner(&self.data, &job.id)
-                .and_then(|id| crate::jobs::task::load(&self.data, &id))
-            {
-                verification_checked = true;
-                verdict = crate::agent::job_loop::verification_verdict(&mut rec, &full, verdict);
-                if let crate::agent::job_loop::Verdict::Continue { checkpoint, .. } = &verdict {
-                    rec.checkpoint = checkpoint.clone();
-                }
-                if let Err(error) = crate::jobs::task::save(&self.data, &rec) {
-                    let reason = format!("逐条核对结果保存失败：{error}");
-                    crate::log_err(&self.data, &reason);
-                    verdict = crate::agent::job_loop::Verdict::Blocked { reason };
-                }
-            } else if matches!(
-                verdict,
-                crate::agent::job_loop::Verdict::Accept | crate::agent::job_loop::Verdict::Pass
-            ) {
-                crate::log_err(
-                    &self.data,
-                    &format!(
-                        "任务 {} 缺少核对记录，跳过结构化核对门禁并按当前判定收口",
-                        job.id
-                    ),
-                );
-            }
-        }
-        if verification_checked
-            || matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
+        let verdict = self.enforce_completion_gate(&job, phase, &full, verdict);
+        if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
             || (phase == Phase::Done
                 && matches!(
                     verdict,
@@ -2039,31 +1415,13 @@ impl Inner {
             ) {
                 let message = format!("任务 {} 证据回写失败：{error}", job.id);
                 crate::log_err(&self.data, &message);
-                self.send_person(
-                    &job.asker,
-                    &ServerMsg::Err {
-                        message: message.clone(),
-                    },
-                );
-                if verification_checked {
-                    verdict = crate::agent::job_loop::Verdict::Blocked { reason: message };
-                }
+                self.send_person(&job.asker, &ServerMsg::Err { message });
             }
         }
         match verdict {
             crate::agent::job_loop::Verdict::Pass => {
-                let shown = terminal_line(
-                    &job,
-                    &crate::agent::job_loop::progress_text(&full),
-                    "已完成",
-                );
-                if merged_into.is_some() {
-                    self.emit_result(&job, phase, shown, "merged");
-                } else if phase == Phase::Done && job.task {
-                    self.emit_completed(&job, shown);
-                } else {
-                    self.emit_terminal(&job, phase, shown);
-                }
+                let shown = terminal_line(&job, &full, "已完成");
+                self.emit_terminal(&job, phase, shown);
                 let relayed = phase == Phase::Done
                     && job.scope == Scope::Room
                     && self.relay_answer(&job, &full);
@@ -2073,28 +1431,11 @@ impl Inner {
                 self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Accept => {
-                let allow_acceptance_line = phase == Phase::Done
-                    && job.task
-                    && job.review_of.is_empty()
-                    && crate::jobs::task::owner(&self.data, &job.id)
-                        .and_then(|id| crate::jobs::task::load(&self.data, &id))
-                        .map_or(true, |rec| {
-                            rec.status != crate::jobs::task::TaskStatus::Done
-                        });
-                let shown = if allow_acceptance_line {
-                    terminal_line(&job, &full, "已验收")
-                } else {
-                    let progress = crate::agent::job_loop::progress_text(&full);
-                    progress
-                };
-                if phase == Phase::Done && job.task {
-                    self.emit_completed(&job, shown);
-                } else {
-                    self.emit_terminal(&job, phase, shown);
-                }
+                let shown = terminal_line(&job, &full, "已验收");
+                self.emit_terminal(&job, phase, shown.clone());
                 if job.loop_on || job.task {
                     self.archive(&job, "accepted", "");
-                    self.tell(&job, Phase::Accepted, "");
+                    self.tell(&job, Phase::Accepted, &shown);
                 }
                 let relayed = !marked
                     && phase == Phase::Done
@@ -2106,27 +1447,13 @@ impl Inner {
                 self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Continue { task, checkpoint } => {
-                let shown = {
-                    let progress = crate::agent::job_loop::progress_text(&full);
-                    if progress.trim().is_empty() {
-                        crate::agent::job_loop::progress_text(&task)
-                    } else {
-                        progress
-                    }
-                };
-                self.emit_result(&job, phase, shown, "continue");
+                let shown = room_line(&full, &task);
+                self.emit_terminal(&job, phase, shown);
                 self.spawn_continue(&job, &task, &full, &checkpoint);
             }
             crate::agent::job_loop::Verdict::Handoff { to, task } => {
-                let shown = {
-                    let progress = crate::agent::job_loop::progress_text(&full);
-                    if progress.trim().is_empty() {
-                        crate::agent::job_loop::progress_text(&task)
-                    } else {
-                        progress
-                    }
-                };
-                self.emit_result(&job, phase, shown, "handoff");
+                let shown = room_line(&full, &task);
+                self.emit_terminal(&job, phase, shown);
                 self.handoff(&job, &to, &task, &full);
                 self.ack_review(&job);
             }
@@ -2147,58 +1474,20 @@ impl Inner {
                     self.promote(&runner);
                     return;
                 }
-                // 保留执行结束信号，卡点正文只留在任务详情。
-                self.emit_result(&job, phase, String::new(), "blocked");
+                let shown = room_line(&full, &reason);
+                self.emit_terminal(&job, phase, shown);
                 self.mark_blocked(&job, &reason);
-                let question = crate::agent::job_loop::question(&full);
-                let owner = crate::jobs::task::owner(&self.data, &job.id);
-                match question {
-                    Ok(question) => {
-                        if let Some(mut record) = owner
-                            .as_deref()
-                            .and_then(|id| crate::jobs::task::load(&self.data, id))
-                        {
-                            crate::jobs::task::archive_confirmation(&mut record);
-                            let step = crate::jobs::task::confirmation_step(&record);
-                            record.confirmation = question.map(|mut question| {
-                                // 每轮问题版本由 Hub 分配，不信任模型生成的ID。
-                                question.id = job.id.clone();
-                                question.version = job.id.clone();
-                                crate::protocol::TaskConfirmation {
-                                    withdrawn: false,
-                                    step,
-                                    question,
-                                    answer: None,
-                                }
-                            });
-                            if record.confirmation.is_some() {
-                                crate::jobs::task::bind_confirmation(&mut record);
-                            }
-                            if let Err(error) = crate::jobs::task::save(&self.data, &record) {
-                                self.review_error(
-                                    &job.asker,
-                                    &format!("确认问题保存失败：{error}"),
-                                );
-                            }
-                            self.publish_tasks();
-                        }
-                    }
-                    Err(error) => {
-                        if let Some(mut record) = owner
-                            .as_deref()
-                            .and_then(|id| crate::jobs::task::load(&self.data, id))
-                        {
-                            crate::jobs::task::archive_confirmation(&mut record);
-                            record.confirmation = None;
-                            if let Err(save_error) = crate::jobs::task::save(&self.data, &record) {
-                                self.review_error(
-                                    &job.asker,
-                                    &format!("失效确认问题保存失败：{save_error}"),
-                                );
-                            }
-                            self.publish_tasks();
-                        }
-                        self.review_error(&job.asker, &error);
+                if let Some(task_id) = crate::jobs::task::owner(&self.data, &job.id) {
+                    let cancelled = self.cancel_task_chain_for_followup(&task_id, &job.id);
+                    if cancelled > 0 {
+                        crate::jobs::task::append_log(
+                            &self.data,
+                            &task_id,
+                            "pending_gate",
+                            None,
+                            &job.id,
+                            &format!("检测到待决，已停止同链 {} 条在途任务", cancelled),
+                        );
                     }
                 }
                 // 评审自身卡住不再二次 queue_review，避免 review→blocked→review 闭环。
@@ -2208,15 +1497,70 @@ impl Inner {
                 self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Error { reason } => {
-                self.emit_terminal(
-                    &job,
-                    Phase::Error,
-                    crate::agent::job_loop::progress_text(&reason),
-                );
+                self.emit_terminal(&job, Phase::Error, reason);
                 self.ack_review(&job);
             }
         }
         self.promote(&runner);
+    }
+
+    fn enforce_completion_gate(
+        &self,
+        job: &Job,
+        phase: Phase,
+        full: &str,
+        verdict: crate::agent::job_loop::Verdict,
+    ) -> crate::agent::job_loop::Verdict {
+        if phase != Phase::Done
+            || !matches!(
+                verdict,
+                crate::agent::job_loop::Verdict::Pass | crate::agent::job_loop::Verdict::Accept
+            )
+            || !(job.task
+                || job.managed
+                || !job.parent.is_empty()
+                || crate::agent::job_loop::is_task(full))
+        {
+            return verdict;
+        }
+        let record = self.task_record_for_gate(job);
+        let implementation = record
+            .as_ref()
+            .is_some_and(|rec| rec.kind == crate::jobs::task::TaskKind::Planned)
+            || looks_like_code_delivery(full);
+        if implementation {
+            let planned = record.as_ref().is_some_and(|rec| !rec.steps.is_empty());
+            if !planned {
+                return crate::agent::job_loop::Verdict::Continue {
+                    task: "代码实施类任务必须先有 plan；先用 rumi_plan 写出步骤并标注状态，再继续实施并按原验收标准验证。"
+                        .into(),
+                    checkpoint: crate::agent::job_loop::Checkpoint::default(),
+                };
+            }
+            return verdict;
+        }
+        if crate::agent::job_loop::has_explicit_conclusion(full) {
+            verdict
+        } else {
+            crate::agent::job_loop::Verdict::Continue {
+                task: "分析类任务必须给出明确结论；请补充可交付结论并与证据对应后再提交完成。"
+                    .into(),
+                checkpoint: crate::agent::job_loop::Checkpoint::default(),
+            }
+        }
+    }
+
+    fn task_record_for_gate(&self, job: &Job) -> Option<crate::jobs::task::TaskRecord> {
+        for owner in [job.id.as_str(), job.parent.as_str()]
+            .into_iter()
+            .filter(|id| !id.is_empty())
+            .filter_map(|id| crate::jobs::task::owner(&self.data, id))
+        {
+            if let Some(record) = crate::jobs::task::load(&self.data, &owner) {
+                return Some(record);
+            }
+        }
+        crate::jobs::task::load(&self.data, &job.id)
     }
 
     fn followup_source(&self, job: &Job, full: &str) -> Result<Job, String> {
@@ -2230,31 +1574,11 @@ impl Inner {
                     self.link_task(&mut linked, &id)?;
                 }
                 if let Some(owner) = crate::jobs::task::owner(&self.data, &id) {
-                    let record = crate::jobs::task::merge_requirement(
-                        &self.data,
-                        &owner,
-                        crate::jobs::task::RequirementUpdate {
-                            source: job.id.clone(),
-                            round: job.iter,
-                            text: job.goal.clone(),
-                            acceptance: String::new(),
-                        },
-                    )?;
-                    linked.goal = record.goal;
-                    linked.priority = record.priority;
-                    linked.resources = record.resources;
-                    linked.depends_on = record.depends_on;
+                    if let Some(record) = crate::jobs::task::load(&self.data, &owner) {
+                        linked.priority = record.priority;
+                        linked.resources = record.resources;
+                    }
                 }
-            }
-        }
-        if !job.review_of.is_empty() {
-            if let Some(progress) = crate::jobs::task::owner(&self.data, &job.review_of)
-                .and_then(|id| crate::jobs::task::load(&self.data, &id))
-                .and_then(|record| record.iteration)
-            {
-                linked.iter = progress.current;
-                linked.loop_total = progress.total;
-                linked.loop_max = progress.budget;
             }
         }
         Ok(linked)
@@ -2298,7 +1622,32 @@ impl Inner {
         let owner = crate::jobs::task::owner(&self.data, &parent);
         let mut goal = job.goal.clone();
         if let Some(id) = &owner {
-            if let Some(record) = crate::jobs::task::load(&self.data, id) {
+            let record = crate::jobs::task::load(&self.data, id);
+            if source.foreground || !task.trim().is_empty() {
+                match crate::jobs::task::merge_requirement(
+                    &self.data,
+                    id,
+                    crate::jobs::task::RequirementUpdate {
+                        source: source.id.clone(),
+                        round: source.iter,
+                        text: if source.foreground
+                            || record.as_ref().is_some_and(|record| {
+                                source.iter == 1 && source.goal != record.goal
+                            }) {
+                            format!("{}\n{}", source.goal, task)
+                        } else {
+                            task.to_string()
+                        },
+                        acceptance: checkpoint.acceptance.clone(),
+                    },
+                ) {
+                    Ok(record) => goal = record.goal,
+                    Err(message) => {
+                        self.send_person(&source.asker, &ServerMsg::Err { message });
+                        return;
+                    }
+                }
+            } else if let Some(record) = crate::jobs::task::load(&self.data, id) {
                 goal = record.goal;
             }
         }
@@ -2324,7 +1673,6 @@ impl Inner {
         flags.relay_path = job.relay_path.clone();
         flags.loop_on = job.loop_on;
         flags.loop_max = job.loop_max;
-        flags.loop_total = job.loop_total;
         flags.parent = parent.clone();
         flags.submission_id = job.submission_id.clone();
         flags.iter = job.iter.saturating_add(1);
@@ -2335,39 +1683,55 @@ impl Inner {
         flags.goal = Some(goal);
         flags.priority = job.priority;
         flags.resources = job.resources.clone();
-        flags.depends_on = job.depends_on.clone();
         if let Some(id) = owner {
-            if self.jobs.values().any(|active| {
+            if self.task_has_pending_gate(&id) {
+                self.mark_blocked(source, "任务存在待决问题，不能进入下一轮；请先处理待决后再继续。");
+                self.ack_review(source);
+                return;
+            }
+            let has_active_chain = self.jobs.values().any(|active| {
                 !active.foreground
                     && !active.chat
                     && crate::jobs::task::owner(&self.data, &active.id).as_deref() == Some(&id)
-            }) {
-                let Some(mut record) = crate::jobs::task::load(&self.data, &id) else {
-                    self.review_error(&source.asker, "续派任务记录无法读取");
+            });
+            if has_active_chain {
+                if source.foreground {
+                    let cancelled = self.cancel_task_chain_for_followup(&id, &source.id);
+                    crate::jobs::task::append_log(
+                        &self.data,
+                        &id,
+                        "followup_restart",
+                        None,
+                        &source.id,
+                        &format!("追问触发 cancel+重发，已取消 {} 条在途任务", cancelled),
+                    );
+                } else {
+                    let Some(mut record) = crate::jobs::task::load(&self.data, &id) else {
+                        self.review_error(&source.asker, "续派任务记录无法读取");
+                        return;
+                    };
+                    record.pending.push(crate::jobs::task::PendingContinuation {
+                        parent,
+                        runner: job.runner.clone(),
+                        text: next,
+                        iter: flags.iter,
+                        loop_on: flags.loop_on,
+                        loop_max: flags.loop_max,
+                        watch: flags.watch,
+                        relay_path: flags.relay_path,
+                        edit: flags.edit,
+                        rumi: flags.rumi,
+                        review_of: flags.review_of,
+                        submission_id: flags.submission_id,
+                        to: job.to.clone(),
+                    });
+                    record.status = crate::jobs::task::TaskStatus::Running;
+                    if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                        self.review_error(&source.asker, &format!("续派待办保存失败：{error}"));
+                    }
+                    self.publish_tasks();
                     return;
-                };
-                record.pending.push(crate::jobs::task::PendingContinuation {
-                    parent,
-                    runner: job.runner.clone(),
-                    text: next,
-                    iter: flags.iter,
-                    loop_on: flags.loop_on,
-                    loop_max: flags.loop_max,
-                    loop_total: flags.loop_total,
-                    watch: flags.watch,
-                    relay_path: flags.relay_path,
-                    edit: flags.edit,
-                    rumi: flags.rumi,
-                    review_of: flags.review_of,
-                    submission_id: flags.submission_id,
-                    to: job.to.clone(),
-                });
-                record.status = crate::jobs::task::TaskStatus::Running;
-                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
-                    self.review_error(&source.asker, &format!("续派待办保存失败：{error}"));
                 }
-                self.publish_tasks();
-                return;
             }
         }
         self.assign(
@@ -2378,6 +1742,71 @@ impl Inner {
             next,
             flags,
         );
+    }
+
+    fn cancel_task_chain_for_followup(&mut self, task_id: &str, requester_job: &str) -> usize {
+        let mut cancelled = 0usize;
+        let mut queued = Vec::new();
+        for (id, job) in &self.jobs {
+            if job.id == requester_job
+                || job.foreground
+                || job.chat
+                || crate::jobs::task::owner(&self.data, id).as_deref() != Some(task_id)
+            {
+                continue;
+            }
+            queued.push((id.clone(), job.life == Life::Inflight));
+        }
+        for (id, inflight) in queued {
+            if inflight {
+                if let Some(job) = self.jobs.get_mut(&id) {
+                    job.isolated_stop = true;
+                    let host = job_host(job).to_string();
+                    let job_id = job.id.clone();
+                    self.send_to(&host, &ServerMsg::Cancel { job_id });
+                    cancelled += 1;
+                }
+                continue;
+            }
+            if let Some(job) = self.jobs.remove(&id) {
+                self.emit_terminal(&job, Phase::Error, STOPPED.into());
+                cancelled += 1;
+            }
+        }
+        if cancelled > 0 {
+            if let Err(error) = self.save_queue() {
+                crate::log_err(&self.data, &format!("重发前取消旧任务保存失败：{error}"));
+            }
+        }
+        cancelled
+    }
+
+    pub(super) fn task_has_pending_gate(&self, task_id: &str) -> bool {
+        if crate::jobs::task::load(&self.data, task_id)
+            .is_some_and(|record| record.status == crate::jobs::task::TaskStatus::Blocked)
+        {
+            return true;
+        }
+        self.task_has_blocked_leaf(task_id)
+    }
+
+    fn task_has_blocked_leaf(&self, task_id: &str) -> bool {
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let parents: HashSet<_> = rows.iter().map(|row| row.parent.as_str()).collect();
+        rows.iter().any(|row| {
+            row.scope == "room"
+                && matches!(row.kind.as_str(), "task" | "review" | "managed_task")
+                && row.phase == "blocked"
+                && !matches!(row.result.as_str(), STOPPED | DISCONNECTED)
+                && !parents.contains(row.id.as_str())
+                && crate::jobs::root(&rows, &row.id).is_some_and(|root| root.id == task_id)
+        })
     }
 
     pub(super) fn handoff(&mut self, job: &Job, to: &str, task: &str, full: &str) {
@@ -2423,41 +1852,19 @@ impl Inner {
         };
         flags.loop_on = true;
         flags.loop_max = job.loop_max;
-        flags.loop_total = linked.loop_total;
-        flags.iter = linked.iter.saturating_add(1);
         flags.task = linked.task;
         flags.managed = linked.managed;
         flags.goal = Some(linked.goal.clone());
         flags.priority = linked.priority;
         flags.resources = linked.resources.clone();
-        flags.depends_on = linked.depends_on.clone();
         let prompt = handoff_prompt(&job.id, &sender, &job.text, task);
         self.assign(&target, Scope::Room, &sender, None, prompt, flags);
     }
 
     pub(super) fn mark_blocked(&mut self, job: &Job, reason: &str) {
         self.archive(job, "blocked", reason);
-        self.note(&format!("{} 待决", self.task_title(job)));
-        self.publish_result(job, Phase::Blocked, reason.to_string());
-    }
-
-    fn task_title(&self, job: &Job) -> String {
-        let rows = crate::jobs::query(
-            &self.data,
-            &crate::jobs::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        let root = crate::jobs::root(&rows, &job.id);
-        crate::jobs::task::view(&self.data, &rows, &job.asker)
-            .into_iter()
-            .find(|task| root.is_some_and(|root| task.id == root.id))
-            .map(|task| task.title)
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| {
-                crate::agent::prompt::clip_head(job.goal.lines().next().unwrap_or(&job.id), 200)
-            })
+        self.note(&format!("{} 卡住了：{reason}", shown_runner(job)));
+        self.tell(job, Phase::Blocked, reason);
     }
 
     /// 只打给静默派发方。房间正文仍是 Done / Error 那一行。
@@ -2535,8 +1942,6 @@ impl Inner {
         flags.parent = job.id.clone();
         flags.loop_on = job.loop_on;
         flags.loop_max = job.loop_max;
-        flags.loop_total = job.loop_total;
-        flags.iter = job.iter.saturating_add(1);
         flags.task = job.task;
         flags.managed = job.managed;
         self.note(&dispatch_notice(&sender, body));
@@ -2594,347 +1999,6 @@ pub(super) fn handoff_prompt(
         out.push_str(original);
     }
     out
-}
-
-#[cfg(test)]
-mod merge_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn foreground_checkpoint_is_not_a_merged_acceptance_check() {
-        use crate::jobs::task;
-
-        let data = std::env::temp_dir().join(format!("rumi-merge-checkpoint-{}", nid()));
-        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
-            .await
-            .unwrap();
-        {
-            let mut inner = hub.inner.lock().await;
-            inner.clients.insert("owner".into(), Outbox::new());
-            let mut ids = Vec::new();
-            for (runner, foreground, text) in [
-                ("worker", false, "原任务目标"),
-                ("dialogue", true, "新增边界要求"),
-            ] {
-                inner.clients.insert(runner.into(), Outbox::new());
-                let mut flags = AskFlags::task(None);
-                flags.managed = !foreground;
-                flags.foreground = foreground;
-                flags.loop_on = false;
-                ids.push(
-                    inner
-                        .assign(runner, Scope::Room, "owner", None, text.into(), flags)
-                        .unwrap(),
-                );
-            }
-            let mut original = task::load(&data, &ids[0]).unwrap();
-            original.acceptance = vec!["原验收".into()];
-            task::save(&data, &original).unwrap();
-            let job = inner.jobs[&ids[1]].clone();
-            let checkpoint = crate::agent::job_loop::Checkpoint {
-                acceptance: "完成原链并给出结构化结果".into(),
-                pending: vec!["尚未完成的边界验证".into()],
-                ..Default::default()
-            };
-            let full = format!(
-                "RUMI_LOOP {}",
-                serde_json::json!({
-                    "decision": "continue",
-                    "task_id": ids[0],
-                    "task": "继续边界验证",
-                    "checkpoint": checkpoint,
-                })
-            );
-            let linked = inner.followup_source(&job, &full).unwrap();
-            assert_eq!(linked.parent, original.id);
-            assert!(linked.goal.contains(&original.goal));
-            assert!(linked.goal.contains("新增边界要求"));
-            let merged = task::load(&data, &original.id).unwrap();
-            assert_eq!(merged.acceptance, original.acceptance);
-            assert_eq!(merged.requirement_updates.len(), 1);
-            assert!(merged.requirement_updates[0].acceptance.is_empty());
-            assert_eq!(merged.requirement_updates[0].text, job.goal);
-            assert_eq!(
-                crate::agent::job_loop::checkpoint(&full).unwrap(),
-                Some(checkpoint)
-            );
-            let after = task::on_plan_update(
-                &data,
-                &original.id,
-                "worker",
-                None,
-                Some(&crate::protocol::PlanMeta {
-                    acceptance: original.acceptance.clone(),
-                    ..Default::default()
-                }),
-            )
-            .unwrap();
-            assert_eq!(after.acceptance, original.acceptance);
-        }
-        hub.shutdown().await;
-        std::fs::remove_dir_all(data).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod pause_tests {
-    use super::*;
-    use crate::protocol::TaskAction;
-
-    fn submit(inner: &mut Inner, runner: &str) -> String {
-        inner
-            .clients
-            .entry(runner.into())
-            .or_insert_with(Outbox::new);
-        let mut flags = AskFlags::task(None);
-        flags.managed = true;
-        flags.loop_on = false;
-        inner
-            .assign(runner, Scope::Room, "owner", None, "暂停测试".into(), flags)
-            .unwrap()
-    }
-
-    fn snapshot(inner: &Inner, id: &str) -> crate::protocol::Task {
-        let outbox = &inner.clients["owner"];
-        outbox.inner.lock().unwrap().q.clear();
-        inner.send_tasks("owner");
-        let queue = outbox.inner.lock().unwrap();
-        let frame = &queue.q.back().unwrap().frame;
-        let msg: ServerMsg = serde_json::from_slice(&frame[4..]).unwrap();
-        let ServerMsg::Tasks { tasks, .. } = msg else {
-            panic!("expected tasks snapshot");
-        };
-        tasks.into_iter().find(|task| task.id == id).unwrap()
-    }
-
-    #[tokio::test]
-    async fn cancelled_start_preserves_progress_and_isolates_old_receipts() {
-        use crate::jobs::task::{self, TaskStatus};
-        use crate::protocol::{StepStatus, TaskStep};
-
-        for queued in [false, true] {
-            let data = std::env::temp_dir().join(format!("rumi-restart-{}", nid()));
-            let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
-                .await
-                .unwrap();
-            {
-                let mut inner = hub.inner.lock().await;
-                inner.clients.insert("owner".into(), Outbox::new());
-                if queued {
-                    for runner in ["busy-a", "busy-b", "busy-c"] {
-                        submit(&mut inner, runner);
-                    }
-                }
-                let id = submit(&mut inner, "worker");
-                let mut before = task::load(&data, &id).unwrap();
-                before.acceptance = vec!["原验收".into()];
-                before.cursor = 2;
-                before.steps = vec![
-                    TaskStep {
-                        n: 1,
-                        title: "已完成".into(),
-                        status: StepStatus::Done,
-                        summary: "完成证据".into(),
-                        ..Default::default()
-                    },
-                    TaskStep {
-                        n: 2,
-                        title: "待完成".into(),
-                        ..Default::default()
-                    },
-                ];
-                before.checkpoint.acceptance = "原检查点".into();
-                task::save(&data, &before).unwrap();
-                inner.control_task("owner", &id, TaskAction::Stop).unwrap();
-                if !queued {
-                    assert!(inner.control_task("owner", &id, TaskAction::Start).is_err());
-                    inner.finish_inflight("worker", &id, Phase::Error, STOPPED.into());
-                }
-                assert_eq!(snapshot(&inner, &id).status, "cancelled");
-                inner.schedule();
-                assert!(inner.task_job(&id).unwrap().is_none(), "取消后不自动派发");
-                assert!(inner
-                    .control_task("owner", &id, TaskAction::Resume)
-                    .is_err());
-                let mut stopped = task::load(&data, &id).unwrap();
-                stopped.confirmation = Some(crate::protocol::TaskConfirmation {
-                    step: 2,
-                    withdrawn: false,
-                    answer: None,
-                    question: crate::protocol::TaskQuestion {
-                        id: "cancelled-question".into(),
-                        version: "v1".into(),
-                        prompt: "旧问题".into(),
-                        allow_input: true,
-                        ..Default::default()
-                    },
-                });
-                task::save(&data, &stopped).unwrap();
-                let old_answer = crate::protocol::TaskAnswer {
-                    task_id: id.clone(),
-                    question_id: "cancelled-question".into(),
-                    version: "v1".into(),
-                    submission_id: "old-answer".into(),
-                    choice: None,
-                    text: "旧回答不能恢复执行".into(),
-                };
-                assert!(
-                    crate::jobs::control::check_answer(&stopped, "owner", &old_answer).is_err()
-                );
-                let worker = inner.clients.remove("worker").unwrap();
-                assert!(inner.control_task("owner", &id, TaskAction::Start).is_err());
-                assert_eq!(task::load(&data, &id).unwrap(), stopped);
-                inner.clients.insert("worker".into(), worker);
-                let tmp = data.join("log/queue.json.tmp");
-                std::fs::create_dir(&tmp).unwrap();
-                assert!(inner.control_task("owner", &id, TaskAction::Start).is_err());
-                assert_eq!(task::load(&data, &id).unwrap(), stopped);
-                assert!(inner.task_job(&id).unwrap().is_none());
-                std::fs::remove_dir(&tmp).unwrap();
-
-                inner.control_task("owner", &id, TaskAction::Start).unwrap();
-                let restarted = snapshot(&inner, &id);
-                assert_ne!(restarted.job_id, id);
-                assert_eq!(restarted.status, if queued { "queued" } else { "inflight" });
-                let job = &inner.jobs[&restarted.job_id];
-                assert_eq!(job.parent, id);
-                assert!(job.text.contains("从第 2 步开始"));
-                assert!(job.text.contains("✓ 1. 已完成 — 完成证据"));
-                let after = task::load(&data, &id).unwrap();
-                assert_eq!(
-                    after.status,
-                    if queued {
-                        TaskStatus::Queued
-                    } else {
-                        TaskStatus::Running
-                    }
-                );
-                assert_eq!(after.steps, before.steps);
-                assert_eq!(after.cursor, before.cursor);
-                assert_eq!(after.goal, before.goal);
-                assert_eq!(after.original_request, before.original_request);
-                assert_eq!(after.acceptance, before.acceptance);
-                assert_eq!(after.checkpoint, before.checkpoint);
-                assert!(after.confirmation.is_none());
-                assert!(crate::jobs::control::check_answer(&after, "owner", &old_answer).is_err());
-                assert_eq!(after.jobs, [id.clone(), restarted.job_id.clone()]);
-                assert!(inner.control_task("owner", &id, TaskAction::Start).is_err());
-                assert!(inner
-                    .control_task("owner", &restarted.job_id, TaskAction::Start)
-                    .is_err());
-                for (phase, text) in [(Phase::Error, STOPPED), (Phase::Done, "旧执行结果")] {
-                    inner.finish_inflight("worker", &id, phase, text.into());
-                    assert_eq!(task::load(&data, &id).unwrap(), after);
-                    assert!(inner.jobs.contains_key(&restarted.job_id));
-                }
-                assert!(task::read_log(&data, &id)
-                    .iter()
-                    .any(|e| e["event"] == "control:stop"));
-                assert!(task::read_log(&data, &id)
-                    .iter()
-                    .any(|e| e["event"] == "control:start"));
-                if queued {
-                    let restored = super::super::scheduler::load_queue(&data).unwrap();
-                    assert!(restored.contains_key(&restarted.job_id));
-                }
-                inner.control_task("owner", &id, TaskAction::Stop).unwrap();
-                if !queued {
-                    inner.finish_inflight(
-                        "worker",
-                        &restarted.job_id,
-                        Phase::Error,
-                        STOPPED.into(),
-                    );
-                }
-                inner
-                    .control_task("owner", &id, TaskAction::Delete)
-                    .unwrap();
-                assert!(inner.control_task("owner", &id, TaskAction::Start).is_err());
-                assert!(task::load(&data, &id).unwrap().deleted);
-            }
-            hub.shutdown().await;
-            std::fs::remove_dir_all(data).unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn manual_pause_is_visible_before_ack_and_preserved_after_ack_and_reopen() {
-        for queued in [false, true] {
-            let data = std::env::temp_dir().join(format!("rumi-pause-{}", nid()));
-            let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
-                .await
-                .unwrap();
-            {
-                let mut inner = hub.inner.lock().await;
-                inner.clients.insert("owner".into(), Outbox::new());
-                if queued {
-                    for runner in ["busy-a", "busy-b", "busy-c"] {
-                        submit(&mut inner, runner);
-                    }
-                }
-                let id = submit(&mut inner, "worker");
-                assert_eq!(inner.jobs[&id].life == Life::Queued, queued);
-                let before = crate::jobs::task::load(&data, &id).unwrap();
-                inner.control_task("owner", &id, TaskAction::Pause).unwrap();
-                let shown = snapshot(&inner, &id);
-                assert_eq!(shown.status, "paused");
-                assert_eq!(shown.result, "owner 手动暂停，可续跑");
-                if !queued {
-                    assert!(inner.jobs.contains_key(&id), "尚未收到取消回执");
-                    inner.finish_inflight("worker", &id, Phase::Error, STOPPED.into());
-                }
-                let reopened = snapshot(&inner, &id);
-                assert_eq!(reopened.status, "paused");
-                assert_eq!(reopened.result, shown.result);
-                let after = crate::jobs::task::load(&data, &id).unwrap();
-                assert_eq!(after.result, shown.result);
-                assert_eq!(after.steps, before.steps);
-                assert_eq!(after.cursor, before.cursor);
-                inner
-                    .control_task("owner", &id, TaskAction::Resume)
-                    .unwrap();
-                let resumed = snapshot(&inner, &id);
-                assert_ne!(resumed.status, "paused");
-                assert_ne!(resumed.job_id, id);
-                assert_eq!(resumed.steps, before.steps);
-                assert_eq!(resumed.cursor, before.cursor);
-            }
-            hub.shutdown().await;
-            std::fs::remove_dir_all(data).unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn disconnected_and_orphaned_pause_reasons_survive_reopened_snapshots() {
-        for orphaned in [false, true] {
-            let data = std::env::temp_dir().join(format!("rumi-pause-recovery-{}", nid()));
-            let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
-                .await
-                .unwrap();
-            {
-                let mut inner = hub.inner.lock().await;
-                inner.clients.insert("owner".into(), Outbox::new());
-                let id = submit(&mut inner, "worker");
-                let job = inner.jobs.remove(&id).unwrap();
-                if !orphaned {
-                    inner.end_disconnected(&job);
-                }
-                let reason = if orphaned {
-                    crate::jobs::task::ORPHAN_NOTE
-                } else {
-                    crate::jobs::task::DISCONNECT_NOTE
-                };
-                for _ in 0..2 {
-                    let shown = snapshot(&inner, &id);
-                    assert_eq!(shown.status, "paused");
-                    assert_eq!(shown.result, reason);
-                    assert_eq!(crate::jobs::task::load(&data, &id).unwrap().result, reason);
-                }
-            }
-            hub.shutdown().await;
-            std::fs::remove_dir_all(data).unwrap();
-        }
-    }
 }
 
 #[cfg(test)]
