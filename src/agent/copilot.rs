@@ -1562,7 +1562,8 @@ async fn engine_for_key(
         pool().lock().unwrap().remove(key);
         existing.kill();
     }
-    let engine = match Engine::spawn(bin, full, voice.clone(), epoch, cwd).await {
+    let bin = resolve_spawn_bin(bin)?;
+    let engine = match Engine::spawn(&bin, full, voice.clone(), epoch, cwd).await {
         Ok(engine) => engine,
         Err(err) => {
             if let Some(name) = &voice {
@@ -1680,7 +1681,9 @@ impl Engine {
         {
             cmd.process_group(0);
         }
-        let mut child = cmd.spawn().map_err(|e| format!("拉不起 copilot: {e}"))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("拉不起 copilot（{}）: {e}", bin.display()))?;
         let pid = child.id();
         let stdout = child.stdout.take().ok_or("copilot 没有 stdout")?;
         let stderr = child.stderr.take().ok_or("copilot 没有 stderr")?;
@@ -2608,6 +2611,96 @@ pub fn which_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("copilot"))
 }
 
+fn resolve_spawn_bin(bin: &Path) -> Result<PathBuf, String> {
+    let configured = std::env::var_os("RUMI_COPILOT_BIN").map(PathBuf::from);
+    if configured.as_deref() == Some(bin) {
+        return resolve_configured_bin(bin);
+    }
+    if is_single_name(bin) {
+        return find_in_path(bin).ok_or_else(|| {
+            format!(
+                "拉不起 copilot：在 PATH 中未找到 `{}`。请检查 PATH，或设置 RUMI_COPILOT_BIN 指向可执行文件。",
+                bin.display()
+            )
+        });
+    }
+    if is_executable_file(bin) {
+        return Ok(bin.to_path_buf());
+    }
+    Err(format!(
+        "拉不起 copilot：找不到可执行文件 `{}`。请检查路径是否存在且可执行。",
+        bin.display()
+    ))
+}
+
+fn resolve_configured_bin(bin: &Path) -> Result<PathBuf, String> {
+    if is_single_name(bin) {
+        return find_in_path(bin).ok_or_else(|| {
+            format!(
+                "拉不起 copilot：RUMI_COPILOT_BIN=`{}` 在 PATH 中未找到可执行文件。请检查该变量或 PATH。",
+                bin.display()
+            )
+        });
+    }
+    if is_executable_file(bin) {
+        return Ok(bin.to_path_buf());
+    }
+    Err(format!(
+        "拉不起 copilot：RUMI_COPILOT_BIN 指向的可执行文件不存在或不可执行：`{}`。请检查该路径，或移除该变量后使用 PATH 中的 copilot。",
+        bin.display()
+    ))
+}
+
+fn is_single_name(path: &Path) -> bool {
+    path.components().count() == 1
+}
+
+fn find_in_path(name: &Path) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            if candidate.extension().is_none() {
+                if let Some(exts) = std::env::var_os("PATHEXT") {
+                    for ext in exts.to_string_lossy().split(';') {
+                        let ext = ext.trim();
+                        if ext.is_empty() {
+                            continue;
+                        }
+                        let with_ext = candidate.with_extension(ext.trim_start_matches('.'));
+                        if is_executable_file(&with_ext) {
+                            return Some(with_ext);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 pub fn cwd() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
@@ -2632,6 +2725,108 @@ pub fn session_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct EnvGuard {
+        path: Option<std::ffi::OsString>,
+        copilot_bin: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn new() -> Self {
+            Self {
+                path: std::env::var_os("PATH"),
+                copilot_bin: std::env::var_os("RUMI_COPILOT_BIN"),
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: tests serialize env writes via env_lock().
+            unsafe {
+                match &self.path {
+                    Some(v) => std::env::set_var("PATH", v),
+                    None => std::env::remove_var("PATH"),
+                }
+                match &self.copilot_bin {
+                    Some(v) => std::env::set_var("RUMI_COPILOT_BIN", v),
+                    None => std::env::remove_var("RUMI_COPILOT_BIN"),
+                }
+            }
+        }
+    }
+
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    fn write_fake_bin(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perm = std::fs::metadata(&path).unwrap().permissions();
+            perm.set_mode(0o755);
+            std::fs::set_permissions(&path, perm).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn resolve_spawn_bin_prefers_rumi_copilot_bin_over_path() {
+        let _guard = env_lock().lock().unwrap();
+        let _saved = EnvGuard::new();
+        let root = std::env::temp_dir().join(format!("rumi-copilot-bin-{}", session_id()));
+        let path_dir = root.join("path");
+        let env_dir = root.join("env");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&env_dir).unwrap();
+        let path_bin = write_fake_bin(&path_dir, "fake-copilot");
+        let env_bin = write_fake_bin(&env_dir, "fake-copilot");
+        // SAFETY: tests serialize env writes via env_lock().
+        unsafe {
+            std::env::set_var("PATH", &path_dir);
+            std::env::set_var("RUMI_COPILOT_BIN", &env_bin);
+        }
+        let resolved = resolve_spawn_bin(&which_bin()).unwrap();
+        assert_eq!(resolved, env_bin);
+        assert_ne!(resolved, path_bin);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_spawn_bin_finds_binary_in_fake_path() {
+        let _guard = env_lock().lock().unwrap();
+        let _saved = EnvGuard::new();
+        let root = std::env::temp_dir().join(format!("rumi-copilot-path-{}", session_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let name = format!("fake-copilot-{}", session_id());
+        let bin = write_fake_bin(&root, &name);
+        // SAFETY: tests serialize env writes via env_lock().
+        unsafe {
+            std::env::remove_var("RUMI_COPILOT_BIN");
+            std::env::set_var("PATH", &root);
+        }
+        let resolved = resolve_spawn_bin(Path::new(&name)).unwrap();
+        assert_eq!(resolved, bin);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_spawn_bin_reports_clear_error_when_path_is_empty() {
+        let _guard = env_lock().lock().unwrap();
+        let _saved = EnvGuard::new();
+        // SAFETY: tests serialize env writes via env_lock().
+        unsafe {
+            std::env::remove_var("RUMI_COPILOT_BIN");
+            std::env::set_var("PATH", "");
+        }
+        let err = resolve_spawn_bin(&which_bin()).unwrap_err();
+        assert!(err.contains("PATH"), "{err}");
+        assert!(err.contains("RUMI_COPILOT_BIN"), "{err}");
+    }
 
     #[test]
     fn task_pool_execution_tracks_overlapping_tools_without_private_arguments() {
