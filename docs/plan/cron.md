@@ -251,3 +251,29 @@ S4 改协议字段 → hub 与 TUI 需同步升级重启（由用户择时，不
 ## 待拍板
 
 无。（默认值如保留期 90 天、连续失败 3 次、每日 03:00 沿用对话引导；Cron 页支持空格停用/继续，其余管理走对话。）
+
+## 复盘产物自动建卡（已实现）
+
+cron 普通运行完成时，Hub 读取终稿中的 `RUMI_PROPOSALS <单行 JSON 数组>`，
+复用 `jobs::task::save` 原子保存独立修复任务。无该标记不建卡；dry-run、失败、
+取消、blocked 不建卡也不恢复原业务任务。此节替代 F 节「复盘后直接实施」：
+复盘单次收口，不自行生成只读核对／续审链，不自动合入代码。
+
+```json
+[{"action":"fix","card":{"title":"修复虚构计数","goal":"虚构灯塔不重复计数","kind":"code","scope_note":"fiction/lighthouse","no_go":[],"acceptance":["虚构计数正确"],"steps":[]},"files":["fiction/lighthouse.rs"],"territories":["fiction/lighthouse"],"checks":[{"type":"test","text":"虚构计数正确","how":"cargo test fictional_counter"}],"product_decision":false,"large_change":false}]
+```
+
+完整输出行须以前述 `RUMI_PROPOSALS ` 开头。`action=fix` 才建卡，`review` 只记录
+在原终稿，不建后续任务；未知 action 或损坏 JSON 明确通知并把本次运行记失败，
+不自动重试。先校验全部提案再保存；保存失败明确报错，已成功保存的卡由稳定 ID
+去重，不覆盖。后续人工再次运行也不会恢复已删除、已结束或已被人工修改的同卡。
+
+G1 为单领地且 1–2 个文件，或纯 `agents/*.md` 文案；每条验收均须有对应的
+`cmd/test` 和非空 `how`。产品取舍、大改、其余跨模块／范围不清／非自动验收均归 G2。
+本期两类均创建 **planned**（不自动 queued）；G2 在结果和禁区／执行正文中标记
+「待人审，未经明确授权不得启动实施」。任务保留原验收、范围、禁区、决策、步骤、
+逐项验收方式、来源 task/run 引用，文件作为资源领地；执行者继承实际运行任务。
+去重键为提出人、规范空白后的目标和排序去重的相对文件路径，不绑定人名、
+机器名、cron ID、运行 ID 或具体业务词。修复卡不携带生成提案契约，避免递归产卡。
+
+定向验收：`cargo test --lib hub::cron::improve::tests::cron_improve`。

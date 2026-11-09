@@ -19,6 +19,9 @@ use crate::protocol::CronAction;
 
 use super::*;
 
+#[path = "cron_improve.rs"]
+mod improve;
+
 pub(super) const TICK_MS: i64 = 30_000;
 
 pub(super) fn machine_names() -> Vec<String> {
@@ -153,6 +156,14 @@ pub(super) fn run_status(rec: &crate::jobs::task::TaskRecord) -> Option<RunStatu
 
 /// 按任务卡模板写派发文本。首行是标题（任务列表用它）。
 pub(super) fn render_card(def: &CronDef, run: &CronRun, dry: bool) -> String {
+    let mut out = render_card_text(def, run, dry);
+    if !dry {
+        out.push_str(improve::OUTPUT_CONTRACT);
+    }
+    out
+}
+
+fn render_card_text(def: &CronDef, run: &CronRun, dry: bool) -> String {
     let card = &def.card;
     let title = if card.title.trim().is_empty() {
         def.name.as_str()
@@ -260,6 +271,29 @@ impl Inner {
             let Some(status) = run_status(&rec) else {
                 continue;
             };
+            if status == RunStatus::Ok && run.trigger != Trigger::Dry {
+                match improve::create(&self.data, def, &run, &rec, now as u64) {
+                    Ok(ids) if !ids.is_empty() => {
+                        self.note(&format!(
+                            "定时任务「{}」已创建 {} 条修复计划",
+                            def.name,
+                            ids.len()
+                        ));
+                        self.publish_tasks();
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        crate::log_err(&self.data, &format!("复盘建卡失败：{error}"));
+                        self.note(&format!("定时任务「{}」复盘建卡失败：{error}", def.name));
+                        run.status = RunStatus::Failed;
+                        run.ended_at = now;
+                        run.reason = format!("复盘建卡失败：{error}");
+                        self.cron_record(def, run);
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
             run.status = status;
             run.ended_at = now;
             run.reason = crate::agent::prompt::clip_head(rec.result.trim(), 200);
