@@ -39,6 +39,34 @@ fn looks_like_code_delivery(full: &str) -> bool {
 }
 
 impl Inner {
+    fn is_progress_job(&self, job: &Job) -> bool {
+        job.review_of.is_empty()
+            && job.images.is_empty()
+            && (self.is_progress_query(&job.asker, job.scope, &job.text)
+                || self.is_progress_query(&job.asker, job.scope, &job.goal))
+    }
+
+    fn is_progress_query(&self, asker: &str, scope: Scope, text: &str) -> bool {
+        let Some(reference) = crate::agent::job_loop::progress_query_reference(text) else {
+            return false;
+        };
+        self.jobs.values().any(|job| {
+            (job.task || job.managed)
+                && job.scope == scope
+                && (scope == Scope::Room || job.asker == asker)
+                && [job.id.as_str(), job.goal.as_str()].contains(&reference)
+        }) || crate::jobs::task::list(&self.data).iter().any(|record| {
+            record.scope == if scope == Scope::Room { "room" } else { "dm" }
+                && (scope == Scope::Room || record.source.from == asker)
+                && [
+                    record.id.as_str(),
+                    record.title.as_str(),
+                    record.goal.as_str(),
+                ]
+                .contains(&reference)
+        })
+    }
+
     pub(super) fn status_event(job: &Job) -> ServerMsg {
         ServerMsg::Prog {
             job_id: job.id.clone(),
@@ -209,23 +237,27 @@ impl Inner {
             "dm"
         };
         let runner = shown_runner(job);
-        let record = crate::jobs::task::on_job(
-            &self.data,
-            &crate::jobs::task::JobEvent {
-                id: &job.id,
-                parent: &job.parent,
-                from: &job.asker,
-                runner: &runner,
-                phase,
-                text: &job.text,
-                result,
-                kind,
-                scope,
-                submission_id: &job.submission_id,
-                review: !job.review_of.is_empty(),
-                ts,
-            },
-        );
+        let record = (!self.is_progress_job(job))
+            .then(|| {
+                crate::jobs::task::on_job(
+                    &self.data,
+                    &crate::jobs::task::JobEvent {
+                        id: &job.id,
+                        parent: &job.parent,
+                        from: &job.asker,
+                        runner: &runner,
+                        phase,
+                        text: &job.text,
+                        result,
+                        kind,
+                        scope,
+                        submission_id: &job.submission_id,
+                        review: !job.review_of.is_empty(),
+                        ts,
+                    },
+                )
+            })
+            .flatten();
         if let Some(mut record) = record {
             if phase == "queued"
                 && self.jobs.values().any(|other| {
@@ -866,6 +898,9 @@ impl Inner {
         text: String,
         flags: &mut AskFlags,
     ) -> String {
+        if flags.images.is_empty() && self.is_progress_query(asker, Scope::Room, &text) {
+            return text;
+        }
         let pending: Vec<_> = crate::jobs::pending_tasks(&self.data, Some(asker))
             .into_iter()
             .filter(|row| {
@@ -1171,6 +1206,19 @@ impl Inner {
         text: String,
         mut flags: AskFlags,
     ) -> Option<String> {
+        if flags.review_of.is_empty()
+            && flags.images.is_empty()
+            && self.is_progress_query(asker, scope, &text)
+        {
+            flags.task = false;
+            flags.managed = false;
+            flags.loop_on = false;
+            flags.edit = false;
+            flags.foreground = true;
+            flags.parent.clear();
+            flags.goal = None;
+            flags.continue_of = None;
+        }
         let runner = if runner.contains('/') {
             flags.rumi = self.qualified_rumi(runner);
             runner.trim()
@@ -1317,6 +1365,7 @@ impl Inner {
         let chat = job.chat;
         let task = job.managed;
         let foreground = job.foreground;
+        let progress_query = self.is_progress_job(job);
         if !chat {
             let rows = crate::jobs::query(
                 &self.data,
@@ -1409,7 +1458,7 @@ impl Inner {
         if queued {
             self.remember_job(id, "inflight", "");
         }
-        let prior = if rumi && !review && !task && !chat {
+        let prior = if rumi && !review && !task && !chat && !progress_query {
             self.peer_progress(id, &runner)
         } else {
             String::new()
@@ -1559,6 +1608,15 @@ impl Inner {
     pub(super) fn settle(&mut self, mut job: Job, phase: Phase, full: String) {
         if let Some(reason) = crate::agent::job_loop::guard_reason(&full) {
             self.record_guard(&job, &reason);
+            return;
+        }
+        if self.is_progress_job(&job) {
+            job.task = false;
+            job.managed = false;
+            job.loop_on = false;
+            job.parent.clear();
+            self.emit_terminal(&job, phase, crate::agent::job_loop::public_text(&full));
+            self.promote(&job.runner);
             return;
         }
         if job.chat {
@@ -1894,6 +1952,9 @@ impl Inner {
         full: &str,
         checkpoint: &crate::agent::job_loop::Checkpoint,
     ) {
+        if self.is_progress_job(job) {
+            return;
+        }
         let source = job;
         let linked = match self.followup_source(job, full) {
             Ok(linked) => linked,
@@ -2343,5 +2404,252 @@ mod handoff_prompt_tests {
         assert!(p.contains("来源任务：1a19b49e7e0-13（来自 rumi-bot）"));
         assert!(p.contains("rumi jobs show 1a19b49e7e0-13"));
         assert!(p.ends_with(&long));
+    }
+}
+
+#[cfg(test)]
+mod progress_query_tests {
+    use super::*;
+
+    async fn hub() -> Hub {
+        start_hub(
+            "127.0.0.1",
+            0,
+            String::new(),
+            std::env::temp_dir().join(format!("rumi-progress-fiction-{}", nid())),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn task(inner: &mut Inner) -> String {
+        inner
+            .clients
+            .insert("fiction-executor".into(), Outbox::new());
+        inner
+            .clients
+            .insert("fiction-dialogue".into(), Outbox::new());
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        flags.managed = true;
+        let id = inner
+            .assign(
+                "fiction-executor",
+                Scope::Room,
+                "fiction-owner",
+                None,
+                "整理星砂档案".into(),
+                flags,
+            )
+            .unwrap();
+        let mut record = crate::jobs::task::load(&inner.data, &id).unwrap();
+        record.title = "merge-fiction-1".into();
+        crate::jobs::task::save(&inner.data, &record).unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn progress_query_never_spawns_continue_or_question_recovery() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let root = task(&mut inner);
+            let original = crate::jobs::task::load(&data, &root).unwrap();
+            for decision in [
+                "",
+                r#"{"kind":"task","decision":"continue","task":"继续查询虚构进度"}"#,
+                r#"{"kind":"task","decision":"blocked","reason":"需要虚构材料"}"#,
+                r#"{"kind":"task","decision":"blocked","blocker_kind":"technical","reason":"tool bridge 超时"}"#,
+                r#"{"decision":"done"}"#,
+                r#"{"kind":"task","decision":"handoff","to":"fiction-executor","task":"重跑虚构任务"}"#,
+                "{",
+            ] {
+                let mut flags = AskFlags::task(None);
+                flags.task = true;
+                flags.managed = true;
+                let id = inner
+                    .assign(
+                        "fiction-dialogue",
+                        Scope::Room,
+                        "fiction-owner",
+                        None,
+                        "merge-fiction-1 怎么样了".into(),
+                        flags,
+                    )
+                    .unwrap();
+                let front = inner.jobs[&id].clone();
+                assert!(!front.task && !front.managed && !front.loop_on && front.foreground);
+                assert!(front.parent.is_empty());
+                let full = if decision.is_empty() {
+                    "星砂档案仍在整理。".into()
+                } else {
+                    format!(
+                        "星砂档案仍在整理。\nRUMI_LOOP {}",
+                        decision.replace('}', &format!(",\"task_id\":\"{root}\"}}"))
+                    )
+                };
+                // Simulate a runner returning the same bad decision for every automatic job.
+                let mut current = Some(id.clone());
+                let mut rounds = 0;
+                while let Some(next) = current.take().filter(|_| rounds < 16) {
+                    rounds += 1;
+                    inner.finish_inflight("fiction-dialogue", &next, Phase::Done, full.clone());
+                    current = inner
+                        .jobs
+                        .values()
+                        .find(|job| job.runner == "fiction-dialogue")
+                        .map(|job| job.id.clone());
+                }
+                assert_eq!(rounds, 1, "{decision}");
+                assert!(current.is_none());
+                assert_eq!(inner.jobs.len(), 1);
+                assert!(inner.jobs[&root].life == Life::Inflight);
+                assert!(inner.reviews.is_empty());
+                let rows = crate::jobs::query(
+                    &data,
+                    &crate::jobs::JobQuery {
+                        id: Some(id),
+                        limit: 1,
+                    },
+                );
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].phase, "done");
+                assert_eq!(rows[0].result, "星砂档案仍在整理。");
+                assert!(rows[0].kind.is_empty() && rows[0].parent.is_empty());
+                assert!(!rows[0].result.contains("缺少 question"));
+                assert_eq!(crate::jobs::task::load(&data, &root).unwrap(), original);
+            }
+            assert_eq!(crate::jobs::task::list(&data).len(), 1);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn progress_query_legacy_managed_job_cannot_recover_or_spawn_directly() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let root = task(&mut inner);
+            let mut legacy = inner.jobs[&root].clone();
+            legacy.id = nid();
+            legacy.runner = "fiction-dialogue".into();
+            legacy.host = legacy.runner.clone();
+            legacy.goal = format!("{root} 怎么样了");
+            legacy.text = crate::agent::job_loop::continuation_task(
+                &legacy.goal,
+                "补齐 question",
+                "虚构旧轮结果",
+                &crate::agent::job_loop::Checkpoint::default(),
+                2,
+            );
+            legacy.parent = root.clone();
+            crate::jobs::task::on_job(
+                &data,
+                &crate::jobs::task::JobEvent {
+                    id: &legacy.id,
+                    parent: &root,
+                    from: &legacy.asker,
+                    runner: &legacy.runner,
+                    phase: "inflight",
+                    kind: "managed_task",
+                    scope: "room",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let original = crate::jobs::task::load(&data, &root).unwrap();
+            inner.spawn_continue(
+                &legacy,
+                "补齐 question",
+                "虚构回复",
+                &crate::agent::job_loop::Checkpoint::default(),
+            );
+            assert_eq!(inner.jobs.len(), 1);
+            inner.settle(
+                    legacy,
+                    Phase::Done,
+                    "星砂档案仍在整理。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"blocked\",\"reason\":\"需要虚构材料\"}".into(),
+                );
+            assert_eq!(inner.jobs.len(), 1);
+            assert!(inner.reviews.is_empty());
+            assert!(inner.jobs[&root].life == Life::Inflight);
+            assert_eq!(crate::jobs::task::load(&data, &root).unwrap(), original);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn progress_query_resolves_existing_references_without_resuming_blocked_tasks() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let root = task(&mut inner);
+            let job = inner.jobs.remove(&root).unwrap();
+            inner.archive(&job, "blocked", "等待星砂材料");
+            for text in [
+                format!("{root} 怎么样了"),
+                "merge-fiction-1 怎么样了".into(),
+                "「整理星砂档案」的进度？".into(),
+            ] {
+                assert!(inner.is_progress_query("fiction-owner", Scope::Room, &text));
+                let mut flags = AskFlags::task(None);
+                assert_eq!(
+                    inner.resume_context(
+                        "fiction-owner",
+                        "fiction-executor",
+                        text.clone(),
+                        &mut flags
+                    ),
+                    text
+                );
+                assert!(!flags.task && !flags.managed && flags.parent.is_empty());
+            }
+            for text in [
+                "unknown-fiction-2 怎么样了",
+                "merge-fiction-1 怎么样了，继续修复",
+                "继续 merge-fiction-1",
+                "修复：merge-fiction-1 怎么样了",
+            ] {
+                assert!(
+                    !inner.is_progress_query("fiction-owner", Scope::Room, text),
+                    "{text}"
+                );
+            }
+            let mut flags = AskFlags::task(None);
+            let update = format!("{root} 材料补齐，继续执行");
+            let resumed =
+                inner.resume_context("fiction-owner", "fiction-executor", update, &mut flags);
+            assert!(flags.task && flags.managed);
+            assert_eq!(flags.parent, root);
+            assert!(resumed.contains("优先重评这项未完成任务"));
+            let mut record = crate::jobs::task::load(&data, &root).unwrap();
+            record.scope = "dm".into();
+            crate::jobs::task::save(&data, &record).unwrap();
+            assert!(inner.is_progress_query(
+                "fiction-owner",
+                Scope::Dm,
+                "merge-fiction-1 怎么样了"
+            ));
+            assert!(!inner.is_progress_query(
+                "fiction-stranger",
+                Scope::Dm,
+                "merge-fiction-1 怎么样了"
+            ));
+            assert!(!inner.is_progress_query(
+                "fiction-owner",
+                Scope::Room,
+                "merge-fiction-1 怎么样了"
+            ));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

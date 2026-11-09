@@ -94,6 +94,39 @@ pub(crate) fn has_marker(text: &str) -> bool {
     text.contains(MARK)
 }
 
+pub(crate) fn progress_query_reference(text: &str) -> Option<&str> {
+    let text = text
+        .trim()
+        .trim_end_matches(['?', '？', '。', '!', '！'])
+        .trim();
+    if text.chars().count() > 120 || text.contains(['\n', '\r', '，', ',', '；', ';']) {
+        return None;
+    }
+    let reference = [
+        "现在怎么样了",
+        "怎么样了",
+        "怎么样",
+        "进度如何了",
+        "进度如何",
+        "进度怎样",
+        "到哪一步了",
+        "完成了吗",
+        "做完了吗",
+        "什么进度",
+        "的进度",
+    ]
+    .into_iter()
+    .find_map(|suffix| text.strip_suffix(suffix))?
+    .trim()
+    .trim_end_matches('的')
+    .trim();
+    let reference = reference.strip_prefix("任务 ").unwrap_or(reference).trim();
+    let reference = reference
+        .trim_matches(['`', '"', '「', '」', '“', '”'])
+        .trim();
+    (!reference.is_empty()).then_some(reference)
+}
+
 pub(crate) fn progress_text(text: &str) -> String {
     let public = public_text(text);
     public
@@ -899,6 +932,25 @@ fn field(value: &Value, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_query_reference_requires_only_a_short_status_question() {
+        for (text, reference) in [
+            ("merge-fiction-1 怎么样了", "merge-fiction-1"),
+            ("「星砂归档」的进度？", "星砂归档"),
+            ("任务 cloud-fiction-2 完成了吗？", "cloud-fiction-2"),
+        ] {
+            assert_eq!(progress_query_reference(text), Some(reference), "{text}");
+        }
+        for text in [
+            "怎么样了",
+            "星砂归档怎么样了，继续修复",
+            "继续星砂归档",
+            "星砂归档\n怎么样了",
+        ] {
+            assert!(progress_query_reference(text).is_none(), "{text}");
+        }
+    }
 
     #[test]
     fn progress_text_hides_machine_metadata_and_acceptance_verdicts() {
