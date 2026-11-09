@@ -2193,7 +2193,6 @@ impl Inner {
         if let Some((id, question)) = pending {
             self.pending_gate_notice(job, &id, &question);
         } else {
-            self.note(&format!("{} 卡住了：{reason}", shown_runner(job)));
             self.tell(job, Phase::Blocked, reason);
         }
     }

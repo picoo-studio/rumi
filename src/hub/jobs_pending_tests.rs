@@ -84,6 +84,58 @@ fn notices(inner: &Inner) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn mark_blocked_without_pending_question_only_archives_and_tells() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        inner.clients.insert("fiction-watch".into(), Outbox::new());
+        for state in ["absent", "answered", "withdrawn"] {
+            let mut root = blocked_task(&mut inner);
+            root.watch = Some("fiction-watch".into());
+            let mut record = task::load(&data, &root.id).unwrap();
+            if state != "absent" {
+                let mut confirmation = question(&root);
+                if state == "answered" {
+                    confirmation.answer = Some(TaskAnswer {
+                        task_id: root.id.clone(),
+                        question_id: root.id.clone(),
+                        text: "虚构回答".into(),
+                        ..Default::default()
+                    });
+                } else {
+                    confirmation.withdrawn = true;
+                }
+                record.confirmation = Some(confirmation);
+            }
+            task::save(&data, &record).unwrap();
+            for reason in [
+                "虚构等待原因",
+                "fiction-worker 卡住了：虚构正文",
+                "虚构正文 待确认",
+            ] {
+                let before = notices(&inner);
+                inner.mark_blocked(&root, reason);
+                assert_eq!(notices(&inner), before, "{state}: {reason}");
+                let record = task::load(&data, &root.id).unwrap();
+                assert_eq!(record.status, TaskStatus::Blocked);
+                assert_eq!(record.result, reason);
+                assert!(!inner.task_has_pending_gate(&root.id));
+                let watcher = inner.clients["fiction-watch"].inner.lock().unwrap();
+                assert!(watcher.q.iter().any(|item| matches!(
+                    serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap(),
+                    ServerMsg::Prog { job_id, phase: Phase::Blocked, text, .. }
+                        if job_id == root.id && text == reason
+                )));
+            }
+        }
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
 async fn blocked_without_pending_question_dispatches_foreground_followup() {
     let hub = hub().await;
     let data;
@@ -180,6 +232,16 @@ async fn same_pending_question_only_notifies_once_across_followups() {
         task::save(&data, &record).unwrap();
         let before = notices(&inner).len();
         inner.mark_blocked(&root, "虚构等待原因");
+        inner.mark_blocked(&root, "fiction-worker 卡住了：不同正文 待确认");
+        assert_eq!(
+            task::load(&data, &root.id).unwrap().confirmation,
+            record.confirmation,
+            "重复阻塞不得改写结构化问题"
+        );
+        assert_eq!(
+            &notices(&inner)[before..],
+            &[format!("{} 待确认", question(&root).question.prompt)]
+        );
         for _ in 0..2 {
             let front = followup(&mut inner);
             continue_task(&mut inner, &front, &root);
