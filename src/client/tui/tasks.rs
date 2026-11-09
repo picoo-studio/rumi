@@ -1572,6 +1572,10 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         let mut action = None;
         let rendered;
         let (text, mut style) = match line {
+            Detail::StepsStart => {
+                in_steps = true;
+                continue;
+            }
             Detail::Blank => {
                 lines.push(Line::default());
                 continue;
@@ -1662,14 +1666,12 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             }
         };
         match line {
-            Detail::Head(title) if title.starts_with("步骤") || title == "步骤与进展" => {
-                in_steps = true;
-            }
             Detail::Head(_) => {
                 in_steps = false;
                 current_step_last = false;
             }
             Detail::Step(..) => {
+                in_steps = true;
                 current_step_last = step_last.contains(&index);
             }
             _ => {}
@@ -4222,7 +4224,7 @@ mod tests {
                     compact.contains(&format!("└✓{count}.step-{count:03}")),
                     "{shown}"
                 );
-                assert_eq!(compact.matches("确认范围和代价").count(), 1, "{shown}");
+                assert_eq!(compact.matches("确认范围和代价").count(), 2, "{shown}");
                 focus_answer(&mut ui, 0);
                 let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
                 terminal
@@ -7616,7 +7618,6 @@ mod tests {
             "整理发布流程",
             "范围与禁区",
             "不改 CI 配置",
-            "步骤 2/5",
             "├ ✓  1. 第1步  worker",
             "├ ●  3. 第3步",
             "├ ✗  4. 第4步",
@@ -7626,6 +7627,9 @@ mod tests {
             "alice",
         ] {
             assert!(rendered.contains(needle), "缺 {needle}\n{rendered}");
+        }
+        for redundant in ["步骤 2/5", "还剩", "卡在：", "阻塞：", "待决："] {
+            assert!(!rendered.contains(redundant), "{rendered}");
         }
         assert!(!rendered.contains("来源 slash"));
         assert!(!rendered.contains("验收结论"));

@@ -84,6 +84,7 @@ pub(super) enum Detail {
     Progress(String),
     Body(String),
     Meta(String),
+    StepsStart,
     Step(StepStatus, String),
     FoldedSteps(usize),
     Choice(usize, String),
@@ -425,7 +426,6 @@ pub(super) fn detail(
                 .filter(|row| matches!(row, Detail::Body(_)))
                 .count()
         )));
-        out.push(Detail::Head("核对：".into()));
         out.extend(checks);
     }
     if (!task.no_go.is_empty() || !task.scope_note.is_empty()) && !steps.is_empty() {
@@ -440,33 +440,28 @@ pub(super) fn detail(
                 .map(|x| Detail::Body(format!("· 不做：{x}"))),
         );
     }
-    if !steps.is_empty() || live.is_some() || task.confirmation.is_some() {
-        let done = steps
-            .iter()
-            .filter(|s| s.status == StepStatus::Done)
-            .count();
-        let current = steps
-            .iter()
-            .position(|step| Some(step.n) == target)
-            .map_or(steps.len(), |index| index + 1);
-        let remaining = steps
-            .iter()
-            .filter(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
-            .count();
-        out.push(Detail::Blank);
-        out.push(Detail::Head(if steps.is_empty() {
-            "步骤与进展".into()
+    if matches!(task.status.as_str(), "blocked" | "failed" | "error") {
+        let pending = task
+            .confirmation
+            .as_ref()
+            .filter(|c| c.answer.is_none() && !c.withdrawn);
+        let notice = if let Some(confirmation) = pending {
+            format!("待决：{}", confirmation.question.prompt.trim())
         } else {
-            format!(
-                "步骤 {done}/{} · 第 {current} 步 / 还剩 {remaining} 步 / 卡在：{}",
-                steps.len(),
-                if matches!(task.status.as_str(), "blocked" | "failed" | "error") {
-                    format!("第 {current} 步")
-                } else {
-                    "无".into()
-                }
-            )
-        }));
+            let reason = task
+                .result
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && visible_step_line(line))
+                .unwrap_or("原因未记录");
+            format!("阻塞：{}", reason.strip_prefix("卡点：").unwrap_or(reason))
+        };
+        out.push(Detail::Blank);
+        out.push(Detail::Head(notice));
+    }
+    if !steps.is_empty() || live.is_some() || task.confirmation.is_some() {
+        out.push(Detail::Blank);
+        out.push(Detail::StepsStart);
         for (index, s) in steps.iter().enumerate() {
             if !step_visible(index) {
                 if index == FRONT_VISIBLE_STEPS {
@@ -862,7 +857,7 @@ mod tests {
         task.status = "blocked".into();
         task.result = "保留最近结果".into();
         let rows = detail(&task, &task.steps, None, "");
-        assert!(!format!("{rows:?}").contains("保留最近结果"));
+        assert!(rows.contains(&Detail::Head("阻塞：保留最近结果".into())));
     }
 
     #[test]
@@ -1248,9 +1243,7 @@ mod tests {
                 .count(),
             3
         );
-        assert!(rows.contains(&Detail::Head(
-            "步骤 1/3 · 第 2 步 / 还剩 2 步 / 卡在：第 2 步".into()
-        )));
+        assert!(rows.contains(&Detail::Head("阻塞：原因未记录".into())));
         let start = rows
             .iter()
             .position(|row| matches!(row, Detail::Step(StepStatus::Running, _)))
@@ -1575,6 +1568,91 @@ mod tests {
     }
 
     #[test]
+    fn status_notice_is_state_driven_and_does_not_change_task_data() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut task = task();
+        task.result = "卡点：缺少访问权限".into();
+        let confirmation = crate::protocol::TaskConfirmation {
+            withdrawn: false,
+            step: 2,
+            question: crate::protocol::TaskQuestion {
+                id: "q".into(),
+                prompt: "选择发布范围？".into(),
+                allow_input: true,
+                ..Default::default()
+            },
+            answer: None,
+        };
+        let mut answered = confirmation.clone();
+        answered.answer = Some(crate::protocol::TaskAnswer {
+            task_id: task.id.clone(),
+            question_id: "q".into(),
+            version: String::new(),
+            submission_id: "s".into(),
+            choice: None,
+            text: "桌面".into(),
+        });
+        let mut withdrawn = confirmation.clone();
+        withdrawn.withdrawn = true;
+        for status in [
+            "inflight",
+            "tool-wait",
+            "queued",
+            "paused",
+            "accepted",
+            "blocked",
+            "failed",
+            "error",
+        ] {
+            for question in [
+                None,
+                Some(confirmation.clone()),
+                Some(answered.clone()),
+                Some(withdrawn.clone()),
+            ] {
+                for steps in [Vec::new(), steps()] {
+                    task.status = status.into();
+                    task.confirmation = question.clone();
+                    task.steps = steps;
+                    let before = serde_json::to_value(&task).unwrap();
+                    let rows = detail(&task, &task.steps, None, "");
+                    let blocked = matches!(status, "blocked" | "failed" | "error");
+                    let pending = question
+                        .as_ref()
+                        .is_some_and(|c| c.answer.is_none() && !c.withdrawn);
+                    let expected = if pending {
+                        "待决：选择发布范围？"
+                    } else {
+                        "阻塞：缺少访问权限"
+                    };
+                    assert_eq!(
+                        rows.contains(&Detail::Head(expected.into())),
+                        blocked,
+                        "{status}: {rows:?}"
+                    );
+                    assert!(!rows.iter().any(|row| matches!(row, Detail::Head(text)
+                        if text.starts_with("步骤") || text.contains("卡在：")
+                            || text.contains("还剩") || text.contains("待裁断"))));
+                    assert_eq!(serde_json::to_value(&task).unwrap(), before);
+
+                    if blocked {
+                        let mut ui = super::super::tests::sample();
+                        ui.tasks.sync(vec![task.clone()]);
+                        super::super::tasks::open_task(&mut ui, &task.id);
+                        let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
+                        terminal
+                            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                            .unwrap();
+                        let rendered = super::super::tests::frame_text(&terminal);
+                        assert!(rendered.contains(expected), "{rendered}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn acceptance_has_own_section_below_goal_without_internal_flags() {
         let mut task = task();
         task.status = "accepted".into();
@@ -1620,6 +1698,8 @@ mod tests {
 
     #[test]
     fn verification_detail_only_renders_checks_not_terminal_prose() {
+        use ratatui::{backend::TestBackend, Terminal};
+
         for status in ["done", "accepted", "blocked"] {
             for result in ["pass", "fail", "unverified"] {
                 for prose in ["已完成", "无遗留", "四项均过", "复用证据"] {
@@ -1634,8 +1714,25 @@ mod tests {
                         ..Default::default()
                     }];
                     for steps in [Vec::new(), steps()] {
+                        let before = serde_json::to_value(&task).unwrap();
                         let rows = detail(&task, &steps, None, "");
-                        assert!(rows.contains(&Detail::Head("核对：".into())));
+                        assert!(!rows.contains(&Detail::Head("核对：".into())));
+                        let todos = rows
+                            .iter()
+                            .position(|row| {
+                                *row == Detail::Head(format!(
+                                    "Todos {}/1",
+                                    usize::from(result == "pass")
+                                ))
+                            })
+                            .unwrap();
+                        assert_eq!(
+                            rows[todos + 1],
+                            Detail::Body(format!(
+                                "[{}]: original check",
+                                if result == "pass" { "x" } else { " " }
+                            ))
+                        );
                         if result == "unverified" {
                             assert!(!rows.contains(&Detail::Meta("  未验证；fixture:42".into())));
                         } else {
@@ -1645,8 +1742,28 @@ mod tests {
                                 check.label()
                             ))));
                         }
-                        assert!(!format!("{rows:?}").contains(prose));
-                        assert_eq!(task.result, prose);
+                        assert_eq!(
+                            rows.contains(&Detail::Head(format!("阻塞：{prose}"))),
+                            status == "blocked"
+                        );
+                        assert_eq!(serde_json::to_value(&task).unwrap(), before);
+                        let mut ui = super::super::tests::sample();
+                        let mut rendered_task = task.clone();
+                        rendered_task.steps = steps;
+                        ui.tasks.sync(vec![rendered_task]);
+                        super::super::tasks::open_task(&mut ui, &task.id);
+                        let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
+                        terminal
+                            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                            .unwrap();
+                        let rendered = super::super::tests::frame_text(&terminal);
+                        assert!(!rendered.contains("核对："), "{rendered}");
+                        assert!(rendered.contains("original check"), "{rendered}");
+                        assert!(
+                            rendered
+                                .contains(&format!("Todos {}/1", usize::from(result == "pass"))),
+                            "{rendered}"
+                        );
                     }
                 }
             }
@@ -1696,12 +1813,8 @@ mod tests {
         assert!(waiting > last_step);
 
         let rows = detail(&task, &[], Some("waiting"), "now");
-        assert!(rows.windows(2).any(|pair| {
-            pair == [
-                Detail::Head("步骤与进展".into()),
-                Detail::Progress("  waiting".into()),
-            ]
-        }));
+        assert!(rows.contains(&Detail::Progress("  waiting".into())));
+        assert!(!rows.contains(&Detail::Head("步骤与进展".into())));
     }
 
     #[test]
