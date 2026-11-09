@@ -1,5 +1,9 @@
 //! Hub jobs responsibility.
 
+#[cfg(test)]
+#[path = "jobs_pending_tests.rs"]
+mod pending_tests;
+
 const DISCONNECTED: &str = "断线取消";
 use super::*;
 
@@ -1914,6 +1918,14 @@ impl Inner {
             return;
         }
         let owner = crate::jobs::task::owner(&self.data, &parent);
+        // Check before archiving: a new job event can retire the original confirmation.
+        if let Some(id) = &owner {
+            if let Some(question) = self.pending_task_question(id) {
+                self.pending_gate_notice(source, id, &question);
+                self.ack_review(source);
+                return;
+            }
+        }
         let mut goal = job.goal.clone();
         if let Some(id) = &owner {
             let record = crate::jobs::task::load(&self.data, id);
@@ -1982,11 +1994,6 @@ impl Inner {
         flags.resources = job.resources.clone();
         flags.depends_on = job.depends_on.clone();
         if let Some(id) = owner {
-            if self.task_has_pending_gate(&id) {
-                self.mark_blocked(source, "任务存在待决问题，不能进入下一轮；请先处理待决后再继续。");
-                self.ack_review(source);
-                return;
-            }
             let has_active_chain = self.jobs.values().any(|active| {
                 !active.foreground
                     && !active.chat
@@ -2081,31 +2088,43 @@ impl Inner {
     }
 
     pub(super) fn task_has_pending_gate(&self, task_id: &str) -> bool {
-        if crate::jobs::task::load(&self.data, task_id)
-            .is_some_and(|record| record.status == crate::jobs::task::TaskStatus::Blocked)
-        {
-            return true;
-        }
-        self.task_has_blocked_leaf(task_id)
+        self.pending_task_question(task_id).is_some()
     }
 
-    fn task_has_blocked_leaf(&self, task_id: &str) -> bool {
-        let rows = crate::jobs::query(
-            &self.data,
-            &crate::jobs::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        let parents: HashSet<_> = rows.iter().map(|row| row.parent.as_str()).collect();
-        rows.iter().any(|row| {
-            row.scope == "room"
-                && matches!(row.kind.as_str(), "task" | "review" | "managed_task")
-                && row.phase == "blocked"
-                && !matches!(row.result.as_str(), STOPPED | DISCONNECTED)
-                && !parents.contains(row.id.as_str())
-                && crate::jobs::root(&rows, &row.id).is_some_and(|root| root.id == task_id)
-        })
+    fn pending_task_question(&self, task_id: &str) -> Option<crate::protocol::TaskQuestion> {
+        crate::jobs::task::load(&self.data, task_id)?
+            .confirmation
+            .filter(|confirmation| confirmation.answer.is_none() && !confirmation.withdrawn)
+            .map(|confirmation| confirmation.question)
+    }
+
+    fn pending_gate_notice(
+        &mut self,
+        job: &Job,
+        task_id: &str,
+        question: &crate::protocol::TaskQuestion,
+    ) {
+        let reason = format!("{} 待确认", question.prompt);
+        let key = format!("{}：{reason}", question.version);
+        let seen = crate::jobs::task::read_log(&self.data, task_id)
+            .iter()
+            .any(|line| {
+                line["event"] == "confirmation_notice"
+                    && line["job_id"] == question.id
+                    && line["note"] == key
+            });
+        if !seen {
+            crate::jobs::task::append_log(
+                &self.data,
+                task_id,
+                "confirmation_notice",
+                None,
+                &question.id,
+                &key,
+            );
+            self.note(&reason);
+        }
+        self.tell(job, Phase::Blocked, &question.prompt);
     }
 
     pub(super) fn handoff(&mut self, job: &Job, to: &str, task: &str, full: &str) {
@@ -2161,9 +2180,17 @@ impl Inner {
     }
 
     pub(super) fn mark_blocked(&mut self, job: &Job, reason: &str) {
+        let pending = crate::jobs::task::owner(&self.data, &job.id).and_then(|id| {
+            self.pending_task_question(&id)
+                .map(|question| (id, question))
+        });
         self.archive(job, "blocked", reason);
-        self.note(&format!("{} 卡住了：{reason}", shown_runner(job)));
-        self.tell(job, Phase::Blocked, reason);
+        if let Some((id, question)) = pending {
+            self.pending_gate_notice(job, &id, &question);
+        } else {
+            self.note(&format!("{} 卡住了：{reason}", shown_runner(job)));
+            self.tell(job, Phase::Blocked, reason);
+        }
     }
 
     /// 只打给静默派发方。房间正文仍是 Done / Error 那一行。
