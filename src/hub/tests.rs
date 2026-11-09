@@ -3505,6 +3505,68 @@ async fn same_person_two_devices_and_stable_reconnect() {
 }
 
 #[tokio::test]
+async fn assign_uses_editor_grants_only_for_rumi_in_room_and_dm() {
+    for dm in [false, true] {
+        for runner in [RUMI, "rumi", "copilot", "worker-fiction"] {
+            for (source, edit) in [("editor-fiction", true), ("visitor-fiction", false)] {
+                let data = scratch();
+                std::fs::write(data.join("editors.json"), r#"["editor-fiction"]"#).unwrap();
+                write_duty(&data, RUMI, crate::agent::prompt::DEFAULT_AGENT);
+                let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+                    .await
+                    .unwrap();
+                {
+                    let mut inner = hub.inner.lock().await;
+                    for name in ["workspace-fiction", "dispatch-fiction", runner] {
+                        inner.clients.insert(name.into(), Outbox::new());
+                    }
+                    inner.editor = Some("workspace-fiction".into());
+                    inner.on_dispatch(
+                        "dispatch-fiction",
+                        ClientMsg::Assign {
+                            text: "fictional authorization request".into(),
+                            runner: (!dm).then(|| runner.into()),
+                            from: Some(source.into()),
+                            to: dm.then(|| runner.into()),
+                            loop_on: Some(false),
+                            loop_max: None,
+                        },
+                    );
+                    assert_eq!(inner.jobs.len(), 1, "{dm}/{runner}/{source}");
+                    let job = inner.jobs.values().next().unwrap();
+                    let rumi = crate::protocol::is_rumi(runner);
+                    assert_eq!(job.edit, rumi && edit, "{dm}/{runner}/{source}");
+                    assert_eq!(job.rumi, rumi, "{dm}/{runner}/{source}");
+                    assert_eq!(job.asker, source);
+                    assert_eq!(job.scope, if dm { Scope::Dm } else { Scope::Room });
+                    assert!(!job.loop_on);
+                    let frames = queued_frames(&inner, "dispatch-fiction");
+                    assert!(
+                        frames.iter().any(|frame| matches!(
+                            frame,
+                            ServerMsg::Sys { text, .. }
+                                if text == &format!("从 {source} 收到：fictional authorization request")
+                        )),
+                        "{dm}/{runner}/{source}: {frames:?}"
+                    );
+                    assert!(!frames
+                        .iter()
+                        .any(|frame| matches!(frame, ServerMsg::Err { .. })));
+                    let host = if rumi { "workspace-fiction" } else { runner };
+                    assert!(queued_frames(&inner, host).iter().any(|frame| matches!(
+                        frame,
+                        ServerMsg::Job { edit: actual_edit, rumi: actual_rumi, .. }
+                            if *actual_edit == (rumi && edit) && *actual_rumi == rumi
+                    )));
+                }
+                hub.shutdown().await;
+                std::fs::remove_dir_all(data).unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn assign_posts_sys_and_job_not_a_chat_line() {
     let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
         .await
