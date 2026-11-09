@@ -1,6 +1,7 @@
-//! `rumi cron`：列出 / 查看定时任务，立即运行 / 试跑 / 暂停 / 恢复 / 删除 / 放行。
+//! `rumi cron`：列出 / 查看 / 更新定时任务，立即运行 / 试跑 / 暂停 / 恢复 / 删除 / 放行。
 //!
-//! list / show 只读 `log/cron/`；其余走 hub（静默连接 + `CronControl{from}`），不改进程。
+//! list / show 只读 `log/cron/`；更新将 JSON 局部合并后走 `CronSave`，
+//! 其余控制走 `CronControl{from}`（静默连接），不改进程。
 
 use std::path::Path;
 use std::time::Duration;
@@ -30,6 +31,7 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
         from: None,
     };
     let mut words = Vec::new();
+    let mut json = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = |flag: &str| it.next().cloned().ok_or(format!("缺少 {flag}"));
@@ -46,6 +48,7 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
             "--token" => val("--token").map(|v| opts.token = v),
             "--data" => val("--data").map(|v| opts.data = Some(v)),
             "--from" => val("--from").map(|v| opts.from = Some(v)),
+            "--json" => val("--json").map(|v| json = Some(v)),
             other if other.starts_with('-') => Err(format!("未知参数 {other}")),
             other => {
                 words.push(other.to_string());
@@ -58,6 +61,9 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
     }
     let data = crate::cli::data_dir(opts.data.as_deref());
     let log = data.join("log");
+    if json.is_some() && !matches!(words.first().map(String::as_str), Some("update")) {
+        return fail("--json 只用于 update");
+    }
     match words
         .iter()
         .map(String::as_str)
@@ -66,6 +72,34 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
     {
         [] | ["list"] => list(&log),
         ["show", id] => show(&log, id),
+        ["update", id] => {
+            let Some(path) = json else {
+                return fail("update 缺少 --json 文件路径");
+            };
+            let def = match update_def(&log, id, Path::new(&path)) {
+                Ok(def) => def,
+                Err(e) => return fail(e),
+            };
+            let from = opts
+                .from
+                .clone()
+                .unwrap_or_else(|| def.created_by.from.clone());
+            if from.trim().is_empty() {
+                return fail("缺少 --from（找不到创建人）");
+            }
+            let def = match serde_json::to_string(&def) {
+                Ok(json) => json,
+                Err(e) => return fail(e),
+            };
+            request(
+                &opts,
+                ClientMsg::CronSave {
+                    def,
+                    from: Some(from),
+                },
+            )
+            .await
+        }
         ["builtin", name] => builtin(&opts, name).await,
         ["clean", rest @ ..] => clean(&data, &opts, rest).await,
         [verb, id] => {
@@ -98,6 +132,55 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+/// 对象递归合并并检查键名，数组整体替换。
+fn merge_update(target: &mut serde_json::Value, patch: serde_json::Value) -> Result<(), String> {
+    if let serde_json::Value::Object(fields) = patch {
+        let object = target.as_object_mut().ok_or("更新字段类型不对")?;
+        for (key, value) in fields {
+            let field = object
+                .get_mut(&key)
+                .ok_or_else(|| format!("未知更新字段 {key}"))?;
+            merge_update(field, value)?;
+        }
+    } else {
+        *target = patch;
+    }
+    Ok(())
+}
+
+fn update_def(log: &Path, id: &str, path: &Path) -> Result<CronDef, String> {
+    let old = cron::load(log, id).ok_or_else(|| format!("找不到定时任务 {id}"))?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读取更新文件失败：{e}"))?;
+    let patch: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("更新 JSON 格式不对：{e}"))?;
+    let fields = patch.as_object().ok_or("更新 JSON 必须是对象")?;
+    if fields.is_empty() {
+        return Err("更新 JSON 不能为空对象".into());
+    }
+    for key in fields.keys() {
+        if !matches!(
+            key.as_str(),
+            "name"
+                | "schedule"
+                | "tz"
+                | "machine"
+                | "runner"
+                | "card"
+                | "on_miss"
+                | "on_overlap"
+                | "on_fail"
+                | "enabled"
+                | "dry_run"
+                | "confirm_first"
+        ) {
+            return Err(format!("不可更新字段 {key}"));
+        }
+    }
+    let mut merged = serde_json::to_value(old).map_err(|e| e.to_string())?;
+    merge_update(&mut merged, patch)?;
+    serde_json::from_value(merged).map_err(|e| format!("更新字段类型不对：{e}"))
 }
 
 fn line(def: &CronDef) -> String {
@@ -297,11 +380,138 @@ fn print_help() {
     println!(
         "rumi cron [list]\n\
          rumi cron show <id>\n\
+         rumi cron update <id> --json <文件> [--from 名字] [--data DIR] [--host H --port P --token T]\n\
          rumi cron run|dry|pause|resume|delete|approve <id> [--from 名字] [--host H --port P --token T]\n\
          \n\
          rumi cron builtin daily-archive --from 名字   安装内置「每日归档清理+分析」（默认 03:00、首次待放行）\n\
          rumi cron clean plan | archive [日期] | verify <日期> | remove <日期>\n\
          \n\
-         run 立即运行一次；dry 试跑（只出清单与分析，不动数据）；approve 放行待确认的首次运行。"
+         run 立即运行一次；dry 试跑（只出清单与分析，不动数据）；approve 放行待确认的首次运行。\n\
+         update 仅更新已有 id；从 --data 的定义合并 JSON 后交 hub 校验所有者并保存，不直接改文件。\n\
+         可更新 name/schedule/tz/machine/runner/card/on_miss/on_overlap/on_fail/enabled/dry_run/confirm_first。\n\
+         对象局部合并，数组整体替换（[] 清空）；省略项不变；运行史、创建信息不可修改。\n\
+         例：{{\"card\":{{\"goal\":\"新的目标\",\"acceptance\":[\"完成检查\"],\"steps\":[{{\"n\":1,\"title\":\"检查\"}}]}},\"schedule\":{{\"expr\":\"0 9 * * *\"}}}}"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::cron::{CardStep, CardTemplate, CreatedBy};
+
+    #[tokio::test]
+    async fn update_entry_saves_through_hub_and_rejects_non_owner() {
+        let data = std::env::temp_dir().join(format!("rumi-cron-entry-{}", crate::protocol::nid()));
+        let hub = crate::hub::start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let log = data.join("log");
+        let old = CronDef {
+            id: "c-fiction".into(),
+            name: "虚构更新".into(),
+            created_by: CreatedBy {
+                from: "fictional-owner".into(),
+                at: 123,
+                ..Default::default()
+            },
+            fail_streak: 2,
+            ..Default::default()
+        };
+        cron::save(&log, &old).unwrap();
+        let path = data.join("patch.json");
+        std::fs::write(&path, r#"{"card":{"goal":"经 CLI 更新"}}"#).unwrap();
+        let mut args = vec![
+            "update".into(),
+            old.id.clone(),
+            "--json".into(),
+            path.to_string_lossy().into_owned(),
+            "--data".into(),
+            data.to_string_lossy().into_owned(),
+            "--port".into(),
+            hub.addr.port().to_string(),
+            "--from".into(),
+            "fictional-other".into(),
+        ];
+        assert_eq!(entry(&args).await, 1);
+        assert_eq!(cron::load(&log, &old.id).unwrap(), old);
+        args.truncate(args.len() - 2);
+        assert_eq!(entry(&args).await, 0);
+        let updated = cron::load(&log, &old.id).unwrap();
+        assert_eq!(updated.card.goal, "经 CLI 更新");
+        assert_eq!(updated.created_by.from, old.created_by.from);
+        assert_eq!(updated.fail_streak, old.fail_streak);
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn update_merges_card_and_schedule_without_losing_state() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-cron-update-{}", crate::protocol::nid()));
+        let log = data.join("log");
+        let old = CronDef {
+            id: "c-fiction".into(),
+            name: "虚构例行检查".into(),
+            machine: "fictional-node".into(),
+            card: CardTemplate {
+                goal: "旧目标".into(),
+                no_go: vec!["保留限制".into()],
+                steps: vec![CardStep {
+                    n: 1,
+                    title: "旧步骤".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            created_by: CreatedBy {
+                from: "fictional-owner".into(),
+                at: 123,
+                ..Default::default()
+            },
+            fail_streak: 2,
+            ..Default::default()
+        };
+        cron::save(&log, &old).unwrap();
+        let path = data.join("patch.json");
+        std::fs::write(
+            &path,
+            r#"{"card":{"goal":"新目标","steps":[{"n":2,"title":"新步骤"}],"acceptance":["新验收"]},"schedule":{"expr":"@every 2h"}}"#,
+        )
+        .unwrap();
+        let updated = update_def(&log, &old.id, &path).unwrap();
+        assert_eq!(updated.card.goal, "新目标");
+        assert_eq!(updated.card.steps.len(), 1);
+        assert_eq!(updated.card.steps[0].n, 2);
+        assert_eq!(updated.card.acceptance, vec!["新验收"]);
+        assert_eq!(updated.card.no_go, old.card.no_go);
+        assert_eq!(updated.schedule.expr, "@every 2h");
+        assert_eq!(updated.id, old.id);
+        assert_eq!(updated.created_by, old.created_by);
+        assert_eq!(updated.fail_streak, 2);
+        assert_eq!(updated.machine, old.machine);
+        assert_eq!(cron::load(&log, &old.id).unwrap(), old);
+        std::fs::write(&path, r#"{"card":{"steps":[]}}"#).unwrap();
+        assert!(update_def(&log, &old.id, &path)
+            .unwrap()
+            .card
+            .steps
+            .is_empty());
+        for invalid in [
+            r#"{"id":"other"}"#,
+            r#"{"created_by":{"from":"other"}}"#,
+            r#"{"runs":[]}"#,
+            r#"{"card":{"gaol":"typo"}}"#,
+            r#"{"schedule":null}"#,
+            r#"{"enabled":"yes"}"#,
+            "[]",
+            "{}",
+            "{",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(update_def(&log, &old.id, &path).is_err(), "{invalid}");
+        }
+        assert!(update_def(&log, "c-absent", &path).is_err());
+        assert!(update_def(&log, &old.id, &data.join("absent.json")).is_err());
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }

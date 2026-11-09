@@ -518,14 +518,18 @@ impl Inner {
         if def.id.trim().is_empty() {
             def.id = format!("c-{}", nid());
         }
-        if let Some(old) = cron::load(&log, &def.id) {
+        let updating = if let Some(old) = cron::load(&log, &def.id) {
             if old.created_by.from != who {
-                return Err("同名 id 已被别人占用".into());
+                return Err("不是创建人，不能更新定时任务".into());
             }
             def.runs = old.runs;
             def.last_due = old.last_due;
             def.fail_streak = old.fail_streak;
-        }
+            def.created_by = old.created_by;
+            true
+        } else {
+            false
+        };
         let now = now_ms() as i64;
         def.created_by.from = who.to_string();
         if def.created_by.at <= 0 {
@@ -546,8 +550,10 @@ impl Inner {
             "未排期".into()
         };
         Ok(format!(
-            "已创建定时任务「{}」：{}，下次运行 {next}",
-            def.name, def.schedule.human
+            "已{}定时任务「{}」：{}，下次运行 {next}",
+            if updating { "更新" } else { "创建" },
+            def.name,
+            def.schedule.human
         ))
     }
 }
@@ -627,6 +633,75 @@ mod tests {
     use super::*;
 
     const MIN: i64 = 60_000;
+
+    #[tokio::test]
+    async fn cron_put_update_preserves_history_and_owner() {
+        let data = std::env::temp_dir().join(format!("rumi-cron-put-{}", nid()));
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let log = data.join("log");
+        let mut inner = hub.inner.lock().await;
+        let mut def = CronDef {
+            id: "c-fiction".into(),
+            name: "虚构巡检".into(),
+            machine: "fictional-node".into(),
+            ..Default::default()
+        };
+        assert!(inner
+            .cron_put("fictional-owner", &serde_json::to_string(&def).unwrap())
+            .unwrap()
+            .starts_with("已创建"));
+        let mut old = cron::load(&log, &def.id).unwrap();
+        old.created_by.kind = "slash".into();
+        old.created_by.at = 123;
+        old.last_due = 456;
+        old.fail_streak = 2;
+        old.runs.push(CronRun {
+            run_id: "r-fiction".into(),
+            cron_id: old.id.clone(),
+            status: RunStatus::Failed,
+            ..Default::default()
+        });
+        cron::save(&log, &old).unwrap();
+        def.card.goal = "更新后的目标".into();
+        def.card.acceptance = vec!["虚构检查通过".into()];
+        def.card.steps = vec![crate::jobs::cron::CardStep {
+            n: 1,
+            title: "检查虚构节点".into(),
+            ..Default::default()
+        }];
+        def.schedule.expr = "@every 2h".into();
+        def.created_by.from = "forged-owner".into();
+        def.created_by.at = 999;
+        def.created_by.kind = "forged".into();
+        let json = serde_json::to_string(&def).unwrap();
+        let before = std::fs::read(cron::dir(&log).join(format!("{}.json", def.id))).unwrap();
+        assert!(inner
+            .cron_put("fictional-other", &json)
+            .unwrap_err()
+            .contains("不是创建人"));
+        assert_eq!(
+            std::fs::read(cron::dir(&log).join(format!("{}.json", def.id))).unwrap(),
+            before
+        );
+        assert!(inner
+            .cron_put("fictional-owner", &json)
+            .unwrap()
+            .starts_with("已更新"));
+        let updated = cron::load(&log, &def.id).unwrap();
+        assert_eq!(updated.id, old.id);
+        assert_eq!(updated.runs, old.runs);
+        assert_eq!(updated.last_due, old.last_due);
+        assert_eq!(updated.fail_streak, old.fail_streak);
+        assert_eq!(updated.created_by, old.created_by);
+        assert_eq!(updated.card, def.card);
+        assert_eq!(updated.schedule.expr, def.schedule.expr);
+        assert_eq!(updated.schedule.human, cron_expr::human(&def.schedule.expr));
+        assert!(updated.next_run > now_ms() as i64);
+        drop(inner);
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     fn daily(next_run: i64, last_due: i64) -> CronDef {
         CronDef {
