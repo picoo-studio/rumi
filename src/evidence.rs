@@ -424,7 +424,13 @@ impl Store {
                 "key": entry.key, "source": entry.source, "object": entry.object,
                 "version": entry.version, "summary": entry.summary,
                 "fetched_at": entry.fetched_at,
-                "version_status": if matched { "未变" } else if current.is_some() { "已变，需重取" } else { "当前版本不可验证，需重取" },
+                "version_status": if matched {
+                    "未变"
+                } else if current.is_some() {
+                    "已失效（仅供定位/历史记录，需重取后方可用于当前结论）"
+                } else {
+                    "已失效（仅供定位/历史记录；当前版本未知，需重取后方可用于当前结论）"
+                },
                 "comparison": format!("当前版本 {}，取于版本 {}", current.as_deref().unwrap_or("未知"), entry.version.as_deref().unwrap_or("无")),
             });
             if let Some(cursor) = &entry.cursor {
@@ -723,7 +729,7 @@ mod tests {
         }
         store.upsert(&entries, None).unwrap();
         let prompt = store.inject(&fixture.0, "coder", original).unwrap();
-        assert!(prompt.contains("已变，需重取"));
+        assert!(prompt.contains("已失效（仅供定位/历史记录，需重取后方可用于当前结论）"));
         assert!(prompt.contains("当前版本"));
         assert!(!prompt.contains("/unrelated/repo"));
         assert!(!prompt.contains("unverifiable"));
@@ -773,7 +779,7 @@ mod tests {
         assert!(store
             .inject(&fixture.0, "coder", fixture.prompt())
             .unwrap()
-            .contains("已变，需重取"));
+            .contains("已失效（仅供定位/历史记录，需重取后方可用于当前结论）"));
     }
 
     #[test]
@@ -794,7 +800,7 @@ mod tests {
             .contains("file summary"));
         fs::write(path, "// modified\n").unwrap();
         let changed = store.inject(&fixture.0, "", fixture.prompt()).unwrap();
-        assert!(changed.contains("已变，需重取"));
+        assert!(changed.contains("已失效（仅供定位/历史记录，需重取后方可用于当前结论）"));
         assert!(changed.contains(&version));
     }
 
