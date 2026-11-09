@@ -84,6 +84,7 @@ mod tests {
         flags.foreground = foreground;
         flags.loop_on = false;
         flags.submission_id = format!("request-{runner}");
+        flags.resources = vec![format!("resource-{runner}")];
         inner
             .assign(runner, Scope::Room, "alice", None, runner.into(), flags)
             .unwrap()
@@ -155,12 +156,12 @@ mod tests {
             assert_eq!(published(&inner).slots[0], Some(wait));
             pulse(&mut inner, "a", &a, &ExecutionState::Running);
             assert_eq!(published(&inner).slots[0], Some(ExecutionState::Running));
-            inner.finish_inflight("a", &a, Phase::Done, "完成".into());
+            inner.finish_inflight("a", &a, Phase::Done, "结论：完成".into());
             assert_eq!(published(&inner).queued, 0);
             assert_eq!(published(&inner).slots.iter().flatten().count(), 3);
             assert!(inner.jobs[&d].life == Life::Inflight);
             for (runner, id) in [("b", b), ("c", c), ("d", d)] {
-                inner.finish_inflight(runner, &id, Phase::Done, "完成".into());
+                inner.finish_inflight(runner, &id, Phase::Done, "结论：完成".into());
             }
             assert!(published(&inner).slots.iter().all(Option::is_none));
             assert!(inner.jobs[&front].life == Life::Inflight);

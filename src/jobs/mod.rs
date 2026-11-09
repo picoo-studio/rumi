@@ -98,6 +98,29 @@ pub(crate) fn phase_name(phase: Phase) -> &'static str {
 /// 最近的在前。目录不存在就返回空，不创建。
 pub fn query(data: &Path, q: &JobQuery) -> Vec<JobRecord> {
     let mut rows = load_all(data);
+    // A merged plan is committed in one task snapshot, before any execution exists.
+    for record in task::list(data) {
+        if record.merged_from.is_empty() || rows.iter().any(|row| row.id == record.id) {
+            continue;
+        }
+        rows.push(JobRecord {
+            submission_id: record.source.submission_id,
+            id: record.id,
+            from: record.source.from,
+            runner: record.runner,
+            phase: "planned".into(),
+            snippet: record.title,
+            task: record.goal,
+            result: String::new(),
+            created_ms: record.created_ms,
+            updated_ms: record.created_ms,
+            parent: String::new(),
+            iter: 0,
+            kind: "managed_task".into(),
+            scope: record.scope,
+        });
+    }
+    rows.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
     if let Some(id) = q.id.as_deref() {
         rows.retain(|row| row.id == id);
         return rows;

@@ -18,7 +18,7 @@ pub(crate) fn key(hist: &Hist) -> Option<String> {
         Hist::Prog {
             job_id, phase, ts, ..
         } => Some(format!("job:{job_id}:{phase:?}:{ts}")),
-        Hist::Sys { .. } => None,
+        Hist::Sys { .. } | Hist::TaskMerged { .. } => None,
     }
 }
 

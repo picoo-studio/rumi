@@ -38,6 +38,7 @@ pub(super) struct Inner {
     /// Present for every non-silent socket, keyed like `clients`.
     seats: HashMap<String, Seat>,
     seat_gen: u64,
+    device_probes: HashMap<String, devices::Probe>,
     agents: HashSet<String>,
     /// Mounted agent name -> owner and optional place. Not a peer. Kept across disconnect.
     mounts: HashMap<String, crate::agent::backends::Mount>,
@@ -119,6 +120,7 @@ pub async fn start_hub(
         silent: HashSet::new(),
         seats: HashMap::new(),
         seat_gen: 0,
+        device_probes: HashMap::new(),
         agents: HashSet::new(),
         mounts,
         ready: HashSet::new(),
@@ -229,9 +231,21 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                                 Ok(_) => {}
                             }
                         }
+                        let probe = matches!(&m, ClientMsg::Devices {
+                            action: crate::protocol::DeviceAction::Ping, ..
+                        });
                         let next = h.on_client(&who, m);
                         h.deliver_reviews();
                         seat = Some((next, gen));
+                        if probe {
+                            let hub = Arc::downgrade(&hub);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(devices::PROBE_WAIT).await;
+                                if let Some(hub) = hub.upgrade() {
+                                    hub.lock().await.expire_device_probes();
+                                }
+                            });
+                        }
                     }
                     Err(e) => {
                         if skippable_frame(&e) {
@@ -265,6 +279,7 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
 
 mod clear;
 mod cron;
+mod devices;
 mod dispatch;
 mod history;
 mod jobs;

@@ -124,7 +124,7 @@ fn step_progress_text(line: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// 只展示已记录的执行事件，不把待办计划冒充为已发生步骤。
+/// 计划决定步骤总数；执行证据由步骤摘要承载，不生成额外步骤。
 pub(super) fn steps_or_plan(task: &Task, _plan: Option<&[Todo]>) -> Vec<TaskStep> {
     task.steps.clone()
 }
@@ -445,11 +445,27 @@ pub(super) fn detail(
             .iter()
             .filter(|s| s.status == StepStatus::Done)
             .count();
+        let current = steps
+            .iter()
+            .position(|step| Some(step.n) == target)
+            .map_or(steps.len(), |index| index + 1);
+        let remaining = steps
+            .iter()
+            .filter(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
+            .count();
         out.push(Detail::Blank);
         out.push(Detail::Head(if steps.is_empty() {
             "步骤与进展".into()
         } else {
-            format!("步骤 {done}/{}", steps.len())
+            format!(
+                "步骤 {done}/{} · 第 {current} 步 / 还剩 {remaining} 步 / 卡在：{}",
+                steps.len(),
+                if matches!(task.status.as_str(), "blocked" | "failed" | "error") {
+                    format!("第 {current} 步")
+                } else {
+                    "无".into()
+                }
+            )
         }));
         for (index, s) in steps.iter().enumerate() {
             if !step_visible(index) {
@@ -468,9 +484,15 @@ pub(super) fn detail(
             } else {
                 format!("  {agent}")
             };
-            let title = super::net_apply::normalize_step_progress_text(&s.title);
+            let safe_title = s
+                .title
+                .lines()
+                .filter(|line| visible_step_line(line))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let title = super::net_apply::normalize_step_progress_text(&safe_title);
             let title = if title.is_empty() {
-                s.title.as_str()
+                safe_title.as_str()
             } else {
                 title.as_str()
             };
@@ -484,13 +506,14 @@ pub(super) fn detail(
                     span(s, crate::protocol::now_ms())
                 ),
             ));
-            if !s.summary.is_empty()
-                && visible_step_line(&s.summary)
-                && s.summary.trim() != "过"
-                && !(s.status == StepStatus::Failed && s.summary.trim() == "失败")
-                && live != Some(s.summary.as_str())
-            {
-                out.push(Detail::Meta(format!("  {}", s.summary)));
+            for line in s.summary.lines().filter(|line| visible_step_line(line)) {
+                if !line.trim().is_empty()
+                    && line.trim() != "过"
+                    && !(s.status == StepStatus::Failed && line.trim() == "失败")
+                    && live != Some(line)
+                {
+                    out.push(Detail::Meta(format!("  {line}")));
+                }
             }
             if s.status == StepStatus::Running {
                 if let Some(live) = live.take() {
@@ -1067,11 +1090,12 @@ mod tests {
                 StepStatus::Failed,
                 "✗  1. 检查失败路径  worker".into(),
             )));
-            assert_eq!(
-                rows.contains(&Detail::Meta(format!("  {summary}"))),
-                summary.trim() != "失败",
-                "{rows:?}",
-            );
+            for line in summary.lines().filter(|line| line.trim() != "失败") {
+                assert!(
+                    rows.contains(&Detail::Meta(format!("  {line}"))),
+                    "{rows:?}"
+                );
+            }
             assert!(rows.contains(&Detail::Progress("  失败".into())));
             assert_eq!(steps[0].summary, summary);
         }
@@ -1197,6 +1221,56 @@ mod tests {
             ..Todo::default()
         }];
         assert!(steps_or_plan(&task, None).is_empty());
+    }
+
+    #[test]
+    fn plan_evidence_is_dim_metadata_and_does_not_change_progress_or_leak_controls() {
+        let mut task = task();
+        task.status = "blocked".into();
+        task.steps = steps();
+        task.steps[0].status = StepStatus::Done;
+        task.steps[1].status = StepStatus::Running;
+        task.cursor = 2;
+        task.steps[1].summary = [
+            "#2 · 修改 fixture.rs · 过",
+            "RUMI_LOOP {\"decision\":\"continue\"}",
+            "计划变更：+1 步，原因：补充反向用例",
+            "acceptance_done",
+            "闭环继续",
+            "验收结论：通过",
+            "cargo test fixture: passed",
+        ]
+        .join("\n");
+        let rows = detail(&task, &steps_or_plan(&task, None), None, "");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, Detail::Step(..)))
+                .count(),
+            3
+        );
+        assert!(rows.contains(&Detail::Head(
+            "步骤 1/3 · 第 2 步 / 还剩 2 步 / 卡在：第 2 步".into()
+        )));
+        let start = rows
+            .iter()
+            .position(|row| matches!(row, Detail::Step(StepStatus::Running, _)))
+            .unwrap();
+        assert_eq!(
+            rows[start + 1],
+            Detail::Meta("  #2 · 修改 fixture.rs · 过".into())
+        );
+        assert_eq!(
+            rows[start + 2],
+            Detail::Meta("  计划变更：+1 步，原因：补充反向用例".into())
+        );
+        assert_eq!(
+            rows[start + 3],
+            Detail::Meta("  cargo test fixture: passed".into())
+        );
+        let rendered = format!("{rows:?}");
+        for forbidden in ["RUMI_LOOP", "acceptance_done", "闭环继续", "验收结论"] {
+            assert!(!rendered.contains(forbidden));
+        }
     }
 
     #[test]

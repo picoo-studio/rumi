@@ -132,7 +132,10 @@ impl Inner {
 
 pub(super) fn hist_ts(h: &Hist) -> u64 {
     match h {
-        Hist::Sys { ts, .. } | Hist::Msg { ts, .. } | Hist::Prog { ts, .. } => *ts,
+        Hist::Sys { ts, .. }
+        | Hist::TaskMerged { ts, .. }
+        | Hist::Msg { ts, .. }
+        | Hist::Prog { ts, .. } => *ts,
     }
 }
 

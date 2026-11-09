@@ -380,6 +380,41 @@ mod boundary_tests {
     use crate::client::tui::tests::*;
 
     #[test]
+    fn device_tools_at_list_and_enter_preserve_the_exact_device_target() {
+        let mut ui = sample();
+        let a = crate::protocol::device_agent_target("alice", "desk-a", "alice");
+        let b = crate::protocol::device_agent_target("alice", "desk-b", "alice");
+        ui.backends = [a.clone(), b.clone()]
+            .into_iter()
+            .map(|name| Backend {
+                name,
+                owner: "alice".into(),
+                state: "online".into(),
+                cwd: String::new(),
+                context: String::new(),
+            })
+            .collect();
+        ui.input = "@".into();
+        ui.cursor = 1;
+        let candidates: Vec<_> = hits(&ui).into_iter().map(|h| h.replace).collect();
+        assert!(candidates.contains(&format!("@{a} ")));
+        assert!(candidates.contains(&format!("@{b} ")));
+        ui.input = format!("@{b} run on desk-b");
+        ui.cursor = ui.input.chars().count();
+        assert!(
+            matches!(agent_route(&ui, &ui.input), Some(AgentRoute::Peer(ref name)) if name == &b)
+        );
+        let (tx, mut rx) = mpsc::channel(2);
+        let text = ui.input.clone();
+        handle_cmd(&mut ui, &text, Some(&tx), &mut None);
+        assert!(matches!(rx.try_recv().unwrap(),
+            ClientMsg::Say { runner:Some(target), ask:true, .. } if target == b));
+        ui.backends.clear();
+        assert!(matches!(agent_route(&ui, &format!("@{b} retry")),
+            Some(AgentRoute::Bad(ref reason)) if reason.contains("不在线")));
+    }
+
+    #[test]
     fn tab_prefers_completion_and_backtab_selects_previous() {
         let mut ui = sample();
         for (input, completed) in [

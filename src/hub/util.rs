@@ -94,11 +94,11 @@ pub(super) fn canon_agent(name: &str) -> Option<String> {
     if crate::protocol::is_rumi(name) {
         return Some(RUMI.to_string());
     }
-    valid_name(name).then(|| name.to_string())
+    (valid_name(name) || crate::protocol::is_device_agent_target(name)).then(|| name.to_string())
 }
 
 pub(super) fn shown_runner(job: &Job) -> String {
-    if job.rumi {
+    if job.rumi && !crate::protocol::is_device_agent_target(&job.runner) {
         RUMI.to_string()
     } else {
         job.runner.clone()

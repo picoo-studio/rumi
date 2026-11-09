@@ -113,33 +113,45 @@ pub(super) async fn net_loop(
     mut rx: mpsc::Receiver<ClientMsg>,
     notes: mpsc::UnboundedSender<Note>,
 ) {
-    let why = loop {
-        tokio::select! {
-            biased;
-            msg = rx.recv() => {
-                match msg {
-                    Some(msg) => {
-                        if let Err(e) = write_msg(&mut write, &msg).await {
-                            break format!("写出失败 ({e})");
+    let why = 'connection: loop {
+        // read_exact is not cancellation-safe: keep this future across outgoing messages.
+        let incoming = read_msg::<ServerMsg>(&mut read);
+        tokio::pin!(incoming);
+        loop {
+            tokio::select! {
+                biased;
+                msg = rx.recv() => {
+                    match msg {
+                        Some(msg) => {
+                            if let Err(e) = write_msg(&mut write, &msg).await {
+                                break 'connection format!("写出失败 ({e})");
+                            }
                         }
+                        None => return,
                     }
-                    None => return,
                 }
-            }
-            incoming = read_msg::<ServerMsg>(&mut read) => {
-                match incoming {
-                    Ok(msg) => {
-                        if notes.send(Note::Srv(msg)).is_err() {
-                            return;
+                result = &mut incoming => {
+                    match result {
+                        Ok(ServerMsg::DevicePing { id }) => {
+                            if let Err(e) = write_msg(&mut write, &ClientMsg::DevicePong { id }).await {
+                                break 'connection format!("设备回执写出失败 ({e})");
+                            }
+                            continue 'connection;
+                        }
+                        Ok(msg) => {
+                            if notes.send(Note::Srv(msg)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            if skippable_frame(&e) {
+                                crate::log_err_here(&format!("坏帧，丢掉: {e}"));
+                                continue 'connection;
+                            }
+                            break 'connection read_why(&e);
                         }
                     }
-                    Err(e) => {
-                        if skippable_frame(&e) {
-                            crate::log_err_here(&format!("坏帧，丢掉: {e}"));
-                            continue;
-                        }
-                        break read_why(&e);
-                    }
+                    continue 'connection;
                 }
             }
         }
@@ -162,6 +174,126 @@ pub(super) fn read_why(e: &std::io::Error) -> String {
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
+    use std::{future::Future, task::Poll};
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn device_tools_network_answers_probes_without_chat_or_model() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, accepted) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let (read, write) = client.unwrap().into_split();
+        let (mut server_read, mut server_write) = accepted.unwrap().0.into_split();
+        let (_tx, rx) = mpsc::channel(2);
+        let (notes, mut events) = mpsc::unbounded_channel();
+        let network = tokio::spawn(net_loop(read, write, rx, notes));
+        write_msg(
+            &mut server_write,
+            &ServerMsg::DevicePing { id: "nonce".into() },
+        )
+        .await
+        .unwrap();
+        let ack: ClientMsg =
+            tokio::time::timeout(Duration::from_secs(2), read_msg(&mut server_read))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(ack, ClientMsg::DevicePong { id } if id == "nonce"));
+        write_msg(
+            &mut server_write,
+            &ServerMsg::Sys {
+                text: "aligned".into(),
+                ts: 1,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(events.recv().await.unwrap(),
+            Note::Srv(ServerMsg::Sys { text, .. }) if text == "aligned"));
+        server_write.shutdown().await.unwrap();
+        network.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn outgoing_messages_preserve_partial_incoming_frames() {
+        let frame = crate::wire::frame_of(&ServerMsg::Sys {
+            text: "fragmented 中文".into(),
+            ts: 1700000000000,
+        })
+        .unwrap();
+        let body_cut = frame.windows(4).position(|w| w == b"\":17").unwrap();
+        assert_eq!(
+            u32::from_le_bytes(frame[body_cut..body_cut + 4].try_into().unwrap()),
+            925973026
+        );
+        for cut in [body_cut, 1, 2, 3, 4, frame.len() - 1] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client, accepted) = tokio::join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept()
+            );
+            let (read, write) = client.unwrap().into_split();
+            let (mut server_read, mut server_write) = accepted.unwrap().0.into_split();
+            server_write.write_all(&frame[..cut]).await.unwrap();
+            read.readable().await.unwrap();
+            let (tx, rx) = mpsc::channel(2);
+            let (notes, mut events) = mpsc::unbounded_channel();
+            let network = net_loop(read, write, rx, notes);
+            tokio::pin!(network);
+            std::future::poll_fn(|cx| {
+                assert!(network.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            tx.send(ClientMsg::Say {
+                text: "while receiving".into(),
+                ask: false,
+                runner: None,
+                id: String::new(),
+            })
+            .await
+            .unwrap();
+            let server = async {
+                assert!(matches!(
+                    read_msg::<ClientMsg>(&mut server_read).await.unwrap(),
+                    ClientMsg::Say { .. }
+                ));
+                server_write.write_all(&frame[cut..]).await.unwrap();
+                let junk = crate::wire::frame_of(&serde_json::json!({"t": "unknown"})).unwrap();
+                server_write.write_all(&junk).await.unwrap();
+                write_msg(
+                    &mut server_write,
+                    &ServerMsg::Sys {
+                        text: "still aligned".into(),
+                        ts: 2,
+                    },
+                )
+                .await
+                .unwrap();
+                server_write.shutdown().await.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(&mut network, server);
+            })
+            .await
+            .expect("fragmented exchange timed out");
+            assert!(
+                matches!(
+                    events.try_recv().unwrap(),
+                    Note::Srv(ServerMsg::Sys { text, ts: 1700000000000 })
+                        if text == "fragmented 中文"
+                ),
+                "lost partial frame at byte {cut}"
+            );
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                Note::Srv(ServerMsg::Sys { text, ts: 2 }) if text == "still aligned"
+            ));
+            assert!(matches!(events.try_recv().unwrap(), Note::Down(_)));
+        }
+    }
 
     #[test]
     fn drop_keeps_the_io_reason() {

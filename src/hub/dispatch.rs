@@ -32,6 +32,23 @@ impl Inner {
     }
 
     pub(super) fn on_client(&mut self, name: &str, msg: ClientMsg) -> String {
+        match msg {
+            ClientMsg::Devices {
+                id,
+                action,
+                target,
+                text,
+                from,
+            } => {
+                self.devices_request(name, id, action, target, text, from);
+                return name.into();
+            }
+            ClientMsg::DevicePong { id } => {
+                self.device_pong(name, &id);
+                return name.into();
+            }
+            _ => {}
+        }
         if self.silent.contains(name) {
             return self.on_dispatch(name, msg);
         }
@@ -99,6 +116,7 @@ impl Inner {
             msg => (msg, Vec::new()),
         };
         match msg {
+            ClientMsg::Devices { .. } | ClientMsg::DevicePong { .. } => unreachable!(),
             ClientMsg::TaskAnswerWithdraw { answer } => {
                 let reply = self.withdraw_task_answer(&who, &answer);
                 self.send_to(
@@ -127,6 +145,53 @@ impl Inner {
             ClientMsg::Tasks => {
                 self.task_subscribers.insert(name.to_string());
                 self.send_tasks(name);
+            }
+            ClientMsg::TaskMerge {
+                goal,
+                sources,
+                runner,
+                to,
+            } => {
+                match crate::jobs::task::merge(
+                    &self.data,
+                    &who,
+                    &goal,
+                    &runner,
+                    to.as_deref(),
+                    &sources,
+                ) {
+                    Ok(record) => {
+                        let text = format!("已合并 {} 个任务为 {}：{}；来源已从清单移除，记录和在途执行保留。新任务待开始。", sources.len(), record.id, record.title);
+                        if let Some(peer) = to {
+                            let ts = now_ms();
+                            self.push_dm(
+                                &who,
+                                &peer,
+                                Hist::TaskMerged {
+                                    scope: Scope::Dm,
+                                    asker: who.clone(),
+                                    to: Some(peer.clone()),
+                                    text: text.clone(),
+                                    ts,
+                                },
+                            );
+                            let msg = ServerMsg::TaskMerged {
+                                scope: Scope::Dm,
+                                asker: who.clone(),
+                                to: Some(peer.clone()),
+                                text,
+                                ts,
+                            };
+                            self.send_person(&who, &msg);
+                            self.send_person(&peer, &msg);
+                        } else {
+                            self.note(&text);
+                        }
+                        self.publish_tasks();
+                        self.send_tasks(name);
+                    }
+                    Err(message) => self.send_to(name, &ServerMsg::Err { message }),
+                }
             }
             ClientMsg::Crons => {
                 self.cron_subscribers.insert(name.to_string());
@@ -901,6 +966,13 @@ impl Inner {
     }
 
     pub(super) fn resolve_runner(&self, explicit: Option<&str>) -> Result<String, String> {
+        if let Some(target) = explicit
+            .map(str::trim)
+            .filter(|target| target.contains('/'))
+        {
+            self.qualified_host(target)?;
+            return Ok(target.into());
+        }
         let explicit = explicit.map(|name| {
             let name = name.trim();
             if crate::protocol::is_rumi(name) {

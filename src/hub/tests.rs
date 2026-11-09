@@ -12,6 +12,274 @@ struct Conn {
     w: tokio::net::tcp::OwnedWriteHalf,
 }
 
+#[tokio::test]
+async fn task_merge_hub_system_notice_preserves_sources_and_rechecks_queue() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    {
+        let mut inner = hub.inner.lock().await;
+        for name in ["owner", "worker-a", "worker-b", "worker-c"] {
+            inner.clients.insert(name.into(), Outbox::new());
+        }
+        inner.on_client("owner", ClientMsg::Tasks);
+        let mut source_ids = Vec::new();
+        for runner in ["worker-a", "worker-b"] {
+            let mut flags = AskFlags::task(None);
+            flags.managed = true;
+            flags.loop_on = false;
+            flags.resources = vec!["shared".into()];
+            source_ids.push(
+                inner
+                    .assign(runner, Scope::Room, "owner", None, runner.into(), flags)
+                    .unwrap(),
+            );
+        }
+        assert!(inner.jobs[&source_ids[0]].life == Life::Inflight);
+        assert!(inner.jobs[&source_ids[1]].life == Life::Queued);
+        let before: Vec<_> = source_ids
+            .iter()
+            .map(|id| crate::jobs::task::load(&data, id).unwrap())
+            .collect();
+        let room_len = inner.room.len();
+        inner.on_client(
+            "owner",
+            ClientMsg::TaskMerge {
+                goal: "merged theme".into(),
+                sources: source_ids.clone(),
+                runner: "worker-c".into(),
+                to: None,
+            },
+        );
+        assert_eq!(inner.room.len(), room_len + 1);
+        assert!(
+            matches!(inner.room.back(), Some(Hist::Sys { text, .. }) if text.contains("已合并"))
+        );
+        assert!(!inner
+            .room
+            .iter()
+            .any(|line| matches!(line, Hist::Msg { .. })));
+        for (index, id) in source_ids.iter().enumerate() {
+            assert_eq!(crate::jobs::task::load(&data, id).unwrap(), before[index]);
+            assert!(inner.jobs.contains_key(id));
+        }
+        let tasks = inner.clients["owner"]
+            .inner
+            .lock()
+            .unwrap()
+            .q
+            .iter()
+            .rev()
+            .find_map(
+                |item| match serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap() {
+                    ServerMsg::Tasks { tasks, .. } => Some(tasks),
+                    _ => None,
+                },
+            )
+            .unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, "planned");
+        let merged = tasks[0].id.clone();
+        inner
+            .update_task("owner", &merged, None, Some(Vec::new()), None)
+            .unwrap();
+        inner
+            .control_task("owner", &merged, crate::protocol::TaskAction::Start)
+            .unwrap();
+        let queued = inner
+            .jobs
+            .values()
+            .find(|job| crate::jobs::task::owner(&data, &job.id).as_deref() == Some(&merged))
+            .unwrap()
+            .id
+            .clone();
+        assert!(inner.jobs[&queued].life == Life::Queued);
+        inner.finish_inflight("worker-a", &source_ids[0], Phase::Done, "结论：完成".into());
+        assert!(inner.jobs[&source_ids[1]].life == Life::Inflight);
+        assert!(inner.jobs[&queued].life == Life::Queued);
+        inner.finish_inflight("worker-b", &source_ids[1], Phase::Done, "结论：完成".into());
+        assert!(inner.jobs[&queued].life == Life::Inflight);
+        let rows = crate::jobs::query(
+            &data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let shown = crate::jobs::task::view(&data, &rows, "owner");
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, merged);
+        assert_eq!(shown[0].job_id, queued);
+        // A stale request fails without a success notice or another merged task.
+        let room_len = inner.room.len();
+        inner.on_client(
+            "owner",
+            ClientMsg::TaskMerge {
+                goal: "stale".into(),
+                sources: source_ids,
+                runner: "worker-c".into(),
+                to: None,
+            },
+        );
+        assert_eq!(inner.room.len(), room_len);
+        assert_eq!(
+            crate::jobs::task::list(&data)
+                .iter()
+                .filter(|task| !task.merged_from.is_empty())
+                .count(),
+            1
+        );
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn task_merge_waits_for_unrecorded_foreground_source_without_stopping_it() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    {
+        let mut inner = hub.inner.lock().await;
+        for name in ["owner", "front", "worker"] {
+            inner.clients.insert(name.into(), Outbox::new());
+        }
+        let mut foreground = AskFlags::task(None);
+        foreground.foreground = true;
+        foreground.loop_on = false;
+        let front = inner
+            .assign(
+                "front",
+                Scope::Room,
+                "owner",
+                None,
+                "foreground".into(),
+                foreground,
+            )
+            .unwrap();
+        assert!(crate::jobs::task::owner(&data, &front).is_none());
+        let mut background = AskFlags::task(None);
+        background.managed = true;
+        background.loop_on = false;
+        let source = inner
+            .assign(
+                "worker",
+                Scope::Room,
+                "owner",
+                None,
+                "background".into(),
+                background,
+            )
+            .unwrap();
+        let merged = crate::jobs::task::merge(
+            &data,
+            "owner",
+            "theme",
+            "worker",
+            None,
+            &[front.clone(), source.clone()],
+        )
+        .unwrap();
+        inner
+            .control_task("owner", &merged.id, crate::protocol::TaskAction::Start)
+            .unwrap();
+        let next = inner
+            .jobs
+            .values()
+            .find(|job| crate::jobs::task::owner(&data, &job.id).as_deref() == Some(&merged.id))
+            .unwrap()
+            .id
+            .clone();
+        assert!(inner.jobs[&front].life == Life::Inflight);
+        inner.finish_inflight("worker", &source, Phase::Done, "结论：完成".into());
+        assert!(inner.jobs[&next].life == Life::Queued);
+        assert!(inner.jobs[&front].life == Life::Inflight);
+        inner.finish_inflight("front", &front, Phase::Done, "结论：完成".into());
+        assert!(inner.jobs[&next].life == Life::Inflight);
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn task_merge_hub_dm_notice_and_sources_restore_without_room_leak() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let merged;
+    {
+        let mut inner = hub.inner.lock().await;
+        for name in ["owner", "worker"] {
+            inner.clients.insert(name.into(), Outbox::new());
+        }
+        let mut ids = Vec::new();
+        for goal in ["first", "second"] {
+            let mut flags = AskFlags::task(None);
+            flags.managed = true;
+            flags.loop_on = false;
+            ids.push(
+                inner
+                    .assign(
+                        "worker",
+                        Scope::Dm,
+                        "owner",
+                        Some("worker".into()),
+                        goal.into(),
+                        flags,
+                    )
+                    .unwrap(),
+            );
+        }
+        inner.on_client(
+            "owner",
+            ClientMsg::TaskMerge {
+                goal: "private theme".into(),
+                sources: ids,
+                runner: "worker".into(),
+                to: Some("worker".into()),
+            },
+        );
+        assert!(!inner.room.iter().any(|line| matches!(line,
+            Hist::Sys { text, .. } | Hist::TaskMerged { text, .. } if text.contains("private theme"))));
+        assert!(inner.dms.values().flatten().any(|line| matches!(line,
+            Hist::TaskMerged { scope: Scope::Dm, asker, to: Some(to), text, .. }
+            if asker == "owner" && to == "worker" && text.contains("private theme"))));
+        merged = crate::jobs::task::list(&data)
+            .into_iter()
+            .find(|task| !task.merged_from.is_empty())
+            .unwrap()
+            .id;
+    }
+    hub.shutdown().await;
+    let restored = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    {
+        let inner = restored.inner.lock().await;
+        assert!(inner
+            .dms
+            .values()
+            .flatten()
+            .any(|line| matches!(line, Hist::TaskMerged { .. })));
+        let rows = crate::jobs::query(
+            &data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let shown = crate::jobs::task::view(&data, &rows, "owner");
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, merged);
+        assert!(crate::jobs::task::view(&data, &rows, "outsider").is_empty());
+    }
+    restored.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 impl Conn {
     async fn join(addr: SocketAddr, name: &str) -> Self {
         Self::enter(addr, name, false, false).await
@@ -326,7 +594,11 @@ async fn receipt_duplicate_is_visible_without_dispatch_or_merging() {
             },
         ] {
             inner.on_client("sender-fiction", msg);
-            assert_eq!(inner.jobs.len(), 1, "independent entry dispatched a duplicate");
+            assert_eq!(
+                inner.jobs.len(),
+                1,
+                "independent entry dispatched a duplicate"
+            );
         }
         let plan = crate::protocol::Todo {
             id: "step-fiction".into(),
@@ -3986,7 +4258,8 @@ async fn progress_updates_live_task_and_only_result_reaches_history() {
         Hist::Prog { phase, text, .. } => {
             !matches!(phase, Phase::Note | Phase::Pulse) && text != "先看输入框"
         }
-        Hist::Msg { text, .. } | Hist::Sys { text, .. } => text != "先看输入框",
+        Hist::Msg { text, .. } | Hist::Sys { text, .. } | Hist::TaskMerged { text, .. } =>
+            text != "先看输入框",
     }));
     assert!(room
         .iter()
@@ -5752,7 +6025,8 @@ async fn mounted_place_survives_restart_and_stays_out_of_the_room() {
     );
     if let ServerMsg::Ok { room, .. } = &back {
         assert!(room.iter().all(|item| match item {
-            Hist::Sys { text, .. } | Hist::Msg { text, .. } => !text.contains(secret),
+            Hist::Sys { text, .. } | Hist::Msg { text, .. } | Hist::TaskMerged { text, .. } =>
+                !text.contains(secret),
             Hist::Prog { text, .. } => !text.contains(secret),
         }));
     }

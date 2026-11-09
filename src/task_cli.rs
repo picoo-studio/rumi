@@ -115,6 +115,8 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
 
 fn list(data: &Path, limit: usize) -> i32 {
     let mut recs = task::list(data);
+    let merged = task::merged_ids(data);
+    recs.retain(|record| !merged.contains(&record.id));
     recs.sort_by(|a, b| {
         let queued = |r: &task::TaskRecord| r.status == task::TaskStatus::Queued;
         queued(b).cmp(&queued(a)).then_with(|| {

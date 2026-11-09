@@ -949,33 +949,15 @@ fn submit_merge(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
         if goal.is_empty() {
             return Err("请先选择或填写主题目标".into());
         }
-        let mut text = format!(
-            "合并任务\n主题目标：{goal}\n\n\
-             请按现有合并任务流程围绕主题目标整合以下任务，保留来源 ID、原范围、约束、已有进度和每条原验收标准。\
-             冲突工作排队，不抢占在途任务；本次合并请求本身不授权暂停、取消或删除来源任务。\n"
-        );
-        for (index, task) in sources.iter().enumerate() {
-            let snapshot = serde_json::to_string(task)
-                .map_err(|error| format!("来源任务无法序列化：{error}"))?;
-            text.push_str(&format!(
-                "\n<< #{} {}\n来源任务 ID：{}\n来源快照：{}\n",
-                index + 1,
-                merge_goal(task),
-                task.id,
-                snapshot
-            ));
-        }
         let (runner, to) = match &ui.view {
             View::Room => (RUMI.to_string(), None),
             View::Dm(peer) => (peer.clone(), Some(peer.clone())),
         };
-        let msg = ClientMsg::Task {
-            text,
+        let msg = ClientMsg::TaskMerge {
+            goal: goal.to_string(),
+            sources: form.ids.clone(),
             runner,
             to,
-            priority: crate::jobs::task::AUTO_PRIORITY,
-            resources: Vec::new(),
-            depends_on: Vec::new(),
         };
         crate::wire::frame_of(&msg).map_err(|error| format!("合并请求无法发送：{error}"))?;
         net.ok_or("没有发出去，请检查连接")?
@@ -988,7 +970,7 @@ fn submit_merge(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
             ui.tasks.merge = None;
             ui.tasks.marked.clear();
             set_page(ui, Page::Current);
-            ui.toast = "已提交合并任务请求；来源任务状态未改动".into();
+            ui.toast = "合并请求已发送，等待系统确认".into();
         }
         Err(error) => ui.toast = error,
     }
@@ -2466,9 +2448,35 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
         ui.toast = "还没连上，没删".into();
         return;
     }
+    let shown = ui.tasks.shown();
+    let records: Vec<_> = shown
+        .iter()
+        .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
+        .filter(|task| {
+            ui.tasks
+                .agent
+                .as_ref()
+                .is_none_or(|agent| &task.runner == agent)
+        })
+        .filter(|task| ui.tasks.matches_pending(task))
+        .collect();
+    let next = records
+        .iter()
+        .position(|task| task.id == id)
+        .and_then(|index| {
+            index
+                .checked_sub(1)
+                .and_then(|previous| records.get(previous))
+                .or_else(|| records.get(index + 1))
+        })
+        .map(|task| task.id.clone());
     // 乐观移除；hub 拒绝时会回 Err 并重推列表。
     ui.tasks.records.retain(|task| task.id != id);
-    ui.tasks.selected = ui.tasks.records.first().map(|task| task.id.clone());
+    ui.tasks.selected = next;
+    ui.tasks.detail_scroll = 0;
+    ui.tasks.expanded_goal = None;
+    ui.tasks.expanded_evidence = None;
+    ui.tasks.goal_toggle = false;
     ui.toast = "已删除任务".into();
 }
 
@@ -3151,7 +3159,7 @@ mod tests {
     }
 
     #[test]
-    fn task_merge_cmd_g_submits_ordered_intents_and_full_snapshots_without_control() {
+    fn task_merge_cmd_g_submits_ordered_sources_without_chat_or_control() {
         let (mut ui, mut terminal) = merge_ui();
         let original = ui.tasks.records.clone();
         merge_click(&mut ui, "first", KeyModifiers::NONE);
@@ -3173,21 +3181,19 @@ mod tests {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             Some(&tx),
         );
-        let ClientMsg::Task {
-            text, runner, to, ..
+        let ClientMsg::TaskMerge {
+            goal,
+            sources,
+            runner,
+            to,
         } = rx.try_recv().unwrap()
         else {
-            panic!("must use the existing task submission flow, not task control");
+            panic!("must send a structured merge, not a chat message or task control");
         };
         assert_eq!(runner, RUMI);
         assert_eq!(to, None);
-        assert!(text.contains("主题目标：完整主题甲\n不能丢的边界"));
-        assert!(text.contains("<< #1 完整主题甲\n不能丢的边界"));
-        assert!(text.contains("<< #2 goal-second"));
-        assert!(text.find("<< #1 ").unwrap() < text.find("<< #2 ").unwrap());
-        for task in &original {
-            assert!(text.contains(&serde_json::to_string(task).unwrap()));
-        }
+        assert_eq!(goal, "完整主题甲\n不能丢的边界");
+        assert_eq!(sources, ["first", "second"]);
         assert_eq!(ui.tasks.records, original);
         assert!(ui.tasks.merge.is_none());
         assert!(ui.tasks.marked.is_empty());
@@ -3238,8 +3244,8 @@ mod tests {
             Some(&tx),
         );
         assert!(
-            matches!(rx.try_recv().unwrap(), ClientMsg::Task { text, .. }
-            if text.contains("主题目标：新的主题乙"))
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskMerge { goal, .. }
+            if goal == "新的主题乙")
         );
     }
 
@@ -3262,8 +3268,8 @@ mod tests {
             Some(&tx),
         );
         assert!(
-            matches!(rx.try_recv().unwrap(), ClientMsg::Task { text, .. }
-            if text.contains("\"result\":\"最新进度\"") && !text.contains("\"result\":\"已有进度\""))
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskMerge { sources, .. }
+            if sources == ["first", "second"])
         );
         ui.tasks.page = Page::Tasks;
         ui.tasks.marked = vec!["first".into(), "second".into()];
@@ -3346,7 +3352,7 @@ mod tests {
             Some(&tx),
         );
         assert!(
-            matches!(rx.try_recv().unwrap(), ClientMsg::Task { runner, to: Some(peer), .. }
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskMerge { runner, to: Some(peer), .. }
             if runner == "peer" && peer == "peer")
         );
     }
@@ -3406,8 +3412,8 @@ mod tests {
             Some(&tx),
         );
         assert!(
-            matches!(rx.try_recv().unwrap(), ClientMsg::Task { text, .. }
-            if text.contains("主题目标：goal-second"))
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskMerge { goal, .. }
+            if goal == "goal-second")
         );
     }
 
@@ -5088,7 +5094,7 @@ mod tests {
             ] {
                 ui.spin = spin;
                 ui.task_pool = Some(TaskPool {
-                    slots: [state.clone(), None],
+                    slots: [state.clone(), None, None],
                     queued: 7,
                     turns: Vec::new(),
                 });
@@ -5403,6 +5409,114 @@ mod tests {
             Ok(ClientMsg::TaskControl { id, action: TaskAction::Delete, .. }) if id == "run"
         ));
         assert!(!ui.tasks.records.iter().any(|t| t.id == "run"));
+    }
+
+    #[test]
+    fn task_delete_selects_previous_visible_task_and_handles_list_edges() {
+        for (ids, selected, expected) in [
+            (vec!["a", "b", "c", "d"], "c", Some("b")),
+            (vec!["a", "b", "c", "d"], "d", Some("c")),
+            (vec!["a", "b", "c", "d"], "a", Some("b")),
+            (vec!["a"], "a", None),
+        ] {
+            let mut ui = super::super::tests::sample();
+            let records: Vec<_> = ids
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(index, id)| {
+                    let mut record = task(id, "paused");
+                    record.queue_order = index as u64 + 1;
+                    record
+                })
+                .collect();
+            ui.tasks.sync(records);
+            set_page(&mut ui, Page::Tasks);
+            ui.tasks.selected = Some(selected.into());
+            ui.tasks.detail_scroll = 12;
+            ui.tasks.expanded_goal = Some(selected.into());
+            ui.tasks.expanded_evidence = Some(selected.into());
+            ui.tasks.goal_toggle = true;
+            let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+            let (tx, mut rx) = mpsc::channel(1);
+            delete_key(&mut ui, Some(&tx));
+            assert_eq!(ui.tasks.selected_id(), Some(selected));
+            assert!(rx.try_recv().is_err());
+            delete_key(&mut ui, Some(&tx));
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ClientMsg::TaskControl { id, action: TaskAction::Delete, .. }
+                    if id == selected
+            ));
+            assert_eq!(ui.tasks.selected_id(), expected, "delete {selected}");
+            assert_eq!(ui.tasks.detail_scroll, 0);
+            assert!(ui.tasks.expanded_goal.is_none());
+            assert!(ui.tasks.expanded_evidence.is_none());
+            assert!(!ui.tasks.goal_toggle);
+            assert!(!ui.tasks.records.iter().any(|task| task.id == selected));
+            let snapshot = ui.tasks.records.clone();
+            ui.tasks.sync(snapshot);
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert_eq!(ui.tasks.selected_id(), expected, "after snapshot and draw");
+            assert!(!ui.want_restart && !ui.want_reload);
+        }
+    }
+
+    #[test]
+    fn task_delete_respects_scope_executor_and_pending_filters() {
+        for view in [View::Room, View::Dm("bob".into())] {
+            for (selected, expected) in [("c", "b"), ("a", "b")] {
+                let mut ui = super::super::tests::sample();
+                ui.view = view.clone();
+                let mut records: Vec<_> = [
+                    ("other-scope", "paused"),
+                    ("other-runner", "paused"),
+                    ("a", "paused"),
+                    ("b", "paused"),
+                    ("hidden", "planned"),
+                    ("c", "paused"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (id, status))| {
+                    let mut record = task(id, status);
+                    record.queue_order = index as u64 + 1;
+                    if matches!(view, View::Dm(_)) != (id == "other-scope") {
+                        record.scope = Scope::Dm;
+                        record.peer = Some("bob".into());
+                    }
+                    if id == "other-runner" {
+                        record.runner = "helper".into();
+                    }
+                    record
+                })
+                .collect();
+                records.reverse();
+                ui.tasks.sync(records);
+                set_page(&mut ui, Page::Tasks);
+                ui.tasks.set_agent(Some("worker".into()));
+                ui.tasks.pending_filter = 4;
+                ui.tasks.selected = Some(selected.into());
+                let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let (tx, _rx) = mpsc::channel(1);
+                delete_key(&mut ui, Some(&tx));
+                delete_key(&mut ui, Some(&tx));
+                assert_eq!(ui.tasks.selected_id(), Some(expected));
+                let snapshot = ui.tasks.records.clone();
+                ui.tasks.sync(snapshot);
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                assert_eq!(ui.tasks.selected_id(), Some(expected));
+                assert_eq!(ui.tasks.pending_filter, 4);
+                assert_eq!(ui.tasks.agent.as_deref(), Some("worker"));
+            }
+        }
     }
 
     #[test]

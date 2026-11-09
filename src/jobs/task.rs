@@ -260,6 +260,8 @@ pub struct TaskRecord {
     /// A missing/malformed verification report gets one repair per execution chain.
     pub verification_repair_attempted: bool,
     pub refs: Vec<String>,
+    /// Sources stay executable and readable; only their list projection is superseded.
+    pub merged_from: Vec<String>,
     pub steps: Vec<TaskStep>,
     #[serde(default)]
     pub events: Vec<TaskStep>,
@@ -398,6 +400,133 @@ fn deleted_ids(data: &Path) -> std::collections::HashSet<String> {
         .collect()
 }
 
+pub fn merged_ids(data: &Path) -> std::collections::HashSet<String> {
+    all(data).into_iter().flat_map(|r| r.merged_from).collect()
+}
+
+pub fn merge_sources(data: &Path, id: &str) -> std::collections::HashSet<String> {
+    let mut sources = std::collections::HashSet::new();
+    let mut pending = vec![id.to_string()];
+    while let Some(id) = pending.pop() {
+        if let Some(record) = load(data, &id) {
+            for source in record.merged_from {
+                if sources.insert(source.clone()) {
+                    pending.push(source);
+                }
+            }
+        }
+    }
+    sources
+}
+
+pub fn merge(
+    data: &Path,
+    who: &str,
+    goal: &str,
+    runner: &str,
+    to: Option<&str>,
+    ids: &[String],
+) -> Result<TaskRecord, String> {
+    use std::collections::HashSet;
+    if goal.trim().is_empty()
+        || ids.len() < 2
+        || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+    {
+        return Err("合并需要主题目标及至少两个不同来源任务".into());
+    }
+    if runner.trim().is_empty() || to.is_some_and(|peer| peer != runner || peer == who) {
+        return Err("合并任务的执行者或私信范围无效".into());
+    }
+    let rows = super::query(
+        data,
+        &super::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    );
+    let tasks = view(data, &rows, who);
+    let sources = ids
+        .iter()
+        .map(|id| {
+            tasks
+                .iter()
+                .find(|task| {
+                    &task.id == id
+                        && task.from == who
+                        && match to {
+                            Some(peer) => {
+                                task.scope == crate::protocol::Scope::Dm
+                                    && task.peer.as_deref() == Some(peer)
+                            }
+                            None => task.scope == crate::protocol::Scope::Room,
+                        }
+                })
+                .ok_or_else(|| format!("来源任务 {id} 不存在、已合并或不属于当前提出人和会话"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ts = crate::protocol::now_ms();
+    let mut record = TaskRecord {
+        id: format!("merge-{}", crate::protocol::nid()),
+        title: crate::agent::prompt::clip_head(goal.trim().lines().next().unwrap_or_default(), 200),
+        goal: format!("{}\n\n围绕主题目标整合来源任务，先核对已有进度，保留原范围、约束及每条原验收。冲突工作排队，不抢占、暂停、取消或删除来源执行；执行前重检冲突。\n", goal.trim()),
+        source: TaskSource { kind: SourceKind::Slash, from: who.into(), ..Default::default() },
+        kind: TaskKind::Planned,
+        scope: if to.is_some() { "dm" } else { "room" }.into(),
+        runner: runner.into(),
+        merged_from: ids.to_vec(),
+        created_ms: ts,
+        updated_ms: ts,
+        ..Default::default()
+    };
+    for (index, task) in sources.iter().enumerate() {
+        let snapshot =
+            serde_json::to_string(task).map_err(|error| format!("来源快照无法序列化：{error}"))?;
+        let intent = if task.goal.is_empty() {
+            &task.title
+        } else {
+            &task.goal
+        };
+        record.goal.push_str(&format!(
+            "\n<< #{} {}\n来源任务 ID：{}\n来源快照：{}\n",
+            index + 1,
+            intent,
+            task.id,
+            snapshot
+        ));
+        if !task.scope_note.is_empty() {
+            record
+                .scope_note
+                .push_str(&format!("{}：{}\n", task.id, task.scope_note));
+        }
+        for (target, values) in [
+            (&mut record.no_go, &task.no_go),
+            (&mut record.acceptance, &task.acceptance),
+            (&mut record.resources, &task.resources),
+            (&mut record.depends_on, &task.depends_on),
+        ] {
+            for value in values {
+                if !target.contains(value) {
+                    target.push(value.clone());
+                }
+            }
+        }
+        record.priority = record.priority.max(task.priority);
+        record.refs.push(format!("log/task/{}.json", task.id));
+    }
+    record.original_request = record.goal.clone();
+    let mut internal_sources: HashSet<_> = ids.iter().cloned().collect();
+    for id in ids {
+        internal_sources.extend(merge_sources(data, id));
+    }
+    // Internal ordering remains in source snapshots, not a gate on hidden plans.
+    record
+        .depends_on
+        .retain(|id| !internal_sources.contains(id));
+    // This single atomic snapshot is the commit point for both creation and hiding.
+    save(data, &record).map_err(|error| format!("合并保存失败，来源任务未移除：{error}"))?;
+    Ok(record)
+}
+
 /// 全部可读的任务记录（不含已删除），新的在前。损坏的跳过。
 pub fn list(data: &Path) -> Vec<TaskRecord> {
     let mut out = all(data);
@@ -534,19 +663,85 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
             return Some("验收依据未通过或缺少证据，不能标记完成");
         }
     }
-    if rec.acceptance_result.iter().any(|result| {
-        !checks.iter().any(|check| *check == result.text.trim())
-    }) {
+    if rec
+        .acceptance_result
+        .iter()
+        .any(|result| !checks.iter().any(|check| *check == result.text.trim()))
+    {
         return Some("验收回报包含未约定依据，不能标记完成");
     }
     None
+}
+
+fn append_step_note(rec: &mut TaskRecord, note: &str) -> Option<u32> {
+    let n = confirmation_step(rec);
+    let step = rec.steps.iter_mut().find(|step| step.n == n)?;
+    if !step.summary.lines().any(|line| line == note) {
+        if !step.summary.is_empty() {
+            step.summary.push('\n');
+        }
+        step.summary.push_str(note);
+    }
+    Some(n)
+}
+
+fn update_step_checks(rec: &mut TaskRecord, now: u64) {
+    if rec.acceptance_result.is_empty() {
+        return;
+    }
+    let complete = !rec.acceptance.is_empty() && completion_error(rec).is_none();
+    let last = rec.steps.last().map(|step| step.n);
+    for step in &mut rec.steps {
+        let checks: Vec<_> = rec
+            .acceptance_result
+            .iter()
+            .filter(|result| result.step == step.n || (complete && Some(step.n) == last))
+            .collect();
+        if checks.is_empty() {
+            continue;
+        }
+        step.status = if checks.iter().any(|result| result.result == "fail") {
+            StepStatus::Failed
+        } else if checks
+            .iter()
+            .all(|result| result.result == "pass" && !result.evidence.trim().is_empty())
+        {
+            StepStatus::Done
+        } else {
+            StepStatus::Pending
+        };
+        for result in checks {
+            let note = format!("{} · {}", result.text, result.evidence);
+            if !step.summary.lines().any(|line| line == note) {
+                if !step.summary.is_empty() {
+                    step.summary.push('\n');
+                }
+                step.summary.push_str(&note);
+            }
+        }
+        if step.started_ms == 0 {
+            step.started_ms = now;
+        }
+        step.ended_ms = if matches!(step.status, StepStatus::Done | StepStatus::Failed) {
+            now
+        } else {
+            0
+        };
+    }
+    rec.cursor = rec
+        .steps
+        .iter()
+        .find(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
+        .map_or(0, |step| step.n);
 }
 
 pub fn on_progress(data: &Path, job_id: &str, text: &str) {
     let Some(id) = owner(data, job_id) else {
         return;
     };
-    let Some(rec) = load(data, &id) else { return };
+    let Some(mut rec) = load(data, &id) else {
+        return;
+    };
     let text = crate::agent::job_loop::progress_text(text);
     if text.is_empty()
         || rec
@@ -556,14 +751,12 @@ pub fn on_progress(data: &Path, job_id: &str, text: &str) {
     {
         return;
     }
-    append_log(
-        data,
-        &id,
-        "progress",
-        rec.cursor.checked_sub(1),
-        job_id,
-        &text,
-    );
+    let step = append_step_note(&mut rec, &text);
+    if let Err(error) = save(data, &rec) {
+        crate::log_err(data, &format!("任务进展保存失败 {id}: {error}"));
+        return;
+    }
+    append_log(data, &id, "progress", step, job_id, &text);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -687,9 +880,12 @@ pub fn record_tool_event(
         job_id: job_id.to_string(),
         ..TaskStep::default()
     });
+    let round = rec.iteration.map_or(1, |iteration| iteration.current);
+    let note = format!("#{round} · {} · {summary}", event_title(&event));
+    let step = append_step_note(&mut rec, &note);
     rec.updated_ms = event.ts;
     save(data, &rec).map_err(|error| format!("任务事件写入任务记录失败 {id}: {error}"))?;
-    append_log(data, &id, "tool_event", Some(n), job_id, &summary);
+    append_log(data, &id, "tool_event", step, job_id, &note);
     Ok(())
 }
 
@@ -810,8 +1006,8 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         rec.jobs.push(ev.id.to_string());
         link(data, ev.id, &id);
     }
-    for job in &rec.jobs {
-        for event in read_tool_events(data, job) {
+    for job in rec.jobs.clone() {
+        for event in read_tool_events(data, &job) {
             let summary = event_summary(&event);
             if !rec.events.iter().any(|step| {
                 step.job_id == event.job_id
@@ -832,9 +1028,14 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
                     started_ms: event.ts,
                     ended_ms: event.ts,
                     summary,
-                    job_id: event.job_id,
+                    job_id: event.job_id.clone(),
                     ..Default::default()
                 });
+                let round = rec.iteration.map_or(1, |iteration| iteration.current);
+                append_step_note(
+                    &mut rec,
+                    &format!("#{round} · {} · {}", event_title(&event), event.result),
+                );
             }
         }
         rec.events
@@ -883,6 +1084,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     if !ev.result.is_empty() && !confirmation_review && !pause_receipt {
         rec.result = ev.result.to_string();
     }
+    update_step_checks(&mut rec, ev.ts);
     if rec.status == TaskStatus::Done && rec.kind == TaskKind::Simple && !ev.review {
         rec.cursor = 0;
     }
@@ -1047,6 +1249,12 @@ pub fn steps_from_plan(
                 .find(|s| s.n == n)
                 .or_else(|| old.iter().find(|s| s.title == item.title));
             let mut status = step_status(item.status);
+            if status == StepStatus::Done
+                && item.summary.trim().is_empty()
+                && prev.is_none_or(|step| step.summary.trim().is_empty())
+            {
+                status = StepStatus::Pending;
+            }
             if !item.redo
                 && status == StepStatus::Pending
                 && prev.is_some_and(|p| p.status == StepStatus::Done)
@@ -1079,10 +1287,16 @@ pub fn steps_from_plan(
                 },
                 started_ms,
                 ended_ms,
-                summary: if item.summary.is_empty() {
-                    prev.map(|s| s.summary.clone()).unwrap_or_default()
-                } else {
-                    item.summary.clone()
+                summary: {
+                    let mut summary = prev.map(|s| s.summary.clone()).unwrap_or_default();
+                    if !item.summary.is_empty() && !summary.lines().any(|line| line == item.summary)
+                    {
+                        if !summary.is_empty() {
+                            summary.push('\n');
+                        }
+                        summary.push_str(&item.summary);
+                    }
+                    summary
                 },
                 job_id: if keep_prev {
                     prev.map_or(job_id.to_string(), |p| p.job_id.clone())
@@ -1154,7 +1368,6 @@ pub fn validate_plan_results(
             return Err("核对结果包含未约定验收项".into());
         }
         if result.step != 0
-            && !rec.events.iter().any(|step| step.n == result.step)
             && !match items {
                 Some(items) => items
                     .iter()
@@ -1247,13 +1460,45 @@ pub fn on_plan_update(
             steps.push(step.clone());
             steps.sort_by_key(|s| s.n);
         }
+        if let Some(last) = steps.last_mut() {
+            if !last.title.starts_with("核对：") {
+                last.title = format!("核对：{}", last.title);
+            }
+        }
+        let changes: Vec<_> = steps
+            .iter()
+            .filter(|next| {
+                !rec.steps
+                    .iter()
+                    .any(|old| old.n == next.n && old.title == next.title)
+            })
+            .map(|step| format!("第{}步：{}", step.n, step.title))
+            .chain(
+                rec.steps
+                    .iter()
+                    .filter(|old| !steps.iter().any(|next| next.n == old.n))
+                    .map(|step| format!("删除第{}步：{}", step.n, step.title)),
+            )
+            .collect();
+        let change = (!rec.steps.is_empty() && !changes.is_empty()).then(|| {
+            format!(
+                "计划变更：{:+} 步，原因：{}",
+                steps.len() as i64 - rec.steps.len() as i64,
+                changes.join("；")
+            )
+        });
         kept = k;
         rec.steps = steps;
         rec.cursor = cursor;
+        if let Some(change) = change {
+            append_step_note(&mut rec, &change);
+            append_log(data, &id, "plan_change", None, job_id, &change);
+        }
         if !rec.steps.is_empty() {
             rec.kind = TaskKind::Planned;
         }
     }
+    update_step_checks(&mut rec, now);
     rec.updated_ms = now;
     if let Err(error) = save(data, &rec) {
         crate::log_err(data, &format!("任务计划保存失败：{error}"));
@@ -1307,7 +1552,8 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
     let recs: HashMap<String, TaskRecord> =
         list(data).into_iter().map(|r| (r.id.clone(), r)).collect();
     let deleted: HashSet<String> = deleted_ids(data);
-    tasks.retain(|task| !deleted.contains(&task.id));
+    let merged = merged_ids(data);
+    tasks.retain(|task| !deleted.contains(&task.id) && !merged.contains(&task.id));
     for task in &mut tasks {
         if let Some(rec) = recs.get(&task.id) {
             for job in &rec.jobs {
@@ -1336,7 +1582,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
                 .unwrap_or_default()
                 .to_string();
             task.cursor = rec.cursor;
-            task.steps = rec.events.clone();
+            task.steps = rec.steps.clone();
             task.goal = rec.goal.clone();
             task.scope_note = rec.scope_note.clone();
             task.no_go = rec.no_go.clone();
@@ -1366,6 +1612,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             || !matches!(row.phase.as_str(), "queued" | "inflight")
             || known.contains(&row.id)
             || deleted.contains(&row.id)
+            || merged.contains(&row.id)
         {
             continue;
         }
@@ -1477,6 +1724,265 @@ mod tests {
             ts: 10,
             ..JobEvent::default()
         }
+    }
+
+    fn merge_source(data: &Path, id: &str, scope: &str) -> TaskRecord {
+        let event = JobEvent {
+            scope,
+            ..ev(id, "", "blocked", "managed_task")
+        };
+        let mut record = on_job(data, &event).unwrap();
+        record.scope_note = format!("scope-{id}");
+        record.no_go = vec![format!("constraint-{id}")];
+        record.acceptance = vec![format!("acceptance-{id}")];
+        record.result = format!("latest-{id}");
+        save(data, &record).unwrap();
+        super::super::persist_meta(
+            data,
+            id,
+            event.from,
+            event.runner,
+            event.phase,
+            event.text,
+            &record.result,
+            event.ts,
+            "",
+            1,
+            event.kind,
+            scope,
+            "",
+        );
+        record
+    }
+
+    fn merge_view(data: &Path) -> Vec<crate::protocol::Task> {
+        let rows = super::super::query(
+            data,
+            &super::super::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        view(data, &rows, "requester-fiction")
+    }
+
+    #[test]
+    fn task_merge_is_atomic_keeps_sources_and_hides_them_after_reload_and_late_events() {
+        let data = crate::test_util::scratch();
+        let a = merge_source(&data, "a", "room");
+        let b = merge_source(&data, "b", "room");
+        let before: Vec<_> = ["a", "b"]
+            .map(|id| std::fs::read(dir(&data).join(format!("{id}.json"))).unwrap())
+            .into();
+        let merged = merge(
+            &data,
+            "requester-fiction",
+            "new theme",
+            "max",
+            None,
+            &["b".into(), "a".into()],
+        )
+        .unwrap();
+        assert_eq!(merged.status, TaskStatus::Planned);
+        assert_eq!(merged.merged_from, ["b", "a"]);
+        assert_eq!(merged.acceptance, ["acceptance-b", "acceptance-a"]);
+        assert_eq!(merged.no_go, ["constraint-b", "constraint-a"]);
+        assert!(merged.scope_note.contains("scope-a") && merged.scope_note.contains("scope-b"));
+        assert!(merged.goal.find("<< #1 ").unwrap() < merged.goal.find("<< #2 ").unwrap());
+        assert!(merged.goal.contains("latest-a") && merged.goal.contains("latest-b"));
+        assert_eq!(load(&data, "a").unwrap(), a);
+        assert_eq!(load(&data, "b").unwrap(), b);
+        for (index, id) in ["a", "b"].iter().enumerate() {
+            assert_eq!(
+                std::fs::read(dir(&data).join(format!("{id}.json"))).unwrap(),
+                before[index]
+            );
+        }
+        let shown = merge_view(&data);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, merged.id);
+        assert_eq!(shown[0].title, "new theme");
+        assert_eq!(shown[0].status, "planned");
+        on_job(
+            &data,
+            &JobEvent {
+                ts: merged.created_ms + 1,
+                ..ev("late-a", "a", "inflight", "managed_task")
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            merge_view(&data).iter().map(|t| &t.id).collect::<Vec<_>>(),
+            [&merged.id]
+        );
+        let mut deleted = load(&data, &merged.id).unwrap();
+        deleted.deleted = true;
+        save(&data, &deleted).unwrap();
+        assert!(
+            merge_view(&data).is_empty(),
+            "deleting merge must not resurrect its sources"
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn task_merge_rejects_stale_foreign_duplicate_or_cross_scope_sources_without_changes() {
+        let data = crate::test_util::scratch();
+        merge_source(&data, "a", "room");
+        merge_source(&data, "b", "room");
+        let before = list(&data);
+        for (who, ids, to) in [
+            (
+                "requester-fiction",
+                vec!["a".into(), "missing".into()],
+                None,
+            ),
+            ("requester-fiction", vec!["a".into(), "a".into()], None),
+            ("other", vec!["a".into(), "b".into()], None),
+            (
+                "requester-fiction",
+                vec!["a".into(), "b".into()],
+                Some("max"),
+            ),
+        ] {
+            assert!(merge(&data, who, "theme", "max", to, &ids).is_err());
+            assert_eq!(list(&data), before);
+            assert_eq!(merge_view(&data).len(), 2);
+        }
+        let merged = merge(
+            &data,
+            "requester-fiction",
+            "theme",
+            "max",
+            None,
+            &["a".into(), "b".into()],
+        )
+        .unwrap();
+        assert!(merge(
+            &data,
+            "requester-fiction",
+            "theme",
+            "max",
+            None,
+            &["a".into(), merged.id]
+        )
+        .is_err());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn task_merge_save_failure_does_not_hide_legacy_sources() {
+        let data = crate::test_util::scratch();
+        for id in ["a", "b"] {
+            super::super::persist_meta(
+                &data,
+                id,
+                "requester-fiction",
+                "max",
+                "blocked",
+                id,
+                "progress",
+                10,
+                "",
+                1,
+                "managed_task",
+                "room",
+                "",
+            );
+        }
+        std::fs::create_dir_all(data.join("log")).unwrap();
+        std::fs::write(dir(&data), "cannot replace this file").unwrap();
+        let before = merge_view(&data);
+        assert_eq!(before.len(), 2);
+        let error = merge(
+            &data,
+            "requester-fiction",
+            "theme",
+            "max",
+            None,
+            &["a".into(), "b".into()],
+        )
+        .unwrap_err();
+        assert!(error.contains("合并保存失败"));
+        assert_eq!(merge_view(&data), before);
+        assert!(merged_ids(&data).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir(&data)).unwrap(),
+            "cannot replace this file"
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn task_merge_preserves_external_dependencies_without_waiting_on_hidden_internal_plans() {
+        let data = crate::test_util::scratch();
+        let mut a = merge_source(&data, "a", "room");
+        merge_source(&data, "b", "room");
+        a.depends_on = vec!["b".into(), "external".into()];
+        a.resources = vec!["workspace".into()];
+        save(&data, &a).unwrap();
+        let merged = merge(
+            &data,
+            "requester-fiction",
+            "theme",
+            "max",
+            None,
+            &["a".into(), "b".into()],
+        )
+        .unwrap();
+        assert_eq!(merged.depends_on, ["external"]);
+        assert_eq!(merged.resources, ["workspace"]);
+        assert!(merged.goal.contains("\"depends_on\":[\"b\",\"external\"]"));
+        assert_eq!(load(&data, "a").unwrap().depends_on, ["b", "external"]);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn task_merge_nested_sources_remain_traceable_and_dm_is_private() {
+        let data = crate::test_util::scratch();
+        for id in ["a", "b", "c"] {
+            merge_source(&data, id, "dm");
+        }
+        let first = merge(
+            &data,
+            "requester-fiction",
+            "first",
+            "max",
+            Some("max"),
+            &["a".into(), "b".into()],
+        )
+        .unwrap();
+        let second = merge(
+            &data,
+            "requester-fiction",
+            "second",
+            "max",
+            Some("max"),
+            &[first.id.clone(), "c".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            merge_view(&data).iter().map(|t| &t.id).collect::<Vec<_>>(),
+            [&second.id]
+        );
+        assert_eq!(merge_sources(&data, &second.id).len(), 4);
+        assert_eq!(
+            second.acceptance,
+            ["acceptance-a", "acceptance-b", "acceptance-c"]
+        );
+        let rows = super::super::query(
+            &data,
+            &super::super::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        assert!(view(&data, &rows, "outsider").is_empty());
+        assert_eq!(
+            view(&data, &rows, "max")[0].peer.as_deref(),
+            Some("requester-fiction")
+        );
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
@@ -1973,6 +2479,11 @@ mod tests {
             id: id.into(),
             title: id.into(),
             status: s,
+            summary: if s == TodoStatus::Completed {
+                "cargo test: passed".into()
+            } else {
+                String::new()
+            },
             ..Default::default()
         };
         let rec = on_plan(
@@ -1995,6 +2506,203 @@ mod tests {
         let log = read_log(&data, "p-1");
         assert_eq!(log.last().unwrap()["event"], "plan");
         assert_eq!(log.last().unwrap()["note"], "1/3");
+    }
+
+    #[test]
+    fn events_attach_to_current_plan_without_changing_its_size() {
+        let data = tmp("plan-evidence");
+        on_job(&data, &ev("fiction-plan", "", "inflight", "task")).unwrap();
+        let items: Vec<_> = ["生成产物", "验证产物"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, title)| Todo {
+                id: format!("s{index}"),
+                title: title.into(),
+                status: if index == 0 {
+                    TodoStatus::InProgress
+                } else {
+                    TodoStatus::Pending
+                },
+                ..Default::default()
+            })
+            .collect();
+        let plan = on_plan(&data, "fiction-plan", "worker-fiction", &items).unwrap();
+        for (action, target, result) in [
+            ("读取文件", "fixture.rs", "过"),
+            ("修改文件", "fixture.rs", "过"),
+            ("执行", "cargo test fixture", "失败"),
+        ] {
+            record_tool_event(
+                &data,
+                "fiction-plan",
+                action,
+                target,
+                result,
+                "worker-fiction",
+            )
+            .unwrap();
+        }
+        on_progress(&data, "fiction-plan", "当前：核对 fixture.rs");
+        let record = load(&data, "fiction-plan").unwrap();
+        assert_eq!(record.steps.len(), plan.steps.len());
+        assert_eq!(record.events.len(), 3);
+        assert_eq!(record.cursor, 1);
+        assert_eq!(record.steps[0].status, StepStatus::Running);
+        assert!(record.steps[0]
+            .summary
+            .contains("#1 · 修改文件 fixture.rs · 过"));
+        assert!(record.steps[0]
+            .summary
+            .contains("cargo test fixture · 失败"));
+        assert!(record.steps[0].summary.contains("当前：核对 fixture.rs"));
+        assert!(record.steps[1].summary.is_empty());
+        let shown = view(
+            &data,
+            &[row("fiction-plan", "task", "inflight", "room")],
+            "requester-fiction",
+        );
+        assert_eq!(shown[0].steps, record.steps);
+        let restored = on_job(
+            &data,
+            &ev("next-fiction", "fiction-plan", "inflight", "task"),
+        )
+        .unwrap();
+        assert_eq!(
+            restored.steps, record.steps,
+            "hydration must not duplicate evidence"
+        );
+        on_job(&data, &ev("simple-fiction", "", "inflight", "task")).unwrap();
+        record_tool_event(
+            &data,
+            "simple-fiction",
+            "读取文件",
+            "fixture.rs",
+            "过",
+            "worker-fiction",
+        )
+        .unwrap();
+        assert!(load(&data, "simple-fiction").unwrap().steps.is_empty());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn plan_revisions_record_add_remove_and_replace_but_not_status_updates() {
+        let data = tmp("plan-revisions");
+        on_job(&data, &ev("revision-fiction", "", "inflight", "task")).unwrap();
+        let item = |n, title: &str| Todo {
+            id: format!("s{n}"),
+            n: Some(n),
+            title: title.into(),
+            ..Default::default()
+        };
+        let initial = [item(1, "生成产物"), item(2, "核对产物")];
+        on_plan(&data, "revision-fiction", "worker-fiction", &initial).unwrap();
+        let revised = [
+            item(1, "生成产物"),
+            item(2, "补充反向用例"),
+            item(3, "核对产物"),
+        ];
+        let added = on_plan(&data, "revision-fiction", "worker-fiction", &revised).unwrap();
+        assert_eq!(added.steps.len(), 3);
+        assert!(added.steps[0].summary.contains("计划变更：+1 步，原因："));
+        assert!(added.steps[0].summary.contains("补充反向用例"));
+        let removed = on_plan(
+            &data,
+            "revision-fiction",
+            "worker-fiction",
+            &[revised[0].clone(), revised[2].clone()],
+        )
+        .unwrap();
+        assert_eq!(removed.steps.len(), 2);
+        assert!(removed.steps[0].summary.contains("计划变更：-1 步，原因："));
+        let replaced = [item(1, "生成新产物"), item(3, "核对产物")];
+        let changed = on_plan(&data, "revision-fiction", "worker-fiction", &replaced).unwrap();
+        assert!(changed.steps[0]
+            .summary
+            .contains("计划变更：+0 步，原因：第1步：生成新产物"));
+        let mut status_only = replaced;
+        status_only[0].status = TodoStatus::InProgress;
+        let stable = on_plan(&data, "revision-fiction", "worker-fiction", &status_only).unwrap();
+        assert_eq!(stable.steps.len(), changed.steps.len());
+        assert_eq!(
+            read_log(&data, "revision-fiction")
+                .iter()
+                .filter(|entry| entry["event"] == "plan_change")
+                .count(),
+            3,
+        );
+        assert!(stable.steps.last().unwrap().title.starts_with("核对："));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn evidence_checks_complete_pending_steps_and_allow_done_without_manual_ticks() {
+        let data = tmp("automatic-step-checks");
+        on_job(&data, &ev("verify-fiction", "", "inflight", "task")).unwrap();
+        let items: Vec<_> = ["生成产物", "验证产物"]
+            .into_iter()
+            .map(|title| Todo {
+                id: title.into(),
+                title: title.into(),
+                status: TodoStatus::Completed,
+                ..Default::default()
+            })
+            .collect();
+        let mut meta = crate::protocol::PlanMeta {
+            acceptance: vec!["产物存在".into(), "验证通过".into()],
+            ..Default::default()
+        };
+        let pending = on_plan_update(
+            &data,
+            "verify-fiction",
+            "worker-fiction",
+            Some(&items),
+            Some(&meta),
+        )
+        .unwrap();
+        assert!(pending
+            .steps
+            .iter()
+            .all(|step| step.status == StepStatus::Pending));
+        meta.acceptance_result = Some(vec![
+            AcceptanceResult {
+                text: "产物存在".into(),
+                result: "pass".into(),
+                evidence: "fixture.rs:42".into(),
+                step: 1,
+            },
+            AcceptanceResult {
+                text: "验证通过".into(),
+                result: "fail".into(),
+                evidence: "cargo test fixture: failed".into(),
+                step: 2,
+            },
+        ]);
+        let partial =
+            on_plan_update(&data, "verify-fiction", "worker-fiction", None, Some(&meta)).unwrap();
+        assert_eq!(partial.steps[0].status, StepStatus::Done);
+        assert_eq!(partial.steps[1].status, StepStatus::Failed);
+        assert_eq!(partial.cursor, 2);
+        assert!(completion_error(&partial).is_some());
+        let result = &mut meta.acceptance_result.as_mut().unwrap()[1];
+        result.result = "pass".into();
+        result.evidence = "cargo test fixture: passed".into();
+        let checked =
+            on_plan_update(&data, "verify-fiction", "worker-fiction", None, Some(&meta)).unwrap();
+        assert!(checked
+            .steps
+            .iter()
+            .all(|step| step.status == StepStatus::Done));
+        assert_eq!(checked.cursor, 0);
+        assert_eq!(completion_error(&checked), None);
+        let done = on_job(
+            &data,
+            &ev("finish-fiction", "verify-fiction", "done", "task"),
+        )
+        .unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        assert_eq!(done.steps.len(), 2);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
@@ -2299,7 +3007,7 @@ mod tests {
         let t = tasks.iter().find(|t| t.id == "t-1").unwrap();
         assert_eq!(
             (t.kind.as_str(), t.cursor, t.steps.len()),
-            ("planned", 1, 0)
+            ("planned", 1, 1)
         );
         let c = tasks.iter().find(|t| t.id == "chat-run").unwrap();
         assert_eq!(c.source, "chat");

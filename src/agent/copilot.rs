@@ -2325,10 +2325,20 @@ impl Rpc {
             }
             // 协议 v2。v3 走 external_tool.requested，见 on_event。
             "tool.call" => {
+                let params = params.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::agent::tools::tool_call_result(&params)
+                })
+                .await;
+                let result = match result {
+                    Ok(result) => result,
+                    Err(error) => json!({"result":{"resultType":"failure",
+                        "textResultForLlm":format!("本地工具执行失败：{error}")}}),
+                };
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": crate::agent::tools::tool_call_result(params),
+                    "result": result,
                 })
             }
             "hooks.invoke" | "systemMessage.transform" => {
@@ -2382,7 +2392,20 @@ impl Rpc {
             let rpc = Arc::clone(self);
             let sid = sid.clone();
             tokio::spawn(async move {
-                let body = match crate::agent::tools::handle_event(&sid, &requested) {
+                let tool_sid = sid.clone();
+                let tool_request = requested.clone();
+                let handled = tokio::task::spawn_blocking(move || {
+                    crate::agent::tools::handle_event(&tool_sid, &tool_request)
+                })
+                .await;
+                let handled = match handled {
+                    Ok(handled) => handled,
+                    Err(error) => {
+                        rpc.bridge_error(&sid, &format!("本地工具执行失败：{error}"));
+                        return;
+                    }
+                };
+                let body = match handled {
                     Ok(Some(body)) => body,
                     Ok(None) => return,
                     Err(error) => {

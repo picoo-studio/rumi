@@ -2414,7 +2414,7 @@ mod tests {
 
         ui.bubbles[0].phase = Phase::Done;
         ui.bubbles[0].text = "FINAL".into();
-        ui.task_pool.as_mut().unwrap().slots = [None, None];
+        ui.task_pool.as_mut().unwrap().slots = [None, None, None];
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let body = cell_at(&term, "FINAL").unwrap();
         let corner = cell_at(&term, "╯").unwrap();

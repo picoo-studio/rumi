@@ -96,7 +96,8 @@ pub(super) fn locate_mention(text: &str, names: &[String], me: &str) -> Option<M
         if token_start(text, at) {
             let raw = after.split(char::is_whitespace).next().unwrap_or("");
             let token = raw.trim_end_matches(|c: char| "，。！？、,.!?:：;；".contains(c));
-            if !token.is_empty() && !token.contains('/') && valid_name(token) {
+            let qualified = crate::protocol::is_device_agent_target(token);
+            if !token.is_empty() && (qualified || valid_name(token)) {
                 return Some(Mention {
                     end: skip_punct(text, at + 1 + token.len()),
                     token: token.to_string(),

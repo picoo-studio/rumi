@@ -196,15 +196,20 @@ impl Inner {
     }
 
     pub(super) fn backend_rows(&self) -> Vec<crate::protocol::Backend> {
-        crate::agent::backends::classify(
+        let mut rows = crate::agent::backends::classify(
             &crate::agent::backends::paired(&self.data, &self.mounts),
             &self.agents,
             |name| self.clients.contains_key(name),
             &self.ready,
-        )
+        );
+        rows.extend(self.device_backends());
+        rows
     }
 
     pub(super) fn runner_host(&self, runner: &str) -> Option<String> {
+        if runner.contains('/') {
+            return self.qualified_host(runner).ok();
+        }
         if self.silent.contains(runner) {
             return None;
         }

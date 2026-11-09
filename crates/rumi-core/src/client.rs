@@ -235,32 +235,38 @@ async fn pump(
     mut outgoing: mpsc::Receiver<ClientMsg>,
     incoming: mpsc::UnboundedSender<io::Result<ServerMsg>>,
 ) {
-    loop {
-        tokio::select! {
-            biased;
-            msg = outgoing.recv() => {
-                match msg {
-                    Some(msg) => {
-                        if let Err(e) = write_msg(&mut write, &msg).await {
-                            let _ = incoming.send(Err(e));
-                            break;
+    'connection: loop {
+        // read_exact is not cancellation-safe: keep this future across outgoing messages.
+        let received = read_msg::<ServerMsg>(&mut read);
+        tokio::pin!(received);
+        loop {
+            tokio::select! {
+                biased;
+                msg = outgoing.recv() => {
+                    match msg {
+                        Some(msg) => {
+                            if let Err(e) = write_msg(&mut write, &msg).await {
+                                let _ = incoming.send(Err(e));
+                                break 'connection;
+                            }
                         }
+                        None => break 'connection,
                     }
-                    None => break,
                 }
-            }
-            msg = read_msg::<ServerMsg>(&mut read) => {
-                match msg {
-                    Ok(msg) => {
-                        if incoming.send(Ok(msg)).is_err() {
-                            break;
+                msg = &mut received => {
+                    match msg {
+                        Ok(msg) => {
+                            if incoming.send(Ok(msg)).is_err() {
+                                break 'connection;
+                            }
+                        }
+                        Err(e) if skippable_frame(&e) => continue 'connection,
+                        Err(e) => {
+                            let _ = incoming.send(Err(e));
+                            break 'connection;
                         }
                     }
-                    Err(e) if skippable_frame(&e) => continue,
-                    Err(e) => {
-                        let _ = incoming.send(Err(e));
-                        break;
-                    }
+                    continue 'connection;
                 }
             }
         }
@@ -272,6 +278,7 @@ mod tests {
     use super::*;
     use crate::protocol::{ClientKind, Hist, Phase, Scope};
     use crate::wire::{read_msg, write_msg};
+    use std::{future::Future, task::Poll};
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
     use tokio::time::{timeout, Duration};
@@ -282,6 +289,82 @@ mod tests {
             .expect("timeout")
             .expect("closed")
             .expect("frame")
+    }
+
+    #[tokio::test]
+    async fn outgoing_messages_preserve_partial_incoming_frames() {
+        let frame = crate::wire::frame_of(&ServerMsg::Sys {
+            text: "fragmented".into(),
+            ts: 1700000000000,
+        })
+        .unwrap();
+        let body_cut = frame.windows(4).position(|w| w == b"\":17").unwrap();
+        for cut in [body_cut, 1, 2, 3, 4, frame.len() - 1] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client, accepted) = tokio::join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept()
+            );
+            let (read, write) = client.unwrap().into_split();
+            let (mut server_read, mut server_write) = accepted.unwrap().0.into_split();
+            server_write.write_all(&frame[..cut]).await.unwrap();
+            read.readable().await.unwrap();
+            let (tx, rx) = mpsc::channel(2);
+            let (incoming, mut events) = mpsc::unbounded_channel();
+            let network = pump(read, write, rx, incoming);
+            tokio::pin!(network);
+            std::future::poll_fn(|cx| {
+                assert!(network.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            tx.send(ClientMsg::Say {
+                text: "while receiving".into(),
+                ask: false,
+                runner: None,
+                id: String::new(),
+            })
+            .await
+            .unwrap();
+            let server = async {
+                assert!(matches!(
+                    read_msg::<ClientMsg>(&mut server_read).await.unwrap(),
+                    ClientMsg::Say { .. }
+                ));
+                server_write.write_all(&frame[cut..]).await.unwrap();
+                write_msg(
+                    &mut server_write,
+                    &ServerMsg::Sys {
+                        text: "still aligned".into(),
+                        ts: 2,
+                    },
+                )
+                .await
+                .unwrap();
+                server_write.shutdown().await.unwrap();
+            };
+            timeout(Duration::from_secs(3), async {
+                tokio::join!(&mut network, server);
+            })
+            .await
+            .expect("fragmented exchange timed out");
+            let first = events.try_recv().unwrap();
+            assert!(
+                matches!(
+                    first,
+                    Ok(ServerMsg::Sys { ref text, ts: 1700000000000 }) if text == "fragmented"
+                ),
+                "lost partial frame at byte {cut}: {first:?}"
+            );
+            assert!(matches!(
+                events.try_recv().unwrap().unwrap(),
+                ServerMsg::Sys { text, ts: 2 } if text == "still aligned"
+            ));
+            assert_eq!(
+                events.try_recv().unwrap().unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            );
+        }
     }
 
     #[tokio::test]

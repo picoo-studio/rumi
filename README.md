@@ -41,10 +41,9 @@ Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可
 列表、详情及 current 会话在内容溢出时显示竖向滚动条；滚轮按悬停区域滚动。
 
 - `/task [@agent] 内容` 新建独立任务；房间默认交给 `rumi-bot`，私信交给当前对方。
-  后台全局最多 3 项并行，同执行者、同工作区或同资源的任务串行；任务链合为一项。
-  空闲槽不等于同一执行者可多开：客户端的主执行通道一次只运行一项任务。
-  独立执行者且无工作区、资源或任务链冲突时立即利用空闲槽，不因其他冲突项排队而阻塞；
-  排队原因区分执行者占用与工作区／资源冲突，不把任务转交给无关的空闲执行者。
+  后台全局最多 3 项并行；同一执行者可并行处理独立任务，同执行者或同工作区本身不构成冲突。
+  同任务链、未完成的显式依赖或共享资源冲突才串行；交叉写入及独占设备等用相同资源标识保护。
+  独立任务立即利用空闲槽，不因其他冲突项排队而阻塞，也不转交给无关的空闲执行者。
   待执行数量不设上限，持久化到 `log/queue.json`，重启恢复排队，出队重检冲突，不抢占。
   `/task --priority 10 --resource project-x @agent 内容` 设置优先级和共享资源标识；
   数值越大越优先（默认 P0），同优先级按提交顺序，冲突项等待但不挡住独立任务。
@@ -61,9 +60,11 @@ Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可
 - `/chat [@agent] 内容` 走独立只读模型通道，执行长任务时也能讨论；
   不调用工具、不自动修改、恢复或验收任务。要影响原执行，须明确指定任务并操作，普通追问不再中断后台。
 - `@rumi-bot` 使用独立前台槽，只回答与路由；执行需求转入共享三槽后台池。
-  满载或与在途工作冲突时持久排队，不抢占；实际出队时重检执行者、工作目录及资源冲突。
+  满载或与在途工作冲突时持久排队，不抢占；实际出队时重检任务链、依赖及资源冲突。
 - `/task` 创建的任务不随 `/clear` 清除或中断。断线／Hub 重启后从任务账本恢复展示，
   不自动重放未知副作用；检查已有工作后手动继续。既有普通 `@` 与清空行为保持不变。
+  桌面聊天不显示“断线取消”提示，重连历史同样隐藏；保留已有正文，不新增未读，
+  仅结束对应处理状态，不改变任务暂停与续跑；其他错误和手动停止仍正常显示。
 - 会话 todos 由可选本地工具 `rumi_plan` 结构化上报：顶部显示当前步骤与完成比例，
   面板显示清单。不解析任意 SQL 或正文猜状态，不自动把清单完成当作任务验收。
   该工具同样遵守 `permissions.json`；使用工具白名单时需允许 `rumi_plan` 或 `rumi_*`。
@@ -206,6 +207,25 @@ A frame is a 4-byte little-endian length prefix plus one JSON object tagged with
 Local tools are registered in `src/agent/tools/` and advertised on `session.create` (`tools`). The Copilot CLI stays unchanged. When it asks the client to run a tool (`external_tool.requested`, or the older `tool.call`), rumi runs the registered handler and answers with `session.tools.handlePendingToolCall` (v2: the `tool.call` result).
 
 `rumi_echo` is the demo. `rumi_tailscale` is the built-in tailnet bridge: `action=status` lists current devices, and `action=ssh` runs a command on a target device with `tailscale ssh`. GitHub, Teambition, and DingTalk bridges register on this same hook later; they are not in this tree.
+
+`rumi_devices` operates on the **currently connected Rumi hub**, without SSH or
+user-wide DMs. `{"action":"list"}` returns online devices and their actual agent
+targets. Copy a device or agent `target` into `{"action":"ping","target":"..."}`;
+success requires that exact desktop connection's round-trip receipt (3-second
+timeout), not merely its presence. Old clients without probe support time out.
+`{"action":"assign","target":"...","text":"..."}` requires an agent target and
+returns a queued job ID, **not task completion**. Attribution uses the local
+connected user's name and never grants workspace edit permission.
+
+The `@` menu includes device-qualified agents, `owner/device/agent`; whitespace
+and separators inside labels are percent-escaped. Existing unqualified names
+keep their routing. Each device lists its own Copilot, named mounts actually
+hosted there, and `rumi-bot` only when that connection has workspace capability.
+Qualified addresses never fall back to another device:
+offline or ambiguous connections fail explicitly. List/ping do not create chat
+messages or ask the model on the target device. Tools require their usual
+`permissions.json` allowance. These additions require updated hub and desktop
+binaries; building or testing does not restart running instances.
 
 For SSH, pass `{"action":"ssh","target":"user-x@host-a","command":"uname -s"}`.
 Every SSH call reads `tailscale status --json` and matches only its `Peer` list,
@@ -631,6 +651,12 @@ Images use the existing plain TCP connection; use a trusted network.
 Upgrade the hub and executing desktop together for image support. The protocol's
 frame limit is now **16 MiB** to allow for Base64 encoding and message metadata;
 text-only message formats remain unchanged.
+
+Receive loops retain each in-flight frame read while sending messages. Cancelling
+and restarting a partial read would interpret JSON body bytes as a length prefix
+(for example, `":17` becomes `925973026`), not an actual oversized message.
+Oversized frames remain fatal; unknown JSON messages are skipped only after their
+complete frame has been consumed.
 
 ## Tool permissions
 

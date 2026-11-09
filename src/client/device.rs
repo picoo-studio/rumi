@@ -1,9 +1,9 @@
 //! Stable device label for multi-device presence.
 //!
-//! The label is a display hint, not a login. The hub keys dispatch by the
-//! person's name. `device` only tells two live clients of that name apart,
-//! and lets a reconnect replace the old socket instead of looking like
-//! someone new.
+//! The label is not a login. Unqualified dispatch still uses the person's name;
+//! device-qualified agent addresses select one matching live connection.
+//! The label also lets a reconnect replace the old socket instead of looking
+//! like someone new.
 //!
 //! Limits:
 //! - The label is stored in `{data}/device`. The first launch copies the

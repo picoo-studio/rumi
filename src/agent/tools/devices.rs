@@ -1,0 +1,313 @@
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use rumi_core::client::Client;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::Tool;
+use crate::protocol::{ClientMsg, DeviceAction, ServerMsg};
+
+pub struct Devices;
+
+struct Connection {
+    host: String,
+    port: u16,
+    token: String,
+    owner: Mutex<String>,
+}
+
+static CONNECTION: OnceLock<Connection> = OnceLock::new();
+const WAIT: Duration = Duration::from_secs(8);
+
+pub(crate) fn configure(host: &str, port: u16, token: &str) {
+    CONNECTION.get_or_init(|| Connection {
+        host: host.into(),
+        port,
+        token: token.into(),
+        owner: Mutex::new(String::new()),
+    });
+}
+
+pub(crate) fn set_owner(name: &str) {
+    if let Some(connection) = CONNECTION.get() {
+        *connection.owner.lock().unwrap() = name.into();
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Args {
+    action: DeviceAction,
+    #[serde(default)]
+    target: String,
+    #[serde(default)]
+    text: String,
+}
+
+impl Tool for Devices {
+    fn name(&self) -> &'static str {
+        "rumi_devices"
+    }
+
+    fn description(&self) -> &'static str {
+        "Manage devices on the current Rumi hub directly. action=list returns connected devices and exact agent targets; ping requires a target and waits for that device's round-trip receipt; assign requires target and text and returns a queued job id, not completion. Copy targets from list; never broadcast to a user or infer connectivity from presence. Routine list/ping needs no extra confirmation."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type":"object","additionalProperties":false,
+            "properties":{
+                "action":{"type":"string","enum":["list","ping","assign"]},
+                "target":{"type":"string","description":"Copy an exact device or agent target from list for ping; assign requires an agent target"},
+                "text":{"type":"string","description":"Task text; required only for assign"}
+            },
+            "required":["action"]
+        })
+    }
+
+    fn call(&self, args: &Value) -> Result<Value, String> {
+        let args: Args = serde_json::from_value(args.clone())
+            .map_err(|error| format!("设备工具参数无效：{error}"))?;
+        if args.action != DeviceAction::List && args.target.trim().is_empty() {
+            return Err("设备工具缺少 target；请从 list 复制精确目标".into());
+        }
+        if args.action == DeviceAction::Assign && args.text.trim().is_empty() {
+            return Err("设备派发缺少 text".into());
+        }
+        if args.action == DeviceAction::List && (!args.target.is_empty() || !args.text.is_empty())
+            || args.action == DeviceAction::Ping && !args.text.is_empty()
+        {
+            return Err("此设备操作不接受 target/text 等多余参数".into());
+        }
+        let connection = CONNECTION
+            .get()
+            .ok_or("当前进程没有 Rumi 连接，设备工具不可用")?;
+        request(connection, args)
+    }
+}
+
+fn request(connection: &Connection, args: Args) -> Result<Value, String> {
+    let from = connection
+        .owner
+        .lock()
+        .map_err(|_| "设备工具连接身份不可用")?
+        .clone();
+    // Tool handlers run on the RPC blocking pool; reuse the normal framed client.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("设备工具运行时创建失败：{error}"))?
+        .block_on(async {
+            tokio::time::timeout(WAIT, async {
+                let mut client =
+                    Client::connect_silent(&connection.host, connection.port, &connection.token)
+                        .await
+                        .map_err(|error| format!("连接 Hub 失败：{error}"))?;
+                async fn receive(client: &mut Client) -> Result<ServerMsg, String> {
+                    client
+                        .recv()
+                        .await
+                        .ok_or("Hub 已断开，未取得设备回执")?
+                        .map_err(|error| format!("设备响应读取失败：{error}"))
+                }
+                match receive(&mut client).await? {
+                    ServerMsg::Ok { .. } => {}
+                    ServerMsg::Err { message } => return Err(message),
+                    _ => return Err("Hub 未确认设备工具登录".into()),
+                }
+                let request_id = crate::protocol::nid();
+                client
+                    .send(ClientMsg::Devices {
+                        id: request_id.clone(),
+                        action: args.action,
+                        target: args.target,
+                        text: args.text,
+                        from,
+                    })
+                    .await
+                    .map_err(|error| format!("设备请求写出失败（提交结果须核对）：{error}"))?;
+                loop {
+                    match receive(&mut client).await? {
+                        ServerMsg::DeviceReply { id, result, error } if id == request_id => {
+                            if let Some(error) = error {
+                                return Err(error);
+                            }
+                            return result.ok_or_else(|| "设备工具响应缺少结果".into());
+                        }
+                        ServerMsg::Err { message } => return Err(message),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .map_err(|_| "设备操作超时，未取得回执；派发结果未知时不可直接重发".to_string())?
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::perm::default_policy;
+    use rumi_core::client::{Client, Join};
+
+    #[test]
+    fn device_tools_validate_arguments_and_respect_permissions() {
+        for args in [
+            json!({}),
+            json!({"action":"other"}),
+            json!({"action":"ping"}),
+            json!({"action":"assign","target":"alice/desk/alice"}),
+            json!({"action":"list","text":"do not ignore"}),
+            json!({"action":"list","token":"do not accept credentials"}),
+        ] {
+            assert!(Devices.call(&args).is_err(), "{args}");
+        }
+        let definitions = super::super::advertised_for(&default_policy());
+        assert!(definitions
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "rumi_devices"));
+        let deny = crate::agent::perm::Policy::AllowList {
+            patterns: vec!["rumi_echo".into()],
+        };
+        assert_eq!(
+            super::super::invoke(
+                &super::super::builtin(),
+                &deny,
+                "rumi_devices",
+                &json!({"action":"list"})
+            )
+            .result_type,
+            "failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn device_tools_transport_lists_assigns_and_times_out_without_device_ack() {
+        let dir = std::env::temp_dir().join(format!("rumi-device-tool-{}", crate::protocol::nid()));
+        let hub = crate::hub::start_hub("127.0.0.1", 0, "test-secret".into(), dir.clone())
+            .await
+            .unwrap();
+        let port = hub.addr.port();
+        let mut agent = Client::connect("127.0.0.1", port).await.unwrap();
+        agent
+            .join(Join {
+                name: "alice".into(),
+                token: "test-secret".into(),
+                agent: true,
+                editor: false,
+                silent: false,
+                device: "desk".into(),
+                client_kind: crate::protocol::ClientKind::Desktop,
+                session: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            agent.recv().await.unwrap().unwrap(),
+            ServerMsg::Ok { .. }
+        ));
+        let connection = || Connection {
+            host: "127.0.0.1".into(),
+            port,
+            token: "test-secret".into(),
+            owner: Mutex::new("alice".into()),
+        };
+        let conn = connection();
+        let listed = tokio::task::spawn_blocking(move || {
+            request(
+                &conn,
+                Args {
+                    action: DeviceAction::List,
+                    target: String::new(),
+                    text: String::new(),
+                },
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let target = listed["devices"][0]["agents"][0]["target"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let physical = listed["devices"][0]["target"].as_str().unwrap().to_string();
+        assert_eq!(target, "alice/desk/alice");
+
+        let conn = connection();
+        let assigned = tokio::task::spawn_blocking(move || {
+            request(
+                &conn,
+                Args {
+                    action: DeviceAction::Assign,
+                    target,
+                    text: "run only on desk".into(),
+                },
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(assigned["job_id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(assigned["status"], "queued");
+        loop {
+            if let ServerMsg::Job {
+                job_id,
+                text,
+                voice,
+                ..
+            } = agent.recv().await.unwrap().unwrap()
+            {
+                assert_eq!(job_id, assigned["job_id"].as_str().unwrap());
+                assert!(text.contains("run only on desk"));
+                assert!(voice.is_empty());
+                break;
+            }
+        }
+        let conn = connection();
+        let probe_target = physical.clone();
+        let ping = tokio::task::spawn_blocking(move || {
+            request(
+                &conn,
+                Args {
+                    action: DeviceAction::Ping,
+                    target: probe_target,
+                    text: String::new(),
+                },
+            )
+        });
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(2), agent.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let ServerMsg::DevicePing { id } = message {
+                agent.send(ClientMsg::DevicePong { id }).await.unwrap();
+                break;
+            }
+        }
+        assert_eq!(ping.await.unwrap().unwrap()["acknowledged"], true);
+        let conn = connection();
+        let error = tokio::task::spawn_blocking(move || {
+            request(
+                &conn,
+                Args {
+                    action: DeviceAction::Ping,
+                    target: physical,
+                    text: String::new(),
+                },
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(error.contains("未取得设备回执"), "{error}");
+        assert!(error.contains("超时"), "{error}");
+        drop(agent);
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

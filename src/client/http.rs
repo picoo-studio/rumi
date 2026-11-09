@@ -1652,7 +1652,10 @@ mod tests {
 
     fn hist_text(item: &Hist) -> &str {
         match item {
-            Hist::Sys { text, .. } | Hist::Msg { text, .. } | Hist::Prog { text, .. } => text,
+            Hist::Sys { text, .. }
+            | Hist::TaskMerged { text, .. }
+            | Hist::Msg { text, .. }
+            | Hist::Prog { text, .. } => text,
         }
     }
 

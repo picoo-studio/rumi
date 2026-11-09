@@ -1156,7 +1156,10 @@ impl Inner {
         text: String,
         mut flags: AskFlags,
     ) -> Option<String> {
-        let runner = if flags.rumi || crate::protocol::is_rumi(runner) {
+        let runner = if runner.contains('/') {
+            flags.rumi = self.qualified_rumi(runner);
+            runner.trim()
+        } else if flags.rumi || crate::protocol::is_rumi(runner) {
             flags.rumi = true;
             RUMI
         } else {
@@ -1272,14 +1275,16 @@ impl Inner {
             return;
         };
         let queued = job.life == Life::Queued;
-        let Some(host) = self.runner_host(if job.rumi { RUMI } else { &job.runner }) else {
+        let Some(host) = self.runner_host(&shown_runner(job)) else {
             return;
         };
         if queued && !self.eligible(job) {
             return;
         }
         let runner = job.runner.clone();
-        let voice = if job.chat {
+        let voice = if let Some(voice) = self.qualified_voice(&runner) {
+            voice
+        } else if job.chat {
             shown_runner(job)
         } else if host == runner || job.rumi {
             String::new()
@@ -1308,7 +1313,7 @@ impl Inner {
             let task_id = crate::jobs::root(&rows, id).map(|row| row.id.as_str());
             let cwd = self
                 .mounts
-                .get(&runner)
+                .get(if voice.is_empty() { &runner } else { &voice })
                 .filter(|m| !m.cwd.is_empty())
                 .map(|m| Path::new(&m.cwd));
             match crate::evidence::Store::new(&self.data).inject_for(

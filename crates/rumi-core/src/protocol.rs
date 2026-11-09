@@ -133,6 +133,21 @@ pub struct Device {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
+    /// Device-scoped operations. The target is an opaque directory entry, not a user broadcast.
+    Devices {
+        id: String,
+        action: DeviceAction,
+        #[serde(default)]
+        target: String,
+        #[serde(default)]
+        text: String,
+        /// Display attribution for silent tool connections; never an edit grant.
+        #[serde(default)]
+        from: String,
+    },
+    DevicePong {
+        id: String,
+    },
     Tasks,
     TaskAnswer {
         answer: TaskAnswer,
@@ -150,6 +165,12 @@ pub enum ClientMsg {
         resources: Vec<String>,
         #[serde(default)]
         depends_on: Vec<String>,
+    },
+    TaskMerge {
+        goal: String,
+        sources: Vec<String>,
+        runner: String,
+        to: Option<String>,
     },
     Talk {
         text: String,
@@ -202,7 +223,7 @@ pub enum ClientMsg {
         /// Invisible dispatcher. Not a peer, no enter/leave. May only [`ClientMsg::Assign`].
         #[serde(default, skip_serializing_if = "is_false")]
         silent: bool,
-        /// Stable device label. Empty on old clients. Not a routing key.
+        /// Stable device label. Empty on old clients; qualified routing requires a unique match.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         device: String,
         /// Desktop, phone, or unknown. Omitted by old clients.
@@ -359,9 +380,66 @@ pub struct Backend {
     pub context: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceAction {
+    List,
+    Ping,
+    Assign,
+}
+
+/// Qualified agent address. Escape separators and whitespace without changing display labels.
+pub fn device_agent_target(owner: &str, device: &str, agent: &str) -> String {
+    fn component(value: &str) -> String {
+        let mut out = String::new();
+        for ch in value.chars() {
+            if ch.is_whitespace() || "/%@".contains(ch) || ch.is_control() {
+                let mut bytes = [0; 4];
+                for byte in ch.encode_utf8(&mut bytes).bytes() {
+                    use std::fmt::Write;
+                    write!(out, "%{byte:02X}").unwrap();
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+    let device = format!("{}/{}", component(owner), component(device));
+    if agent.is_empty() {
+        device
+    } else {
+        format!("{device}/{}", component(agent))
+    }
+}
+
+pub fn is_device_agent_target(target: &str) -> bool {
+    target.split('/').count() == 3
+        && target.split('/').all(|part| {
+            !part.is_empty()
+                && !part.contains('@')
+                && !part.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    TaskMerged {
+        scope: Scope,
+        asker: String,
+        to: Option<String>,
+        text: String,
+        ts: u64,
+    },
+    DevicePing {
+        id: String,
+    },
+    DeviceReply {
+        id: String,
+        result: Option<serde_json::Value>,
+        error: Option<String>,
+    },
     TaskAnswerWithdrawReceipt {
         answer: TaskAnswer,
         accepted: bool,
@@ -977,7 +1055,7 @@ impl TaskIteration {
     }
 }
 
-pub const BACKGROUND_SLOTS: usize = 2;
+pub const BACKGROUND_SLOTS: usize = 3;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -998,10 +1076,28 @@ pub struct LiveTurn {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskPool {
+    #[serde(deserialize_with = "deserialize_pool_slots")]
     pub slots: [Option<ExecutionState>; BACKGROUND_SLOTS],
     pub queued: usize,
     /// Only jobs visible to this subscriber; slot occupancy is global.
     pub turns: Vec<LiveTurn>,
+}
+
+fn deserialize_pool_slots<'de, D>(
+    deserializer: D,
+) -> Result<[Option<ExecutionState>; BACKGROUND_SLOTS], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut slots = Vec::<Option<ExecutionState>>::deserialize(deserializer)?;
+    // Older hubs publish two slots.
+    if slots.len() == 2 {
+        slots.push(None);
+    }
+    let len = slots.len();
+    slots
+        .try_into()
+        .map_err(|_| serde::de::Error::invalid_length(len, &"two or three task slots"))
 }
 
 /// Cron 页一条定时任务（hub 下发；全部字段可缺省）。
@@ -1063,6 +1159,13 @@ pub enum CronAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Hist {
+    TaskMerged {
+        scope: Scope,
+        asker: String,
+        to: Option<String>,
+        text: String,
+        ts: u64,
+    },
     Sys {
         text: String,
         ts: u64,
@@ -1317,6 +1420,7 @@ mod task_scheduling_tests {
                     tool: "view".into(),
                     started_ms: 42,
                 }),
+                None,
             ],
             queued: 4,
             turns: vec![LiveTurn {
@@ -1331,6 +1435,21 @@ mod task_scheduling_tests {
         let decoded: ServerMsg =
             serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
         assert!(matches!(decoded, ServerMsg::Tasks { pool: Some(actual), .. } if actual == pool));
+        let legacy: ServerMsg = serde_json::from_str(
+            r#"{"t":"tasks","tasks":[],"pool":{"slots":[{"state":"running"},null],"queued":1,"turns":[]}}"#,
+        )
+        .unwrap();
+        assert!(matches!(legacy, ServerMsg::Tasks { pool: Some(actual), .. }
+            if actual.slots == [Some(ExecutionState::Running), None, None] && actual.queued == 1));
+        for slots in [
+            serde_json::json!([null]),
+            serde_json::json!([null, null, null, null]),
+        ] {
+            assert!(serde_json::from_value::<TaskPool>(
+                serde_json::json!({"slots":slots,"queued":0,"turns":[]})
+            )
+            .is_err());
+        }
     }
 
     #[test]

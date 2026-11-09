@@ -71,6 +71,12 @@ pub(super) fn local_agent(name: &str) -> bool {
 
 pub(super) fn extra_agents(ui: &UiState) -> Vec<String> {
     let mut names: Vec<String> = ui.agents.clone();
+    names.extend(
+        ui.backends
+            .iter()
+            .filter(|b| b.name.contains('/'))
+            .map(|b| b.name.clone()),
+    );
     names.extend(ui.mounts.iter().filter(|n| local_agent(n)).cloned());
     names.retain(|n| {
         n != &ui.name && !crate::protocol::is_rumi(n) && !ui.peers.iter().any(|p| p == n)

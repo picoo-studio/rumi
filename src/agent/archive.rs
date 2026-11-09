@@ -171,6 +171,9 @@ pub fn open_turn(dir: &Path, id: &str, asker: &str, text: &str) -> Option<Arc<Re
 pub fn keep(dir: &Path, item: &Hist) {
     let (ts, scope, from, text) = match item {
         Hist::Sys { text, ts } => (*ts, "room", "sys", text.as_str()),
+        Hist::TaskMerged {
+            scope, text, ts, ..
+        } => (*ts, scope_name(*scope), "sys", text.as_str()),
         Hist::Msg {
             scope,
             from,

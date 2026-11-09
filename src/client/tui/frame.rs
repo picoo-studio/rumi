@@ -538,7 +538,7 @@ mod tests {
         assert_static_transcript(&ui);
 
         ui.bubbles[1].phase = Phase::Done;
-        ui.task_pool.as_mut().unwrap().slots = [None, None];
+        ui.task_pool.as_mut().unwrap().slots = [None, None, None];
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let output = frame_text(&term);
         assert!(!output.contains("正在思考中"));
@@ -622,7 +622,7 @@ mod tests {
             }),
         ] {
             ui.task_pool = Some(TaskPool {
-                slots: [state.clone(), None],
+                slots: [state.clone(), None, None],
                 queued: 123,
                 turns: Vec::new(),
             });

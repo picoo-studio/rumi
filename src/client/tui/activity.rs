@@ -180,7 +180,7 @@ mod tests {
             ServerMsg::Tasks {
                 tasks: Vec::new(),
                 pool: Some(TaskPool {
-                    slots: [Some(ExecutionState::Running), None],
+                    slots: [Some(ExecutionState::Running), None, None],
                     queued: 0,
                     turns: ids
                         .iter()
@@ -458,7 +458,7 @@ mod tests {
         };
         let line = pool_line(&ui, 100).to_string();
         assert!(
-            line.starts_with(" ○/○") && line.contains("发送中"),
+            line.starts_with(" ○/○/○") && line.contains("发送中"),
             "{line}"
         );
         apply_server(
@@ -472,7 +472,7 @@ mod tests {
                 ts: now_ms(),
             },
         );
-        assert_eq!(pool_line(&ui, 100).to_string(), " ○/○");
+        assert_eq!(pool_line(&ui, 100).to_string(), " ○/○/○");
         assert!(ui.progress.submission.is_some());
         snapshot(&mut ui, &[("old", "old-request")]);
         assert!(!pool_line(&ui, 100).to_string().contains("等待处理"));
@@ -541,7 +541,7 @@ mod tests {
                 ServerMsg::Tasks {
                     tasks: Vec::new(),
                     pool: Some(TaskPool {
-                        slots: [None, None],
+                        slots: [None, None, None],
                         queued: 0,
                         turns: vec![LiveTurn {
                             job_id: "foreground".into(),
@@ -551,11 +551,11 @@ mod tests {
                 },
             );
             let line = pool_line(&ui, 100).to_string();
-            assert!(line.starts_with(" ○/○"), "{line}");
+            assert!(line.starts_with(" ○/○/○"), "{line}");
             if progress_first {
                 assert!(line.contains("核对输入"), "{line}");
             } else {
-                assert_eq!(line, " ○/○");
+                assert_eq!(line, " ○/○/○");
                 assert!(ui.progress.submission.is_some());
             }
             if !progress_first {
@@ -563,7 +563,7 @@ mod tests {
             }
             assert!(pool_line(&ui, 100).to_string().contains("核对输入"));
             ui.view = View::Dm("bob".into());
-            assert_eq!(pool_line(&ui, 100).to_string(), " ○/○");
+            assert_eq!(pool_line(&ui, 100).to_string(), " ○/○/○");
             ui.view = View::Room;
             let mut term = Terminal::new(TestBackend::new(40, 12)).unwrap();
             term.draw(|f| frame::draw(f, &mut ui)).unwrap();
@@ -580,7 +580,7 @@ mod tests {
                 ServerMsg::Tasks {
                     tasks: vec![draft],
                     pool: Some(TaskPool {
-                        slots: [Some(ExecutionState::Running), None],
+                        slots: [Some(ExecutionState::Running), None, None],
                         queued: 0,
                         turns: vec![
                             LiveTurn {
@@ -611,7 +611,7 @@ mod tests {
             );
             let line = pool_line(&ui, 100).to_string();
             assert!(
-                line.starts_with(" ●/○") && line.contains("实施计划"),
+                line.starts_with(" ●/○/○") && line.contains("实施计划"),
                 "{line}"
             );
             assert_eq!(ui.tasks.records()[0].status, "inflight");
@@ -678,7 +678,7 @@ mod tests {
                     ServerMsg::Tasks {
                         tasks: Vec::new(),
                         pool: Some(TaskPool {
-                            slots: [None, None],
+                            slots: [None, None, None],
                             queued: 0,
                             turns: vec![LiveTurn {
                                 job_id: "foreground".into(),
@@ -691,7 +691,7 @@ mod tests {
                     apply_server(&mut ui, terminal);
                 }
                 assert!(ui.progress.submission.is_none(), "{phase:?}");
-                assert_eq!(pool_line(&ui, 100).to_string(), " ○/○");
+                assert_eq!(pool_line(&ui, 100).to_string(), " ○/○/○");
                 if phase == Phase::Error {
                     assert!(text(&ui).contains("任务创建失败"));
                 }
@@ -719,14 +719,14 @@ mod tests {
                 ts: now_ms(),
             },
         );
-        assert_eq!(pool_line(&ui, 100).to_string(), " ○/○");
+        assert_eq!(pool_line(&ui, 100).to_string(), " ○/○/○");
         assert!(ui.progress.submission.is_some());
         ui.task_pool = None;
         super::super::commands::restore_pending_sends(&mut ui);
         assert!(ui.progress.submission.is_none());
         assert!(ui.input.is_empty());
         assert!(text(&ui).contains("已确认"));
-        assert_eq!(pool_line(&ui, 100).to_string(), " ○/○");
+        assert_eq!(pool_line(&ui, 100).to_string(), " ○/○/○");
     }
 
     #[test]
@@ -862,7 +862,7 @@ mod tests {
     #[test]
     fn pool_circles_keep_fixed_width_for_unknown_idle_execution_wait_and_queue() {
         let mut ui = sample();
-        assert_eq!(pool_line(&ui, 80).to_string(), " ○/○");
+        assert_eq!(pool_line(&ui, 80).to_string(), " ○/○/○");
         snapshot(&mut ui, &[]);
         let pool = ui.task_pool.as_mut().unwrap();
         pool.slots = [
@@ -871,10 +871,11 @@ mod tests {
                 tool: "view".into(),
                 started_ms: now_ms().saturating_sub(12_000),
             }),
+            Some(ExecutionState::Running),
         ];
         pool.queued = 7;
         let line = pool_line(&ui, 80).to_string();
-        assert!(line.starts_with(" ●/●"));
+        assert!(line.starts_with(" ●/●/●"));
         assert!(line.contains(super::super::transcript::SPIN[ui.spin]));
         assert!(!line.contains("后台"), "{line}");
         for width in 0..30 {
@@ -885,14 +886,14 @@ mod tests {
             assert!(!line.contains("后台"), "{line}");
             if width >= 6 {
                 assert!(
-                    line.starts_with(" ●/●"),
+                    line.starts_with(" ●/●/●"),
                     "lost slots at width {width}: {line}"
                 );
             }
         }
-        ui.task_pool.as_mut().unwrap().slots = [None, None];
+        ui.task_pool.as_mut().unwrap().slots = [None, None, None];
         let line = pool_line(&ui, 80).to_string();
-        assert_eq!(line, " ○/○");
+        assert_eq!(line, " ○/○/○");
         assert!(!line.contains("后台"), "{line}");
         let states = [
             None,
@@ -904,18 +905,20 @@ mod tests {
         ];
         for first in &states {
             for second in &states {
-                let pool = ui.task_pool.as_mut().unwrap();
-                pool.slots = [first.clone(), second.clone()];
-                pool.queued = usize::MAX;
-                let line: String = pool_spans(&ui).iter().map(|s| s.content.as_ref()).collect();
-                let line = format!(" {line}");
-                assert_eq!(line.width(), 4, "{line}");
-                assert_eq!(line.chars().count(), 4, "{line}");
-                assert!(line.chars().all(|c| matches!(c, ' ' | '/' | '○' | '●')));
+                for third in &states {
+                    let pool = ui.task_pool.as_mut().unwrap();
+                    pool.slots = [first.clone(), second.clone(), third.clone()];
+                    pool.queued = usize::MAX;
+                    let line: String = pool_spans(&ui).iter().map(|s| s.content.as_ref()).collect();
+                    let line = format!(" {line}");
+                    assert_eq!(line.width(), 6, "{line}");
+                    assert_eq!(line.chars().count(), 6, "{line}");
+                    assert!(line.chars().all(|c| matches!(c, ' ' | '/' | '○' | '●')));
+                }
             }
         }
         let pool = ui.task_pool.as_mut().unwrap();
-        pool.slots = [Some(ExecutionState::Running), None];
+        pool.slots = [Some(ExecutionState::Running), None, None];
         let running = pool_line(&ui, 80);
         ui.task_pool.as_mut().unwrap().slots[0] = Some(ExecutionState::ToolWait {
             tool: "view".into(),
@@ -935,7 +938,7 @@ mod tests {
         for known in [false, true] {
             snapshot(&mut ui, &[("j", "latest")]);
             let pool = ui.task_pool.as_mut().unwrap();
-            pool.slots = [None, None];
+            pool.slots = [None, None, None];
             pool.queued = usize::MAX;
             if !known {
                 ui.task_pool = None;
@@ -943,7 +946,7 @@ mod tests {
             for spin in 0..super::super::transcript::SPIN.len() {
                 ui.spin = spin;
                 let row = pool_line(&ui, 80).to_string();
-                assert_eq!(row, " ○/○");
+                assert_eq!(row, " ○/○/○");
                 assert_eq!(baseline.get_or_insert(row.clone()), &row);
                 assert!(super::super::transcript::SPIN
                     .iter()
@@ -961,7 +964,7 @@ mod tests {
         for spin in 0..super::super::transcript::SPIN.len() {
             ui.spin = spin;
             let row = pool_line(&ui, 80).to_string();
-            assert!(row.starts_with(" ●/○"));
+            assert!(row.starts_with(" ●/○/○"));
             assert!(row.contains(super::super::transcript::SPIN[spin]));
             assert!(row.contains("正在思考中"));
             if let Some(previous) = previous.replace(row.clone()) {
@@ -969,8 +972,8 @@ mod tests {
             }
             assert_static_transcript(&ui);
         }
-        ui.task_pool.as_mut().unwrap().slots = [None, None];
-        assert_eq!(pool_line(&ui, 80).to_string(), " ○/○");
+        ui.task_pool.as_mut().unwrap().slots = [None, None, None];
+        assert_eq!(pool_line(&ui, 80).to_string(), " ○/○/○");
     }
 
     #[test]
@@ -1023,7 +1026,7 @@ mod tests {
                     ui.bubbles[1].status = status.into();
                     let pool = ui.task_pool.as_mut().unwrap();
                     let running = state.is_some();
-                    pool.slots = [state, None];
+                    pool.slots = [state, None, None];
                     pool.queued = spin * 100;
                     term.draw(|f| frame::draw(f, &mut ui)).unwrap();
                     let output = frame_text(&term);
@@ -1223,7 +1226,7 @@ mod tests {
         ui.bubbles[0].job_id = Some("latest".into());
         snapshot(&mut ui, &[("j", "latest")]);
         ui.task_pool.as_mut().unwrap().slots =
-            [Some(ExecutionState::Running), Some(ExecutionState::Running)];
+            std::array::from_fn(|_| Some(ExecutionState::Running));
         let mut history = ui.bubbles[0].clone();
         history.ts -= 1;
         history.text = "正常历史\n".repeat(40);
@@ -1233,10 +1236,10 @@ mod tests {
             term.draw(|f| frame::draw(f, &mut ui)).unwrap();
             if width >= 8 {
                 let output = frame_text(&term);
-                assert!(output.contains("●/●"), "{width}x{height}: {output}");
+                assert!(output.contains("●/●/●"), "{width}x{height}: {output}");
                 let circle_y = output
                     .lines()
-                    .position(|row| row.contains("●/●"))
+                    .position(|row| row.contains("●/●/●"))
                     .unwrap();
                 assert_eq!(
                     circle_y,
@@ -1249,8 +1252,8 @@ mod tests {
                 let buffer = term.backend().buffer();
                 let right = width - 1;
                 let row = output.lines().nth(circle_y).unwrap();
-                let symbol_x = row.find("●/●").unwrap();
-                assert!(row.contains("●/●"), "pool symbols missing: {row:?}");
+                let symbol_x = row.find("●/●/●").unwrap();
+                assert!(row.contains("●/●/●"), "pool symbols missing: {row:?}");
                 assert_eq!(
                     symbol_x,
                     UnicodeWidthStr::width(super::super::paint::PROMPT).saturating_sub(1)

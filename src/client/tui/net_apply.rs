@@ -35,6 +35,22 @@ pub(super) fn bubble_in_clear(bubble: &Bubble, scope: Scope, other: Option<&str>
 pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
     match item {
         Hist::Msg { id, .. } => ui.bubbles.iter().any(|b| b.job_id.as_deref() == Some(id)),
+        Hist::TaskMerged {
+            scope,
+            asker,
+            to,
+            text,
+            ts,
+        } => {
+            let peer = dm_peer(&ui.name, *scope, asker, to.as_deref());
+            ui.bubbles.iter().any(|b| {
+                b.kind == Kind::Sys
+                    && b.scope == *scope
+                    && b.peer == peer
+                    && b.ts == *ts
+                    && b.text == *text
+            })
+        }
         Hist::Sys { text, ts } => ui
             .bubbles
             .iter()
@@ -56,6 +72,30 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
 
 pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
     match msg {
+        ServerMsg::TaskMerged {
+            scope,
+            asker,
+            to,
+            text,
+            ts,
+        } => {
+            let peer = dm_peer(&ui.name, scope, &asker, to.as_deref());
+            park_above_live(
+                ui,
+                Bubble {
+                    job_id: None,
+                    scope,
+                    peer,
+                    kind: Kind::Sys,
+                    from: RUMI.into(),
+                    text,
+                    status: String::new(),
+                    phase: Phase::Done,
+                    ts,
+                },
+            );
+        }
+        ServerMsg::DevicePing { .. } | ServerMsg::DeviceReply { .. } => {}
         ServerMsg::TaskAnswerWithdrawReceipt {
             answer,
             accepted,
@@ -115,6 +155,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         } => {
             ui.task_pool = None;
             ui.name = name;
+            crate::agent::tools::devices::set_owner(&ui.name);
             ui.peers = peers;
             ui.devices = devices;
             ui.agents = agents;
@@ -150,6 +191,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             sync_places(ui);
         }
         ServerMsg::Name { name } => {
+            crate::agent::tools::devices::set_owner(&name);
             let old = std::mem::replace(&mut ui.name, name.clone());
             if !old.is_empty() {
                 for b in &mut ui.bubbles {
@@ -249,6 +291,21 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                     | Phase::Handoff
                     | Phase::Continue
             ) {
+                return;
+            }
+            if phase == Phase::Error && text == "断线取消" {
+                super::activity::settle_submission(ui, &job_id, phase);
+                if let Some(i) = ui.bubbles.iter().rposition(|b| {
+                    b.kind == Kind::Copilot && b.job_id.as_deref() == Some(job_id.as_str())
+                }) {
+                    let mut bubble = ui.bubbles.remove(i);
+                    if !bubble.text.is_empty() {
+                        bubble.phase = Phase::Done;
+                        bubble.status.clear();
+                        bubble.ts = ts;
+                        park_above_live(ui, bubble);
+                    }
+                }
                 return;
             }
             note_unread(ui, scope, peer.as_deref());
@@ -444,6 +501,22 @@ pub(super) fn park_above_live(ui: &mut UiState, bubble: Bubble) {
 
 pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
     match item {
+        Hist::TaskMerged {
+            scope,
+            asker,
+            to,
+            text,
+            ts,
+        } => apply_server(
+            ui,
+            ServerMsg::TaskMerged {
+                scope,
+                asker,
+                to,
+                text,
+                ts,
+            },
+        ),
         Hist::Sys { text, ts } => apply_server(ui, ServerMsg::Sys { text, ts }),
         Hist::Msg {
             id,
@@ -525,6 +598,185 @@ pub(super) fn visible(b: &Bubble, ui: &UiState) -> bool {
 mod boundary_tests {
     use super::*;
     use crate::client::tui::tests::*;
+
+    #[test]
+    fn disconnect_terminal_is_quiet_live_and_in_history_without_losing_body() {
+        for history in [false, true] {
+            for scope in [Scope::Room, Scope::Dm] {
+                for body in [None, Some(""), Some("已有正文")] {
+                    let mut ui = sample();
+                    ui.bubbles.clear();
+                    let event = |phase, text: &str| Hist::Prog {
+                        job_id: "disconnected".into(),
+                        scope,
+                        asker: "alice".into(),
+                        runner: "bob".into(),
+                        to: Some("bob".into()),
+                        phase,
+                        text: text.into(),
+                        ts: 42,
+                    };
+                    let apply = |ui: &mut UiState, phase, text: &str| {
+                        let item = event(phase, text);
+                        if history {
+                            apply_hist(ui, item);
+                        } else {
+                            let Hist::Prog {
+                                job_id,
+                                scope,
+                                asker,
+                                runner,
+                                to,
+                                phase,
+                                text,
+                                ts,
+                            } = item
+                            else {
+                                unreachable!()
+                            };
+                            apply_server(
+                                ui,
+                                ServerMsg::Prog {
+                                    job_id,
+                                    scope,
+                                    asker,
+                                    runner,
+                                    to,
+                                    phase,
+                                    text,
+                                    ts,
+                                },
+                            );
+                        }
+                    };
+                    if let Some(body) = body {
+                        apply(&mut ui, Phase::Thinking, "正在处理");
+                        if !body.is_empty() {
+                            apply(&mut ui, Phase::Streaming, body);
+                        }
+                    }
+                    ui.unread.clear();
+                    ui.toast = "原提示".into();
+                    apply(&mut ui, Phase::Error, "断线取消");
+                    apply(&mut ui, Phase::Error, "断线取消");
+                    assert!(ui.unread.is_empty());
+                    assert_eq!(ui.toast, "原提示");
+                    if body.is_some_and(|body| !body.is_empty()) {
+                        assert_eq!(ui.bubbles.len(), 1);
+                        let bubble = &ui.bubbles[0];
+                        assert_eq!(bubble.text, body.unwrap());
+                        assert_eq!(bubble.phase, Phase::Done);
+                        assert!(bubble.status.is_empty());
+                        assert_eq!(bubble.ts, 42);
+                    } else {
+                        assert!(ui.bubbles.is_empty());
+                    }
+                    ui.view = match scope {
+                        Scope::Room => View::Room,
+                        Scope::Dm => View::Dm("bob".into()),
+                    };
+                    let rendered = transcript::lines(&ui, 80)
+                        .0
+                        .iter()
+                        .map(|line| line.to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(!rendered.contains("断线取消"));
+                    if body == Some("已有正文") {
+                        assert!(rendered.contains("已有正文"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn disconnect_terminal_settles_only_its_submission() {
+        for matching in [false, true] {
+            let mut ui = sample();
+            ui.bubbles.clear();
+            super::super::activity::sending(&mut ui, "问题", true, "request");
+            apply_server(
+                &mut ui,
+                ServerMsg::Tasks {
+                    tasks: Vec::new(),
+                    pool: Some(crate::protocol::TaskPool {
+                        slots: [None, None, None],
+                        queued: 0,
+                        turns: vec![crate::protocol::LiveTurn {
+                            job_id: "disconnected".into(),
+                            submission_id: if matching { "request" } else { "another" }.into(),
+                        }],
+                    }),
+                },
+            );
+            apply_server(
+                &mut ui,
+                ServerMsg::Prog {
+                    job_id: "disconnected".into(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    runner: "bob".into(),
+                    to: None,
+                    phase: Phase::Error,
+                    text: "断线取消".into(),
+                    ts: 42,
+                },
+            );
+            assert_eq!(ui.progress.submission.is_none(), matching);
+            assert_eq!(ui.bubbles.len(), 1);
+            assert!(ui.bubbles[0].kind == Kind::Human);
+        }
+    }
+
+    #[test]
+    fn disconnect_filter_keeps_other_errors_and_manual_stop_visible() {
+        for history in [false, true] {
+            for text in ["其他错误", crate::protocol::STOPPED, "断线取消：其他错误"] {
+                let mut ui = sample();
+                ui.bubbles.clear();
+                let item = Hist::Prog {
+                    job_id: "error".into(),
+                    scope: Scope::Dm,
+                    asker: "alice".into(),
+                    runner: "bob".into(),
+                    to: Some("bob".into()),
+                    phase: Phase::Error,
+                    text: text.into(),
+                    ts: 42,
+                };
+                if history {
+                    apply_hist(&mut ui, item);
+                } else {
+                    apply_server(
+                        &mut ui,
+                        ServerMsg::Prog {
+                            job_id: "error".into(),
+                            scope: Scope::Dm,
+                            asker: "alice".into(),
+                            runner: "bob".into(),
+                            to: Some("bob".into()),
+                            phase: Phase::Error,
+                            text: text.into(),
+                            ts: 42,
+                        },
+                    );
+                }
+                assert_eq!(ui.bubbles.len(), 1);
+                assert_eq!(ui.bubbles[0].phase, Phase::Error);
+                assert_eq!(ui.bubbles[0].text, text);
+                assert!(ui.unread.contains("bob"));
+                ui.view = View::Dm("bob".into());
+                let rendered = transcript::lines(&ui, 80)
+                    .0
+                    .iter()
+                    .map(|line| line.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(rendered.contains(text));
+            }
+        }
+    }
 
     #[test]
     fn step_progress_normalizes_legacy_labels_without_losing_targets() {
@@ -799,6 +1051,50 @@ mod boundary_tests {
         apply_hist(&mut ui, seen.clone());
         assert!(seen_hist(&ui, &seen));
         assert!(ui.bubbles.iter().any(|b| b.text.starts_with("连接断了")));
+    }
+
+    #[test]
+    fn task_merge_dm_notice_is_system_information_live_and_after_history_restore() {
+        let mut live = sample();
+        live.name = "owner".into();
+        let hist = Hist::TaskMerged {
+            scope: Scope::Dm,
+            asker: "owner".into(),
+            to: Some("worker".into()),
+            text: "已合并 private theme".into(),
+            ts: 15,
+        };
+        apply_server(
+            &mut live,
+            ServerMsg::TaskMerged {
+                scope: Scope::Dm,
+                asker: "owner".into(),
+                to: Some("worker".into()),
+                text: "已合并 private theme".into(),
+                ts: 15,
+            },
+        );
+        assert!(seen_hist(&live, &hist));
+        let notice = live
+            .bubbles
+            .iter()
+            .find(|b| b.text == "已合并 private theme")
+            .unwrap();
+        assert!(notice.kind == Kind::Sys);
+        assert_eq!(notice.scope, Scope::Dm);
+        assert_eq!(notice.peer.as_deref(), Some("worker"));
+        let mut restored = sample();
+        restored.name = "worker".into();
+        apply_hist(&mut restored, hist.clone());
+        assert!(seen_hist(&restored, &hist));
+        let notice = restored
+            .bubbles
+            .iter()
+            .find(|b| b.text == "已合并 private theme")
+            .unwrap();
+        assert!(notice.kind == Kind::Sys);
+        assert_eq!(notice.scope, Scope::Dm);
+        assert_eq!(notice.peer.as_deref(), Some("owner"));
     }
 
     #[test]

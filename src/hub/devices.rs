@@ -1,0 +1,635 @@
+//! Device directory, end-to-end probes, and exact agent routing.
+
+use super::*;
+use crate::protocol::{device_agent_target, DeviceAction};
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+pub(super) const PROBE_WAIT: Duration = Duration::from_secs(3);
+
+pub(super) struct Probe {
+    requester: String,
+    request: String,
+    host: String,
+    generation: u64,
+    target: String,
+    started: Instant,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn join(inner: &mut Inner, device: &str, agent: bool, session: &str) -> (String, Outbox) {
+        let out = Outbox::new();
+        let (key, _) = inner
+            .join(
+                &out,
+                ClientMsg::Join {
+                    name: "alice".into(),
+                    token: String::new(),
+                    agent,
+                    editor: false,
+                    silent: false,
+                    device: device.into(),
+                    client_kind: ClientKind::Desktop,
+                    session: session.into(),
+                },
+            )
+            .unwrap();
+        (key, out)
+    }
+
+    fn frames(out: &Outbox) -> Vec<ServerMsg> {
+        out.inner
+            .lock()
+            .unwrap()
+            .q
+            .iter()
+            .map(|item| serde_json::from_slice(&item.frame[4..]).unwrap())
+            .collect()
+    }
+
+    fn reply(out: &Outbox, request: &str) -> Result<Value, String> {
+        frames(out)
+            .into_iter()
+            .find_map(|msg| match msg {
+                ServerMsg::DeviceReply { id, result, error } if id == request => {
+                    Some(match error {
+                        Some(error) => Err(error),
+                        None => Ok(result.unwrap()),
+                    })
+                }
+                _ => None,
+            })
+            .expect("missing device reply")
+    }
+
+    async fn hub() -> (Hub, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rumi-devices-{}", nid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
+            .await
+            .unwrap();
+        (hub, dir)
+    }
+
+    #[tokio::test]
+    async fn device_tools_isolate_same_name_agents_and_require_target_receipt() {
+        let (hub, dir) = hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            let (a, out_a) = join(&mut inner, "desk-a", true, "");
+            let (b, out_b) = join(&mut inner, "desk-b", true, "");
+            let (requester, out) = join(&mut inner, "control", false, "");
+            let target = device_agent_target("alice", "desk-b", "alice");
+            let original_room = inner.room.len();
+            inner.devices_request(
+                &requester,
+                "list".into(),
+                DeviceAction::List,
+                String::new(),
+                String::new(),
+                String::new(),
+            );
+            let result = reply(&out, "list");
+            let result = result.unwrap();
+            let rows = result["devices"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert!(rows
+                .iter()
+                .any(|row| row["device"] == "desk-b" && row["agents"][0]["target"] == target));
+            assert!(inner.backend_rows().iter().any(|row| row.name == target));
+            inner.devices_request(
+                &requester,
+                "probe".into(),
+                DeviceAction::Ping,
+                target.clone(),
+                String::new(),
+                String::new(),
+            );
+            let nonce = frames(&out_b)
+                .into_iter()
+                .find_map(|msg| match msg {
+                    ServerMsg::DevicePing { id } => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(!frames(&out_a)
+                .iter()
+                .any(|m| matches!(m, ServerMsg::DevicePing { .. })));
+            assert!(!frames(&out).iter().any(|m| matches!(m,
+                ServerMsg::DeviceReply { id, .. } if id == "probe")));
+            inner.device_pong(&a, &nonce);
+            assert_eq!(
+                inner.device_probes.len(),
+                1,
+                "other device cannot forge a receipt"
+            );
+            inner.device_pong(&b, &nonce);
+            assert_eq!(reply(&out, "probe").unwrap()["acknowledged"], true);
+            assert!(inner.device_probes.is_empty());
+            assert_eq!(
+                inner.room.len(),
+                original_room,
+                "queries and probes are not chat"
+            );
+
+            inner.devices_request(
+                &requester,
+                "assign".into(),
+                DeviceAction::Assign,
+                target.clone(),
+                "only desk-b".into(),
+                "forged-source".into(),
+            );
+            let assigned = reply(&out, "assign").unwrap();
+            let id = assigned["job_id"].as_str().unwrap();
+            let job = &inner.jobs[id];
+            assert_eq!(job.host, b);
+            assert_eq!(job.runner, target);
+            assert_eq!(
+                job.asker, "alice",
+                "non-silent attribution is bound to the socket"
+            );
+            assert!(
+                !job.edit && !job.rumi,
+                "device addressing never grants workspace edits"
+            );
+            assert!(frames(&out_b).iter().any(|msg| matches!(msg,
+                ServerMsg::Job { job_id, voice, rumi:false, edit:false, .. }
+                    if job_id == id && voice.is_empty())));
+            assert!(!frames(&out_a)
+                .iter()
+                .any(|msg| matches!(msg, ServerMsg::Job { .. })));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn device_tools_fail_closed_for_ambiguity_offline_and_missing_receipts() {
+        let (hub, dir) = hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            let (host, _) = join(&mut inner, "target", true, "one");
+            let (requester, out) = join(&mut inner, "control", false, "");
+            let target = device_agent_target("alice", "target", "alice");
+            inner.devices_request(
+                &requester,
+                "timeout".into(),
+                DeviceAction::Ping,
+                target.clone(),
+                String::new(),
+                String::new(),
+            );
+            let (nonce, probe) = inner.device_probes.iter_mut().next().unwrap();
+            let nonce = nonce.clone();
+            probe.started = Instant::now() - PROBE_WAIT;
+            inner.device_pong(&host, &nonce);
+            assert!(reply(&out, "timeout").unwrap_err().contains("超时"));
+            inner.devices_request(
+                &requester,
+                "expire".into(),
+                DeviceAction::Ping,
+                target.clone(),
+                String::new(),
+                String::new(),
+            );
+            inner.device_probes.values_mut().next().unwrap().started = Instant::now() - PROBE_WAIT;
+            inner.expire_device_probes();
+            assert!(reply(&out, "expire")
+                .unwrap_err()
+                .contains("未取得设备回执"));
+
+            inner.devices_request(
+                &requester,
+                "generation".into(),
+                DeviceAction::Ping,
+                target.clone(),
+                String::new(),
+                String::new(),
+            );
+            let nonce = inner.device_probes.keys().next().unwrap().clone();
+            inner.seats.get_mut(&host).unwrap().gen += 1;
+            inner.device_pong(&host, &nonce);
+            assert_eq!(
+                inner.device_probes.len(),
+                1,
+                "replacement socket cannot acknowledge old probe"
+            );
+            inner.expire_device_probes();
+            assert!(reply(&out, "generation")
+                .unwrap_err()
+                .contains("未取得设备回执"));
+
+            let (duplicate, _) = join(&mut inner, "target", true, "two");
+            inner.devices_request(
+                &requester,
+                "ambiguous".into(),
+                DeviceAction::Assign,
+                target.clone(),
+                "do not run".into(),
+                String::new(),
+            );
+            assert!(reply(&out, "ambiguous").unwrap_err().contains("多个连接"));
+            assert!(inner.runner_host(&target).is_none());
+            assert!(inner.jobs.is_empty());
+            inner.clients.remove(&host);
+            inner.clients.remove(&duplicate);
+            inner.devices_request(
+                &requester,
+                "offline".into(),
+                DeviceAction::Assign,
+                target.clone(),
+                "do not fall back".into(),
+                String::new(),
+            );
+            assert!(reply(&out, "offline").unwrap_err().contains("不在线"));
+            assert!(inner.runner_host(&target).is_none());
+            assert!(inner.jobs.is_empty());
+            // The same person is still connected on control; never send work there.
+            assert!(inner.live("alice"));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn device_tools_list_real_mounts_and_probe_chat_only_devices() {
+        let (hub, dir) = hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            let (host, out_host) = join(&mut inner, "desk @a%", true, "");
+            let (chat, out_chat) = join(&mut inner, "chat", false, "");
+            let (requester, out) = join(&mut inner, "control", false, "");
+            std::fs::write(dir.join("agents/worker.md"), "worker duty").unwrap();
+            inner.mount(&host, "worker", true, None, None);
+            let target = device_agent_target("alice", "desk @a%", "worker");
+            assert_eq!(target, "alice/desk%20%40a%25/worker");
+            assert_eq!(inner.runner_host(&target), Some(host.clone()));
+            inner.devices_request(
+                &requester,
+                "mount".into(),
+                DeviceAction::Assign,
+                target,
+                "worker only".into(),
+                String::new(),
+            );
+            let id = reply(&out, "mount").unwrap()["job_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(frames(&out_host).iter().any(|msg| matches!(msg,
+                ServerMsg::Job { job_id, voice, .. } if job_id == &id && voice == "worker")));
+            inner.devices_request(
+                &requester,
+                "chat".into(),
+                DeviceAction::Ping,
+                device_agent_target("alice", "chat", ""),
+                String::new(),
+                String::new(),
+            );
+            let nonce = frames(&out_chat)
+                .into_iter()
+                .find_map(|msg| match msg {
+                    ServerMsg::DevicePing { id } => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            inner.device_pong(&chat, &nonce);
+            assert_eq!(reply(&out, "chat").unwrap()["acknowledged"], true);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod rumi_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn device_tools_route_rumi_to_its_device_without_edit_escalation_or_alias_loss() {
+        let dir = std::env::temp_dir().join(format!("rumi-device-editor-{}", nid()));
+        let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = hub.inner.lock().await;
+            let mut clients = Vec::new();
+            for device in ["desk-a", "desk-b"] {
+                let out = Outbox::new();
+                let (key, _) = inner
+                    .join(
+                        &out,
+                        ClientMsg::Join {
+                            name: "alice".into(),
+                            token: String::new(),
+                            agent: true,
+                            editor: true,
+                            silent: false,
+                            device: device.into(),
+                            client_kind: ClientKind::Desktop,
+                            session: String::new(),
+                        },
+                    )
+                    .unwrap();
+                clients.push((key, out));
+            }
+            let target = device_agent_target("alice", "desk-b", RUMI);
+            assert_eq!(inner.runner_host(RUMI), Some(clients[0].0.clone()));
+            assert_eq!(inner.resolve_runner(Some(&target)).unwrap(), target);
+            assert_eq!(canon_agent(&target), Some(target.clone()));
+            inner.devices_request(
+                &clients[0].0,
+                "assign-rumi".into(),
+                DeviceAction::Assign,
+                target.clone(),
+                "only desk-b rumi".into(),
+                String::new(),
+            );
+            let job = inner
+                .jobs
+                .values()
+                .find(|job| job.runner == target)
+                .unwrap();
+            assert!(job.rumi && !job.edit);
+            assert_eq!(job_host(job), clients[1].0);
+            assert_eq!(shown_runner(job), target);
+            let sent = clients[1].1.inner.lock().unwrap();
+            assert!(sent.q.iter().any(|item| matches!(
+                serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap(),
+                ServerMsg::Job { rumi:true, edit:false, voice, .. } if voice.is_empty()
+            )));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+struct Endpoint {
+    target: String,
+    host: String,
+    agent: String,
+}
+
+impl Inner {
+    fn device_endpoints(&self) -> Vec<Endpoint> {
+        let mut endpoints = Vec::new();
+        for (host, seat) in &self.seats {
+            if seat.device.is_empty() || !self.clients.contains_key(host) {
+                continue;
+            }
+            if seat.agent {
+                endpoints.push(Endpoint {
+                    target: device_agent_target(&seat.person, &seat.device, &seat.person),
+                    host: host.clone(),
+                    agent: seat.person.clone(),
+                });
+            }
+            if seat.editor {
+                endpoints.push(Endpoint {
+                    target: device_agent_target(&seat.person, &seat.device, RUMI),
+                    host: host.clone(),
+                    agent: RUMI.into(),
+                });
+            }
+            for agent in self.owned_by(host) {
+                if agent == RUMI {
+                    continue;
+                }
+                endpoints.push(Endpoint {
+                    target: device_agent_target(&seat.person, &seat.device, &agent),
+                    host: host.clone(),
+                    agent,
+                });
+            }
+        }
+        endpoints.sort_by(|a, b| (&a.target, &a.host).cmp(&(&b.target, &b.host)));
+        endpoints
+    }
+
+    fn device_endpoint(&self, target: &str) -> Result<Endpoint, String> {
+        let mut endpoints = self
+            .device_endpoints()
+            .into_iter()
+            .filter(|e| e.target == target);
+        let endpoint = endpoints
+            .next()
+            .ok_or_else(|| format!("{target} 不在线或没有此 agent"))?;
+        if endpoints.next().is_some() {
+            return Err(format!("{target} 对应多个连接，不能确定执行设备"));
+        }
+        Ok(endpoint)
+    }
+
+    pub(super) fn qualified_host(&self, target: &str) -> Result<String, String> {
+        self.device_endpoint(target).map(|e| e.host)
+    }
+
+    pub(super) fn qualified_rumi(&self, target: &str) -> bool {
+        self.device_endpoint(target).is_ok_and(|e| e.agent == RUMI)
+    }
+
+    fn probe_host(&self, target: &str) -> Result<String, String> {
+        if target.matches('/').count() == 2 {
+            return self.device_endpoint(target).map(|e| e.host);
+        }
+        let mut hosts = self.seats.iter().filter(|(host, seat)| {
+            self.clients.contains_key(*host)
+                && device_agent_target(&seat.person, &seat.device, "") == target
+        });
+        let (host, _) = hosts.next().ok_or_else(|| format!("{target} 设备不在线"))?;
+        if hosts.next().is_some() {
+            return Err(format!("{target} 对应多个连接，不能确定测试设备"));
+        }
+        Ok(host.clone())
+    }
+
+    /// Keep the qualified runner on the job; only the execution voice is unqualified.
+    pub(super) fn qualified_voice(&self, target: &str) -> Option<String> {
+        self.device_endpoint(target).ok().map(|e| {
+            if self.seats[&e.host].person == e.agent || e.agent == RUMI {
+                String::new()
+            } else {
+                e.agent
+            }
+        })
+    }
+
+    pub(super) fn device_backends(&self) -> Vec<crate::protocol::Backend> {
+        self.device_endpoints()
+            .into_iter()
+            .map(|endpoint| {
+                let seat = &self.seats[&endpoint.host];
+                crate::protocol::Backend {
+                    name: endpoint.target,
+                    owner: seat.person.clone(),
+                    state: crate::agent::backends::ONLINE.into(),
+                    cwd: String::new(),
+                    context: String::new(),
+                }
+            })
+            .collect()
+    }
+
+    fn devices_reply(&mut self, who: &str, id: String, result: Result<Value, String>) {
+        let (result, error) = match result {
+            Ok(value) => (Some(value), None),
+            Err(error) => (None, Some(error)),
+        };
+        self.send_to(who, &ServerMsg::DeviceReply { id, result, error });
+    }
+
+    pub(super) fn devices_request(
+        &mut self,
+        who: &str,
+        id: String,
+        action: DeviceAction,
+        target: String,
+        text: String,
+        from: String,
+    ) {
+        if id.is_empty() || id.len() > 128 {
+            self.devices_reply(who, id, Err("设备请求 id 无效".into()));
+            return;
+        }
+        if action == DeviceAction::List {
+            let endpoints = self.device_endpoints();
+            let mut devices: Vec<_> = self
+                .seats
+                .iter()
+                .filter(|(host, _)| self.clients.contains_key(*host))
+                .map(|(host, seat)| {
+                    let agents: Vec<_> = endpoints
+                        .iter()
+                        .filter(|e| &e.host == host)
+                        .map(|e| json!({"name":e.agent,"target":e.target}))
+                        .collect();
+                    json!({"owner":seat.person,"device":seat.device,"kind":seat.kind,
+                        "target":device_agent_target(&seat.person,&seat.device,""),
+                        "online":true,"agents":agents})
+                })
+                .collect();
+            devices.sort_by_key(|row| row["target"].as_str().unwrap_or("").to_string());
+            self.devices_reply(who, id, Ok(json!({"devices":devices})));
+            return;
+        }
+        match action {
+            DeviceAction::Ping => {
+                let host = match self.probe_host(&target) {
+                    Ok(host) => host,
+                    Err(error) => {
+                        self.devices_reply(who, id, Err(error));
+                        return;
+                    }
+                };
+                if self.device_probes.len() >= 256
+                    || self
+                        .device_probes
+                        .values()
+                        .filter(|p| p.requester == who)
+                        .count()
+                        >= 8
+                {
+                    self.devices_reply(who, id, Err("设备测试请求过多，请等待已有回执".into()));
+                    return;
+                }
+                let nonce = nid();
+                let generation = self.seats[&host].gen;
+                self.device_probes.insert(
+                    nonce.clone(),
+                    Probe {
+                        requester: who.into(),
+                        request: id,
+                        host: host.clone(),
+                        generation,
+                        target,
+                        started: Instant::now(),
+                    },
+                );
+                self.send_to(&host, &ServerMsg::DevicePing { id: nonce });
+            }
+            DeviceAction::Assign => {
+                if let Err(error) = self.device_endpoint(&target) {
+                    self.devices_reply(who, id, Err(error));
+                    return;
+                }
+                if text.trim().is_empty() {
+                    self.devices_reply(who, id, Err("任务不能为空".into()));
+                    return;
+                }
+                let from = if self.silent.contains(who) {
+                    from
+                } else {
+                    self.person_of(who)
+                };
+                if !valid_source(&from) {
+                    self.devices_reply(who, id, Err("设备派发缺少有效的连接用户名".into()));
+                    return;
+                }
+                // Tool attribution is not an edit grant or a user impersonation.
+                let mut flags = AskFlags::task(None);
+                flags.task = true;
+                flags.managed = true;
+                let result = self
+                    .assign(&target, Scope::Room, &from, None, text, flags)
+                    .map(|job_id| json!({"target":target,"job_id":job_id,"status":"queued"}))
+                    .ok_or_else(|| "设备任务未入队".to_string());
+                self.devices_reply(who, id, result);
+            }
+            DeviceAction::List => unreachable!(),
+        }
+    }
+
+    pub(super) fn device_pong(&mut self, who: &str, nonce: &str) {
+        let Some(probe) = self.device_probes.get(nonce) else {
+            return;
+        };
+        if probe.host != who
+            || !self
+                .seats
+                .get(who)
+                .is_some_and(|s| s.gen == probe.generation)
+        {
+            return;
+        }
+        let probe = self.device_probes.remove(nonce).unwrap();
+        let elapsed = probe.started.elapsed();
+        let result = if elapsed >= PROBE_WAIT {
+            Err(format!("{} 连通性测试超时（未取得设备回执）", probe.target))
+        } else {
+            Ok(json!({"target":probe.target,"acknowledged":true,
+                "elapsed_ms":elapsed.as_millis() as u64}))
+        };
+        self.devices_reply(&probe.requester, probe.request, result);
+    }
+
+    pub(super) fn expire_device_probes(&mut self) {
+        let expired: Vec<_> = self
+            .device_probes
+            .iter()
+            .filter(|(_, probe)| {
+                probe.started.elapsed() >= PROBE_WAIT
+                    || !self
+                        .seats
+                        .get(&probe.host)
+                        .is_some_and(|s| s.gen == probe.generation)
+                    || !self.clients.contains_key(&probe.requester)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            let probe = self.device_probes.remove(&id).unwrap();
+            self.devices_reply(
+                &probe.requester,
+                probe.request,
+                Err(format!(
+                    "{} 连通性测试超时或已离线（未取得设备回执）",
+                    probe.target
+                )),
+            );
+        }
+    }
+}

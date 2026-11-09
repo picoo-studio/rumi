@@ -87,6 +87,7 @@ use terminal::*;
 use update::*;
 
 pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
+    crate::agent::tools::devices::configure(&opts.host, opts.port, &opts.token);
     let mut term = RawTerm::enter()?;
     let (tx, mut rx) = mpsc::unbounded_channel::<Note>();
     let _keys = spawn_keys(tx.clone());

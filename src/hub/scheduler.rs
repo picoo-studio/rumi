@@ -650,7 +650,91 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
     }
 
     #[tokio::test]
-    async fn spare_slots_skip_runner_workspace_and_resource_conflicts() {
+    async fn independent_jobs_share_runner_and_workspace_within_three_slots() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            inner.clients.insert("owner".into(), Outbox::new());
+            std::fs::create_dir_all(data.join("agents")).unwrap();
+            for name in ["worker", "other"] {
+                std::fs::write(data.join(format!("agents/{name}.md")), "worker").unwrap();
+                inner.mounts.insert(
+                    name.into(),
+                    crate::agent::backends::Mount {
+                        owner: "owner".into(),
+                        cwd: data.to_str().unwrap().into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            let first = submit(&mut inner, "worker", 0, &[]);
+            let second = submit(&mut inner, "worker", 0, &[]);
+            let third = submit(&mut inner, "other", 0, &[]);
+            let queued = submit(&mut inner, "worker", 10, &[]);
+            for id in [&first, &second, &third] {
+                assert!(inner.jobs[id].life == Life::Inflight);
+            }
+            assert_eq!(running(&inner), 3);
+            assert!(inner.jobs[&queued].life == Life::Queued);
+
+            let mut flags = AskFlags::task(None);
+            flags.foreground = true;
+            let front = inner
+                .assign("worker", Scope::Room, "owner", None, "进度".into(), flags)
+                .unwrap();
+            assert!(inner.jobs[&front].life == Life::Inflight);
+            assert_eq!(running(&inner), 4);
+            assert!(inner.jobs[&queued].life == Life::Queued);
+            inner.jobs.remove(&second);
+            inner.promote("worker");
+            assert!(inner.jobs[&queued].life == Life::Inflight);
+            assert!(inner.jobs[&first].life == Life::Inflight);
+            assert!(inner.jobs[&third].life == Life::Inflight);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_task_chain_stays_serial_while_independent_same_runner_work_runs() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let first = submit(&mut inner, "worker", 0, &[]);
+            let mut flags = AskFlags::task(None);
+            flags.managed = true;
+            flags.loop_on = false;
+            flags.parent = first.clone();
+            let next = inner
+                .assign(
+                    "worker",
+                    Scope::Room,
+                    "owner",
+                    None,
+                    "同链续派".into(),
+                    flags,
+                )
+                .unwrap();
+            let independent = submit(&mut inner, "worker", 0, &[]);
+            assert!(inner.jobs[&next].life == Life::Queued);
+            assert!(inner.jobs[&independent].life == Life::Inflight);
+            assert_eq!(running(&inner), 2);
+            inner.jobs.remove(&first);
+            inner.promote("worker");
+            assert!(inner.jobs[&next].life == Life::Inflight);
+            assert!(inner.jobs[&independent].life == Life::Inflight);
+            assert_eq!(running(&inner), 2);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn spare_slots_skip_shared_resource_conflicts() {
         let hub = hub().await;
         let data;
         {
@@ -678,7 +762,7 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
             }
             let active = submit(&mut inner, "a", 0, &["api"]);
             let same_runner = submit(&mut inner, "a", 200, &["api"]);
-            let same_workspace = submit(&mut inner, "b", 100, &[]);
+            let same_workspace = submit(&mut inner, "b", 100, &["api"]);
             let same_resource = submit(&mut inner, "d", 90, &["api"]);
             assert_eq!(running(&inner), 1);
             let independent = submit(&mut inner, "c", -1, &[]);
@@ -695,10 +779,14 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
             assert_eq!(running(&inner), 2);
             inner.jobs.remove(&same_runner);
             inner.promote("a");
-            for id in [&independent, &same_workspace, &same_resource] {
+            for id in [&independent, &same_workspace] {
                 assert!(inner.jobs[id].life == Life::Inflight);
             }
-            assert_eq!(running(&inner), 3);
+            assert!(inner.jobs[&same_resource].life == Life::Queued);
+            assert_eq!(running(&inner), 2);
+            inner.jobs.remove(&same_workspace);
+            inner.promote("b");
+            assert!(inner.jobs[&same_resource].life == Life::Inflight);
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -813,7 +901,10 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
                 .jobs
                 .values()
                 .all(|job| !(job.parent == id && job.text == "补充后继续")));
-            assert_eq!(crate::jobs::task::load(&data, &id).unwrap().pending.len(), 1);
+            assert_eq!(
+                crate::jobs::task::load(&data, &id).unwrap().pending.len(),
+                1
+            );
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -935,6 +1026,8 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
             inner.editor = Some("host-fiction".into());
             submit(&mut inner, RUMI, 0, &[]);
             let id = submit(&mut inner, "worker-fiction", 0, &[]);
+            submit(&mut inner, "slot-fiction", 0, &[]);
+            submit(&mut inner, "priority-fiction", 10, &[]);
             inner.jobs.get_mut(&id).unwrap().task = true;
             let source = inner.jobs[&id].clone();
             inner.finish_inflight("worker-fiction", &id, Phase::Done, "真实执行成功".into());
@@ -1512,8 +1605,9 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
-            let first = submit(&mut inner, "a", 0, &[]);
-            let next = submit(&mut inner, "a", 0, &[]);
+            let first = submit(&mut inner, "a", 0, &["shared"]);
+            let next = submit(&mut inner, "a", 0, &["shared"]);
+            assert!(inner.jobs[&next].life == Life::Queued);
             inner.finish_inflight("a", &first, Phase::Error, STOPPED.into());
             assert!(inner.jobs[&next].life == Life::Inflight);
             assert!(!inner.jobs.contains_key(&first));
@@ -1530,7 +1624,7 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
-            let active = submit(&mut inner, "a", 0, &[]);
+            let active = submit(&mut inner, "a", 0, &["shared"]);
             pending = submit(&mut inner, "a", 7, &["shared"]);
             inner.cancel_host("a");
             assert!(!inner.jobs.contains_key(&active));
@@ -1565,7 +1659,7 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
             for _ in 0..130 {
-                submit(&mut inner, "a", 0, &[]);
+                submit(&mut inner, "a", 0, &["shared"]);
             }
             assert_eq!(running(&inner), 1);
             assert_eq!(load_queue(&data).unwrap().len(), 129);
@@ -1593,9 +1687,9 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
-            let active = submit(&mut inner, "a", 0, &["locked"]);
-            let first = submit(&mut inner, "a", 5, &[]);
-            let second = submit(&mut inner, "a", 0, &[]);
+            let active = submit(&mut inner, "a", 0, &["locked", "shared"]);
+            let first = submit(&mut inner, "a", 5, &["locked"]);
+            let second = submit(&mut inner, "a", 0, &["locked"]);
             assert_eq!(inner.queue_order(&first), 1);
             inner
                 .update_task(
@@ -1648,7 +1742,7 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
-            let active = submit(&mut inner, "a", 0, &[]);
+            let active = submit(&mut inner, "a", 0, &["shared"]);
             let queued = submit(&mut inner, "a", 7, &["shared"]);
             let other = submit(&mut inner, "b", 0, &[]);
             assert!(inner
@@ -1754,7 +1848,14 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
             let mut flags = AskFlags::task(None);
             flags.foreground = true;
             let front = inner
-                .assign("dialogue", Scope::Room, "owner", None, "追问补充".into(), flags)
+                .assign(
+                    "dialogue",
+                    Scope::Room,
+                    "owner",
+                    None,
+                    "追问补充".into(),
+                    flags,
+                )
                 .unwrap();
             inner.finish_inflight(
                 "dialogue",
@@ -2109,43 +2210,40 @@ impl Inner {
         Ok(first)
     }
 
-    fn workspace(&self, job: &Job) -> Option<PathBuf> {
-        let mount = self.mounts.get(&shown_runner(job))?;
-        if mount.cwd.is_empty() {
-            return None;
-        }
-
-        let path = PathBuf::from(&mount.cwd);
-        // Existing paths use their canonical form, including symlink aliases.
-        Some(std::fs::canonicalize(&path).unwrap_or(path))
-    }
-
     fn conflicts(&self, left: &Job, right: &Job) -> bool {
-        if left.runner == right.runner {
-            return true;
-        }
-        let root = |job: &Job| crate::jobs::task::owner(&self.data, &job.id);
-        if let (Some(a), Some(b)) = (root(left), root(right)) {
-            if a == b {
-                return true;
-            }
-        }
-        if left
-            .resources
-            .iter()
-            .any(|key| right.resources.contains(key))
+        let root = |job: &Job| {
+            crate::jobs::task::owner(&self.data, &job.id).unwrap_or_else(|| job.id.clone())
+        };
+        let (a, b) = (root(left), root(right));
+        if a == b
+            || crate::jobs::task::merge_sources(&self.data, &a).contains(&b)
+            || crate::jobs::task::merge_sources(&self.data, &b).contains(&a)
         {
             return true;
         }
-        match (self.workspace(left), self.workspace(right)) {
-            (Some(a), Some(b)) => a.starts_with(&b) || b.starts_with(&a),
-            _ => false,
-        }
+        left.resources
+            .iter()
+            .any(|key| right.resources.contains(key))
     }
 
     pub(super) fn eligible(&self, job: &Job) -> bool {
         if job.held {
             return false;
+        }
+        if let Some(id) = crate::jobs::task::owner(&self.data, &job.id) {
+            let sources = crate::jobs::task::merge_sources(&self.data, &id);
+            if !sources.is_empty()
+                && (self.jobs.values().any(|other| {
+                    sources.contains(&other.id)
+                        || crate::jobs::task::owner(&self.data, &other.id)
+                            .is_some_and(|id| sources.contains(&id))
+                }) || sources.iter().any(|id| {
+                    crate::jobs::task::load(&self.data, id)
+                        .is_some_and(|record| !record.pending.is_empty())
+                }))
+            {
+                return false;
+            }
         }
         if crate::jobs::task::owner(&self.data, &job.id)
             .and_then(|id| crate::jobs::task::load(&self.data, &id))
@@ -2168,8 +2266,7 @@ impl Inner {
         {
             return false;
         }
-        let runner = if job.rumi { RUMI } else { &job.runner };
-        if self.runner_host(runner).is_none() {
+        if self.runner_host(&shown_runner(job)).is_none() {
             return false;
         }
         let foreground = job.foreground || job.chat;

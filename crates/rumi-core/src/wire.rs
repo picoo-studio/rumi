@@ -46,6 +46,8 @@ pub fn skippable_frame(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::InvalidData && !e.to_string().contains("frame too big")
 }
 
+/// Not cancellation-safe. In a repeating `select!`, pin and reuse the same future
+/// until it completes; restarting after a partial read loses the frame boundary.
 pub async fn read_msg<T: DeserializeOwned>(r: &mut (impl AsyncReadExt + Unpin)) -> io::Result<T> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf).await?;
@@ -94,6 +96,26 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains(&declared_len.to_string()));
         assert!(err.to_string().contains(&MAX_FRAME.to_string()));
+    }
+
+    #[tokio::test]
+    async fn frame_limit_accepts_exact_boundary_and_rejects_one_byte_more() {
+        let text = "x".repeat(MAX_FRAME - 2);
+        let frame = frame_of(&text).unwrap();
+        assert_eq!(frame.len(), MAX_FRAME + 4);
+        assert_eq!(read_msg::<String>(&mut &frame[..]).await.unwrap(), text);
+        let err = frame_of(&(text + "x")).unwrap_err();
+        assert!(err.to_string().contains(&(MAX_FRAME + 1).to_string()));
+    }
+
+    #[tokio::test]
+    async fn incomplete_header_or_body_is_not_skippable() {
+        let frame = frame_of(&"partial").unwrap();
+        for cut in [1, 3, 4, frame.len() - 1] {
+            let err = read_msg::<String>(&mut &frame[..cut]).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(!skippable_frame(&err));
+        }
     }
 
     #[test]
