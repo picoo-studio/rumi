@@ -657,7 +657,8 @@ mod tests {
             assert_eq!(next.parent, id);
             assert_ne!(next.id, id);
             let record = crate::jobs::task::load(&data, &id).unwrap();
-            assert!(record.goal.contains("验证边界"));
+            assert!(!record.goal.contains("验证边界"));
+            assert!(next.text.contains("验证边界"));
             assert_eq!(crate::jobs::task::owner(&data, &next.id), Some(id));
         }
         hub.shutdown().await;
@@ -950,6 +951,192 @@ mod tests {
             assert_eq!(inner.jobs.len(), 1);
             let next = inner.jobs.values().next().unwrap();
             assert_eq!(crate::jobs::task::owner(&data, &next.id), Some(active));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn self_reported_task_references_follow_normal_review() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            for (depth, reference, decision) in [
+                (0, "self", "done"),
+                (2, "self", "done"),
+                (2, "parent", "done"),
+                (2, "root", "done"),
+                (0, "self", "blocked"),
+            ] {
+                let root = submit(&mut inner, "worker-fiction", 0, &[]);
+                let mut leaf = root.clone();
+                for _ in 0..depth {
+                    inner.finish_inflight(
+                        "worker-fiction",
+                        &leaf,
+                        Phase::Done,
+                        "RUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"整理虚构证据\"}"
+                            .into(),
+                    );
+                    leaf = inner
+                        .jobs
+                        .values()
+                        .find(|job| job.parent == leaf)
+                        .unwrap()
+                        .id
+                        .clone();
+                }
+                let parent = inner.jobs[&leaf].parent.clone();
+                let id = match reference {
+                    "parent" => &parent,
+                    "root" => &root,
+                    _ => &leaf,
+                };
+                inner.finish_inflight(
+                    "worker-fiction",
+                    &leaf,
+                    Phase::Done,
+                    format!(
+                        "结论：虚构核对已完成。\nRUMI_LOOP {}",
+                        serde_json::json!({
+                            "kind": "task", "decision": decision, "task_id": id,
+                            "blocker_kind": "authorization", "reason": "需要新增授权"
+                        })
+                    ),
+                );
+                let rows = crate::jobs::query(
+                    &data,
+                    &crate::jobs::JobQuery {
+                        id: Some(leaf.clone()),
+                        limit: 1,
+                    },
+                );
+                assert_eq!(rows[0].parent, parent);
+                assert_eq!(
+                    rows[0].phase,
+                    if decision == "done" {
+                        "accepted"
+                    } else {
+                        "blocked"
+                    }
+                );
+                assert_eq!(
+                    crate::jobs::task::load(&data, &root).unwrap().status,
+                    if decision == "done" {
+                        crate::jobs::task::TaskStatus::Done
+                    } else {
+                        crate::jobs::task::TaskStatus::Blocked
+                    }
+                );
+                assert!(!inner.jobs.contains_key(&leaf));
+            }
+            assert!(!inner.room.iter().any(|line| matches!(
+                line, Hist::Sys { text, .. } if text.contains("已忽略任务关联")
+            )));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_task_reference_warns_without_blocking_completion() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let source = submit(&mut inner, "worker-fiction", 0, &[]);
+            inner.clients.insert("other-fiction".into(), Outbox::new());
+            let mut flags = AskFlags::task(None);
+            flags.managed = true;
+            let other = inner
+                .assign(
+                    "other-fiction",
+                    Scope::Room,
+                    "other-owner-fiction",
+                    None,
+                    "独立虚构任务".into(),
+                    flags,
+                )
+                .unwrap();
+            inner.finish_inflight(
+                "worker-fiction",
+                &source,
+                Phase::Done,
+                format!(
+                    "结论：虚构核对已完成。\nRUMI_LOOP {}",
+                    serde_json::json!({
+                        "kind": "task", "decision": "done", "task_id": other
+                    })
+                ),
+            );
+            assert_eq!(
+                crate::jobs::task::load(&data, &source).unwrap().status,
+                crate::jobs::task::TaskStatus::Done
+            );
+            assert!(inner.jobs.contains_key(&other));
+            let rows = crate::jobs::query(
+                &data,
+                &crate::jobs::JobQuery {
+                    id: Some(source),
+                    limit: 1,
+                },
+            );
+            assert_eq!(rows[0].parent, "");
+            assert_eq!(rows[0].phase, "accepted");
+            assert_eq!(
+                inner
+                    .room
+                    .iter()
+                    .filter(|line| matches!(
+                        line, Hist::Sys { text, .. } if text.contains("已忽略任务关联")
+                    ))
+                    .count(),
+                1
+            );
+            assert!(!inner.room.iter().any(|line| matches!(
+                line, Hist::Sys { text, .. } if text.contains("卡住了")
+            )));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_and_framework_steps_do_not_change_task_requirements() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            for full in [
+                "RUMI_LOOP {\"kind\":\"task\",\"decision\":\"blocked\",\"blocker_kind\":\"technical\",\"reason\":\"工具桥连接失败\"}",
+                "实际改动：\n- fiction/widget.rs\n结论：已完成。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}",
+                "RUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"补齐虚构证据\",\"checkpoint\":{\"acceptance\":\"仅本轮检查点\"}}",
+            ] {
+                let root = submit(&mut inner, "worker-fiction", 0, &[]);
+                let mut before = crate::jobs::task::load(&data, &root).unwrap();
+                before.acceptance = vec!["原始虚构验收".into()];
+                crate::jobs::task::save(&data, &before).unwrap();
+                inner.finish_inflight("worker-fiction", &root, Phase::Done, full.into());
+                let next = inner.jobs.values().find(|job| job.parent == root).unwrap().clone();
+                let after = crate::jobs::task::load(&data, &root).unwrap();
+                assert_eq!(after.goal, before.goal);
+                assert_eq!(next.goal, before.goal);
+                assert_eq!(after.acceptance, before.acceptance);
+                assert!(after.requirement_updates.is_empty());
+                assert!(!after.goal.contains("技术障碍，不是产品取舍"));
+                if full.contains("technical") {
+                    assert!(next.text.contains("技术障碍，不是产品取舍"));
+                } else if full.contains("widget.rs") {
+                    assert!(next.text.contains("代码实施类任务必须先有 plan"));
+                } else {
+                    assert!(next.text.contains("仅本轮检查点"));
+                }
+                inner.finish_inflight("worker-fiction", &next.id, Phase::Error, STOPPED.into());
+            }
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -1411,7 +1598,8 @@ mod tests {
             assert!(inner.jobs[&active].life == Life::Inflight);
             assert!(inner.jobs[&active].isolated_stop);
             let record = crate::jobs::task::load(&data, &active).unwrap();
-            assert!(record.goal.contains("代码实施类任务必须先有 plan"));
+            assert!(!record.goal.contains("代码实施类任务必须先有 plan"));
+            assert!(record.goal.contains("补充说明"));
             assert!(crate::jobs::task::read_log(&data, &active)
                 .iter()
                 .any(|line| line["event"] == "followup_restart"));
@@ -1421,6 +1609,7 @@ mod tests {
                 .find(|job| job.parent == active && job.id != front)
                 .unwrap();
             assert!(deferred.life == Life::Queued);
+            assert!(deferred.text.contains("代码实施类任务必须先有 plan"));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -1438,7 +1627,8 @@ mod tests {
             let next = inner.jobs.values().find(|job| job.parent == id).unwrap();
             assert!(matches!(next.life, Life::Queued | Life::Inflight));
             let record = crate::jobs::task::load(&data, &id).unwrap();
-            assert!(record.goal.contains("分析类任务必须给出明确结论"));
+            assert!(!record.goal.contains("分析类任务必须给出明确结论"));
+            assert!(next.text.contains("分析类任务必须给出明确结论"));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();

@@ -1298,7 +1298,7 @@ async fn task_review_recovers_pending_and_interrupted_events_without_replaying_c
 }
 
 #[tokio::test]
-async fn task_link_rejects_other_users_private_cleared_and_cyclic_targets() {
+async fn task_reference_ignores_invalid_links_and_accepts_self_reports() {
     let data = scratch();
     for (id, from, scope, phase) in [
         ("other", "bob", "room", "blocked"),
@@ -1339,15 +1339,20 @@ async fn task_link_rejects_other_users_private_cleared_and_cyclic_targets() {
             &mut coder,
             &job_id,
             &format!(
-                "RUMI_LOOP {{\"decision\":\"done\",\"kind\":\"task\",\"task_id\":\"{target}\"}}"
+                "结论：虚构核对已完成。\nRUMI_LOOP {{\"decision\":\"done\",\"kind\":\"task\",\"task_id\":\"{target}\"}}"
             ),
         )
         .await;
-        until(
-            &mut alice,
-            |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("卡住了")),
-        )
+        let mut warned = false;
+        until(&mut alice, |m| {
+            if let ServerMsg::Sys { text, .. } = m {
+                assert!(!text.contains("卡住了"), "{text}");
+                warned |= text.contains("已忽略任务关联");
+            }
+            matches!(m, ServerMsg::Prog { job_id: id, phase: Phase::Done, .. } if id == &job_id)
+        })
         .await;
+        assert_eq!(warned, target != job_id);
         let rows = crate::jobs::query(
             &data,
             &crate::jobs::JobQuery {
@@ -1355,7 +1360,7 @@ async fn task_link_rejects_other_users_private_cleared_and_cyclic_targets() {
                 limit: 1,
             },
         );
-        assert_eq!(rows[0].phase, "blocked");
+        assert_eq!(rows[0].phase, "accepted");
         assert!(rows[0].parent.is_empty());
     }
     hub.shutdown().await;
@@ -2654,14 +2659,11 @@ async fn loop_continuations_keep_long_goal_and_only_the_latest_checkpoint() {
         assert!(text.contains(&format!("事实{iter}")), "{text}");
         assert!(text.contains(&format!("evidence-{iter}.json")), "{text}");
         assert!(!text.contains("长结果"), "{text}");
-        assert!(task_state(&transcript)["goal"]
-            .as_str()
-            .unwrap()
-            .contains(&goal));
-        assert!(task_state(&transcript)["goal"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("步骤{iter}")));
+        assert_eq!(
+            task_state(&transcript)["goal"].as_str(),
+            Some(goal.as_str())
+        );
+        assert!(text.contains(&format!("步骤{iter}")), "{text}");
         job_id = next;
     }
     hub.shutdown().await;

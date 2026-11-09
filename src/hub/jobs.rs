@@ -1553,42 +1553,46 @@ impl Inner {
             self.promote(&job.runner);
             return;
         }
-        let mut relation_error = None;
         // A conversation answer must not become a terminal update of a live task.
         if !job.foreground {
             if let Ok(id) = crate::agent::job_loop::task_id(&full) {
-                if !id.is_empty()
-                    && id != job.parent
-                    && !(id == job.id && crate::agent::job_loop::is_continuation(&full))
-                {
-                    if let Err(error) = self.link_task(&mut job, &id) {
-                        relation_error = Some(error);
+                if !id.is_empty() && id != job.id && id != job.parent {
+                    let rows = crate::jobs::query(
+                        &self.data,
+                        &crate::jobs::JobQuery {
+                            id: None,
+                            limit: usize::MAX,
+                        },
+                    );
+                    if !crate::jobs::root(&rows, &job.id).is_some_and(|root| root.id == id) {
+                        if let Err(error) = self.link_task(&mut job, &id) {
+                            let message =
+                                format!("{} 已忽略任务关联 {id}：{error}", shown_runner(&job));
+                            if job.scope == Scope::Room {
+                                self.note(&message);
+                            } else {
+                                self.send_person(&job.asker, &ServerMsg::Err { message });
+                            }
+                        }
                     }
                 }
             }
         }
         let marked = crate::agent::job_loop::has_marker(&full);
-        let verdict = relation_error
-            .map(|reason| crate::agent::job_loop::Verdict::Blocked { reason })
-            .unwrap_or_else(|| {
-                {
-                    let source_status = if job.review_of.is_empty() {
-                        None
-                    } else {
-                        crate::agent::job_loop::task_result_status(&job.text)
-                    };
-                    let source_status = source_status.as_deref();
-                    crate::agent::job_loop::review(&crate::agent::job_loop::Input {
-                        failed: phase == Phase::Error,
-                        text: &full,
-                        loop_on: job.loop_on,
-                        iter: job.iter,
-                        max: job.loop_max,
-                        review: !job.review_of.is_empty(),
-                        source_status,
-                    })
-                }
-            });
+        let source_status = if job.review_of.is_empty() {
+            None
+        } else {
+            crate::agent::job_loop::task_result_status(&job.text)
+        };
+        let verdict = crate::agent::job_loop::review(&crate::agent::job_loop::Input {
+            failed: phase == Phase::Error,
+            text: &full,
+            loop_on: job.loop_on,
+            iter: job.iter,
+            max: job.loop_max,
+            review: !job.review_of.is_empty(),
+            source_status: source_status.as_deref(),
+        });
         let runner = job.runner.clone();
         job.task |= crate::agent::job_loop::is_task(&full)
             || matches!(
@@ -1832,22 +1836,24 @@ impl Inner {
         let mut goal = job.goal.clone();
         if let Some(id) = &owner {
             let record = crate::jobs::task::load(&self.data, id);
-            if source.foreground || !task.trim().is_empty() {
+            // Only user context updates change requirements; execution steps stay in the prompt.
+            if source.foreground
+                || record
+                    .as_ref()
+                    .is_some_and(|record| source.iter == 1 && source.goal != record.goal)
+            {
                 match crate::jobs::task::merge_requirement(
                     &self.data,
                     id,
                     crate::jobs::task::RequirementUpdate {
                         source: source.id.clone(),
                         round: source.iter,
-                        text: if source.foreground
-                            || record.as_ref().is_some_and(|record| {
-                                source.iter == 1 && source.goal != record.goal
-                            }) {
-                            format!("{}\n{}", source.goal, task)
+                        text: source.goal.clone(),
+                        acceptance: if source.foreground {
+                            checkpoint.acceptance.clone()
                         } else {
-                            task.to_string()
+                            String::new()
                         },
-                        acceptance: checkpoint.acceptance.clone(),
                     },
                 ) {
                     Ok(record) => goal = record.goal,
@@ -1856,7 +1862,7 @@ impl Inner {
                         return;
                     }
                 }
-            } else if let Some(record) = crate::jobs::task::load(&self.data, id) {
+            } else if let Some(record) = record {
                 goal = record.goal;
             }
         }

@@ -134,13 +134,6 @@ pub(crate) fn guard_reason(text: &str) -> Option<String> {
     )
 }
 
-pub(crate) fn is_continuation(text: &str) -> bool {
-    marked_value(text)
-        .ok()
-        .flatten()
-        .is_some_and(|value| field(&value, "decision") == "continue")
-}
-
 pub(crate) fn is_task(text: &str) -> bool {
     marked_value(text)
         .ok()
