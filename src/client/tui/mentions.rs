@@ -157,3 +157,57 @@ pub(super) fn skip_punct(text: &str, mut end: usize) -> usize {
     }
     end
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::tui::tests::sample;
+
+    #[test]
+    fn device_agent_completion_routes_message_and_task_to_selected_device() {
+        let mut ui = sample();
+        let targets: Vec<_> = ["mist-island", "kite-garden"]
+            .iter()
+            .map(|device| crate::protocol::device_agent_target("test-owner", device, "test-agent"))
+            .collect();
+        ui.backends = targets
+            .iter()
+            .map(|target| Backend {
+                name: target.clone(),
+                owner: "test-owner".into(),
+                state: "online".into(),
+                cwd: String::new(),
+                context: String::new(),
+            })
+            .collect();
+        let (tx, mut rx) = mpsc::channel(4);
+        for target in &targets {
+            ui.input = "@test-owner/".into();
+            ui.cursor = ui.input.chars().count();
+            let candidates = hits(&ui);
+            assert_eq!(candidates.len(), 2);
+            let hit = candidates
+                .iter()
+                .find(|hit| hit.replace == format!("@{target} "))
+                .unwrap();
+            apply_hit(&mut ui, hit);
+            ui.input.push_str("verify selected device");
+            let text = ui.input.clone();
+            assert!(
+                matches!(agent_route(&ui, &text), Some(AgentRoute::Peer(ref name)) if name == target)
+            );
+            handle_cmd(&mut ui, &text, Some(&tx), &mut None);
+            assert!(matches!(rx.try_recv().unwrap(),
+                ClientMsg::Say { runner: Some(runner), ask: true, .. } if &runner == target));
+            super::super::tasks::send(&mut ui, Some(&tx), &text, false);
+            assert!(matches!(rx.try_recv().unwrap(),
+                ClientMsg::Task { runner, text, .. }
+                    if &runner == target && text == "verify selected device"));
+        }
+        ui.backends.clear();
+        assert!(matches!(
+            agent_route(&ui, &format!("@{} retry", targets[0])),
+            Some(AgentRoute::Bad(reason)) if reason.contains("不在线")
+        ));
+    }
+}

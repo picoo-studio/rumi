@@ -24,6 +24,9 @@ pub(super) struct State {
     agent: Option<String>,
     agents: Vec<String>,
     agent_bar: Rect,
+    device: Option<String>,
+    devices: Vec<String>,
+    device_bar: Rect,
     pending_filter: usize,
     pending_bar: Rect,
     selected: Option<String>,
@@ -92,6 +95,7 @@ struct Plan {
 #[derive(Clone)]
 enum Action {
     Filter(Option<String>),
+    DeviceFilter(Option<String>),
     PendingFilter(usize),
     Select(String),
     AnswerChoice(usize),
@@ -660,8 +664,14 @@ fn row_hit(ui: &mut UiState, area: Rect, row: u16, action: Action) {
 }
 
 fn runner_machine<'a>(ui: &'a UiState, runner: &str) -> Option<&'a str> {
-    if !device_dimension_enabled(ui) {
-        return None;
+    if crate::protocol::is_device_agent_target(runner) {
+        return ui.devices.iter().find_map(|seat| {
+            let prefix = format!(
+                "{}/",
+                crate::protocol::device_agent_target(&seat.name, &seat.device, "")
+            );
+            runner.starts_with(&prefix).then_some(seat.device.trim())
+        });
     }
     let mut machine: Option<&str> = None;
     for seat in ui
@@ -705,10 +715,25 @@ fn device_dimension_enabled(ui: &UiState) -> bool {
 }
 
 fn runner_label(ui: &UiState, runner: &str) -> String {
+    if !device_dimension_enabled(ui) {
+        return runner.to_string();
+    }
     match runner_machine(ui, runner) {
         Some(machine) => format!("{runner}@{machine}"),
         None => runner.to_string(),
     }
+}
+
+fn matches_target(ui: &UiState, task: &Task) -> bool {
+    ui.tasks
+        .agent
+        .as_ref()
+        .is_none_or(|agent| &task.runner == agent)
+        && ui
+            .tasks
+            .device
+            .as_deref()
+            .is_none_or(|device| runner_machine(ui, &task.runner) == Some(device))
 }
 
 fn tab_start(titles: &[&str], selected: usize, available: usize) -> usize {
@@ -725,12 +750,16 @@ fn tab_start(titles: &[&str], selected: usize, available: usize) -> usize {
     start
 }
 
-fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
-    ui.tasks.agent_bar = area;
+fn draw_target_filters(frame: &mut Frame, ui: &mut UiState, area: Rect, devices: bool) {
+    if devices {
+        ui.tasks.device_bar = area;
+    } else {
+        ui.tasks.agent_bar = area;
+    }
     if area.is_empty() {
         return;
     }
-    let label = "Executor:";
+    let label = if devices { "设备:" } else { "Executor:" };
     let padding = 1;
     let label_width = Line::from(label).width() as u16;
     let label_area = Rect {
@@ -754,14 +783,25 @@ fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
         label_area,
     );
     let labels: Vec<String> = std::iter::once("全部".to_string())
-        .chain(ui.tasks.agents.iter().map(|agent| runner_label(ui, agent)))
+        .chain(if devices {
+            ui.tasks.devices.clone()
+        } else {
+            ui.tasks
+                .agents
+                .iter()
+                .map(|agent| runner_label(ui, agent))
+                .collect()
+        })
         .collect();
     let titles: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let selected = ui
-        .tasks
-        .agents
+    let (targets, active) = if devices {
+        (&ui.tasks.devices, &ui.tasks.device)
+    } else {
+        (&ui.tasks.agents, &ui.tasks.agent)
+    };
+    let selected = targets
         .iter()
-        .position(|agent| Some(agent) == ui.tasks.agent.as_ref())
+        .position(|target| Some(target) == active.as_ref())
         .map_or(0, |index| index + 1);
     let start = tab_start(&titles, selected, tabs_area.width as usize);
     frame.render_widget(
@@ -785,11 +825,19 @@ fn draw_agents(frame: &mut Frame, ui: &mut UiState, area: Rect) {
                 width,
                 ..tabs_area
             },
-            Action::Filter(
-                index
-                    .checked_sub(1)
-                    .map(|index| ui.tasks.agents[index].clone()),
-            ),
+            if devices {
+                Action::DeviceFilter(
+                    index
+                        .checked_sub(1)
+                        .map(|index| ui.tasks.devices[index].clone()),
+                )
+            } else {
+                Action::Filter(
+                    index
+                        .checked_sub(1)
+                        .map(|index| ui.tasks.agents[index].clone()),
+                )
+            },
         ));
         x = x.saturating_add(width).saturating_add(1);
     }
@@ -1162,6 +1210,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     ui.tasks.list = Rect::default();
     ui.tasks.detail = Rect::default();
     ui.tasks.agent_bar = Rect::default();
+    ui.tasks.device_bar = Rect::default();
     ui.tasks.pending_bar = Rect::default();
     if inner.is_empty() {
         return;
@@ -1169,6 +1218,24 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     ui.tasks.agents = records.iter().map(|task| task.runner.clone()).collect();
     ui.tasks.agents.sort();
     ui.tasks.agents.dedup();
+    ui.tasks.devices = ui
+        .devices
+        .iter()
+        .map(|seat| seat.device.trim())
+        .filter(|device| !device.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let show_devices = ui.tasks.devices.len() > 1;
+    if ui
+        .tasks
+        .device
+        .as_ref()
+        .is_some_and(|device| !show_devices || !ui.tasks.devices.contains(device))
+    {
+        set_device_filter(ui, None);
+    }
     if ui
         .tasks
         .agent
@@ -1179,12 +1246,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     let records: Vec<_> = records
         .iter()
-        .filter(|task| {
-            ui.tasks
-                .agent
-                .as_ref()
-                .is_none_or(|agent| &task.runner == agent)
-        })
+        .filter(|task| matches_target(ui, task))
         .collect();
     if !State::pending_filters(&records).contains(&ui.tasks.pending_filter) {
         ui.tasks.pending_filter = 0;
@@ -1204,10 +1266,17 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     } else {
         let shell = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(0)])
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(u16::from(show_devices)),
+                Constraint::Min(0),
+            ])
             .split(inner);
-        draw_agents(frame, ui, shell[0]);
-        shell[1]
+        draw_target_filters(frame, ui, shell[0], false);
+        if show_devices {
+            draw_target_filters(frame, ui, shell[1], true);
+        }
+        shell[2]
     };
     let (list_column, detail_column) = match ui.tasks.pane_mode {
         PaneMode::Split => {
@@ -2454,12 +2523,7 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
     let records: Vec<_> = shown
         .iter()
         .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
-        .filter(|task| {
-            ui.tasks
-                .agent
-                .as_ref()
-                .is_none_or(|agent| &task.runner == agent)
-        })
+        .filter(|task| matches_target(ui, task))
         .filter(|task| ui.tasks.matches_pending(task))
         .collect();
     let next = records
@@ -2500,6 +2564,7 @@ pub(super) fn enter_key(ui: &mut UiState) -> bool {
 pub(super) fn open_task(ui: &mut UiState, id: &str) {
     set_page(ui, Page::Tasks);
     ui.tasks.set_agent(None);
+    ui.tasks.device = None;
     ui.tasks.pending_filter = 0;
     ui.tasks.selected = Some(id.to_string());
     if !ui.tasks.records.iter().any(|task| task.id == id) {
@@ -2546,12 +2611,7 @@ fn set_pending_filter(ui: &mut UiState, index: usize) {
     let records: Vec<_> = shown
         .iter()
         .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
-        .filter(|task| {
-            ui.tasks
-                .agent
-                .as_ref()
-                .is_none_or(|agent| &task.runner == agent)
-        })
+        .filter(|task| matches_target(ui, task))
         .collect();
     if !records
         .iter()
@@ -2578,6 +2638,11 @@ fn set_pending_filter(ui: &mut UiState, index: usize) {
         "待开始 · {}（点击 Tab 筛选，全部恢复本组）",
         PENDING_FILTERS[ui.tasks.pending_filter].0
     );
+}
+
+fn set_device_filter(ui: &mut UiState, device: Option<String>) {
+    ui.tasks.device = device;
+    ui.tasks.set_agent(ui.tasks.agent.clone());
 }
 
 #[cfg(test)]
@@ -2643,6 +2708,7 @@ pub(super) fn click_modified(
         .map(|(_, action)| action.clone());
     match action {
         Some(Action::Filter(agent)) => ui.tasks.set_agent(agent),
+        Some(Action::DeviceFilter(device)) => set_device_filter(ui, device),
         Some(Action::PendingFilter(index)) => set_pending_filter(ui, index),
         Some(Action::Select(id)) => {
             if modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL) {
@@ -2729,23 +2795,29 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
         }
         return true;
     }
-    if ui.tasks.agent_bar.contains((x, y).into()) {
-        let selected = ui
-            .tasks
-            .agents
+    let device_bar = ui.tasks.device_bar.contains((x, y).into());
+    if device_bar || ui.tasks.agent_bar.contains((x, y).into()) {
+        let (targets, active) = if device_bar {
+            (&ui.tasks.devices, &ui.tasks.device)
+        } else {
+            (&ui.tasks.agents, &ui.tasks.agent)
+        };
+        let selected = targets
             .iter()
-            .position(|agent| Some(agent) == ui.tasks.agent.as_ref())
+            .position(|target| Some(target) == active.as_ref())
             .map_or(0, |index| index + 1);
         let next = match kind {
-            MouseEventKind::ScrollDown => (selected + 1).min(ui.tasks.agents.len()),
+            MouseEventKind::ScrollDown => (selected + 1).min(targets.len()),
             MouseEventKind::ScrollUp => selected.saturating_sub(1),
             _ => return true,
         };
         if next != selected {
-            let agent = next
-                .checked_sub(1)
-                .map(|index| ui.tasks.agents[index].clone());
-            ui.tasks.set_agent(agent);
+            let target = next.checked_sub(1).map(|index| targets[index].clone());
+            if device_bar {
+                set_device_filter(ui, target);
+            } else {
+                ui.tasks.set_agent(target);
+            }
         }
         return true;
     }
@@ -2754,12 +2826,7 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
         let records: Vec<_> = shown
             .iter()
             .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
-            .filter(|task| {
-                ui.tasks
-                    .agent
-                    .as_ref()
-                    .is_none_or(|agent| &task.runner == agent)
-            })
+            .filter(|task| matches_target(ui, task))
             .collect();
         let filters = State::pending_filters(&records);
         let selected = filters
@@ -2797,12 +2864,7 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     let records: Vec<_> = shown
         .iter()
         .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
-        .filter(|task| {
-            ui.tasks
-                .agent
-                .as_ref()
-                .is_none_or(|agent| &task.runner == agent)
-        })
+        .filter(|task| matches_target(ui, task))
         .collect();
     let rows = ui.tasks.list_rows(&records);
     let at: Vec<_> = rows
@@ -7389,6 +7451,149 @@ mod tests {
         assert!(!rendered.contains("最近结果"), "{rendered}");
         assert!(!rendered.contains("已完成"), "{rendered}");
         assert!(!rendered.contains("步骤 4/4"), "{rendered}");
+    }
+
+    #[test]
+    fn device_filters_combine_with_executor_pending_and_navigation() {
+        let mut ui = super::super::tests::sample();
+        ui.devices = ["mist-island", "kite-garden"]
+            .into_iter()
+            .map(|device| Device {
+                name: "test-owner".into(),
+                device: device.into(),
+                kind: ClientKind::Desktop,
+            })
+            .collect();
+        let mut records = Vec::new();
+        for (device, id, status) in [
+            ("mist-island", "first", "queued"),
+            ("kite-garden", "second", "queued"),
+            ("kite-garden", "third", "paused"),
+        ] {
+            let mut t = task(id, status);
+            t.runner = crate::protocol::device_agent_target("test-owner", device, "test-agent");
+            records.push(t);
+        }
+        ui.tasks.sync(records);
+        set_page(&mut ui, Page::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let (area, _) = ui.tasks.hits.iter().find(|(_, action)| {
+            matches!(action, Action::DeviceFilter(Some(device)) if device == "kite-garden")
+        }).unwrap().clone();
+        assert!(click(&mut ui, None, area.x, area.y));
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = text(&terminal);
+        assert!(!rendered.contains("goal-first"), "{rendered}");
+        assert!(rendered.contains("goal-second"), "{rendered}");
+        assert!(rendered.contains("goal-third"), "{rendered}");
+        let target =
+            crate::protocol::device_agent_target("test-owner", "kite-garden", "test-agent");
+        ui.tasks.set_agent(Some(target));
+        set_pending_filter(&mut ui, 4);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = text(&terminal);
+        assert!(!rendered.contains("goal-first"), "{rendered}");
+        assert!(!rendered.contains("goal-second"), "{rendered}");
+        assert!(rendered.contains("goal-third"), "{rendered}");
+        for _ in 0..4 {
+            move_selection(&mut ui, 1);
+            assert_eq!(ui.tasks.selected_id(), Some("third"));
+        }
+        let bar = ui.tasks.device_bar;
+        assert!(wheel(&mut ui, bar.x, bar.y, MouseEventKind::ScrollUp));
+        assert!(ui.tasks.device.is_none());
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let (all, _) = ui
+            .tasks
+            .hits
+            .iter()
+            .find(|(_, action)| matches!(action, Action::DeviceFilter(None)))
+            .unwrap()
+            .clone();
+        assert!(click(&mut ui, None, all.x, all.y));
+        assert!(ui.tasks.device.is_none());
+        assert_eq!(ui.tasks.pending_filter, 4);
+        assert!(ui.tasks.agent.is_some());
+        assert!(ui
+            .tasks
+            .records
+            .iter()
+            .all(|task| task.status != "cancelled"));
+    }
+
+    #[test]
+    fn device_filters_hide_for_single_device_and_clear_disconnected_selection() {
+        let mut ui = super::super::tests::sample();
+        ui.linked_device_count = 2;
+        ui.devices = vec![Device {
+            name: "test-owner".into(),
+            device: "mist-island".into(),
+            kind: ClientKind::Desktop,
+        }];
+        let mut t = task("single", "queued");
+        t.runner = crate::protocol::device_agent_target("test-owner", "mist-island", "test-agent");
+        ui.tasks.sync(vec![t]);
+        ui.tasks.device = Some("kite-garden".into());
+        set_page(&mut ui, Page::Tasks);
+        for (width, height) in [(120, 26), (35, 12), (1, 1)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            assert!(ui.tasks.device_bar.is_empty());
+            assert!(!ui
+                .tasks
+                .hits
+                .iter()
+                .any(|(_, action)| matches!(action, Action::DeviceFilter(_))));
+            assert!(!text(&terminal).contains("设备:"));
+        }
+        assert!(ui.tasks.device.is_none());
+        assert_eq!(ui.tasks.selected_id(), Some("single"));
+    }
+
+    #[test]
+    fn device_filters_resolve_backend_owner_without_guessing_ambiguous_seats() {
+        let mut ui = super::super::tests::sample();
+        ui.backends = vec![Backend {
+            name: "test-runner".into(),
+            owner: "test-owner".into(),
+            state: "ready".into(),
+            cwd: String::new(),
+            context: String::new(),
+        }];
+        ui.devices = vec![
+            Device {
+                name: "test-owner".into(),
+                device: "mist-island".into(),
+                ..Default::default()
+            },
+            Device {
+                name: "test-peer".into(),
+                device: "kite-garden".into(),
+                ..Default::default()
+            },
+        ];
+        let mut t = task("owned", "queued");
+        t.runner = "test-runner".into();
+        ui.tasks.device = Some("mist-island".into());
+        assert!(matches_target(&ui, &t));
+        ui.tasks.device = Some("kite-garden".into());
+        assert!(!matches_target(&ui, &t));
+        ui.devices[1].name = "test-owner".into();
+        ui.tasks.device = Some("mist-island".into());
+        assert!(!matches_target(&ui, &t));
+        t.runner = crate::protocol::device_agent_target("test-owner", "mist-island", "test-runner");
+        assert!(matches_target(&ui, &t));
     }
 
     #[test]
