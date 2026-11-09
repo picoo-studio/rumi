@@ -31,28 +31,87 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
         if job.life != Life::Queued || job.foreground || job.chat || queue.contains_key(&job.id) {
             return Err(std::io::Error::other("待处理队列快照无效"));
         }
+        if crate::jobs::task::owner(data, &job.id)
+            .and_then(|id| crate::jobs::task::load(data, &id))
+            .is_some_and(|record| crate::jobs::task::answer_withdrawn(&record, &job.submission_id))
+        {
+            continue;
+        }
         queue.insert(job.id.clone(), job);
     }
     Ok(queue)
 }
 
 impl Inner {
-    fn activate_pending(&mut self) {
-        let snapshots = crate::jobs::task::list(&self.data);
-        if !snapshots.iter().any(|record| !record.pending.is_empty()) {
-            return;
+    pub(super) fn validate_dependencies(
+        &self,
+        who: &str,
+        id: &str,
+        mut dependencies: Vec<String>,
+    ) -> Result<Vec<String>, String> {
+        if dependencies.is_empty() {
+            return Ok(dependencies);
         }
-        let cleared: HashSet<_> = crate::jobs::query(
+        let rows = crate::jobs::query(
             &self.data,
             &crate::jobs::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
-        )
-        .into_iter()
-        .filter(|row| row.phase == "cleared")
-        .map(|row| row.id)
-        .collect();
+        );
+        let visible: HashSet<_> = crate::jobs::task::view(&self.data, &rows, who)
+            .into_iter()
+            .map(|task| task.id)
+            .collect();
+        let records: HashMap<_, _> = crate::jobs::task::list(&self.data)
+            .into_iter()
+            .filter(|record| visible.contains(&record.id))
+            .map(|record| (record.id.clone(), record))
+            .collect();
+        dependencies.sort();
+        dependencies.dedup();
+        let mut visited = HashSet::new();
+        let mut active = HashSet::new();
+        let mut stack: Vec<_> = dependencies.iter().cloned().map(|id| (id, false)).collect();
+        while let Some((dependency, exiting)) = stack.pop() {
+            if exiting {
+                active.remove(&dependency);
+                visited.insert(dependency);
+                continue;
+            }
+            if dependency == id || active.contains(&dependency) {
+                return Err("任务依赖不能引用自身或形成循环".into());
+            }
+            if visited.contains(&dependency) {
+                continue;
+            }
+            let record = records
+                .get(&dependency)
+                .ok_or("依赖任务不存在或不可见；请指定完整任务 id")?;
+            active.insert(dependency.clone());
+            stack.push((dependency, true));
+            stack.extend(record.depends_on.iter().cloned().map(|id| (id, false)));
+        }
+        Ok(dependencies)
+    }
+
+    fn activate_pending(&mut self) {
+        let snapshots = crate::jobs::task::list(&self.data);
+        if !snapshots.iter().any(|record| !record.pending.is_empty()) {
+            return;
+        }
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let cleared: HashSet<_> = rows
+            .iter()
+            .filter(|row| row.phase == "cleared")
+            .map(|row| row.id.clone())
+            .collect();
         for snapshot in snapshots {
             let Some(mut record) = crate::jobs::task::load(&self.data, &snapshot.id) else {
                 self.review_error(&snapshot.source.from, "续派任务记录无法读取");
@@ -61,6 +120,34 @@ impl Inner {
             let Some(pending) = record.pending.first().cloned() else {
                 continue;
             };
+            if crate::jobs::task::answer_withdrawn(&record, &pending.submission_id) {
+                record.pending.remove(0);
+                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                    self.review_error(&record.source.from, &format!("撤回待办清理失败：{error}"));
+                }
+                continue;
+            }
+            if record
+                .confirmation
+                .as_ref()
+                .and_then(|confirmation| confirmation.answer.as_ref())
+                .is_some_and(|answer| answer.submission_id == pending.submission_id)
+                && rows.iter().any(|row| {
+                    row.submission_id == pending.submission_id
+                        && row.parent == pending.parent
+                        && row.runner == pending.runner
+                        && row.task == pending.text
+                })
+            {
+                record.pending.remove(0);
+                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                    self.review_error(
+                        &record.source.from,
+                        &format!("确认续派待办消费失败：{error}"),
+                    );
+                }
+                continue;
+            }
             if record.jobs.iter().any(|id| cleared.contains(id)) {
                 record.pending.clear();
                 if let Err(error) = crate::jobs::task::save(&self.data, &record) {
@@ -105,6 +192,7 @@ impl Inner {
             flags.iter = pending.iter;
             flags.loop_on = pending.loop_on;
             flags.loop_max = pending.loop_max;
+            flags.loop_total = pending.loop_total;
             flags.relay_path = pending.relay_path.clone();
             flags.edit = pending.edit;
             flags.rumi = pending.rumi;
@@ -123,6 +211,7 @@ impl Inner {
             .any(|row| row.kind == "managed_task");
             flags.priority = record.priority;
             flags.resources = record.resources.clone();
+            flags.depends_on = record.depends_on.clone();
             if self
                 .assign(
                     &pending.runner,
@@ -210,6 +299,134 @@ mod tests {
             .values()
             .filter(|job| job.life == Life::Inflight)
             .count()
+    }
+
+    #[tokio::test]
+    async fn dependencies_are_validated_persisted_and_gate_dispatch() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let upstream = submit(&mut inner, "upstream", 0, &[]);
+            inner.clients.insert("worker".into(), Outbox::new());
+            inner.start_independent(
+                "owner",
+                "owner",
+                "dependent".into(),
+                "worker".into(),
+                None,
+                false,
+                0,
+                Vec::new(),
+                vec![upstream.clone(), upstream.clone()],
+            );
+            let dependent = inner
+                .jobs
+                .values()
+                .find(|job| job.runner == "worker")
+                .unwrap()
+                .id
+                .clone();
+            assert!(inner.jobs[&dependent].life == Life::Queued);
+            assert_eq!(
+                load_queue(&data).unwrap()[&dependent].depends_on.as_slice(),
+                std::slice::from_ref(&upstream)
+            );
+            assert_eq!(
+                crate::jobs::task::load(&data, &dependent)
+                    .unwrap()
+                    .depends_on
+                    .as_slice(),
+                std::slice::from_ref(&upstream)
+            );
+            assert!(inner
+                .validate_dependencies("owner", &upstream, vec![dependent.clone()])
+                .is_err());
+            assert!(inner
+                .validate_dependencies("owner", "", vec!["missing".into()])
+                .is_err());
+            inner
+                .update_task("owner", &dependent, None, None, Some(Vec::new()))
+                .unwrap();
+            assert!(inner.jobs[&dependent].life == Life::Inflight);
+            assert!(crate::jobs::task::load(&data, &dependent)
+                .unwrap()
+                .depends_on
+                .is_empty());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmation_answer_is_durable_idempotent_and_withdrawable_before_dispatch() {
+        use crate::protocol::{TaskAnswer, TaskConfirmation, TaskQuestion};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let id = submit(&mut inner, "worker", 0, &[]);
+            inner.finish_inflight("worker", &id, Phase::Error, STOPPED.into());
+            inner.clients.remove("worker");
+            let mut record = crate::jobs::task::load(&data, &id).unwrap();
+            record.status = crate::jobs::task::TaskStatus::Blocked;
+            record.confirmation = Some(TaskConfirmation {
+                question: TaskQuestion {
+                    id: id.clone(),
+                    prompt: "确认范围".into(),
+                    allow_input: true,
+                    ..Default::default()
+                },
+                answer: None,
+                step: 0,
+                withdrawn: false,
+            });
+            crate::jobs::task::save(&data, &record).unwrap();
+            let answer = TaskAnswer {
+                task_id: id.clone(),
+                question_id: id.clone(),
+                version: String::new(),
+                submission_id: "answer".into(),
+                choice: None,
+                text: "仅本地".into(),
+            };
+            assert!(inner.answer_task("other", &answer).is_err());
+            inner.answer_task("owner", &answer).unwrap();
+            inner.answer_task("owner", &answer).unwrap();
+            let record = crate::jobs::task::load(&data, &id).unwrap();
+            assert_eq!(record.pending.len(), 1);
+            assert!(record.pending[0].text.contains("仅本地"));
+            assert_eq!(record.confirmation.unwrap().answer, Some(answer.clone()));
+            assert!(inner.withdraw_task_answer("other", &answer).is_err());
+            inner.withdraw_task_answer("owner", &answer).unwrap();
+            inner.withdraw_task_answer("owner", &answer).unwrap();
+            let record = crate::jobs::task::load(&data, &id).unwrap();
+            assert!(record.pending.is_empty());
+            assert!(record.confirmation.unwrap().withdrawn);
+            assert!(inner.answer_task("owner", &answer).is_err());
+            inner.clients.insert("worker".into(), Outbox::new());
+            inner.schedule();
+            assert!(inner.jobs.is_empty());
+            let mut record = crate::jobs::task::load(&data, &id).unwrap();
+            let confirmation = record.confirmation.as_mut().unwrap();
+            confirmation.withdrawn = false;
+            confirmation.answer = None;
+            record.status = crate::jobs::task::TaskStatus::Blocked;
+            crate::jobs::task::save(&data, &record).unwrap();
+            let answer = TaskAnswer {
+                submission_id: "online-answer".into(),
+                ..answer
+            };
+            inner.answer_task("owner", &answer).unwrap();
+            inner.answer_task("owner", &answer).unwrap();
+            assert_eq!(inner.jobs.len(), 1);
+            assert!(inner.jobs.values().all(|job| job.life == Life::Inflight));
+            assert!(inner.withdraw_task_answer("owner", &answer).is_err());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]
@@ -978,6 +1195,7 @@ mod tests {
                     &second,
                     Some(10),
                     Some(vec![" shared ".into(), "shared".into()]),
+                    None,
                 )
                 .unwrap();
             assert_eq!(inner.queue_order(&second), 1);
@@ -986,21 +1204,27 @@ mod tests {
             let rec = crate::jobs::task::load(&data, &second).unwrap();
             assert_eq!(rec.priority, 10);
             assert_eq!(rec.resources, ["shared"]);
-            inner.update_task("owner", &second, Some(5), None).unwrap();
+            inner
+                .update_task("owner", &second, Some(5), None, None)
+                .unwrap();
             assert_eq!(
                 inner.queue_order(&first),
                 1,
                 "equal priority retains submission order"
             );
             assert!(inner
-                .update_task("owner", &active, None, Some(vec!["changed".into()]))
+                .update_task("owner", &active, None, Some(vec!["changed".into()]), None)
                 .is_err());
-            assert!(inner.update_task("other", &second, Some(20), None).is_err());
             assert!(inner
-                .update_task("owner", &second[..4], Some(20), None)
+                .update_task("other", &second, Some(20), None, None)
+                .is_err());
+            assert!(inner
+                .update_task("owner", &second[..4], Some(20), None, None)
                 .is_err());
             std::fs::create_dir(data.join("log/queue.json.tmp")).unwrap();
-            assert!(inner.update_task("owner", &second, Some(99), None).is_err());
+            assert!(inner
+                .update_task("owner", &second, Some(99), None, None)
+                .is_err());
             assert_eq!(inner.jobs[&second].priority, 5);
             assert_eq!(load_queue(&data).unwrap()[&second].priority, 5);
             assert_eq!(crate::jobs::task::load(&data, &second).unwrap().priority, 5);
@@ -1257,6 +1481,7 @@ mod tests {
                     &active,
                     Some(12),
                     Some(vec!["new-resource".into()]),
+                    None,
                 )
                 .unwrap();
             assert!(updates
@@ -1350,9 +1575,10 @@ impl Inner {
         id: &str,
         priority: Option<i32>,
         resources: Option<Vec<String>>,
+        depends_on: Option<Vec<String>>,
     ) -> Result<(), String> {
-        if priority.is_none() && resources.is_none() {
-            return Err("缺少优先级或资源更新".into());
+        if priority.is_none() && resources.is_none() && depends_on.is_none() {
+            return Err("缺少优先级、资源或依赖更新".into());
         }
         let rows = crate::jobs::query(
             &self.data,
@@ -1375,18 +1601,21 @@ impl Inner {
             &task.id
         })?;
         let old_job = live.as_ref().and_then(|id| self.jobs.get(id)).cloned();
-        if resources.is_some()
+        if (resources.is_some() || depends_on.is_some())
             && old_job
                 .as_ref()
                 .is_some_and(|job| job.life == Life::Inflight)
         {
-            return Err("执行中的资源不能修改；请明确暂停该任务后再更新".into());
+            return Err("执行中的资源或依赖不能修改；请明确暂停该任务后再更新".into());
         }
         if let Some(priority) = priority {
             record.priority = priority;
         }
         if let Some(resources) = resources {
             record.resources = normalize_resources(resources)?;
+        }
+        if let Some(dependencies) = depends_on {
+            record.depends_on = self.validate_dependencies(who, &task.id, dependencies)?;
         }
         let originals: Vec<_> = self
             .jobs
@@ -1406,6 +1635,7 @@ impl Inner {
             let job = self.jobs.get_mut(&original.id).unwrap();
             job.priority = record.priority;
             job.resources = record.resources.clone();
+            job.depends_on = record.depends_on.clone();
         }
         if let Err(error) = self.save_queue() {
             for job in originals {
@@ -1504,6 +1734,19 @@ impl Inner {
 
     pub(super) fn eligible(&self, job: &Job) -> bool {
         if job.held {
+            return false;
+        }
+        if crate::jobs::task::owner(&self.data, &job.id)
+            .and_then(|id| crate::jobs::task::load(&self.data, &id))
+            .is_some_and(|record| crate::jobs::task::answer_withdrawn(&record, &job.submission_id))
+        {
+            return false;
+        }
+        if job.depends_on.iter().any(|id| {
+            crate::jobs::task::load(&self.data, id).is_none_or(|record| {
+                record.deleted || record.status != crate::jobs::task::TaskStatus::Done
+            })
+        }) {
             return false;
         }
         if !job.foreground

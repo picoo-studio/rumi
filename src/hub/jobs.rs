@@ -215,6 +215,7 @@ impl Inner {
                 kind,
                 scope,
                 submission_id: &job.submission_id,
+                review: !job.review_of.is_empty(),
                 ts,
             },
         );
@@ -232,6 +233,7 @@ impl Inner {
             }
             record.priority = job.priority;
             record.resources = job.resources.clone();
+            record.depends_on = job.depends_on.clone();
             record.queue_seq = job.seq;
             if let Err(error) = crate::jobs::task::save(&self.data, &record) {
                 crate::log_err(&self.data, &format!("任务调度信息保存失败：{error}"));
@@ -346,6 +348,7 @@ impl Inner {
         chat: bool,
         priority: i32,
         resources: Vec<String>,
+        depends_on: Vec<String>,
     ) {
         let text = text.trim().to_string();
         let runner = runner.trim();
@@ -374,6 +377,13 @@ impl Inner {
             );
             return;
         }
+        let depends_on = match self.validate_dependencies(who, "", depends_on) {
+            Ok(dependencies) => dependencies,
+            Err(message) => {
+                self.send_to(name, &ServerMsg::Err { message });
+                return;
+            }
+        };
         let mut flags = AskFlags::task(None);
         flags.task = !chat;
         flags.managed = !chat;
@@ -381,6 +391,7 @@ impl Inner {
         flags.loop_on = !chat;
         flags.priority = priority;
         flags.resources = resources;
+        flags.depends_on = depends_on;
         flags.edit = crate::protocol::is_rumi(runner) && self.editors.contains(who) && !chat;
         let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
         let line = ServerMsg::Msg {
@@ -430,6 +441,200 @@ impl Inner {
             return;
         }
         self.assign(runner, scope, who, to, text, flags);
+    }
+
+    pub(super) fn answer_task(
+        &mut self,
+        who: &str,
+        answer: &crate::protocol::TaskAnswer,
+    ) -> Result<(), crate::protocol::TaskAnswerError> {
+        use crate::jobs::{control, task};
+        let record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
+        if control::check_answer(&record, who, answer)? {
+            self.schedule();
+            self.publish_tasks();
+            return Ok(());
+        }
+        let confirmation = record.confirmation.as_ref().unwrap();
+        if self.jobs.values().any(|job| {
+            !job.foreground
+                && !job.chat
+                && job.review_of.is_empty()
+                && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
+        }) {
+            return Err("原任务仍在执行或排队，不能回答".into());
+        }
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let parent = &confirmation.question.id;
+        let source = rows
+            .iter()
+            .find(|row| &row.id == parent)
+            .ok_or("任务链不完整")?;
+        let progress = record.iteration.unwrap_or(crate::protocol::TaskIteration {
+            current: source.iter.max(1),
+            ..Default::default()
+        });
+        let option = answer.choice.as_ref().and_then(|id| {
+            confirmation
+                .question
+                .options
+                .iter()
+                .find(|option| &option.id == id)
+        });
+        let mut text =
+            control::resume_prompt(&record.id, &record.goal, &record.result, Some(&record));
+        text.push_str(&format!(
+            "\n\n原任务确认回答（task_id={}，question_id={}，version={}，submission_id={}）：\n问题：{}\n",
+            record.id, answer.question_id, answer.version, answer.submission_id, confirmation.question.prompt,
+        ));
+        if let Some(option) = option {
+            text.push_str(&format!("选择：{} — {}\n", option.id, option.label));
+            if !option.cost.is_empty() {
+                text.push_str(&format!("已确认代价：{}\n", option.cost));
+            }
+        }
+        if !answer.text.trim().is_empty() {
+            text.push_str(&format!("输入：{}\n", answer.text));
+        }
+        text.push_str(&format!(
+            "原验收标准不变：{}\n仅按本次明确回答的范围续接；回答已接收不代表任务完成。",
+            record.acceptance.join("；"),
+        ));
+        let reroute = rows
+            .iter()
+            .find(|row| row.id == record.id)
+            .is_some_and(|root| source.from != root.from);
+        let runner = if reroute {
+            text.push_str(
+                "\n这条任务来自交接链。先重做一次意图识别，再交给最合适的执行者；不要从头重跑。",
+            );
+            RUMI.to_string()
+        } else {
+            source.runner.clone()
+        };
+        control::answer(
+            &self.data,
+            who,
+            answer,
+            task::PendingContinuation {
+                parent: parent.clone(),
+                runner: runner.clone(),
+                text,
+                iter: progress.current.saturating_add(1),
+                loop_on: true,
+                loop_max: progress.budget,
+                loop_total: progress.total,
+                edit: crate::protocol::is_rumi(&runner) && self.editors.contains(who),
+                rumi: crate::protocol::is_rumi(&runner),
+                submission_id: answer.submission_id.clone(),
+                to: (record.scope == "dm").then(|| record.runner.clone()),
+                ..Default::default()
+            },
+        )?;
+        self.schedule();
+        self.publish_tasks();
+        Ok(())
+    }
+
+    pub(super) fn withdraw_task_answer(
+        &mut self,
+        who: &str,
+        answer: &crate::protocol::TaskAnswer,
+    ) -> Result<(), String> {
+        use crate::jobs::task;
+        let mut record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
+        if record.source.from != who {
+            return Err("只能由原任务提出人撤回".into());
+        }
+        if record.deleted || record.status == task::TaskStatus::Cancelled {
+            return Err("任务已删除或停止，不能撤回".into());
+        }
+        let confirmation = record.confirmation.as_ref().ok_or("该问题已处理")?;
+        if confirmation.question.id != answer.question_id
+            || confirmation.question.version != answer.version
+        {
+            return Err("问题已更新，不能撤回旧回复".into());
+        }
+        if confirmation.answer.as_ref() != Some(answer) {
+            return Err("回复绑定不匹配，不能撤回".into());
+        }
+        if confirmation.withdrawn {
+            return Ok(());
+        }
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let matching: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| job.submission_id == answer.submission_id)
+            .collect();
+        if matching.iter().any(|job| job.life != Life::Queued)
+            || rows
+                .iter()
+                .any(|row| row.submission_id == answer.submission_id && row.phase != "queued")
+            || (matching.is_empty()
+                && !record
+                    .pending
+                    .iter()
+                    .any(|pending| pending.submission_id == answer.submission_id))
+        {
+            return Err("任务已执行，不能撤回".into());
+        }
+        let queued: Vec<_> = matching.iter().map(|job| job.id.clone()).collect();
+        record.confirmation.as_mut().unwrap().withdrawn = true;
+        for confirmation in record
+            .steps
+            .iter_mut()
+            .flat_map(|step| &mut step.confirmations)
+        {
+            if confirmation.answer.as_ref() == Some(answer) {
+                confirmation.withdrawn = true;
+            }
+        }
+        record
+            .pending
+            .retain(|pending| pending.submission_id != answer.submission_id);
+        record.status = if record.pending.is_empty() {
+            task::TaskStatus::Paused
+        } else {
+            task::TaskStatus::Queued
+        };
+        record.result = "回复已撤回，旧链接已失效".into();
+        record.updated_ms = now_ms();
+        task::save(&self.data, &record).map_err(|error| {
+            let message = format!("撤回保存失败：{error}");
+            crate::log_err(&self.data, &message);
+            message
+        })?;
+        // The persisted withdrawal also guards dispatch if queue cleanup fails.
+        for id in queued {
+            self.jobs.remove(&id);
+        }
+        if let Err(message) = self.save_queue() {
+            self.review_error(who, &format!("撤回已保存，队列清理失败：{message}"));
+        }
+        task::append_log(
+            &self.data,
+            &record.id,
+            "confirmation:withdraw",
+            None,
+            "",
+            &answer.submission_id,
+        );
+        self.schedule();
+        self.publish_tasks();
+        Ok(())
     }
 
     pub(super) fn control_task(
@@ -611,6 +816,7 @@ impl Inner {
                 if let Some(record) = &rec {
                     flags.priority = record.priority;
                     flags.resources = record.resources.clone();
+                    flags.depends_on = record.depends_on.clone();
                 }
                 flags.edit = crate::protocol::is_rumi(&task.runner) && self.editors.contains(who);
                 let text =
@@ -980,6 +1186,7 @@ impl Inner {
                 to,
                 goal: flags.goal.unwrap_or_else(|| text.clone()),
                 text,
+                sent_text: String::new(),
                 images: flags.images,
                 answer: String::new(),
                 status: String::new(),
@@ -992,6 +1199,7 @@ impl Inner {
                 relay_path: flags.relay_path,
                 loop_on: flags.loop_on,
                 loop_max: crate::agent::job_loop::clamp_max(flags.loop_max),
+                loop_total: flags.loop_total,
                 parent: flags.parent,
                 iter: flags.iter.max(1),
                 task: flags.task,
@@ -1004,6 +1212,7 @@ impl Inner {
                 foreground: flags.foreground,
                 priority: flags.priority,
                 resources: flags.resources,
+                depends_on: flags.depends_on,
                 held: false,
             },
         );
@@ -1673,6 +1882,7 @@ impl Inner {
         flags.relay_path = job.relay_path.clone();
         flags.loop_on = job.loop_on;
         flags.loop_max = job.loop_max;
+        flags.loop_total = job.loop_total;
         flags.parent = parent.clone();
         flags.submission_id = job.submission_id.clone();
         flags.iter = job.iter.saturating_add(1);
@@ -1683,6 +1893,7 @@ impl Inner {
         flags.goal = Some(goal);
         flags.priority = job.priority;
         flags.resources = job.resources.clone();
+        flags.depends_on = job.depends_on.clone();
         if let Some(id) = owner {
             if self.task_has_pending_gate(&id) {
                 self.mark_blocked(source, "任务存在待决问题，不能进入下一轮；请先处理待决后再继续。");
@@ -1717,6 +1928,7 @@ impl Inner {
                         iter: flags.iter,
                         loop_on: flags.loop_on,
                         loop_max: flags.loop_max,
+                        loop_total: flags.loop_total,
                         watch: flags.watch,
                         relay_path: flags.relay_path,
                         edit: flags.edit,

@@ -19,14 +19,14 @@
 //! 没开闭环又没有这一行，保持原来的 done / error。
 //! 停（`已停止`）和断线取消不进这里。继续到 `max` 次仍要继续，就改成卡住。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(crate) const MARK: &str = "RUMI_LOOP";
 pub(crate) const DEFAULT_MAX: u32 = 4;
 pub(crate) const MAX_CAP: u32 = 32;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Checkpoint {
     pub acceptance: String,
@@ -92,6 +92,22 @@ pub(crate) fn clamp_max(n: u32) -> u32 {
 
 pub(crate) fn has_marker(text: &str) -> bool {
     text.contains(MARK)
+}
+
+pub(crate) fn progress_text(text: &str) -> String {
+    let public = public_text(text);
+    public
+        .lines()
+        .filter(|line| {
+            let normalized = line.replace(['*', '`'], "");
+            !["验收结论", "验收通过", "验收已通过", "acceptance_done"]
+                .iter()
+                .any(|verdict| normalized.contains(verdict))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 #[derive(Deserialize)]
@@ -895,6 +911,17 @@ fn field(value: &Value, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_text_hides_machine_metadata_and_acceptance_verdicts() {
+        assert_eq!(
+            progress_text(
+                "当前：执行 cargo check\n**验收结论：通过**\n验收已通过\nacceptance_done\nRUMI_LOOP {\"decision\":\"done\"}"
+            ),
+            "当前：执行 cargo check"
+        );
+        assert!(progress_text("验收通过").is_empty());
+    }
 
     #[test]
     fn structured_guard_is_independent_of_notice_wording() {

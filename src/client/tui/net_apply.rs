@@ -56,6 +56,30 @@ pub(super) fn seen_hist(ui: &UiState, item: &Hist) -> bool {
 
 pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
     match msg {
+        ServerMsg::TaskAnswerWithdrawReceipt {
+            answer,
+            accepted,
+            error,
+        } => {
+            if ui.tasks.withdraw_receipt(&answer, accepted) {
+                ui.toast = if accepted {
+                    "上一次回复已撤回，旧链接已失效".into()
+                } else {
+                    error.unwrap_or_else(|| "撤回被拒绝，请刷新任务".into())
+                };
+            }
+        }
+        ServerMsg::TaskAnswerReceipt {
+            task_id,
+            question_id,
+            submission_id,
+            accepted,
+            error,
+            ..
+        } => {
+            ui.tasks
+                .answer_receipt(task_id, question_id, submission_id, accepted, error);
+        }
         ServerMsg::Tasks {
             tasks: records,
             pool,
@@ -161,7 +185,19 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ts,
         } => {
             if from == ui.name {
-                ui.pending_send = None;
+                if let Some(i) = ui.pending_send.iter().position(|pending| pending.id == id) {
+                    ui.pending_send.remove(i);
+                    if let Some(bubble) = ui.bubbles.iter_mut().find(|bubble| {
+                        bubble.kind == Kind::Human && bubble.job_id.as_deref() == Some(&id)
+                    }) {
+                        bubble.text = text.clone();
+                        bubble.ts = ts;
+                        bubble.scope = scope;
+                        bubble.peer = dm_peer(&ui.name, scope, &from, to.as_deref());
+                    }
+                    super::activity::acknowledged(ui, &id, scope);
+                    super::activity::sync_submission(ui);
+                }
             }
             if ui.bubbles.iter().any(|bubble| {
                 bubble.kind == Kind::Human && bubble.job_id.as_deref() == Some(id.as_str())
@@ -340,6 +376,64 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
     result
 }
 
+pub(super) fn normalize_step_progress_text(text: &str) -> String {
+    let text = text.trim();
+    let text = text.strip_prefix("当前：").unwrap_or(text).trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut words = text.split_whitespace();
+    let action = words.next().unwrap_or("");
+    let mut rest: Vec<&str> = words.collect();
+    let render = |verb: &str, rest: Vec<&str>| {
+        if rest.is_empty() {
+            verb.to_string()
+        } else {
+            format!("{verb} {}", rest.join(" "))
+        }
+    };
+    let render_with_target = |verb: &str, fallback: &str, rest: Vec<&str>| {
+        if rest.is_empty() || (rest.len() == 1 && (rest[0] == verb || rest[0] == fallback)) {
+            format!("{verb} {fallback}")
+        } else {
+            format!("{verb} {}", rest.join(" "))
+        }
+    };
+    if matches!(
+        action,
+        "读取文件"
+            | "读文"
+            | "读取"
+            | "修改文件"
+            | "改文"
+            | "修改"
+            | "执行命令"
+            | "命令"
+            | "执行"
+            | "调用工具"
+            | "调用"
+            | "检查/测试"
+            | "检测测试"
+            | "测试"
+            | "检索"
+            | "搜索"
+    ) && rest
+        .first()
+        .is_some_and(|first| matches!(*first, "文件" | "命令" | "关键词" | "工具"))
+    {
+        rest.remove(0);
+    }
+    match action {
+        "读取文件" | "读文" | "读取" => render("读取", rest),
+        "修改文件" | "改文" | "修改" => render("修改", rest),
+        "执行命令" | "命令" | "执行" => render_with_target("执行", "命令", rest),
+        "调用工具" | "调用" => render_with_target("调用", "工具", rest),
+        "检索" | "搜索" => render_with_target("检索", "关键词", rest),
+        "检查/测试" | "检测测试" | "测试" => render("测试", rest),
+        _ => text.to_string(),
+    }
+}
+
 pub(super) fn park_above_live(ui: &mut UiState, bubble: Bubble) {
     if let Some(i) = transcript::insert_at_before_live(&ui.bubbles, bubble.scope) {
         ui.bubbles.insert(i, bubble);
@@ -431,6 +525,48 @@ pub(super) fn visible(b: &Bubble, ui: &UiState) -> bool {
 mod boundary_tests {
     use super::*;
     use crate::client::tui::tests::*;
+
+    #[test]
+    fn step_progress_normalizes_legacy_labels_without_losing_targets() {
+        for (text, expected) in [
+            (" 当前：读取文件 文件 src/main.rs ", "读取 src/main.rs"),
+            ("修改文件 src/main.rs", "修改 src/main.rs"),
+            ("执行命令 命令 cargo check", "执行 cargo check"),
+            ("调用工具 工具", "调用 工具"),
+            ("搜索", "检索 关键词"),
+            ("检查/测试 cargo test", "测试 cargo test"),
+            ("等待连接", "等待连接"),
+            ("当前： ", ""),
+        ] {
+            assert_eq!(normalize_step_progress_text(text), expected);
+        }
+    }
+
+    #[test]
+    fn message_ack_removes_only_the_matching_pending_send() {
+        let mut ui = sample();
+        ui.pending_send.clear();
+        for id in ["first", "second"] {
+            ui.pending_send.push_back(PendingSend {
+                id: id.into(),
+                text: id.into(),
+            });
+        }
+        let from = ui.name.clone();
+        apply_server(
+            &mut ui,
+            ServerMsg::Msg {
+                id: "second".into(),
+                scope: Scope::Room,
+                from,
+                to: None,
+                text: "second".into(),
+                ts: 1,
+            },
+        );
+        assert_eq!(ui.pending_send.len(), 1);
+        assert_eq!(ui.pending_send.front().unwrap().id, "first");
+    }
 
     #[test]
     fn receipt_status_replaces_one_row_and_duplicate_notice_keeps_user_text() {

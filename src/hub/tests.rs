@@ -194,6 +194,7 @@ async fn receipt_precedes_backend_events_and_queue_has_correlated_status() {
                 to: None,
                 priority: 0,
                 resources: Vec::new(),
+                depends_on: Vec::new(),
             },
             ClientMsg::Talk {
                 text: "chat fictional request".into(),
@@ -321,6 +322,7 @@ async fn receipt_duplicate_is_visible_without_dispatch_or_merging() {
                 to: None,
                 priority: 0,
                 resources: Vec::new(),
+                depends_on: Vec::new(),
             },
         ] {
             inner.on_client("sender-fiction", msg);
@@ -424,6 +426,7 @@ async fn evidence_hub_prompt_and_done_resume_include_previous_round() {
             to: None,
             priority: 0,
             resources: Vec::new(),
+            depends_on: Vec::new(),
         })
         .await;
     let ServerMsg::Job {
@@ -533,6 +536,7 @@ async fn evidence_terminal_writeback_only_for_done_and_blocked() {
                 to: None,
                 priority: 0,
                 resources: Vec::new(),
+                depends_on: Vec::new(),
             })
             .await;
         let ServerMsg::Job { job_id, .. } =
@@ -612,6 +616,7 @@ async fn silent_login_reports_only_live_queued_and_inflight_jobs() {
                 to: None,
                 priority: 0,
                 resources: Vec::new(),
+                depends_on: Vec::new(),
             })
             .await;
     }
@@ -695,6 +700,7 @@ async fn task_area_queues_work_but_not_chat_and_stops_only_one_task() {
             to: None,
             priority: 0,
             resources: Vec::new(),
+            depends_on: Vec::new(),
         })
         .await;
     let ServerMsg::Job {
@@ -718,6 +724,7 @@ async fn task_area_queues_work_but_not_chat_and_stops_only_one_task() {
             to: None,
             priority: 0,
             resources: Vec::new(),
+            depends_on: Vec::new(),
         })
         .await;
     until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.len() == 2 && tasks.iter().any(|task| task.status == "queued"))).await;
@@ -870,6 +877,7 @@ async fn task_area_private_tasks_and_plans_stay_private_and_require_the_host() {
             to: Some("bob".into()),
             priority: 0,
             resources: Vec::new(),
+            depends_on: Vec::new(),
         })
         .await;
     let ServerMsg::Job {
@@ -2124,6 +2132,7 @@ async fn task_scheduling_input_update_and_order_are_published_over_the_wire() {
                 to: None,
                 priority,
                 resources: vec!["project".into()],
+                depends_on: Vec::new(),
             })
             .await;
     }
@@ -2158,6 +2167,7 @@ async fn task_scheduling_input_update_and_order_are_published_over_the_wire() {
             id: second.clone(),
             priority: Some(20),
             resources: None,
+            depends_on: None,
             from: None,
         })
         .await;
@@ -2189,6 +2199,7 @@ async fn task_scheduling_input_update_and_order_are_published_over_the_wire() {
             id: second.clone(),
             priority: Some(30),
             resources: None,
+            depends_on: None,
             from: Some("alice".into()),
         })
         .await;
@@ -4106,6 +4117,7 @@ async fn rumi_foreground_reports_without_stopping_background_work() {
         to: None,
         priority: 0,
         resources: Vec::new(),
+        depends_on: Vec::new(),
     })
     .await;
     let first = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
@@ -5936,6 +5948,7 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
             to: None,
             priority: 0,
             resources: Vec::new(),
+            depends_on: Vec::new(),
         })
         .await;
     let ServerMsg::Job { job_id: first, .. } =
