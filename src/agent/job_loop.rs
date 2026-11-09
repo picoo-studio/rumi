@@ -147,6 +147,19 @@ pub(crate) fn task_id(text: &str) -> Result<String, String> {
         .unwrap_or_default())
 }
 
+pub(crate) fn question(text: &str) -> Result<Option<crate::protocol::TaskQuestion>, String> {
+    let Some(value) = marked_value(text)? else {
+        return Ok(None);
+    };
+    let Some(value) = value.get("question").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let question: crate::protocol::TaskQuestion = serde_json::from_value(value.clone())
+        .map_err(|error| format!("确认问题解析失败：{error}"))?;
+    question.validate().map_err(str::to_string)?;
+    Ok(Some(question))
+}
+
 pub(crate) fn resume_task(job: &crate::jobs::JobRecord, update: &str) -> String {
     format!(
         "未完成 task（{}）：\n{}\n\n上次结果或卡点：\n{}\n\n来自 {} 的新消息：\n{}\n\n\
@@ -178,7 +191,7 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
         return Verdict::Blocked { reason: ask };
     }
     match marked(input.text) {
-        Err(reason) => recover(input.iter, max, &reason),
+        Err(reason) => recover(&reason),
         Ok(Some(decision)) => {
             // 跑失败却写 done：不可当验收，走技术恢复（外部环境除外）。
             if input.failed && matches!(decision, Decision::Done) {
@@ -190,7 +203,7 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                 if external_blocker(&error) {
                     return Verdict::Blocked { reason: error };
                 }
-                return recover(input.iter, max, &error);
+                return recover(&error);
             }
             if matches!(decision, Decision::Done) {
                 let marker_kind = value
@@ -198,18 +211,10 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                     .map(|v| field(v, "kind"))
                     .unwrap_or_default();
                 if marker_kind != "task" {
-                    return recover(
-                        input.iter,
-                        max,
-                        "完成态缺少明确 kind；RUMI_LOOP 必须包含 kind=\"task\"",
-                    );
+                    return recover("完成态缺少明确 kind；RUMI_LOOP 必须包含 kind=\"task\"");
                 }
                 if !has_explicit_conclusion(input.text) {
-                    return recover(
-                        input.iter,
-                        max,
-                        "完成态缺少明确结论；请在正文写出可交付结论",
-                    );
+                    return recover("完成态缺少明确结论；请在正文写出可交付结论");
                 }
             }
             match decision {
@@ -239,7 +244,7 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                     } else {
                         blocked_reason.clone()
                     };
-                    recover(input.iter, max, &error)
+                    recover(&error)
                 } else {
                     apply(decision, input.iter, max)
                 }
@@ -266,7 +271,7 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                 if external_blocker(&error) || external_blocker(&public_text(input.text)) {
                     return Verdict::Blocked { reason: error };
                 }
-                return recover(input.iter, max, &error);
+                return recover(&error);
             }
             if !input.loop_on {
                 Verdict::Pass
@@ -656,7 +661,7 @@ fn terminal_failure_status(status: &str) -> bool {
     )
 }
 
-fn recover(iter: u32, max: u32, reason: &str) -> Verdict {
+fn recover(reason: &str) -> Verdict {
     if external_blocker(reason) {
         return Verdict::Blocked {
             reason: reason.trim().to_string(),
@@ -669,15 +674,9 @@ fn recover(iter: u32, max: u32, reason: &str) -> Verdict {
         用户已要求创造环境时须实际尝试并留证据，不能同文再次 blocked。\
         副作用未知不得盲目重放；保留真实错误，不得改称业务环境缺失。"
     );
-    if iter >= max {
-        Verdict::Blocked {
-            reason: format!("技术恢复已到迭代上限（{max}）：{reason}；未验收，停止自动执行。"),
-        }
-    } else {
-        Verdict::Continue {
-            task,
-            checkpoint: Checkpoint::default(),
-        }
+    Verdict::Continue {
+        task,
+        checkpoint: Checkpoint::default(),
     }
 }
 
@@ -780,11 +779,7 @@ fn apply(decision: Decision, iter: u32, max: u32) -> Verdict {
                     "需要人处理" | "环境缺失" | "blocked" | "卡住了" | "需要授权"
                 ) =>
         {
-            recover(
-                iter,
-                max,
-                "blocked 没有具体产品决策；请先查证并换路，确需选择时写明缺失的决策",
-            )
+            recover("blocked 没有具体产品决策；请先查证并换路，确需选择时写明缺失的决策")
         }
         Decision::Blocked { reason } => Verdict::Blocked { reason },
     }
@@ -995,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn technical_blockers_reroute_even_without_a_loop_and_stop_as_error() {
+    fn technical_blockers_reroute_without_creating_user_decisions_at_the_iteration_limit() {
         for reason in [
             "Missing sessionId in session.tools.handlePendingToolCall",
             "运行期工具等待超时",
@@ -1006,7 +1001,7 @@ mod tests {
                 "未完成\nRUMI_LOOP {{\"decision\":\"blocked\",\"reason\":{}}}",
                 serde_json::to_string(reason).unwrap()
             );
-            for iter in [1, 2, 3] {
+            for iter in [1, 2, 3, 4, 5] {
                 let Verdict::Continue { task, .. } = review(&input(&text, false, iter, 4, false))
                 else {
                     panic!("technical blocked must reroute: {text}");
@@ -1014,8 +1009,6 @@ mod tests {
                 assert!(task.contains(reason));
                 assert!(task.contains("两次") && task.contains("创造缺失环境"));
             }
-            assert!(matches!(review(&input(&text, false, 4, 4, false)),
-                Verdict::Blocked { reason: message } if message.contains(reason)));
         }
         let text = "未完成\nRUMI_LOOP {\"decision\":\"blocked\",\"reason\":\"缺预览入口\"}";
         for iter in [1, 2, 3] {

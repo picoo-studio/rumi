@@ -1605,6 +1605,31 @@ impl Inner {
             job.task = false;
         }
         let verdict = self.enforce_completion_gate(&job, phase, &full, verdict);
+        let (verdict, question) = if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
+            && job.review_of.is_empty()
+        {
+            match crate::agent::job_loop::question(&full) {
+                Ok(Some(question)) => (verdict, Some(question)),
+                result => {
+                    let error = result.err().unwrap_or_else(|| "缺少 question".into());
+                    (
+                        crate::agent::job_loop::Verdict::Continue {
+                            task: format!(
+                                "待决问题尚不可回答：{error}。先判断是否确需用户提供信息、授权或实质决策；\
+                                 技术问题自行恢复，已有授权则继续执行。确需用户回答时，\
+                                 在 RUMI_LOOP 中补齐 question={{\"prompt\":\"具体缺项或取舍\",\
+                                 \"options\":[],\"allow_input\":true}}，有实质选项时再填 options；\
+                                 不从旧正文猜选项，不编造用户决策，保留原目标与验收。"
+                            ),
+                            checkpoint: crate::agent::job_loop::Checkpoint::default(),
+                        },
+                        None,
+                    )
+                }
+            }
+        } else {
+            (verdict, None)
+        };
         if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
             || (phase == Phase::Done
                 && matches!(
@@ -1660,7 +1685,7 @@ impl Inner {
                 self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Continue { task, checkpoint } => {
-                let shown = room_line(&full, &task);
+                let shown = room_line(&full, "任务尚未完成，正在自动继续处理。");
                 self.emit_terminal(&job, phase, shown);
                 self.spawn_continue(&job, &task, &full, &checkpoint);
             }
@@ -1687,9 +1712,54 @@ impl Inner {
                     self.promote(&runner);
                     return;
                 }
-                let shown = room_line(&full, &reason);
-                self.emit_terminal(&job, phase, shown);
-                self.mark_blocked(&job, &reason);
+                let linked = match self.followup_source(&job, &full) {
+                    Ok(linked) => linked,
+                    Err(message) => {
+                        self.review_error(&job.asker, &message);
+                        self.ack_review(&job);
+                        self.promote(&runner);
+                        return;
+                    }
+                };
+                let job = &linked;
+                let shown = room_line(
+                    &full,
+                    question.as_ref().map_or(reason.as_str(), |q| q.prompt.as_str()),
+                );
+                self.emit_terminal(job, phase, shown);
+                if let Some(mut question) = question {
+                    let saved = (|| -> Result<(), String> {
+                        let task_id = crate::jobs::task::owner(&self.data, &job.id)
+                            .ok_or("待决问题找不到原任务")?;
+                        let mut record = crate::jobs::task::load(&self.data, &task_id)
+                            .ok_or("待决问题的原任务无法读取")?;
+                        question.id = job.id.clone();
+                        question.version = job.id.clone();
+                        crate::jobs::task::archive_confirmation(&mut record);
+                        record.confirmation = Some(crate::protocol::TaskConfirmation {
+                            question,
+                            answer: None,
+                            step: 0,
+                            withdrawn: false,
+                        });
+                        record.status = crate::jobs::task::TaskStatus::Blocked;
+                        crate::jobs::task::bind_confirmation(&mut record);
+                        crate::jobs::task::save(&self.data, &record)
+                            .map_err(|error| format!("待决问题保存失败：{error}"))
+                    })();
+                    if let Err(message) = saved {
+                        self.review_error(&job.asker, &message);
+                        self.spawn_continue(
+                            job,
+                            &format!("{message}；核查保存结果后重交原 question，不重做业务操作。"),
+                            &full,
+                            &crate::agent::job_loop::Checkpoint::default(),
+                        );
+                        self.promote(&runner);
+                        return;
+                    }
+                }
+                self.mark_blocked(job, &reason);
                 if let Some(task_id) = crate::jobs::task::owner(&self.data, &job.id) {
                     let cancelled = self.cancel_task_chain_for_followup(&task_id, &job.id);
                     if cancelled > 0 {

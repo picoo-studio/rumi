@@ -553,6 +553,7 @@ async fn evidence_terminal_writeback_only_for_done_and_blocked() {
             "reason": if decision == "blocked" { "需要选择产品方向" } else { "" },
             "task": if decision == "continue" { "实现下一验收点" } else { "" },
             "checkpoint": {"acceptance":"下一切片通过","pending":["实现下一切片"]},
+            "question": {"prompt": "请选择产品方向", "allow_input": true},
         });
         result(
             &mut worker,
@@ -1730,7 +1731,7 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
             asker: "alice".into(),
             to: None,
             phase: Phase::Done,
-            text: "缺预览入口\nRUMI_LOOP {\"decision\":\"blocked\",\"reason\":\"缺预览入口\"}"
+            text: "缺预览入口\nRUMI_LOOP {\"decision\":\"blocked\",\"reason\":\"缺预览入口\",\"question\":{\"prompt\":\"请提供已登录的预览地址\",\"allow_input\":true}}"
                 .into(),
         })
         .await;
@@ -4468,7 +4469,7 @@ async fn compact_keeps_history_new_messages_and_private_context_across_restart()
     };
     a.send(&ClientMsg::Prog {
             job_id: job_id.clone(), scope: Scope::Room, asker: "alice".into(), to: None,
-            phase: Phase::Done, text: "缺少复现地址\nRUMI_LOOP {\"decision\":\"blocked\",\"kind\":\"task\",\"reason\":\"缺少复现地址\"}".into(),
+            phase: Phase::Done, text: "缺少复现地址\nRUMI_LOOP {\"decision\":\"blocked\",\"kind\":\"task\",\"reason\":\"缺少复现地址\",\"question\":{\"prompt\":\"请提供复现地址\",\"allow_input\":true}}".into(),
         }).await;
     until(&mut a, |m| {
         matches!(

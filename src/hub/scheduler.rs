@@ -360,6 +360,226 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blocked_output_creates_answerable_question_and_resumes_only_its_task() {
+        use crate::protocol::{TaskAnswer, TaskAnswerRejection};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let id = submit(&mut inner, "worker-fiction", 0, &[]);
+            let unrelated = submit(&mut inner, "other-fiction", 0, &[]);
+            let mut original = crate::jobs::task::load(&data, &id).unwrap();
+            original.acceptance = vec!["保留原验收".into()];
+            crate::jobs::task::save(&data, &original).unwrap();
+            inner.finish_inflight(
+                "worker-fiction",
+                &id,
+                Phase::Done,
+                r#"RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"product","reason":"请选择发布范围","question":{"id":"untrusted","version":"old","title":"发布范围","prompt":"仅本地，还是同时发布？","default_option":"local","options":[{"id":"local","label":"仅本地","cost":"不变更远端"},{"id":"publish","label":"同时发布","cost":"变更远端服务"}],"allow_input":true}}"#.into(),
+            );
+            let blocked = crate::jobs::task::load(&data, &id).unwrap();
+            let question = &blocked
+                .confirmation
+                .as_ref()
+                .expect("blocked 必须有回答入口")
+                .question;
+            assert_eq!(blocked.status, crate::jobs::task::TaskStatus::Blocked);
+            assert_eq!(question.id, id);
+            assert_eq!(question.version, id);
+            assert_eq!(question.options.len(), 2);
+            assert_eq!(question.default_option.as_deref(), Some("local"));
+            assert!(inner.room.iter().any(|line| matches!(
+                line, Hist::Prog { text, .. } if text == &question.prompt
+            )));
+            let rows = crate::jobs::query(
+                &data,
+                &crate::jobs::JobQuery {
+                    id: None,
+                    limit: usize::MAX,
+                },
+            );
+            let visible = crate::jobs::task::view(&data, &rows, "owner");
+            assert_eq!(
+                visible
+                    .iter()
+                    .find(|task| task.id == id)
+                    .unwrap()
+                    .confirmation,
+                blocked.confirmation
+            );
+            let answer = TaskAnswer {
+                task_id: id.clone(),
+                question_id: question.id.clone(),
+                version: question.version.clone(),
+                submission_id: "local-answer".into(),
+                choice: Some("local".into()),
+                text: String::new(),
+            };
+            let stale = TaskAnswer {
+                version: "old".into(),
+                ..answer.clone()
+            };
+            assert_eq!(
+                inner.answer_task("owner", &stale).unwrap_err().kind,
+                TaskAnswerRejection::Updated
+            );
+            assert!(crate::jobs::task::load(&data, &id)
+                .unwrap()
+                .pending
+                .is_empty());
+            inner.clients.remove("worker-fiction");
+            inner.answer_task("owner", &answer).unwrap();
+            inner.answer_task("owner", &answer).unwrap();
+            let queued = crate::jobs::task::load(&data, &id).unwrap();
+            assert_eq!(queued.pending.len(), 1);
+            assert_eq!(queued.goal, original.goal);
+            assert_eq!(queued.acceptance, original.acceptance);
+            assert!(queued.pending[0].text.contains("选择：local — 仅本地"));
+            assert!(!queued.pending[0].text.contains("选择：publish"));
+            assert!(queued.pending[0].text.contains("已确认代价：不变更远端"));
+            assert!(!queued.pending[0].text.contains("已确认代价：变更远端服务"));
+            assert!(queued.pending[0].text.contains("回答已接收不代表任务完成"));
+            assert_eq!(inner.jobs.len(), 1);
+            assert!(inner.jobs.contains_key(&unrelated));
+            inner.clients.insert("worker-fiction".into(), Outbox::new());
+            inner.schedule();
+            inner.answer_task("owner", &answer).unwrap();
+            assert_eq!(inner.jobs.len(), 2);
+            let next = inner
+                .jobs
+                .values()
+                .find(|job| job.parent == id)
+                .unwrap()
+                .clone();
+            inner.finish_inflight(
+                "worker-fiction",
+                &next.id,
+                Phase::Done,
+                r#"请提供目标路径。
+RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reason":"缺少目标路径","question":{"prompt":"请提供目标路径","allow_input":true}}"#.into(),
+            );
+            let updated = crate::jobs::task::load(&data, &id).unwrap();
+            assert_eq!(updated.confirmation.as_ref().unwrap().question.id, next.id);
+            assert_eq!(
+                inner.answer_task("owner", &answer).unwrap_err().kind,
+                TaskAnswerRejection::Updated
+            );
+            let question = &updated.confirmation.as_ref().unwrap().question;
+            inner
+                .answer_task(
+                    "owner",
+                    &TaskAnswer {
+                        task_id: id.clone(),
+                        question_id: question.id.clone(),
+                        version: question.version.clone(),
+                        submission_id: "path-answer".into(),
+                        choice: None,
+                        text: "/project/output".into(),
+                    },
+                )
+                .unwrap();
+            let running = crate::jobs::task::load(&data, &id).unwrap();
+            assert_eq!(running.status, crate::jobs::task::TaskStatus::Running);
+            assert_eq!(running.goal, original.goal);
+            assert_eq!(running.acceptance, original.acceptance);
+            assert!(inner
+                .jobs
+                .values()
+                .any(|job| job.parent == next.id && job.text.contains("输入：/project/output")));
+            assert!(inner.jobs.contains_key(&unrelated));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_or_invalid_blocked_question_is_repaired_without_inventing_a_decision() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            for question in [
+                serde_json::Value::Null,
+                serde_json::json!({"prompt": "请选择", "options": [
+                    {"id": "same", "label": "甲"}, {"id": "same", "label": "乙"}
+                ]}),
+            ] {
+                let id = submit(&mut inner, "worker-fiction", 0, &[]);
+                inner.finish_inflight(
+                    "worker-fiction",
+                    &id,
+                    Phase::Done,
+                    format!(
+                        "RUMI_LOOP {}",
+                        serde_json::json!({
+                            "kind": "task", "decision": "blocked", "blocker_kind": "product",
+                            "reason": "请决定发布范围", "question": question
+                        })
+                    ),
+                );
+                let record = crate::jobs::task::load(&data, &id).unwrap();
+                assert!(record.confirmation.is_none());
+                assert_ne!(record.status, crate::jobs::task::TaskStatus::Blocked);
+                let next = inner
+                    .jobs
+                    .values()
+                    .find(|job| job.parent == id)
+                    .unwrap()
+                    .clone();
+                assert!(next.text.contains("question"));
+                assert!(!inner.room.iter().any(|line| matches!(
+                    line, Hist::Prog { text, .. } if text.contains("技术障碍，不是产品取舍")
+                )));
+                inner.finish_inflight("worker-fiction", &next.id, Phase::Error, STOPPED.into());
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn technical_recovery_never_creates_a_question_or_exposes_internal_instructions() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            for iter in [1, 4, 8] {
+                let id = submit(&mut inner, "worker-fiction", 0, &[]);
+                let job = inner.jobs.get_mut(&id).unwrap();
+                job.iter = iter;
+                job.loop_max = 4;
+                inner.finish_inflight(
+                    "worker-fiction",
+                    &id,
+                    Phase::Done,
+                    r#"RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"technical","reason":"工具桥连接失败","question":{"prompt":"请选择换工具","allow_input":true}}"#.into(),
+                );
+                let record = crate::jobs::task::load(&data, &id).unwrap();
+                assert!(record.confirmation.is_none());
+                assert_ne!(record.status, crate::jobs::task::TaskStatus::Blocked);
+                let next = inner
+                    .jobs
+                    .values()
+                    .find(|job| job.parent == id)
+                    .unwrap()
+                    .clone();
+                assert!(next.text.contains("工具桥连接失败"));
+                assert!(next.text.contains("同一路径最多两次"));
+                assert!(!inner.room.iter().any(|line| matches!(
+                    line, Hist::Prog { text, .. } if text.contains("技术障碍，不是产品取舍")
+                        || text.contains("副作用未知不得盲目重放")
+                )));
+                inner.finish_inflight("worker-fiction", &next.id, Phase::Error, STOPPED.into());
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn confirmation_answer_is_durable_idempotent_and_withdrawable_before_dispatch() {
         use crate::protocol::{TaskAnswer, TaskConfirmation, TaskQuestion};
         let hub = hub().await;
@@ -1002,7 +1222,8 @@ mod tests {
                         "结论：虚构核对已完成。\nRUMI_LOOP {}",
                         serde_json::json!({
                             "kind": "task", "decision": decision, "task_id": id,
-                            "blocker_kind": "authorization", "reason": "需要新增授权"
+                            "blocker_kind": "authorization", "reason": "需要新增授权",
+                            "question": {"prompt": "是否授权发布？", "allow_input": true}
                         })
                     ),
                 );
@@ -1555,7 +1776,7 @@ mod tests {
                 "a",
                 &active,
                 Phase::Done,
-                "发现待决\nRUMI_LOOP {\"decision\":\"blocked\",\"reason\":\"请你提供复现地址后再继续\"}"
+                "发现待决\nRUMI_LOOP {\"decision\":\"blocked\",\"reason\":\"请你提供复现地址后再继续\",\"question\":{\"prompt\":\"请提供复现地址\",\"allow_input\":true}}"
                     .into(),
             );
             assert!(!inner.jobs.contains_key(&deferred));
