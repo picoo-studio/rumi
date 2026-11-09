@@ -387,6 +387,7 @@ mod tests {
             let mut flags = AskFlags::task(None);
             flags.managed = true;
             flags.loop_on = false;
+            flags.resources = vec!["fiction-shared-resource".into()];
             let first = inner
                 .assign(
                     RUMI,
@@ -400,6 +401,7 @@ mod tests {
             let mut flags = AskFlags::task(None);
             flags.managed = true;
             flags.loop_on = false;
+            flags.resources = vec!["fiction-shared-resource".into()];
             let next = inner
                 .assign(
                     RUMI,
@@ -2397,7 +2399,10 @@ impl Inner {
         }
         let runner = &shown_runner(job);
         if self.runner_host(runner).is_none() {
-            let owner = self.mounts.get(runner.as_str()).map(|mount| mount.owner.as_str());
+            let owner = self
+                .mounts
+                .get(runner.as_str())
+                .map(|mount| mount.owner.as_str());
             return Some(match owner {
                 Some(owner) => {
                     format!("等待执行者 {runner} 接通（宿主 {owner}；需在线且有执行定义）")
@@ -2423,7 +2428,7 @@ impl Inner {
             .collect();
         if let Some(other) = background.iter().find(|other| self.conflicts(job, other)) {
             return Some(format!(
-                "等待任务 {}（{}；执行者、任务链、工作目录或资源冲突）",
+                "等待任务 {}（{}；任务链或资源冲突）",
                 other.id,
                 shown_runner(other)
             ));

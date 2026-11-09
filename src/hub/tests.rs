@@ -204,6 +204,84 @@ async fn task_merge_waits_for_unrecorded_foreground_source_without_stopping_it()
 }
 
 #[tokio::test]
+async fn task_merge_dispatches_with_retained_terminal_source_records() {
+    for (phase, result, status) in [
+        (
+            Phase::Done,
+            "结论：完成",
+            crate::jobs::task::TaskStatus::Done,
+        ),
+        (
+            Phase::Error,
+            "fiction failure",
+            crate::jobs::task::TaskStatus::Failed,
+        ),
+        (
+            Phase::Error,
+            STOPPED,
+            crate::jobs::task::TaskStatus::Cancelled,
+        ),
+    ] {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = hub.inner.lock().await;
+            inner.clients.insert("fiction-worker".into(), Outbox::new());
+            let mut sources = Vec::new();
+            for goal in ["fiction first", "fiction second"] {
+                let mut flags = AskFlags::task(None);
+                flags.managed = true;
+                flags.loop_on = false;
+                let id = inner
+                    .assign(
+                        "fiction-worker",
+                        Scope::Room,
+                        "fiction-owner",
+                        None,
+                        goal.into(),
+                        flags,
+                    )
+                    .unwrap();
+                inner.finish_inflight("fiction-worker", &id, phase, result.into());
+                assert!(!inner.jobs.contains_key(&id));
+                assert_eq!(crate::jobs::task::load(&data, &id).unwrap().status, status);
+                sources.push(id);
+            }
+            let merged = crate::jobs::task::merge(
+                &data,
+                "fiction-owner",
+                "fiction merged goal",
+                "fiction-worker",
+                None,
+                &sources,
+            )
+            .unwrap();
+            inner
+                .control_task(
+                    "fiction-owner",
+                    &merged.id,
+                    crate::protocol::TaskAction::Start,
+                )
+                .unwrap();
+            let next = inner
+                .jobs
+                .values()
+                .find(|job| crate::jobs::task::owner(&data, &job.id).as_deref() == Some(&merged.id))
+                .unwrap();
+            assert!(next.life == Life::Inflight);
+            assert!(scheduler::load_queue(&data).unwrap().is_empty());
+            for id in &sources {
+                assert_eq!(crate::jobs::task::load(&data, id).unwrap().status, status);
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn task_merge_hub_dm_notice_and_sources_restore_without_room_leak() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
@@ -399,6 +477,7 @@ async fn persisted_queue_dispatches_on_runner_rejoin_after_restart() {
         let mut flags = AskFlags::task(None);
         flags.managed = true;
         flags.loop_on = false;
+        flags.resources = vec!["fiction-shared-resource".into()];
         inner
             .assign(
                 "fiction-worker",
@@ -427,6 +506,7 @@ async fn persisted_queue_dispatches_on_runner_rejoin_after_restart() {
         flags.managed = true;
         flags.loop_on = false;
         flags.parent = "merge-fiction-pending".into();
+        flags.resources = vec!["fiction-shared-resource".into()];
         queued = inner
             .assign(
                 "fiction-worker",
