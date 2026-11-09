@@ -424,7 +424,7 @@ impl Store {
                 "key": entry.key, "source": entry.source, "object": entry.object,
                 "version": entry.version, "summary": entry.summary,
                 "fetched_at": entry.fetched_at,
-                "version_status": if matched { "未变" } else if current.is_some() { "已变，需重取" } else { "当前版本不可验证，需重取" },
+                "version_status": if matched { "未变" } else if current.is_some() { "已变，需重取" } else { "当前版本不可验证" },
                 "comparison": format!("当前版本 {}，取于版本 {}", current.as_deref().unwrap_or("未知"), entry.version.as_deref().unwrap_or("无")),
             });
             if let Some(cursor) = &entry.cursor {
