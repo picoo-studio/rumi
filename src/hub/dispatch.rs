@@ -217,6 +217,20 @@ impl Inner {
                 resources,
                 depends_on,
             } => {
+                let resources = match super::scheduler::normalize_resources(resources) {
+                    Ok(resources) => resources,
+                    Err(message) => {
+                        self.send_to(name, &ServerMsg::Err { message });
+                        return name.to_string();
+                    }
+                };
+                let runner = match self.resolve_runner_for_resources(Some(&runner), &resources) {
+                    Ok(runner) => runner,
+                    Err(message) => {
+                        self.send_to(name, &ServerMsg::Err { message });
+                        return name.to_string();
+                    }
+                };
                 self.start_independent(
                     name, &who, text, runner, to, false, priority, resources, depends_on,
                 );
@@ -966,6 +980,14 @@ impl Inner {
     }
 
     pub(super) fn resolve_runner(&self, explicit: Option<&str>) -> Result<String, String> {
+        self.resolve_runner_for_resources(explicit, &[])
+    }
+
+    fn resolve_runner_for_resources(
+        &self,
+        explicit: Option<&str>,
+        resources: &[String],
+    ) -> Result<String, String> {
         if let Some(target) = explicit
             .map(str::trim)
             .filter(|target| target.contains('/'))
@@ -981,22 +1003,182 @@ impl Inner {
                 name
             }
         });
-        let names = self.dispatch_agents();
+        let mut names = self.dispatch_agents();
         for name in &names {
             let _ = crate::agent::backends::duty(&self.data, name);
         }
+        names.extend(self.device_backends().into_iter().map(|row| row.name));
         if let Some(name) = explicit.as_deref() {
             if !crate::protocol::is_rumi(name) {
                 let _ = crate::agent::backends::duty(&self.data, name);
             }
         }
+        let background: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| job.life == Life::Inflight && !job.foreground && !job.chat)
+            .collect();
         crate::agent::backends::choose_runner(
             explicit,
             &names,
             |name| self.runner_host(name).is_some(),
             |name| self.counts(name),
+            |name| {
+                let host = self.runner_host(name)?;
+                if background.len() >= crate::protocol::BACKGROUND_SLOTS
+                    || background
+                        .iter()
+                        .any(|job| resources.iter().any(|key| job.resources.contains(key)))
+                {
+                    return None;
+                }
+                Some(
+                    self.jobs
+                        .values()
+                        .filter(|job| job.life == Life::Inflight && job_host(job) == host)
+                        .count(),
+                )
+            },
         )
     }
 
     // Archive this dispatch without publishing room/history chat.
+}
+
+#[cfg(test)]
+mod runner_selection_tests {
+    use super::*;
+
+    async fn hub() -> Hub {
+        let data = std::env::temp_dir().join(format!("rumi-runner-selection-{}", nid()));
+        start_hub("127.0.0.1", 0, String::new(), data)
+            .await
+            .unwrap()
+    }
+
+    fn join(inner: &mut Inner, device: &str) -> String {
+        inner
+            .join(
+                &Outbox::new(),
+                ClientMsg::Join {
+                    name: "fiction-pilot".into(),
+                    token: String::new(),
+                    agent: true,
+                    editor: false,
+                    silent: false,
+                    device: device.into(),
+                    client_kind: ClientKind::Desktop,
+                    session: device.into(),
+                },
+            )
+            .unwrap()
+            .0
+    }
+
+    fn task(inner: &mut Inner, host: &str, runner: &str, resources: &[&str]) {
+        inner.on_client(
+            host,
+            ClientMsg::Task {
+                text: format!("fiction task {}", nid()),
+                runner: runner.into(),
+                to: None,
+                priority: 0,
+                resources: resources.iter().map(|key| (*key).into()).collect(),
+                depends_on: Vec::new(),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_task_uses_less_loaded_device_and_explicit_target_never_redirects() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = join(&mut inner, "fiction-copper");
+            let b = join(&mut inner, "fiction-indigo");
+            let target_a = crate::protocol::device_agent_target(
+                "fiction-pilot",
+                "fiction-copper",
+                "fiction-pilot",
+            );
+            task(&mut inner, &a, &target_a, &[]);
+            task(&mut inner, &a, "", &[]);
+            assert_eq!(
+                inner.jobs.values().filter(|job| job_host(job) == b).count(),
+                1
+            );
+            task(&mut inner, &a, &target_a, &[]);
+            assert_eq!(
+                inner.jobs.values().filter(|job| job_host(job) == a).count(),
+                2
+            );
+            assert!(inner
+                .jobs
+                .values()
+                .filter(|job| job_host(job) == a)
+                .all(|job| job.runner == target_a && job.life == Life::Inflight));
+            assert_eq!(
+                inner.resolve_runner(None).unwrap_err(),
+                "没有可用 runner：槽位已满或资源冲突"
+            );
+            assert_eq!(inner.resolve_runner(Some(&target_a)).unwrap(), target_a);
+            assert_eq!(
+                inner.resolve_runner(Some("fiction-away")).unwrap_err(),
+                "fiction-away 不在线"
+            );
+            let missing = crate::protocol::device_agent_target(
+                "fiction-pilot",
+                "fiction-absent",
+                "fiction-pilot",
+            );
+            assert!(inner
+                .resolve_runner(Some(&missing))
+                .unwrap_err()
+                .contains("不在线"));
+            assert_eq!(inner.jobs.len(), 3);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn automatic_task_rejects_global_resource_conflicts_but_explicit_task_queues() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = join(&mut inner, "fiction-copper");
+            join(&mut inner, "fiction-indigo");
+            task(&mut inner, &a, "fiction-pilot", &["fiction-lock"]);
+            assert_eq!(
+                inner.resolve_runner(Some("fiction-pilot")).unwrap(),
+                "fiction-pilot"
+            );
+            task(&mut inner, &a, "", &[" fiction-lock "]);
+            assert_eq!(inner.jobs.len(), 1, "资源门闩是全 Hub 级，不能换设备绕过");
+            let resources = vec!["fiction-lock".into()];
+            assert_eq!(
+                inner
+                    .resolve_runner_for_resources(None, &resources)
+                    .unwrap_err(),
+                "没有可用 runner：槽位已满或资源冲突"
+            );
+            task(&mut inner, &a, "fiction-pilot", &["fiction-lock"]);
+            let queued = inner
+                .jobs
+                .values()
+                .find(|job| job.life == Life::Queued)
+                .unwrap();
+            assert!(inner.waiting_reason(queued).unwrap().contains("资源冲突"));
+            assert_eq!(queued.runner, "fiction-pilot");
+            assert!(inner
+                .resolve_runner_for_resources(None, &["fiction-other".into()])
+                .is_ok());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }

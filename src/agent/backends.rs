@@ -535,13 +535,14 @@ pub fn accepts(state: &str) -> bool {
     state == ONLINE || state == READY
 }
 
-/// Default Assign runner. Explicit names that are live clients still pass
-/// through `reachable` even when they are not in `names` (chat-only peers).
+/// Default Assign runner: lowest available load, then name for stable ties.
+/// Explicit live names bypass load checks and retain scheduler queueing.
 pub fn choose_runner(
     explicit: Option<&str>,
     names: &[String],
     reachable: impl Fn(&str) -> bool,
     mounted: impl Fn(&str) -> bool,
+    load: impl Fn(&str) -> Option<usize>,
 ) -> Result<String, String> {
     if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         if reachable(name) {
@@ -557,7 +558,6 @@ pub fn choose_runner(
     live.sort_unstable();
     live.dedup();
     match live.as_slice() {
-        [one] => Ok((*one).to_string()),
         [] => {
             let mut away: Vec<&str> = names
                 .iter()
@@ -572,7 +572,12 @@ pub fn choose_runner(
                 many => Err(format!("已挂的 agent 主人都不在: {}", many.join(", "))),
             }
         }
-        many => Err(format!("多个 runner，用 --to 指定: {}", many.join(", "))),
+        _ => live
+            .iter()
+            .filter_map(|name| load(name).map(|load| (load, *name)))
+            .min()
+            .map(|(_, name)| name.to_string())
+            .ok_or_else(|| "没有可用 runner：槽位已满或资源冲突".into()),
     }
 }
 
@@ -728,36 +733,61 @@ mod tests {
         let reachable = |n: &str| n == "ada";
         let mounted = |n: &str| n == "coder" || n == "vision";
         assert_eq!(
-            choose_runner(None, &names, reachable, mounted).unwrap(),
+            choose_runner(None, &names, reachable, mounted, |_| Some(0)).unwrap(),
             "ada"
         );
         assert_eq!(
-            choose_runner(Some("coder"), &names, reachable, mounted).unwrap_err(),
+            choose_runner(Some("coder"), &names, reachable, mounted, |_| Some(0)).unwrap_err(),
             "coder 已挂，主人不在"
         );
         assert_eq!(
-            choose_runner(Some("ghost"), &names, reachable, mounted).unwrap_err(),
+            choose_runner(Some("ghost"), &names, reachable, mounted, |_| Some(0)).unwrap_err(),
             "ghost 不在线"
         );
         assert_eq!(
-            choose_runner(Some("bob"), &names, |n| n == "bob" || n == "ada", mounted).unwrap(),
+            choose_runner(
+                Some("bob"),
+                &names,
+                |n| n == "bob" || n == "ada",
+                mounted,
+                |_| None
+            )
+            .unwrap(),
             "bob",
             "在线的聊天客户端仍可被点名"
         );
         let away = vec!["coder".into(), "vision".into()];
-        let err = choose_runner(None, &away, |_| false, mounted).unwrap_err();
+        let err = choose_runner(None, &away, |_| false, mounted, |_| Some(0)).unwrap_err();
         assert_eq!(err, "已挂的 agent 主人都不在: coder, vision");
         assert_eq!(
-            choose_runner(None, &["coder".into()], |_| false, mounted).unwrap_err(),
+            choose_runner(None, &["coder".into()], |_| false, mounted, |_| Some(0)).unwrap_err(),
             "coder 已挂，主人不在"
         );
         assert_eq!(
-            choose_runner(None, &[], |_| false, |_| false).unwrap_err(),
+            choose_runner(None, &[], |_| false, |_| false, |_| Some(0)).unwrap_err(),
             "没有在线 runner"
         );
-        let err =
-            choose_runner(None, &["ada".into(), "lee".into()], |_| true, |_| false).unwrap_err();
-        assert_eq!(err, "多个 runner，用 --to 指定: ada, lee");
+    }
+
+    #[test]
+    fn choose_runner_prefers_available_lowest_load_and_keeps_explicit() {
+        let names = vec!["fiction-amber".into(), "fiction-violet".into()];
+        let choose = |explicit, load| choose_runner(explicit, &names, |_| true, |_| false, load);
+        let load: fn(&str) -> Option<usize> = |name| Some(usize::from(name == "fiction-amber"));
+        assert_eq!(choose(None, load).unwrap(), "fiction-violet");
+        assert_eq!(
+            choose(Some("fiction-amber"), load).unwrap(),
+            "fiction-amber"
+        );
+        assert_eq!(
+            choose(None, |name| (name == "fiction-amber").then_some(2)).unwrap(),
+            "fiction-amber"
+        );
+        assert_eq!(
+            choose(None, |_| None).unwrap_err(),
+            "没有可用 runner：槽位已满或资源冲突"
+        );
+        assert_eq!(choose(None, |_| Some(0)).unwrap(), "fiction-amber");
     }
 
     #[test]
