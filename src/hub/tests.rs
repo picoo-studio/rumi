@@ -6036,8 +6036,32 @@ async fn named_backends_report_ready_and_skip_away_owners() {
             loop_max: None,
         })
         .await;
-    let err = until(&mut ghost, |m| matches!(m, ServerMsg::Err { .. })).await;
-    assert!(matches!(err, ServerMsg::Err { message } if message.contains("多个 runner")));
+    // 未指定时多名 ready runner 按空闲/负载择机，不再报「多个 runner」。
+    let picked = until(&mut alice, |m| matches!(m, ServerMsg::Job { .. })).await;
+    assert!(matches!(
+        &picked,
+        ServerMsg::Job { text, asker, voice, .. }
+            if text == "看一下" && asker == "Grok Bot" && voice.is_empty()
+    ), "{picked:?}");
+    ghost
+        .send(&ClientMsg::Assign {
+            text: "指定终点".into(),
+            runner: Some("coder".into()),
+            from: Some("Grok Bot".into()),
+            to: None,
+            loop_on: None,
+            loop_max: None,
+        })
+        .await;
+    let explicit = until(&mut alice, |m| {
+        matches!(m, ServerMsg::Job { voice, .. } if voice == "coder")
+    })
+    .await;
+    assert!(matches!(
+        &explicit,
+        ServerMsg::Job { text, asker, voice, .. }
+            if text == "指定终点" && asker == "Grok Bot" && voice == "coder"
+    ), "{explicit:?}");
 
     drop(alice);
     let away = until(&mut bob, |m| {
