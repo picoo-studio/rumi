@@ -341,6 +341,7 @@ impl Inner {
         if touched {
             self.publish_crons();
         }
+        self.schedule();
     }
 
     pub(super) fn cron_run(

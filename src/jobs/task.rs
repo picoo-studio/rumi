@@ -241,6 +241,7 @@ pub struct TaskRecord {
     pub pending: Vec<PendingContinuation>,
     pub confirmation: Option<crate::protocol::TaskConfirmation>,
     pub iteration: Option<crate::protocol::TaskIteration>,
+    #[serde(default, deserialize_with = "checkpoint_or_default")]
     pub(crate) checkpoint: crate::agent::job_loop::Checkpoint,
     pub source: TaskSource,
     pub status: TaskStatus,
@@ -277,6 +278,15 @@ pub struct TaskRecord {
     pub archived: String,
     pub created_ms: u64,
     pub updated_ms: u64,
+}
+
+fn checkpoint_or_default<'de, D>(
+    deserializer: D,
+) -> Result<crate::agent::job_loop::Checkpoint, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 pub fn confirmation_step(rec: &TaskRecord) -> u32 {
@@ -1700,6 +1710,28 @@ pub fn mark_paused(data: &Path, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn null_checkpoint_defaults_but_malformed_checkpoint_is_rejected() {
+        for json in [
+            r#"{"id":"merge-fiction","checkpoint":null}"#,
+            r#"{"id":"merge-fiction"}"#,
+            r#"{"id":"merge-fiction","checkpoint":{}}"#,
+        ] {
+            let record: TaskRecord = serde_json::from_str(json).unwrap();
+            assert_eq!(record.checkpoint, Default::default());
+        }
+        let record: TaskRecord = serde_json::from_str(
+            r#"{"id":"merge-fiction","checkpoint":{"acceptance":"fiction check","pending":["fiction step"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(record.checkpoint.acceptance, "fiction check");
+        assert_eq!(record.checkpoint.pending, ["fiction step"]);
+        assert!(serde_json::from_str::<TaskRecord>(
+            r#"{"id":"merge-fiction","checkpoint":{"pending":42}}"#
+        )
+        .is_err());
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

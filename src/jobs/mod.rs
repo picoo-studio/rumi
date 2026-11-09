@@ -383,6 +383,28 @@ fn load_all(data: &Path) -> Vec<JobRecord> {
             Some(fold(&id, &evs))
         })
         .collect();
+    let known: HashSet<_> = rows.iter().map(|row| row.id.clone()).collect();
+    for record in task::list(data) {
+        if known.contains(&record.id) {
+            continue;
+        }
+        rows.push(JobRecord {
+            submission_id: record.source.submission_id,
+            id: record.id,
+            from: record.source.from,
+            runner: record.runner,
+            phase: record.status.as_str().into(),
+            snippet: snippet_of(&record.goal, &record.result),
+            task: record.goal,
+            result: record.result,
+            created_ms: record.created_ms,
+            updated_ms: record.updated_ms,
+            parent: String::new(),
+            iter: 0,
+            kind: "managed_task".into(),
+            scope: record.scope,
+        });
+    }
     rows.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
     rows
 }

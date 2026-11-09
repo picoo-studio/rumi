@@ -211,6 +211,55 @@ mod tests {
     use crate::test_util::scratch;
 
     #[test]
+    fn show_finds_merge_snapshot_without_dispatch_index() {
+        let data = scratch();
+        crate::jobs::task::save(
+            &data,
+            &crate::jobs::task::TaskRecord {
+                id: "merge-fiction-alpha".into(),
+                goal: "fiction goal".into(),
+                runner: "fiction-worker".into(),
+                scope: "room".into(),
+                source: crate::jobs::task::TaskSource {
+                    from: "fiction-owner".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let listed = jobs::query(
+            &data,
+            &JobQuery {
+                id: None,
+                limit: 20,
+            },
+        );
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "merge-fiction-alpha");
+        assert_eq!(show(&data, &listed[0].id), 0);
+        assert!(matches!(
+            jobs::find(&data, "merge-fiction"),
+            Found::One(row) if row == listed[0]
+        ));
+        persist(
+            &data,
+            "merge-fiction-alpha",
+            "fiction-owner",
+            "fiction-worker",
+            "done",
+            "indexed goal",
+            "indexed result",
+            10,
+        );
+        assert!(matches!(
+            jobs::find(&data, "merge-fiction-alpha"),
+            Found::One(row) if row.phase == "done" && row.task == "indexed goal"
+        ));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn list_and_show_read_the_data_dir() {
         let dir = scratch();
         std::fs::create_dir_all(dir.join("log")).unwrap();

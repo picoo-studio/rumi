@@ -282,6 +282,12 @@ impl Inner {
                 if let Some(job) = self.jobs.get(&task.job_id) {
                     task.priority = job.priority;
                     task.resources = job.resources.clone();
+                    if job.life == Life::Queued {
+                        task.result = self
+                            .waiting_reason(job)
+                            .map(|reason| format!("排队：{reason}"))
+                            .unwrap_or_else(|| "等待调度派发".into());
+                    }
                 }
                 task.queue_order = self.queue_order(&task.job_id);
                 task.todos = crate::jobs::load_plan(&self.data, &task.job_id);

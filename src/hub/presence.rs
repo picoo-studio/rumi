@@ -217,11 +217,17 @@ impl Inner {
             return self
                 .editor
                 .as_ref()
-                .filter(|name| {
-                    self.clients.contains_key(*name)
-                        && crate::agent::backends::duty(&self.data, RUMI).is_some()
-                })
-                .cloned();
+                .filter(|_| crate::agent::backends::duty(&self.data, RUMI).is_some())
+                .and_then(|person| {
+                    if self.clients.contains_key(person)
+                        && self.seats.get(person).is_none_or(|seat| seat.editor)
+                    {
+                        return Some(person.clone());
+                    }
+                    self.keys_of(person)
+                        .into_iter()
+                        .find(|key| self.seats.get(key).is_some_and(|seat| seat.editor))
+                });
         }
         if let Some(mount) = self.mounts.get(runner) {
             if crate::agent::backends::duty(&self.data, runner).is_none() {
@@ -230,7 +236,8 @@ impl Inner {
             return self
                 .clients
                 .contains_key(&mount.owner)
-                .then(|| mount.owner.clone());
+                .then(|| mount.owner.clone())
+                .or_else(|| self.agent_socket(&mount.owner));
         }
         if let Some(key) = self.agent_socket(runner) {
             return Some(key);

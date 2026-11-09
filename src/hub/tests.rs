@@ -386,6 +386,84 @@ where
     panic!("missing expected frame");
 }
 
+#[tokio::test]
+async fn persisted_queue_dispatches_on_runner_rejoin_after_restart() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let queued;
+    {
+        let mut inner = hub.inner.lock().await;
+        inner.clients.insert("fiction-worker".into(), Outbox::new());
+        let mut flags = AskFlags::task(None);
+        flags.managed = true;
+        flags.loop_on = false;
+        inner
+            .assign(
+                "fiction-worker",
+                Scope::Room,
+                "fiction-owner",
+                None,
+                "first".into(),
+                flags,
+            )
+            .unwrap();
+        crate::jobs::task::on_job(
+            &data,
+            &crate::jobs::task::JobEvent {
+                id: "merge-fiction-pending",
+                from: "fiction-owner",
+                runner: "fiction-worker",
+                phase: "planned",
+                text: "fiction merged goal",
+                kind: "managed_task",
+                scope: "room",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut flags = AskFlags::task(None);
+        flags.managed = true;
+        flags.loop_on = false;
+        flags.parent = "merge-fiction-pending".into();
+        queued = inner
+            .assign(
+                "fiction-worker",
+                Scope::Room,
+                "fiction-owner",
+                None,
+                "next".into(),
+                flags,
+            )
+            .unwrap();
+        assert_eq!(scheduler::load_queue(&data).unwrap().len(), 1);
+    }
+    hub.shutdown().await;
+    let restored = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut runner = Conn::join(restored.addr, "fiction-worker").await;
+    until(
+        &mut runner,
+        |msg| matches!(msg, ServerMsg::Job { job_id, .. } if job_id == &queued),
+    )
+    .await;
+    {
+        let inner = restored.inner.lock().await;
+        assert_eq!(
+            inner.jobs.len(),
+            1,
+            "interrupted inflight must not be replayed"
+        );
+        assert!(inner.jobs[&queued].life == Life::Inflight);
+        assert!(scheduler::load_queue(&data).unwrap().is_empty());
+    }
+    restored.shutdown().await;
+    drop(runner);
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 fn write_duty(dir: &Path, name: &str, body: &str) {
     let agents = dir.join("agents");
     std::fs::create_dir_all(&agents).unwrap();

@@ -302,6 +302,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queue_explains_dependency_wait_and_tick_dispatches_after_disk_update() {
+        use crate::jobs::task::{self, TaskRecord, TaskStatus};
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            inner.clients.insert("fiction-worker".into(), Outbox::new());
+            let mut dependency = TaskRecord {
+                id: "fiction-dependency".into(),
+                status: TaskStatus::Blocked,
+                ..Default::default()
+            };
+            task::save(&data, &dependency).unwrap();
+            let mut flags = AskFlags::task(None);
+            flags.managed = true;
+            flags.loop_on = false;
+            flags.depends_on = vec![dependency.id.clone()];
+            let id = inner
+                .assign(
+                    "fiction-worker",
+                    Scope::Room,
+                    "fiction-owner",
+                    None,
+                    "fiction task".into(),
+                    flags,
+                )
+                .unwrap();
+            assert!(inner.jobs[&id].status.contains("fiction-dependency"));
+            assert!(inner.jobs[&id].status.contains("blocked"));
+            dependency.deleted = true;
+            task::save(&data, &dependency).unwrap();
+            inner.cron_tick(now_ms() as i64);
+            assert!(inner.jobs[&id].status.contains("已删除"));
+            inner.send_tasks("fiction-worker");
+            let out = inner.clients["fiction-worker"].inner.lock().unwrap();
+            assert!(out.q.iter().any(|item| matches!(
+                serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap(),
+                ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|task|
+                    task.job_id == id && task.result.contains("fiction-dependency") && task.result.contains("已删除"))
+            )));
+            drop(out);
+            dependency.deleted = false;
+            dependency.status = TaskStatus::Done;
+            task::save(&data, &dependency).unwrap();
+            inner.cron_tick(now_ms() as i64);
+            assert!(inner.jobs[&id].life == Life::Inflight);
+            assert!(load_queue(&data).unwrap().is_empty());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_work_uses_remaining_editor_socket_when_primary_disconnects() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            inner
+                .join_primary(
+                    &Outbox::new(),
+                    "fiction-owner",
+                    "first-device",
+                    "",
+                    ClientKind::Unknown,
+                    true,
+                    true,
+                )
+                .unwrap();
+            let (extra, _) = inner
+                .join_extra(
+                    &Outbox::new(),
+                    "fiction-owner",
+                    "other-device",
+                    "",
+                    ClientKind::Unknown,
+                    true,
+                    true,
+                )
+                .unwrap();
+            let mut flags = AskFlags::task(None);
+            flags.managed = true;
+            flags.loop_on = false;
+            let first = inner
+                .assign(
+                    RUMI,
+                    Scope::Room,
+                    "fiction-owner",
+                    None,
+                    "first".into(),
+                    flags,
+                )
+                .unwrap();
+            let mut flags = AskFlags::task(None);
+            flags.managed = true;
+            flags.loop_on = false;
+            let next = inner
+                .assign(
+                    RUMI,
+                    Scope::Room,
+                    "fiction-owner",
+                    None,
+                    "next".into(),
+                    flags,
+                )
+                .unwrap();
+            assert!(inner.jobs[&next].life == Life::Queued);
+            assert!(inner.jobs[&next].status.contains(&first));
+            inner.drop_peer("fiction-owner", None);
+            assert!(!inner.jobs.contains_key(&first));
+            assert!(inner.jobs[&next].life == Life::Inflight);
+            assert_eq!(inner.jobs[&next].host, extra);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn dependencies_are_validated_persisted_and_gate_dispatch() {
         let hub = hub().await;
         let data;
@@ -2227,8 +2347,12 @@ impl Inner {
     }
 
     pub(super) fn eligible(&self, job: &Job) -> bool {
+        self.waiting_reason(job).is_none()
+    }
+
+    pub(super) fn waiting_reason(&self, job: &Job) -> Option<String> {
         if job.held {
-            return false;
+            return Some("已暂停，等待显式继续".into());
         }
         if let Some(id) = crate::jobs::task::owner(&self.data, &job.id) {
             let sources = crate::jobs::task::merge_sources(&self.data, &id);
@@ -2242,21 +2366,26 @@ impl Inner {
                         .is_some_and(|record| !record.pending.is_empty())
                 }))
             {
-                return false;
+                return Some("等待合并来源任务结束或待决问题处理".into());
             }
         }
         if crate::jobs::task::owner(&self.data, &job.id)
             .and_then(|id| crate::jobs::task::load(&self.data, &id))
             .is_some_and(|record| crate::jobs::task::answer_withdrawn(&record, &job.submission_id))
         {
-            return false;
+            return Some("确认回答已撤回，等待重新确认".into());
         }
-        if job.depends_on.iter().any(|id| {
-            crate::jobs::task::load(&self.data, id).is_none_or(|record| {
-                record.deleted || record.status != crate::jobs::task::TaskStatus::Done
-            })
-        }) {
-            return false;
+        for id in &job.depends_on {
+            match crate::jobs::task::load(&self.data, id) {
+                None => return Some(format!("等待依赖 {id}（记录缺失或无法读取）")),
+                Some(record) if record.deleted => {
+                    return Some(format!("等待依赖 {id}（已删除，需调整依赖）"));
+                }
+                Some(record) if record.status != crate::jobs::task::TaskStatus::Done => {
+                    return Some(format!("等待依赖 {id}（{}）", record.status.as_str()));
+                }
+                _ => {}
+            }
         }
         if !job.foreground
             && !job.chat
@@ -2264,10 +2393,17 @@ impl Inner {
                 .as_deref()
                 .is_some_and(|task_id| self.task_has_pending_gate(task_id))
         {
-            return false;
+            return Some("任务存在待决问题，等待确认".into());
         }
-        if self.runner_host(&shown_runner(job)).is_none() {
-            return false;
+        let runner = &shown_runner(job);
+        if self.runner_host(runner).is_none() {
+            let owner = self.mounts.get(runner.as_str()).map(|mount| mount.owner.as_str());
+            return Some(match owner {
+                Some(owner) => {
+                    format!("等待执行者 {runner} 接通（宿主 {owner}；需在线且有执行定义）")
+                }
+                None => format!("等待执行者 {runner} 接通（需在线且有执行定义）"),
+            });
         }
         let foreground = job.foreground || job.chat;
         let active: Vec<_> = self
@@ -2276,14 +2412,33 @@ impl Inner {
             .filter(|other| other.id != job.id && other.life == Life::Inflight)
             .collect();
         if foreground {
-            return !active.iter().any(|other| other.foreground || other.chat);
+            return active
+                .iter()
+                .find(|other| other.foreground || other.chat)
+                .map(|other| format!("等待对话任务 {}（{}）", other.id, shown_runner(other)));
         }
         let background: Vec<_> = active
             .into_iter()
             .filter(|other| !other.foreground && !other.chat)
             .collect();
-        background.len() < BACKGROUND_LIMIT
-            && !background.iter().any(|other| self.conflicts(job, other))
+        if let Some(other) = background.iter().find(|other| self.conflicts(job, other)) {
+            return Some(format!(
+                "等待任务 {}（{}；执行者、任务链、工作目录或资源冲突）",
+                other.id,
+                shown_runner(other)
+            ));
+        }
+        if background.len() >= BACKGROUND_LIMIT {
+            return Some(format!(
+                "等待后台槽位：{}",
+                background
+                    .iter()
+                    .map(|other| format!("{}（{}）", other.id, shown_runner(other)))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ));
+        }
+        None
     }
 
     /// Re-evaluate every candidate, rather than blocking independent work behind
@@ -2316,6 +2471,28 @@ impl Inner {
                 break;
             }
         }
+        let waiting: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| job.life == Life::Queued)
+            .map(|job| {
+                let reason = self
+                    .waiting_reason(job)
+                    .unwrap_or_else(|| "等待调度派发".into());
+                (
+                    job.id.clone(),
+                    format!("{} 正在处理（排队中：{reason}）", shown_runner(job)),
+                )
+            })
+            .filter(|(id, status)| self.jobs[id].status != *status)
+            .collect();
+        let changed = !waiting.is_empty();
+        for (id, status) in waiting {
+            self.update_status(&id, status);
+        }
         self.scheduling = false;
+        if changed {
+            self.publish_tasks();
+        }
     }
 }
