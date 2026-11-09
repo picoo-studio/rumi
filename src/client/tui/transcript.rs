@@ -101,7 +101,7 @@ pub(super) fn lines(
             if !lines.is_empty() && !prev_record {
                 lines.push(Line::from(""));
             }
-            push_record(&mut lines, ui, shown[i], cols);
+            push_record(&mut lines, ui, shown[i], cols, false);
             prev_record = true;
             i += 1;
             continue;
@@ -143,6 +143,32 @@ pub(super) fn lines(
             (links[i].0, links[j - 1].1),
         );
         i = j;
+    }
+    // Sys/Hist::Sys 没有任务标识；待确认记录直接取任务快照，不从通知正文反推状态。
+    for task in ui.tasks.records() {
+        let Some(confirmation) = task.confirmation.as_ref().filter(|confirmation| {
+            task.status == "blocked" && confirmation.answer.is_none() && !confirmation.withdrawn
+        }) else {
+            continue;
+        };
+        let bubble = Bubble {
+            job_id: Some(task.job_id.clone()),
+            scope: task.scope,
+            peer: task.peer.clone(),
+            kind: Kind::Sys,
+            from: task.runner.clone(),
+            text: confirmation.question.prompt.clone(),
+            status: String::new(),
+            phase: Phase::Blocked,
+            ts: task.updated_ms,
+        };
+        if visible(&bubble, ui) {
+            if !lines.is_empty() && !prev_record {
+                lines.push(Line::from(""));
+            }
+            push_record(&mut lines, ui, &bubble, cols, true);
+            prev_record = true;
+        }
     }
     if lines.is_empty() {
         let empty = match &ui.view {
@@ -213,15 +239,7 @@ fn system_action(text: &str) -> bool {
         || t.starts_with("连接断了")
         || t.starts_with("断线任务")
         || t.starts_with("已重连")
-        || confirmation_notice(t)
         || t.contains("两段都在跑，这句先排队")
-}
-
-fn confirmation_notice(text: &str) -> bool {
-    let t = text.trim();
-    [" 待决", " 待确认"]
-        .into_iter()
-        .any(|suffix| t.strip_suffix(suffix).is_some_and(|title| !title.trim().is_empty()))
 }
 
 fn presence_tail(text: &str) -> bool {
@@ -235,7 +253,13 @@ fn presence_tail(text: &str) -> bool {
     verb == "进入" || verb == "离开" || verb.starts_with("离开:")
 }
 
-fn push_record(lines: &mut Vec<Line<'static>>, ui: &UiState, b: &Bubble, cols: usize) {
+fn push_record(
+    lines: &mut Vec<Line<'static>>,
+    ui: &UiState,
+    b: &Bubble,
+    cols: usize,
+    pending: bool,
+) {
     let style = Style::default().fg(ui.palette.dim);
     let indent = UnicodeWidthStr::width(PROMPT);
     let wrap_w = cols.saturating_sub(indent).max(1);
@@ -247,7 +271,7 @@ fn push_record(lines: &mut Vec<Line<'static>>, ui: &UiState, b: &Bubble, cols: u
         let mut spans = Vec::new();
         if index == 0 && b.phase == Phase::Accepted {
             spans.push(Span::styled("✓ ", Style::default().fg(ui.palette.online)));
-        } else if index == 0 && confirmation_notice(&b.text) {
+        } else if index == 0 && pending {
             spans.push(Span::styled("? ", Style::default().fg(ui.palette.gold)));
         } else if indent > 0 {
             spans.push(Span::raw(" ".repeat(indent)));
@@ -1542,14 +1566,9 @@ mod tests {
         for notice in ["bob 进入", "连接断了", "修复登录 已完成"] {
             let bubble = presence(notice, ts);
             let mut lines = Vec::new();
-            super::push_record(&mut lines, &ui, &bubble, 72);
+            super::push_record(&mut lines, &ui, &bubble, 72, false);
             let text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
-            let prefix = if super::confirmation_notice(notice) {
-                "? "
-            } else {
-                "  "
-            };
-            assert_eq!(text, format!("{prefix}{notice}  {}", hhmm(ts)));
+            assert_eq!(text, format!("  {notice}  {}", hhmm(ts)));
             assert_eq!(
                 lines[0].spans.last().unwrap().style.fg,
                 Some(ui.palette.dim)
@@ -1570,43 +1589,23 @@ mod tests {
     #[test]
     fn blocked_notices_are_records_live_and_replayed() {
         let ts = 1_700_000_000_000;
-        let notice = "修复登录 待决";
+        let notice = "请选择星砂方案";
         for replay in [false, true] {
             let mut ui = sample();
             ui.bubbles.clear();
             let events = [
-                Hist::Prog {
-                    job_id: "blocked-job".into(),
-                    scope: Scope::Room,
-                    asker: "alice".into(),
-                    runner: "coder".into(),
-                    to: None,
-                    phase: Phase::Streaming,
-                    text: "需要选择实施范围".into(),
-                    ts,
-                },
-                Hist::Prog {
-                    job_id: "blocked-job".into(),
-                    scope: Scope::Room,
-                    asker: "alice".into(),
-                    runner: "coder".into(),
-                    to: None,
-                    phase: Phase::Done,
-                    text: String::new(),
-                    ts,
-                },
                 Hist::Sys {
-                    text: notice.into(),
+                    text: "星砂 进入".into(),
                     ts: ts + 1,
                 },
                 Hist::Prog {
                     job_id: "blocked-job".into(),
                     scope: Scope::Room,
-                    asker: "alice".into(),
-                    runner: "coder".into(),
+                    asker: "云岬".into(),
+                    runner: "星砂".into(),
                     to: None,
                     phase: Phase::Blocked,
-                    text: "请确认实施范围".into(),
+                    text: notice.into(),
                     ts: ts + 2,
                 },
             ];
@@ -1640,16 +1639,21 @@ mod tests {
                     apply_server(&mut ui, msg);
                 }
             }
+            apply_server(
+                &mut ui,
+                ServerMsg::Tasks {
+                    tasks: vec![pending_task(notice, ts + 2)],
+                    pool: None,
+                },
+            );
             assert_eq!(ui.bubbles.len(), 1);
             let (lines, asks, replies, names) = super::lines(&ui, 72);
-            assert_eq!(lines.len(), 1);
+            assert_eq!(lines.len(), 2);
             assert!(asks.is_empty() && replies.is_empty() && names.is_empty());
             let mut term = Terminal::new(TestBackend::new(72, 16)).unwrap();
             term.draw(|f| draw(f, &mut ui)).unwrap();
             let text = frame_text(&term);
             assert_eq!(text.matches(notice).count(), 1, "{text}");
-            assert!(!text.contains("实施范围"), "{text}");
-            assert!(cell_x(&term, "coder").is_none(), "{text}");
             assert!(cell_x(&term, "╯").is_none(), "{text}");
             assert!(cell_x(&term, "↩").is_none(), "{text}");
             let y = line_of(&text, notice) as u16;
@@ -1666,14 +1670,31 @@ mod tests {
                 .lines()
                 .nth(y as usize)
                 .unwrap()
-                .contains(&hhmm(ts + 1)));
+                .contains(&hhmm(ts + 2)));
+            // 重复任务快照只更新状态，不追加重复的待确认记录。
+            apply_server(
+                &mut ui,
+                ServerMsg::Tasks {
+                    tasks: vec![pending_task(notice, ts + 2)],
+                    pool: None,
+                },
+            );
+            let (lines, _, _, _) = super::lines(&ui, 72);
+            assert_eq!(
+                lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .filter(|span| span.content == "? ")
+                    .count(),
+                1
+            );
         }
     }
 
     #[test]
     fn blocked_notice_marker_preserves_wrapped_body_and_time() {
         let ts = 1_700_000_000_000;
-        let notice = "核对实时历史和窄屏展示 待决";
+        let notice = "请选择星砂的实时历史和窄屏展示方案";
         for replay in [false, true] {
             let mut ui = sample();
             ui.bubbles.clear();
@@ -1681,7 +1702,7 @@ mod tests {
                 apply_hist(
                     &mut ui,
                     Hist::Sys {
-                        text: notice.into(),
+                        text: "星砂 进入".into(),
                         ts,
                     },
                 );
@@ -1689,11 +1710,19 @@ mod tests {
                 apply_server(
                     &mut ui,
                     ServerMsg::Sys {
-                        text: notice.into(),
+                        text: "星砂 进入".into(),
                         ts,
                     },
                 );
             }
+            apply_server(
+                &mut ui,
+                ServerMsg::Tasks {
+                    tasks: vec![pending_task(notice, ts)],
+                    pool: None,
+                },
+            );
+            ui.bubbles.clear();
             for width in [12, 24, 72] {
                 let (lines, asks, replies, names) = super::lines(&ui, width);
                 assert!(asks.is_empty() && replies.is_empty() && names.is_empty());
@@ -1736,8 +1765,8 @@ mod tests {
         assert!(!system_action(" 待决"));
         assert!(!system_action("修复登录 待决后再实施"));
         let mut bubble = presence("修复登录 待决", 1_700_000_000_000);
-        assert!(super::is_record(&bubble));
-        for kind in [Kind::Human, Kind::Copilot] {
+        assert!(!super::is_record(&bubble));
+        for kind in [Kind::Sys, Kind::Human, Kind::Copilot] {
             bubble.kind = kind;
             assert!(!super::is_record(&bubble));
             let mut ui = sample();
@@ -1752,6 +1781,9 @@ mod tests {
             "bob 进入",
             "从 Grok Bot 收到：修复登录 待决后再实施",
             "修复登录 待决后再实施",
+            "星砂 卡住了：等待外部恢复",
+            "星砂 待确认",
+            "星砂 待决",
         ] {
             let mut ui = sample();
             ui.bubbles = vec![presence(text, 1_700_000_000_000)];
@@ -1760,6 +1792,151 @@ mod tests {
                 .iter()
                 .flat_map(|line| &line.spans)
                 .any(|span| span.content.contains('?')));
+        }
+    }
+
+    fn pending_task(prompt: &str, ts: u64) -> crate::protocol::Task {
+        let mut task = topic_task("stardust-task", &["blocked-job"]);
+        task.from = "云岬".into();
+        task.runner = "星砂".into();
+        task.status = "blocked".into();
+        task.updated_ms = ts;
+        task.confirmation = Some(
+            serde_json::from_value(serde_json::json!({
+                "question": {
+                    "id": "stardust-question", "version": "v1",
+                    "prompt": prompt, "options": [], "allow_input": true
+                },
+                "answer": null
+            }))
+            .unwrap(),
+        );
+        task
+    }
+
+    #[test]
+    fn blocked_notice_requires_current_unanswered_confirmation_in_visible_scope() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        let task = pending_task("请选择星砂方案", 1_700_000_000_000);
+        for variant in [
+            "pending",
+            "answered",
+            "withdrawn",
+            "running",
+            "missing",
+            "other-room",
+        ] {
+            let mut task = task.clone();
+            match variant {
+                "answered" => {
+                    task.confirmation.as_mut().unwrap().answer = Some(
+                        serde_json::from_value(serde_json::json!({
+                            "task_id": task.id, "question_id": "stardust-question",
+                            "version": "v1", "submission_id": "reply", "text": "已选择"
+                        }))
+                        .unwrap(),
+                    )
+                }
+                "withdrawn" => task.confirmation.as_mut().unwrap().withdrawn = true,
+                "running" => task.status = "running".into(),
+                "missing" => task.confirmation = None,
+                "other-room" => {
+                    task.scope = Scope::Dm;
+                    task.peer = Some("云岬".into());
+                }
+                _ => {}
+            }
+            apply_server(
+                &mut ui,
+                ServerMsg::Tasks {
+                    tasks: vec![task],
+                    pool: None,
+                },
+            );
+            let (lines, _, _, _) = super::lines(&ui, 72);
+            assert_eq!(
+                lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .any(|span| span.content == "? " && span.style.fg == Some(ui.palette.gold)),
+                variant == "pending",
+                "{variant}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_notice_without_confirmation_never_marks_system_or_progress_text() {
+        let ts = 1_700_000_000_000;
+        for replay in [false, true] {
+            for text in ["星砂 卡住了：等待恢复", "星砂 待确认", "星砂 待决"] {
+                let mut ui = sample();
+                ui.bubbles.clear();
+                let mut task = pending_task(text, ts);
+                task.confirmation = None;
+                apply_server(
+                    &mut ui,
+                    ServerMsg::Tasks {
+                        tasks: vec![task],
+                        pool: None,
+                    },
+                );
+                if replay {
+                    apply_hist(
+                        &mut ui,
+                        Hist::Sys {
+                            text: text.into(),
+                            ts,
+                        },
+                    );
+                    apply_hist(
+                        &mut ui,
+                        Hist::Prog {
+                            job_id: "blocked-job".into(),
+                            scope: Scope::Room,
+                            asker: "云岬".into(),
+                            runner: "星砂".into(),
+                            to: None,
+                            phase: Phase::Blocked,
+                            text: text.into(),
+                            ts,
+                        },
+                    );
+                } else {
+                    apply_server(
+                        &mut ui,
+                        ServerMsg::Sys {
+                            text: text.into(),
+                            ts,
+                        },
+                    );
+                    apply_server(
+                        &mut ui,
+                        ServerMsg::Prog {
+                            job_id: "blocked-job".into(),
+                            scope: Scope::Room,
+                            asker: "云岬".into(),
+                            runner: "星砂".into(),
+                            to: None,
+                            phase: Phase::Blocked,
+                            text: text.into(),
+                            ts,
+                        },
+                    );
+                }
+                let (lines, _, _, _) = super::lines(&ui, 72);
+                assert!(!lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .any(|span| span.content == "? " && span.style.fg == Some(ui.palette.gold)));
+                assert!(lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+                    .contains(text));
+            }
         }
     }
 
