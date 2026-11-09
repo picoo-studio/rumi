@@ -1558,9 +1558,24 @@ fn kind_str(k: TaskKind) -> &'static str {
 pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::protocol::Task> {
     use crate::protocol::{Scope, Task};
     use std::collections::{HashMap, HashSet};
-    let mut tasks = super::task_list(rows, person);
     let recs: HashMap<String, TaskRecord> =
-        list(data).into_iter().map(|r| (r.id.clone(), r)).collect();
+        all(data).into_iter().map(|r| (r.id.clone(), r)).collect();
+    // A persisted task is its own control boundary, even if its first job
+    // references an older conversation or another task.
+    let mut rows = rows.to_vec();
+    for row in &mut rows {
+        if let Some(rec) = recs.get(&row.id) {
+            row.parent.clear();
+            row.kind = "managed_task".into();
+            if !rec.scope.is_empty() {
+                row.scope = rec.scope.clone();
+            }
+            if !rec.source.from.is_empty() {
+                row.from = rec.source.from.clone();
+            }
+        }
+    }
+    let mut tasks = super::task_list(&rows, person);
     let deleted: HashSet<String> = deleted_ids(data);
     let merged = merged_ids(data);
     tasks.retain(|task| !deleted.contains(&task.id) && !merged.contains(&task.id));
@@ -1616,7 +1631,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
         }
     }
     let known: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
-    for row in rows {
+    for row in &rows {
         if !row.kind.is_empty()
             || !row.parent.is_empty()
             || !matches!(row.phase.as_str(), "queued" | "inflight")

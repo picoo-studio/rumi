@@ -12,7 +12,7 @@ use std::path::Path;
 use super::task::{self, StepStatus, TaskRecord, TaskStatus};
 use crate::protocol::TaskAction;
 
-/// 合并旧链状态与记录状态：记录里的 paused / cancelled 优先。
+/// 合并旧链状态与记录状态：显式 paused / blocked / cancelled 优先于旧 job 终态。
 pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String {
     if let Some(rec) = rec.filter(|rec| rec.confirmation.is_some()) {
         return if rec.status == TaskStatus::Running {
@@ -24,7 +24,8 @@ pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String
     }
     match rec.map(|r| r.status) {
         Some(TaskStatus::Paused) => "paused".into(),
-        Some(TaskStatus::Cancelled) if status == "error" => "cancelled".into(),
+        Some(TaskStatus::Blocked) => "blocked".into(),
+        Some(TaskStatus::Cancelled) => "cancelled".into(),
         Some(TaskStatus::Planned) if status.is_empty() => "planned".into(),
         _ if status == "error" && result == crate::protocol::STOPPED => "cancelled".into(),
         _ => status.to_string(),

@@ -1,6 +1,9 @@
 //! Hub jobs responsibility.
 
 #[cfg(test)]
+#[path = "jobs_control_tests.rs"]
+mod control_tests;
+#[cfg(test)]
 #[path = "jobs_pending_tests.rs"]
 mod pending_tests;
 
@@ -664,7 +667,9 @@ impl Inner {
         let tasks = crate::jobs::task::view(&self.data, &rows, who);
         let mut task = tasks
             .iter()
-            .find(|task| task.id == id || task.job_id == id)
+            .find(|task| {
+                task.id == id || task.job_id == id || task.jobs.iter().any(|job| job == id)
+            })
             .cloned()
             .ok_or("任务不存在或不可见；请指定完整任务 id")?;
         let live = self.task_job(if self.jobs.contains_key(id) {
