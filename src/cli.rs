@@ -144,6 +144,10 @@ fn restart_self() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut args = Args {
         serve: false,
         host: "127.0.0.1".into(),
@@ -158,15 +162,21 @@ fn parse_args() -> Result<Args, String> {
         data: None,
         help: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut explicit_host = false;
+    let mut explicit_port = false;
+    let mut explicit_token = false;
     while let Some(a) = it.next() {
         match a.as_str() {
             "serve" => args.serve = true,
-            "--host" => args.host = next(&mut it, "--host")?,
+            "--host" => {
+                args.host = next(&mut it, "--host")?;
+                explicit_host = true;
+            }
             "--port" => {
                 args.port = next(&mut it, "--port")?
                     .parse()
                     .map_err(|_| "端口不对".to_string())?;
+                explicit_port = true;
             }
             "--http-port" => {
                 args.http_port = next(&mut it, "--http-port")?
@@ -174,7 +184,10 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| "HTTP 端口不对".to_string())?;
             }
             "--http-allow-ip" => args.http_allow_ips.push(next(&mut it, "--http-allow-ip")?),
-            "--token" => args.token = next(&mut it, "--token")?,
+            "--token" => {
+                args.token = next(&mut it, "--token")?;
+                explicit_token = true;
+            }
             "--name" => args.name = Some(next(&mut it, "--name")?),
             "--allow-tools" => args.allow_tools = true,
             "--chat" => args.edit = false,
@@ -183,6 +196,22 @@ fn parse_args() -> Result<Args, String> {
             "--data" => args.data = Some(next(&mut it, "--data")?),
             "-h" | "--help" => args.help = true,
             other => return Err(format!("未知参数 {other}")),
+        }
+    }
+    if !args.serve && !args.help && !explicit_host {
+        let hub = crate::client::device::load_preferred_hub(&data_dir(args.data.as_deref()))?;
+        if let Some(host) = hub.host {
+            args.host = host;
+        }
+        if !explicit_port {
+            if let Some(port) = hub.port {
+                args.port = port;
+            }
+        }
+        if !explicit_token {
+            if let Some(token) = hub.token {
+                args.token = token;
+            }
         }
     }
     Ok(args)
@@ -257,10 +286,12 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi open URI         将终端词条链接交回来源窗口，不直接提交 hub
 
 连接与数据
-  --host HOST           hub 地址，默认 127.0.0.1
-  --port PORT           hub 端口，默认 8787
-  --token TOKEN         共享口令
+  --host HOST           hub 地址；显式指定时跳过 prefer-hub.json
+  --port PORT           hub 端口，覆盖偏好配置，缺省 8787
+  --token TOKEN         共享口令，覆盖偏好配置
   --data DIR            数据目录，默认 ~/.rumi，也可用 RUMI_DATA
+                        客户端未传 --host 时读取其 prefer-hub.json；
+                        未配置 host 时默认 127.0.0.1，serve 不读取偏好
 
 客户端选项
   --name NAME           使用指定名字；未指定时在房间用 /name 起名
@@ -760,6 +791,90 @@ mod tests {
     use super::*;
 
     use crate::test_util::scratch;
+
+    fn preferred_hub_args(data: &Path, flags: &[&str]) -> Result<Args, String> {
+        parse_args_from(
+            ["--data".to_string(), data.to_string_lossy().into_owned()]
+                .into_iter()
+                .chain(flags.iter().map(|s| s.to_string())),
+        )
+    }
+
+    #[test]
+    fn preferred_hub_loads_fictional_endpoint_and_explicit_overrides() {
+        let dir = scratch();
+        std::fs::write(
+            dir.join("prefer-hub.json"),
+            r#"{"host":"  pool.example.invalid  ","port":18787,"token":"fictional-token"}"#,
+        )
+        .unwrap();
+        let args = preferred_hub_args(&dir, &["--edit"]).unwrap();
+        assert_eq!(args.host, "pool.example.invalid");
+        assert_eq!(args.port, 18787);
+        assert_eq!(args.token, "fictional-token");
+        assert!(args.edit);
+
+        let args = preferred_hub_args(&dir, &["--port", "19876"]).unwrap();
+        assert_eq!(args.host, "pool.example.invalid");
+        assert_eq!(args.port, 19876);
+        assert_eq!(args.token, "fictional-token");
+        let args = preferred_hub_args(&dir, &["--token", ""]).unwrap();
+        assert_eq!(args.port, 18787);
+        assert!(args.token.is_empty());
+
+        let args = preferred_hub_args(&dir, &["--host", "other.example.invalid"]).unwrap();
+        assert_eq!(args.host, "other.example.invalid");
+        assert_eq!(args.port, 8787);
+        assert!(args.token.is_empty());
+        let args = preferred_hub_args(
+            &dir,
+            &[
+                "--token",
+                "other-fictional-token",
+                "--host",
+                "other.example.invalid",
+                "--port",
+                "19876",
+            ],
+        )
+        .unwrap();
+        assert_eq!(args.port, 19876);
+        assert_eq!(args.token, "other-fictional-token");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preferred_hub_defaults_partial_config_and_serve_help_bypass() {
+        let dir = scratch();
+        for config in [
+            None,
+            Some("{}"),
+            Some(r#"{"host":null,"port":null,"token":null}"#),
+        ] {
+            if let Some(config) = config {
+                std::fs::write(dir.join("prefer-hub.json"), config).unwrap();
+            }
+            let args = preferred_hub_args(&dir, &[]).unwrap();
+            assert_eq!(args.host, "127.0.0.1");
+            assert_eq!(args.port, 8787);
+            assert!(args.token.is_empty());
+        }
+        std::fs::write(dir.join("prefer-hub.json"), r#"{"port":18787}"#).unwrap();
+        let args = preferred_hub_args(&dir, &[]).unwrap();
+        assert_eq!(args.host, "127.0.0.1");
+        assert_eq!(args.port, 18787);
+
+        std::fs::write(dir.join("prefer-hub.json"), "invalid json").unwrap();
+        for flags in [
+            vec!["serve"],
+            vec!["--help"],
+            vec!["--host", "other.example.invalid"],
+        ] {
+            assert!(preferred_hub_args(&dir, &flags).is_ok());
+        }
+        assert!(preferred_hub_args(&dir, &[]).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn build_stamp_joins_mtime_ms_and_size() {

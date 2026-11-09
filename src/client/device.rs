@@ -129,6 +129,58 @@ fn hostname_label() -> String {
     normalize_device(&text)
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PreferredHub {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub token: Option<String>,
+}
+
+pub(crate) fn load_preferred_hub(data: &Path) -> Result<PreferredHub, String> {
+    let path = data.join("prefer-hub.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PreferredHub::default());
+        }
+        Err(e) => return Err(format!("读取 {} 失败: {e}", path.display())),
+    };
+    let mut hub: PreferredHub = serde_json::from_slice(&bytes).map_err(|e| {
+        format!(
+            "{} 无效（行 {}，列 {}）：仅支持 host/token 字符串、port 整数（1-65535）",
+            path.display(),
+            e.line(),
+            e.column()
+        )
+    })?;
+    if let Some(host) = &mut hub.host {
+        *host = host.trim().to_string();
+        let is_ip = host.parse::<std::net::IpAddr>().is_ok();
+        let is_hostname = !host.is_empty()
+            && host.len() <= 253
+            && host.trim_end_matches('.').split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            });
+        if !is_ip && !is_hostname {
+            return Err(format!(
+                "{} 的 host 无效：须为主机名或 IP，不含协议、端口或路径",
+                path.display()
+            ));
+        }
+    }
+    if hub.port == Some(0) {
+        return Err(format!("{} 的 port 须为 1-65535", path.display()));
+    }
+    Ok(hub)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub(crate) struct LinkedDevices {
@@ -181,6 +233,62 @@ pub(crate) fn save_linked_devices(data: &Path, devices: Vec<String>) -> Result<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferred_hub_rejects_invalid_fields_without_echoing_secrets() {
+        let dir = crate::test_util::scratch();
+        for config in [
+            r#"{"host":""}"#,
+            r#"{"host":"https://pool.example.invalid"}"#,
+            r#"{"host":"pool.example.invalid:18787"}"#,
+            r#"{"host":"pool example.invalid"}"#,
+            r#"{"host":42}"#,
+            r#"{"port":0}"#,
+            r#"{"port":65536}"#,
+            r#"{"port":-1}"#,
+            r#"{"port":"18787"}"#,
+            r#"{"token":42}"#,
+            r#"{"unknown":"fictional-secret"}"#,
+            r#"{"port":"fictional-secret"}"#,
+            r#"{"host":"fictional-secret/invalid"}"#,
+            r#"{"token":["fictional-secret"]}"#,
+            "{",
+        ] {
+            std::fs::write(dir.join("prefer-hub.json"), config).unwrap();
+            let err = load_preferred_hub(&dir).err().expect(config);
+            assert!(err.contains("prefer-hub.json"), "{err}");
+            assert!(
+                err.contains("host") || err.contains("port") || err.contains("token"),
+                "{err}"
+            );
+            assert!(!err.contains("fictional-secret"), "{err}");
+        }
+        std::fs::remove_file(dir.join("prefer-hub.json")).unwrap();
+        std::fs::create_dir(dir.join("prefer-hub.json")).unwrap();
+        assert!(load_preferred_hub(&dir).err().unwrap().contains("读取"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preferred_hub_accepts_normalized_dns_and_ip_hosts() {
+        let dir = crate::test_util::scratch();
+        for host in [
+            " pool.example.invalid ",
+            "pool.example.invalid.",
+            "2001:db8::1",
+            "192.0.2.1",
+        ] {
+            std::fs::write(
+                dir.join("prefer-hub.json"),
+                serde_json::json!({"host": host, "token": " fictional-token "}).to_string(),
+            )
+            .unwrap();
+            let hub = load_preferred_hub(&dir).unwrap();
+            assert_eq!(hub.host.as_deref(), Some(host.trim()));
+            assert_eq!(hub.token.as_deref(), Some(" fictional-token "));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn normalize_keeps_a_short_readable_label() {
