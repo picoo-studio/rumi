@@ -677,6 +677,11 @@ fn device_dimension_enabled(ui: &UiState) -> bool {
 }
 
 fn task_execution_label(ui: &UiState, task: &Task) -> Option<String> {
+    if let Some((owner, device, agent)) = crate::protocol::device_agent_parts(&task.runner) {
+        if owner == "*" {
+            return Some(format!("{agent}@{device}"));
+        }
+    }
     if !device_dimension_enabled(ui) || task.execution_device.is_empty() {
         return None;
     }
@@ -688,11 +693,12 @@ fn matches_target(ui: &UiState, task: &Task) -> bool {
         .agent
         .as_ref()
         .is_none_or(|agent| &task.runner == agent)
-        && ui
-            .tasks
-            .device
-            .as_deref()
-            .is_none_or(|device| task.execution_device == device)
+        && ui.tasks.device.as_deref().is_none_or(|device| {
+            task.execution_device == device
+                || task.execution_device.is_empty()
+                    && crate::protocol::device_agent_parts(&task.runner)
+                        .is_some_and(|(_, selected, _)| selected == device)
+        })
 }
 
 fn tab_start(titles: &[&str], selected: usize, available: usize) -> usize {
@@ -874,6 +880,26 @@ pub(super) fn begin_compose(ui: &mut UiState, chat: bool, runner: String) {
         ui.toast = "current 有草稿，先发送或清空".into();
         return;
     }
+    let runner = if !chat {
+        ui.tasks
+            .device
+            .as_deref()
+            .map(|device| {
+                let agent = crate::protocol::device_agent_parts(&runner)
+                    .map(|(_, _, agent)| agent)
+                    .unwrap_or_else(|| {
+                        if runner.is_empty() {
+                            RUMI.into()
+                        } else {
+                            runner.clone()
+                        }
+                    });
+                crate::protocol::device_agent_target("*", device, &agent)
+            })
+            .unwrap_or(runner)
+    } else {
+        runner
+    };
     ui.input = format!(
         "/{} {}",
         if chat { "chat" } else { "task" },
@@ -1176,12 +1202,18 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     ui.tasks.devices = ui
         .devices
         .iter()
-        .map(|seat| seat.device.trim())
-        .chain(records.iter().map(|task| task.execution_device.trim()))
+        .map(|seat| seat.device.trim().to_string())
+        .chain(
+            records
+                .iter()
+                .map(|task| task.execution_device.trim().to_string()),
+        )
+        .chain(records.iter().filter_map(|task| {
+            crate::protocol::device_agent_parts(&task.runner).map(|(_, device, _)| device)
+        }))
         .filter(|device| !device.is_empty())
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(str::to_string)
         .collect();
     let show_devices = ui.tasks.devices.len() > 1;
     if ui
@@ -1362,7 +1394,16 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     String::new()
                 },
                 task_execution_label(ui, task)
-                    .map(|_| format!("@{} · ", task.execution_device))
+                    .map(|_| {
+                        let device = if task.execution_device.is_empty() {
+                            crate::protocol::device_agent_parts(&task.runner)
+                                .map(|(_, device, _)| device)
+                                .unwrap_or_default()
+                        } else {
+                            task.execution_device.clone()
+                        };
+                        format!("@{device} · ")
+                    })
                     .unwrap_or_default(),
             );
             let context = crate::jobs::context::label(task.context_bytes);
@@ -1425,7 +1466,12 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.expanded_evidence = None;
     }
     let updated = crate::jobs::format_ts(task.updated_ms);
-    let live = task_live_status(ui, &task.job_id);
+    let live = task_live_status(ui, &task.job_id).or_else(|| {
+        (task.status == "queued"
+            && crate::protocol::is_device_agent_target(&task.runner)
+            && !task.result.is_empty())
+        .then(|| task.result.clone())
+    });
     let plan = ui
         .tasks
         .plans
@@ -2900,6 +2946,11 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
                 return Ok(());
             }
         }
+        let (arg, device) = if chat {
+            (arg, None)
+        } else {
+            task_device_option(arg)?
+        };
         let (arg, priority, resources, depends_on) = if chat {
             (arg, None, Vec::new(), Vec::new())
         } else {
@@ -2926,6 +2977,14 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
         if runner.is_empty() || text.is_empty() {
             return Err("用法 /task [@agent] 内容 或 /chat [@agent] 内容");
         }
+        let runner = if let Some(device) = device {
+            if to.is_some() || runner.contains('/') {
+                return Err("--device 仅用于房间任务，不能与设备限定的 @agent 同用");
+            }
+            crate::protocol::device_agent_target("*", device, &runner)
+        } else {
+            runner
+        };
         let msg = if chat {
             ClientMsg::Talk { text, runner, to }
         } else {
@@ -2956,6 +3015,26 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
             message.into()
         }
     };
+}
+
+fn task_device_option(arg: &str) -> Result<(&str, Option<&str>), &'static str> {
+    let arg = arg.trim_start();
+    let Some(rest) = arg
+        .strip_prefix("--device")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    else {
+        return Ok((arg, None));
+    };
+    let rest = rest.trim_start();
+    let (device, text) = if let Some(rest) = rest.strip_prefix('"') {
+        rest.split_once('"').ok_or("--device 设备名缺少结束引号")?
+    } else {
+        rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
+    };
+    if device.trim().is_empty() {
+        return Err("--device 缺少设备名");
+    }
+    Ok((text.trim_start(), Some(device)))
 }
 
 fn task_command(arg: &str) -> Result<Option<ClientMsg>, &'static str> {
@@ -3434,6 +3513,66 @@ mod tests {
             matches!(rx.try_recv().unwrap(), ClientMsg::TaskMerge { goal, .. }
             if goal == "goal-second")
         );
+    }
+
+    #[test]
+    fn device_selection_composes_and_renders_offline_target() {
+        let mut ui = super::super::tests::sample();
+        let (tx, mut rx) = mpsc::channel(4);
+        send(
+            &mut ui,
+            Some(&tx),
+            "--device \"fiction indigo\" --priority 1 @fiction-agent task body",
+            false,
+        );
+        let target = crate::protocol::device_agent_target("*", "fiction indigo", "fiction-agent");
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::Task { runner, text, .. }
+            if runner == target && text == "task body")
+        );
+        let mut record = task("fiction-queued", "queued");
+        record.runner = target;
+        record.result = "排队：等待设备 fiction indigo（不改派）".into();
+        ui.tasks.sync(vec![record.clone()]);
+        assert_eq!(
+            task_execution_label(&ui, &record).as_deref(),
+            Some("fiction-agent@fiction indigo")
+        );
+        ui.tasks.device = Some("fiction indigo".into());
+        assert!(matches_target(&ui, &record));
+        ui.tasks.device = Some("fiction-copper".into());
+        assert!(!matches_target(&ui, &record));
+        ui.input.clear();
+        begin_compose(&mut ui, false, "fiction-agent".into());
+        assert!(ui.input.contains(&crate::protocol::device_agent_target(
+            "*",
+            "fiction-copper",
+            "fiction-agent"
+        )));
+        ui.input.clear();
+        send(
+            &mut ui,
+            Some(&tx),
+            "--device fiction-indigo task body",
+            false,
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::Task { runner, .. }
+            if runner == crate::protocol::device_agent_target("*", "fiction-indigo", RUMI))
+        );
+        send(&mut ui, Some(&tx), "--device \"unterminated task", false);
+        assert!(rx.try_recv().is_err());
+        let mut terminal = Terminal::new(TestBackend::new(150, 32)).unwrap();
+        set_page(&mut ui, Page::Tasks);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = text(&terminal);
+        assert!(
+            rendered.contains("fiction-agent@fiction indigo"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("等待设备 fiction indigo"), "{rendered}");
     }
 
     #[test]
@@ -4060,11 +4199,11 @@ mod tests {
                             badge.to_string()
                         };
                         assert!(
-                            rendered.contains(&format!("{prefix} [待计量] goal")),
+                            rendered.contains(&format!("{prefix} [0.4KB] goal")),
                             "{status}, {priority}, {queue_order}, {width}: {rendered}"
                         );
-                        assert!(rendered.contains("P2 [待计量] [WIP]"), "{rendered}");
-                        assert!(rendered.contains("P2 [待计量] 预约"), "{rendered}");
+                        assert!(rendered.contains("P2 [0.4KB] [WIP]"), "{rendered}");
+                        assert!(rendered.contains("预约"), "{rendered}");
                         assert!(!rendered.contains("#0"), "{rendered}");
                         assert_eq!(ui.tasks.shown(), before);
                         assert!(!ui.want_restart && !ui.want_reload);
@@ -4092,11 +4231,11 @@ mod tests {
                     .unwrap();
                 let text = super::super::tests::frame_text(&terminal);
                 assert!(
-                    text.contains(&format!("{badge} [待计量] goal-active")),
+                    text.contains(&format!("{badge} [0.4KB] goal-active")),
                     "{status}: {text}"
                 );
                 assert!(
-                    text.contains(&format!("#1 {badge} [待计量] goal-pending")),
+                    text.contains(&format!("#1 {badge} [0.4KB] goal-pending")),
                     "{status}: {text}"
                 );
                 assert!(!text.contains("#0"), "{status}: {text}");
@@ -4146,7 +4285,7 @@ mod tests {
             from: "alice".into(),
             runner: "worker".into(),
             execution_device: String::new(),
-            context_bytes: None,
+            context_bytes: Some(410),
             title: format!("goal-{id}"),
             status: status.into(),
             result: String::new(),
@@ -4189,7 +4328,6 @@ mod tests {
                 from: "alice".into(),
                 ..Default::default()
             },
-            context_base: Some("fictional role, prior and evidence: 虚构".into()),
             ..Default::default()
         };
         crate::jobs::task::save(&data, &rec).unwrap();
@@ -4217,13 +4355,24 @@ mod tests {
                 .into_iter()
                 .find(|task| task.id == rec.id)
                 .unwrap();
-            assert_eq!(projected.context_bytes, Some(saved.context_bytes));
+            let bytes = crate::jobs::context::measured_bytes(&saved);
+            assert_eq!(projected.context_bytes, Some(bytes));
             let json = serde_json::to_value(&projected).unwrap();
-            assert_eq!(json["context_bytes"].as_u64(), Some(saved.context_bytes));
-            let badge = crate::jobs::context::badge(saved.context_bytes);
+            assert_eq!(json["context_bytes"].as_u64(), Some(bytes));
+            let badge = crate::jobs::context::badge(bytes);
             assert!(crate::task_cli::render_record(&saved).contains(&badge));
             assert!(crate::task_cli::render_list_record(&saved).contains(&badge));
-            for status in ["queued", "inflight", "tool-wait", "blocked", "done"] {
+            for status in [
+                "planned",
+                "queued",
+                "inflight",
+                "tool-wait",
+                "blocked",
+                "paused",
+                "done",
+                "cancelled",
+                "failed",
+            ] {
                 let mut row = projected.clone();
                 row.status = status.into();
                 let details = super::super::task_view::detail(&row, &row.steps, None, "now");

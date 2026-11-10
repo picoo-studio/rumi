@@ -2687,6 +2687,9 @@ impl Inner {
         let runner = &shown_runner(job);
         let host = self.runner_host(runner);
         if host.is_none() {
+            if let Some((_, device, _)) = crate::protocol::device_agent_parts(runner) {
+                return Some(format!("等待设备 {device}（执行者 {runner}；不改派）"));
+            }
             let owner = self
                 .mounts
                 .get(runner.as_str())

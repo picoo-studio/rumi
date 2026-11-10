@@ -218,14 +218,6 @@ pub enum ClientMsg {
         target: String,
         result: String,
     },
-    TaskContext {
-        job_id: String,
-        base: String,
-        state: String,
-        context_bytes: u64,
-        #[serde(default)]
-        preview: bool,
-    },
     Join {
         name: String,
         token: String,
@@ -437,6 +429,33 @@ pub fn is_device_agent_target(target: &str) -> bool {
         })
 }
 
+/// Decode a qualified address; `*` as owner selects a device independently of its login.
+pub fn device_agent_parts(target: &str) -> Option<(String, String, String)> {
+    fn decode(part: &str) -> Option<String> {
+        let mut bytes = Vec::new();
+        let mut input = part.as_bytes().iter().copied();
+        while let Some(byte) = input.next() {
+            bytes.push(if byte == b'%' {
+                let hi = (input.next()? as char).to_digit(16)?;
+                let lo = (input.next()? as char).to_digit(16)?;
+                (hi * 16 + lo) as u8
+            } else {
+                byte
+            });
+        }
+        String::from_utf8(bytes).ok()
+    }
+    if !is_device_agent_target(target) {
+        return None;
+    }
+    let mut parts = target.split('/');
+    Some((
+        decode(parts.next()?)?,
+        decode(parts.next()?)?,
+        decode(parts.next()?)?,
+    ))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
@@ -535,9 +554,6 @@ pub enum ServerMsg {
         to: Option<String>,
         text: String,
         ts: u64,
-    },
-    ContextPreview {
-        job: Box<ServerMsg>,
     },
     Job {
         job_id: String,

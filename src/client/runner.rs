@@ -437,27 +437,6 @@ pub(crate) async fn connection(
                         Err(error) => break 'connection Err(error.to_string()),
                     };
                     match msg {
-                        ServerMsg::ContextPreview { job } => {
-                            let Some(job) = JobReq::from_server(*job, &name) else {
-                                crate::log_err(&opts.data, "上下文预备计量缺少任务请求");
-                                continue 'connection;
-                            };
-                            let place = places.get(&job.voice);
-                            let dir = match place.map(|p| p.0.as_str()).filter(|p| !p.is_empty()) {
-                                Some(raw) => match backends::resolve_place_dir(raw) {
-                                    Ok(dir) => dir,
-                                    Err(error) => {
-                                        crate::log_err(&opts.data, &format!("上下文预备计量目录错误：{error}"));
-                                        continue 'connection;
-                                    }
-                                },
-                                None => cwd.to_path_buf(),
-                            };
-                            let context = place.map(|p| p.1.clone()).filter(|p| !p.is_empty());
-                            tokio::spawn(super::execution::preview_context(
-                                job, net.clone(), bin.to_path_buf(), dir, context, opts.allow_tools,
-                            ));
-                        }
                         ServerMsg::Job { .. } => {
                             let job = JobReq::from_server(msg, &name).expect("job frame");
                             if job.scope == Scope::Dm && !opts.accept_dm {

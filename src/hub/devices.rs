@@ -499,10 +499,21 @@ impl Inner {
     }
 
     fn device_endpoint(&self, target: &str) -> Result<Endpoint, String> {
-        let mut endpoints = self
-            .device_endpoints()
-            .into_iter()
-            .filter(|e| e.target == target);
+        let selected =
+            crate::protocol::device_agent_parts(target).filter(|(owner, _, _)| owner == "*");
+        let mut endpoints = self.device_endpoints().into_iter().filter(|e| {
+            e.target == target
+                || selected.as_ref().is_some_and(|(_, device, agent)| {
+                    crate::protocol::device_agent_parts(&e.target).is_some_and(
+                        |(_, candidate, name)| {
+                            candidate == *device
+                                && (name == *agent
+                                    || crate::protocol::is_rumi(&name)
+                                        && crate::protocol::is_rumi(agent))
+                        },
+                    )
+                })
+        });
         let endpoint = endpoints
             .next()
             .ok_or_else(|| format!("{target} 不在线或没有此 agent"))?;

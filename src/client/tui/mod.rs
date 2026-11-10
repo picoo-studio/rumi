@@ -456,23 +456,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             }
                         });
                     }
-                } else if let ServerMsg::ContextPreview { job } = msg {
-                    if let Some(net) = net_tx.clone() {
-                        if let Some(req) = JobReq::from_server(*job, &ui.name) {
-                            let dir = voice_dir(&ui, &req.voice, &cwd);
-                            let role = voice_context(&ui, &req.voice);
-                            tokio::spawn(super::execution::preview_context(
-                                req,
-                                net,
-                                bin.clone(),
-                                dir,
-                                role,
-                                true,
-                            ));
-                        } else {
-                            crate::log_err_here("上下文预备计量缺少任务请求");
-                        }
-                    }
                 } else if matches!(msg, ServerMsg::Job { .. }) {
                     let req = JobReq::from_server(msg, &ui.name).expect("job frame");
                     let voiced = req.chat || (!req.voice.is_empty() && req.voice != ui.name);

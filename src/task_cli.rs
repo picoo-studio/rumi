@@ -183,13 +183,23 @@ pub(crate) fn render_list_record(rec: &task::TaskRecord) -> String {
         crate::jobs::control::effective(rec.status.as_str(), &rec.result, Some(rec)),
         crate::jobs::task::tier_from_priority(rec.priority).code(),
         execution_label(rec),
-        crate::jobs::context::label(crate::jobs::context::measured_bytes(rec)),
+        crate::jobs::context::badge(crate::jobs::context::measured_bytes(rec)),
         progress,
         rec.title
     )
 }
 
 fn execution_label(rec: &task::TaskRecord) -> String {
+    if let Some((_, device, agent)) = crate::protocol::device_agent_parts(&rec.runner) {
+        return format!(
+            "{agent}@{}",
+            if rec.execution_device.is_empty() {
+                &device
+            } else {
+                &rec.execution_device
+            }
+        );
+    }
     if rec.execution_device.is_empty() {
         rec.runner.clone()
     } else {
@@ -204,7 +214,7 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
         crate::jobs::control::effective(rec.status.as_str(), &rec.result, Some(rec)),
         crate::jobs::task::tier_from_priority(rec.priority).code(),
         crate::jobs::task::tier_from_priority(rec.priority).note(),
-        crate::jobs::context::label(crate::jobs::context::measured_bytes(rec)),
+        crate::jobs::context::badge(crate::jobs::context::measured_bytes(rec)),
         rec.resources.join(", "),
         rec.goal.trim()
     );
@@ -261,7 +271,6 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
 fn record_json(rec: &task::TaskRecord) -> serde_json::Value {
     let mut value = serde_json::to_value(rec).expect("task records are JSON serializable");
     let object = value.as_object_mut().expect("task record is an object");
-    object.remove("context_base");
     object.insert(
         "context_bytes".into(),
         serde_json::json!(crate::jobs::context::measured_bytes(rec)),
@@ -505,27 +514,24 @@ mod tests {
     }
 
     #[test]
-    fn context_json_exposes_exact_bytes_without_executor_prompt_and_marks_unknown() {
+    fn context_json_exposes_static_bytes_for_unexecuted_tasks() {
         let mut rec = task::TaskRecord {
             id: "fiction-orchid".into(),
             goal: "虚构目标".into(),
-            context_base: Some("fictional private executor prompt".into()),
             ..Default::default()
         };
-        crate::jobs::context::refresh(&mut rec);
-        let expected = crate::jobs::context::badge(rec.context_bytes);
+        let bytes = crate::jobs::context::measured_bytes(&rec);
+        assert_eq!(bytes, "虚构目标".len() as u64);
+        let expected = crate::jobs::context::badge(bytes);
         let json = record_json(&rec);
-        assert_eq!(json["context_bytes"].as_u64(), Some(rec.context_bytes));
+        assert_eq!(json["context_bytes"].as_u64(), Some(bytes));
         assert!(json.get("context_base").is_none());
-        assert!(!json
-            .to_string()
-            .contains("fictional private executor prompt"));
         assert!(render_list_record(&rec).contains(&expected));
         assert!(render_record(&rec).contains(&expected));
-        rec.context_base = None;
-        assert!(record_json(&rec)["context_bytes"].is_null());
-        assert!(render_list_record(&rec).contains("[待计量]"));
-        assert!(render_record(&rec).contains("[待计量]"));
+        rec.status = task::TaskStatus::Done;
+        assert_eq!(record_json(&rec)["context_bytes"].as_u64(), Some(bytes));
+        assert!(render_list_record(&rec).contains(&expected));
+        assert!(render_record(&rec).contains(&expected));
     }
 
     fn seed_blocked_task(data: &Path) {
