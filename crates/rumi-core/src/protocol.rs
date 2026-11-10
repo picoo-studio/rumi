@@ -9,6 +9,11 @@ pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const RUMI: &str = "rumi-bot";
 
 pub fn is_rumi(name: &str) -> bool {
+    let name = if is_device_agent_target(name) {
+        name.rsplit('/').next().unwrap_or(name)
+    } else {
+        name
+    };
     matches!(name, RUMI | "rumi" | "copilot")
 }
 
@@ -1641,6 +1646,34 @@ mod libc_tm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_rumi_recognizes_qualified_agents_without_accepting_malformed_targets() {
+        for alias in [RUMI, "rumi", "copilot"] {
+            assert!(is_rumi(alias));
+            for (owner, device) in [
+                ("fiction-owner", "fiction-device"),
+                ("fiction owner", "fiction/device"),
+            ] {
+                assert!(is_rumi(&device_agent_target(owner, device, alias)));
+            }
+        }
+        for name in [
+            "fiction-worker",
+            "fiction-owner/fiction-device/fiction-worker",
+            "rumi-bot/fiction-device/fiction-worker",
+            "fiction-owner/rumi-bot/fiction-worker",
+            "fiction-owner/rumi-bot",
+            "/fiction-device/rumi-bot",
+            "fiction-owner//rumi-bot",
+            "fiction-owner/fiction-device/extra/rumi-bot",
+            "fiction owner/fiction-device/rumi-bot",
+            "@fiction-owner/fiction-device/rumi-bot",
+            "fiction-owner/fiction-device/rumi-bot\n",
+        ] {
+            assert!(!is_rumi(name), "{name:?}");
+        }
+    }
 
     #[test]
     fn acceptance_records_require_text_verdict_and_evidence_without_a_conclusion() {

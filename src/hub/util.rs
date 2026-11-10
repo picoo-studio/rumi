@@ -91,10 +91,13 @@ pub(super) fn canon_agent(name: &str) -> Option<String> {
     if name.is_empty() {
         return None;
     }
+    if crate::protocol::is_device_agent_target(name) {
+        return Some(name.to_string());
+    }
     if crate::protocol::is_rumi(name) {
         return Some(RUMI.to_string());
     }
-    (valid_name(name) || crate::protocol::is_device_agent_target(name)).then(|| name.to_string())
+    valid_name(name).then(|| name.to_string())
 }
 
 pub(super) fn shown_runner(job: &Job) -> String {

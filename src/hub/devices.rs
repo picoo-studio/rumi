@@ -310,6 +310,74 @@ mod rumi_tests {
     use super::*;
 
     #[tokio::test]
+    async fn qualified_rumi_assignment_matches_short_name_editor_grants() {
+        for qualified in [false, true] {
+            for (source, edit) in [("fiction-editor", true), ("fiction-visitor", false)] {
+                let dir = std::env::temp_dir().join(format!("rumi-runner-grants-{}", nid()));
+                let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
+                    .await
+                    .unwrap();
+                {
+                    let mut inner = hub.inner.lock().await;
+                    inner.editors.insert("fiction-editor".into());
+                    let mut clients = Vec::new();
+                    for device in ["fiction-desk-a", "fiction-desk-b"] {
+                        let out = Outbox::new();
+                        let (key, _) = inner
+                            .join(
+                                &out,
+                                ClientMsg::Join {
+                                    name: "fiction-owner".into(),
+                                    token: String::new(),
+                                    agent: true,
+                                    editor: true,
+                                    silent: false,
+                                    device: device.into(),
+                                    client_kind: ClientKind::Desktop,
+                                    session: String::new(),
+                                },
+                            )
+                            .unwrap();
+                        clients.push((key, out));
+                    }
+                    let runner = if qualified {
+                        device_agent_target("fiction-owner", "fiction-desk-b", RUMI)
+                    } else {
+                        RUMI.into()
+                    };
+                    inner.on_dispatch(
+                        &clients[0].0,
+                        ClientMsg::Assign {
+                            text: "fictional runner authorization".into(),
+                            runner: Some(runner.clone()),
+                            from: Some(source.into()),
+                            to: None,
+                            loop_on: Some(false),
+                            loop_max: None,
+                        },
+                    );
+                    assert_eq!(inner.jobs.len(), 1, "{qualified}/{source}");
+                    let job = inner.jobs.values().next().unwrap();
+                    assert!(job.rumi, "{qualified}/{source}");
+                    assert_eq!(job.edit, edit, "{qualified}/{source}");
+                    assert_eq!(job.asker, source);
+                    assert_eq!(job.runner, runner);
+                    assert_eq!(job.scope, Scope::Room);
+                    let (host, out) = &clients[usize::from(qualified)];
+                    assert_eq!(job_host(job), host);
+                    assert!(out.inner.lock().unwrap().q.iter().any(|item| matches!(
+                        serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap(),
+                        ServerMsg::Job { job_id, rumi: true, edit: actual, .. }
+                            if job_id == job.id && actual == edit
+                    )));
+                }
+                hub.shutdown().await;
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn device_tools_route_rumi_to_its_device_without_edit_escalation_or_alias_loss() {
         let dir = std::env::temp_dir().join(format!("rumi-device-editor-{}", nid()));
         let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
