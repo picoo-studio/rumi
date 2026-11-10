@@ -379,7 +379,7 @@ process.stdin.on("end", () => process.exit(0));
             .replace(
                 "FINAL_TEXT",
                 &serde_json::to_string(&format!(
-                    "{final_text}\nRUMI_LOOP {{\"decision\":\"done\"}}"
+                    "{final_text}\nRUMI_LOOP {{\"decision\":\"done\",\"kind\":\"task\"}}"
                 ))
                 .unwrap(),
             )
