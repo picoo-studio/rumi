@@ -93,6 +93,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     crate::agent::tools::devices::configure(&opts.host, opts.port, &opts.token);
     let mut term = RawTerm::enter()?;
     let (tx, mut rx) = mpsc::unbounded_channel::<Note>();
+    let release_tx = tx.clone();
+    crate::release::spawn_check(opts.data.clone(), move |text| {
+        let _ = release_tx.send(Note::ReleaseCheck(text));
+    });
     let _keys = spawn_keys(tx.clone());
     let host_name = machine_name();
     let login = if let Some(name) = opts.name.clone() {
@@ -653,6 +657,20 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     let why = ui.toast.clone();
                     schedule_reconnect(&mut ui, &mut recon_fails, &recon_gen, &tx, &opts, &why);
                 }
+            }
+            Note::ReleaseCheck(text) => {
+                ui.toast = text.clone();
+                ui.bubbles.push(Bubble {
+                    job_id: None,
+                    scope: Scope::Room,
+                    peer: None,
+                    kind: Kind::Sys,
+                    from: RUMI.into(),
+                    text,
+                    status: String::new(),
+                    phase: Phase::Done,
+                    ts: crate::protocol::now_ms(),
+                });
             }
             Note::Update(result) => match result {
                 Ok(()) => {

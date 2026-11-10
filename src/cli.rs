@@ -31,6 +31,15 @@ struct Args {
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.len() == 1 && matches!(raw.first().map(String::as_str), Some("--version" | "-V")) {
+        println!("rumi {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if raw.first().map(String::as_str) == Some("upgrade") {
+        return crate::release::entry(&raw[1..])
+            .await
+            .map_err(|error| error as Box<dyn std::error::Error>);
+    }
     if raw.first().map(String::as_str) == Some("evidence") {
         return crate::evidence_cli::entry(&raw[1..]);
     }
@@ -71,6 +80,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let data = data_dir(args.data.as_deref());
     crate::set_data(data.clone());
     crate::agent::prompt::init_agent(&data)?;
+    if args.serve || (args.runner && args.service.is_none()) {
+        crate::release::spawn_check(data.clone(), |text| eprintln!("{text}"));
+    }
     if args.serve {
         let hub = start_hub(&args.host, args.port, args.token.clone(), data.clone()).await?;
         let http_port = args.http_port;
@@ -305,6 +317,10 @@ rumi — 多客户端聊天室，驱动本机 Copilot
                         发布指定 agent 规则
   rumi device sync      从 Tailscale 同步设备到 rumi 配置
   rumi evidence         管理证据（get/put/list/expire）；--help 查看参数
+  rumi upgrade check    检查公网桌面版本
+  rumi upgrade install [--target PATH]
+                        校验后原子安装；不重启，不调用 /update
+  rumi --version        显示版本
   rumi open URI         将终端词条链接交回来源窗口，不直接提交 hub
 
 连接与数据

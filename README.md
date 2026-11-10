@@ -6,6 +6,38 @@ The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (
 
 HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow the permissions allowlist below.
 
+## 桌面公网更新
+
+桌面、Hub 和 runner 启动后在后台检查版本（8 秒超时），不等待网络、不自动安装。
+发现新版或检查失败时，桌面显示本机系统消息；Hub/runner 写标准错误，失败同时记录
+数据目录的 `error.log`。短命令、帮助、版本查询与服务配置生成不触发后台检查。
+
+```sh
+rumi --version
+rumi upgrade check
+rumi upgrade install
+# 仅替换指定的已有文件，适合隔离验证；不操作正在运行的安装：
+rumi upgrade install --target /path/to/rumi
+```
+
+独立更新读取公开资产仓库
+[`picoo-studio/rumi-releases`](https://github.com/picoo-studio/rumi-releases) 的
+`latest.json`，支持 macOS arm64/x64、Linux x64（glibc 2.35+）。
+清单使用语义版本，并限定本仓库不可变提交中的资产；拒绝降级、预发布版本、
+重复平台、无效校验及超大下载。二进制先下载至安装目录内临时文件，大小与 SHA-256
+全部匹配后保留原权限并原子替换；失败保留原文件并清理临时文件。
+SHA-256 防止损坏，不替代发布者签名；信任边界为 GitHub HTTPS 与资产仓库写权限。
+现有进程继续运行旧映像，用户另行重启后使用新版本。**不接入 `/update`，不自动重启
+或停止 Hub/TUI**；原 `/update` 的本地编译流程不变。
+
+发布在**私有源码仓库**的 `Desktop production assets` Actions 中手动触发：
+先提高 `Cargo.toml` 版本并提交锁文件，三平台执行定向测试和 release 构建；
+检查产物 `--version`、大小和 SHA-256 后，只将三份二进制、`SHA256SUMS` 和
+`latest.json` 推入公开资产仓库。清单地址固定，二进制 URL 固定到资产提交。
+不复制源码、构建日志或凭据。工作流使用 `DESKTOP_ASSET_DEPLOY_KEY`：
+它必须是仅有公开资产仓库写权限的部署密钥，不使用个人 token 或私有源码读取凭据。
+每次发布版本必须严格递增，并发发布串行化；失败不会推送半成品清单。
+
 ## 无界面 runner
 
 `rumi runner` 不要求终端，也不启动或重启 Hub。它读取已保存的登录名（可用

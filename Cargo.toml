@@ -4,7 +4,7 @@ members = [".", "crates/rumi-core"]
 
 [package]
 name = "rumi"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 publish = false
 description = "Multi-client chat room that drives a persistent local Copilot server"
@@ -20,7 +20,9 @@ bytes = "1"
 png = "0.17"
 ratatui = "0.29"
 crossterm = "0.28"
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+semver = { version = "1", features = ["serde"] }
+sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }

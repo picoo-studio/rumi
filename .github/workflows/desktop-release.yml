@@ -1,0 +1,98 @@
+name: Desktop production assets
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-production
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Focused update tests
+        run: cargo test --locked --lib release::tests
+      - name: Build production binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --bin rumi --target "$TARGET"
+          mkdir assets
+          cp "target/$TARGET/release/rumi" "assets/rumi-$TARGET"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          target = os.environ["TARGET"]
+          binary = pathlib.Path("assets") / f"rumi-{target}"
+          version = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+          ))["packages"]
+          version = next(p["version"] for p in version if p["name"] == "rumi")
+          actual = subprocess.check_output([str(binary.resolve()), "--version"], text=True).strip()
+          assert actual == f"rumi {version}", actual
+          metadata = dict(target=target, version=version,
+                          source_revision=os.environ["GITHUB_SHA"],
+                          size=binary.stat().st_size,
+                          sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
+          binary.with_suffix(".json").write_text(json.dumps(metadata) + "\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.target }}
+          path: assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: assets
+          merge-multiple: true
+      - name: Configure asset-only deploy key
+        env:
+          ASSET_KEY: ${{ secrets.DESKTOP_ASSET_DEPLOY_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -n "$ASSET_KEY"
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$ASSET_KEY" > "$HOME/.ssh/rumi-assets"
+          chmod 600 "$HOME/.ssh/rumi-assets"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$HOME/.ssh/known_hosts"
+      - name: Publish binaries and immutable manifest
+        env:
+          GIT_SSH_COMMAND: ssh -i /home/runner/.ssh/rumi-assets -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
+        run: |
+          set -euo pipefail
+          git clone git@github.com:picoo-studio/rumi-releases.git public-assets
+          git -C public-assets config user.name "rumi release"
+          git -C public-assets config user.email "release@users.noreply.github.com"
+          python3 .github/scripts/publish-desktop.py assets public-assets "$GITHUB_SHA"
+          git -C public-assets push origin HEAD:main
+      - name: Remove deploy key
+        if: always()
+        run: rm -f "$HOME/.ssh/rumi-assets"
