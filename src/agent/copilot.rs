@@ -2675,10 +2675,11 @@ fn resolve_spawn_bin(bin: &Path) -> Result<PathBuf, String> {
         return resolve_configured_bin(bin);
     }
     if is_single_name(bin) {
-        return find_in_path(bin).ok_or_else(|| {
+        return resolve_single_name_with_fallback(bin).ok_or_else(|| {
             format!(
-                "拉不起 copilot：在 PATH 中未找到 `{}`。请检查 PATH，或设置 RUMI_COPILOT_BIN 指向可执行文件。",
-                bin.display()
+                "拉不起 copilot：在 PATH、登录 shell 与常见安装位置中未找到 `{}`。已尝试：{}。请检查 PATH，或设置 RUMI_COPILOT_BIN 指向可执行文件。",
+                bin.display(),
+                attempted_locations(bin).join("；")
             )
         });
     }
@@ -2693,10 +2694,11 @@ fn resolve_spawn_bin(bin: &Path) -> Result<PathBuf, String> {
 
 fn resolve_configured_bin(bin: &Path) -> Result<PathBuf, String> {
     if is_single_name(bin) {
-        return find_in_path(bin).ok_or_else(|| {
+        return resolve_single_name_with_fallback(bin).ok_or_else(|| {
             format!(
-                "拉不起 copilot：RUMI_COPILOT_BIN=`{}` 在 PATH 中未找到可执行文件。请检查该变量或 PATH。",
-                bin.display()
+                "拉不起 copilot：RUMI_COPILOT_BIN=`{}` 在 PATH、登录 shell 与常见安装位置中未找到可执行文件。已尝试：{}。请检查该变量或 PATH。",
+                bin.display(),
+                attempted_locations(bin).join("；")
             )
         });
     }
@@ -2739,6 +2741,142 @@ fn find_in_path(name: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn resolve_single_name_with_fallback(name: &Path) -> Option<PathBuf> {
+    if let Some(path) = find_in_path(name) {
+        return Some(path);
+    }
+    if let Some(path) = cached_single_name_bin(name) {
+        return Some(path);
+    }
+    if let Some(path) = find_in_login_shell(name) {
+        remember_single_name_bin(name, &path);
+        return Some(path);
+    }
+    if let Some(path) = find_in_common_locations(name) {
+        remember_single_name_bin(name, &path);
+        return Some(path);
+    }
+    None
+}
+
+fn attempted_locations(name: &Path) -> Vec<String> {
+    let mut tried = vec!["PATH".to_string()];
+    match std::env::var_os("SHELL") {
+        Some(shell) if !shell.is_empty() => {
+            let quoted = shell_quote(&name.to_string_lossy());
+            tried.push(format!(
+                "{} -lc \"command -v -- {}\"",
+                PathBuf::from(shell).display(),
+                quoted
+            ));
+        }
+        _ => tried.push("登录 shell（SHELL 未设置）".to_string()),
+    }
+    tried.extend(
+        common_bin_dirs()
+            .into_iter()
+            .map(|dir| dir.join(name).display().to_string()),
+    );
+    tried
+}
+
+fn find_in_login_shell(name: &Path) -> Option<PathBuf> {
+    let shell = std::env::var_os("SHELL")?;
+    if shell.is_empty() {
+        return None;
+    }
+    let command = format!("command -v -- {}", shell_quote(&name.to_string_lossy()));
+    let out = std::process::Command::new(shell)
+        .arg("-lc")
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|line| !line.trim().is_empty())?
+        .trim()
+        .to_string();
+    let path = PathBuf::from(line);
+    is_executable_file(&path).then_some(path)
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn common_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join("bin"));
+        dirs.push(home.join(".npm-global").join("bin"));
+    }
+    #[cfg(unix)]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/usr/bin"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let profile = PathBuf::from(profile);
+            dirs.push(
+                profile
+                    .join("AppData")
+                    .join("Local")
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links"),
+            );
+            dirs.push(profile.join("scoop").join("shims"));
+        }
+    }
+    let mut uniq = Vec::new();
+    for dir in dirs {
+        if !uniq.contains(&dir) {
+            uniq.push(dir);
+        }
+    }
+    uniq
+}
+
+fn find_in_common_locations(name: &Path) -> Option<PathBuf> {
+    for dir in common_bin_dirs() {
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn single_name_bin_cache() -> &'static Mutex<HashMap<std::ffi::OsString, PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashMap<std::ffi::OsString, PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_single_name_bin(name: &Path) -> Option<PathBuf> {
+    let cached = single_name_bin_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(name.as_os_str()).cloned())?;
+    is_executable_file(&cached).then_some(cached)
+}
+
+fn remember_single_name_bin(name: &Path, path: &Path) {
+    if let Ok(mut cache) = single_name_bin_cache().lock() {
+        cache.insert(name.as_os_str().to_os_string(), path.to_path_buf());
+    }
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -2787,6 +2925,9 @@ mod tests {
     struct EnvGuard {
         path: Option<std::ffi::OsString>,
         copilot_bin: Option<std::ffi::OsString>,
+        shell: Option<std::ffi::OsString>,
+        home: Option<std::ffi::OsString>,
+        login_shell_result: Option<std::ffi::OsString>,
     }
 
     impl EnvGuard {
@@ -2794,6 +2935,9 @@ mod tests {
             Self {
                 path: std::env::var_os("PATH"),
                 copilot_bin: std::env::var_os("RUMI_COPILOT_BIN"),
+                shell: std::env::var_os("SHELL"),
+                home: std::env::var_os("HOME"),
+                login_shell_result: std::env::var_os("RUMI_TEST_LOGIN_SHELL_RESULT"),
             }
         }
     }
@@ -2809,6 +2953,18 @@ mod tests {
                 match &self.copilot_bin {
                     Some(v) => std::env::set_var("RUMI_COPILOT_BIN", v),
                     None => std::env::remove_var("RUMI_COPILOT_BIN"),
+                }
+                match &self.shell {
+                    Some(v) => std::env::set_var("SHELL", v),
+                    None => std::env::remove_var("SHELL"),
+                }
+                match &self.home {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+                match &self.login_shell_result {
+                    Some(v) => std::env::set_var("RUMI_TEST_LOGIN_SHELL_RESULT", v),
+                    None => std::env::remove_var("RUMI_TEST_LOGIN_SHELL_RESULT"),
                 }
             }
         }
@@ -2876,14 +3032,57 @@ mod tests {
     fn resolve_spawn_bin_reports_clear_error_when_path_is_empty() {
         let _guard = env_lock().lock().unwrap();
         let _saved = EnvGuard::new();
+        let name = format!("fake-copilot-missing-{}", session_id());
         // SAFETY: tests serialize env writes via env_lock().
         unsafe {
             std::env::remove_var("RUMI_COPILOT_BIN");
             std::env::set_var("PATH", "");
+            std::env::remove_var("SHELL");
         }
-        let err = resolve_spawn_bin(&which_bin()).unwrap_err();
+        let err = resolve_spawn_bin(Path::new(&name)).unwrap_err();
         assert!(err.contains("PATH"), "{err}");
+        assert!(err.contains("已尝试"), "{err}");
         assert!(err.contains("RUMI_COPILOT_BIN"), "{err}");
+    }
+
+    #[test]
+    fn resolve_spawn_bin_uses_login_shell_when_path_is_empty_and_caches_result() {
+        let _guard = env_lock().lock().unwrap();
+        let _saved = EnvGuard::new();
+        let root = std::env::temp_dir().join(format!("rumi-copilot-login-shell-{}", session_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let bin_name = format!("fake-copilot-login-shell-{}", session_id());
+        let bin = write_fake_bin(&root, &bin_name);
+        let shell = root.join("fake-login-shell.sh");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nif [ \"$1\" = \"-lc\" ]; then\n  printf '%s\\n' \"$RUMI_TEST_LOGIN_SHELL_RESULT\"\n  exit 0\nfi\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perm = std::fs::metadata(&shell).unwrap().permissions();
+            perm.set_mode(0o755);
+            std::fs::set_permissions(&shell, perm).unwrap();
+        }
+        // SAFETY: tests serialize env writes via env_lock().
+        unsafe {
+            std::env::remove_var("RUMI_COPILOT_BIN");
+            std::env::set_var("PATH", "");
+            std::env::set_var("SHELL", &shell);
+            std::env::set_var("RUMI_TEST_LOGIN_SHELL_RESULT", bin.as_os_str());
+        }
+        let resolved = resolve_spawn_bin(Path::new(&bin_name)).unwrap();
+        assert_eq!(resolved, bin);
+        // SAFETY: tests serialize env writes via env_lock().
+        unsafe {
+            std::env::remove_var("SHELL");
+            std::env::remove_var("RUMI_TEST_LOGIN_SHELL_RESULT");
+        }
+        let resolved_from_cache = resolve_spawn_bin(Path::new(&bin_name)).unwrap();
+        assert_eq!(resolved_from_cache, bin);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
