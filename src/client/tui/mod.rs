@@ -189,6 +189,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         let _ = copilot::warm(warm_bin, true).await;
     });
     let mut input_hist = InputHist::default();
+    input_hist.one_shot.track_releases = term.iterm_key_releases;
 
     if !ui.login.is_empty() {
         ui.busy = true;

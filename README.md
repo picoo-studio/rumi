@@ -700,6 +700,18 @@ id  来源  runner  类型  阶段  时间  摘要
 19a3c-1  Grok Bot  mac  task  accepted  10-26 15:04  修一下登录
 ```
 
+### Terminal keyboard compatibility
+
+When keyboard enhancements are supported, iTerm2 and sessions without
+`TERM_PROGRAM` use a text-compatible mode so IME commits can reach the TUI.
+Other identified terminals retain the full key-reporting mode. For iTerm2,
+Cron's space shortcut and the task detail `e` and `v` shortcuts ignore
+repeated presses until the key is released. This release tracking is enabled
+only when `TERM_PROGRAM` identifies iTerm2; other terminals may not report
+releases for text keys in the compatible mode. Release tracking is also
+disabled in SSH, tmux, and screen sessions, where the intermediary may change
+the reported events.
+
 ### Paste images
 
 Copy an image or screenshot to the system clipboard, focus the TUI input, and press

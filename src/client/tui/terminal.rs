@@ -24,8 +24,30 @@ pub(super) fn command_down() -> bool {
 
 pub(super) struct RawTerm {
     pub(super) terminal: Terminal<CrosstermBackend<Stdout>>,
+    pub(super) iterm_key_releases: bool,
     links: Vec<Rect>,
     _modes: TerminalModes,
+}
+
+fn keyboard_flags(term_program: Option<&std::ffi::OsStr>) -> KeyboardEnhancementFlags {
+    let mut flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
+    // Unknown terminals may be iTerm2 reached through SSH without TERM_PROGRAM.
+    if term_program.is_some_and(|program| program != std::ffi::OsStr::new("iTerm.app")) {
+        flags |= KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
+    }
+    flags
+}
+
+fn iterm_key_releases(
+    term_program: Option<&std::ffi::OsStr>,
+    keyboard_enhancement: bool,
+    multiplexed_or_remote: bool,
+) -> bool {
+    keyboard_enhancement
+        && !multiplexed_or_remote
+        && term_program == Some(std::ffi::OsStr::new("iTerm.app"))
 }
 
 #[derive(Default)]
@@ -39,20 +61,16 @@ struct TerminalModes {
 }
 
 impl TerminalModes {
-    fn enter(&mut self, out: &mut impl Write, keyboard_enhancement: bool) -> io::Result<()> {
+    fn enter(
+        &mut self,
+        out: &mut impl Write,
+        keyboard_enhancement: Option<KeyboardEnhancementFlags>,
+    ) -> io::Result<()> {
         self.alternate_screen = true;
         execute!(out, EnterAlternateScreen)?;
-        if keyboard_enhancement {
+        if let Some(flags) = keyboard_enhancement {
             self.keyboard_enhancement = true;
-            execute!(
-                out,
-                PushKeyboardEnhancementFlags(
-                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                        | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-                        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
-                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                )
-            )?;
+            execute!(out, PushKeyboardEnhancementFlags(flags))?;
         }
         execute!(out, Clear(ClearType::Purge))?;
         self.mouse = true;
@@ -110,11 +128,21 @@ impl RawTerm {
             ..Default::default()
         };
         let mut stdout = io::stdout();
-        let keyboard_enhancement = supports_keyboard_enhancement().unwrap_or(false);
+        let term_program = std::env::var_os("TERM_PROGRAM");
+        let keyboard_enhancement = supports_keyboard_enhancement()
+            .unwrap_or(false)
+            .then(|| keyboard_flags(term_program.as_deref()));
         modes.enter(&mut stdout, keyboard_enhancement)?;
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
         Ok(Self {
             terminal,
+            iterm_key_releases: iterm_key_releases(
+                term_program.as_deref(),
+                keyboard_enhancement.is_some(),
+                std::env::var_os("TMUX").is_some()
+                    || std::env::var_os("STY").is_some()
+                    || std::env::var_os("SSH_CONNECTION").is_some(),
+            ),
             links: Vec::new(),
             _modes: modes,
         })
@@ -204,7 +232,12 @@ mod tests {
     fn keyboard_enhancement_is_pushed_and_popped_on_alternate_screen() {
         let mut modes = TerminalModes::default();
         let mut output = Vec::new();
-        modes.enter(&mut output, true).unwrap();
+        modes
+            .enter(
+                &mut output,
+                Some(keyboard_flags(Some(std::ffi::OsStr::new("kitty")))),
+            )
+            .unwrap();
         modes.restore(&mut output).unwrap();
         let output = String::from_utf8(output).unwrap();
         let enter = output.find("\x1b[?1049h").unwrap();
@@ -218,7 +251,7 @@ mod tests {
     fn terminal_modes_without_keyboard_enhancement_do_not_change_keyboard_stack() {
         let mut modes = TerminalModes::default();
         let mut output = Vec::new();
-        modes.enter(&mut output, false).unwrap();
+        modes.enter(&mut output, None).unwrap();
         modes.restore(&mut output).unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("\x1b[?1049h"));
@@ -234,7 +267,12 @@ mod tests {
             fail_at: 3,
             ..Default::default()
         };
-        assert!(modes.enter(&mut output, true).is_err());
+        assert!(modes
+            .enter(
+                &mut output,
+                Some(keyboard_flags(Some(std::ffi::OsStr::new("kitty"))))
+            )
+            .is_err());
         modes.restore(&mut output).unwrap();
         let output = String::from_utf8(output.output).unwrap();
         assert!(output.find("\x1b[>15u").unwrap() < output.find("\x1b[<1u").unwrap());
@@ -245,12 +283,49 @@ mod tests {
     fn terminal_modes_continue_restoring_after_output_failure() {
         let mut modes = TerminalModes::default();
         let mut output = FailFlush::default();
-        modes.enter(&mut output, true).unwrap();
+        modes
+            .enter(
+                &mut output,
+                Some(keyboard_flags(Some(std::ffi::OsStr::new("kitty")))),
+            )
+            .unwrap();
         output.fail_at = output.flushes + 1;
         assert!(modes.restore(&mut output).is_err());
         let output = String::from_utf8(output.output).unwrap();
         assert!(output.contains("\x1b[?1049l"));
         assert!(output.contains("\x1b[?25h"));
+    }
+
+    #[test]
+    fn iterm_ime_uses_compatible_keyboard_flags_and_restores_them() {
+        let mut modes = TerminalModes::default();
+        let mut output = Vec::new();
+        let flags = keyboard_flags(Some(std::ffi::OsStr::new("iTerm.app")));
+        assert_eq!(flags.bits(), 7);
+        assert_eq!(keyboard_flags(None).bits(), 7);
+        assert_eq!(
+            keyboard_flags(Some(std::ffi::OsStr::new("kitty"))).bits(),
+            15
+        );
+        assert!(iterm_key_releases(
+            Some(std::ffi::OsStr::new("iTerm.app")),
+            true,
+            false
+        ));
+        assert!(!iterm_key_releases(
+            Some(std::ffi::OsStr::new("iTerm.app")),
+            true,
+            true
+        ));
+        assert!(!iterm_key_releases(None, true, false));
+        modes.enter(&mut output, Some(flags)).unwrap();
+        modes.restore(&mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let enter = output.find("\x1b[?1049h").unwrap();
+        let push = output.find("\x1b[>7u").unwrap();
+        let pop = output.find("\x1b[<1u").unwrap();
+        let leave = output.find("\x1b[?1049l").unwrap();
+        assert!(enter < push && push < pop && pop < leave);
     }
 
     #[test]

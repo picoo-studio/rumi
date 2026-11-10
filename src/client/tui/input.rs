@@ -6,6 +6,23 @@ use super::*;
 pub(super) struct InputHist {
     pub(super) items: Vec<String>,
     pub(super) pos: Option<usize>,
+    pub(super) one_shot: OneShotKeys,
+}
+
+#[derive(Default)]
+pub(super) struct OneShotKeys {
+    pub(super) track_releases: bool,
+    held: HashSet<KeyCode>,
+}
+
+impl OneShotKeys {
+    fn press(&mut self, key: KeyEvent) -> bool {
+        key.kind == KeyEventKind::Press && (!self.track_releases || self.held.insert(key.code))
+    }
+
+    fn release(&mut self, key: KeyEvent) {
+        self.held.remove(&key.code);
+    }
 }
 
 pub(super) fn is_paste_key(key: &KeyEvent) -> bool {
@@ -197,6 +214,10 @@ pub(super) fn handle_key(
     inflight: &mut Option<Inflight>,
 ) -> bool {
     match ev {
+        Event::Key(key) if key.kind == KeyEventKind::Release => {
+            hist.one_shot.release(key);
+            false
+        }
         Event::Key(key) if key.kind != KeyEventKind::Release => {
             if is_copy_key(&key) && copy_selection(ui) {
                 return false;
@@ -216,7 +237,15 @@ pub(super) fn handle_key(
                 }
                 return true;
             }
-            room_key(ui, key, &mut hist.items, &mut hist.pos, net_tx, inflight)
+            room_key_tracked(
+                ui,
+                key,
+                &mut hist.items,
+                &mut hist.pos,
+                net_tx,
+                inflight,
+                &mut hist.one_shot,
+            )
         }
         Event::Mouse(_) if term_links::confirmation_pending(ui) => false,
         Event::Mouse(mouse) if super::progress::open(ui) => {
@@ -356,6 +385,7 @@ pub(super) fn copy_selection(ui: &mut UiState) -> bool {
     true
 }
 
+#[cfg(test)]
 pub(super) fn room_key(
     ui: &mut UiState,
     key: KeyEvent,
@@ -363,6 +393,26 @@ pub(super) fn room_key(
     hist_pos: &mut Option<usize>,
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     inflight: &mut Option<Inflight>,
+) -> bool {
+    room_key_tracked(
+        ui,
+        key,
+        history,
+        hist_pos,
+        net_tx,
+        inflight,
+        &mut OneShotKeys::default(),
+    )
+}
+
+fn room_key_tracked(
+    ui: &mut UiState,
+    key: KeyEvent,
+    history: &mut Vec<String>,
+    hist_pos: &mut Option<usize>,
+    net_tx: Option<&mpsc::Sender<ClientMsg>>,
+    inflight: &mut Option<Inflight>,
+    one_shot: &mut OneShotKeys,
 ) -> bool {
     if ui.tasks.page == tasks::Page::Tasks && tasks::merge_key(ui, key, net_tx) {
         return false;
@@ -404,7 +454,7 @@ pub(super) fn room_key(
             KeyCode::Char(' ')
                 if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
             {
-                if key.kind == KeyEventKind::Press {
+                if one_shot.press(key) {
                     cron::toggle_key(ui, net_tx);
                 }
                 return false;
@@ -449,13 +499,13 @@ pub(super) fn room_key(
                 return false;
             }
             KeyCode::Char('e') if key.modifiers.is_empty() => {
-                if key.kind == KeyEventKind::Press {
+                if one_shot.press(key) {
                     tasks::toggle_goal(ui);
                 }
                 return false;
             }
             KeyCode::Char('v') if key.modifiers.is_empty() => {
-                if key.kind == KeyEventKind::Press {
+                if one_shot.press(key) {
                     tasks::toggle_evidence(ui);
                 }
                 return false;
@@ -830,6 +880,26 @@ mod boundary_tests {
     use ratatui::backend::TestBackend;
 
     #[test]
+    fn iterm_one_shot_shortcuts_accept_a_new_press_after_release() {
+        let mut keys = OneShotKeys {
+            track_releases: true,
+            ..Default::default()
+        };
+        for ch in [' ', 'e', 'v'] {
+            let press = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+            assert!(keys.press(press));
+            assert!(!keys.press(press));
+            keys.release(KeyEvent::new_with_kind(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ));
+            assert!(keys.press(press));
+            keys.release(press);
+        }
+    }
+
+    #[test]
     fn ctrl_c_in_idle_composer_exits() {
         let mut ui = sample();
         ui.input = "draft".into();
@@ -842,6 +912,43 @@ mod boundary_tests {
             None,
             &mut None,
         ));
+    }
+
+    #[test]
+    fn ime_commit_is_inserted_without_release_events() {
+        let mut ui = sample();
+        let mut history = InputHist::default();
+        let mut inflight = None;
+        for ch in ['z', 'h', 'o', 'n', 'g'] {
+            assert!(!handle_key(
+                &mut ui,
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char(ch),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Release,
+                )),
+                &mut history,
+                None,
+                &mut inflight,
+            ));
+        }
+        for key in [
+            KeyEvent::new(KeyCode::Char('中'), KeyModifiers::NONE),
+            KeyEvent::new_with_kind(
+                KeyCode::Char(' '),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ),
+        ] {
+            assert!(!handle_key(
+                &mut ui,
+                Event::Key(key),
+                &mut history,
+                None,
+                &mut inflight,
+            ));
+        }
+        assert_eq!(ui.input, "中");
     }
 
     #[test]
@@ -1015,6 +1122,7 @@ mod boundary_tests {
             let mut hist = InputHist {
                 items: vec!["旧消息".into()],
                 pos: Some(0),
+                ..Default::default()
             };
             let (tx, mut rx) = mpsc::channel(4);
             assert!(!handle_key(
