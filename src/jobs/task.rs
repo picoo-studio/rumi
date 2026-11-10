@@ -400,8 +400,9 @@ fn snapshot_lock(data: &Path, id: &str) -> std::io::Result<std::fs::File> {
 pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
     let _lock = snapshot_lock(data, &rec.id)?;
     let mut rec = rec.clone();
-    if let Some(previous) = super::cache::fresh_record(data, &rec.id)
-        .unwrap_or_else(|| load_disk(data, &rec.id)) {
+    if let Some(previous) =
+        super::cache::fresh_record(data, &rec.id).unwrap_or_else(|| load_disk(data, &rec.id))
+    {
         let incoming = std::mem::replace(&mut rec.aide_sessions, previous.aide_sessions);
         for session in incoming {
             if !rec
@@ -664,12 +665,14 @@ pub(super) fn snapshots(data: &Path) -> Vec<TaskRecord> {
     matching(data, |record| !record.deleted)
 }
 
-pub(crate) fn matching(
-    data: &Path,
-    predicate: impl Fn(&TaskRecord) -> bool,
-) -> Vec<TaskRecord> {
+pub(crate) fn matching(data: &Path, predicate: impl Fn(&TaskRecord) -> bool) -> Vec<TaskRecord> {
     if let Some(mut records) = super::cache::with(data, |state| {
-        state.records.values().filter(|record| predicate(record)).cloned().collect::<Vec<_>>()
+        state
+            .records
+            .values()
+            .filter(|record| predicate(record))
+            .cloned()
+            .collect::<Vec<_>>()
     }) {
         records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
         return records;
@@ -1766,9 +1769,14 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
         }
     }
     let mut tasks = super::task_list(&rows, person);
-    let deleted: HashSet<String> = recs.values().filter(|rec| rec.deleted)
-        .map(|rec| rec.id.clone()).collect();
-    let merged: HashSet<String> = recs.values().flat_map(|rec| rec.merged_from.iter().cloned())
+    let deleted: HashSet<String> = recs
+        .values()
+        .filter(|rec| rec.deleted)
+        .map(|rec| rec.id.clone())
+        .collect();
+    let merged: HashSet<String> = recs
+        .values()
+        .flat_map(|rec| rec.merged_from.iter().cloned())
         .collect();
     tasks.retain(|task| !deleted.contains(&task.id) && !merged.contains(&task.id));
     for task in &mut tasks {

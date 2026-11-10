@@ -17,12 +17,12 @@ pub mod step_summary;
 pub mod task;
 
 #[cfg(test)]
+pub(crate) use cache::disk_reads;
+pub(crate) use cache::enable as enable_cache;
+#[cfg(test)]
 pub use persist::persist;
 pub use persist::persist_meta;
 pub(crate) use plan::{load_plan, save_plan};
-pub(crate) use cache::enable as enable_cache;
-#[cfg(test)]
-pub(crate) use cache::disk_reads;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

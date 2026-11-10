@@ -42,8 +42,8 @@ impl Inner {
         if let Some(node) = parse_host_node(&job.host) {
             return node;
         }
-        let runner_node = crate::protocol::device_agent_parts(&job.runner)
-            .and_then(|(owner, device, _)| {
+        let runner_node =
+            crate::protocol::device_agent_parts(&job.runner).and_then(|(owner, device, _)| {
                 if device.trim().is_empty() {
                     None
                 } else {

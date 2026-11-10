@@ -33,7 +33,10 @@ impl TaskPublication {
     fn message(&self) -> ServerMsg {
         let rows = crate::jobs::query(
             &self.data,
-            &crate::jobs::JobQuery { id: None, limit: usize::MAX },
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
         );
         let mut tasks = crate::jobs::task::view(&self.data, &rows, &self.person);
         for task in &mut tasks {
@@ -56,7 +59,10 @@ impl TaskPublication {
             task.todos = crate::jobs::load_plan(&self.data, &task.job_id);
             crate::jobs::task::pause_orphan(task, self.jobs.contains_key(&task.job_id));
         }
-        ServerMsg::Tasks { tasks, pool: Some(self.pool.clone()) }
+        ServerMsg::Tasks {
+            tasks,
+            pool: Some(self.pool.clone()),
+        }
     }
 }
 
@@ -82,7 +88,9 @@ fn queue_task_publication(snapshot: TaskPublication) {
             if let Err(error) = tokio::task::spawn_blocking(move || {
                 let message = snapshot.message();
                 deliver(&snapshot.out, &message);
-            }).await {
+            })
+            .await
+            {
                 crate::log_err_here(&format!("任务列表发布失败：{error}"));
             }
             let mut entries = pending.lock().unwrap();
@@ -470,23 +478,32 @@ impl Inner {
         let out = self.clients.get(name)?.clone();
         let person = self.person_of(name);
         let mut active = HashMap::new();
-        let jobs = self.jobs.iter().map(|(id, job)| {
-            if job.life == Life::Inflight && !job.foreground && !job.chat {
-                if let Some(owner) = crate::jobs::task::owner(&self.data, id) {
-                    active.insert(owner, id.clone());
+        let jobs = self
+            .jobs
+            .iter()
+            .map(|(id, job)| {
+                if job.life == Life::Inflight && !job.foreground && !job.chat {
+                    if let Some(owner) = crate::jobs::task::owner(&self.data, id) {
+                        active.insert(owner, id.clone());
+                    }
                 }
-            }
-            (id.clone(), TaskJobView {
-                runner: shown_runner(job),
-                device: job.execution_device.clone(),
-                priority: job.priority,
-                resources: job.resources.clone(),
-                waiting: (job.life == Life::Queued).then(|| self.waiting_reason(job)
-                    .map(|reason| format!("排队：{reason}"))
-                    .unwrap_or_else(|| "等待调度派发".into())),
-                queue_order: self.queue_order(id),
+                (
+                    id.clone(),
+                    TaskJobView {
+                        runner: shown_runner(job),
+                        device: job.execution_device.clone(),
+                        priority: job.priority,
+                        resources: job.resources.clone(),
+                        waiting: (job.life == Life::Queued).then(|| {
+                            self.waiting_reason(job)
+                                .map(|reason| format!("排队：{reason}"))
+                                .unwrap_or_else(|| "等待调度派发".into())
+                        }),
+                        queue_order: self.queue_order(id),
+                    },
+                )
             })
-        }).collect();
+            .collect();
         Some(TaskPublication {
             data: self.data.clone(),
             pool: self.task_pool(&person),
@@ -2320,7 +2337,10 @@ impl Inner {
             .as_ref()
             .and_then(|id| crate::jobs::task::load(&self.data, id));
         if let (Some(id), Some(record)) = (owner.as_ref(), owner_record.as_ref()) {
-            if record.deleted || record.status == crate::jobs::task::TaskStatus::Cancelled || record.pause_req {
+            if record.deleted
+                || record.status == crate::jobs::task::TaskStatus::Cancelled
+                || record.pause_req
+            {
                 let reason = if record.deleted {
                     "任务已删除，忽略自动续跑"
                 } else if record.status == crate::jobs::task::TaskStatus::Cancelled {

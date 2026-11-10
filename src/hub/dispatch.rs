@@ -1380,57 +1380,57 @@ mod runner_selection_tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
-        #[tokio::test]
-        async fn rumi_edit_rejects_device_without_rumi_dev_role() {
-            let hub = hub().await;
-            let data;
-            {
-                let mut inner = hub.inner.lock().await;
-                data = inner.data.clone();
-                join(&mut inner, "fiction-copper");
-                let mut flags = AskFlags::task(None);
-                flags.task = true;
-                flags.loop_on = false;
-                flags.edit = true;
-                flags.rumi = true;
-                let runner = crate::protocol::device_agent_target("*", "fiction-copper", RUMI);
-                assert!(inner
-                    .assign(
-                        &runner,
-                        Scope::Room,
-                        "fiction-source",
-                        None,
-                        "fiction edit".into(),
-                        flags,
-                    )
-                    .is_none());
-                assert!(inner.jobs.is_empty());
-                crate::client::device::set_device_roles(
-                    &data,
-                    "fiction-copper",
-                    vec!["rumi-dev".into()],
+    #[tokio::test]
+    async fn rumi_edit_rejects_device_without_rumi_dev_role() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            join(&mut inner, "fiction-copper");
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.loop_on = false;
+            flags.edit = true;
+            flags.rumi = true;
+            let runner = crate::protocol::device_agent_target("*", "fiction-copper", RUMI);
+            assert!(inner
+                .assign(
+                    &runner,
+                    Scope::Room,
+                    "fiction-source",
+                    None,
+                    "fiction edit".into(),
+                    flags,
+                )
+                .is_none());
+            assert!(inner.jobs.is_empty());
+            crate::client::device::set_device_roles(
+                &data,
+                "fiction-copper",
+                vec!["rumi-dev".into()],
+            )
+            .unwrap();
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.loop_on = false;
+            flags.edit = true;
+            flags.rumi = true;
+            let id = inner
+                .assign(
+                    &runner,
+                    Scope::Room,
+                    "fiction-source",
+                    None,
+                    "fiction edit".into(),
+                    flags,
                 )
                 .unwrap();
-                let mut flags = AskFlags::task(None);
-                flags.task = true;
-                flags.loop_on = false;
-                flags.edit = true;
-                flags.rumi = true;
-                let id = inner
-                    .assign(
-                        &runner,
-                        Scope::Room,
-                        "fiction-source",
-                        None,
-                        "fiction edit".into(),
-                        flags,
-                    )
-                    .unwrap();
-                assert!(inner.jobs.contains_key(&id));
-            }
-            hub.shutdown().await;
-            std::fs::remove_dir_all(data).unwrap();
+            assert!(inner.jobs.contains_key(&id));
         }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     #[tokio::test]
     async fn queued_task_has_static_context_without_executor_preparation() {

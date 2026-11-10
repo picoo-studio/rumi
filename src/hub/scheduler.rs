@@ -298,22 +298,21 @@ impl Inner {
         crate::jobs::enable_cache(&self.data);
         self.project_paused_task_jobs_on_startup();
         let records = task::matching(&self.data, |record| {
-                !record.deleted
-                    && (matches!(
-                        record.status,
-                        task::TaskStatus::Blocked | task::TaskStatus::Planned
-                    ) || (record.status == task::TaskStatus::Queued
-                        && record.pending.is_empty()))
-                    && record.confirmation.as_ref().is_some_and(|confirmation| {
-                        confirmation.answer.is_some() && !confirmation.withdrawn
-                    })
-                    && !self.jobs.values().any(|job| {
-                        !job.foreground
-                            && !job.chat
-                            && job.review_of.is_empty()
-                            && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
-                    })
-            });
+            !record.deleted
+                && (matches!(
+                    record.status,
+                    task::TaskStatus::Blocked | task::TaskStatus::Planned
+                ) || (record.status == task::TaskStatus::Queued && record.pending.is_empty()))
+                && record.confirmation.as_ref().is_some_and(|confirmation| {
+                    confirmation.answer.is_some() && !confirmation.withdrawn
+                })
+                && !self.jobs.values().any(|job| {
+                    !job.foreground
+                        && !job.chat
+                        && job.review_of.is_empty()
+                        && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
+                })
+        });
         if records.is_empty() {
             return false;
         }

@@ -1,7 +1,7 @@
 //! Hub-only read model. CLI readers keep their on-disk semantics.
 //! Successful writes replace entries; external atomic writes are refreshed off the hub lock.
 
-use super::{Ev, JobRecord, task::TaskRecord};
+use super::{task::TaskRecord, Ev, JobRecord};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -82,7 +82,9 @@ pub(crate) fn enable(data: &Path) {
             }
         } else if path.parent() == Some(data.join("log/plan").as_path()) {
             if let Some(id) = path.file_stem().and_then(|id| id.to_str()) {
-                state.plans.insert(id.into(), super::plan::load_plan_disk(data, id));
+                state
+                    .plans
+                    .insert(id.into(), super::plan::load_plan_disk(data, id));
             }
         }
     }
@@ -100,7 +102,9 @@ pub(crate) fn enable(data: &Path) {
                     stores().lock().unwrap().remove(&data);
                     return;
                 }
-                if let Err(error) = tokio::task::spawn_blocking(move || refresh(&data, &cache)).await {
+                if let Err(error) =
+                    tokio::task::spawn_blocking(move || refresh(&data, &cache)).await
+                {
                     crate::log_err_here(&format!("任务缓存刷新失败：{error}"));
                     return;
                 }
@@ -113,9 +117,14 @@ fn files(data: &Path) -> Vec<PathBuf> {
     let mut paths = vec![data.join("log/jobs"), data.join("hist.json")];
     for dir in ["log/task", "log/task/job", "log/plan"] {
         if let Ok(entries) = std::fs::read_dir(data.join(dir)) {
-            paths.extend(entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| {
-                dir == "log/task/job" || path.extension().is_some_and(|ext| ext == "json")
-            }));
+            paths.extend(
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        dir == "log/task/job" || path.extension().is_some_and(|ext| ext == "json")
+                    }),
+            );
         }
     }
     paths
@@ -124,11 +133,16 @@ fn files(data: &Path) -> Vec<PathBuf> {
 fn refresh(data: &Path, cache: &Cache) {
     let mut state = cache.lock().unwrap();
     let paths = files(data);
-    let current: HashMap<_, _> = paths.into_iter().map(|path| {
-        let version = stamp(&path);
-        (path, version)
-    }).collect();
-    let changed: std::collections::HashSet<_> = current.keys().chain(state.files.keys())
+    let current: HashMap<_, _> = paths
+        .into_iter()
+        .map(|path| {
+            let version = stamp(&path);
+            (path, version)
+        })
+        .collect();
+    let changed: std::collections::HashSet<_> = current
+        .keys()
+        .chain(state.files.keys())
         .filter(|path| current.get(*path) != state.files.get(*path))
         .cloned()
         .collect();
@@ -150,12 +164,18 @@ fn refresh(data: &Path, cache: &Cache) {
             }
         } else if path.parent() == Some(data.join("log/plan").as_path()) {
             if let Some(id) = path.file_stem().and_then(|id| id.to_str()) {
-                state.plans.insert(id.into(), super::plan::load_plan_disk(data, id));
+                state
+                    .plans
+                    .insert(id.into(), super::plan::load_plan_disk(data, id));
             }
         } else if let Some(id) = path.file_name().and_then(|id| id.to_str()) {
             match std::fs::read_to_string(&path) {
-                Ok(owner) => { state.owners.insert(id.into(), owner.trim().into()); }
-                Err(_) => { state.owners.remove(id); }
+                Ok(owner) => {
+                    state.owners.insert(id.into(), owner.trim().into());
+                }
+                Err(_) => {
+                    state.owners.remove(id);
+                }
             }
         }
     }
@@ -198,7 +218,8 @@ pub(super) fn fresh_record(data: &Path, id: &str) -> Option<Option<TaskRecord>> 
         } else {
             None
         }
-    }).flatten()
+    })
+    .flatten()
 }
 
 pub(super) fn linked(data: &Path, job: &str, task: &str) {
@@ -230,7 +251,9 @@ pub(super) fn persisted(data: &Path, event: Ev, write: impl FnOnce()) {
             state.fold(&id);
             state.files.insert(path, after);
         }
-    }).is_none() {
+    })
+    .is_none()
+    {
         write.take().unwrap()();
     }
 }
@@ -252,5 +275,10 @@ pub(super) fn disk_read(data: &Path) {
 
 #[cfg(test)]
 pub(crate) fn disk_reads(data: &Path) -> usize {
-    reads().lock().unwrap().get(data).copied().unwrap_or_default()
+    reads()
+        .lock()
+        .unwrap()
+        .get(data)
+        .copied()
+        .unwrap_or_default()
 }
