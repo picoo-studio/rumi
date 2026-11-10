@@ -1277,7 +1277,9 @@ mod task_scheduling_tests {
             .unwrap(),
         )
         .unwrap();
-        assert!(matches!(decoded, ClientMsg::TaskAnswer { answer: actual, .. } if actual == answer));
+        assert!(
+            matches!(decoded, ClientMsg::TaskAnswer { answer: actual, .. } if actual == answer)
+        );
         let legacy: TaskAnswer = serde_json::from_str(
             r#"{"task_id":"root","question_id":"q","submission_id":"s","choice":"1","text":""}"#,
         )

@@ -258,3 +258,451 @@ async fn same_pending_question_only_notifies_once_across_followups() {
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
 }
+
+#[tokio::test]
+async fn resolved_confirmation_view_ignores_historical_blocked_and_preserves_latest_result() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        for state in ["answered", "withdrawn", "pending"] {
+            let root = blocked_task(&mut inner);
+            let mut record = task::load(&data, &root.id).unwrap();
+            let mut confirmation = question(&root);
+            if state == "answered" {
+                confirmation.answer = Some(TaskAnswer {
+                    task_id: root.id.clone(),
+                    text: "虚构答复".into(),
+                    ..Default::default()
+                });
+            }
+            confirmation.withdrawn = state == "withdrawn";
+            record.confirmation = Some(confirmation);
+            task::save(&data, &record).unwrap();
+            for phase in ["blocked", "accepted"] {
+                crate::jobs::persist_meta(
+                    &data,
+                    &root.id,
+                    &root.asker,
+                    &root.runner,
+                    phase,
+                    &root.text,
+                    "虚构最新结果",
+                    now_ms(),
+                    "",
+                    1,
+                    "task",
+                    "room",
+                    "",
+                );
+                let rows = crate::jobs::query(
+                    &data,
+                    &crate::jobs::JobQuery {
+                        id: None,
+                        limit: usize::MAX,
+                    },
+                );
+                let visible = task::view(&data, &rows, "fiction-owner");
+                let visible = visible.iter().find(|task| task.id == root.id).unwrap();
+                if state == "pending" {
+                    assert_eq!(visible.status, "blocked");
+                    assert!(inner.task_has_pending_gate(&root.id));
+                } else {
+                    assert_ne!(visible.status, "blocked", "{state}: {phase}");
+                    assert_eq!(visible.result, "虚构最新结果");
+                    assert!(!inner.task_has_pending_gate(&root.id));
+                    if phase == "accepted" {
+                        assert_eq!(visible.status, "accepted");
+                    }
+                }
+                assert_eq!(visible.confirmation, record.confirmation);
+            }
+        }
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+fn parallel_task(inner: &mut Inner, owner: &str) -> Job {
+    inner
+        .clients
+        .insert("fiction-parallel".into(), Outbox::new());
+    let mut flags = AskFlags::task(None);
+    flags.task = true;
+    flags.loop_on = true;
+    let id = inner
+        .assign(
+            "fiction-parallel",
+            Scope::Room,
+            owner,
+            None,
+            "交付虚构材料".into(),
+            flags,
+        )
+        .unwrap();
+    let mut record = task::load(&inner.data, &id).unwrap();
+    record.acceptance = vec!["虚构材料齐备".into()];
+    task::save(&inner.data, &record).unwrap();
+    inner.jobs[&id].clone()
+}
+
+fn fulfillment(root: &Job, result: &str, version: &str) -> String {
+    format!(
+        "结论：虚构材料已交付，所需材料齐备。\nRUMI_LOOP {}",
+        serde_json::json!({
+            "kind": "task", "decision": "done",
+            "answers_confirmation": {
+                "task_id": root.id, "question_id": root.id,
+                "version": version, "text": "虚构星砂材料已交付并核对",
+                "evidence": "虚构清单逐项核对"
+            },
+            "acceptance_result": [{
+                "text": "虚构材料齐备", "result": result, "evidence": "虚构清单逐项核对"
+            }]
+        })
+    )
+}
+
+#[tokio::test]
+async fn answers_confirmation_automatically_fulfills_original_without_chat_or_continuation() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        let root = blocked_task(&mut inner);
+        let mut record = task::load(&data, &root.id).unwrap();
+        record.confirmation = Some(question(&root));
+        task::save(&data, &record).unwrap();
+        let parallel = parallel_task(&mut inner, "fiction-owner");
+        inner.finish_inflight(
+            &parallel.runner,
+            &parallel.id,
+            Phase::Done,
+            fulfillment(&root, "pass", "fiction-version"),
+        );
+        let fulfilled = task::load(&data, &root.id).unwrap();
+        let answer = fulfilled
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .answer
+            .as_ref()
+            .unwrap();
+        assert_eq!(answer.text, "虚构星砂材料已交付并核对");
+        assert_eq!(answer.question_id, root.id);
+        assert_eq!(answer.version, "fiction-version");
+        assert_eq!(
+            answer.submission_id,
+            format!("system-fulfill:{}", parallel.id)
+        );
+        assert!(fulfilled.pending.is_empty(), "履约不是用户回答续派");
+        assert_eq!(fulfilled.status, TaskStatus::Planned, "原任务不能被代验收");
+        assert!(!inner.task_has_pending_gate(&root.id));
+        assert_eq!(
+            task::load(&data, &parallel.id).unwrap().status,
+            TaskStatus::Done
+        );
+        let logs = task::read_log(&data, &root.id);
+        assert_eq!(
+            logs.iter()
+                .filter(|line| line["event"] == "confirmation:fulfill")
+                .count(),
+            1
+        );
+        assert!(!logs
+            .iter()
+            .any(|line| line["event"] == "confirmation:answer"));
+        assert!(!inner.room.iter().any(|line| matches!(
+            line, Hist::Msg { text, .. } if text.contains("虚构星砂材料已交付并核对")
+        )));
+        assert!(!inner
+            .fulfill_confirmation_from_result(
+                &parallel,
+                &fulfillment(&root, "pass", "fiction-version"),
+            )
+            .unwrap());
+        assert_eq!(
+            task::read_log(&data, &root.id)
+                .iter()
+                .filter(|line| line["event"] == "confirmation:fulfill")
+                .count(),
+            1,
+            "相同完成结果重试不重复履约"
+        );
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn answers_confirmation_rejects_unverified_stale_and_withdrawn_results() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        for state in [
+            "fail",
+            "unverified",
+            "stale",
+            "withdrawn",
+            "error",
+            "chat-only",
+        ] {
+            let root = blocked_task(&mut inner);
+            let mut record = task::load(&data, &root.id).unwrap();
+            let mut confirmation = question(&root);
+            confirmation.withdrawn = state == "withdrawn";
+            record.confirmation = Some(confirmation);
+            task::save(&data, &record).unwrap();
+            let parallel = parallel_task(&mut inner, "fiction-owner");
+            let text = if state == "chat-only" {
+                "结论：虚构问题已经答完。".into()
+            } else {
+                fulfillment(
+                    &root,
+                    if matches!(state, "fail" | "unverified") {
+                        state
+                    } else {
+                        "pass"
+                    },
+                    if state == "stale" {
+                        "fiction-old-version"
+                    } else {
+                        "fiction-version"
+                    },
+                )
+            };
+            inner.finish_inflight(
+                &parallel.runner,
+                &parallel.id,
+                if state == "error" {
+                    Phase::Error
+                } else {
+                    Phase::Done
+                },
+                text,
+            );
+            assert_eq!(task::load(&data, &root.id).unwrap(), record, "{state}");
+            assert!(!task::read_log(&data, &root.id)
+                .iter()
+                .any(|line| line["event"] == "confirmation:fulfill"));
+            inner.jobs.clear();
+        }
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn cli_answer_uses_same_owner_validation_and_durable_idempotent_answer_path() {
+    let hub = hub().await;
+    let (data, id);
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        let root = blocked_task(&mut inner);
+        id = root.id.clone();
+        let mut record = task::load(&data, &id).unwrap();
+        record.confirmation = Some(question(&root));
+        task::save(&data, &record).unwrap();
+        inner.clients.remove("fiction-worker");
+        inner
+            .clients
+            .insert("fiction-intruder".into(), Outbox::new());
+        inner.on_client(
+            "fiction-intruder",
+            ClientMsg::TaskAnswer {
+                answer: TaskAnswer {
+                    task_id: id.clone(),
+                    question_id: id.clone(),
+                    version: "fiction-version".into(),
+                    submission_id: "fiction-forged".into(),
+                    text: "虚构回答".into(),
+                    ..Default::default()
+                },
+                from: Some("fiction-owner".into()),
+            },
+        );
+        assert_eq!(
+            task::load(&data, &id).unwrap(),
+            record,
+            "聊天连接不得伪造 from"
+        );
+    }
+    let args = |who: &str| {
+        [
+            "answer",
+            &id,
+            "--from",
+            who,
+            "--text",
+            "虚构回答",
+            "--submission-id",
+            "fiction-cli-submission",
+            "--data",
+            data.to_str().unwrap(),
+            "--port",
+            &hub.addr.port().to_string(),
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(crate::task_cli::entry(&args("fiction-intruder")).await, 1);
+    assert!(task::load(&data, &id)
+        .unwrap()
+        .confirmation
+        .unwrap()
+        .answer
+        .is_none());
+    assert_eq!(crate::task_cli::entry(&args("fiction-owner")).await, 0);
+    assert_eq!(crate::task_cli::entry(&args("fiction-owner")).await, 0);
+    let record = task::load(&data, &id).unwrap();
+    assert_eq!(record.status, TaskStatus::Queued);
+    assert_eq!(record.pending.len(), 1);
+    assert_eq!(
+        record.confirmation.unwrap().answer.unwrap().text,
+        "虚构回答"
+    );
+    let logs = task::read_log(&data, &id);
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line["event"] == "confirmation:answer")
+            .count(),
+        1
+    );
+    assert!(!logs
+        .iter()
+        .any(|line| line["event"] == "confirmation:fulfill"));
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[test]
+#[ignore = "仅以环境变量指定真实记录做只读回归"]
+fn recorded_answered_confirmations_are_not_pending_gates() {
+    let data = std::path::PathBuf::from(std::env::var_os("RUMI_REGRESSION_DATA").unwrap());
+    let ids = std::env::var("RUMI_REGRESSION_TASKS").unwrap();
+    for id in ids.split(',') {
+        let record = task::load(&data, id).expect("指定记录存在");
+        assert!(record.confirmation.as_ref().unwrap().answer.is_some());
+        assert!(crate::jobs::control::pending_confirmation(&record).is_none());
+        let rows = crate::jobs::query(
+            &data,
+            &crate::jobs::JobQuery {
+                id: Some(id.into()),
+                limit: usize::MAX,
+            },
+        );
+        let visible = task::view(&data, &rows, &record.source.from);
+        let visible = visible.iter().find(|task| task.id == id).expect("任务可见");
+        assert_ne!(visible.status, "blocked");
+        println!(
+            "{id}: stored={} view={} pending_gate=false",
+            record.status.as_str(),
+            visible.status
+        );
+    }
+}
+
+#[tokio::test]
+async fn done_with_structured_answers_confirmation_auto_fulfills_source_question() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        let root = blocked_task(&mut inner);
+        let mut record = task::load(&data, &root.id).unwrap();
+        record.confirmation = Some(question(&root));
+        record.status = TaskStatus::Blocked;
+        task::save(&data, &record).unwrap();
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        let fulfill_id = inner
+            .assign(
+                "fiction-worker",
+                Scope::Room,
+                "fiction-operator",
+                None,
+                "兑现原确认".into(),
+                flags,
+            )
+            .unwrap();
+        let question = question(&root).question;
+        inner.finish_inflight(
+            "fiction-worker",
+            &fulfill_id,
+            Phase::Done,
+            format!(
+                "兑现完成。\nRUMI_LOOP {{\"kind\":\"task\",\"decision\":\"done\",\"answers_confirmation\":{{\"task_id\":\"{}\",\"question_id\":\"{}\",\"version\":\"{}\",\"text\":\"仅本地\",\"evidence\":\"job://{}#acceptance\"}}}}",
+                root.id, question.id, question.version, fulfill_id
+            ),
+        );
+        let updated = task::load(&data, &root.id).unwrap();
+        let answer = updated
+            .confirmation
+            .as_ref()
+            .and_then(|confirmation| confirmation.answer.as_ref())
+            .expect("系统兑现必须写回 answer");
+        assert!(answer.submission_id.starts_with("system-fulfill:"));
+        assert!(answer.choice.is_none());
+        assert_eq!(answer.text, "仅本地");
+        assert!(!inner.task_has_pending_gate(&root.id));
+        assert!(task::read_log(&data, &root.id).iter().any(|line| {
+            line["event"] == "confirmation:fulfill"
+                && line["job_id"] == fulfill_id
+                && line["note"]
+                    .as_str()
+                    .is_some_and(|note| note.contains("evidence="))
+        }));
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn done_without_structured_answers_confirmation_keeps_source_question_pending() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        let root = blocked_task(&mut inner);
+        let mut record = task::load(&data, &root.id).unwrap();
+        record.confirmation = Some(question(&root));
+        record.status = TaskStatus::Blocked;
+        task::save(&data, &record).unwrap();
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        let id = inner
+            .assign(
+                "fiction-worker",
+                Scope::Room,
+                "fiction-operator",
+                None,
+                "仅汇报进度".into(),
+                flags,
+            )
+            .unwrap();
+        inner.finish_inflight(
+            "fiction-worker",
+            &id,
+            Phase::Done,
+            r#"仅汇报，不处理确认。
+RUMI_LOOP {"kind":"task","decision":"done"}"#
+                .into(),
+        );
+        let updated = task::load(&data, &root.id).unwrap();
+        assert!(updated
+            .confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.answer.is_none() && !confirmation.withdrawn));
+        assert!(inner.task_has_pending_gate(&root.id));
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}

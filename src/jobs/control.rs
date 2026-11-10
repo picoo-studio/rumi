@@ -12,6 +12,9 @@ use std::path::Path;
 use super::task::{self, StepStatus, TaskRecord, TaskStatus};
 use crate::protocol::TaskAction;
 
+pub const SYSTEM_FULFILL_PREFIX: &str = "system-fulfill:";
+
+/// 未回答且未撤回的确认才算待决；视图、门闩与完成校验共用。
 pub fn pending_confirmation(rec: &TaskRecord) -> Option<&crate::protocol::TaskConfirmation> {
     rec.confirmation
         .as_ref()
@@ -20,31 +23,34 @@ pub fn pending_confirmation(rec: &TaskRecord) -> Option<&crate::protocol::TaskCo
 
 /// 合并旧链状态与记录状态：显式 paused / blocked / cancelled 优先于旧 job 终态。
 pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String {
-    if let Some(rec) = rec.filter(|rec| pending_confirmation(rec).is_some()) {
-        return if rec.status == TaskStatus::Running {
-            "inflight"
-        } else {
-            rec.status.as_str()
+    if let Some(rec) = rec {
+        if pending_confirmation(rec).is_some() {
+            return if rec.status == TaskStatus::Running {
+                "inflight"
+            } else {
+                rec.status.as_str()
+            }
+            .into();
         }
-        .into();
-    }
-    if let Some(rec) = rec.filter(|rec| {
-        rec.status == TaskStatus::Blocked && rec.confirmation.is_some()
-    }) {
-        return match status {
-            "" | "blocked" if !rec.pending.is_empty() => "queued",
-            "" | "blocked" if rec.confirmation.as_ref().is_some_and(|c| c.withdrawn) => "paused",
-            "" | "blocked" => "planned",
-            _ => status,
+        match rec.status {
+            TaskStatus::Paused => return "paused".into(),
+            // confirmation 已回答或撤回后，历史 blocked 不能继续把视图卡在待决。
+            TaskStatus::Blocked if rec.confirmation.is_none() => return "blocked".into(),
+            TaskStatus::Blocked if matches!(status, "" | "blocked") => {
+                return if rec.pending.is_empty() {
+                    "planned"
+                } else {
+                    "queued"
+                }
+                .into();
+            }
+            TaskStatus::Cancelled => return "cancelled".into(),
+            TaskStatus::Planned if status.is_empty() => return "planned".into(),
+            _ => {}
         }
-        .into();
     }
-    match rec.map(|r| r.status) {
-        Some(TaskStatus::Paused) => "paused".into(),
-        Some(TaskStatus::Blocked) => "blocked".into(),
-        Some(TaskStatus::Cancelled) => "cancelled".into(),
-        Some(TaskStatus::Planned) if status.is_empty() => "planned".into(),
-        _ if status == "error" && result == crate::protocol::STOPPED => "cancelled".into(),
+    match (status, result) {
+        ("error", crate::protocol::STOPPED) => "cancelled".into(),
         _ => status.to_string(),
     }
 }
@@ -65,18 +71,7 @@ pub fn check_answer(
             message: "该问题已处理，任务已删除或停止".into(),
         });
     }
-    let confirmation = rec.confirmation.as_ref().ok_or_else(|| TaskAnswerError {
-        kind: TaskAnswerRejection::Processed,
-        message: "该问题已处理，任务没有待决问题".into(),
-    })?;
-    if confirmation.question.id != answer.question_id
-        || confirmation.question.version != answer.version
-    {
-        return Err(TaskAnswerError {
-            kind: TaskAnswerRejection::Updated,
-            message: "问题已更新，旧链接已过期，请刷新任务".into(),
-        });
-    }
+    let confirmation = open_confirmation(rec, answer)?;
     if confirmation.withdrawn {
         return Err(TaskAnswerError {
             kind: TaskAnswerRejection::Processed,
@@ -96,6 +91,34 @@ pub fn check_answer(
     if rec.status != TaskStatus::Blocked || !rec.pending.is_empty() {
         return Err("任务不处于待决状态".into());
     }
+    validate_answer_payload(confirmation, answer)?;
+    Ok(false)
+}
+
+fn open_confirmation<'a>(
+    rec: &'a TaskRecord,
+    answer: &crate::protocol::TaskAnswer,
+) -> Result<&'a crate::protocol::TaskConfirmation, crate::protocol::TaskAnswerError> {
+    use crate::protocol::{TaskAnswerError, TaskAnswerRejection};
+    let confirmation = rec.confirmation.as_ref().ok_or_else(|| TaskAnswerError {
+        kind: TaskAnswerRejection::Processed,
+        message: "该问题已处理，任务没有待决问题".into(),
+    })?;
+    if confirmation.question.id != answer.question_id
+        || confirmation.question.version != answer.version
+    {
+        return Err(TaskAnswerError {
+            kind: TaskAnswerRejection::Updated,
+            message: "问题已更新，旧链接已过期，请刷新任务".into(),
+        });
+    }
+    Ok(confirmation)
+}
+
+fn validate_answer_payload(
+    confirmation: &crate::protocol::TaskConfirmation,
+    answer: &crate::protocol::TaskAnswer,
+) -> Result<(), crate::protocol::TaskAnswerError> {
     if answer.submission_id.trim().is_empty() || answer.submission_id.len() > 128 {
         return Err("提交ID不能为空或过长".into());
     }
@@ -112,7 +135,7 @@ pub fn check_answer(
     {
         return Err("回答须选择有效选项或填写允许的文本（最多16000字节）".into());
     }
-    Ok(false)
+    Ok(())
 }
 
 /// 回答与续接待办一起原子保存；重试只有完全相同的提交可复用回执。
@@ -147,47 +170,70 @@ pub fn answer(
     Ok(true)
 }
 
-/// 系统完成结果只履约原问题，不制造用户提交或重新排队。
-pub fn fulfill(
+/// 系统兑现待决确认：不走聊天回答权限校验，但必须匹配未撤回的问题与版本，并记录兑现证据。
+pub fn fulfill_confirmation(
     data: &Path,
-    who: &str,
     answer: &crate::protocol::TaskAnswer,
-    job_id: &str,
-) -> Result<bool, String> {
-    let mut rec = task::load(data, &answer.task_id).ok_or("原确认任务不存在")?;
-    if rec.source.from != who || rec.deleted || rec.status == TaskStatus::Cancelled {
-        return Err("只能履约同一提出人未删除或停止的任务".into());
+    fulfilling_task_id: &str,
+    evidence: &str,
+) -> Result<bool, crate::protocol::TaskAnswerError> {
+    use crate::protocol::{TaskAnswerError, TaskAnswerRejection};
+    if fulfilling_task_id.trim().is_empty() {
+        return Err("兑现来源任务不能为空".into());
     }
-    let confirmation = rec.confirmation.as_ref().ok_or("原确认问题不存在")?;
-    if confirmation.question.id != answer.question_id
-        || confirmation.question.version != answer.version
-    {
-        return Err("原确认问题已更新，不能履约旧版本".into());
+    let evidence = evidence.trim();
+    if evidence.is_empty() {
+        return Err("兑现证据不能为空".into());
     }
+    if !answer.submission_id.starts_with(SYSTEM_FULFILL_PREFIX) {
+        return Err("系统兑现 submission_id 前缀非法".into());
+    }
+    let mut rec = task::load(data, &answer.task_id).ok_or("任务不存在")?;
+    if rec.deleted || rec.status == TaskStatus::Cancelled {
+        return Err(TaskAnswerError {
+            kind: TaskAnswerRejection::Processed,
+            message: "该问题已处理，任务已删除或停止".into(),
+        });
+    }
+    let confirmation = open_confirmation(&rec, answer)?;
     if confirmation.withdrawn {
-        return Err("原确认已撤回，不能履约".into());
+        return Err(TaskAnswerError {
+            kind: TaskAnswerRejection::Processed,
+            message: "该回复已撤回，旧链接已失效".into(),
+        });
     }
     if let Some(previous) = &confirmation.answer {
         return if previous == answer {
             Ok(false)
         } else {
-            Err("原确认已答复，不能覆盖".into())
+            Err(TaskAnswerError {
+                kind: TaskAnswerRejection::Processed,
+                message: "该问题已处理，本次问题已经提交，不能重复回答".into(),
+            })
         };
     }
+    validate_answer_payload(confirmation, answer)?;
     rec.confirmation.as_mut().unwrap().answer = Some(answer.clone());
     task::archive_confirmation(&mut rec);
     if rec.status == TaskStatus::Blocked {
         rec.status = TaskStatus::Planned;
     }
     rec.updated_ms = crate::protocol::now_ms();
-    task::save(data, &rec).map_err(|error| format!("原确认履约保存失败：{error}"))?;
+    task::save(data, &rec).map_err(|error| {
+        let message = format!("系统兑现保存失败：{error}");
+        crate::log_err(data, &message);
+        message
+    })?;
     task::append_log(
         data,
         &rec.id,
         "confirmation:fulfill",
         None,
-        job_id,
-        &answer.submission_id,
+        fulfilling_task_id,
+        &format!(
+            "submission_id={}; evidence={evidence}",
+            answer.submission_id
+        ),
     );
     Ok(true)
 }
@@ -726,5 +772,36 @@ mod tests {
         assert!(check(TaskAction::Start, "planned", false).is_ok());
         assert!(check(TaskAction::Resume, "accepted", false).is_ok());
         assert!(check(TaskAction::Stop, "accepted", false).is_err());
+    }
+
+    #[test]
+    fn answered_or_withdrawn_confirmation_does_not_force_blocked_view() {
+        let mut rec = five(1);
+        rec.status = TaskStatus::Blocked;
+        rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            withdrawn: false,
+            step: 1,
+            question: crate::protocol::TaskQuestion {
+                id: "fiction-q".into(),
+                version: "fiction-v1".into(),
+                prompt: "虚构问题".into(),
+                allow_input: true,
+                ..Default::default()
+            },
+            answer: Some(crate::protocol::TaskAnswer {
+                task_id: rec.id.clone(),
+                question_id: "fiction-q".into(),
+                version: "fiction-v1".into(),
+                submission_id: "fiction-answer-1".into(),
+                text: "虚构回答".into(),
+                ..Default::default()
+            }),
+        });
+        assert_eq!(effective("done", "", Some(&rec)), "done");
+        rec.confirmation.as_mut().unwrap().answer = None;
+        rec.confirmation.as_mut().unwrap().withdrawn = true;
+        assert_eq!(effective("done", "", Some(&rec)), "done");
+        rec.confirmation.as_mut().unwrap().withdrawn = false;
+        assert_eq!(effective("done", "", Some(&rec)), "blocked");
     }
 }

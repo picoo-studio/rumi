@@ -14,12 +14,7 @@ pub(super) fn group(status: &str) -> usize {
 
 /// WIP 只影响列表归类；真实执行状态仍用于进度和控制动作。
 pub(super) fn list_status(task: &Task) -> &str {
-    if task.title.starts_with("[WIP]")
-        && matches!(
-            task.status.as_str(),
-            "queued" | "inflight" | "running" | "tool-wait"
-        )
-    {
+    if task.title.starts_with("[WIP]") && task.status == "queued" {
         "planned"
     } else {
         &task.status
@@ -548,7 +543,10 @@ pub(super) fn detail(
     if !target_visible {
         if let Some(confirmation) = &task.confirmation {
             if steps.iter().any(|s| Some(s.n) == target) {
-                out.push(Detail::Head(format!("决策（第 {} 步已折叠）", confirmation.step)));
+                out.push(Detail::Head(format!(
+                    "决策（第 {} 步已折叠）",
+                    confirmation.step
+                )));
             }
             decision(&mut out, confirmation);
         }
@@ -716,16 +714,28 @@ mod tests {
             Some("执行 cargo test".into())
         );
         assert_eq!(step_progress_text("当前：执行"), Some("执行 命令".into()));
-        assert_eq!(step_progress_text("当前：执行 执行"), Some("执行 命令".into()));
+        assert_eq!(
+            step_progress_text("当前：执行 执行"),
+            Some("执行 命令".into())
+        );
         assert_eq!(step_progress_text("当前：调用"), Some("调用 工具".into()));
-        assert_eq!(step_progress_text("当前：调用 调用"), Some("调用 工具".into()));
-        assert_eq!(step_progress_text("当前：调用工具"), Some("调用 工具".into()));
+        assert_eq!(
+            step_progress_text("当前：调用 调用"),
+            Some("调用 工具".into())
+        );
+        assert_eq!(
+            step_progress_text("当前：调用工具"),
+            Some("调用 工具".into())
+        );
         assert_eq!(
             step_progress_text("当前：检测测试 cargo test"),
             Some("测试 cargo test".into())
         );
         assert_eq!(step_progress_text("当前：检索"), Some("检索 关键词".into()));
-        assert_eq!(step_progress_text("当前：检索 检索"), Some("检索 关键词".into()));
+        assert_eq!(
+            step_progress_text("当前：检索 检索"),
+            Some("检索 关键词".into())
+        );
     }
 
     #[test]

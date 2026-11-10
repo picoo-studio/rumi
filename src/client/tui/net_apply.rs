@@ -410,7 +410,13 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
         current
     };
     let current = current.strip_prefix("当前：").unwrap_or(current);
-    let mut result = format!("当前：{}", crate::agent::prompt::clip_head(current, 96));
+    let normalized_current = normalize_step_progress_text(current);
+    let current = if normalized_current.is_empty() {
+        current.to_string()
+    } else {
+        normalized_current
+    };
+    let mut result = format!("当前：{}", crate::agent::prompt::clip_head(&current, 96));
     let next: Vec<_> = text
         .lines()
         .map(str::trim)
@@ -852,7 +858,7 @@ mod boundary_tests {
         ] {
             apply_server(&mut ui, progress("job-fiction", Phase::Thinking, text));
             assert_eq!(ui.bubbles.len(), 2);
-            assert_eq!(ui.bubbles[1].status, format!("当前：{text}"));
+            assert_eq!(ui.bubbles[1].status, work_status("", text));
         }
         apply_server(
             &mut ui,

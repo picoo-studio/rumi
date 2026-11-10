@@ -358,10 +358,7 @@ mod tests {
             let y = ui.transcript_origin.1 + ui.transcript_size.1 + 1;
             assert_eq!(*row.get_or_insert(y), y);
             let line = shown.lines().nth(y as usize).unwrap();
-            assert!(
-                line.contains("●/○") && line.contains("最新过程"),
-                "{shown}"
-            );
+            assert!(line.contains("●/○") && line.contains("最新过程"), "{shown}");
             assert!(!line.contains("g 待决"), "{shown}");
             assert!(
                 if count == 0 {

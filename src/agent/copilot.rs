@@ -4956,11 +4956,7 @@ else if (msg.method === "session.create") {
                 json!("*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-a\n+b\n*** End Patch\n"),
                 "修改 src/lib.rs",
             ),
-            (
-                "view",
-                json!({"path": "/Users/PRIVATE/.env"}),
-                "读取",
-            ),
+            ("view", json!({"path": "/Users/PRIVATE/.env"}), "读取"),
             ("rg", json!({"pattern": "token=PRIVATE"}), "检索 关键词"),
             (
                 "max-bridge-get_aide_session",
@@ -5093,7 +5089,9 @@ else if (msg.method === "session.create") {
                 action,
                 target,
                 result,
-            } => ![action, target, result].iter().any(|part| part.contains("PRIVATE")),
+            } => ![action, target, result]
+                .iter()
+                .any(|part| part.contains("PRIVATE")),
             _ => true,
         }));
 

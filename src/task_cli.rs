@@ -23,7 +23,7 @@ struct Opts {
     resources: Option<Vec<String>>,
     depends_on: Option<Vec<String>>,
     choice: Option<String>,
-    text: String,
+    text: Option<String>,
     question_id: Option<String>,
     version: Option<String>,
     submission_id: Option<String>,
@@ -41,7 +41,7 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
         resources: None,
         depends_on: None,
         choice: None,
-        text: String::new(),
+        text: None,
         question_id: None,
         version: None,
         submission_id: None,
@@ -63,10 +63,6 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
             "--token" => val("--token").map(|v| opts.token = v),
             "--data" => val("--data").map(|v| opts.data = Some(v)),
             "--from" => val("--from").map(|v| opts.from = Some(v)),
-            "--choice" => val("--choice").map(|v| opts.choice = Some(v)),
-            "--text" => val("--text").map(|v| opts.text = v),
-            "--question-id" => val("--question-id").map(|v| opts.question_id = Some(v)),
-            "--version" => val("--version").map(|v| opts.version = Some(v)),
             "--submission-id" => val("--submission-id").map(|v| opts.submission_id = Some(v)),
             "--limit" => val("--limit").and_then(|v| {
                 opts.limit = v.parse().map_err(|_| "条数不对".to_string())?;
@@ -90,6 +86,10 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
                 opts.depends_on = Some(Vec::new());
                 Ok(())
             }
+            "--choice" => val("--choice").map(|v| opts.choice = Some(v)),
+            "--text" => val("--text").map(|v| opts.text = Some(v)),
+            "--question-id" => val("--question-id").map(|v| opts.question_id = Some(v)),
+            "--version" => val("--version").map(|v| opts.version = Some(v)),
             other if other.starts_with('-') => Err(format!("未知参数 {other}")),
             other => {
                 words.push(other.to_string());
@@ -302,18 +302,45 @@ async fn control(data: &Path, opts: &Opts, id: &str, action: Option<TaskAction>)
 }
 
 async fn answer(data: &Path, opts: &Opts, id: &str) -> i32 {
-    let Some(from) = opts.from.as_ref().filter(|from| !from.trim().is_empty()) else {
-        return fail("answer 需要 --from（原任务提出人）");
-    };
-    let confirmation = task::load(data, id).and_then(|rec| rec.confirmation);
+    let record = task::load(data, id);
+    let confirmation = record
+        .as_ref()
+        .and_then(|record| record.confirmation.as_ref());
+    if let Some(confirmation) = confirmation {
+        if confirmation.withdrawn {
+            return fail("该回复已撤回，旧链接已失效");
+        }
+        // 同一 submission_id 重试交给 hub 幂等回执；其它重复回答本地即拒。
+        if confirmation.answer.as_ref().is_some_and(|previous| {
+            opts.submission_id.as_deref() != Some(previous.submission_id.as_str())
+        }) {
+            return fail("该问题已处理");
+        }
+    } else if record.is_some() {
+        return fail("任务没有待决确认");
+    }
+    let owner = record.as_ref().map(|record| record.source.from.clone());
+    let from = opts
+        .from
+        .clone()
+        .or_else(|| owner.clone())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if from.is_empty() {
+        return fail("缺少 --from（找不到任务发起人）");
+    }
+    if owner.as_ref().is_some_and(|owner| owner != &from) {
+        return fail("只能由原任务提出人回答");
+    }
     let question_id = opts
         .question_id
         .clone()
-        .or_else(|| confirmation.as_ref().map(|c| c.question.id.clone()));
+        .or_else(|| confirmation.map(|c| c.question.id.clone()));
     let version = opts
         .version
         .clone()
-        .or_else(|| confirmation.as_ref().map(|c| c.question.version.clone()));
+        .or_else(|| confirmation.map(|c| c.question.version.clone()));
     let (Some(question_id), Some(version)) = (question_id, version) else {
         return fail("找不到确认问题；远程回答需 --question-id 和 --version");
     };
@@ -324,27 +351,27 @@ async fn answer(data: &Path, opts: &Opts, id: &str) -> i32 {
         submission_id: opts
             .submission_id
             .clone()
-            .unwrap_or_else(crate::protocol::nid),
+            .unwrap_or_else(|| format!("cli-answer:{}", crate::protocol::nid())),
         choice: opts.choice.clone(),
-        text: opts.text.clone(),
+        text: opts.text.clone().unwrap_or_default(),
     };
     let mut client = match Client::connect_silent(&opts.host, opts.port, &opts.token).await {
-        Ok(client) => client,
-        Err(error) => return fail(error),
+        Ok(c) => c,
+        Err(e) => return fail(e),
     };
     match tokio::time::timeout(WAIT, client.recv()).await {
         Ok(Some(Ok(ServerMsg::Ok { .. }))) => {}
-        Ok(Some(Ok(ServerMsg::Err { message }))) => return fail(message),
+        Ok(Some(Ok(ServerMsg::Err { message }))) => return fail(format!("进不去: {message}")),
         _ => return fail("登录没有回应"),
     }
-    if let Err(error) = client
+    if let Err(e) = client
         .send(ClientMsg::TaskAnswer {
             answer: answer.clone(),
-            from: Some(from.clone()),
+            from: Some(from),
         })
         .await
     {
-        return fail(error);
+        return fail(e);
     }
     loop {
         match tokio::time::timeout(WAIT, client.recv()).await {
@@ -360,15 +387,15 @@ async fn answer(data: &Path, opts: &Opts, id: &str) -> i32 {
                 && submission_id == answer.submission_id =>
             {
                 return if accepted {
-                    println!("任务 {id} 回答已接收（{}）", answer.submission_id);
+                    println!("已写回确认 {}", answer.submission_id);
                     0
                 } else {
-                    fail(error.unwrap_or_else(|| "回答被拒绝".into()))
+                    fail(error.unwrap_or_else(|| "确认回答被拒绝".into()))
                 };
             }
             Ok(Some(Ok(ServerMsg::Err { message }))) => return fail(message),
             Ok(Some(Ok(_))) => continue,
-            _ => return fail("hub 没有回答回执"),
+            _ => return fail("hub 没有回应"),
         }
     }
 }
@@ -382,10 +409,119 @@ fn print_help() {
     println!(
         "rumi task [list] [--limit N]\n\
          rumi task show <id>\n\
-         rumi task answer <id> --from 名字 [--choice ID] [--text 文本] [--question-id Q --version V] [--submission-id ID] [--host H --port P --token T]\n\
          rumi task update <id> [--priority N] [--resource KEY ... | --clear-resources] [--depends-on ID ... | --clear-depends-on] [--from 名字]\n\
+         rumi task answer <id> [--choice ID] [--text 文本] [--from 名字] [--question-id Q --version V] [--submission-id ID] [--host H --port P --token T]\n\
          rumi task stop|pause|start|resume|delete <id> [--from 名字] [--host H --port P --token T]\n\
          \n\
          pause 可续跑；stop 后不自动续跑，可用 start 显式重启并保留进度；resume 从上次未完成的步骤接着做；delete 只删已结束或已暂停的任务。"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("rumi-task-cli-{}", crate::protocol::nid()))
+    }
+
+    fn seed_blocked_task(data: &Path) {
+        crate::jobs::persist(
+            data,
+            "q-fiction-1",
+            "alice",
+            "fiction-worker",
+            "blocked",
+            "待确认",
+            "请选择范围",
+            crate::protocol::now_ms(),
+        );
+        let mut rec = task::TaskRecord {
+            id: "task-fiction-1".into(),
+            title: "虚构确认任务".into(),
+            goal: "确认并继续".into(),
+            status: task::TaskStatus::Blocked,
+            runner: "fiction-worker".into(),
+            source: task::TaskSource {
+                from: "alice".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            withdrawn: false,
+            step: 0,
+            question: crate::protocol::TaskQuestion {
+                id: "q-fiction-1".into(),
+                version: "v-fiction-1".into(),
+                allow_input: true,
+                options: vec![crate::protocol::TaskOption {
+                    id: "local".into(),
+                    label: "仅本地".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            answer: None,
+        });
+        task::save(data, &rec).unwrap();
+    }
+
+    #[tokio::test]
+    async fn answer_happy_path_uses_task_answer_message() {
+        let data = scratch();
+        seed_blocked_task(&data);
+        let hub = crate::hub::start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let code = entry(&[
+            "--data".into(),
+            data.display().to_string(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            hub.addr.port().to_string(),
+            "answer".into(),
+            "task-fiction-1".into(),
+            "--choice".into(),
+            "local".into(),
+        ])
+        .await;
+        assert_eq!(code, 0);
+        let rec = task::load(&data, "task-fiction-1").unwrap();
+        let answer = rec.confirmation.unwrap().answer.unwrap();
+        assert_eq!(answer.choice.as_deref(), Some("local"));
+        assert!(answer.submission_id.starts_with("cli-answer:"));
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn answer_rejects_non_owner_from_cli() {
+        let data = scratch();
+        seed_blocked_task(&data);
+        let hub = crate::hub::start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let code = entry(&[
+            "--data".into(),
+            data.display().to_string(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            hub.addr.port().to_string(),
+            "--from".into(),
+            "bob".into(),
+            "answer".into(),
+            "task-fiction-1".into(),
+            "--choice".into(),
+            "local".into(),
+        ])
+        .await;
+        assert_eq!(code, 1);
+        let rec = task::load(&data, "task-fiction-1").unwrap();
+        assert!(rec.confirmation.unwrap().answer.is_none());
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }

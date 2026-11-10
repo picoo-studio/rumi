@@ -1324,10 +1324,7 @@ mod tests {
         let col = UnicodeWidthStr::width(PROMPT) as u16;
         let x = cell_x(&term, "SYSMSG").unwrap();
         assert!(cell_x(&term, RUMI).is_some());
-        assert!(ui
-            .name_marks
-            .iter()
-            .any(|mark| mark.name == RUMI));
+        assert!(ui.name_marks.iter().any(|mark| mark.name == RUMI));
         assert_eq!(x, col, "body {x}");
         let body = cell_at(&term, "SYSMSG").unwrap();
         assert_eq!(fg_at(&term, body.0, body.1), Some(ui.palette.self_corner));

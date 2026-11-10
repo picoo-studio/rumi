@@ -3568,7 +3568,7 @@ mod tests {
     }
 
     #[test]
-    fn wip_stays_pending_until_formal_sync_without_changing_execution() {
+    fn wip_only_queued_stays_pending_without_changing_execution() {
         use super::super::task_view::{group, list_status, GROUPS};
 
         for status in ["queued", "inflight", "running", "tool-wait"] {
@@ -3602,23 +3602,27 @@ mod tests {
                         .iter()
                         .map(|task| task.id.as_str())
                         .collect::<Vec<_>>(),
-                    ["formal", "draft", "queued"]
+                    if status == "queued" {
+                        vec!["formal", "draft", "queued"]
+                    } else {
+                        vec!["draft", "formal", "queued"]
+                    }
                 );
                 assert_eq!(
                     shown
                         .iter()
                         .filter(|task| group(list_status(task)) == group("planned"))
                         .count(),
-                    2
+                    if status == "queued" { 2 } else { 1 }
                 );
                 assert_eq!(
                     shown
                         .iter()
                         .filter(|task| group(list_status(task)) == group("inflight"))
                         .count(),
-                    1
+                    if status == "queued" { 1 } else { 2 }
                 );
-                assert_eq!(shown[1], draft);
+                assert_eq!(shown[if status == "queued" { 1 } else { 0 }], draft);
                 terminal
                     .draw(|f| super::super::frame::draw(f, &mut ui))
                     .unwrap();
@@ -3640,13 +3644,27 @@ mod tests {
                         }
                     }
                     if row.contains("[WIP] draft goal") {
-                        assert_eq!(section, Some("待开始"));
+                        assert_eq!(
+                            section,
+                            Some(if status == "queued" {
+                                "待开始"
+                            } else {
+                                "运行中"
+                            })
+                        );
                         found = true;
                     }
                 }
                 assert!(found);
                 move_selection(&mut ui, 1);
-                assert_eq!(ui.tasks.selected_id(), Some("draft"));
+                assert_eq!(
+                    ui.tasks.selected_id(),
+                    Some(if status == "queued" {
+                        "draft"
+                    } else {
+                        "formal"
+                    })
+                );
                 move_selection(&mut ui, 1);
                 assert_eq!(ui.tasks.selected_id(), Some("queued"));
             }
@@ -3655,8 +3673,8 @@ mod tests {
                 .draw(|f| super::super::frame::draw(f, &mut ui))
                 .unwrap();
             let rendered = text(&terminal);
-            assert!(rendered.contains("待开始"));
-            assert!(!rendered.contains("运行中"));
+            assert_eq!(rendered.contains("待开始"), status == "queued");
+            assert_eq!(rendered.contains("运行中"), status != "queued");
             draft.title = "draft goal".into();
             draft.queue_order = 0;
             ui.tasks.sync(vec![draft.clone(), task("queued", "queued")]);
@@ -4846,7 +4864,10 @@ mod tests {
             .0;
         let (tx, mut rx) = mpsc::channel(4);
         click(&mut ui, Some(&tx), hit.x, hit.y);
-        let ClientMsg::TaskAnswer { answer: original, .. } = rx.try_recv().unwrap() else {
+        let ClientMsg::TaskAnswer {
+            answer: original, ..
+        } = rx.try_recv().unwrap()
+        else {
             panic!("wrong message")
         };
         ui.tasks
@@ -6232,12 +6253,12 @@ mod tests {
             .iter()
             .filter(|task| visible(&ui.view, task.scope, task.peer.as_deref()))
             .collect();
-        assert_eq!(State::pending_filters(&records), vec![0, 2]);
+        assert_eq!(State::pending_filters(&records), vec![0]);
         assert!(!ui
             .tasks
             .hits
             .iter()
-            .any(|(_, action)| { matches!(action, Action::PendingFilter(1 | 3 | 4 | 5)) }));
+            .any(|(_, action)| { matches!(action, Action::PendingFilter(1 | 2 | 3 | 4 | 5)) }));
         ui.tasks.sync(Vec::new());
         terminal
             .draw(|frame| super::super::frame::draw(frame, &mut ui))

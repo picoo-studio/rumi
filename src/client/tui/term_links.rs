@@ -1168,7 +1168,11 @@ fn submit_option(
         return Err("回答结果未知，请稍后再试".into());
     }
     match net {
-        Some(net) if net.try_send(ClientMsg::TaskAnswer { answer, from: None }).is_ok() => {
+        Some(net)
+            if net
+                .try_send(ClientMsg::TaskAnswer { answer, from: None })
+                .is_ok() =>
+        {
             ui.tasks
                 .mark_term_answer_sent(&target.task_id, &target.question_id);
             Ok(())

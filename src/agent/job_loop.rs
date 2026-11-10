@@ -86,6 +86,17 @@ enum Decision {
     },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct ConfirmationFulfillment {
+    pub task_id: String,
+    pub question_id: String,
+    pub version: String,
+    pub choice: Option<String>,
+    pub text: String,
+    pub evidence: String,
+}
+
 pub(crate) fn clamp_max(n: u32) -> u32 {
     n.clamp(1, MAX_CAP)
 }
@@ -193,53 +204,41 @@ pub(crate) fn question(text: &str) -> Result<Option<crate::protocol::TaskQuestio
     Ok(Some(question))
 }
 
-/// 完成结果可用 answers_confirmation 绑定原 task_id/question_id/version，并提供 text。
-pub(crate) fn answers_confirmation(
-    text: &str,
-) -> Result<Option<crate::protocol::TaskAnswer>, String> {
-    #[derive(Deserialize)]
-    struct Reply {
-        task_id: String,
-        question_id: String,
-        version: String,
-        text: String,
-    }
+pub(crate) fn answers_confirmation(text: &str) -> Result<Option<ConfirmationFulfillment>, String> {
     let Some(value) = marked_value(text)? else {
         return Ok(None);
     };
-    let Some(value) = value.get("answers_confirmation").filter(|v| !v.is_null()) else {
+    let Some(value) = value
+        .get("answers_confirmation")
+        .filter(|value| !value.is_null())
+    else {
         return Ok(None);
     };
-    let reply: Reply = serde_json::from_value(value.clone())
-        .map_err(|error| format!("答复原确认解析失败：{error}"))?;
-    if [&reply.task_id, &reply.question_id, &reply.version]
-        .iter()
-        .any(|id| id.trim().is_empty() || id.len() > 128)
-        || reply.text.trim().is_empty()
-        || reply.text.len() > 16_000
+    let payload: ConfirmationFulfillment = serde_json::from_value(value.clone())
+        .map_err(|error| format!("answers_confirmation 解析失败：{error}"))?;
+    if payload.task_id.trim().is_empty()
+        || payload.question_id.trim().is_empty()
+        || payload.version.trim().is_empty()
+        || payload.evidence.trim().is_empty()
     {
-        return Err("答复原确认须绑定任务、问题及版本，并提供非空文本（最多16000字节）".into());
+        return Err("answers_confirmation 缺少 task_id/question_id/version/evidence".into());
     }
-    Ok(Some(crate::protocol::TaskAnswer {
-        task_id: reply.task_id,
-        question_id: reply.question_id,
-        version: reply.version,
-        text: reply.text,
-        ..Default::default()
-    }))
+    Ok(Some(payload))
 }
 
+/// 完成标记里的 acceptance_result：兑现原确认前用来校验兑现方自身验收。
 pub(crate) fn acceptance_results(
     text: &str,
 ) -> Result<Option<Vec<crate::protocol::AcceptanceResult>>, String> {
     let Some(value) = marked_value(text)? else {
         return Ok(None);
     };
-    let Some(results) = value.get("acceptance_result") else {
+    let Some(results) = value.get("acceptance_result").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let results: Vec<crate::protocol::AcceptanceResult> = serde_json::from_value(results.clone())
-        .map_err(|error| format!("验收回报解析失败：{error}"))?;
+    let results: Vec<crate::protocol::AcceptanceResult> =
+        serde_json::from_value(results.clone())
+            .map_err(|error| format!("验收回报解析失败：{error}"))?;
     crate::protocol::validate_acceptance_results(&results)?;
     Ok(Some(results))
 }
@@ -290,10 +289,7 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                 return recover(&error);
             }
             if matches!(decision, Decision::Done) {
-                let marker_kind = value
-                    .as_ref()
-                    .map(|v| field(v, "kind"))
-                    .unwrap_or_default();
+                let marker_kind = value.as_ref().map(|v| field(v, "kind")).unwrap_or_default();
                 if marker_kind != "task" {
                     return recover("完成态缺少明确 kind；RUMI_LOOP 必须包含 kind=\"task\"");
                 }
@@ -302,38 +298,40 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                 }
             }
             match decision {
-            Decision::Continue { .. } | Decision::Handoff { .. } => {
-                settle_continue(decision, input, max, &reason)
-            }
-            Decision::Blocked { reason: ref blocked_reason } => {
-                let public = public_text(input.text);
-                if external_blocker(blocked_reason)
-                    || external_blocker(&reason)
-                    || external_blocker(&public)
-                {
-                    apply(decision, input.iter, max)
-                } else if value
-                    .as_ref()
-                    .is_some_and(|v| field(v, "blocker_kind") == "technical")
-                    || technical_obstacle(blocked_reason)
-                    || technical_obstacle(&reason)
-                    || technical_obstacle(&public)
-                {
-                    let error = if blocked_reason.trim().is_empty() {
-                        if reason.is_empty() {
-                            public
-                        } else {
-                            reason.clone()
-                        }
-                    } else {
-                        blocked_reason.clone()
-                    };
-                    recover(&error)
-                } else {
-                    apply(decision, input.iter, max)
+                Decision::Continue { .. } | Decision::Handoff { .. } => {
+                    settle_continue(decision, input, max, &reason)
                 }
-            }
-            _ => apply(decision, input.iter, max),
+                Decision::Blocked {
+                    reason: ref blocked_reason,
+                } => {
+                    let public = public_text(input.text);
+                    if external_blocker(blocked_reason)
+                        || external_blocker(&reason)
+                        || external_blocker(&public)
+                    {
+                        apply(decision, input.iter, max)
+                    } else if value
+                        .as_ref()
+                        .is_some_and(|v| field(v, "blocker_kind") == "technical")
+                        || technical_obstacle(blocked_reason)
+                        || technical_obstacle(&reason)
+                        || technical_obstacle(&public)
+                    {
+                        let error = if blocked_reason.trim().is_empty() {
+                            if reason.is_empty() {
+                                public
+                            } else {
+                                reason.clone()
+                            }
+                        } else {
+                            blocked_reason.clone()
+                        };
+                        recover(&error)
+                    } else {
+                        apply(decision, input.iter, max)
+                    }
+                }
+                _ => apply(decision, input.iter, max),
             }
         }
         Ok(None) => {
@@ -1172,7 +1170,30 @@ mod tests {
         assert!(!is_task("RUMI_LOOP invalid"));
     }
 
-
+    #[test]
+    fn answers_confirmation_requires_structured_ids_and_evidence() {
+        let text = r#"ok
+RUMI_LOOP {"kind":"task","decision":"done","answers_confirmation":{"task_id":"t1","question_id":"q1","version":"v1","choice":"scope-local","text":"仅本地","evidence":"job://x-1#acceptance"}}"#;
+        assert_eq!(
+            answers_confirmation(text).unwrap(),
+            Some(ConfirmationFulfillment {
+                task_id: "t1".into(),
+                question_id: "q1".into(),
+                version: "v1".into(),
+                choice: Some("scope-local".into()),
+                text: "仅本地".into(),
+                evidence: "job://x-1#acceptance".into(),
+            })
+        );
+        assert!(answers_confirmation(
+            r#"RUMI_LOOP {"kind":"task","decision":"done","answers_confirmation":{"task_id":"t1","question_id":"q1","version":"","evidence":"job://x-1"}}"#
+        )
+        .is_err());
+        assert_eq!(
+            answers_confirmation(r#"RUMI_LOOP {"kind":"task","decision":"done"}"#).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn marker_continue_handoff_and_cap() {
