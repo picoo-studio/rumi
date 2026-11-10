@@ -726,6 +726,7 @@ mod tests {
             peer: None,
             from: "alice".into(),
             runner: "worker".into(),
+            execution_device: String::new(),
             title: "goal".into(),
             status: "inflight".into(),
             result: String::new(),

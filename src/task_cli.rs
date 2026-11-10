@@ -166,12 +166,20 @@ fn list(data: &Path, limit: usize) -> i32 {
             rec.id,
             crate::jobs::control::effective(rec.status.as_str(), &rec.result, Some(&rec)),
             crate::jobs::task::tier_from_priority(rec.priority).code(),
-            rec.runner,
+            execution_label(&rec),
             progress,
             rec.title
         );
     }
     0
+}
+
+fn execution_label(rec: &task::TaskRecord) -> String {
+    if rec.execution_device.is_empty() {
+        rec.runner.clone()
+    } else {
+        format!("{}@{}", rec.runner, rec.execution_device)
+    }
 }
 
 pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
@@ -184,6 +192,9 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
         rec.resources.join(", "),
         rec.goal.trim()
     );
+    if !rec.execution_device.is_empty() {
+        out.push_str(&format!("执行者：{}\n", execution_label(rec)));
+    }
     if !rec.depends_on.is_empty() {
         out.push_str(&format!("依赖：{}\n", rec.depends_on.join(", ")));
     }
@@ -435,6 +446,20 @@ mod tests {
 
     fn scratch() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("rumi-task-cli-{}", crate::protocol::nid()))
+    }
+
+    #[test]
+    fn execution_device_is_shown_from_record_without_guessing_runner() {
+        let mut rec = task::TaskRecord {
+            runner: "fiction-worker".into(),
+            execution_device: "mist-island".into(),
+            ..Default::default()
+        };
+        assert_eq!(execution_label(&rec), "fiction-worker@mist-island");
+        assert!(render_record(&rec).contains("执行者：fiction-worker@mist-island"));
+        rec.execution_device.clear();
+        assert_eq!(execution_label(&rec), "fiction-worker");
+        assert!(!render_record(&rec).contains("执行者："));
     }
 
     fn seed_blocked_task(data: &Path) {

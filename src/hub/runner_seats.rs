@@ -540,6 +540,7 @@ impl Inner {
             );
             job.life = Life::Queued;
             job.host.clear();
+            job.execution_device.clear();
             job.answer.clear();
             job.execution = Default::default();
             job.status = "执行端断线，已回到任务池".into();

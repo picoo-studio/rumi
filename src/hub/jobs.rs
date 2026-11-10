@@ -247,6 +247,7 @@ impl Inner {
                         parent: &job.parent,
                         from: &job.asker,
                         runner: &runner,
+                        execution_device: &job.execution_device,
                         phase,
                         text: &job.text,
                         result,
@@ -317,9 +318,11 @@ impl Inner {
                             == Some(&task.id)
                 }) {
                     task.job_id = active.id.clone();
+                    task.runner = shown_runner(active);
                     task.status = "inflight".into();
                 }
                 if let Some(job) = self.jobs.get(&task.job_id) {
+                    task.execution_device = job.execution_device.clone();
                     task.priority = job.priority;
                     task.resources = job.resources.clone();
                     if job.life == Life::Queued {
@@ -1353,6 +1356,7 @@ impl Inner {
                 asker: asker.to_string(),
                 runner: runner.to_string(),
                 host,
+                execution_device: String::new(),
                 to,
                 goal: flags.goal.unwrap_or_else(|| text.clone()),
                 text,
@@ -1551,10 +1555,16 @@ impl Inner {
         if let Some(job) = self.jobs.get_mut(id) {
             job.life = Life::Inflight;
             job.host = host.clone();
+            job.execution_device = self
+                .seats
+                .get(&host)
+                .map(|seat| seat.device.clone())
+                .unwrap_or_default();
         }
         if queued {
             if let Err(message) = self.save_queue() {
                 self.jobs.get_mut(id).unwrap().life = Life::Queued;
+                self.jobs.get_mut(id).unwrap().execution_device.clear();
                 self.send_person(&asker, &ServerMsg::Err { message });
                 return;
             }

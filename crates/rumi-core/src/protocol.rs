@@ -983,6 +983,9 @@ pub struct Task {
     pub peer: Option<String>,
     pub from: String,
     pub runner: String,
+    /// Device of the execution connection selected by the hub; empty if unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub execution_device: String,
     pub title: String,
     pub status: String,
     pub result: String,

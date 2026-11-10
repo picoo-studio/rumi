@@ -122,6 +122,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execution_device_follows_selected_connection_and_survives_completion() {
+        let data = std::env::temp_dir().join(format!("rumi-execution-device-{}", nid()));
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = hub.inner.lock().await;
+            let mut hosts = Vec::new();
+            for device in ["mist-island", "kite-garden"] {
+                let (host, _) = inner
+                    .join(
+                        &Outbox::new(),
+                        ClientMsg::Join {
+                            name: "fiction-owner".into(),
+                            token: String::new(),
+                            agent: true,
+                            editor: true,
+                            silent: false,
+                            device: device.into(),
+                            client_kind: ClientKind::Desktop,
+                            session: String::new(),
+                        },
+                    )
+                    .unwrap();
+                hosts.push(host);
+            }
+            inner.editor = Some(hosts[1].clone());
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.loop_on = false;
+            flags.resources = vec!["fiction-device-resource".into()];
+            let id = inner
+                .assign(
+                    RUMI,
+                    Scope::Room,
+                    "fiction-requester",
+                    None,
+                    "fiction device verification".into(),
+                    flags,
+                )
+                .unwrap();
+            assert_eq!(inner.jobs[&id].host, hosts[1]);
+            assert_eq!(inner.jobs[&id].execution_device, "kite-garden");
+            let rec = crate::jobs::task::load(&data, &id).unwrap();
+            assert_eq!(rec.runner, RUMI);
+            assert_eq!(rec.execution_device, "kite-garden");
+            inner.task_subscribers.insert(hosts[0].clone());
+            inner.publish_tasks();
+            let snapshot = || {
+                let out = &inner.clients[&hosts[0]];
+                out.inner
+                    .lock()
+                    .unwrap()
+                    .q
+                    .iter()
+                    .rev()
+                    .find_map(|item| {
+                        match serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap() {
+                            ServerMsg::Tasks { tasks, .. } => {
+                                tasks.into_iter().find(|t| t.id == id)
+                            }
+                            _ => None,
+                        }
+                    })
+                    .unwrap()
+            };
+            assert_eq!(snapshot().execution_device, "kite-garden");
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.loop_on = false;
+            flags.resources = vec!["fiction-device-resource".into()];
+            let queued = inner
+                .assign(
+                    RUMI,
+                    Scope::Room,
+                    "fiction-requester",
+                    None,
+                    "fiction queued device verification".into(),
+                    flags,
+                )
+                .unwrap();
+            assert!(inner.jobs[&queued].life == Life::Queued);
+            assert_eq!(inner.jobs[&queued].host, hosts[1]);
+            assert!(inner.jobs[&queued].execution_device.is_empty());
+            assert!(crate::jobs::task::load(&data, &queued)
+                .unwrap()
+                .execution_device
+                .is_empty());
+            inner.editor = Some(hosts[0].clone());
+            inner.finish_inflight(&hosts[1], &id, Phase::Done, "fiction completed".into());
+            let rec = crate::jobs::task::load(&data, &id).unwrap();
+            assert_eq!(rec.execution_device, "kite-garden");
+            assert!(inner.jobs[&queued].life == Life::Inflight);
+            assert_eq!(inner.jobs[&queued].execution_device, "mist-island");
+            assert_eq!(
+                crate::jobs::task::load(&data, &queued)
+                    .unwrap()
+                    .execution_device,
+                "mist-island"
+            );
+            inner.seats.clear();
+            inner.finish_inflight(&hosts[0], &queued, Phase::Done, "fiction completed".into());
+            let rows = crate::jobs::query(
+                &data,
+                &crate::jobs::JobQuery {
+                    id: None,
+                    limit: usize::MAX,
+                },
+            );
+            let tasks = crate::jobs::task::view(&data, &rows, "fiction-requester");
+            let task = tasks.iter().find(|task| task.id == id).unwrap();
+            assert_eq!(task.execution_device, "kite-garden");
+            assert_eq!(task.status, "done");
+            let task = tasks.iter().find(|task| task.id == queued).unwrap();
+            assert_eq!(task.execution_device, "mist-island");
+            assert_eq!(task.status, "done");
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn task_pool_tracks_three_slots_queue_tool_lifecycle_and_release() {
         let data = std::env::temp_dir().join(format!("rumi-pool-{}", nid()));
         let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())

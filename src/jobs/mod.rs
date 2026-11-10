@@ -196,6 +196,7 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
                 peer,
                 from: origin.from.clone(),
                 runner: row.runner.clone(),
+                execution_device: String::new(),
                 title: crate::agent::prompt::clip_head(&origin.task, 600),
                 status: row.phase.clone(),
                 result: crate::agent::prompt::clip_ends(&row.result, 2000),

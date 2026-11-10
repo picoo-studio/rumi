@@ -252,6 +252,7 @@ pub struct TaskRecord {
     pub kind: TaskKind,
     pub scope: String,
     pub runner: String,
+    pub execution_device: String,
     pub priority: i32,
     pub resources: Vec<String>,
     pub depends_on: Vec<String>,
@@ -736,6 +737,7 @@ pub struct JobEvent<'a> {
     pub parent: &'a str,
     pub from: &'a str,
     pub runner: &'a str,
+    pub execution_device: &'a str,
     pub phase: &'a str,
     pub text: &'a str,
     pub result: &'a str,
@@ -1197,6 +1199,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     if !confirmation_review {
         rec.runner = ev.runner.to_string();
+        rec.execution_device = ev.execution_device.to_string();
     }
     if ev.phase == "cleared" {
         rec.pending.clear();
@@ -1755,6 +1758,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             task.acceptance_result = rec.acceptance_result.clone();
             task.confirmation = rec.confirmation.clone();
             task.iteration = rec.iteration.or(task.iteration);
+            task.execution_device = rec.execution_device.clone();
             if super::control::pending_confirmation(rec).is_some() {
                 task.runner = rec.runner.clone();
                 task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
@@ -1802,6 +1806,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             peer,
             from: row.from.clone(),
             runner: row.runner.clone(),
+            execution_device: String::new(),
             title,
             status: row.phase.clone(),
             result: crate::agent::prompt::clip_ends(&row.result, 2000),
