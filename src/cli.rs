@@ -31,6 +31,7 @@ struct Args {
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    let raw = client_args_with_preferred_hub(raw)?;
     if raw.len() == 1 && matches!(raw.first().map(String::as_str), Some("--version" | "-V")) {
         println!("rumi {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -166,6 +167,61 @@ fn restart_self() -> Result<(), Box<dyn std::error::Error>> {
 
 fn parse_args() -> Result<Args, String> {
     parse_args_from(std::env::args().skip(1))
+}
+
+fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, String> {
+    let Some(command @ ("send" | "task" | "cron")) = raw.first().map(String::as_str) else {
+        return Ok(raw);
+    };
+    let mut data = None;
+    let mut explicit_host = false;
+    let mut explicit_port = false;
+    let mut explicit_token = false;
+    let mut action = None;
+    let mut it = raw.iter().skip(1);
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "-h" | "--help" => return Ok(raw),
+            "--host" | "--port" | "--token" | "--data" => {
+                let value = it.next().ok_or_else(|| format!("缺少 {flag}"))?;
+                match flag.as_str() {
+                    "--host" => explicit_host = true,
+                    "--port" => explicit_port = true,
+                    "--token" => explicit_token = true,
+                    "--data" => data = Some(value.as_str()),
+                    _ => unreachable!(),
+                }
+            }
+            "--json" if command == "task" => {}
+            "--no-wait" | "--loop" | "--no-loop" | "--clear-resources" | "--clear-depends-on" => {}
+            flag if flag.starts_with("--") => {
+                // Skip option values so a literal "--host" or "--help" is not a flag.
+                it.next();
+            }
+            word => {
+                action.get_or_insert(word);
+            }
+        }
+    }
+    // jobs/log and task/cron list/show read local records, not a Hub connection.
+    if explicit_host || (command != "send" && matches!(action, None | Some("list" | "show"))) {
+        return Ok(raw);
+    }
+    let hub = crate::client::device::load_preferred_hub(&data_dir(data))?;
+    if let Some(host) = hub.host {
+        raw.extend(["--host".into(), host]);
+    }
+    if !explicit_port {
+        if let Some(port) = hub.port {
+            raw.extend(["--port".into(), port.to_string()]);
+        }
+    }
+    if !explicit_token {
+        if let Some(token) = hub.token {
+            raw.extend(["--token".into(), token]);
+        }
+    }
+    Ok(raw)
 }
 
 fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -329,6 +385,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --token TOKEN         共享口令，覆盖偏好配置
   --data DIR            数据目录，默认 ~/.rumi，也可用 RUMI_DATA
                         客户端未传 --host 时读取其 prefer-hub.json；
+                        含 send、task/cron 联网动作；jobs/log 等本地读取不连 hub。
                         未配置 host 时默认 127.0.0.1，serve 不读取偏好
 
 客户端选项
@@ -870,6 +927,185 @@ mod tests {
                 .into_iter()
                 .chain(flags.iter().map(|s| s.to_string())),
         )
+    }
+
+    fn preferred_subcommand_args(data: &Path, flags: &[&str]) -> Result<Vec<String>, String> {
+        let mut raw: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
+        raw.extend(["--data".into(), data.to_string_lossy().into_owned()]);
+        client_args_with_preferred_hub(raw)
+    }
+
+    #[test]
+    fn preferred_hub_subcommands_inherit_endpoint_and_respect_overrides() {
+        let dir = scratch();
+        std::fs::write(
+            dir.join("prefer-hub.json"),
+            r#"{"host":"pool.example.invalid","port":18787,"token":"fictional-token"}"#,
+        )
+        .unwrap();
+        for command in ["send", "task", "cron"] {
+            let args = preferred_subcommand_args(&dir, &[command, "run", "fictional-id"]).unwrap();
+            assert_eq!(
+                &args[args.len() - 6..],
+                [
+                    "--host",
+                    "pool.example.invalid",
+                    "--port",
+                    "18787",
+                    "--token",
+                    "fictional-token"
+                ]
+            );
+            let args = preferred_subcommand_args(
+                &dir,
+                &[
+                    command,
+                    "run",
+                    "fictional-id",
+                    "--port",
+                    "19876",
+                    "--token",
+                    "",
+                ],
+            )
+            .unwrap();
+            assert_eq!(&args[args.len() - 2..], ["--host", "pool.example.invalid"]);
+            assert_eq!(args.iter().filter(|s| *s == "--port").count(), 1);
+            assert_eq!(args.iter().filter(|s| *s == "--token").count(), 1);
+
+            let args = preferred_subcommand_args(
+                &dir,
+                &[
+                    command,
+                    "run",
+                    "fictional-id",
+                    "--host",
+                    "other.example.invalid",
+                ],
+            )
+            .unwrap();
+            assert!(!args
+                .iter()
+                .any(|s| matches!(s.as_str(), "--port" | "--token")));
+        }
+        std::fs::write(
+            dir.join("prefer-hub.json"),
+            r#"{"token":"fictional-token"}"#,
+        )
+        .unwrap();
+        let args = preferred_subcommand_args(&dir, &["send", "fictional request"]).unwrap();
+        assert_eq!(&args[args.len() - 2..], ["--token", "fictional-token"]);
+        assert!(!args
+            .iter()
+            .any(|s| matches!(s.as_str(), "--host" | "--port")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preferred_hub_subcommands_distinguish_flags_from_values_and_local_reads() {
+        let dir = scratch();
+        std::fs::write(
+            dir.join("prefer-hub.json"),
+            r#"{"host":"pool.example.invalid","token":"fictional-token"}"#,
+        )
+        .unwrap();
+        for flags in [
+            vec!["send", "--from", "--host", "fictional request"],
+            vec!["task", "answer", "fictional-id", "--text", "--help"],
+            vec!["task", "pause", "fictional-id", "--json"],
+            vec!["cron", "update", "fictional-id", "--json", "--host"],
+        ] {
+            let args = preferred_subcommand_args(&dir, &flags).unwrap();
+            assert_eq!(&args[args.len() - 2..], ["--token", "fictional-token"]);
+        }
+        std::fs::write(dir.join("prefer-hub.json"), "invalid json").unwrap();
+        for flags in [
+            vec!["send", "--help"],
+            vec![
+                "send",
+                "--host",
+                "other.example.invalid",
+                "fictional request",
+            ],
+            vec!["task", "list"],
+            vec!["task", "--json", "show", "fictional-id"],
+            vec!["cron", "show", "fictional-id"],
+            vec!["jobs"],
+            vec!["log", "fictional-id"],
+            vec!["serve"],
+        ] {
+            let args = preferred_subcommand_args(&dir, &flags).unwrap();
+            assert_eq!(args.len(), flags.len() + 2);
+        }
+        assert!(preferred_subcommand_args(&dir, &["send", "fictional request"]).is_err());
+        assert!(preferred_subcommand_args(&dir, &["task", "pause", "fictional-id"]).is_err());
+        assert!(preferred_subcommand_args(&dir, &["cron", "pause", "fictional-id"]).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn preferred_hub_send_authenticates_without_explicit_token() {
+        use crate::protocol::ServerMsg;
+        use rumi_core::client::{Client, Join};
+
+        let dir = scratch();
+        let hub = start_hub("127.0.0.1", 0, "fictional-token".into(), dir.clone())
+            .await
+            .unwrap();
+        let port = hub.addr.port();
+        std::fs::write(
+            dir.join("prefer-hub.json"),
+            serde_json::json!({
+                "host": "127.0.0.1", "port": port, "token": "fictional-token"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut runner = Client::connect("127.0.0.1", port).await.unwrap();
+        let mut join = Join::chat("fictional-runner", "fictional-token");
+        join.agent = true;
+        runner.join(join).await.unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(2), runner.recv())
+                .await
+                .unwrap(),
+            Some(Ok(ServerMsg::Ok { .. }))
+        ));
+        let args = preferred_subcommand_args(
+            &dir,
+            &[
+                "send",
+                "--to",
+                "fictional-runner",
+                "--from",
+                "fictional-source",
+                "--no-wait",
+                "--no-loop",
+                "--timeout",
+                "2",
+                "fictional request",
+            ],
+        )
+        .unwrap();
+        assert_eq!(crate::client::send::entry(&args[1..]).await, 0);
+        timeout(Duration::from_secs(2), async {
+            loop {
+                match runner.recv().await.unwrap().unwrap() {
+                    ServerMsg::Job { text, asker, .. } => {
+                        assert_eq!(text, "fictional request");
+                        assert_eq!(asker, "fictional-source");
+                        break;
+                    }
+                    ServerMsg::Err { message } => panic!("{message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(runner);
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
