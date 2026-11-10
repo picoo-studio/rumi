@@ -30,7 +30,8 @@ SHA-256 防止损坏，不替代发布者签名；信任边界为 GitHub HTTPS �
 现有进程继续运行旧映像，用户另行重启后使用新版本。**不接入 `/update`，不自动重启
 或停止 Hub/TUI**；原 `/update` 的本地编译流程不变。
 
-发布在**私有源码仓库**的 `Desktop production assets` Actions 中手动触发：
+发布在**私有源码仓库**的 `Desktop production assets` Actions 中手动触发，
+或推送指向发布提交的 `desktop-v<版本号>` 标签（首次发布无需先合入默认分支）：
 先提高 `Cargo.toml` 版本并提交锁文件，三平台执行定向测试和 release 构建；
 检查产物 `--version`、大小和 SHA-256 后，只将三份二进制、`SHA256SUMS` 和
 `latest.json` 推入公开资产仓库。清单地址固定，二进制 URL 固定到资产提交。

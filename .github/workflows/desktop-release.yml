@@ -2,6 +2,9 @@ name: Desktop production assets
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'desktop-v*'
 
 permissions:
   contents: read
