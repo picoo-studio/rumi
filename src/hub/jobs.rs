@@ -1413,6 +1413,25 @@ impl Inner {
         } else {
             runner.trim()
         };
+        if flags.edit
+            && flags.rumi
+            && crate::protocol::device_agent_parts(runner).is_some_and(|(_, device, _)| {
+                !crate::client::device::device_has_role(
+                    &self.data,
+                    &device,
+                    super::scheduler::RUMI_DEV_ROLE,
+                )
+            })
+        {
+            self.review_error(
+                asker,
+                &format!(
+                    "设备不具备 {} 职能，拒收 rumi 仓库修改任务",
+                    super::scheduler::RUMI_DEV_ROLE
+                ),
+            );
+            return None;
+        }
         let host = match self.runner_host(runner) {
             Some(host) => host,
             None if crate::protocol::device_agent_parts(runner)
@@ -1593,7 +1612,7 @@ impl Inner {
         let Some(job) = self.jobs.get(id) else {
             return Ok(None);
         };
-        let Some(host) = self.runner_host(&shown_runner(job)) else {
+        let Some(host) = self.runner_host_for_job(job) else {
             return Ok(None);
         };
         let runner = job.runner.clone();

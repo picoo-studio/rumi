@@ -676,6 +676,27 @@ fn device_dimension_enabled(ui: &UiState) -> bool {
     live.len() > 1
 }
 
+fn device_roles(ui: &UiState, device: &str) -> Vec<String> {
+    let mut roles: Vec<String> = ui
+        .devices
+        .iter()
+        .filter(|seat| seat.device == device)
+        .flat_map(|seat| seat.roles.iter().cloned())
+        .collect();
+    roles.sort();
+    roles.dedup();
+    roles
+}
+
+fn device_label_with_roles(ui: &UiState, device: &str) -> String {
+    let roles = device_roles(ui, device);
+    if roles.is_empty() {
+        device.to_string()
+    } else {
+        format!("{device}[{}]", roles.join(","))
+    }
+}
+
 fn task_execution_label(ui: &UiState, task: &Task) -> Option<String> {
     if let Some((owner, device, agent)) = crate::protocol::device_agent_parts(&task.runner) {
         if owner == "*" {
@@ -749,9 +770,14 @@ fn draw_target_filters(frame: &mut Frame, ui: &mut UiState, area: Rect, devices:
     );
     let labels: Vec<String> = std::iter::once("全部".to_string())
         .chain(if devices {
-            ui.tasks.devices.clone()
+            ui.tasks
+                .devices
+                .iter()
+                .map(|device| device_label_with_roles(ui, device))
+                .collect::<Vec<_>>()
+                .into_iter()
         } else {
-            ui.tasks.agents.clone()
+            ui.tasks.agents.clone().into_iter()
         })
         .collect();
     let titles: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -1402,7 +1428,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                         } else {
                             task.execution_device.clone()
                         };
-                        format!("@{device} · ")
+                        let shown = device_label_with_roles(ui, &device);
+                        format!("@{shown} · ")
                     })
                     .unwrap_or_default(),
             );
@@ -7886,6 +7913,7 @@ mod tests {
                 name: "test-owner".into(),
                 device: device.into(),
                 kind: ClientKind::Desktop,
+                roles: Vec::new(),
             })
             .collect();
         let mut records = Vec::new();
@@ -7899,6 +7927,7 @@ mod tests {
             t.execution_device = device.into();
             records.push(t);
         }
+
         ui.tasks.sync(records);
         set_page(&mut ui, Page::Tasks);
         let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
@@ -7930,6 +7959,29 @@ mod tests {
         for _ in 0..4 {
             move_selection(&mut ui, 1);
             assert_eq!(ui.tasks.selected_id(), Some("third"));
+        }
+
+        #[test]
+        fn task_page_shows_device_roles_in_filters() {
+            let mut ui = super::super::tests::sample();
+            ui.devices = vec![Device {
+                name: "test-owner".into(),
+                device: "mist-island".into(),
+                kind: ClientKind::Desktop,
+                roles: vec!["rumi-dev".into()],
+            }];
+            let mut t = task("role", "queued");
+            t.runner =
+                crate::protocol::device_agent_target("test-owner", "mist-island", "test-agent");
+            t.execution_device = "mist-island".into();
+            ui.tasks.sync(vec![t]);
+            set_page(&mut ui, Page::Tasks);
+            let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let rendered = text(&terminal);
+            assert!(rendered.contains("mist-island[rumi-dev]"), "{rendered}");
         }
         let bar = ui.tasks.device_bar;
         assert!(wheel(&mut ui, bar.x, bar.y, MouseEventKind::ScrollUp));
@@ -7963,6 +8015,7 @@ mod tests {
             name: "test-owner".into(),
             device: "mist-island".into(),
             kind: ClientKind::Desktop,
+            roles: Vec::new(),
         }];
         let mut t = task("single", "queued");
         t.runner = crate::protocol::device_agent_target("test-owner", "mist-island", "test-agent");
@@ -8037,11 +8090,13 @@ mod tests {
                 name: "helper".into(),
                 device: "mist-island".into(),
                 kind: ClientKind::Desktop,
+                roles: Vec::new(),
             },
             Device {
                 name: "other".into(),
                 device: "kite-garden".into(),
                 kind: ClientKind::Desktop,
+                roles: Vec::new(),
             },
         ];
         ui.tasks.sync(vec![t]);
@@ -8073,6 +8128,7 @@ mod tests {
             name: "alice".into(),
             device: "kite-garden".into(),
             kind: ClientKind::Desktop,
+            roles: Vec::new(),
         }];
         ui.tasks.sync(vec![t]);
         set_page(&mut ui, Page::Tasks);
@@ -8099,6 +8155,7 @@ mod tests {
                         name: "fiction-owner".into(),
                         device: device.into(),
                         kind: ClientKind::Desktop,
+                        roles: Vec::new(),
                     })
                     .collect();
                 let mut record = task("device", status);

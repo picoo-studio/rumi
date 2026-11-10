@@ -71,7 +71,12 @@ fn device_target_label(ui: &UiState, target: &str) -> String {
             crate::protocol::device_agent_target(&seat.name, &seat.device, "")
         );
         if let Some(agent) = target.strip_prefix(&prefix) {
-            return format!("{agent} · 设备 {} · {}", seat.device, seat.name);
+            let roles = if seat.roles.is_empty() {
+                String::new()
+            } else {
+                format!(" · roles {}", seat.roles.join(","))
+            };
+            return format!("{agent} · 设备 {} · {}{}", seat.device, seat.name, roles);
         }
     }
     let mut parts = target.split('/');

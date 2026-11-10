@@ -143,7 +143,13 @@ pub(super) async fn run_plain(
             &job.asker,
             &job.text,
         );
-        let opts = packed(bin, cwd, prompt, "chat", turn_rec_with_relay(&job, relay.clone()));
+        let opts = packed(
+            bin,
+            cwd,
+            prompt,
+            "chat",
+            turn_rec_with_relay(&job, relay.clone()),
+        );
         finish(
             &net,
             &job,

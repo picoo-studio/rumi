@@ -75,7 +75,10 @@ async fn runner_turn_chunks_are_ordered_and_replayed_without_duplication() {
         .next()
         .unwrap();
     assert!(body.contains("--- source"), "{body}");
-    assert!(body.contains("runner=worker device=fiction-device"), "{body}");
+    assert!(
+        body.contains("runner=worker device=fiction-device"),
+        "{body}"
+    );
     assert!(body.contains("ABC"), "{body}");
     assert!(!body.contains("IGNORED"), "{body}");
     hub.shutdown().await;

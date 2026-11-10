@@ -561,7 +561,10 @@ mod tests {
             let pool = inner.task_pool("fiction-owner");
             assert_eq!(pool.devices.len(), 2);
             assert_eq!(
-                pool.devices.iter().map(|device| device.slots.len()).sum::<usize>(),
+                pool.devices
+                    .iter()
+                    .map(|device| device.slots.len())
+                    .sum::<usize>(),
                 crate::protocol::BACKGROUND_SLOTS * 2
             );
             assert_eq!(pool.slots.len(), crate::protocol::BACKGROUND_SLOTS);

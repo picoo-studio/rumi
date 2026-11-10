@@ -248,7 +248,6 @@ fn extract_evidence(text: &mut String) -> Vec<Detail> {
                     Ok(session) => aide_evidence(&mut evidence, &session),
                     Err(_) => evidence.push(Detail::Meta("AIDE 证据格式错误".into())),
                 }
-
             }
             continue;
         }
@@ -298,7 +297,8 @@ fn turn_file(data: &std::path::Path, job_id: &str) -> Option<PathBuf> {
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let name = entry.file_name().into_string().ok()?;
-            name.ends_with(&format!("-{job_id}")).then(|| (name, entry.path()))
+            name.ends_with(&format!("-{job_id}"))
+                .then(|| (name, entry.path()))
         })
         .collect();
     matched.sort_by(|a, b| a.0.cmp(&b.0));
@@ -322,6 +322,24 @@ fn turn_text(task: &Task) -> Option<String> {
         }
     }
     None
+}
+
+fn turn_lines(full: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip_meta = false;
+    for line in full.lines() {
+        if line.starts_with("--- ") {
+            skip_meta = matches!(line.trim(), "--- source" | "--- relay");
+            if skip_meta {
+                continue;
+            }
+        }
+        if skip_meta {
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    out
 }
 
 fn aide_evidence(out: &mut Vec<Detail>, session: &crate::evidence::AideSession) {
@@ -415,6 +433,38 @@ fn aide_task_detail_only_renders_three_fields_and_keeps_checks_unverified() {
     }
     assert!(rows.contains(&Detail::Head("Todos 0/1".into())));
     assert!(task.acceptance_result.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn turn_lines_hides_relay_source_and_done_sections() {
+    let full = "head\n--- source\nrunner=worker device=remote\n--- events\n{\"type\":\"assistant.message\"}\n--- relay\ndone\n--- result\nok\n";
+    assert_eq!(
+        turn_lines(full),
+        vec![
+            "head".to_string(),
+            "--- events".to_string(),
+            "{\"type\":\"assistant.message\"}".to_string(),
+            "--- result".to_string(),
+            "ok".to_string()
+        ]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn turn_lines_keeps_regular_sections_unchanged() {
+    let full = "head\n--- prompt\nask\n--- result\ndone\n";
+    assert_eq!(
+        turn_lines(full),
+        vec![
+            "head".to_string(),
+            "--- prompt".to_string(),
+            "ask".to_string(),
+            "--- result".to_string(),
+            "done".to_string()
+        ]
+    );
 }
 
 /// 目标置顶，进展和决策归入步骤；旧问题无步骤归属时仍可展示。
@@ -706,7 +756,7 @@ pub(super) fn detail(
     if let Some(full) = turn_text(task) {
         out.push(Detail::Blank);
         out.push(Detail::Head("执行全文".into()));
-        for line in full.lines() {
+        for line in turn_lines(&full) {
             out.push(Detail::Body(line.to_string()));
         }
     }
