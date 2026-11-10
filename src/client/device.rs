@@ -188,6 +188,7 @@ pub(crate) struct LinkedDevices {
     pub synced_ms: u64,
     pub devices: Vec<String>,
     pub roles: BTreeMap<String, Vec<String>>,
+    pub mcp_servers: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -224,21 +225,26 @@ pub(crate) fn load_linked_devices(data: &Path) -> LinkedDevices {
             synced_ms,
             devices,
             roles: BTreeMap::new(),
+            mcp_servers: BTreeMap::new(),
         },
     };
     linked.devices = normalize_devices(linked.devices);
     linked.roles = normalize_roles(linked.roles, &linked.devices);
+    linked.mcp_servers = normalize_mcp_servers(linked.mcp_servers, &linked.devices);
     linked
 }
 
 pub(crate) fn save_linked_devices(data: &Path, devices: Vec<String>) -> Result<usize, String> {
     let list = normalize_devices(devices);
-    let roles = normalize_roles(load_linked_devices(data).roles, &list);
+    let linked = load_linked_devices(data);
+    let roles = normalize_roles(linked.roles, &list);
+    let mcp_servers = normalize_mcp_servers(linked.mcp_servers, &list);
 
     let payload = LinkedDevices {
         synced_ms: crate::protocol::now_ms(),
         devices: list,
         roles,
+        mcp_servers,
     };
     let bytes =
         serde_json::to_vec(&payload).map_err(|e| format!("序列化 linked-devices 失败: {e}"))?;
@@ -297,6 +303,7 @@ pub(crate) fn set_device_roles(
         linked.roles.insert(device.clone(), roles);
     }
     linked.roles = normalize_roles(std::mem::take(&mut linked.roles), &linked.devices);
+    linked.mcp_servers = normalize_mcp_servers(std::mem::take(&mut linked.mcp_servers), &linked.devices);
     linked.synced_ms = crate::protocol::now_ms();
     let bytes =
         serde_json::to_vec(&linked).map_err(|e| format!("序列化 linked-devices 失败: {e}"))?;
@@ -309,6 +316,121 @@ pub(crate) fn set_device_roles(
         format!("写入配置失败: {e}")
     })?;
     Ok(())
+}
+
+pub(crate) fn device_mcp_servers(data: &Path, device: &str) -> Vec<String> {
+    let device = normalize_device(device);
+    if device.is_empty() {
+        return Vec::new();
+    }
+    load_linked_devices(data)
+        .mcp_servers
+        .get(&device)
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub(crate) fn device_has_mcp_server(data: &Path, device: &str, server: &str) -> bool {
+    let server = normalize_mcp_server(server);
+    if server.is_empty() {
+        return false;
+    }
+    device_mcp_servers(data, device)
+        .iter()
+        .any(|current| current == &server)
+}
+
+pub(crate) fn devices_with_mcp_server(data: &Path, server: &str) -> Vec<String> {
+    let server = normalize_mcp_server(server);
+    if server.is_empty() {
+        return Vec::new();
+    }
+    let linked = load_linked_devices(data);
+    linked
+        .devices
+        .into_iter()
+        .filter(|device| {
+            linked
+                .mcp_servers
+                .get(device)
+                .is_some_and(|servers| servers.iter().any(|name| name == &server))
+        })
+        .collect()
+}
+
+pub(crate) fn set_device_mcp_servers(
+    data: &Path,
+    device: &str,
+    servers: Vec<String>,
+) -> Result<(), String> {
+    let device = normalize_device(device);
+    if device.is_empty() {
+        return Err("设备名不能为空".into());
+    }
+    let mut linked = load_linked_devices(data);
+    if !linked.devices.iter().any(|name| name == &device) {
+        linked.devices.push(device.clone());
+        linked.devices.sort();
+        linked.devices.dedup();
+    }
+    let servers = normalize_mcp_server_list(servers);
+    if servers.is_empty() {
+        linked.mcp_servers.remove(&device);
+    } else {
+        linked.mcp_servers.insert(device.clone(), servers);
+    }
+    linked.roles = normalize_roles(std::mem::take(&mut linked.roles), &linked.devices);
+    linked.mcp_servers = normalize_mcp_servers(std::mem::take(&mut linked.mcp_servers), &linked.devices);
+    linked.synced_ms = crate::protocol::now_ms();
+    let bytes =
+        serde_json::to_vec(&linked).map_err(|e| format!("序列化 linked-devices 失败: {e}"))?;
+    std::fs::create_dir_all(data).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    let path = linked_devices_path(data);
+    let tmp = data.join("linked-devices.json.tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("写入配置失败: {e}")
+    })?;
+    Ok(())
+}
+
+pub(crate) fn normalize_mcp_server(raw: &str) -> String {
+    let mut out = String::new();
+    let mut sep = false;
+    for c in raw.trim().chars() {
+        if c.is_control() || c == '/' {
+            continue;
+        }
+        if c.is_whitespace() {
+            if !out.is_empty() {
+                sep = true;
+            }
+            continue;
+        }
+        if sep {
+            out.push('-');
+            sep = false;
+        }
+        out.push(c.to_ascii_lowercase());
+        if out.len() >= 96 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+pub(crate) fn managed_mcp_config_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("COPILOT_MCP_CONFIG").map(PathBuf::from) {
+        return Some(path);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let managed = home.join(".rumi/mcp.json");
+    if managed.is_file() {
+        return Some(managed);
+    }
+    let legacy = home.join(".copilot/mcp-config.json");
+    legacy.is_file().then_some(legacy)
 }
 
 fn normalize_devices(devices: Vec<String>) -> Vec<String> {
@@ -372,6 +494,36 @@ fn normalize_roles(
         let roles = normalize_role_list(roles);
         if !roles.is_empty() {
             out.insert(device, roles);
+        }
+    }
+    out
+}
+
+fn normalize_mcp_server_list(servers: Vec<String>) -> Vec<String> {
+    let mut unique = BTreeSet::new();
+    for server in servers {
+        let server = normalize_mcp_server(&server);
+        if !server.is_empty() {
+            unique.insert(server);
+        }
+    }
+    unique.into_iter().collect()
+}
+
+fn normalize_mcp_servers(
+    servers: BTreeMap<String, Vec<String>>,
+    known_devices: &[String],
+) -> BTreeMap<String, Vec<String>> {
+    let known: BTreeSet<_> = known_devices.iter().cloned().collect();
+    let mut out = BTreeMap::new();
+    for (device, values) in servers {
+        let device = normalize_device(&device);
+        if device.is_empty() || !known.contains(&device) {
+            continue;
+        }
+        let values = normalize_mcp_server_list(values);
+        if !values.is_empty() {
+            out.insert(device, values);
         }
     }
     out
@@ -492,6 +644,7 @@ mod tests {
         let saved = load_linked_devices(&dir);
         assert_eq!(saved.devices, vec!["Mac Studio", "SMC20502"]);
         assert!(saved.roles.is_empty());
+        assert!(saved.mcp_servers.is_empty());
         assert_eq!(linked_device_count(&dir), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -509,6 +662,7 @@ mod tests {
         let legacy = load_linked_devices(&dir);
         assert_eq!(legacy.devices, vec!["Mac Studio", "SMC20502"]);
         assert!(legacy.roles.is_empty());
+        assert!(legacy.mcp_servers.is_empty());
         set_device_roles(
             &dir,
             "Mac Studio",
@@ -522,6 +676,37 @@ mod tests {
         assert!(device_has_role(&dir, "Mac Studio", "RUMI-DEV"));
         let _ = save_linked_devices(&dir, vec!["SMC20502".into(), "Mac Studio".into()]);
         assert!(device_has_role(&dir, "Mac Studio", "rumi-dev"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linked_devices_mcp_catalog_is_sanitized_and_server_only() {
+        let dir = std::env::temp_dir().join(format!("rumi-linked-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        save_linked_devices(
+            &dir,
+            vec!["briefguodeMac-Studio".into(), "SMC20567".into()],
+        )
+        .unwrap();
+        set_device_mcp_servers(
+            &dir,
+            "briefguodeMac-Studio",
+            vec![" Max-Bridge ".into(), "AIDE Session".into()],
+        )
+        .unwrap();
+        assert!(device_has_mcp_server(&dir, "briefguodeMac-Studio", "max-bridge"));
+        assert_eq!(
+            device_mcp_servers(&dir, "briefguodeMac-Studio"),
+            vec!["aide-session".to_string(), "max-bridge".to_string()]
+        );
+        assert_eq!(
+            devices_with_mcp_server(&dir, "MAX-BRIDGE"),
+            vec!["briefguodeMac-Studio".to_string()]
+        );
+        let raw = std::fs::read_to_string(dir.join("linked-devices.json")).unwrap();
+        assert!(!raw.contains("headers"));
+        assert!(!raw.contains("token"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

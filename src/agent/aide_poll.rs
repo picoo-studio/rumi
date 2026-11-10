@@ -99,13 +99,8 @@ struct Bridge {
 
 impl Bridge {
     fn configured(server: &str) -> Result<Self, String> {
-        let path = std::env::var_os("COPILOT_MCP_CONFIG")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|home| Path::new(&home).join(".copilot/mcp-config.json"))
-            })
-            .ok_or("AIDE 等待缺少 MCP 配置路径")?;
+        let path = crate::client::device::managed_mcp_config_path()
+            .ok_or("AIDE 等待缺少 MCP 配置路径（~/.rumi/mcp.json 或 COPILOT_MCP_CONFIG）")?;
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("MCP 配置读取失败：{}", error.kind()))?;
         let config: Value = serde_json::from_str(&text).map_err(|_| "MCP 配置 JSON 不合法")?;

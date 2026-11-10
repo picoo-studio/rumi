@@ -282,6 +282,16 @@ impl Inner {
                 resources,
                 depends_on,
             } => {
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    self.send_to(
+                        name,
+                        &ServerMsg::Err {
+                            message: "任务或对话不能为空".into(),
+                        },
+                    );
+                    return name.to_string();
+                }
                 let resources = match super::scheduler::normalize_resources(resources) {
                     Ok(resources) => resources,
                     Err(message) => {
@@ -289,13 +299,30 @@ impl Inner {
                         return name.to_string();
                     }
                 };
-                let runner = match self.resolve_runner_for_resources(Some(&runner), &resources) {
+                let raw = runner.trim().to_string();
+                let hinted = if raw.is_empty() {
+                    match self.hinted_runner_for_unqualified_room(name, &text) {
+                        Ok(Some(hint)) => Some(hint),
+                        Ok(None) => None,
+                        Err(message) => {
+                            self.send_to(name, &ServerMsg::Err { message });
+                            return name.to_string();
+                        }
+                    }
+                } else {
+                    Some(raw)
+                };
+                let runner = match self.resolve_runner_for_resources(hinted.as_deref(), &resources) {
                     Ok(runner) => runner,
                     Err(message) => {
                         self.send_to(name, &ServerMsg::Err { message });
                         return name.to_string();
                     }
                 };
+                if let Some(message) = self.identity_runner_rejection(&runner, &text) {
+                    self.send_to(name, &ServerMsg::Err { message });
+                    return name.to_string();
+                }
                 self.start_independent(
                     name, &who, text, runner, to, false, priority, resources, depends_on,
                 );
@@ -483,7 +510,19 @@ impl Inner {
                 }
                 let raw = runner.filter(|r| !r.trim().is_empty());
                 let runner = if ask {
-                    match self.resolve_runner(raw.as_deref()) {
+                    let hinted = if raw.is_none() {
+                        match self.hinted_runner_for_unqualified_room(name, &text) {
+                            Ok(Some(hint)) => Some(hint),
+                            Ok(None) => None,
+                            Err(message) => {
+                                self.send_to(name, &ServerMsg::Err { message });
+                                return name.to_string();
+                            }
+                        }
+                    } else {
+                        raw.clone()
+                    };
+                    match self.resolve_runner(hinted.as_deref()) {
                         Ok(runner) => runner,
                         Err(message) => {
                             self.send_to(name, &ServerMsg::Err { message });
@@ -493,6 +532,12 @@ impl Inner {
                 } else {
                     raw.unwrap_or_default()
                 };
+                if ask {
+                    if let Some(message) = self.identity_runner_rejection(&runner, &text) {
+                        self.send_to(name, &ServerMsg::Err { message });
+                        return name.to_string();
+                    }
+                }
                 if ask
                     && legacy_replay.is_some()
                     && !text.contains('\n')
@@ -1057,6 +1102,84 @@ impl Inner {
         self.resolve_runner_for_resources(explicit, &[])
     }
 
+    fn hinted_runner_for_unqualified_room(
+        &self,
+        host: &str,
+        text: &str,
+    ) -> Result<Option<String>, String> {
+        if let Some(device) = self.identity_device_hint(host, text)? {
+            return Ok(Some(crate::protocol::device_agent_target("*", &device, RUMI)));
+        }
+        let Some(seat) = self.seats.get(host) else {
+            return Ok(None);
+        };
+        if seat.device.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(crate::protocol::device_agent_target(
+            "*",
+            &seat.device,
+            RUMI,
+        )))
+    }
+
+    fn identity_server_hint(&self, text: &str) -> Option<String> {
+        let linked = crate::client::device::load_linked_devices(&self.data);
+        if linked.mcp_servers.is_empty() {
+            return None;
+        }
+        let needle = text.to_ascii_lowercase();
+        let mut matches: Vec<String> = linked
+            .mcp_servers
+            .values()
+            .flat_map(|servers| servers.iter())
+            .filter(|server| !server.is_empty() && needle.contains(server.as_str()))
+            .cloned()
+            .collect();
+        matches.sort();
+        matches.dedup();
+        matches.sort_by_key(|server| std::cmp::Reverse(server.len()));
+        matches.into_iter().next()
+    }
+
+    fn identity_device_hint(&self, host: &str, text: &str) -> Result<Option<String>, String> {
+        let Some(server) = self.identity_server_hint(text) else {
+            return Ok(None);
+        };
+        let mut devices = crate::client::device::devices_with_mcp_server(&self.data, &server);
+        if devices.is_empty() {
+            return Ok(None);
+        }
+        devices.sort();
+        devices.dedup();
+        let local = self
+            .seats
+            .get(host)
+            .map(|seat| seat.device.clone())
+            .unwrap_or_default();
+        if !local.is_empty() && devices.iter().any(|device| device == &local) {
+            return Ok(Some(local));
+        }
+        if devices.len() == 1 {
+            return Ok(devices.into_iter().next());
+        }
+        Err(format!(
+            "身份能力 {server} 在多个设备上存在：{}；请显式指定目标设备",
+            devices.join(", ")
+        ))
+    }
+
+    fn identity_runner_rejection(&self, runner: &str, text: &str) -> Option<String> {
+        let server = self.identity_server_hint(text)?;
+        let (_, device, _) = crate::protocol::device_agent_parts(runner)?;
+        if crate::client::device::device_has_mcp_server(&self.data, &device, &server) {
+            return None;
+        }
+        Some(format!(
+            "设备 {device} 未配置身份能力 {server}；请派到持有该身份的设备"
+        ))
+    }
+
     fn resolve_runner_for_resources(
         &self,
         explicit: Option<&str>,
@@ -1227,10 +1350,20 @@ mod runner_selection_tests {
     }
 
     fn task(inner: &mut Inner, host: &str, runner: &str, resources: &[&str]) {
+        task_text(
+            inner,
+            host,
+            runner,
+            &format!("fiction task {}", nid()),
+            resources,
+        );
+    }
+
+    fn task_text(inner: &mut Inner, host: &str, runner: &str, text: &str, resources: &[&str]) {
         inner.on_client(
             host,
             ClientMsg::Task {
-                text: format!("fiction task {}", nid()),
+                text: text.to_string(),
                 runner: runner.into(),
                 to: None,
                 priority: 0,
@@ -1479,7 +1612,7 @@ mod runner_selection_tests {
     }
 
     #[tokio::test]
-    async fn automatic_task_uses_less_loaded_device_and_explicit_target_never_redirects() {
+    async fn unqualified_room_task_prefers_sender_device_and_keeps_explicit_target() {
         let hub = hub().await;
         let data;
         {
@@ -1494,24 +1627,31 @@ mod runner_selection_tests {
             );
             task(&mut inner, &a, &target_a, &[]);
             task(&mut inner, &a, "", &[]);
-            assert_eq!(
-                inner.jobs.values().filter(|job| job_host(job) == b).count(),
-                1
-            );
+            assert_eq!(inner.jobs.values().filter(|job| job_host(job) == b).count(), 0);
             task(&mut inner, &a, &target_a, &[]);
-            assert_eq!(
-                inner.jobs.values().filter(|job| job_host(job) == a).count(),
-                2
-            );
+            task(&mut inner, &b, "", &[]);
+            assert_eq!(inner.jobs.values().filter(|job| job_host(job) == a).count(), 2);
+            assert_eq!(inner.jobs.values().filter(|job| job_host(job) == b).count(), 0);
+            assert_eq!(inner.jobs.values().filter(|job| job.life == Life::Queued).count(), 2);
+            assert!(inner.jobs.values().filter(|job| job.life == Life::Queued).all(|job| {
+                crate::protocol::device_agent_parts(&job.runner).is_some_and(|(_, device, agent)| {
+                    matches!(device.as_str(), "fiction-copper" | "fiction-indigo") && agent == RUMI
+                })
+            }));
             assert!(inner
                 .jobs
                 .values()
                 .filter(|job| job_host(job) == a)
-                .all(|job| job.runner == target_a && job.life == Life::Inflight));
+                .all(|job| job.life == Life::Inflight));
             assert_eq!(
-                inner.resolve_runner(None).unwrap_err(),
-                "没有可用 runner：槽位已满或资源冲突"
+                inner
+                    .jobs
+                    .values()
+                    .filter(|job| job_host(job) == a && job.runner == target_a)
+                    .count(),
+                2
             );
+            assert_eq!(inner.resolve_runner(None).unwrap(), "fiction-pilot");
             assert_eq!(inner.resolve_runner(Some(&target_a)).unwrap(), target_a);
             assert_eq!(
                 inner.resolve_runner(Some("fiction-away")).unwrap_err(),
@@ -1526,7 +1666,60 @@ mod runner_selection_tests {
                 .resolve_runner(Some(&missing))
                 .unwrap_err()
                 .contains("不在线"));
-            assert_eq!(inner.jobs.len(), 3);
+            assert_eq!(inner.jobs.len(), 4);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn identity_mcp_tasks_route_to_identity_device_and_reject_wrong_device() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = join(&mut inner, "fiction-copper");
+            join(&mut inner, "fiction-indigo");
+            crate::client::device::save_linked_devices(
+                &data,
+                vec!["fiction-copper".into(), "fiction-indigo".into()],
+            )
+            .unwrap();
+            crate::client::device::set_device_mcp_servers(
+                &data,
+                "fiction-indigo",
+                vec!["max-bridge".into()],
+            )
+            .unwrap();
+            task_text(
+                &mut inner,
+                &a,
+                "",
+                "请用 max-bridge 做身份校验",
+                &[],
+            );
+            let routed = inner
+                .jobs
+                .values()
+                .find(|job| job.text.contains("max-bridge"))
+                .unwrap()
+                .clone();
+            assert!(routed.life == Life::Queued);
+            assert!(crate::protocol::device_agent_parts(&routed.runner)
+                .is_some_and(|(_, device, _)| device == "fiction-indigo"));
+            let wrong = crate::protocol::device_agent_target("*", "fiction-copper", RUMI);
+            task_text(
+                &mut inner,
+                &a,
+                &wrong,
+                "继续 max-bridge 身份任务",
+                &[],
+            );
+            assert_eq!(
+                inner.jobs.values().filter(|job| job.runner == wrong).count(),
+                0
+            );
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
