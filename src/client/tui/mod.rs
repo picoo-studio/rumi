@@ -384,6 +384,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         net_tx = Some(sx);
                         let notes = tx.clone();
                         tokio::spawn(net_loop(read, write, sr, notes));
+                        retain_replayable(&mut queue, &ui.name);
                         let pump = pump_job(
                             &mut inflight,
                             &mut queue,
@@ -624,6 +625,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     mark_reissue(&mut job);
                     queue.push_back(job);
                 }
+                retain_replayable(&mut queue, &ui.name);
                 ui.queued = queue.len();
                 let path = crate::log_err(&opts.data, &format!("连接断了: {why}"));
                 let shown = format!("连接断了: {why}");

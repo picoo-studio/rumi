@@ -100,6 +100,11 @@ pub(super) fn mark_reissue(job: &mut JobReq) {
     job.job_id.clear();
 }
 
+pub(super) fn retain_replayable(queue: &mut VecDeque<JobReq>, name: &str) {
+    // 他人的工作由 hub 回池，独立任务与对话由 hub 维护，不由本席重新发起。
+    queue.retain(|job| !job.reissue || (job.asker == name && !job.task && !job.chat));
+}
+
 pub(super) fn next_retry(
     inflight: &Option<Inflight>,
     queue: &mut VecDeque<JobReq>,
@@ -532,14 +537,56 @@ mod boundary_tests {
     }
 
     #[test]
-    fn foreign_reissue_fails_instead_of_prog() {
+    fn reconnect_skips_unreplayable_work_without_failure_notice() {
+        for asker in ["ada", "bob"] {
+            for (task, chat) in [(false, false), (true, false), (false, true)] {
+                if asker == "ada" && !task && !chat {
+                    continue;
+                }
+                let (tx, mut rx) = mpsc::channel(1);
+                let (notes, _) = mpsc::unbounded_channel();
+                let mut req = job("");
+                req.asker = asker.into();
+                req.task = task;
+                req.chat = chat;
+                let mut queue = VecDeque::from([req]);
+                suspend(&mut None, &mut None, &mut HashMap::new(), &mut queue);
+                retain_replayable(&mut queue, "ada");
+                let pump = pump_job(
+                    &mut None,
+                    &mut queue,
+                    Some(&tx),
+                    &notes,
+                    CopilotLoc {
+                        bin: std::path::Path::new("."),
+                        cwd: std::path::Path::new("."),
+                    },
+                    &mut 0,
+                    "ada",
+                );
+                assert!(!pump.reissued);
+                assert!(pump.failed.is_none());
+                assert!(queue.is_empty());
+                assert!(rx.try_recv().is_err());
+                let mut ui = sample();
+                let bubbles = ui.bubbles.len();
+                note_pump(&mut ui, &pump, true, true);
+                assert_eq!(ui.toast, "已重连");
+                assert_eq!(ui.bubbles.len(), bubbles);
+            }
+        }
+    }
+
+    #[test]
+    fn reconnect_filter_preserves_live_work_and_replays_own_request() {
         let (tx, mut rx) = mpsc::channel(1);
         let (notes, _) = mpsc::unbounded_channel();
-        let mut foreign = job("别人的");
+        let mut foreign = job("foreign");
         foreign.asker = "bob".into();
-        let mut queue = VecDeque::from([foreign]);
-        mark_reissue(&mut queue[0]);
-        let mut gen = 0u64;
+        let mut queue = VecDeque::from([foreign.clone(), job("own")]);
+        suspend(&mut None, &mut None, &mut HashMap::new(), &mut queue);
+        queue.push_back(foreign);
+        retain_replayable(&mut queue, "ada");
         let pump = pump_job(
             &mut None,
             &mut queue,
@@ -549,17 +596,50 @@ mod boundary_tests {
                 bin: std::path::Path::new("."),
                 cwd: std::path::Path::new("."),
             },
-            &mut gen,
+            &mut 0,
+            "ada",
+        );
+        assert!(pump.reissued);
+        assert!(pump.failed.is_none());
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::Say { text, ask: true, .. } if text == "own")
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].asker, "bob");
+        assert!(!queue[0].reissue);
+    }
+
+    #[test]
+    fn reconnect_own_invalid_request_still_reports_failure() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (notes, _) = mpsc::unbounded_channel();
+        let mut req = job("private");
+        req.scope = Scope::Dm;
+        let mut queue = VecDeque::from([req]);
+        suspend(&mut None, &mut None, &mut HashMap::new(), &mut queue);
+        retain_replayable(&mut queue, "ada");
+        let pump = pump_job(
+            &mut None,
+            &mut queue,
+            Some(&tx),
+            &notes,
+            CopilotLoc {
+                bin: std::path::Path::new("."),
+                cwd: std::path::Path::new("."),
+            },
+            &mut 0,
             "ada",
         );
         assert!(!pump.reissued);
-        assert_eq!(pump.failed.as_deref(), Some("不是你发起的，需要对方重试"));
-        assert!(queue.is_empty());
+        assert_eq!(pump.failed.as_deref(), Some("私信对象丢了"));
         assert!(rx.try_recv().is_err());
-        assert_eq!(
-            retry_fail("不是你发起的，需要对方重试"),
-            "断线任务重试失败: 不是你发起的，需要对方重试"
-        );
+        let mut ui = sample();
+        let bubbles = ui.bubbles.len();
+        note_pump(&mut ui, &pump, true, true);
+        assert_eq!(ui.toast, "已重连 · 断线任务重试失败: 私信对象丢了");
+        assert_eq!(ui.bubbles.len(), bubbles + 1);
+        assert_eq!(ui.bubbles.last().unwrap().text, ui.toast);
     }
 
     #[test]
@@ -569,6 +649,7 @@ mod boundary_tests {
         let (notes, _) = mpsc::unbounded_channel();
         let mut queue = VecDeque::from([job("run")]);
         mark_reissue(&mut queue[0]);
+        retain_replayable(&mut queue, "ada");
         let mut gen = 0u64;
         let pump = pump_job(
             &mut None,
@@ -586,6 +667,16 @@ mod boundary_tests {
         assert_eq!(pump.failed.as_deref(), Some("发不出去"));
         assert_eq!(queue.len(), 1);
         assert!(queue[0].reissue);
+        let mut ui = sample();
+        let bubbles = ui.bubbles.len();
+        note_pump(&mut ui, &pump, true, true);
+        assert_eq!(ui.toast, "已重连 · 断线任务重试失败: 发不出去");
+        assert_eq!(ui.bubbles.len(), bubbles + 1);
+        assert_eq!(ui.bubbles.last().unwrap().text, ui.toast);
+        note_retry_fail(&mut ui, "未接受私信任务");
+        assert_eq!(ui.toast, "断线任务重试失败: 未接受私信任务");
+        assert_eq!(ui.bubbles.len(), bubbles + 2);
+        assert_eq!(ui.bubbles.last().unwrap().text, ui.toast);
     }
 
     #[test]
