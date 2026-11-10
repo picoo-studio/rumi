@@ -244,6 +244,53 @@ impl Inner {
         }
     }
 
+    fn settle_answered_confirmations(&mut self) -> bool {
+        use crate::jobs::{control, task};
+        let records: Vec<_> = task::list(&self.data)
+            .into_iter()
+            .filter(|record| {
+                !record.deleted
+                    && matches!(
+                        record.status,
+                        task::TaskStatus::Blocked | task::TaskStatus::Planned
+                    )
+                    && record.confirmation.as_ref().is_some_and(|confirmation| {
+                        confirmation.answer.is_some() && !confirmation.withdrawn
+                    })
+                    && !self.jobs.values().any(|job| {
+                        !job.foreground
+                            && !job.chat
+                            && job.review_of.is_empty()
+                            && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
+                    })
+            })
+            .collect();
+        if records.is_empty() {
+            return false;
+        }
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        let mut changed = false;
+        for mut record in records {
+            let result = control::settle_answered_confirmation(&mut record, &rows)
+                .and_then(|_| task::save(&self.data, &record).map_err(|error| error.to_string()));
+            if let Err(error) = result {
+                self.review_error(
+                    &record.source.from,
+                    &format!("已答待决任务状态恢复失败：{error}"),
+                );
+            } else {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(super) fn save_queue(&self) -> Result<(), String> {
         let mut jobs: Vec<_> = self
             .jobs
@@ -2453,6 +2500,7 @@ impl Inner {
             return;
         }
         self.scheduling = true;
+        let settled = self.settle_answered_confirmations();
         self.activate_pending();
         loop {
             let next = self
@@ -2496,7 +2544,7 @@ impl Inner {
             self.update_status(&id, status);
         }
         self.scheduling = false;
-        if changed {
+        if changed || settled {
             self.publish_tasks();
         }
     }

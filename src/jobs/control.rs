@@ -37,12 +37,15 @@ pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String
             // confirmation 已回答或撤回后，历史 blocked 不能继续把视图卡在待决。
             TaskStatus::Blocked if rec.confirmation.is_none() => return "blocked".into(),
             TaskStatus::Blocked if matches!(status, "" | "blocked") => {
-                return if rec.pending.is_empty() {
-                    "planned"
-                } else {
-                    "queued"
-                }
-                .into();
+                return "queued".into();
+            }
+            TaskStatus::Queued
+                if !rec.pending.is_empty() || matches!(status, "" | "blocked" | "planned") =>
+            {
+                return "queued".into();
+            }
+            TaskStatus::Done if matches!(status, "" | "blocked" | "planned") => {
+                return "done".into();
             }
             TaskStatus::Cancelled => return "cancelled".into(),
             TaskStatus::Planned if status.is_empty() => return "planned".into(),
@@ -215,9 +218,14 @@ pub fn fulfill_confirmation(
     validate_answer_payload(confirmation, answer)?;
     rec.confirmation.as_mut().unwrap().answer = Some(answer.clone());
     task::archive_confirmation(&mut rec);
-    if rec.status == TaskStatus::Blocked {
-        rec.status = TaskStatus::Planned;
-    }
+    let rows = super::query(
+        data,
+        &super::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    );
+    settle_answered_confirmation(&mut rec, &rows)?;
     rec.updated_ms = crate::protocol::now_ms();
     task::save(data, &rec).map_err(|error| {
         let message = format!("系统兑现保存失败：{error}");
@@ -235,6 +243,73 @@ pub fn fulfill_confirmation(
             answer.submission_id
         ),
     );
+    Ok(true)
+}
+
+/// 解除待决时复用原执行链的进度与验收；旧快照也由调度器通过此入口恢复。
+pub(crate) fn settle_answered_confirmation(
+    rec: &mut TaskRecord,
+    rows: &[super::JobRecord],
+) -> Result<bool, String> {
+    if rec.deleted
+        || !matches!(rec.status, TaskStatus::Blocked | TaskStatus::Planned)
+        || !rec
+            .confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.answer.is_some() && !confirmation.withdrawn)
+    {
+        return Ok(false);
+    }
+    let last = rec
+        .jobs
+        .iter()
+        .rev()
+        .find_map(|id| {
+            rows.iter()
+                .find(|row| row.id == *id && row.kind != "review")
+        })
+        .ok_or("已答待决任务的执行链不完整")?;
+    let steps_done = rec
+        .steps
+        .iter()
+        .all(|step| matches!(step.status, StepStatus::Done | StepStatus::Skipped));
+    if steps_done
+        && matches!(last.phase.as_str(), "done" | "accepted")
+        && task::completion_error(rec).is_none()
+    {
+        rec.status = TaskStatus::Done;
+        rec.cursor = 0;
+    } else {
+        if rec.pending.is_empty() {
+            let progress = rec.iteration.unwrap_or(crate::protocol::TaskIteration {
+                current: last.iter.max(1),
+                ..Default::default()
+            });
+            let confirmation = rec.confirmation.as_ref().unwrap();
+            let answer = confirmation.answer.as_ref().unwrap();
+            let text = format!(
+                "{}\n\n原待决已解除（原问题与绑定回答）：{}\n原验收标准不变：{}\n仅按本次回答的范围续接未完成内容，不重做已完成步骤。",
+                resume_prompt(&rec.id, &rec.goal, &rec.result, Some(rec)),
+                serde_json::to_string(confirmation).expect("confirmation serializes"),
+                rec.acceptance.join("；"),
+            );
+            rec.pending.push(task::PendingContinuation {
+                parent: last.id.clone(),
+                runner: last.runner.clone(),
+                text,
+                iter: progress.current.saturating_add(1),
+                loop_on: true,
+                loop_max: progress.budget,
+                loop_total: progress.total,
+                rumi: crate::protocol::is_rumi(&last.runner),
+                submission_id: answer.submission_id.clone(),
+                to: (rec.scope == "dm").then(|| last.runner.clone()),
+                ..Default::default()
+            });
+        }
+        rec.status = TaskStatus::Queued;
+    }
+    rec.updated_ms = crate::protocol::now_ms();
     Ok(true)
 }
 

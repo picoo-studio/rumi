@@ -159,10 +159,10 @@ async fn blocked_without_pending_question_dispatches_foreground_followup() {
                 }
                 record.confirmation = Some(confirmation);
             }
+            let front = followup(&mut inner);
             task::save(&data, &record).unwrap();
             assert_eq!(record.status, TaskStatus::Blocked);
             assert!(!inner.task_has_pending_gate(&root.id), "{state}");
-            let front = followup(&mut inner);
             continue_task(&mut inner, &front, &root);
             let next = inner
                 .jobs
@@ -365,7 +365,7 @@ fn fulfillment(root: &Job, result: &str, version: &str) -> String {
 }
 
 #[tokio::test]
-async fn answers_confirmation_automatically_fulfills_original_without_chat_or_continuation() {
+async fn answers_confirmation_automatically_fulfills_original_and_resumes_without_chat() {
     let hub = hub().await;
     let data;
     {
@@ -397,8 +397,15 @@ async fn answers_confirmation_automatically_fulfills_original_without_chat_or_co
             answer.submission_id,
             format!("system-fulfill:{}", parallel.id)
         );
-        assert!(fulfilled.pending.is_empty(), "履约不是用户回答续派");
-        assert_eq!(fulfilled.status, TaskStatus::Planned, "原任务不能被代验收");
+        assert!(fulfilled.pending.is_empty(), "续派待办已被调度器消费");
+        assert_eq!(fulfilled.status, TaskStatus::Running, "原任务未验收须续跑");
+        let next = inner
+            .jobs
+            .values()
+            .find(|job| job.parent == root.id)
+            .unwrap();
+        assert!(next.life == Life::Inflight);
+        assert_eq!(next.runner, root.runner);
         assert!(!inner.task_has_pending_gate(&root.id));
         assert_eq!(
             task::load(&data, &parallel.id).unwrap().status,
@@ -431,6 +438,217 @@ async fn answers_confirmation_automatically_fulfills_original_without_chat_or_co
             1,
             "相同完成结果重试不重复履约"
         );
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn answered_confirmation_closes_accepted_completed_fiction_task() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        for status in [TaskStatus::Blocked, TaskStatus::Planned] {
+            for step_count in [0, 3] {
+                let root = blocked_task(&mut inner);
+                inner.archive(&root, "accepted", "虚构星砂已验收");
+                let mut record = task::load(&data, &root.id).unwrap();
+                record.status = status;
+                record.steps = (1..=step_count)
+                    .map(|n| crate::protocol::TaskStep {
+                        n,
+                        title: format!("虚构星砂步骤 {n}"),
+                        status: crate::protocol::StepStatus::Done,
+                        ..Default::default()
+                    })
+                    .collect();
+                record.acceptance = vec!["虚构星砂齐备".into()];
+                record.acceptance_result = vec![crate::protocol::AcceptanceResult {
+                    text: record.acceptance[0].clone(),
+                    result: "pass".into(),
+                    evidence: "虚构星砂清单已核对".into(),
+                    step: 0,
+                }];
+                let mut confirmation = question(&root);
+                confirmation.answer = Some(TaskAnswer {
+                    task_id: root.id.clone(),
+                    question_id: root.id.clone(),
+                    text: "虚构月石已交付".into(),
+                    submission_id: format!("fiction-answer-{}", root.id),
+                    ..Default::default()
+                });
+                record.confirmation = Some(confirmation);
+                task::save(&data, &record).unwrap();
+                let mut review = root.clone();
+                review.id = nid();
+                review.parent = root.id.clone();
+                review.task = false;
+                review.managed = false;
+                review.review_of = root.id.clone();
+                inner.archive(&review, "blocked", "虚构旧评审仍为 blocked");
+                let record = task::load(&data, &root.id).unwrap();
+                inner.schedule();
+                let settled = task::load(&data, &root.id).unwrap();
+                assert_eq!(settled.status, TaskStatus::Done);
+                assert_eq!(settled.cursor, 0);
+                assert!(settled.pending.is_empty());
+                assert_eq!(settled.steps, record.steps);
+                assert_eq!(settled.acceptance_result, record.acceptance_result);
+                assert_eq!(settled.confirmation, record.confirmation);
+                assert!(!inner.jobs.values().any(|job| job.parent == root.id));
+                inner.schedule();
+                assert_eq!(task::load(&data, &root.id).unwrap(), settled);
+                let rows = crate::jobs::query(
+                    &data,
+                    &crate::jobs::JobQuery {
+                        id: None,
+                        limit: usize::MAX,
+                    },
+                );
+                let shown = task::view(&data, &rows, "fiction-owner");
+                let shown = shown.iter().find(|task| task.id == root.id).unwrap();
+                assert!(matches!(shown.status.as_str(), "done" | "accepted"));
+            }
+        }
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn answered_confirmation_does_not_replace_missing_or_failed_original_verification() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        for result in ["missing", "fail", "unverified"] {
+            let root = blocked_task(&mut inner);
+            inner.archive(&root, "accepted", "虚构旧轮结果");
+            let mut record = task::load(&data, &root.id).unwrap();
+            record.status = TaskStatus::Blocked;
+            record.acceptance = vec!["虚构月石须核验".into()];
+            if result != "missing" {
+                record.acceptance_result = vec![crate::protocol::AcceptanceResult {
+                    text: record.acceptance[0].clone(),
+                    result: result.into(),
+                    evidence: "虚构核验未通过".into(),
+                    step: 0,
+                }];
+            }
+            record.confirmation = Some(question(&root));
+            task::save(&data, &record).unwrap();
+            inner.clients.remove(&root.runner);
+            let parallel = parallel_task(&mut inner, "fiction-owner");
+            inner.finish_inflight(
+                &parallel.runner,
+                &parallel.id,
+                Phase::Done,
+                fulfillment(&root, "pass", "fiction-version"),
+            );
+            let queued = task::load(&data, &root.id).unwrap();
+            assert_eq!(queued.status, TaskStatus::Queued);
+            assert_eq!(queued.pending.len(), 1);
+            assert_eq!(queued.acceptance, record.acceptance);
+            assert_eq!(queued.acceptance_result, record.acceptance_result);
+        }
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn answered_confirmation_queues_and_dispatches_unfinished_fiction_task() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        for status in [TaskStatus::Blocked, TaskStatus::Planned] {
+            let root = blocked_task(&mut inner);
+            inner.archive(&root, "accepted", "虚构旧轮结果");
+            let mut record = task::load(&data, &root.id).unwrap();
+            record.status = status;
+            record.cursor = 2;
+            record.steps = (1..=3)
+                .map(|n| crate::protocol::TaskStep {
+                    n,
+                    title: format!("虚构月石步骤 {n}"),
+                    status: if n == 1 {
+                        crate::protocol::StepStatus::Done
+                    } else {
+                        crate::protocol::StepStatus::Pending
+                    },
+                    ..Default::default()
+                })
+                .collect();
+            let mut confirmation = question(&root);
+            confirmation.answer = Some(TaskAnswer {
+                task_id: root.id.clone(),
+                question_id: root.id.clone(),
+                text: "虚构材料已备好".into(),
+                submission_id: format!("fiction-answer-{}", root.id),
+                ..Default::default()
+            });
+            record.confirmation = Some(confirmation);
+            task::save(&data, &record).unwrap();
+            inner.clients.remove(&root.runner);
+            inner.schedule();
+            let queued = task::load(&data, &root.id).unwrap();
+            assert_eq!(queued.status, TaskStatus::Queued);
+            assert_eq!(queued.pending.len(), 1);
+            assert_eq!(queued.cursor, 2);
+            assert_eq!(queued.steps, record.steps);
+            assert!(queued.pending[0].text.contains("从第 2 步开始"));
+            assert!(queued.pending[0].text.contains("虚构材料已备好"));
+            let rows = crate::jobs::query(
+                &data,
+                &crate::jobs::JobQuery {
+                    id: None,
+                    limit: usize::MAX,
+                },
+            );
+            let shown = task::view(&data, &rows, "fiction-owner");
+            assert_eq!(
+                shown.iter().find(|task| task.id == root.id).unwrap().status,
+                "queued",
+                "旧 accepted 不能盖过持久续跑待办"
+            );
+            inner.schedule();
+            assert_eq!(task::load(&data, &root.id).unwrap().pending, queued.pending);
+            inner.clients.insert(root.runner.clone(), Outbox::new());
+            inner.schedule();
+            let next = inner
+                .jobs
+                .values()
+                .find(|job| job.parent == root.id)
+                .unwrap();
+            let next_id = next.id.clone();
+            assert!(next.life == Life::Inflight);
+            assert_eq!(next.runner, root.runner);
+            let worker = inner.clients[&root.runner].inner.lock().unwrap();
+            assert!(worker.q.iter().any(|item| matches!(
+                serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap(),
+                ServerMsg::Job { job_id, .. } if job_id == next_id
+            )));
+            drop(worker);
+            let running = task::load(&data, &root.id).unwrap();
+            assert_eq!(running.status, TaskStatus::Running);
+            assert!(running.pending.is_empty());
+            assert_eq!(running.steps, record.steps);
+            inner.schedule();
+            assert_eq!(
+                inner
+                    .jobs
+                    .values()
+                    .filter(|job| job.parent == root.id)
+                    .count(),
+                1
+            );
+            inner.jobs.remove(&next_id);
+        }
     }
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
