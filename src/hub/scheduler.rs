@@ -146,7 +146,9 @@ impl Inner {
     }
 
     fn activate_pending(&mut self) {
-        let snapshots = crate::jobs::task::list(&self.data);
+        let snapshots = crate::jobs::task::matching(&self.data, |record| {
+            !record.deleted && !record.pending.is_empty()
+        });
         if !snapshots.iter().any(|record| !record.pending.is_empty()) {
             return;
         }
@@ -291,11 +293,9 @@ impl Inner {
 
     pub(super) fn settle_answered_confirmations(&mut self) -> bool {
         use crate::jobs::{control, task};
+        crate::jobs::enable_cache(&self.data);
         self.project_paused_task_jobs_on_startup();
-        let records: Vec<_> = task::list(&self.data)
-            .into_iter()
-            .filter_map(|record| task::load(&self.data, &record.id))
-            .filter(|record| {
+        let records = task::matching(&self.data, |record| {
                 !record.deleted
                     && (matches!(
                         record.status,
@@ -311,8 +311,7 @@ impl Inner {
                             && job.review_of.is_empty()
                             && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
                     })
-            })
-            .collect();
+            });
         if records.is_empty() {
             return false;
         }

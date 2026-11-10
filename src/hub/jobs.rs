@@ -11,6 +11,89 @@ mod pending_tests;
 const DISCONNECTED: &str = "断线取消";
 use super::*;
 
+struct TaskJobView {
+    runner: String,
+    device: String,
+    priority: i32,
+    resources: Vec<String>,
+    waiting: Option<String>,
+    queue_order: u64,
+}
+
+struct TaskPublication {
+    data: PathBuf,
+    person: String,
+    out: Outbox,
+    jobs: HashMap<String, TaskJobView>,
+    active: HashMap<String, String>,
+    pool: crate::protocol::TaskPool,
+}
+
+impl TaskPublication {
+    fn message(&self) -> ServerMsg {
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery { id: None, limit: usize::MAX },
+        );
+        let mut tasks = crate::jobs::task::view(&self.data, &rows, &self.person);
+        for task in &mut tasks {
+            if let Some(id) = self.active.get(&task.id) {
+                task.job_id = id.clone();
+                task.runner = self.jobs[id].runner.clone();
+                task.status = "inflight".into();
+            }
+            if let Some(job) = self.jobs.get(&task.job_id) {
+                task.execution_device = job.device.clone();
+                task.priority = job.priority;
+                task.resources = job.resources.clone();
+                if let Some(waiting) = &job.waiting {
+                    task.result = waiting.clone();
+                }
+                task.queue_order = job.queue_order;
+            } else {
+                task.queue_order = 0;
+            }
+            task.todos = crate::jobs::load_plan(&self.data, &task.job_id);
+            crate::jobs::task::pause_orphan(task, self.jobs.contains_key(&task.job_id));
+        }
+        ServerMsg::Tasks { tasks, pool: Some(self.pool.clone()) }
+    }
+}
+
+type PendingPublication = Arc<StdMutex<Option<TaskPublication>>>;
+
+fn queue_task_publication(snapshot: TaskPublication) {
+    static PENDING: std::sync::OnceLock<StdMutex<HashMap<usize, PendingPublication>>> =
+        std::sync::OnceLock::new();
+    let pending = PENDING.get_or_init(StdMutex::default);
+    let key = Arc::as_ptr(&snapshot.out.inner) as usize;
+    let mut entries = pending.lock().unwrap();
+    if let Some(slot) = entries.get(&key) {
+        *slot.lock().unwrap() = Some(snapshot);
+        return;
+    }
+    let slot = Arc::new(StdMutex::new(Some(snapshot)));
+    entries.insert(key, slot.clone());
+    drop(entries);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            let snapshot = slot.lock().unwrap().take().unwrap();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                let message = snapshot.message();
+                deliver(&snapshot.out, &message);
+            }).await {
+                crate::log_err_here(&format!("任务列表发布失败：{error}"));
+            }
+            let mut entries = pending.lock().unwrap();
+            if slot.lock().unwrap().is_none() {
+                entries.remove(&key);
+                break;
+            }
+        }
+    });
+}
+
 fn disconnect_pause_note(job: &Job, ts: u64) -> String {
     let device = if job.execution_device.trim().is_empty() {
         "未知设备"
@@ -65,7 +148,9 @@ impl Inner {
         if rows.is_empty() {
             return;
         }
-        let records = crate::jobs::task::list(&self.data);
+        let records = crate::jobs::task::matching(&self.data, |record| {
+            !record.deleted && record.status == crate::jobs::task::TaskStatus::Paused
+        });
         if records.is_empty() {
             return;
         }
@@ -376,59 +461,46 @@ impl Inner {
     }
 
     pub(super) fn send_tasks(&self, name: &str) {
-        let rows = crate::jobs::query(
-            &self.data,
-            &crate::jobs::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        if let Some(tx) = self.clients.get(name) {
-            let mut tasks = crate::jobs::task::view(&self.data, &rows, &self.person_of(name));
-            for task in &mut tasks {
-                if let Some(active) = self.jobs.values().find(|job| {
-                    job.life == Life::Inflight
-                        && !job.foreground
-                        && !job.chat
-                        && crate::jobs::task::owner(&self.data, &job.id).as_deref()
-                            == Some(&task.id)
-                }) {
-                    task.job_id = active.id.clone();
-                    task.runner = shown_runner(active);
-                    task.status = "inflight".into();
-                }
-                if let Some(job) = self.jobs.get(&task.job_id) {
-                    task.execution_device = job.execution_device.clone();
-                    task.priority = job.priority;
-                    task.resources = job.resources.clone();
-                    if job.life == Life::Queued {
-                        task.result = self
-                            .waiting_reason(job)
-                            .map(|reason| format!("排队：{reason}"))
-                            .unwrap_or_else(|| "等待调度派发".into());
-                    }
-                }
-                task.queue_order = self.queue_order(&task.job_id);
-                task.todos = crate::jobs::load_plan(&self.data, &task.job_id);
-                let alive = self.jobs.contains_key(&task.job_id);
-                if crate::jobs::task::pause_orphan(task, alive) {
-                    crate::jobs::task::mark_paused(&self.data, &task.id);
+        if let Some(snapshot) = self.task_publication(name) {
+            deliver(&snapshot.out, &snapshot.message());
+        }
+    }
+
+    fn task_publication(&self, name: &str) -> Option<TaskPublication> {
+        let out = self.clients.get(name)?.clone();
+        let person = self.person_of(name);
+        let mut active = HashMap::new();
+        let jobs = self.jobs.iter().map(|(id, job)| {
+            if job.life == Life::Inflight && !job.foreground && !job.chat {
+                if let Some(owner) = crate::jobs::task::owner(&self.data, id) {
+                    active.insert(owner, id.clone());
                 }
             }
-            let _ = deliver(
-                tx,
-                &ServerMsg::Tasks {
-                    tasks,
-                    pool: Some(self.task_pool(&self.person_of(name))),
-                },
-            );
-        }
+            (id.clone(), TaskJobView {
+                runner: shown_runner(job),
+                device: job.execution_device.clone(),
+                priority: job.priority,
+                resources: job.resources.clone(),
+                waiting: (job.life == Life::Queued).then(|| self.waiting_reason(job)
+                    .map(|reason| format!("排队：{reason}"))
+                    .unwrap_or_else(|| "等待调度派发".into())),
+                queue_order: self.queue_order(id),
+            })
+        }).collect();
+        Some(TaskPublication {
+            data: self.data.clone(),
+            pool: self.task_pool(&person),
+            person,
+            out,
+            jobs,
+            active,
+        })
     }
 
     pub(super) fn publish_tasks(&self) {
         for name in &self.task_subscribers {
-            if self.clients.contains_key(name) {
-                self.send_tasks(name);
+            if let Some(snapshot) = self.task_publication(name) {
+                queue_task_publication(snapshot);
             }
         }
     }
