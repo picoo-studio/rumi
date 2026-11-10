@@ -398,7 +398,8 @@ fn snapshot_lock(data: &Path, id: &str) -> std::io::Result<std::fs::File> {
 pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
     let _lock = snapshot_lock(data, &rec.id)?;
     let mut rec = rec.clone();
-    if let Some(previous) = load(data, &rec.id) {
+    if let Some(previous) = super::cache::fresh_record(data, &rec.id)
+        .unwrap_or_else(|| load_disk(data, &rec.id)) {
         let incoming = std::mem::replace(&mut rec.aide_sessions, previous.aide_sessions);
         for session in incoming {
             if !rec
@@ -419,7 +420,8 @@ pub(crate) fn bind_aide(
     sessions: &[crate::evidence::AideSession],
 ) -> std::io::Result<()> {
     let _lock = snapshot_lock(data, id)?;
-    let mut rec = load(data, id)
+    let mut rec = super::cache::fresh_record(data, id)
+        .unwrap_or_else(|| load_disk(data, id))
         .ok_or_else(|| std::io::Error::other(format!("AIDE 绑定任务不存在：{id}")))?;
     for session in sessions {
         crate::evidence::aide::merge(&mut rec.aide_sessions, session.clone());
@@ -434,13 +436,24 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     let dir = dir(data);
     let tmp = dir.join(format!("{}.json.tmp", rec.id));
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(tmp, dir.join(format!("{}.json", rec.id)))
+    std::fs::rename(tmp, dir.join(format!("{}.json", rec.id)))?;
+    super::cache::saved(data, rec);
+    Ok(())
 }
 
 pub fn load(data: &Path, id: &str) -> Option<TaskRecord> {
     if !safe(id) {
         return None;
     }
+    if let Some(record) = super::cache::with(data, |state| state.records.get(id).cloned()) {
+        return record;
+    }
+    load_disk(data, id)
+}
+
+pub(super) fn load_disk(data: &Path, id: &str) -> Option<TaskRecord> {
+    #[cfg(test)]
+    super::cache::disk_read(data);
     let bytes = std::fs::read(dir(data).join(format!("{id}.json"))).ok()?;
     match serde_json::from_slice::<TaskRecord>(&bytes) {
         Ok(mut rec) => {
@@ -646,12 +659,35 @@ pub fn reconcile(data: &Path) -> std::io::Result<()> {
 }
 
 pub(super) fn snapshots(data: &Path) -> Vec<TaskRecord> {
-    let mut out = all(data);
-    out.retain(|r| !r.deleted);
-    out
+    matching(data, |record| !record.deleted)
+}
+
+pub(crate) fn matching(
+    data: &Path,
+    predicate: impl Fn(&TaskRecord) -> bool,
+) -> Vec<TaskRecord> {
+    if let Some(mut records) = super::cache::with(data, |state| {
+        state.records.values().filter(|record| predicate(record)).cloned().collect::<Vec<_>>()
+    }) {
+        records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+        return records;
+    }
+    all_disk(data).into_iter().filter(predicate).collect()
 }
 
 fn all(data: &Path) -> Vec<TaskRecord> {
+    if let Some(mut records) = super::cache::with(data, |state| {
+        state.records.values().cloned().collect::<Vec<_>>()
+    }) {
+        records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+        return records;
+    }
+    all_disk(data)
+}
+
+pub(super) fn all_disk(data: &Path) -> Vec<TaskRecord> {
+    #[cfg(test)]
+    super::cache::disk_read(data);
     let Ok(entries) = std::fs::read_dir(dir(data)) else {
         return Vec::new();
     };
@@ -660,7 +696,7 @@ fn all(data: &Path) -> Vec<TaskRecord> {
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
             let id = name.strip_suffix(".json")?;
-            load(data, id)
+            safe(id).then(|| load_disk(data, id)).flatten()
         })
         .collect();
     out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
@@ -716,6 +752,11 @@ pub fn owner(data: &Path, job_id: &str) -> Option<String> {
     if !safe(job_id) {
         return None;
     }
+    if let Some(owner) = super::cache::with(data, |state| state.owners.get(job_id).cloned()) {
+        return owner;
+    }
+    #[cfg(test)]
+    super::cache::disk_read(data);
     let id = std::fs::read_to_string(dir(data).join("job").join(job_id)).ok()?;
     let id = id.trim();
     safe(id).then(|| id.to_string())
@@ -727,7 +768,12 @@ fn link(data: &Path, job_id: &str, task_id: &str) {
     }
     let jdir = dir(data).join("job");
     let _ = std::fs::create_dir_all(&jdir);
-    let _ = std::fs::write(jdir.join(job_id), task_id);
+    match std::fs::write(jdir.join(job_id), task_id) {
+        Ok(()) => super::cache::linked(data, job_id, task_id),
+        Err(error) => {
+            crate::log_err(data, &format!("任务归属保存失败 {job_id}: {error}"));
+        }
+    }
 }
 
 /// hub 留档时的一次 job 快照。
@@ -1721,8 +1767,10 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
         }
     }
     let mut tasks = super::task_list(&rows, person);
-    let deleted: HashSet<String> = deleted_ids(data);
-    let merged = merged_ids(data);
+    let deleted: HashSet<String> = recs.values().filter(|rec| rec.deleted)
+        .map(|rec| rec.id.clone()).collect();
+    let merged: HashSet<String> = recs.values().flat_map(|rec| rec.merged_from.iter().cloned())
+        .collect();
     tasks.retain(|task| !deleted.contains(&task.id) && !merged.contains(&task.id));
     for task in &mut tasks {
         if let Some(rec) = recs.get(&task.id) {
@@ -1768,7 +1816,15 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             task.confirmation = rec.confirmation.clone();
             task.iteration = rec.iteration.or(task.iteration);
             task.execution_device = rec.execution_device.clone();
-            task.context_bytes = Some(super::context::measured_bytes(rec));
+            task.context_bytes = Some(
+                if cleared.contains(task.job_id.as_str()) && !recs[&task.id].pending.is_empty() {
+                    super::context::measured_bytes(rec)
+                } else {
+                    super::cache::with(data, |state| state.bytes.get(&rec.id).copied())
+                        .flatten()
+                        .unwrap_or_else(|| super::context::measured_bytes(rec))
+                },
+            );
             if super::control::pending_confirmation(rec).is_some() {
                 task.runner = rec.runner.clone();
                 task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);

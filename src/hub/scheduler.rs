@@ -148,7 +148,9 @@ impl Inner {
     }
 
     fn activate_pending(&mut self) {
-        let snapshots = crate::jobs::task::list(&self.data);
+        let snapshots = crate::jobs::task::matching(&self.data, |record| {
+            !record.deleted && !record.pending.is_empty()
+        });
         if !snapshots.iter().any(|record| !record.pending.is_empty()) {
             return;
         }
@@ -293,11 +295,9 @@ impl Inner {
 
     pub(super) fn settle_answered_confirmations(&mut self) -> bool {
         use crate::jobs::{control, task};
+        crate::jobs::enable_cache(&self.data);
         self.project_paused_task_jobs_on_startup();
-        let records: Vec<_> = task::list(&self.data)
-            .into_iter()
-            .filter_map(|record| task::load(&self.data, &record.id))
-            .filter(|record| {
+        let records = task::matching(&self.data, |record| {
                 !record.deleted
                     && (matches!(
                         record.status,
@@ -313,8 +313,7 @@ impl Inner {
                             && job.review_of.is_empty()
                             && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
                     })
-            })
-            .collect();
+            });
         if records.is_empty() {
             return false;
         }
@@ -567,10 +566,10 @@ mod tests {
 
     #[tokio::test]
     async fn node_pool_unqualified_rumi_routes_to_idle_editor() {
-        let hub = hub().await;
+        let scheduler_hub = hub().await;
         let data;
         {
-            let mut inner = hub.inner.lock().await;
+            let mut inner = scheduler_hub.inner.lock().await;
             data = inner.data.clone();
             let a = node(&mut inner, "a", "");
             let b = node(&mut inner, "b", "");
@@ -700,7 +699,7 @@ mod tests {
                 crate::protocol::BACKGROUND_SLOTS
             );
         }
-        hub.shutdown().await;
+        scheduler_hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
     }
 

@@ -12,10 +12,23 @@ pub(crate) fn save_plan(
     let bytes = serde_json::to_vec(items).map_err(std::io::Error::other)?;
     let tmp = dir.join(format!("{job_id}.tmp"));
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(tmp, dir.join(format!("{job_id}.json")))
+    std::fs::rename(tmp, dir.join(format!("{job_id}.json")))?;
+    super::cache::planned(data, job_id, items);
+    Ok(())
 }
 
 pub(crate) fn load_plan(data: &Path, job_id: &str) -> Vec<crate::protocol::Todo> {
+    if let Some(items) = super::cache::with(data, |state| {
+        state.plans.get(job_id).cloned().unwrap_or_default()
+    }) {
+        return items;
+    }
+    load_plan_disk(data, job_id)
+}
+
+pub(super) fn load_plan_disk(data: &Path, job_id: &str) -> Vec<crate::protocol::Todo> {
+    #[cfg(test)]
+    super::cache::disk_read(data);
     let path = data.join("log/plan").join(format!("{job_id}.json"));
     let result = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),

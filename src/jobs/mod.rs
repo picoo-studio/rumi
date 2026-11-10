@@ -6,6 +6,7 @@
 //! 没有索引的旧 hist 仍能列出。
 
 pub mod archive_clean;
+mod cache;
 pub mod context;
 pub mod control;
 pub mod cron;
@@ -19,6 +20,9 @@ pub mod task;
 pub use persist::persist;
 pub use persist::persist_meta;
 pub(crate) use plan::{load_plan, save_plan};
+pub(crate) use cache::enable as enable_cache;
+#[cfg(test)]
+pub(crate) use cache::disk_reads;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -63,6 +67,7 @@ pub(crate) enum Found {
     Many(Vec<JobRecord>),
 }
 
+#[derive(Clone)]
 struct Ev {
     submission_id: String,
     ts: u64,
@@ -370,6 +375,23 @@ pub(crate) fn format_short(ts: u64) -> String {
 }
 
 fn load_all(data: &Path) -> Vec<JobRecord> {
+    let mut rows = cache::rows(data).unwrap_or_else(|| {
+        archive_events(data)
+            .into_iter()
+            .map(|(id, mut evs)| {
+                evs.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.rank.cmp(&b.rank)));
+                fold(&id, &evs)
+            })
+            .collect()
+    });
+    append_snapshot_roots(data, &mut rows);
+    rows.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+    rows
+}
+
+fn archive_events(data: &Path) -> HashMap<String, Vec<Ev>> {
+    #[cfg(test)]
+    cache::disk_read(data);
     let mut by_id: HashMap<String, Vec<Ev>> = HashMap::new();
     for line in archive::read_job_lines(data) {
         push_ev(&mut by_id, line_ev(line));
@@ -377,16 +399,10 @@ fn load_all(data: &Path) -> Vec<JobRecord> {
     for ev in hist_events(data) {
         push_ev(&mut by_id, ev);
     }
-    let mut rows: Vec<JobRecord> = by_id
-        .into_iter()
-        .filter_map(|(id, mut evs)| {
-            if id.is_empty() || evs.is_empty() {
-                return None;
-            }
-            evs.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.rank.cmp(&b.rank)));
-            Some(fold(&id, &evs))
-        })
-        .collect();
+    by_id
+}
+
+fn append_snapshot_roots(data: &Path, rows: &mut Vec<JobRecord>) {
     let known: HashSet<_> = rows.iter().map(|row| row.id.clone()).collect();
     for record in task::snapshots(data) {
         if known.contains(&record.id) {
@@ -415,8 +431,6 @@ fn load_all(data: &Path) -> Vec<JobRecord> {
             scope: record.scope,
         });
     }
-    rows.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
-    rows
 }
 
 fn push_ev(by_id: &mut HashMap<String, Vec<Ev>>, ev: Ev) {

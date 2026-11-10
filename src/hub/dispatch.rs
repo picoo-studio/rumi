@@ -1376,6 +1376,9 @@ mod runner_selection_tests {
                 .contains("不改派"));
             assert_ne!(job_host(&inner.jobs[&id]), a);
         }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
         #[tokio::test]
         async fn rumi_edit_rejects_device_without_rumi_dev_role() {
@@ -1428,9 +1431,6 @@ mod runner_selection_tests {
             hub.shutdown().await;
             std::fs::remove_dir_all(data).unwrap();
         }
-        hub.shutdown().await;
-        std::fs::remove_dir_all(data).unwrap();
-    }
 
     #[tokio::test]
     async fn queued_task_has_static_context_without_executor_preparation() {
