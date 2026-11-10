@@ -2500,6 +2500,7 @@ impl Inner {
             return;
         }
         self.scheduling = true;
+        let retired = self.retire_pending_reviews();
         let settled = self.settle_answered_confirmations();
         self.activate_pending();
         loop {
@@ -2544,7 +2545,7 @@ impl Inner {
             self.update_status(&id, status);
         }
         self.scheduling = false;
-        if changed || settled {
+        if changed || settled || retired {
             self.publish_tasks();
         }
     }

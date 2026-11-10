@@ -84,6 +84,219 @@ fn notices(inner: &Inner) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn pending_confirmation_prevents_review_and_resumes_only_after_fiction_answer() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        inner.clients.insert("fiction-host".into(), Outbox::new());
+        inner.editor = Some("fiction-host".into());
+        inner.clients.insert("fiction-worker".into(), Outbox::new());
+        inner.clients.insert("fiction-owner".into(), Outbox::new());
+        let id = inner
+            .assign(
+                "fiction-worker",
+                Scope::Room,
+                "fiction-owner",
+                None,
+                "虚构星砂接口任务".into(),
+                AskFlags::task(None),
+            )
+            .unwrap();
+        let source = inner.jobs[&id].clone();
+        inner.finish_inflight(
+            &source.runner,
+            &id,
+            Phase::Done,
+            r#"RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reason":"缺虚构星砂接口","question":{"prompt":"请提供虚构星砂接口路径与请求体","options":[],"allow_input":true}}"#.into(),
+        );
+        let blocked = task::load(&data, &id).unwrap();
+        let confirmation = blocked.confirmation.as_ref().unwrap();
+        assert_eq!(blocked.status, TaskStatus::Blocked);
+        assert!(inner.jobs.is_empty(), "真待决不能生成评审或续派");
+        assert!(inner.reviews.is_empty());
+        inner.queue_review(&source, Phase::Blocked, "虚构重复回传");
+        inner.deliver_reviews();
+        inner.schedule();
+        assert!(inner.jobs.is_empty());
+        assert!(load_disk(&data).3.is_empty());
+        assert_eq!(task::load(&data, &id).unwrap(), blocked);
+        inner
+            .answer_task(
+                "fiction-owner",
+                &TaskAnswer {
+                    task_id: id.clone(),
+                    question_id: confirmation.question.id.clone(),
+                    version: confirmation.question.version.clone(),
+                    submission_id: "fiction-stardust-answer".into(),
+                    text: "/fiction/stardust 与虚构请求体".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let next = inner.jobs.values().next().unwrap();
+        assert_eq!(inner.jobs.len(), 1);
+        assert_eq!(next.parent, id);
+        assert_eq!(next.runner, "fiction-worker");
+        assert!(next.review_of.is_empty());
+        assert!(next.life == Life::Inflight);
+        assert!(next.text.contains("/fiction/stardust"));
+        inner.schedule();
+        assert_eq!(inner.jobs.len(), 1, "答复仅续派一次");
+        assert!(inner.reviews.is_empty());
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn pending_confirmation_retires_queued_fiction_reviews_even_without_editor() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        for recovery in ["schedule", "delivery", "answer"] {
+            inner.clients.insert("fiction-host".into(), Outbox::new());
+            inner.editor = Some("fiction-host".into());
+            let root = blocked_task(&mut inner);
+            inner.clients.remove(&root.runner);
+            let mut slots = Vec::new();
+            for n in 0..crate::protocol::BACKGROUND_SLOTS {
+                let runner = format!("fiction-slot-{n}");
+                inner.clients.insert(runner.clone(), Outbox::new());
+                slots.push(
+                    inner
+                        .assign(
+                            &runner,
+                            Scope::Room,
+                            "fiction-owner",
+                            None,
+                            "虚构占槽任务".into(),
+                            AskFlags::task(None),
+                        )
+                        .unwrap(),
+                );
+            }
+            inner.queue_review(&root, Phase::Blocked, "虚构旧回传");
+            let review = inner
+                .jobs
+                .values()
+                .find(|job| job.review_of == root.id)
+                .unwrap()
+                .clone();
+            assert!(review.life == Life::Queued);
+            assert!(super::scheduler::load_queue(&data)
+                .unwrap()
+                .contains_key(&review.id));
+            let mut record = task::load(&data, &root.id).unwrap();
+            record.status = TaskStatus::Blocked;
+            record.confirmation = Some(question(&root));
+            task::save(&data, &record).unwrap();
+            for slot in slots {
+                inner.jobs.remove(&slot);
+            }
+            inner.editor = None;
+            inner.clients.remove("fiction-host");
+            let before = notices(&inner);
+            match recovery {
+                "schedule" => inner.schedule(),
+                "delivery" => inner.deliver_reviews(),
+                "answer" => {
+                    let question = &record.confirmation.as_ref().unwrap().question;
+                    inner
+                        .answer_task(
+                            "fiction-owner",
+                            &TaskAnswer {
+                                task_id: root.id.clone(),
+                                question_id: question.id.clone(),
+                                version: question.version.clone(),
+                                submission_id: format!("fiction-answer-{}", root.id),
+                                text: "虚构月石".into(),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(!inner.jobs.contains_key(&review.id), "{recovery}");
+            assert!(!inner.reviews.contains_key(&root.id), "{recovery}");
+            assert!(super::scheduler::load_queue(&data).unwrap().is_empty());
+            assert!(load_disk(&data).3.is_empty());
+            let after = task::load(&data, &root.id).unwrap();
+            if recovery == "answer" {
+                assert_eq!(after.status, TaskStatus::Queued);
+                assert!(after.confirmation.as_ref().unwrap().answer.is_some());
+                assert_eq!(after.pending.len(), 1);
+                inner.clients.insert(root.runner.clone(), Outbox::new());
+                inner.schedule();
+                let next = inner.jobs.values().next().unwrap();
+                assert_eq!(next.runner, root.runner);
+                assert!(next.review_of.is_empty());
+                assert!(next.life == Life::Inflight);
+                let next_id = next.id.clone();
+                inner.jobs.remove(&next_id);
+            } else {
+                assert_eq!(after.status, TaskStatus::Blocked);
+                assert_eq!(after.confirmation, record.confirmation);
+            }
+            assert_eq!(after.result, record.result);
+            assert_eq!(notices(&inner), before, "收回评审不重复问人");
+            inner.schedule();
+            inner.deliver_reviews();
+            assert!(inner.jobs.is_empty(), "不能复活旧评审");
+        }
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn pending_confirmation_ignores_late_fiction_review_continue_and_handoff() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        inner.clients.insert("fiction-host".into(), Outbox::new());
+        inner.editor = Some("fiction-host".into());
+        for decision in [
+            r#""decision":"continue","task":"再次索要虚构接口""#,
+            r#""decision":"handoff","to":"fiction-worker","task":"再次索要虚构接口""#,
+        ] {
+            let root = blocked_task(&mut inner);
+            inner.queue_review(&root, Phase::Blocked, "虚构迟到评审");
+            let review = inner
+                .jobs
+                .values()
+                .find(|job| job.review_of == root.id)
+                .unwrap()
+                .clone();
+            let mut record = task::load(&data, &root.id).unwrap();
+            record.status = TaskStatus::Blocked;
+            record.confirmation = Some(question(&root));
+            task::save(&data, &record).unwrap();
+            inner.finish_inflight(
+                job_host(&review),
+                &review.id,
+                Phase::Done,
+                format!("RUMI_LOOP {{\"kind\":\"task\",{decision}}}"),
+            );
+            assert!(inner.jobs.is_empty());
+            assert!(inner.reviews.is_empty());
+            let after = task::load(&data, &root.id).unwrap();
+            assert_eq!(after.confirmation, record.confirmation);
+            assert_eq!(after.result, record.result);
+            assert_eq!(after.status, TaskStatus::Blocked);
+        }
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
 async fn mark_blocked_without_pending_question_only_archives_and_tells() {
     let hub = hub().await;
     let data;

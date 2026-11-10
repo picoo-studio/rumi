@@ -501,6 +501,7 @@ impl Inner {
             self.publish_tasks();
             return Ok(());
         }
+        self.retire_pending_reviews();
         let confirmation = record.confirmation.as_ref().unwrap();
         if self.jobs.values().any(|job| {
             !job.foreground
@@ -1044,6 +1045,10 @@ impl Inner {
     }
 
     pub(super) fn queue_review(&mut self, job: &Job, phase: Phase, result: &str) {
+        if self.review_has_pending_gate(&job.id) {
+            self.retire_pending_reviews();
+            return;
+        }
         if let Some(reason) = crate::agent::job_loop::guard_reason(result) {
             self.record_guard(job, &reason);
             return;
@@ -1113,7 +1118,60 @@ impl Inner {
         }
     }
 
+    fn review_has_pending_gate(&self, source: &str) -> bool {
+        crate::jobs::task::owner(&self.data, source)
+            .is_some_and(|id| self.task_has_pending_gate(&id))
+    }
+
+    pub(super) fn retire_pending_reviews(&mut self) -> bool {
+        let queued: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                job.life == Life::Queued
+                    && !job.review_of.is_empty()
+                    && self.review_has_pending_gate(&job.review_of)
+            })
+            .map(|job| job.id.clone())
+            .collect();
+        let removed: Vec<_> = queued
+            .into_iter()
+            .filter_map(|id| self.jobs.remove(&id))
+            .collect();
+        if !removed.is_empty() {
+            if let Err(message) = self.save_queue() {
+                let asker = removed[0].asker.clone();
+                for job in removed {
+                    self.jobs.insert(job.id.clone(), job);
+                }
+                self.review_error(&asker, &message);
+                return false;
+            }
+        }
+        let mut changed = !removed.is_empty();
+        for job in removed {
+            self.archive(&job, "blocked", "原任务待决问题未回答，自动收回评审");
+        }
+        let sources: Vec<_> = self
+            .reviews
+            .keys()
+            .filter(|source| self.review_has_pending_gate(source))
+            .cloned()
+            .collect();
+        for source in sources {
+            let event = self.reviews.remove(&source).unwrap();
+            if let Err(error) = self.try_save() {
+                self.reviews.insert(source, event.clone());
+                self.review_error(&event.asker, &format!("待决评审清理失败：{error}"));
+            } else {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(super) fn deliver_reviews(&mut self) {
+        self.retire_pending_reviews();
         if self.reviews.is_empty() || self.runner_host(RUMI).is_none() {
             return;
         }
@@ -1133,6 +1191,9 @@ impl Inner {
                     self.reviews.insert(source, event);
                     self.review_error(&asker, &format!("守卫回传事件清理失败：{error}"));
                 }
+                continue;
+            }
+            if self.review_has_pending_gate(&source) {
                 continue;
             }
             if let Some(review_id) = self
@@ -1646,6 +1707,12 @@ impl Inner {
     }
 
     pub(super) fn settle(&mut self, mut job: Job, phase: Phase, full: String) {
+        if !job.review_of.is_empty() && self.review_has_pending_gate(&job.review_of) {
+            self.archive(&job, "blocked", "原任务待决问题未回答，忽略迟到评审");
+            self.ack_review(&job);
+            self.promote(&job.runner);
+            return;
+        }
         if let Some(reason) = crate::agent::job_loop::guard_reason(&full) {
             self.record_guard(&job, &reason);
             return;
