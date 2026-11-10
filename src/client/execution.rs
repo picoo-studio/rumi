@@ -121,6 +121,7 @@ pub(super) async fn run_plain(
     allow_tools: bool,
     cancel: watch::Receiver<bool>,
     context: Option<String>,
+    relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
     if job.chat {
         let identity = crate::agent::prompt::voice_lead(&job.voice, &job.duty)
@@ -144,7 +145,7 @@ pub(super) async fn run_plain(
             &job.asker,
             &job.text,
         );
-        let opts = packed(bin, cwd, prompt, "chat", turn_rec(&job));
+        let opts = packed(bin, cwd, prompt, "chat", turn_rec_with_relay(&job, relay.clone()));
         finish(
             &net,
             &job,
@@ -158,7 +159,7 @@ pub(super) async fn run_plain(
             .send(prog(&job, Phase::Thinking, "正在接通中".into()))
             .await;
     }
-    let rec = turn_rec(&job);
+    let rec = turn_rec_with_relay(&job, relay.clone());
     let agent = match crate::agent::prompt::read_agent() {
         Ok(agent) => agent,
         Err(e) => {
@@ -223,6 +224,7 @@ pub(super) async fn run_rumi(
     cancel: watch::Receiver<bool>,
     side: bool,
     log: Arc<Mutex<RunLog>>,
+    relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
     let agent = if job.duty.trim().is_empty() {
         match crate::agent::prompt::read_agent() {
@@ -237,7 +239,7 @@ pub(super) async fn run_rumi(
     };
     let asked = prompt_text(&job.text);
     let prior = job.prior.clone();
-    let rec = turn_rec(&job);
+    let rec = turn_rec_with_relay(&job, relay);
     bot_turn(
         &agent, &job, &net, bin, cwd, cancel, side, &asked, &prior, false, &log, rec,
     )
@@ -448,11 +450,19 @@ pub(super) fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<Strin
 }
 
 pub(super) fn turn_rec(job: &JobReq) -> Option<Arc<crate::agent::archive::Rec>> {
+    turn_rec_with_relay(job, None)
+}
+
+pub(super) fn turn_rec_with_relay(
+    job: &JobReq,
+    relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Option<Arc<crate::agent::archive::Rec>> {
     if job.context_preview {
         return None;
     }
-    crate::data_dir()
-        .and_then(|dir| crate::agent::archive::open_turn(dir, &job.job_id, &job.asker, &job.text))
+    crate::data_dir().and_then(|dir| {
+        crate::agent::archive::open_turn_with_relay(dir, &job.job_id, &job.asker, &job.text, relay)
+    })
 }
 
 pub(super) fn with_log(prompt: String, job: &JobReq) -> String {
@@ -646,10 +656,11 @@ pub(super) async fn preview_context(
             rx,
             false,
             Arc::new(Mutex::new(RunLog::default())),
+            None,
         )
         .await;
     } else {
-        run_plain(job, net, bin, cwd, allow_tools, rx, context).await;
+        run_plain(job, net, bin, cwd, allow_tools, rx, context, None).await;
     }
 }
 

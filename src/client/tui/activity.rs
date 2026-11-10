@@ -2,7 +2,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::hash::BuildHasher;
 
-use crate::protocol::{Phase, Scope, BACKGROUND_SLOTS};
+use crate::protocol::{Phase, Scope};
 
 use super::{paint, visible, Bubble, Kind, UiState};
 
@@ -170,7 +170,9 @@ mod tests {
     use super::*;
     use crate::client::tui::tests::{assert_static_transcript, frame_text, sample};
     use crate::client::tui::{apply_server, frame, View};
-    use crate::protocol::{now_ms, ExecutionState, LiveTurn, Scope, ServerMsg, TaskPool};
+    use crate::protocol::{
+        now_ms, ExecutionState, LiveTurn, Scope, ServerMsg, TaskPool, TaskPoolDevice, TaskPoolSlot,
+    };
     use ratatui::{backend::TestBackend, Terminal};
     use unicode_width::UnicodeWidthStr;
 
@@ -180,7 +182,8 @@ mod tests {
             ServerMsg::Tasks {
                 tasks: Vec::new(),
                 pool: Some(TaskPool {
-                    slots: [Some(ExecutionState::Running), None, None],
+                    slots: vec![Some(ExecutionState::Running), None, None],
+                    devices: Vec::new(),
                     queued: 0,
                     turns: ids
                         .iter()
@@ -541,7 +544,8 @@ mod tests {
                 ServerMsg::Tasks {
                     tasks: Vec::new(),
                     pool: Some(TaskPool {
-                        slots: [None, None, None],
+                        slots: vec![None, None, None],
+                        devices: Vec::new(),
                         queued: 0,
                         turns: vec![LiveTurn {
                             job_id: "foreground".into(),
@@ -580,7 +584,8 @@ mod tests {
                 ServerMsg::Tasks {
                     tasks: vec![draft],
                     pool: Some(TaskPool {
-                        slots: [Some(ExecutionState::Running), None, None],
+                        slots: vec![Some(ExecutionState::Running), None, None],
+                        devices: Vec::new(),
                         queued: 0,
                         turns: vec![
                             LiveTurn {
@@ -678,7 +683,8 @@ mod tests {
                     ServerMsg::Tasks {
                         tasks: Vec::new(),
                         pool: Some(TaskPool {
-                            slots: [None, None, None],
+                            slots: vec![None, None, None],
+                            devices: Vec::new(),
                             queued: 0,
                             turns: vec![LiveTurn {
                                 job_id: "foreground".into(),
@@ -865,7 +871,7 @@ mod tests {
         assert_eq!(pool_line(&ui, 80).to_string(), " ○/○/○");
         snapshot(&mut ui, &[]);
         let pool = ui.task_pool.as_mut().unwrap();
-        pool.slots = [
+        pool.slots = vec![
             Some(ExecutionState::Running),
             Some(ExecutionState::ToolWait {
                 tool: "view".into(),
@@ -890,8 +896,9 @@ mod tests {
                     "lost slots at width {width}: {line}"
                 );
             }
+
         }
-        ui.task_pool.as_mut().unwrap().slots = [None, None, None];
+        ui.task_pool.as_mut().unwrap().slots = vec![None, None, None];
         let line = pool_line(&ui, 80).to_string();
         assert_eq!(line, " ○/○/○");
         assert!(!line.contains("后台"), "{line}");
@@ -907,7 +914,7 @@ mod tests {
             for second in &states {
                 for third in &states {
                     let pool = ui.task_pool.as_mut().unwrap();
-                    pool.slots = [first.clone(), second.clone(), third.clone()];
+                    pool.slots = vec![first.clone(), second.clone(), third.clone()];
                     pool.queued = usize::MAX;
                     let line: String = pool_spans(&ui).iter().map(|s| s.content.as_ref()).collect();
                     let line = format!(" {line}");
@@ -918,7 +925,7 @@ mod tests {
             }
         }
         let pool = ui.task_pool.as_mut().unwrap();
-        pool.slots = [Some(ExecutionState::Running), None, None];
+        pool.slots = vec![Some(ExecutionState::Running), None, None];
         let running = pool_line(&ui, 80);
         ui.task_pool.as_mut().unwrap().slots[0] = Some(ExecutionState::ToolWait {
             tool: "view".into(),
@@ -938,10 +945,72 @@ mod tests {
         for known in [false, true] {
             snapshot(&mut ui, &[("j", "latest")]);
             let pool = ui.task_pool.as_mut().unwrap();
-            pool.slots = [None, None, None];
+            pool.slots = vec![None, None, None];
             pool.queued = usize::MAX;
             if !known {
                 ui.task_pool = None;
+            }
+
+            #[test]
+            fn pool_groups_by_device_and_compacts_on_narrow_width() {
+                let mut ui = sample();
+                snapshot(&mut ui, &[]);
+                ui.task_pool = Some(TaskPool {
+                    slots: vec![
+                        Some(ExecutionState::Running),
+                        Some(ExecutionState::Running),
+                        None,
+                        Some(ExecutionState::Running),
+                        None,
+                        None,
+                    ],
+                    devices: vec![
+                        TaskPoolDevice {
+                            name: "SMC".into(),
+                            online: true,
+                            capacity: 3,
+                            slots: vec![
+                                TaskPoolSlot {
+                                    state: Some(ExecutionState::Running),
+                                    task_id: Some("a".into()),
+                                },
+                                TaskPoolSlot {
+                                    state: Some(ExecutionState::Running),
+                                    task_id: Some("b".into()),
+                                },
+                                TaskPoolSlot {
+                                    state: None,
+                                    task_id: None,
+                                },
+                            ],
+                        },
+                        TaskPoolDevice {
+                            name: "Mac".into(),
+                            online: false,
+                            capacity: 3,
+                            slots: vec![
+                                TaskPoolSlot {
+                                    state: Some(ExecutionState::Running),
+                                    task_id: Some("c".into()),
+                                },
+                                TaskPoolSlot {
+                                    state: None,
+                                    task_id: None,
+                                },
+                                TaskPoolSlot {
+                                    state: None,
+                                    task_id: None,
+                                },
+                            ],
+                        },
+                    ],
+                    queued: 0,
+                    turns: vec![],
+                });
+                let wide = pool_line(&ui, 80).to_string();
+                assert!(wide.contains("SMC ●●○  Mac ●○○"), "{wide}");
+                let narrow = pool_line(&ui, 20).to_string();
+                assert!(narrow.contains("3/6 2机"), "{narrow}");
             }
             for spin in 0..super::super::transcript::SPIN.len() {
                 ui.spin = spin;
@@ -972,7 +1041,7 @@ mod tests {
             }
             assert_static_transcript(&ui);
         }
-        ui.task_pool.as_mut().unwrap().slots = [None, None, None];
+        ui.task_pool.as_mut().unwrap().slots = vec![None, None, None];
         assert_eq!(pool_line(&ui, 80).to_string(), " ○/○/○");
     }
 
@@ -1026,7 +1095,7 @@ mod tests {
                     ui.bubbles[1].status = status.into();
                     let pool = ui.task_pool.as_mut().unwrap();
                     let running = state.is_some();
-                    pool.slots = [state, None, None];
+                    pool.slots = vec![state, None, None];
                     pool.queued = spin * 100;
                     term.draw(|f| frame::draw(f, &mut ui)).unwrap();
                     let output = frame_text(&term);
@@ -1225,8 +1294,7 @@ mod tests {
         let mut ui = sample();
         ui.bubbles[0].job_id = Some("latest".into());
         snapshot(&mut ui, &[("j", "latest")]);
-        ui.task_pool.as_mut().unwrap().slots =
-            std::array::from_fn(|_| Some(ExecutionState::Running));
+        ui.task_pool.as_mut().unwrap().slots = vec![Some(ExecutionState::Running); 3];
         let mut history = ui.bubbles[0].clone();
         history.ts -= 1;
         history.text = "正常历史\n".repeat(40);
@@ -1321,13 +1389,18 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
     let cols = width as usize;
     let indent = unicode_width::UnicodeWidthStr::width(paint::PROMPT).saturating_sub(1);
     let mut spans = vec![Span::raw(" ".repeat(indent))];
-    spans.extend(pool_spans(ui));
     let submission = submission_status(ui);
+    let active = ui
+        .task_pool
+        .as_ref()
+        .is_some_and(|pool| pool.slots.iter().any(Option::is_some));
+    let reserve = if submission.is_some() || active { 14 } else { 0 };
+    spans.extend(pool_spans_for_width(
+        ui,
+        cols.saturating_sub(indent + reserve),
+    ));
     if submission.is_some()
-        || ui
-            .task_pool
-            .as_ref()
-            .is_some_and(|pool| pool.slots.iter().any(Option::is_some))
+        || active
     {
         let bubble = pool_bubble(ui);
         spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
@@ -1351,16 +1424,44 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
 }
 
 pub(super) fn pool_spans(ui: &UiState) -> Vec<Span<'static>> {
+    if ui
+        .task_pool
+        .as_ref()
+        .is_some_and(|pool| !pool.devices.is_empty())
+    {
+        return device_pool_spans(ui);
+    }
+    legacy_pool_spans(ui)
+}
+
+fn pool_spans_for_width(ui: &UiState, max_width: usize) -> Vec<Span<'static>> {
+    let full = pool_spans(ui);
+    if !ui
+        .task_pool
+        .as_ref()
+        .is_some_and(|pool| !pool.devices.is_empty())
+        || Line::from(full.clone()).width() <= max_width
+    {
+        return full;
+    }
+    compact_pool_spans(ui)
+}
+
+fn legacy_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
-    for i in 0..BACKGROUND_SLOTS {
+    let fallback = vec![None; crate::protocol::BACKGROUND_SLOTS];
+    let slots = ui.task_pool.as_ref().map_or(fallback.as_slice(), |pool| {
+        if pool.slots.is_empty() {
+            fallback.as_slice()
+        } else {
+            pool.slots.as_slice()
+        }
+    });
+    for (i, slot) in slots.iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled("/", Style::default().fg(ui.palette.dim)));
         }
-        let (symbol, color) = if ui
-            .task_pool
-            .as_ref()
-            .is_some_and(|pool| pool.slots[i].is_some())
-        {
+        let (symbol, color) = if slot.is_some() {
             ("●", ui.palette.accent)
         } else {
             ("○", ui.palette.dim)
@@ -1368,4 +1469,80 @@ pub(super) fn pool_spans(ui: &UiState) -> Vec<Span<'static>> {
         spans.push(Span::styled(symbol, Style::default().fg(color)));
     }
     spans
+}
+
+fn device_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let Some(pool) = &ui.task_pool else {
+        return legacy_pool_spans(ui);
+    };
+    for (index, device) in pool.devices.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let name_color = if device.online {
+            ui.palette.self_corner
+        } else {
+            ui.palette.dim
+        };
+        spans.push(Span::styled(
+            device.name.clone(),
+            Style::default().fg(name_color),
+        ));
+        spans.push(Span::raw(" "));
+        for slot in &device.slots {
+            let (symbol, color) = if slot.state.is_some() {
+                (
+                    "●",
+                    if device.online {
+                        ui.palette.accent
+                    } else {
+                        ui.palette.dim
+                    },
+                )
+            } else {
+                ("○", ui.palette.dim)
+            };
+            spans.push(Span::styled(symbol, Style::default().fg(color)));
+        }
+    }
+    if spans.is_empty() {
+        legacy_pool_spans(ui)
+    } else {
+        spans
+    }
+}
+
+fn compact_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
+    let Some(pool) = &ui.task_pool else {
+        return legacy_pool_spans(ui);
+    };
+    if pool.devices.is_empty() {
+        return legacy_pool_spans(ui);
+    }
+    let total = pool
+        .devices
+        .iter()
+        .map(|device| device.slots.len())
+        .sum::<usize>();
+    let running = pool
+        .devices
+        .iter()
+        .flat_map(|device| device.slots.iter())
+        .filter(|slot| slot.state.is_some())
+        .count();
+    vec![
+        Span::styled(
+            format!("{running}/{total}"),
+            Style::default().fg(if running > 0 {
+                ui.palette.accent
+            } else {
+                ui.palette.dim
+            }),
+        ),
+        Span::styled(
+            format!(" {}机", pool.devices.len()),
+            Style::default().fg(ui.palette.dim),
+        ),
+    ]
 }

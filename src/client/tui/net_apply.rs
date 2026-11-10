@@ -657,7 +657,8 @@ mod boundary_tests {
                 ServerMsg::Tasks {
                     tasks: Vec::new(),
                     pool: Some(crate::protocol::TaskPool {
-                        slots: [None, None, None],
+                        slots: vec![None, None, None],
+                        devices: Vec::new(),
                         queued: 0,
                         turns: vec![crate::protocol::LiveTurn {
                             job_id: "disconnected".into(),

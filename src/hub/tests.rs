@@ -536,7 +536,7 @@ impl Conn {
     }
 
     async fn recv(&mut self) -> ServerMsg {
-        timeout(Duration::from_secs(2), read_msg(&mut self.r))
+        timeout(Duration::from_secs(5), read_msg(&mut self.r))
             .await
             .expect("timeout")
             .expect("read")

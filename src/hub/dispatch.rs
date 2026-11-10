@@ -2,6 +2,15 @@
 
 use super::*;
 
+const TURN_CHUNK_ACTION: &str = "turn_chunk";
+
+#[derive(Deserialize)]
+struct TurnChunkMeta {
+    seq: u64,
+    source: String,
+    done: bool,
+}
+
 impl Inner {
     fn on_task_context(
         &mut self,
@@ -78,6 +87,13 @@ impl Inner {
         if job_host(job) != name || job.life != Life::Inflight {
             return name.to_string();
         }
+        if action == TURN_CHUNK_ACTION {
+            let job = job.clone();
+            if let Err(error) = self.on_turn_chunk(&job, target, result) {
+                crate::log_err(&self.data, &error);
+            }
+            return name.to_string();
+        }
         if let Err(error) =
             crate::agent::aide_poll::record(&self.data, job_id, action, target, result, &job.runner)
         {
@@ -85,6 +101,41 @@ impl Inner {
         }
         self.publish_tasks();
         name.to_string()
+    }
+
+    fn on_turn_chunk(&mut self, job: &Job, target: &str, result: &str) -> Result<(), String> {
+        let meta: TurnChunkMeta =
+            serde_json::from_str(target).map_err(|error| format!("全文块元数据不合法：{error}"))?;
+        if meta.seq == 0 || meta.source.trim().is_empty() {
+            return Err("全文块序号或来源不合法".into());
+        }
+        let seen = self.turn_chunk_seq.get(&job.id).copied().unwrap_or(0);
+        if meta.seq <= seen {
+            return Ok(());
+        }
+        let rec = crate::agent::archive::open_turn(
+            &self.data,
+            &job.id,
+            &job.asker,
+            if job.sent_text.is_empty() {
+                &job.text
+            } else {
+                &job.sent_text
+            },
+        )
+        .ok_or("全文块无法打开日志文件")?;
+        if seen == 0 {
+            rec.section(
+                "source",
+                &format!("runner={} device={}", job.runner, meta.source),
+            );
+        }
+        rec.append_raw(result);
+        if meta.done {
+            rec.section("relay", "done");
+        }
+        self.turn_chunk_seq.insert(job.id.clone(), meta.seq);
+        Ok(())
     }
 
     pub(super) fn on_client(&mut self, name: &str, msg: ClientMsg) -> String {

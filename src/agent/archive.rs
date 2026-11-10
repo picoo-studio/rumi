@@ -24,6 +24,7 @@ pub struct Rec {
     out_dir: std::path::PathBuf,
     id: String,
     spills: AtomicUsize,
+    relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 /// 单条输出超过这么多字节就整段落盘，日志/上下文只留头尾。
@@ -68,15 +69,32 @@ impl Drop for Rec {
 }
 
 impl Rec {
+    fn relay(&self, text: String) {
+        if let Some(relay) = &self.relay {
+            let _ = relay.send(text);
+        }
+    }
+
+    pub fn append_raw(&self, text: &str) {
+        let mut w = self.file.lock().unwrap();
+        let _ = w.write_all(text.as_bytes());
+        let _ = w.flush();
+    }
+
     pub fn section(&self, name: &str, body: &str) {
+        let mut section = String::new();
+        section.push_str("\n--- ");
+        section.push_str(name);
+        section.push('\n');
+        section.push_str(body);
+        if !body.ends_with('\n') {
+            section.push('\n');
+        }
         let mut w = self.file.lock().unwrap();
         self.headed.store(false, Ordering::Relaxed);
-        let _ = write!(w, "\n--- {name}\n");
-        let _ = w.write_all(body.as_bytes());
-        if !body.ends_with('\n') {
-            let _ = w.write_all(b"\n");
-        }
+        let _ = w.write_all(section.as_bytes());
         let _ = w.flush();
+        self.relay(section);
     }
 
     /// 大段文本落盘，返回摘要；小的原样。
@@ -101,19 +119,34 @@ impl Rec {
         } else {
             line
         };
+        let mut relayed = String::new();
         let mut w = self.file.lock().unwrap();
         if !self.headed.swap(true, Ordering::Relaxed) {
             let _ = w.write_all(b"\n--- events\n");
+            relayed.push_str("\n--- events\n");
         }
         let _ = w.write_all(line.as_bytes());
         let _ = w.write_all(b"\n");
+        relayed.push_str(line);
+        relayed.push('\n');
         if self.n.fetch_add(1, Ordering::Relaxed) % 32 == 31 {
             let _ = w.flush();
         }
+        self.relay(relayed);
     }
 }
 
 pub fn open_turn(dir: &Path, id: &str, asker: &str, text: &str) -> Option<Arc<Rec>> {
+    open_turn_with_relay(dir, id, asker, text, None)
+}
+
+pub fn open_turn_with_relay(
+    dir: &Path,
+    id: &str,
+    asker: &str,
+    text: &str,
+    relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Option<Arc<Rec>> {
     if !safe_id(id) {
         return None;
     }
@@ -164,6 +197,7 @@ pub fn open_turn(dir: &Path, id: &str, asker: &str, text: &str) -> Option<Arc<Re
         out_dir: root.join("out"),
         id: id.to_string(),
         spills: AtomicUsize::new(0),
+        relay,
     }))
 }
 

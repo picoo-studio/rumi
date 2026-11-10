@@ -5314,7 +5314,8 @@ mod tests {
             ] {
                 ui.spin = spin;
                 ui.task_pool = Some(TaskPool {
-                    slots: [state.clone(), None, None],
+                    slots: vec![state.clone(), None, None],
+                    devices: Vec::new(),
                     queued: 7,
                     turns: Vec::new(),
                 });

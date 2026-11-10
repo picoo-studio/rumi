@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -18,6 +19,74 @@ use crate::protocol::{ClientKind, ClientMsg, Scope, ServerMsg, RUMI};
 use crate::wire::{read_msg, skippable_frame, write_msg};
 
 pub(crate) const SESSION: &str = "headless-runner";
+const TURN_CHUNK_ACTION: &str = "turn_chunk";
+const TURN_CHUNK_BYTES: usize = 8192;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TurnChunkDisk {
+    seq: u64,
+    source: String,
+    done: bool,
+    chunk: String,
+}
+
+fn turn_chunk_dir(data: &Path) -> PathBuf {
+    data.join("log/t/relay")
+}
+
+fn turn_chunk_file(data: &Path, job_id: &str) -> PathBuf {
+    turn_chunk_dir(data).join(format!("{job_id}.jsonl"))
+}
+
+fn split_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < text.len() {
+        let mut end = (start + max_bytes).min(text.len());
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            end = text[start..]
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| start + i)
+                .unwrap_or(text.len());
+        }
+        out.push(&text[start..end]);
+        start = end;
+    }
+    out
+}
+
+fn append_turn_chunk(data: &Path, job_id: &str, item: &TurnChunkDisk) -> Result<(), String> {
+    let path = turn_chunk_file(data, job_id);
+    std::fs::create_dir_all(turn_chunk_dir(data))
+        .map_err(|error| format!("创建全文缓冲目录失败：{error}"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("写入全文缓冲失败：{error}"))?;
+    serde_json::to_writer(&mut file, item).map_err(|error| format!("写入全文缓冲失败：{error}"))?;
+    use std::io::Write;
+    file.write_all(b"\n")
+        .map_err(|error| format!("写入全文缓冲失败：{error}"))
+}
+
+fn read_turn_chunks(data: &Path, job_id: &str) -> Vec<TurnChunkDisk> {
+    let path = turn_chunk_file(data, job_id);
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return Vec::new(),
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<TurnChunkDisk>(line).ok())
+        .collect()
+}
 
 pub(crate) fn login(opts: &ClientOpts) -> Result<String, String> {
     let name = opts
@@ -114,6 +183,8 @@ impl Running {
         &mut self,
         job: JobReq,
         net: mpsc::Sender<ClientMsg>,
+        data: &Path,
+        source_device: &str,
         bin: &Path,
         cwd: &Path,
         context: Option<String>,
@@ -126,8 +197,95 @@ impl Running {
         self.jobs.insert(job.job_id.clone(), (cancel, job.clone()));
         let bin = bin.to_path_buf();
         let cwd = cwd.to_path_buf();
+        let data = data.to_path_buf();
+        let source = source_device.to_string();
         self.tasks.spawn(async move {
             let id = job.job_id.clone();
+            let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<String>();
+            let net_for_chunk = net.clone();
+            let id_for_chunk = id.clone();
+            let data_for_chunk = data.clone();
+            let source_for_chunk = source.clone();
+            let chunk_task = tokio::spawn(async move {
+                let mut seq = 0u64;
+                for item in read_turn_chunks(&data_for_chunk, &id_for_chunk) {
+                    seq = seq.max(item.seq);
+                    let target = serde_json::json!({
+                        "seq": item.seq,
+                        "source": item.source,
+                        "done": item.done
+                    })
+                    .to_string();
+                    if net_for_chunk
+                        .send(ClientMsg::TaskEvent {
+                            job_id: id_for_chunk.clone(),
+                            action: TURN_CHUNK_ACTION.into(),
+                            target,
+                            result: item.chunk,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                while let Some(raw) = relay_rx.recv().await {
+                    for part in split_chunks(&raw, TURN_CHUNK_BYTES) {
+                        seq = seq.saturating_add(1);
+                        let item = TurnChunkDisk {
+                            seq,
+                            source: source_for_chunk.clone(),
+                            done: false,
+                            chunk: part.to_string(),
+                        };
+                        if let Err(error) = append_turn_chunk(&data_for_chunk, &id_for_chunk, &item) {
+                            crate::log_err(&data_for_chunk, &format!("runner 全文缓冲失败：{error}"));
+                            continue;
+                        }
+                        let target = serde_json::json!({
+                            "seq": item.seq,
+                            "source": item.source,
+                            "done": item.done
+                        })
+                        .to_string();
+                        if net_for_chunk
+                            .send(ClientMsg::TaskEvent {
+                                job_id: id_for_chunk.clone(),
+                                action: TURN_CHUNK_ACTION.into(),
+                                target,
+                                result: item.chunk,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                seq = seq.saturating_add(1);
+                let done = TurnChunkDisk {
+                    seq,
+                    source: source_for_chunk.clone(),
+                    done: true,
+                    chunk: String::new(),
+                };
+                if append_turn_chunk(&data_for_chunk, &id_for_chunk, &done).is_ok() {
+                    let target = serde_json::json!({
+                        "seq": done.seq,
+                        "source": done.source,
+                        "done": done.done
+                    })
+                    .to_string();
+                    let _ = net_for_chunk
+                        .send(ClientMsg::TaskEvent {
+                            job_id: id_for_chunk.clone(),
+                            action: TURN_CHUNK_ACTION.into(),
+                            target,
+                            result: done.chunk,
+                        })
+                        .await;
+                }
+            });
             if job.rumi {
                 let side = job.foreground;
                 run_rumi(
@@ -138,11 +296,13 @@ impl Running {
                     rx,
                     side,
                     Arc::new(Mutex::new(RunLog::default())),
+                    Some(relay_tx),
                 )
                 .await;
             } else {
-                run_plain(job, net, bin, cwd, allow_tools, rx, context).await;
+                run_plain(job, net, bin, cwd, allow_tools, rx, context, Some(relay_tx)).await;
             }
+            let _ = chunk_task.await;
             id
         });
     }
@@ -315,7 +475,16 @@ pub(crate) async fn connection(
                                     None => cwd.to_path_buf(),
                                 };
                                 let context = place.map(|p| p.1.clone()).filter(|p| !p.is_empty());
-                                running.start(job, net.clone(), bin, &dir, context, opts.allow_tools);
+                                running.start(
+                                    job,
+                                    net.clone(),
+                                    &opts.data,
+                                    &device,
+                                    bin,
+                                    &dir,
+                                    context,
+                                    opts.allow_tools,
+                                );
                             }
                         }
                         ServerMsg::Cancel { job_id } => {

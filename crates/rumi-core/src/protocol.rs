@@ -1098,17 +1098,34 @@ pub struct LiveTurn {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPoolSlot {
+    #[serde(default)]
+    pub state: Option<ExecutionState>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPoolDevice {
+    pub name: String,
+    pub online: bool,
+    pub capacity: usize,
+    #[serde(default)]
+    pub slots: Vec<TaskPoolSlot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskPool {
     #[serde(deserialize_with = "deserialize_pool_slots")]
-    pub slots: [Option<ExecutionState>; BACKGROUND_SLOTS],
+    pub slots: Vec<Option<ExecutionState>>,
+    #[serde(default)]
+    pub devices: Vec<TaskPoolDevice>,
     pub queued: usize,
     /// Only jobs visible to this subscriber; slot occupancy is global.
     pub turns: Vec<LiveTurn>,
 }
 
-fn deserialize_pool_slots<'de, D>(
-    deserializer: D,
-) -> Result<[Option<ExecutionState>; BACKGROUND_SLOTS], D::Error>
+fn deserialize_pool_slots<'de, D>(deserializer: D) -> Result<Vec<Option<ExecutionState>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -1117,10 +1134,7 @@ where
     if slots.len() == 2 {
         slots.push(None);
     }
-    let len = slots.len();
-    slots
-        .try_into()
-        .map_err(|_| serde::de::Error::invalid_length(len, &"two or three task slots"))
+    Ok(slots)
 }
 
 /// Cron 页一条定时任务（hub 下发；全部字段可缺省）。
@@ -1440,7 +1454,7 @@ mod task_scheduling_tests {
         let legacy: ServerMsg = serde_json::from_str(r#"{"t":"tasks","tasks":[]}"#).unwrap();
         assert!(matches!(legacy, ServerMsg::Tasks { pool: None, .. }));
         let pool = TaskPool {
-            slots: [
+            slots: vec![
                 Some(ExecutionState::Running),
                 Some(ExecutionState::ToolWait {
                     tool: "view".into(),
@@ -1448,6 +1462,28 @@ mod task_scheduling_tests {
                 }),
                 None,
             ],
+            devices: vec![TaskPoolDevice {
+                name: "Mac".into(),
+                online: true,
+                capacity: 3,
+                slots: vec![
+                    TaskPoolSlot {
+                        state: Some(ExecutionState::Running),
+                        task_id: Some("job-1".into()),
+                    },
+                    TaskPoolSlot {
+                        state: Some(ExecutionState::ToolWait {
+                            tool: "view".into(),
+                            started_ms: 42,
+                        }),
+                        task_id: Some("job-2".into()),
+                    },
+                    TaskPoolSlot {
+                        state: None,
+                        task_id: None,
+                    },
+                ],
+            }],
             queued: 4,
             turns: vec![LiveTurn {
                 job_id: "continued".into(),
@@ -1466,16 +1502,9 @@ mod task_scheduling_tests {
         )
         .unwrap();
         assert!(matches!(legacy, ServerMsg::Tasks { pool: Some(actual), .. }
-            if actual.slots == [Some(ExecutionState::Running), None, None] && actual.queued == 1));
-        for slots in [
-            serde_json::json!([null]),
-            serde_json::json!([null, null, null, null]),
-        ] {
-            assert!(serde_json::from_value::<TaskPool>(
-                serde_json::json!({"slots":slots,"queued":0,"turns":[]})
-            )
-            .is_err());
-        }
+            if actual.slots == vec![Some(ExecutionState::Running), None, None]
+                && actual.devices.is_empty()
+                && actual.queued == 1));
     }
 
     #[test]

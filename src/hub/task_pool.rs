@@ -1,5 +1,36 @@
 use super::*;
-use crate::protocol::{ExecutionState, LiveTurn, TaskPool};
+use crate::protocol::{ExecutionState, LiveTurn, TaskPool, TaskPoolDevice, TaskPoolSlot};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeLimits {
+    default: Option<usize>,
+    #[serde(default)]
+    nodes: HashMap<String, usize>,
+}
+
+fn parse_host_node(host: &str) -> Option<String> {
+    let rest = host.strip_prefix('/')?;
+    let (owner, device) = rest.split_once('/')?;
+    if owner.is_empty() || device.is_empty() {
+        return None;
+    }
+    Some(crate::protocol::device_agent_target(owner, device, ""))
+}
+
+fn node_label(node: &str) -> String {
+    if node.is_empty() {
+        return "默认".into();
+    }
+    node.rsplit('/').next().unwrap_or(node).to_string()
+}
+
+struct DeviceView {
+    online: bool,
+    capacity: usize,
+    name: String,
+    slots: Vec<TaskPoolSlot>,
+}
 
 impl Inner {
     pub(super) fn task_pool(&self, person: &str) -> TaskPool {
@@ -15,10 +46,70 @@ impl Inner {
             .filter(|job| job.life == Life::Inflight)
             .collect();
         active.sort_by_key(|job| job.seq);
-        let mut background = active
-            .iter()
-            .filter(|job| !job.foreground && !job.chat)
-            .map(|job| match &job.execution {
+        let mut node_limits = HashMap::new();
+        let mut default_limit = crate::protocol::BACKGROUND_SLOTS;
+        let path = self.data.join("execution-nodes.json");
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<NodeLimits>(&bytes) {
+                Ok(limits) => {
+                    if limits.default == Some(0) || limits.nodes.values().any(|limit| *limit == 0) {
+                        crate::log_err(&self.data, "节点执行位配置必须大于零");
+                    } else {
+                        default_limit = limits.default.unwrap_or(default_limit);
+                        node_limits = limits.nodes;
+                    }
+                }
+                Err(error) => {
+                    crate::log_err(&self.data, &format!("节点执行位配置无效：{error}"));
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                crate::log_err(&self.data, &format!("节点执行位配置无法读取：{error}"));
+            }
+        }
+        let mut devices: HashMap<String, DeviceView> = HashMap::new();
+        let mut node_online = HashSet::new();
+        for (host, seat) in &self.seats {
+            if !seat.agent {
+                continue;
+            }
+            let node = self.execution_node(host);
+            node_online.insert(node.clone());
+            let limit = self
+                .node_background_limit(host)
+                .unwrap_or(default_limit)
+                .max(1);
+            devices
+                .entry(node.clone())
+                .or_insert_with(|| DeviceView {
+                    online: true,
+                    capacity: limit,
+                    name: if seat.device.trim().is_empty() {
+                        node_label(&node)
+                    } else {
+                        seat.device.clone()
+                    },
+                    slots: Vec::new(),
+                })
+                .capacity = limit;
+        }
+        for (node, limit) in &node_limits {
+            devices.entry(node.clone()).or_insert_with(|| DeviceView {
+                online: false,
+                capacity: *limit,
+                name: node_label(node),
+                slots: Vec::new(),
+            });
+        }
+        for job in active.iter().filter(|job| !job.foreground && !job.chat) {
+            let node = self
+                .seats
+                .get(&job.host)
+                .map(|seat| crate::protocol::device_agent_target(&seat.person, &seat.device, ""))
+                .or_else(|| parse_host_node(&job.host))
+                .unwrap_or_else(|| job.execution_device.clone());
+            let state = match &job.execution {
                 ExecutionState::ToolWait { started_ms, .. } if !visible(job) => {
                     ExecutionState::ToolWait {
                         tool: "工具".into(),
@@ -26,9 +117,75 @@ impl Inner {
                     }
                 }
                 state => state.clone(),
+            };
+            let limit = node_limits
+                .get(&node)
+                .copied()
+                .unwrap_or(default_limit)
+                .max(1);
+            let entry = devices.entry(node.clone()).or_insert_with(|| DeviceView {
+                online: node_online.contains(&node),
+                capacity: limit,
+                name: if job.execution_device.trim().is_empty() {
+                    node_label(&node)
+                } else {
+                    job.execution_device.clone()
+                },
+                slots: Vec::new(),
             });
+            if entry.slots.len() >= entry.capacity {
+                entry.capacity = entry.slots.len() + 1;
+            }
+            while entry.slots.len() < entry.capacity {
+                entry.slots.push(TaskPoolSlot {
+                    state: None,
+                    task_id: None,
+                });
+            }
+            if let Some(slot) = entry.slots.iter_mut().find(|slot| slot.state.is_none()) {
+                slot.state = Some(state);
+                slot.task_id = Some(job.id.clone());
+            } else {
+                entry.slots.push(TaskPoolSlot {
+                    state: Some(state),
+                    task_id: Some(job.id.clone()),
+                });
+            }
+            if !job.host.is_empty() {
+                entry.online |= self.seats.contains_key(&job.host);
+            }
+        }
+        let mut devices: Vec<_> = devices
+            .into_iter()
+            .map(|(_, mut device)| {
+                if device.capacity == 0 {
+                    device.capacity = default_limit.max(1);
+                }
+                while device.slots.len() < device.capacity {
+                    device.slots.push(TaskPoolSlot {
+                        state: None,
+                        task_id: None,
+                    });
+                }
+                TaskPoolDevice {
+                    name: device.name,
+                    online: device.online,
+                    capacity: device.capacity,
+                    slots: device.slots,
+                }
+            })
+            .collect();
+        devices.sort_by_key(|device| device.name.clone());
+        let mut slots: Vec<_> = devices
+            .iter()
+            .flat_map(|device| device.slots.iter().map(|slot| slot.state.clone()))
+            .collect();
+        if slots.is_empty() {
+            slots.resize(crate::protocol::BACKGROUND_SLOTS, None);
+        }
         TaskPool {
-            slots: std::array::from_fn(|_| background.next()),
+            slots,
+            devices,
             queued: self
                 .jobs
                 .values()
@@ -261,12 +418,11 @@ mod tests {
             let background_ids = [a.clone(), b.clone(), c.clone(), d.clone()];
             let front = submit(&mut inner, "dialogue", true);
             let pool = published(&inner);
-            assert_eq!(
-                pool.slots,
-                std::array::from_fn(|_| Some(ExecutionState::Running))
-            );
+            assert_eq!(pool.slots, vec![Some(ExecutionState::Running); 3]);
             assert_eq!(pool.queued, 1);
             assert_eq!(pool.turns.len(), 5);
+            assert_eq!(pool.devices.len(), 1);
+            assert_eq!(pool.devices[0].capacity, 3);
             assert!(pool.turns.iter().any(|turn| turn.job_id == d));
             let wait = ExecutionState::ToolWait {
                 tool: "view".into(),
@@ -334,6 +490,10 @@ mod tests {
                 assert_eq!(pool.turns[0].submission_id, "request-worker");
                 assert!(matches!(&pool.slots[0],
                     Some(ExecutionState::ToolWait { tool, .. }) if tool == "private-tool"));
+                assert_eq!(
+                    pool.devices[0].slots[0].task_id.as_deref(),
+                    Some(id.as_str())
+                );
             }
         }
         hub.shutdown().await;

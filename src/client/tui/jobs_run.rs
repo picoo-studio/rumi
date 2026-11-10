@@ -118,9 +118,9 @@ pub(super) fn start_job(
     let write = log.clone();
     tokio::spawn(async move {
         if job.rumi {
-            run_rumi(job, net, bin, cwd, cancel_rx, false, write).await;
+            run_rumi(job, net, bin, cwd, cancel_rx, false, write, None).await;
         } else {
-            run_plain(job, net, bin, cwd, allow_tools, cancel_rx, None).await;
+            run_plain(job, net, bin, cwd, allow_tools, cancel_rx, None, None).await;
         }
         let _ = notes.send(Note::JobIdle(gen));
     });
@@ -147,7 +147,7 @@ pub(super) fn start_side(
     let kept = job.clone();
     let seen = log.clone();
     tokio::spawn(async move {
-        run_rumi(job, net, bin, cwd, cancel_rx, true, seen).await;
+        run_rumi(job, net, bin, cwd, cancel_rx, true, seen, None).await;
         let _ = notes.send(Note::SideIdle(gen));
     });
     Inflight {
@@ -173,7 +173,7 @@ pub(super) fn start_voice(
     let cwd = cwd.to_path_buf();
     let voice = voice_job_key(&job);
     tokio::spawn(async move {
-        run_plain(job, net, bin, cwd, allow_tools, cancel_rx, context).await;
+        run_plain(job, net, bin, cwd, allow_tools, cancel_rx, context, None).await;
         let _ = notes.send(Note::VoiceIdle(voice, gen));
     });
     cancel

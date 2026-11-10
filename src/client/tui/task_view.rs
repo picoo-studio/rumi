@@ -2,6 +2,7 @@
 
 use crate::jobs::step_summary::outcome;
 use crate::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo};
+use std::path::PathBuf;
 
 /// 列表分组只影响展示，不改变任务状态及控制动作。
 pub(super) fn group(status: &str) -> usize {
@@ -247,6 +248,7 @@ fn extract_evidence(text: &mut String) -> Vec<Detail> {
                     Ok(session) => aide_evidence(&mut evidence, &session),
                     Err(_) => evidence.push(Detail::Meta("AIDE 证据格式错误".into())),
                 }
+
             }
             continue;
         }
@@ -283,6 +285,43 @@ fn extract_evidence(text: &mut String) -> Vec<Detail> {
     }
     *text = body;
     evidence
+}
+
+fn turn_file(data: &std::path::Path, job_id: &str) -> Option<PathBuf> {
+    let root = data.join("log/t");
+    let exact = root.join(job_id);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let mut matched: Vec<_> = std::fs::read_dir(&root)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            name.ends_with(&format!("-{job_id}")).then(|| (name, entry.path()))
+        })
+        .collect();
+    matched.sort_by(|a, b| a.0.cmp(&b.0));
+    matched.pop().map(|(_, path)| path)
+}
+
+fn turn_text(task: &Task) -> Option<String> {
+    let data = crate::data_dir()?;
+    let mut ids = task.jobs.clone();
+    if !ids.iter().any(|id| id == &task.job_id) {
+        ids.push(task.job_id.clone());
+    }
+    for id in ids.iter().rev() {
+        let Some(path) = turn_file(data, id) else {
+            continue;
+        };
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
 }
 
 fn aide_evidence(out: &mut Vec<Detail>, session: &crate::evidence::AideSession) {
@@ -662,6 +701,13 @@ pub(super) fn detail(
                 )));
             }
             decision(&mut out, confirmation);
+        }
+    }
+    if let Some(full) = turn_text(task) {
+        out.push(Detail::Blank);
+        out.push(Detail::Head("执行全文".into()));
+        for line in full.lines() {
+            out.push(Detail::Body(line.to_string()));
         }
     }
     out.push(Detail::Blank);

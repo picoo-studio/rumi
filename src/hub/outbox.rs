@@ -270,7 +270,8 @@ mod tests {
                 task("fictional-small", "完整结果".into()),
             ],
             pool: Some(crate::protocol::TaskPool {
-                slots: Default::default(),
+                slots: vec![None; crate::protocol::BACKGROUND_SLOTS],
+                devices: Vec::new(),
                 queued: 0,
                 turns: vec![],
             }),
