@@ -502,7 +502,19 @@ pub(super) fn detail(
                     && !(s.status == StepStatus::Failed && line.trim() == "失败")
                     && live != Some(line)
                 {
-                    out.push(Detail::Meta(format!("  {line}")));
+                    let display = line
+                        .split_once(" · ")
+                        .filter(|(round, _)| {
+                            round
+                                .strip_prefix('#')
+                                .is_some_and(|round| round.parse::<u32>().is_ok())
+                        })
+                        .and_then(|_| line.strip_suffix(" · 过"))
+                        .map(|prefix| format!("{prefix} · pass"));
+                    out.push(Detail::Meta(format!(
+                        "  {}",
+                        display.as_deref().unwrap_or(line)
+                    )));
                 }
             }
             if s.status == StepStatus::Running {
@@ -1260,7 +1272,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows[start + 1],
-            Detail::Meta("  #2 · 修改 fixture.rs · 过".into())
+            Detail::Meta("  #2 · 修改 fixture.rs · pass".into())
         );
         assert_eq!(
             rows[start + 2],
