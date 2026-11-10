@@ -519,7 +519,6 @@ process.stdin.on("end", () => process.exit(0));
                 foreground,
                 reissue: false,
                 context_state: None,
-                context_preview: false,
             };
         }
     };

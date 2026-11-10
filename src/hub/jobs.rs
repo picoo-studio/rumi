@@ -1449,7 +1449,6 @@ impl Inner {
             }
         }
         self.schedule();
-        self.preview_task_context(&job_id);
         Some(job_id)
     }
 
@@ -1512,27 +1511,6 @@ impl Inner {
             );
         }
         self.send_to(&host, &request);
-    }
-
-    fn preview_task_context(&mut self, id: &str) {
-        let Some(job) = self.jobs.get(id) else {
-            return;
-        };
-        if job.life != Life::Queued || job.chat || job.foreground {
-            return;
-        }
-        match self.job_request(id) {
-            Ok(Some((host, request))) => self.send_to(
-                &host,
-                &ServerMsg::ContextPreview {
-                    job: Box::new(request),
-                },
-            ),
-            Ok(None) => {}
-            Err(error) => {
-                crate::log_err(&self.data, &error);
-            }
-        }
     }
 
     fn job_request(&self, id: &str) -> Result<Option<(String, ServerMsg)>, String> {

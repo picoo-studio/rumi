@@ -31,7 +31,6 @@ pub(super) struct JobReq {
     pub(super) task: bool,
     pub(super) foreground: bool,
     pub(super) context_state: Option<String>,
-    pub(super) context_preview: bool,
 }
 
 impl JobReq {
@@ -88,7 +87,6 @@ impl JobReq {
             task,
             foreground,
             context_state,
-            context_preview: false,
         })
     }
 }
@@ -153,11 +151,9 @@ pub(super) async fn run_plain(
         .await;
         return;
     }
-    if !job.context_preview {
-        let _ = net
-            .send(prog(&job, Phase::Thinking, "正在接通中".into()))
-            .await;
-    }
+    let _ = net
+        .send(prog(&job, Phase::Thinking, "正在接通中".into()))
+        .await;
     let rec = turn_rec(&job);
     let agent = match crate::agent::prompt::read_agent() {
         Ok(agent) => agent,
@@ -279,11 +275,9 @@ pub(super) async fn bot_turn(
     log: &Arc<Mutex<RunLog>>,
     rec: Option<Arc<crate::agent::archive::Rec>>,
 ) {
-    if !job.context_preview {
-        let _ = net
-            .send(prog(job, Phase::Thinking, "正在接通中".into()))
-            .await;
-    }
+    let _ = net
+        .send(prog(job, Phase::Thinking, "正在接通中".into()))
+        .await;
     let chat = match chat_route(job, asked, side, crate::data_dir(), &cancel, rec.as_deref()).await
     {
         Ok(chat) => chat,
@@ -448,9 +442,6 @@ pub(super) fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<Strin
 }
 
 pub(super) fn turn_rec(job: &JobReq) -> Option<Arc<crate::agent::archive::Rec>> {
-    if job.context_preview {
-        return None;
-    }
     crate::data_dir()
         .and_then(|dir| crate::agent::archive::open_turn(dir, &job.job_id, &job.asker, &job.text))
 }
@@ -521,14 +512,7 @@ pub(super) async fn drive(
             }
         }
     }
-    if let Some(report) = prepare_task_context(&mut opts, job) {
-        net.send(report)
-            .await
-            .map_err(|error| format!("任务上下文计量发送失败：{error}"))?;
-    }
-    if job.context_preview {
-        return Ok(String::new());
-    }
+    prepare_task_context(&mut opts, job);
     let (ev_tx, mut ev_rx) = mpsc::channel(32);
     let net2 = net.clone();
     let meta = job.clone();
@@ -611,45 +595,14 @@ pub(super) async fn drive(
     res
 }
 
-fn prepare_task_context(opts: &mut Opts, job: &JobReq) -> Option<ClientMsg> {
-    let state = job.context_state.as_deref()?;
+fn prepare_task_context(opts: &mut Opts, job: &JobReq) {
+    let Some(state) = job.context_state.as_deref() else {
+        return;
+    };
     let base = std::mem::take(&mut opts.prompt);
     opts.prompt = crate::jobs::context::assemble(&base, state);
     if let Some(logged) = opts.prompt_log.take() {
         opts.prompt_log = Some(crate::jobs::context::assemble(&logged, state));
-    }
-    Some(ClientMsg::TaskContext {
-        job_id: job.job_id.clone(),
-        base,
-        state: state.into(),
-        context_bytes: opts.prompt.len() as u64,
-        preview: job.context_preview,
-    })
-}
-
-pub(super) async fn preview_context(
-    mut job: JobReq,
-    net: mpsc::Sender<ClientMsg>,
-    bin: std::path::PathBuf,
-    cwd: std::path::PathBuf,
-    context: Option<String>,
-    allow_tools: bool,
-) {
-    job.context_preview = true;
-    let (_cancel, rx) = watch::channel(false);
-    if job.rumi {
-        run_rumi(
-            job,
-            net,
-            bin,
-            cwd,
-            rx,
-            false,
-            Arc::new(Mutex::new(RunLog::default())),
-        )
-        .await;
-    } else {
-        run_plain(job, net, bin, cwd, allow_tools, rx, context).await;
     }
 }
 
@@ -659,12 +612,6 @@ pub(super) async fn finish(
     job: &JobReq,
     res: Result<String, String>,
 ) {
-    if job.context_preview {
-        if let Err(error) = res {
-            crate::log_err_here(&format!("任务 {} 上下文预备计量失败：{error}", job.job_id));
-        }
-        return;
-    }
     let (phase, text) = match res {
         Ok(text) => (Phase::Done, text),
         Err(e) => (Phase::Error, e),
@@ -689,117 +636,26 @@ mod boundary_tests {
     use crate::client::tui::tests::job;
     use std::time::Duration;
 
-    #[tokio::test]
-    async fn context_preview_prepares_a_complete_rumi_turn_without_model_or_lifecycle_events() {
-        let mut req = job("fictional-preview");
-        req.rumi = true;
-        req.duty = crate::agent::prompt::DEFAULT_AGENT.into();
-        req.prior = "fictional previous conclusion".into();
-        req.context_state = Some(r#"{"goal":"虚构目标","steps":[]}"#.into());
-        let (net, mut reports) = mpsc::channel(8);
-        preview_context(
-            req,
-            net,
-            "fictional-missing-executable".into(),
-            ".".into(),
-            None,
-            true,
-        )
-        .await;
-        let ClientMsg::TaskContext {
-            base,
-            state,
-            context_bytes,
-            preview,
-            ..
-        } = reports.try_recv().unwrap()
-        else {
-            panic!("expected preview report")
-        };
-        assert!(preview);
-        assert!(base.contains("fictional previous conclusion"));
-        assert_eq!(
-            context_bytes,
-            crate::jobs::context::assemble(&base, &state).len() as u64
-        );
-        assert!(
-            reports.try_recv().is_err(),
-            "preparation must not emit lifecycle events"
-        );
-    }
-
-    #[tokio::test]
-    async fn context_preview_uses_execution_assembly_without_running_a_model_or_settling() {
-        let mut req = job("fictional-preview");
-        req.context_state = Some(r#"{"goal":"虚构目标","steps":[]}"#.into());
-        req.context_preview = true;
-        // A missing executable makes any accidental model invocation fail.
-        let opts = packed(
-            "fictional-missing-executable".into(),
-            ".".into(),
-            "fictional-role\nfictional-prior\nfictional-evidence\n".into(),
-            "bot",
-            None,
-        );
-        let (net, mut reports) = mpsc::channel(8);
-        let (_cancel, rx) = watch::channel(false);
-        let result = drive(&net, &req, opts, rx, true, false, "", None).await;
-        assert_eq!(result, Ok(String::new()));
-        finish(&net, &req, result).await;
-        let ClientMsg::TaskContext {
-            base,
-            state,
-            context_bytes,
-            preview,
-            ..
-        } = reports.try_recv().unwrap()
-        else {
-            panic!("expected preview report")
-        };
-        assert!(preview);
-        assert_eq!(
-            context_bytes,
-            crate::jobs::context::assemble(&base, &state).len() as u64
-        );
-        assert!(
-            reports.try_recv().is_err(),
-            "preview must not publish progress or a result"
-        );
-    }
-
     #[test]
-    fn task_context_report_measures_the_exact_executor_prompt_not_the_log() {
+    fn task_context_assembly_preserves_prompt_and_log_without_measurement_report() {
         let mut req = job("fictional-question");
         req.context_state = Some(r#"{"goal":"虚构目标","steps":[]}"#.into());
         let base = "fictional-role\nfictional-prior\nfictional-evidence\n";
         let mut opts = packed("unused".into(), ".".into(), base.into(), "bot", None);
         opts.prompt_log = Some("redacted-role\n".into());
-        let report = prepare_task_context(&mut opts, &req).unwrap();
-        let ClientMsg::TaskContext {
-            job_id,
-            base: reported,
-            state,
-            context_bytes,
-            preview,
-        } = report
-        else {
-            panic!("expected task context report");
-        };
-        assert_eq!(job_id, req.job_id);
-        assert!(!preview);
-        assert_eq!(reported, base);
-        assert_eq!(opts.prompt, crate::jobs::context::assemble(base, &state));
-        assert_eq!(context_bytes, opts.prompt.len() as u64);
+        prepare_task_context(&mut opts, &req);
+        let state = req.context_state.as_deref().unwrap();
+        assert_eq!(opts.prompt, crate::jobs::context::assemble(base, state));
         assert!(opts.prompt.contains("虚构目标"));
         assert!(opts.prompt.contains("fictional-evidence"));
-        assert_ne!(
-            context_bytes,
-            opts.prompt_log.as_ref().unwrap().len() as u64
+        assert_eq!(
+            opts.prompt_log.as_deref(),
+            Some(crate::jobs::context::assemble("redacted-role\n", state).as_str())
         );
         assert_eq!(opts.prompt.matches("虚构目标").count(), 1);
         req.context_state = None;
         let before = opts.prompt.clone();
-        assert!(prepare_task_context(&mut opts, &req).is_none());
+        prepare_task_context(&mut opts, &req);
         assert_eq!(opts.prompt, before);
     }
 

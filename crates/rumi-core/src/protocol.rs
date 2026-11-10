@@ -218,14 +218,6 @@ pub enum ClientMsg {
         target: String,
         result: String,
     },
-    TaskContext {
-        job_id: String,
-        base: String,
-        state: String,
-        context_bytes: u64,
-        #[serde(default)]
-        preview: bool,
-    },
     Join {
         name: String,
         token: String,
@@ -562,9 +554,6 @@ pub enum ServerMsg {
         to: Option<String>,
         text: String,
         ts: u64,
-    },
-    ContextPreview {
-        job: Box<ServerMsg>,
     },
     Job {
         job_id: String,

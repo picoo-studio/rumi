@@ -4199,11 +4199,11 @@ mod tests {
                             badge.to_string()
                         };
                         assert!(
-                            rendered.contains(&format!("{prefix} [待计量] goal")),
+                            rendered.contains(&format!("{prefix} [0.4KB] goal")),
                             "{status}, {priority}, {queue_order}, {width}: {rendered}"
                         );
-                        assert!(rendered.contains("P2 [待计量] [WIP]"), "{rendered}");
-                        assert!(rendered.contains("P2 [待计量] 预约"), "{rendered}");
+                        assert!(rendered.contains("P2 [0.4KB] [WIP]"), "{rendered}");
+                        assert!(rendered.contains("预约"), "{rendered}");
                         assert!(!rendered.contains("#0"), "{rendered}");
                         assert_eq!(ui.tasks.shown(), before);
                         assert!(!ui.want_restart && !ui.want_reload);
@@ -4231,11 +4231,11 @@ mod tests {
                     .unwrap();
                 let text = super::super::tests::frame_text(&terminal);
                 assert!(
-                    text.contains(&format!("{badge} [待计量] goal-active")),
+                    text.contains(&format!("{badge} [0.4KB] goal-active")),
                     "{status}: {text}"
                 );
                 assert!(
-                    text.contains(&format!("#1 {badge} [待计量] goal-pending")),
+                    text.contains(&format!("#1 {badge} [0.4KB] goal-pending")),
                     "{status}: {text}"
                 );
                 assert!(!text.contains("#0"), "{status}: {text}");
@@ -4285,7 +4285,7 @@ mod tests {
             from: "alice".into(),
             runner: "worker".into(),
             execution_device: String::new(),
-            context_bytes: None,
+            context_bytes: Some(410),
             title: format!("goal-{id}"),
             status: status.into(),
             result: String::new(),
@@ -4328,7 +4328,6 @@ mod tests {
                 from: "alice".into(),
                 ..Default::default()
             },
-            context_base: Some("fictional role, prior and evidence: 虚构".into()),
             ..Default::default()
         };
         crate::jobs::task::save(&data, &rec).unwrap();
@@ -4356,13 +4355,24 @@ mod tests {
                 .into_iter()
                 .find(|task| task.id == rec.id)
                 .unwrap();
-            assert_eq!(projected.context_bytes, Some(saved.context_bytes));
+            let bytes = crate::jobs::context::measured_bytes(&saved);
+            assert_eq!(projected.context_bytes, Some(bytes));
             let json = serde_json::to_value(&projected).unwrap();
-            assert_eq!(json["context_bytes"].as_u64(), Some(saved.context_bytes));
-            let badge = crate::jobs::context::badge(saved.context_bytes);
+            assert_eq!(json["context_bytes"].as_u64(), Some(bytes));
+            let badge = crate::jobs::context::badge(bytes);
             assert!(crate::task_cli::render_record(&saved).contains(&badge));
             assert!(crate::task_cli::render_list_record(&saved).contains(&badge));
-            for status in ["queued", "inflight", "tool-wait", "blocked", "done"] {
+            for status in [
+                "planned",
+                "queued",
+                "inflight",
+                "tool-wait",
+                "blocked",
+                "paused",
+                "done",
+                "cancelled",
+                "failed",
+            ] {
                 let mut row = projected.clone();
                 row.status = status.into();
                 let details = super::super::task_view::detail(&row, &row.steps, None, "now");
