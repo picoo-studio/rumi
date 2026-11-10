@@ -12,13 +12,30 @@ use std::path::Path;
 use super::task::{self, StepStatus, TaskRecord, TaskStatus};
 use crate::protocol::TaskAction;
 
+pub fn pending_confirmation(rec: &TaskRecord) -> Option<&crate::protocol::TaskConfirmation> {
+    rec.confirmation
+        .as_ref()
+        .filter(|confirmation| confirmation.answer.is_none() && !confirmation.withdrawn)
+}
+
 /// 合并旧链状态与记录状态：显式 paused / blocked / cancelled 优先于旧 job 终态。
 pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String {
-    if let Some(rec) = rec.filter(|rec| rec.confirmation.is_some()) {
+    if let Some(rec) = rec.filter(|rec| pending_confirmation(rec).is_some()) {
         return if rec.status == TaskStatus::Running {
             "inflight"
         } else {
             rec.status.as_str()
+        }
+        .into();
+    }
+    if let Some(rec) = rec.filter(|rec| {
+        rec.status == TaskStatus::Blocked && rec.confirmation.is_some()
+    }) {
+        return match status {
+            "" | "blocked" if !rec.pending.is_empty() => "queued",
+            "" | "blocked" if rec.confirmation.as_ref().is_some_and(|c| c.withdrawn) => "paused",
+            "" | "blocked" => "planned",
+            _ => status,
         }
         .into();
     }
@@ -125,6 +142,51 @@ pub fn answer(
         "confirmation:answer",
         None,
         "",
+        &answer.submission_id,
+    );
+    Ok(true)
+}
+
+/// 系统完成结果只履约原问题，不制造用户提交或重新排队。
+pub fn fulfill(
+    data: &Path,
+    who: &str,
+    answer: &crate::protocol::TaskAnswer,
+    job_id: &str,
+) -> Result<bool, String> {
+    let mut rec = task::load(data, &answer.task_id).ok_or("原确认任务不存在")?;
+    if rec.source.from != who || rec.deleted || rec.status == TaskStatus::Cancelled {
+        return Err("只能履约同一提出人未删除或停止的任务".into());
+    }
+    let confirmation = rec.confirmation.as_ref().ok_or("原确认问题不存在")?;
+    if confirmation.question.id != answer.question_id
+        || confirmation.question.version != answer.version
+    {
+        return Err("原确认问题已更新，不能履约旧版本".into());
+    }
+    if confirmation.withdrawn {
+        return Err("原确认已撤回，不能履约".into());
+    }
+    if let Some(previous) = &confirmation.answer {
+        return if previous == answer {
+            Ok(false)
+        } else {
+            Err("原确认已答复，不能覆盖".into())
+        };
+    }
+    rec.confirmation.as_mut().unwrap().answer = Some(answer.clone());
+    task::archive_confirmation(&mut rec);
+    if rec.status == TaskStatus::Blocked {
+        rec.status = TaskStatus::Planned;
+    }
+    rec.updated_ms = crate::protocol::now_ms();
+    task::save(data, &rec).map_err(|error| format!("原确认履约保存失败：{error}"))?;
+    task::append_log(
+        data,
+        &rec.id,
+        "confirmation:fulfill",
+        None,
+        job_id,
         &answer.submission_id,
     );
     Ok(true)

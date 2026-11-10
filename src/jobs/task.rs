@@ -641,12 +641,7 @@ pub struct JobEvent<'a> {
 }
 
 pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
-    if !rec.pending.is_empty()
-        || rec
-            .confirmation
-            .as_ref()
-            .is_some_and(|c| c.answer.is_none())
-    {
+    if !rec.pending.is_empty() || super::control::pending_confirmation(rec).is_some() {
         return Some("任务仍有待执行内容或待决问题，不能标记完成");
     }
     let checks: Vec<&str> = rec
@@ -1615,7 +1610,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             task.acceptance_result = rec.acceptance_result.clone();
             task.confirmation = rec.confirmation.clone();
             task.iteration = rec.iteration.or(task.iteration);
-            if rec.confirmation.is_some() {
+            if super::control::pending_confirmation(rec).is_some() {
                 task.runner = rec.runner.clone();
                 task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
             }

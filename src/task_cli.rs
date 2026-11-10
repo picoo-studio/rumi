@@ -22,6 +22,11 @@ struct Opts {
     priority: Option<i32>,
     resources: Option<Vec<String>>,
     depends_on: Option<Vec<String>>,
+    choice: Option<String>,
+    text: String,
+    question_id: Option<String>,
+    version: Option<String>,
+    submission_id: Option<String>,
 }
 
 pub(crate) async fn entry(args: &[String]) -> i32 {
@@ -35,6 +40,11 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
         priority: None,
         resources: None,
         depends_on: None,
+        choice: None,
+        text: String::new(),
+        question_id: None,
+        version: None,
+        submission_id: None,
     };
     let mut words = Vec::new();
     let mut it = args.iter();
@@ -53,6 +63,11 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
             "--token" => val("--token").map(|v| opts.token = v),
             "--data" => val("--data").map(|v| opts.data = Some(v)),
             "--from" => val("--from").map(|v| opts.from = Some(v)),
+            "--choice" => val("--choice").map(|v| opts.choice = Some(v)),
+            "--text" => val("--text").map(|v| opts.text = v),
+            "--question-id" => val("--question-id").map(|v| opts.question_id = Some(v)),
+            "--version" => val("--version").map(|v| opts.version = Some(v)),
+            "--submission-id" => val("--submission-id").map(|v| opts.submission_id = Some(v)),
             "--limit" => val("--limit").and_then(|v| {
                 opts.limit = v.parse().map_err(|_| "条数不对".to_string())?;
                 Ok(())
@@ -94,6 +109,7 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
     {
         [] | ["list"] => list(&data, opts.limit),
         ["show", id] => show(&data, id),
+        ["answer", id] => answer(&data, &opts, id).await,
         ["update", id] => control(&data, &opts, id, None).await,
         [verb, id] => {
             let action = match *verb {
@@ -148,7 +164,7 @@ fn list(data: &Path, limit: usize) -> i32 {
         println!(
             "{}  {:<9} {} {}{}  {}",
             rec.id,
-            rec.status.as_str(),
+            crate::jobs::control::effective(rec.status.as_str(), &rec.result, Some(&rec)),
             crate::jobs::task::tier_from_priority(rec.priority).code(),
             rec.runner,
             progress,
@@ -162,7 +178,7 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
     let mut out = format!(
         "任务 {}  [{}]\n优先级：{}（{}）\n资源：{}\n目标：{}\n",
         rec.id,
-        rec.status.as_str(),
+        crate::jobs::control::effective(rec.status.as_str(), &rec.result, Some(rec)),
         crate::jobs::task::tier_from_priority(rec.priority).code(),
         crate::jobs::task::tier_from_priority(rec.priority).note(),
         rec.resources.join(", "),
@@ -285,6 +301,78 @@ async fn control(data: &Path, opts: &Opts, id: &str, action: Option<TaskAction>)
     }
 }
 
+async fn answer(data: &Path, opts: &Opts, id: &str) -> i32 {
+    let Some(from) = opts.from.as_ref().filter(|from| !from.trim().is_empty()) else {
+        return fail("answer 需要 --from（原任务提出人）");
+    };
+    let confirmation = task::load(data, id).and_then(|rec| rec.confirmation);
+    let question_id = opts
+        .question_id
+        .clone()
+        .or_else(|| confirmation.as_ref().map(|c| c.question.id.clone()));
+    let version = opts
+        .version
+        .clone()
+        .or_else(|| confirmation.as_ref().map(|c| c.question.version.clone()));
+    let (Some(question_id), Some(version)) = (question_id, version) else {
+        return fail("找不到确认问题；远程回答需 --question-id 和 --version");
+    };
+    let answer = crate::protocol::TaskAnswer {
+        task_id: id.into(),
+        question_id,
+        version,
+        submission_id: opts
+            .submission_id
+            .clone()
+            .unwrap_or_else(crate::protocol::nid),
+        choice: opts.choice.clone(),
+        text: opts.text.clone(),
+    };
+    let mut client = match Client::connect_silent(&opts.host, opts.port, &opts.token).await {
+        Ok(client) => client,
+        Err(error) => return fail(error),
+    };
+    match tokio::time::timeout(WAIT, client.recv()).await {
+        Ok(Some(Ok(ServerMsg::Ok { .. }))) => {}
+        Ok(Some(Ok(ServerMsg::Err { message }))) => return fail(message),
+        _ => return fail("登录没有回应"),
+    }
+    if let Err(error) = client
+        .send(ClientMsg::TaskAnswer {
+            answer: answer.clone(),
+            from: Some(from.clone()),
+        })
+        .await
+    {
+        return fail(error);
+    }
+    loop {
+        match tokio::time::timeout(WAIT, client.recv()).await {
+            Ok(Some(Ok(ServerMsg::TaskAnswerReceipt {
+                task_id,
+                question_id,
+                submission_id,
+                accepted,
+                error,
+                ..
+            }))) if task_id == answer.task_id
+                && question_id == answer.question_id
+                && submission_id == answer.submission_id =>
+            {
+                return if accepted {
+                    println!("任务 {id} 回答已接收（{}）", answer.submission_id);
+                    0
+                } else {
+                    fail(error.unwrap_or_else(|| "回答被拒绝".into()))
+                };
+            }
+            Ok(Some(Ok(ServerMsg::Err { message }))) => return fail(message),
+            Ok(Some(Ok(_))) => continue,
+            _ => return fail("hub 没有回答回执"),
+        }
+    }
+}
+
 fn fail(e: impl std::fmt::Display) -> i32 {
     eprintln!("rumi task: {e}");
     1
@@ -294,6 +382,7 @@ fn print_help() {
     println!(
         "rumi task [list] [--limit N]\n\
          rumi task show <id>\n\
+         rumi task answer <id> --from 名字 [--choice ID] [--text 文本] [--question-id Q --version V] [--submission-id ID] [--host H --port P --token T]\n\
          rumi task update <id> [--priority N] [--resource KEY ... | --clear-resources] [--depends-on ID ... | --clear-depends-on] [--from 名字]\n\
          rumi task stop|pause|start|resume|delete <id> [--from 名字] [--host H --port P --token T]\n\
          \n\

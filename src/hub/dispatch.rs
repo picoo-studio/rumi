@@ -3,6 +3,21 @@
 use super::*;
 
 impl Inner {
+    fn submit_task_answer(&mut self, name: &str, who: &str, answer: crate::protocol::TaskAnswer) {
+        let reply = self.answer_task(who, &answer);
+        self.send_to(
+            name,
+            &ServerMsg::TaskAnswerReceipt {
+                task_id: answer.task_id,
+                question_id: answer.question_id,
+                submission_id: answer.submission_id,
+                accepted: reply.is_ok(),
+                rejection: reply.as_ref().err().map(|error| error.kind),
+                error: reply.err().map(|error| error.message),
+            },
+        );
+    }
+
     fn on_task_event(
         &mut self,
         name: &str,
@@ -128,19 +143,8 @@ impl Inner {
                     },
                 );
             }
-            ClientMsg::TaskAnswer { answer } => {
-                let reply = self.answer_task(&who, &answer);
-                self.send_to(
-                    name,
-                    &ServerMsg::TaskAnswerReceipt {
-                        task_id: answer.task_id,
-                        question_id: answer.question_id,
-                        submission_id: answer.submission_id,
-                        accepted: reply.is_ok(),
-                        rejection: reply.as_ref().err().map(|error| error.kind),
-                        error: reply.err().map(|error| error.message),
-                    },
-                );
+            ClientMsg::TaskAnswer { answer, .. } => {
+                self.submit_task_answer(name, &who, answer);
             }
             ClientMsg::Tasks => {
                 self.task_subscribers.insert(name.to_string());
@@ -808,6 +812,11 @@ impl Inner {
                 target,
                 result,
             } => self.on_task_event(name, &job_id, &action, &target, &result),
+            ClientMsg::TaskAnswer { answer, from } => {
+                let who = from.unwrap_or_default().trim().to_string();
+                self.submit_task_answer(name, &who, answer);
+                name.to_string()
+            }
             ClientMsg::TaskUpdate {
                 id,
                 priority,

@@ -2232,6 +2232,7 @@ fn submit_answer_inner(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, 
             if net
                 .try_send(ClientMsg::TaskAnswer {
                     answer: answer.clone(),
+                    from: None,
                 })
                 .is_ok() =>
         {
@@ -4318,7 +4319,7 @@ mod tests {
                     KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                     Some(&tx),
                 );
-                let ClientMsg::TaskAnswer { answer } = rx.try_recv().unwrap() else {
+                let ClientMsg::TaskAnswer { answer, .. } = rx.try_recv().unwrap() else {
                     panic!("wrong message")
                 };
                 assert_eq!(answer.task_id, "folded");
@@ -4556,7 +4557,7 @@ mod tests {
         answer_key_event(&mut ui, key(KeyCode::Char('!')), None);
         let (tx, mut rx) = mpsc::channel(4);
         answer_key_event(&mut ui, key(KeyCode::Enter), Some(&tx));
-        let ClientMsg::TaskAnswer { answer } = rx.try_recv().unwrap() else {
+        let ClientMsg::TaskAnswer { answer, .. } = rx.try_recv().unwrap() else {
             panic!("wrong message")
         };
         assert_eq!(answer.task_id, "a");
@@ -4597,7 +4598,7 @@ mod tests {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             Some(&tx),
         ));
-        let ClientMsg::TaskAnswer { answer } = rx.try_recv().unwrap() else {
+        let ClientMsg::TaskAnswer { answer, .. } = rx.try_recv().unwrap() else {
             panic!("expected bound detail answer");
         };
         assert_eq!(answer.task_id, "a");
@@ -4653,7 +4654,7 @@ mod tests {
         choose_answer(&mut ui, 0);
         let (tx, mut rx) = mpsc::channel(4);
         submit_answer(&mut ui, Some(&tx));
-        let ClientMsg::TaskAnswer { answer: old } = rx.try_recv().unwrap() else {
+        let ClientMsg::TaskAnswer { answer: old, .. } = rx.try_recv().unwrap() else {
             panic!("expected bound answer");
         };
         focus_answer(&mut ui, 0);
@@ -4664,7 +4665,7 @@ mod tests {
         assert!(!ui.tasks.answers.contains_key(&("a".into(), "qa".into())));
         choose_answer(&mut ui, 1);
         submit_answer(&mut ui, Some(&tx));
-        let ClientMsg::TaskAnswer { answer: new } = rx.try_recv().unwrap() else {
+        let ClientMsg::TaskAnswer { answer: new, .. } = rx.try_recv().unwrap() else {
             panic!("expected new bound answer");
         };
         assert_eq!(new.version, "new-version");
@@ -4705,7 +4706,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         submit_answer(&mut ui, Some(&tx));
         assert!(
-            matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer } if answer == original)
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer, .. } if answer == original)
         );
         submit_answer(&mut ui, Some(&tx));
         assert!(rx.try_recv().is_err());
@@ -4736,7 +4737,7 @@ mod tests {
         assert!(ui.tasks.answers[&draft_key].submission.is_none());
         answer_paste(&mut ui, "！");
         submit_answer(&mut ui, Some(&tx));
-        let ClientMsg::TaskAnswer { answer } = rx.try_recv().unwrap() else {
+        let ClientMsg::TaskAnswer { answer, .. } = rx.try_recv().unwrap() else {
             panic!("wrong message")
         };
         assert_ne!(answer.submission_id, original.submission_id);
@@ -4796,7 +4797,7 @@ mod tests {
         ui.tasks.sync(records);
         submit_answer(&mut ui, Some(&tx));
         assert!(
-            matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer }
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer, .. }
             if answer.task_id == "c" && answer.choice.as_deref() == Some("small"))
         );
         assert!(rx.try_recv().is_err());
@@ -4845,7 +4846,7 @@ mod tests {
             .0;
         let (tx, mut rx) = mpsc::channel(4);
         click(&mut ui, Some(&tx), hit.x, hit.y);
-        let ClientMsg::TaskAnswer { answer: original } = rx.try_recv().unwrap() else {
+        let ClientMsg::TaskAnswer { answer: original, .. } = rx.try_recv().unwrap() else {
             panic!("wrong message")
         };
         ui.tasks
@@ -4855,7 +4856,7 @@ mod tests {
             .sent_ms = Some(crate::protocol::now_ms().saturating_sub(ANSWER_WAIT_MS + 1));
         submit_answer(&mut ui, Some(&tx));
         assert!(
-            matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer } if answer == original)
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer, .. } if answer == original)
         );
         ui.tasks.answer_receipt(
             "a".into(),
@@ -4948,7 +4949,7 @@ mod tests {
             Some(&tx),
             &mut inflight,
         );
-        let ClientMsg::TaskAnswer { answer } = rx.try_recv().unwrap() else {
+        let ClientMsg::TaskAnswer { answer, .. } = rx.try_recv().unwrap() else {
             panic!("wrong message")
         };
         assert_eq!(answer.text, "真正粘贴\n回答");

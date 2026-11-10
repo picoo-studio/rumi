@@ -193,6 +193,57 @@ pub(crate) fn question(text: &str) -> Result<Option<crate::protocol::TaskQuestio
     Ok(Some(question))
 }
 
+/// 完成结果可用 answers_confirmation 绑定原 task_id/question_id/version，并提供 text。
+pub(crate) fn answers_confirmation(
+    text: &str,
+) -> Result<Option<crate::protocol::TaskAnswer>, String> {
+    #[derive(Deserialize)]
+    struct Reply {
+        task_id: String,
+        question_id: String,
+        version: String,
+        text: String,
+    }
+    let Some(value) = marked_value(text)? else {
+        return Ok(None);
+    };
+    let Some(value) = value.get("answers_confirmation").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let reply: Reply = serde_json::from_value(value.clone())
+        .map_err(|error| format!("答复原确认解析失败：{error}"))?;
+    if [&reply.task_id, &reply.question_id, &reply.version]
+        .iter()
+        .any(|id| id.trim().is_empty() || id.len() > 128)
+        || reply.text.trim().is_empty()
+        || reply.text.len() > 16_000
+    {
+        return Err("答复原确认须绑定任务、问题及版本，并提供非空文本（最多16000字节）".into());
+    }
+    Ok(Some(crate::protocol::TaskAnswer {
+        task_id: reply.task_id,
+        question_id: reply.question_id,
+        version: reply.version,
+        text: reply.text,
+        ..Default::default()
+    }))
+}
+
+pub(crate) fn acceptance_results(
+    text: &str,
+) -> Result<Option<Vec<crate::protocol::AcceptanceResult>>, String> {
+    let Some(value) = marked_value(text)? else {
+        return Ok(None);
+    };
+    let Some(results) = value.get("acceptance_result") else {
+        return Ok(None);
+    };
+    let results: Vec<crate::protocol::AcceptanceResult> = serde_json::from_value(results.clone())
+        .map_err(|error| format!("验收回报解析失败：{error}"))?;
+    crate::protocol::validate_acceptance_results(&results)?;
+    Ok(Some(results))
+}
+
 pub(crate) fn resume_task(job: &crate::jobs::JobRecord, update: &str) -> String {
     format!(
         "未完成 task（{}）：\n{}\n\n上次结果或卡点：\n{}\n\n来自 {} 的新消息：\n{}\n\n\

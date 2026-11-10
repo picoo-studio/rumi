@@ -1168,7 +1168,7 @@ fn submit_option(
         return Err("回答结果未知，请稍后再试".into());
     }
     match net {
-        Some(net) if net.try_send(ClientMsg::TaskAnswer { answer }).is_ok() => {
+        Some(net) if net.try_send(ClientMsg::TaskAnswer { answer, from: None }).is_ok() => {
             ui.tasks
                 .mark_term_answer_sent(&target.task_id, &target.question_id);
             Ok(())
@@ -2104,7 +2104,7 @@ mod tests {
                 KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                 Some(&tx),
             ));
-            let ClientMsg::TaskAnswer { answer } = rx.try_recv().unwrap() else {
+            let ClientMsg::TaskAnswer { answer, .. } = rx.try_recv().unwrap() else {
                 panic!("expected bound answer");
             };
             assert_eq!(answer.task_id, "t-alpha");
@@ -2339,7 +2339,7 @@ mod tests {
         assert!(open_uri(&mut ui, Some(&tx), &wrong).is_err());
         assert!(rx.try_recv().is_err());
         open_uri(&mut ui, Some(&tx), &link).unwrap();
-        let ClientMsg::TaskAnswer { answer } = rx.try_recv().unwrap() else {
+        let ClientMsg::TaskAnswer { answer, .. } = rx.try_recv().unwrap() else {
             panic!("expected bound answer");
         };
         assert_eq!(answer.task_id, "t-alpha");
@@ -2502,7 +2502,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(2);
         handle_external_request(&mut ui, Some(&tx), request);
         opening.await.unwrap().unwrap();
-        let ClientMsg::TaskAnswer { answer } = rx.try_recv().unwrap() else {
+        let ClientMsg::TaskAnswer { answer, .. } = rx.try_recv().unwrap() else {
             panic!("expected bound answer");
         };
         assert_eq!(
@@ -2670,7 +2670,7 @@ mod tests {
                 ));
             }
             assert!(
-                matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer }
+                matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer, .. }
                 if answer.task_id == "a" && answer.question_id == "q-sample"
                 && answer.version == "v1" && answer.choice.as_deref() == Some("small"))
             );
@@ -3007,7 +3007,7 @@ mod tests {
             // URI admission must refresh the queue even without a render.
             open_uri(&mut ui, Some(&tx), &link).unwrap();
             assert!(
-                matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer }
+                matches!(rx.try_recv().unwrap(), ClientMsg::TaskAnswer { answer, .. }
                 if answer.task_id == "t-alpha" && answer.choice.as_deref() == Some("small"))
             );
             assert!(rx.try_recv().is_err());
@@ -3296,7 +3296,7 @@ mod tests {
             .unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         assert!(click(&mut ui, Some(&tx), hit.x, hit.y));
-        let ClientMsg::TaskAnswer { answer } = rx.try_recv().unwrap() else {
+        let ClientMsg::TaskAnswer { answer, .. } = rx.try_recv().unwrap() else {
             panic!("expected TaskAnswer");
         };
         assert_eq!(answer.task_id, "t-alpha");

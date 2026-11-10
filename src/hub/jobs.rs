@@ -1708,6 +1708,20 @@ impl Inner {
         } else {
             (verdict, None)
         };
+        if phase == Phase::Done
+            && matches!(
+                verdict,
+                crate::agent::job_loop::Verdict::Pass | crate::agent::job_loop::Verdict::Accept
+            )
+        {
+            if let Err(message) = self.fulfill_confirmation(&job, &full) {
+                self.review_error(&job.asker, &message);
+                self.emit_terminal(&job, Phase::Error, message);
+                self.ack_review(&job);
+                self.promote(&runner);
+                return;
+            }
+        }
         if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
             || (phase == Phase::Done
                 && matches!(
@@ -1922,6 +1936,45 @@ impl Inner {
             }
         }
         crate::jobs::task::load(&self.data, &job.id)
+    }
+
+    fn fulfill_confirmation(&self, job: &Job, full: &str) -> Result<(), String> {
+        use crate::jobs::{control, task};
+        let Some(mut answer) = crate::agent::job_loop::answers_confirmation(full)? else {
+            return Ok(());
+        };
+        if job.foreground || !job.review_of.is_empty() || !crate::agent::job_loop::is_task(full) {
+            return Err("只有执行任务的完成结果可以履约原确认".into());
+        }
+        let mut completed = self.task_record_for_gate(job).ok_or("履约结果没有执行任务记录")?;
+        let results = crate::agent::job_loop::acceptance_results(full)?;
+        if let Some(results) = &results {
+            completed.acceptance_result = results.clone();
+        }
+        answer.submission_id = format!("fulfill:{}", job.id);
+        if completed.id == answer.task_id {
+            if let Some(confirmation) = &mut completed.confirmation {
+                if confirmation.question.id == answer.question_id
+                    && confirmation.question.version == answer.version
+                {
+                    confirmation.answer = Some(answer.clone());
+                }
+            }
+        }
+        if let Some(error) = task::completion_error(&completed) {
+            return Err(format!("原确认履约未通过验收：{error}"));
+        }
+        if let Some(results) = results {
+            let meta = crate::protocol::PlanMeta {
+                acceptance_result: Some(results),
+                ..Default::default()
+            };
+            task::validate_plan_results(&self.data, &job.id, None, Some(&meta))?;
+            task::on_plan_update(&self.data, &job.id, &shown_runner(job), None, Some(&meta))
+                .ok_or("原确认履约的验收回报保存失败")?;
+        }
+        control::fulfill(&self.data, &completed.source.from, &answer, &job.id)?;
+        Ok(())
     }
 
     fn followup_source(&self, job: &Job, full: &str) -> Result<Job, String> {
@@ -2158,10 +2211,8 @@ impl Inner {
     }
 
     fn pending_task_question(&self, task_id: &str) -> Option<crate::protocol::TaskQuestion> {
-        crate::jobs::task::load(&self.data, task_id)?
-            .confirmation
-            .filter(|confirmation| confirmation.answer.is_none() && !confirmation.withdrawn)
-            .map(|confirmation| confirmation.question)
+        let record = crate::jobs::task::load(&self.data, task_id)?;
+        crate::jobs::control::pending_confirmation(&record).map(|c| c.question.clone())
     }
 
     fn pending_gate_notice(
