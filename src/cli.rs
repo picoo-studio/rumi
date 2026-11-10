@@ -14,6 +14,8 @@ use crate::protocol::valid_name;
 
 struct Args {
     serve: bool,
+    runner: bool,
+    service: Option<String>,
     host: String,
     port: u16,
     http_port: u16,
@@ -102,7 +104,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         stopped?;
         return Ok(());
     }
-    if !std::io::stdin().is_terminal() {
+    if !args.runner && !std::io::stdin().is_terminal() {
         return Err("需要终端".into());
     }
     if let Some(name) = &args.name {
@@ -110,7 +112,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err("名字 1-24，不能有空格或 /".into());
         }
     }
-    let restart = tui::run_client(ClientOpts {
+    let opts = ClientOpts {
         host: args.host,
         port: args.port,
         token: args.token,
@@ -119,8 +121,15 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         accept_dm: args.accept_dm,
         edit: args.edit,
         data,
-    })
-    .await?;
+    };
+    if args.runner {
+        if let Some(kind) = args.service {
+            print!("{}", crate::client::runner::service(&kind, &opts)?);
+            return Ok(());
+        }
+        return crate::client::runner::run(opts).await;
+    }
+    let restart = tui::run_client(opts).await?;
     if restart {
         restart_self()?;
     }
@@ -150,6 +159,8 @@ fn parse_args() -> Result<Args, String> {
 fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut args = Args {
         serve: false,
+        runner: false,
+        service: None,
         host: "127.0.0.1".into(),
         port: 8787,
         http_port: 0,
@@ -168,6 +179,8 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
     while let Some(a) = it.next() {
         match a.as_str() {
             "serve" => args.serve = true,
+            "runner" => args.runner = true,
+            "--service" => args.service = Some(next(&mut it, "--service")?),
             "--host" => {
                 args.host = next(&mut it, "--host")?;
                 explicit_host = true;
@@ -197,6 +210,15 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
             "-h" | "--help" => args.help = true,
             other => return Err(format!("未知参数 {other}")),
         }
+    }
+    if args.serve && args.runner {
+        return Err("serve 和 runner 不能同时使用".into());
+    }
+    if args.service.is_some() && !args.runner {
+        return Err("--service 仅用于 runner".into());
+    }
+    if args.service.is_some() && (explicit_host || explicit_port || explicit_token) {
+        return Err("服务样例读取已保存的权威 Hub 配置，不接收临时连接参数".into());
     }
     if !args.serve && !args.help && !explicit_host {
         let hub = crate::client::device::load_preferred_hub(&data_dir(args.data.as_deref()))?;
@@ -306,6 +328,12 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --http-allow-ip IP    HTTP 客户端 IP 白名单，可重复
                         未配白名单时只监听 127.0.0.1，不限制客户端 IP；
                         配置白名单后监听 0.0.0.0，仅放行指定 IP
+
+无界面执行（rumi runner）
+  --name NAME          使用已有登录名和本机 agents.json，无须终端
+  --service KIND       输出 launchd / systemd 用户级配置，不安装、不启动
+                        运行路径动态解析；连接沿用设备的权威 Hub 配置
+  runner 只连接已有 Hub；与同设备 TUI 共用一个执行端，断线任务回池。
 
 房间：聊天与会话
   Enter                发送；房间消息未写 @ 时交给 rumi-bot
@@ -791,6 +819,34 @@ mod tests {
     use super::*;
 
     use crate::test_util::scratch;
+
+    #[test]
+    fn runner_uses_preferred_hub_and_rejects_conflicting_service_flags() {
+        let dir = scratch();
+        std::fs::write(
+            dir.join("prefer-hub.json"),
+            r#"{"host":"fiction-hub.example.invalid","port":19876}"#,
+        )
+        .unwrap();
+        let args = preferred_hub_args(&dir, &["runner", "--name", "fiction-owner"]).unwrap();
+        assert!(args.runner && !args.serve);
+        assert_eq!(args.host, "fiction-hub.example.invalid");
+        assert_eq!(args.port, 19876);
+        for flags in [
+            vec!["runner", "serve"],
+            vec!["--service", "systemd"],
+            vec![
+                "runner",
+                "--service",
+                "launchd",
+                "--host",
+                "fiction.example.invalid",
+            ],
+        ] {
+            assert!(preferred_hub_args(&dir, &flags).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn preferred_hub_args(data: &Path, flags: &[&str]) -> Result<Args, String> {
         parse_args_from(

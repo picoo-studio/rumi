@@ -157,7 +157,11 @@ impl Inner {
         let gen = self.next_gen();
         // The old process will not finish its inflight. Cancel that socket's jobs
         // before the new one is greeted, or the reissued Say waits forever.
-        self.cancel_host(key);
+        if self.has_runner_pair(key) {
+            self.requeue_runner_host(key);
+        } else {
+            self.cancel_host(key);
+        }
         let other_agent = self
             .seats
             .iter()
@@ -335,6 +339,10 @@ impl Inner {
 
     pub(super) fn drop_peer(&mut self, name: &str, why: Option<&str>) {
         self.compacting.retain(|_, pending| pending.owner != name);
+        let runner_pair = self.has_runner_pair(name);
+        if runner_pair {
+            self.requeue_runner_host(name);
+        }
         let seat = self.seats.remove(name);
         let person = seat
             .as_ref()
@@ -374,7 +382,14 @@ impl Inner {
             } else {
                 self.cancel_runner(name);
             }
-            self.drop_owned(name);
+            if !runner_pair {
+                self.drop_owned(name);
+            } else {
+                let owned = self.owned_by(name);
+                for agent in owned {
+                    self.ready.remove(&agent);
+                }
+            }
         } else {
             let still_agent = self.seats.get(&person).is_some_and(|s| s.agent)
                 || others

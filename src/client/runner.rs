@@ -1,0 +1,465 @@
+//! Headless transport for the shared execution engine; never starts a hub.
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+use super::execution::{finish, job_in_clear, run_plain, run_rumi, JobReq};
+use super::run_log::RunLog;
+use super::ClientOpts;
+use crate::agent::{backends, copilot};
+use crate::protocol::{ClientKind, ClientMsg, Scope, ServerMsg, RUMI};
+use crate::wire::{read_msg, skippable_frame, write_msg};
+
+pub(crate) const SESSION: &str = "headless-runner";
+
+pub(crate) fn login(opts: &ClientOpts) -> Result<String, String> {
+    let name = opts
+        .name
+        .clone()
+        .or_else(super::identity::saved_name)
+        .ok_or("runner 需要 --name，或先在 TUI 保存登录名")?;
+    if !crate::protocol::valid_name(&name) || crate::protocol::is_rumi(&name) {
+        return Err("runner 登录名无效".into());
+    }
+    Ok(name)
+}
+
+pub(crate) async fn run(mut opts: ClientOpts) -> Result<(), Box<dyn std::error::Error>> {
+    let name = login(&opts)?;
+    opts.name = Some(name);
+    std::fs::create_dir_all(&opts.data)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(opts.data.join("runner.lock"))?;
+    lock.try_lock()
+        .map_err(|e| format!("已有 runner，或无法取得 runner.lock：{e}"))?;
+    crate::agent::tools::devices::configure(&opts.host, opts.port, &opts.token);
+    let bin = copilot::which_bin();
+    let cwd = copilot::cwd();
+    let (stop, mut stopped) = watch::channel(false);
+    let signals = tokio::spawn(async move {
+        let result = wait_stop().await;
+        let _ = stop.send(true);
+        result
+    });
+    let mut failures = 0u32;
+    while !*stopped.borrow() {
+        let started = std::time::Instant::now();
+        let result = connection(&opts, &bin, &cwd, &mut stopped).await;
+        if *stopped.borrow() {
+            break;
+        }
+        let error = result.err().unwrap_or_else(|| "连接已结束".into());
+        crate::log_err(&opts.data, &format!("runner: {error}"));
+        eprintln!("rumi runner: {error}");
+        if started.elapsed() >= Duration::from_secs(8) {
+            failures = 0;
+        }
+        failures = failures.saturating_add(1);
+        let wait = Duration::from_millis(200u64 << failures.saturating_sub(1).min(5));
+        tokio::select! {
+            _ = stopped.changed() => {},
+            _ = tokio::time::sleep(wait) => {},
+        }
+    }
+    signals.await??;
+    drop(lock);
+    Ok(())
+}
+
+async fn wait_stop() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
+struct Running {
+    jobs: HashMap<String, (watch::Sender<bool>, JobReq)>,
+    tasks: JoinSet<String>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        for (cancel, _) in self.jobs.values() {
+            let _ = cancel.send(true);
+        }
+    }
+}
+
+impl Running {
+    fn new() -> Self {
+        Self {
+            jobs: HashMap::new(),
+            tasks: JoinSet::new(),
+        }
+    }
+
+    fn start(
+        &mut self,
+        job: JobReq,
+        net: mpsc::Sender<ClientMsg>,
+        bin: &Path,
+        cwd: &Path,
+        context: Option<String>,
+        allow_tools: bool,
+    ) {
+        if self.jobs.contains_key(&job.job_id) {
+            return;
+        }
+        let (cancel, rx) = watch::channel(false);
+        self.jobs.insert(job.job_id.clone(), (cancel, job.clone()));
+        let bin = bin.to_path_buf();
+        let cwd = cwd.to_path_buf();
+        self.tasks.spawn(async move {
+            let id = job.job_id.clone();
+            if job.rumi {
+                let side = job.foreground;
+                run_rumi(
+                    job,
+                    net,
+                    bin,
+                    cwd,
+                    rx,
+                    side,
+                    Arc::new(Mutex::new(RunLog::default())),
+                )
+                .await;
+            } else {
+                run_plain(job, net, bin, cwd, allow_tools, rx, context).await;
+            }
+            id
+        });
+    }
+}
+
+pub(crate) async fn connection(
+    opts: &ClientOpts,
+    bin: &Path,
+    cwd: &Path,
+    stopped: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let name = login(opts)?;
+    let sock = tokio::select! {
+        _ = stopped.changed() => return Ok(()),
+        result = timeout(Duration::from_secs(10), TcpStream::connect((opts.host.as_str(), opts.port))) =>
+            result.map_err(|_| "连接 hub 超时".to_string())?.map_err(|e| e.to_string())?,
+    };
+    sock.set_nodelay(true).map_err(|e| e.to_string())?;
+    let (mut read, mut write) = sock.into_split();
+    let device = super::device::stable_device(&opts.data);
+    write_msg(
+        &mut write,
+        &ClientMsg::Join {
+            name: name.clone(),
+            token: opts.token.clone(),
+            agent: true,
+            editor: opts.edit,
+            silent: false,
+            device: device.clone(),
+            client_kind: ClientKind::Desktop,
+            session: SESSION.into(),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let hello = timeout(Duration::from_secs(10), read_msg::<ServerMsg>(&mut read))
+        .await
+        .map_err(|_| "hub 登录超时".to_string())?
+        .map_err(|e| e.to_string())?;
+    let ServerMsg::Ok { backends: rows, .. } = hello else {
+        return Err(match hello {
+            ServerMsg::Err { message } => message,
+            _ => "hub 未确认登录".into(),
+        });
+    };
+    let mounts: HashMap<_, _> = backends::load(&opts.data)
+        .into_iter()
+        .filter(|(agent, mount)| agent.as_str() != RUMI && mount.owner == name)
+        .collect();
+    for (agent, mount) in &mounts {
+        if backends::duty(&opts.data, agent).is_none() {
+            return Err(format!("本机缺少 agents/{agent}.md 职责正文"));
+        }
+        backends::check_paths(
+            (!mount.cwd.is_empty()).then_some(mount.cwd.as_str()),
+            (!mount.context.is_empty()).then_some(mount.context.as_str()),
+        )?;
+        write_msg(
+            &mut write,
+            &ClientMsg::Mount {
+                name: agent.clone(),
+                on: true,
+                cwd: (!mount.cwd.is_empty()).then(|| mount.cwd.clone()),
+                context: (!mount.context.is_empty()).then(|| mount.context.clone()),
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    let mut places: HashMap<String, (String, String)> = rows
+        .into_iter()
+        .map(|row| (row.name, (row.cwd, row.context)))
+        .collect();
+    let local_agents: HashSet<_> = mounts.keys().cloned().collect();
+    places.extend(
+        mounts
+            .into_iter()
+            .map(|(agent, mount)| (agent, (mount.cwd, mount.context))),
+    );
+    let local_targets: HashMap<_, _> = local_agents
+        .iter()
+        .map(|agent| {
+            (
+                crate::protocol::device_agent_target(&name, &device, agent),
+                agent.clone(),
+            )
+        })
+        .collect();
+    let (net, mut outgoing) = mpsc::channel(64);
+    let mut running = Running::new();
+    let mut pulses = copilot::subscribe_voices();
+    let result = 'connection: loop {
+        let incoming = read_msg::<ServerMsg>(&mut read);
+        tokio::pin!(incoming);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => break 'connection Ok(()),
+                msg = outgoing.recv() => {
+                    if let Some(msg) = msg {
+                        if let Err(error) = write_msg(&mut write, &msg).await {
+                            break 'connection Err(error.to_string());
+                        }
+                    }
+                }
+                done = running.tasks.join_next(), if !running.tasks.is_empty() => {
+                    match done {
+                        Some(Ok(id)) => { running.jobs.remove(&id); },
+                        Some(Err(error)) => break 'connection Err(format!("执行任务退出：{error}")),
+                        None => {},
+                    }
+                }
+                changed = pulses.changed() => {
+                    if changed.is_ok() {
+                        let pulse = pulses.borrow().clone();
+                        if local_agents.contains(&pulse.name) {
+                            if let Err(error) = write_msg(&mut write, &ClientMsg::Ready {
+                                name: pulse.name, on: pulse.ready,
+                            }).await {
+                                break 'connection Err(error.to_string());
+                            }
+                        }
+                    }
+                }
+                msg = &mut incoming => {
+                    let msg = match msg {
+                        Ok(msg) => msg,
+                        Err(error) if skippable_frame(&error) => {
+                            crate::log_err(&opts.data, &format!("runner 丢弃坏帧：{error}"));
+                            continue 'connection;
+                        }
+                        Err(error) => break 'connection Err(error.to_string()),
+                    };
+                    match msg {
+                        ServerMsg::Job { .. } => {
+                            let job = JobReq::from_server(msg, &name).expect("job frame");
+                            if job.scope == Scope::Dm && !opts.accept_dm {
+                                finish(&net, &job, Err("未接受私信任务".into())).await;
+                            } else {
+                                let place = places.get(&job.voice);
+                                let dir = match place.map(|p| p.0.as_str()).filter(|p| !p.is_empty()) {
+                                    Some(raw) => match backends::resolve_place_dir(raw) {
+                                        Ok(dir) => dir,
+                                        Err(error) => {
+                                            finish(&net, &job, Err(error)).await;
+                                            continue 'connection;
+                                        }
+                                    },
+                                    None => cwd.to_path_buf(),
+                                };
+                                let context = place.map(|p| p.1.clone()).filter(|p| !p.is_empty());
+                                running.start(job, net.clone(), bin, &dir, context, opts.allow_tools);
+                            }
+                        }
+                        ServerMsg::Cancel { job_id } => {
+                            if let Some((cancel, _)) = running.jobs.get(&job_id) { let _ = cancel.send(true); }
+                        }
+                        ServerMsg::Cleared { scope, a, b } => {
+                            for (cancel, job) in running.jobs.values() {
+                                if !job.task && job_in_clear(job, scope, &a, &b, &name) {
+                                    let _ = cancel.send(true);
+                                }
+                            }
+                        }
+                        ServerMsg::Presence { backends, .. } => {
+                            for row in backends {
+                                if let Some(agent) = local_targets.get(&row.name) {
+                                    places.insert(agent.clone(), (row.cwd, row.context));
+                                } else if !local_agents.contains(&row.name) {
+                                    places.insert(row.name, (row.cwd, row.context));
+                                }
+                            }
+                        }
+                        ServerMsg::DevicePing { id } => {
+                            if let Err(error) = write_msg(&mut write, &ClientMsg::DevicePong { id }).await {
+                                break 'connection Err(error.to_string());
+                            }
+                        }
+                        ServerMsg::Compact { id, prompt } => {
+                            let net = net.clone();
+                            let bin = bin.to_path_buf();
+                            let cwd = cwd.to_path_buf();
+                            running.tasks.spawn(async move {
+                                let (summary, error) = match copilot::compact(bin, cwd, prompt).await {
+                                    Ok(summary) => (summary, String::new()),
+                                    Err(error) => (String::new(), error),
+                                };
+                                let _ = net.send(ClientMsg::CompactResult { id, summary, error }).await;
+                                String::new()
+                            });
+                        }
+                        ServerMsg::Err { message } => {
+                            crate::log_err(&opts.data, &format!("runner hub: {message}"));
+                            eprintln!("rumi runner: {message}");
+                        }
+                        _ => {},
+                    }
+                    continue 'connection;
+                }
+            }
+        }
+    };
+    for (cancel, _) in running.jobs.values() {
+        let _ = cancel.send(true);
+    }
+    // Closing transport fences old job ids before their local cancellation completes.
+    drop(write);
+    drop(outgoing);
+    let _ = timeout(Duration::from_secs(5), async {
+        while running.tasks.join_next().await.is_some() {}
+    })
+    .await;
+    result
+}
+
+pub(crate) fn service(kind: &str, opts: &ClientOpts) -> Result<String, Box<dyn std::error::Error>> {
+    let name = login(opts)?;
+    let exe = std::env::current_exe()?;
+    let home = std::env::var_os("HOME").ok_or("服务样例需要 HOME")?;
+    let cwd = std::env::current_dir()?;
+    let data = std::path::absolute(&opts.data)?;
+    let mut args = vec![
+        exe.display().to_string(),
+        "runner".into(),
+        "--name".into(),
+        name,
+        "--data".into(),
+        data.display().to_string(),
+    ];
+    if !opts.edit {
+        args.push("--chat".into());
+    }
+    if !opts.accept_dm {
+        args.push("--no-accept-dm".into());
+    }
+    match kind {
+        "launchd" => {
+            let xml = |s: &str| {
+                s.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;")
+                    .replace('\'', "&apos;")
+            };
+            let arguments = args
+                .iter()
+                .map(|arg| format!("<string>{}</string>", xml(arg)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n\
+                <key>Label</key><string>org.rumi.runner</string>\n\
+                <key>ProgramArguments</key><array>{arguments}</array>\n\
+                <key>WorkingDirectory</key><string>{}</string>\n\
+                <key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string>\
+                <key>PATH</key><string>{}</string></dict>\n\
+                <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n</dict></plist>\n",
+                xml(&cwd.display().to_string()),
+                xml(&PathBuf::from(home).display().to_string()),
+                xml(&std::env::var("PATH")?)
+            ))
+        }
+        "systemd" => {
+            let quote = |s: &str| {
+                format!(
+                    "\"{}\"",
+                    s.replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                        .replace('%', "%%")
+                        .replace('\n', "\\n")
+                        .replace('\r', "\\r")
+                )
+            };
+            Ok(format!(
+                "[Unit]\nDescription=Rumi headless runner\n\n[Service]\n\
+                Type=simple\nExecStart={}\nWorkingDirectory={}\nEnvironment={}\n\
+                Restart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
+                args.iter()
+                    .map(|arg| quote(arg).replace('$', "$$"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                quote(&cwd.display().to_string()),
+                quote(&format!("PATH={}", std::env::var("PATH")?))
+            ))
+        }
+        _ => Err("runner --service 只支持 launchd 或 systemd".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runner_service_templates_resolve_and_escape_paths_without_credentials() {
+        let data = crate::test_util::scratch();
+        let opts = ClientOpts {
+            host: "fiction-hub.example.invalid".into(),
+            port: 19876,
+            token: "fiction-token-not-a-credential".into(),
+            name: Some("fiction-owner".into()),
+            data: data.join("fiction & space % $path"),
+            edit: false,
+            accept_dm: false,
+            allow_tools: true,
+        };
+        let launchd = service("launchd", &opts).unwrap();
+        let systemd = service("systemd", &opts).unwrap();
+        assert!(launchd.contains(&std::env::current_exe().unwrap().display().to_string()));
+        assert!(launchd.contains("fiction &amp; space % $path"));
+        assert!(systemd.contains("fiction & space %% $$path"));
+        for config in [launchd, systemd] {
+            assert!(config.contains("--chat") && config.contains("--no-accept-dm"));
+            assert!(!config.contains(&opts.token));
+            assert!(!config.contains(&opts.host));
+        }
+        assert!(service("fiction-unsupported", &opts).is_err());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}

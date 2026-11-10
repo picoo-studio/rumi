@@ -11,6 +11,11 @@ impl Inner {
         cwd: Option<String>,
         context: Option<String>,
     ) -> String {
+        let owner = if self.has_runner_pair(who) {
+            self.person_of(who)
+        } else {
+            who.to_string()
+        };
         let name = raw.trim();
         if crate::protocol::is_rumi(name) {
             self.send_to(
@@ -25,7 +30,7 @@ impl Inner {
             let Some(mount) = self.mounts.get(name).cloned() else {
                 return who.to_string();
             };
-            if mount.owner != who {
+            if mount.owner != owner {
                 self.send_to(
                     who,
                     &ServerMsg::Err {
@@ -35,6 +40,7 @@ impl Inner {
                 return who.to_string();
             }
             self.mounts.remove(name);
+            self.device_mounts.retain(|(agent, _, _), _| agent != name);
             self.ready.remove(name);
             save_mounts(&self.data, &self.mounts);
             self.cancel_runner(name);
@@ -52,8 +58,15 @@ impl Inner {
             return who.to_string();
         }
         if let Some(mut mount) = self.mounts.get(name).cloned() {
-            if mount.owner == who {
+            if mount.owner == owner {
+                let mut local = mount.clone();
+                crate::agent::backends::merge_place(&mut local, cwd.clone(), context.clone());
+                let registered = self.register_device_mount(who, name, &local);
                 if !crate::agent::backends::merge_place(&mut mount, cwd, context) {
+                    if registered {
+                        self.fanout(&self.presence(), None);
+                    }
+                    self.schedule();
                     return who.to_string();
                 }
                 let note = crate::agent::backends::mounted_note(who, name, &mount, false);
@@ -61,6 +74,7 @@ impl Inner {
                 save_mounts(&self.data, &self.mounts);
                 self.note(&note);
                 self.fanout(&self.presence(), None);
+                self.schedule();
                 return who.to_string();
             }
         }
@@ -76,7 +90,7 @@ impl Inner {
         if self
             .mounts
             .iter()
-            .filter(|(name, m)| name.as_str() != RUMI && m.owner == who)
+            .filter(|(name, m)| name.as_str() != RUMI && m.owner == owner)
             .count()
             >= 8
         {
@@ -89,11 +103,12 @@ impl Inner {
             return who.to_string();
         }
         let mount = crate::agent::backends::Mount {
-            owner: who.to_string(),
+            owner,
             cwd: cwd.unwrap_or_default(),
             context: context.unwrap_or_default(),
         };
         let note = crate::agent::backends::mounted_note(who, name, &mount, true);
+        self.register_device_mount(who, name, &mount);
         self.mounts.insert(name.to_string(), mount);
         save_mounts(&self.data, &self.mounts);
         self.note(&note);
@@ -143,7 +158,10 @@ impl Inner {
             );
             return who.to_string();
         };
-        if mount.owner != who {
+        if mount.owner != who
+            && !(self.person_of(who) == mount.owner
+                && self.seats.get(who).is_some_and(|seat| seat.agent))
+        {
             self.send_to(
                 who,
                 &ServerMsg::Err {

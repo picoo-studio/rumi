@@ -67,6 +67,21 @@ impl Inner {
         if self.silent.contains(name) {
             return self.on_dispatch(name, msg);
         }
+        if self
+            .seats
+            .get(name)
+            .is_some_and(|seat| seat.agent && seat.session == crate::client::runner::SESSION)
+        {
+            if let ClientMsg::Mount {
+                name: agent,
+                on: true,
+                cwd,
+                context,
+            } = &msg
+            {
+                return self.mount(name, agent, true, cwd.clone(), context.clone());
+            }
+        }
         if self.is_extra(name) {
             match &msg {
                 ClientMsg::Rename { .. }

@@ -2,17 +2,6 @@
 
 use super::*;
 
-pub struct ClientOpts {
-    pub host: String,
-    pub port: u16,
-    pub token: String,
-    pub name: Option<String>,
-    pub allow_tools: bool,
-    pub accept_dm: bool,
-    pub edit: bool,
-    pub data: std::path::PathBuf,
-}
-
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum View {
     Room,
@@ -57,32 +46,6 @@ pub(super) struct Inflight {
     pub(super) gen: u64,
     /// 前一段运行日志。不进房间。第二段从这里汇总。
     pub(super) log: Arc<Mutex<RunLog>>,
-}
-
-#[derive(Clone)]
-pub(super) struct JobReq {
-    pub(super) job_id: String,
-    pub(super) runner: String,
-    pub(super) scope: Scope,
-    pub(super) asker: String,
-    pub(super) to: Option<String>,
-    pub(super) text: String,
-    pub(super) images: Vec<Image>,
-    pub(super) transcript: Vec<crate::protocol::Line>,
-    pub(super) edit: bool,
-    pub(super) rumi: bool,
-    pub(super) review: bool,
-    /// 断线挂起。job_id 已作废，必须重新 Say，等新 Job。不能拿它发 Prog。
-    pub(super) reissue: bool,
-    /// Non-empty: run on that agent's copilot, not the shared one.
-    pub(super) voice: String,
-    /// Where the other rumi turn is, if this is the second slot.
-    pub(super) prior: String,
-    /// Body of `agents/{voice}.md`. Empty when this voice has no paired file.
-    pub(super) duty: String,
-    pub(super) chat: bool,
-    pub(super) task: bool,
-    pub(super) foreground: bool,
 }
 
 pub(super) enum Note {

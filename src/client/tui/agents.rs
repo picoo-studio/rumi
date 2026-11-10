@@ -36,32 +36,6 @@ pub(super) fn sanitize_name(raw: &str) -> String {
     }
 }
 
-pub(super) fn name_file() -> Option<std::path::PathBuf> {
-    if let Some(dir) = std::env::var_os("RUMI_CONFIG_DIR") {
-        return Some(std::path::PathBuf::from(dir).join("name"));
-    }
-    let home = std::env::var_os("HOME")?;
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(home).join(".config"));
-    Some(base.join("rumi").join("name"))
-}
-
-pub(super) fn saved_name() -> Option<String> {
-    let path = name_file()?;
-    let text = std::fs::read_to_string(path).ok()?;
-    let name = text.trim();
-    valid_name(name).then(|| name.to_string())
-}
-
-pub(super) fn save_name(name: &str) {
-    let Some(path) = name_file() else { return };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(path, name);
-}
-
 pub(super) fn local_agent(name: &str) -> bool {
     match crate::data_dir() {
         Some(dir) => crate::agent::backends::duty(dir, name).is_some(),

@@ -202,6 +202,16 @@ impl Inner {
             |name| self.clients.contains_key(name),
             &self.ready,
         );
+        for row in &mut rows {
+            if let Some(host) = self.registered_mount_host(&row.name) {
+                row.state = match host {
+                    Some(_) if self.ready.contains(&row.name) => crate::agent::backends::READY,
+                    Some(_) => crate::agent::backends::ONLINE,
+                    None => crate::agent::backends::MOUNTED,
+                }
+                .into();
+            }
+        }
         rows.extend(self.device_backends());
         rows
     }
@@ -210,6 +220,11 @@ impl Inner {
         if runner.contains('/') {
             return self.qualified_host(runner).ok();
         }
+        self.runner_host_unselected(runner)
+            .map(|host| self.execution_host(host, crate::protocol::is_rumi(runner)))
+    }
+
+    fn runner_host_unselected(&self, runner: &str) -> Option<String> {
         if self.silent.contains(runner) {
             return None;
         }
@@ -232,6 +247,9 @@ impl Inner {
         if let Some(mount) = self.mounts.get(runner) {
             if crate::agent::backends::duty(&self.data, runner).is_none() {
                 return None;
+            }
+            if let Some(host) = self.registered_mount_host(runner) {
+                return host;
             }
             return self
                 .clients

@@ -25,9 +25,14 @@ use ratatui::Terminal;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
-use crate::agent::copilot::{self, Ev, Opts};
-use crate::agent::intent::{self, Intent};
+use crate::agent::copilot;
+#[cfg(test)]
+use crate::agent::copilot::Ev;
 use crate::cli::ensure_hub;
+use crate::client::execution::*;
+use crate::client::identity::*;
+use crate::client::mention::*;
+use crate::client::run_log::*;
 use crate::client::theme::{self, Palette};
 use crate::protocol::{
     valid_name, validate_images, Backend, ClientKind, ClientMsg, Device, Hist, Image, Phase, Scope,
@@ -66,11 +71,11 @@ mod jobs_run;
 mod mentions;
 mod net_apply;
 mod reconnect;
-mod run_log;
 mod state;
 mod terminal;
 mod update;
 
+pub use super::ClientOpts;
 use agents::*;
 use commands::*;
 use completion::*;
@@ -80,8 +85,6 @@ use jobs_run::*;
 use mentions::*;
 use net_apply::*;
 use reconnect::*;
-use run_log::*;
-pub use state::ClientOpts;
 use state::*;
 use terminal::*;
 use update::*;
@@ -447,51 +450,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             }
                         });
                     }
-                } else if let ServerMsg::Job {
-                    job_id,
-                    scope,
-                    asker,
-                    to,
-                    text,
-                    images,
-                    transcript,
-                    edit,
-                    rumi,
-                    review,
-                    voice,
-                    prior,
-                    duty,
-                    chat,
-                    task,
-                    foreground,
-                } = msg
-                {
-                    let req = JobReq {
-                        job_id,
-                        runner: if rumi {
-                            RUMI.into()
-                        } else if voice.is_empty() {
-                            ui.name.clone()
-                        } else {
-                            voice.clone()
-                        },
-                        scope,
-                        asker,
-                        to,
-                        text,
-                        images,
-                        transcript,
-                        edit,
-                        rumi,
-                        review,
-                        reissue: false,
-                        voice,
-                        prior,
-                        duty,
-                        chat,
-                        task,
-                        foreground,
-                    };
+                } else if matches!(msg, ServerMsg::Job { .. }) {
+                    let req = JobReq::from_server(msg, &ui.name).expect("job frame");
                     let voiced = req.chat || (!req.voice.is_empty() && req.voice != ui.name);
                     if voiced && (req.scope != Scope::Dm || ui.accept_dm) {
                         if let Some(net) = net_tx.clone() {
@@ -835,4 +795,4 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
 #[cfg(test)]
 mod reporting_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

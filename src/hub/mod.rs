@@ -25,6 +25,8 @@ use crate::protocol::{
 };
 use crate::wire::{frame_of, read_msg, skippable_frame, write_frame};
 
+mod runner_seats;
+
 const HISTORY: usize = 80;
 const PROG_KEEP: usize = 4;
 const OUT_SOFT: usize = 48;
@@ -42,6 +44,8 @@ pub(super) struct Inner {
     agents: HashSet<String>,
     /// Mounted agent name -> owner and optional place. Not a peer. Kept across disconnect.
     mounts: HashMap<String, crate::agent::backends::Mount>,
+    /// Runtime registrations preserve which physical device owns each local mount.
+    device_mounts: HashMap<(String, String, String), crate::agent::backends::Mount>,
     /// Mounted names whose copilot process has answered. Not persisted.
     ready: HashSet<String>,
     editor: Option<String>,
@@ -123,6 +127,7 @@ pub async fn start_hub(
         device_probes: HashMap::new(),
         agents: HashSet::new(),
         mounts,
+        device_mounts: HashMap::new(),
         ready: HashSet::new(),
         editor: None,
         editors,
@@ -204,6 +209,9 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                             continue;
                         }
                         let (who, gen) = seat.clone().unwrap_or_default();
+                        if gen != 0 && !h.seats.get(&who).is_some_and(|seat| seat.gen == gen) {
+                            break;
+                        }
                         if let Some(request) = h.agent_route_request(&who, &m) {
                             drop(h);
                             let result = crate::agent::local_intent::route(

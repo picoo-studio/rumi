@@ -399,14 +399,34 @@ impl Inner {
                 if agent == RUMI {
                     continue;
                 }
+                if self.registered_mount_host(&agent).is_some() {
+                    continue;
+                }
                 endpoints.push(Endpoint {
                     target: device_agent_target(&seat.person, &seat.device, &agent),
                     host: host.clone(),
                     agent,
                 });
             }
+            for ((agent, person, device), _) in &self.device_mounts {
+                if person == &seat.person
+                    && device == &seat.device
+                    && seat.agent
+                    && crate::agent::backends::duty(&self.data, agent).is_some()
+                {
+                    endpoints.push(Endpoint {
+                        target: device_agent_target(person, device, agent),
+                        host: host.clone(),
+                        agent: agent.clone(),
+                    });
+                }
+            }
+        }
+        for endpoint in &mut endpoints {
+            endpoint.host = self.execution_host(endpoint.host.clone(), endpoint.agent == RUMI);
         }
         endpoints.sort_by(|a, b| (&a.target, &a.host).cmp(&(&b.target, &b.host)));
+        endpoints.dedup_by(|a, b| a.target == b.target && a.host == b.host);
         endpoints
     }
 
@@ -463,12 +483,17 @@ impl Inner {
             .into_iter()
             .map(|endpoint| {
                 let seat = &self.seats[&endpoint.host];
+                let place = self.device_mounts.get(&(
+                    endpoint.agent.clone(),
+                    seat.person.clone(),
+                    seat.device.clone(),
+                ));
                 crate::protocol::Backend {
                     name: endpoint.target,
                     owner: seat.person.clone(),
                     state: crate::agent::backends::ONLINE.into(),
-                    cwd: String::new(),
-                    context: String::new(),
+                    cwd: place.map(|mount| mount.cwd.clone()).unwrap_or_default(),
+                    context: place.map(|mount| mount.context.clone()).unwrap_or_default(),
                 }
             })
             .collect()

@@ -1,6 +1,8 @@
 //! run log responsibility extracted from the event loop.
 
-use super::*;
+use crate::agent::copilot;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 pub(super) struct RunLog {
@@ -99,6 +101,7 @@ pub(super) fn write_log(side: bool, log: &Arc<Mutex<RunLog>>) -> Option<Arc<Mute
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
+    use crate::client::execution::{bot_prompt, pin_prior};
     use crate::client::tui::tests::*;
 
     #[test]

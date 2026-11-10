@@ -52,7 +52,7 @@ pub(super) fn image() -> Image {
     }
 }
 
-pub(super) fn job(text: &str) -> JobReq {
+pub(in crate::client) fn job(text: &str) -> JobReq {
     JobReq {
         job_id: text.into(),
         runner: "worker".into(),

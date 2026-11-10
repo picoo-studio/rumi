@@ -5,6 +5,52 @@ A multi-client chat room. One machine runs the hub. Desktop clients can attach a
 The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (hub and TUI) uses that crate.
 
 HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow the permissions allowlist below.
+
+## 无界面 runner
+
+`rumi runner` 不要求终端，也不启动或重启 Hub。它读取已保存的登录名（可用
+`--name` 指定）、本机数据目录中的 `agents.json` 和职责文件，连接设备已保存的
+权威 Hub；临时连接可用既有 `--host`、`--port`、`--token`、`--data` 参数。
+挂载仍需 Hub 存在相应职责文件；沿用现有 agent 规则同步方式。
+执行、工具权限、进度及终态回报与 TUI 共用 `src/client/execution.rs`，
+使用挂载的工作目录与上下文，不维护第二份执行实现。
+
+runner 使用独立会话，同机 TUI 可以同时连接；最早在线的可执行连接持有该机的
+执行端，后来者待命，不接第二份 Job。执行端离开后重新选择；runner 相关执行端的
+未完成后台任务保留原 Job ID 回到持久队列，重新接通后由 Hub 调度，不由客户端重新提交。
+这可能重新执行已经产生副作用但尚未回报的工作，任务本身仍须核对已有证据，不能假设
+外部操作具有 exactly-once 保证。普通、没有 runner 的客户端断线行为保持不变。
+同一数据目录只能运行一个 runner，使用进程持有的文件锁，退出即释放。
+退出用 Ctrl-C 或服务管理器的 SIGTERM，日志沿用数据目录的 `error.log`。
+
+### 用户级服务样例
+
+以下是**手动部署示例**，生成配置本身不会安装、启动或重启服务。先用安装好的
+`rumi` 在所需工作目录运行生成命令；程序通过 `current_exe`、`HOME` 和当前目录
+解析路径，并捕获当前 `PATH`（需能找到 Copilot）。连接信息运行时读取保存的
+设备配置，生成服务时不接受临时 Hub 参数、不把 token 写进服务文件。
+
+macOS launchd：
+
+```sh
+mkdir -p "$HOME/Library/LaunchAgents"
+rumi runner --service launchd > "$HOME/Library/LaunchAgents/org.rumi.runner.plist"
+# 需要启用时由用户手动执行：
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/org.rumi.runner.plist"
+```
+
+Linux systemd 用户服务：
+
+```sh
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+rumi runner --service systemd > "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/rumi-runner.service"
+# 需要启用时由用户手动执行：
+systemctl --user daemon-reload
+systemctl --user enable --now rumi-runner.service
+```
+
+不要求注销后继续运行时，无须启用 linger。启用 linger 涉及系统策略，按本机管理要求处理。
+
 ### Local-first workflow (design in progress on `local`)
 
 This workflow is **not implemented**; there is no supported `/workflow` command yet. **Human review is only two files:** [requirements (G1)](docs/local-first-workflow-requirements.md) and [plan (G2)](docs/local-first-workflow-plan.md). Former spec/baseline content lives as appendices inside those two files—see [docs/README.md](docs/README.md). The optional [`scripts/prepare-local-model.sh`](scripts/prepare-local-model.sh) is manual environment preparation for Ollama/local-intent experiments, not part of workflow execution and not authorized by the current plan.

@@ -49,27 +49,6 @@ pub(super) fn cancel_if(slot: &mut Option<Inflight>, hit: &impl Fn(&JobReq) -> b
     }
 }
 
-pub(super) fn job_in_clear(job: &JobReq, scope: Scope, a: &str, b: &str, me: &str) -> bool {
-    if job.scope != scope {
-        return false;
-    }
-    match scope {
-        Scope::Room => true,
-        Scope::Dm => dm_other(me, a, b)
-            .is_some_and(|other| job.to.as_deref() == Some(other.as_str()) || job.asker == other),
-    }
-}
-
-pub(super) fn dm_other(me: &str, a: &str, b: &str) -> Option<String> {
-    if me == a && !b.is_empty() {
-        Some(b.to_string())
-    } else if me == b && !a.is_empty() {
-        Some(a.to_string())
-    } else {
-        None
-    }
-}
-
 pub(super) fn reject_queue(queue: &mut VecDeque<JobReq>, net: Option<&mpsc::Sender<ClientMsg>>) {
     let Some(tx) = net else {
         queue.clear();
