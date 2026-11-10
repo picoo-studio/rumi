@@ -119,7 +119,7 @@ async fn mark_blocked_without_pending_question_only_archives_and_tells() {
                 inner.mark_blocked(&root, reason);
                 assert_eq!(notices(&inner), before, "{state}: {reason}");
                 let record = task::load(&data, &root.id).unwrap();
-                assert_eq!(record.status, TaskStatus::Blocked);
+                assert_eq!(record.status, TaskStatus::Paused);
                 assert_eq!(record.result, reason);
                 assert!(!inner.task_has_pending_gate(&root.id));
                 let watcher = inner.clients["fiction-watch"].inner.lock().unwrap();
@@ -161,7 +161,7 @@ async fn blocked_without_pending_question_dispatches_foreground_followup() {
             }
             let front = followup(&mut inner);
             task::save(&data, &record).unwrap();
-            assert_eq!(record.status, TaskStatus::Blocked);
+            assert_eq!(record.status, TaskStatus::Paused);
             assert!(!inner.task_has_pending_gate(&root.id), "{state}");
             continue_task(&mut inner, &front, &root);
             let next = inner
@@ -279,6 +279,7 @@ async fn resolved_confirmation_view_ignores_historical_blocked_and_preserves_lat
             }
             confirmation.withdrawn = state == "withdrawn";
             record.confirmation = Some(confirmation);
+            record.status = TaskStatus::Blocked;
             task::save(&data, &record).unwrap();
             for phase in ["blocked", "accepted"] {
                 crate::jobs::persist_meta(
@@ -374,6 +375,7 @@ async fn answers_confirmation_automatically_fulfills_original_and_resumes_withou
         let root = blocked_task(&mut inner);
         let mut record = task::load(&data, &root.id).unwrap();
         record.confirmation = Some(question(&root));
+        record.status = TaskStatus::Blocked;
         task::save(&data, &record).unwrap();
         let parallel = parallel_task(&mut inner, "fiction-owner");
         inner.finish_inflight(
@@ -725,6 +727,7 @@ async fn cli_answer_uses_same_owner_validation_and_durable_idempotent_answer_pat
         id = root.id.clone();
         let mut record = task::load(&data, &id).unwrap();
         record.confirmation = Some(question(&root));
+        record.status = TaskStatus::Blocked;
         task::save(&data, &record).unwrap();
         inner.clients.remove("fiction-worker");
         inner

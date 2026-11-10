@@ -47,17 +47,19 @@ impl TaskStatus {
         }
     }
 
-    /// job 阶段 → 任务状态。`cleared` 等不认识的阶段返回 None，不改状态。
+    /// job 阶段 → 任务状态；清理执行不等于删除任务。
     pub fn from_phase(phase: &str, result: &str) -> Option<Self> {
         Some(match phase {
             "queued" => Self::Queued,
-            "inflight" | "continue" | "handoff" => Self::Running,
+            "inflight" | "running" | "continue" | "handoff" => Self::Running,
             "blocked" => Self::Blocked,
             "done" | "accepted" => Self::Done,
             "error" if result == crate::protocol::STOPPED => Self::Cancelled,
             "error" if result == "断线取消" => Self::Paused,
-            "paused" => Self::Paused,
-            "error" => Self::Failed,
+            "paused" | "cleared" => Self::Paused,
+            "cancelled" => Self::Cancelled,
+            "planned" => Self::Planned,
+            "error" | "failed" => Self::Failed,
             _ => return None,
         })
     }
@@ -1066,7 +1068,15 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     {
         rec.status = match status {
             _ if pause_receipt => TaskStatus::Paused,
-            TaskStatus::Done if completion_error(&rec).is_some() => TaskStatus::Blocked,
+            TaskStatus::Paused if ev.phase == "cleared" && rec.status == TaskStatus::Cancelled => {
+                TaskStatus::Cancelled
+            }
+            TaskStatus::Paused | TaskStatus::Cancelled
+                if rec.status == TaskStatus::Done && completion_error(&rec).is_none() =>
+            {
+                TaskStatus::Done
+            }
+            TaskStatus::Done if completion_error(&rec).is_some() => TaskStatus::Paused,
             other => other,
         };
         if !matches!(status, TaskStatus::Queued | TaskStatus::Running) {
@@ -1088,6 +1098,12 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     if !ev.result.is_empty() && !confirmation_review && !pause_receipt {
         rec.result = ev.result.to_string();
+    }
+    if !confirmation_review {
+        let status = super::control::effective(ev.phase, ev.result, Some(&rec));
+        if let Some(status) = TaskStatus::from_phase(&status, ev.result) {
+            rec.status = status;
+        }
     }
     update_step_checks(&mut rec, ev.ts);
     if rec.status == TaskStatus::Done && rec.kind == TaskKind::Simple && !ev.review {
@@ -1569,6 +1585,15 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
                 row.from = rec.source.from.clone();
             }
         }
+        // cleared 只隐藏无任务记录的旧对话；有记录的任务仍可查看和续跑。
+        if row.phase == "cleared" {
+            if let Some(rec) = recs
+                .values()
+                .find(|rec| rec.id == row.id || rec.jobs.contains(&row.id))
+            {
+                row.phase = super::control::effective("cleared", &row.result, Some(rec));
+            }
+        }
     }
     let mut tasks = super::task_list(&rows, person);
     let deleted: HashSet<String> = deleted_ids(data);
@@ -1618,7 +1643,9 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             task.resources = rec.resources.clone();
             task.depends_on = rec.depends_on.clone();
             task.status = super::control::effective(&task.status, &task.result, Some(rec));
-            if task.status == "paused" {
+            if task.status == "paused"
+                && (rec.status == TaskStatus::Paused || task.result.is_empty())
+            {
                 task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
             }
         } else {
@@ -1696,7 +1723,12 @@ pub const DISCONNECT_NOTE: &str = "客户端断线，已暂停，可续跑";
 /// hub 内存里已没有的排队/执行任务（hub 重启或失联）显示为 paused，可续跑，不再算失败。
 /// 返回是否改了。
 pub fn pause_orphan(task: &mut crate::protocol::Task, alive: bool) -> bool {
-    if alive || !matches!(task.status.as_str(), "queued" | "inflight") {
+    if alive
+        || !matches!(
+            task.status.as_str(),
+            "queued" | "inflight" | "running" | "continue" | "handoff"
+        )
+    {
         return false;
     }
     task.status = "paused".into();
@@ -2089,6 +2121,7 @@ mod tests {
     fn confirmation_review_cannot_replace_the_original_question_or_received_answer() {
         let data = tmp("confirmation-review");
         let mut rec = on_job(&data, &ev("root", "", "blocked", "task")).unwrap();
+        rec.status = TaskStatus::Blocked;
         rec.confirmation = Some(crate::protocol::TaskConfirmation {
             withdrawn: false,
             step: 0,
@@ -2356,6 +2389,7 @@ mod tests {
     fn confirmation_stays_on_origin_step_across_cursor_changes_and_multiple_questions() {
         let data = tmp("decision-steps");
         let mut rec = on_job(&data, &ev("root", "", "blocked", "task")).unwrap();
+        rec.status = TaskStatus::Blocked;
         rec.steps = (1..=3)
             .map(|n| TaskStep {
                 n,
@@ -2395,6 +2429,7 @@ mod tests {
         rec.pending.clear();
         save(&data, &rec).unwrap();
         let mut rec = on_job(&data, &ev("next", "root", "blocked", "task")).unwrap();
+        rec.status = TaskStatus::Blocked;
         rec.confirmation = Some(crate::protocol::TaskConfirmation {
             withdrawn: false,
             step: 0,
@@ -2928,7 +2963,10 @@ mod tests {
             TaskStatus::from_phase("accepted", ""),
             Some(TaskStatus::Done)
         );
-        assert_eq!(TaskStatus::from_phase("cleared", ""), None);
+        assert_eq!(
+            TaskStatus::from_phase("cleared", ""),
+            Some(TaskStatus::Paused)
+        );
     }
 
     fn row(id: &str, kind: &str, phase: &str, scope: &str) -> super::super::JobRecord {
@@ -2948,6 +2986,110 @@ mod tests {
             kind: kind.into(),
             scope: scope.into(),
         }
+    }
+
+    #[test]
+    fn terminal_jobs_settle_running_snapshots_and_keep_cleared_tasks_visible() {
+        let data = tmp("fiction-terminal-state");
+        let id = "fiction-terminal-task";
+        on_job(&data, &ev(id, "", "inflight", "managed_task")).unwrap();
+        let mut cleared = row("fiction-terminal-child", "managed_task", "cleared", "room");
+        cleared.parent = id.into();
+        cleared.updated_ms = 20;
+        let rows = [row(id, "managed_task", "continue", "room"), cleared];
+        let mut rec = load(&data, id).unwrap();
+        rec.jobs.push("fiction-terminal-child".into());
+        rec.acceptance = vec!["fiction verified outcome".into()];
+        save(&data, &rec).unwrap();
+        let shown = view(&data, &rows, "alice");
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].status, "paused");
+        assert_eq!(shown[0].job_id, "fiction-terminal-child");
+        assert_eq!(load(&data, id).unwrap().status, TaskStatus::Running);
+
+        let event = ev("fiction-terminal-child", id, "cleared", "managed_task");
+        let paused = on_job(&data, &event).unwrap();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        rec.acceptance_result = vec![AcceptanceResult {
+            text: rec.acceptance[0].clone(),
+            result: "pass".into(),
+            evidence: "fiction test receipt".into(),
+            ..Default::default()
+        }];
+        save(&data, &rec).unwrap();
+        assert_eq!(view(&data, &rows, "alice")[0].status, "done");
+        assert_eq!(on_job(&data, &event).unwrap().status, TaskStatus::Done);
+        assert_eq!(
+            on_job(
+                &data,
+                &JobEvent {
+                    result: crate::protocol::STOPPED,
+                    ..ev("fiction-terminal-child", id, "error", "managed_task")
+                },
+            )
+            .unwrap()
+            .status,
+            TaskStatus::Done
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn answered_question_without_confirmation_is_never_empty_blocked() {
+        let data = tmp("fiction-answer-state");
+        let id = "fiction-device-question";
+        let mut rec = on_job(&data, &ev(id, "", "inflight", "managed_task")).unwrap();
+        rec.status = TaskStatus::Blocked;
+        rec.result = "fiction device answer".into();
+        save(&data, &rec).unwrap();
+        for phase in ["blocked", "done", "accepted"] {
+            let mut answer = row(id, "managed_task", phase, "room");
+            answer.result = rec.result.clone();
+            let expected = match phase {
+                "blocked" => "paused",
+                "accepted" => "accepted",
+                _ => "done",
+            };
+            assert_eq!(view(&data, &[answer], "alice")[0].status, expected);
+        }
+        rec.acceptance = vec!["fiction device lookup receipt".into()];
+        save(&data, &rec).unwrap();
+        let answer = JobEvent {
+            result: "fiction device answer",
+            ..ev(id, "", "accepted", "managed_task")
+        };
+        assert_eq!(on_job(&data, &answer).unwrap().status, TaskStatus::Paused);
+        assert_eq!(
+            view(
+                &data,
+                &[row(id, "managed_task", "accepted", "room")],
+                "alice"
+            )[0]
+            .status,
+            "paused"
+        );
+        rec.acceptance_result = vec![AcceptanceResult {
+            text: rec.acceptance[0].clone(),
+            result: "pass".into(),
+            evidence: "fiction live lookup receipt".into(),
+            ..Default::default()
+        }];
+        save(&data, &rec).unwrap();
+        assert_eq!(on_job(&data, &answer).unwrap().status, TaskStatus::Done);
+        let mut orphan = view(
+            &data,
+            &[row(id, "managed_task", "inflight", "room")],
+            "alice",
+        )
+        .remove(0);
+        for status in ["inflight", "running", "continue", "handoff"] {
+            orphan.status = status.into();
+            assert!(pause_orphan(&mut orphan, false));
+            assert_eq!(orphan.status, "paused");
+            orphan.status = status.into();
+            assert!(!pause_orphan(&mut orphan, true));
+        }
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

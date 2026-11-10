@@ -17,6 +17,20 @@ fn snapshot(data: &std::path::Path, id: &str, status: task::TaskStatus, scope: &
             },
             runner: "fiction-worker".into(),
             jobs: vec![id.into()],
+            confirmation: (status == task::TaskStatus::Blocked).then(|| {
+                crate::protocol::TaskConfirmation {
+                    question: crate::protocol::TaskQuestion {
+                        id: id.into(),
+                        version: "fiction-question-version".into(),
+                        prompt: "fiction pending question".into(),
+                        allow_input: true,
+                        ..Default::default()
+                    },
+                    answer: None,
+                    withdrawn: false,
+                    step: 0,
+                }
+            }),
             ..Default::default()
         },
     )

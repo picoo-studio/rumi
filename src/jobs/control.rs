@@ -21,23 +21,49 @@ pub fn pending_confirmation(rec: &TaskRecord) -> Option<&crate::protocol::TaskCo
         .filter(|confirmation| confirmation.answer.is_none() && !confirmation.withdrawn)
 }
 
-/// 合并旧链状态与记录状态：显式 paused / blocked / cancelled 优先于旧 job 终态。
+/// 合并旧链与记录；只有未答确认能显示 blocked，终态不能遗留 running。
 pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String {
     if let Some(rec) = rec {
+        let completed = task::completion_error(rec).is_none();
+        let verified = completed
+            && (rec.status == TaskStatus::Done
+                || rec.acceptance.iter().any(|check| !check.trim().is_empty()));
+        if (status == "cleared" || (status == "error" && result == crate::protocol::STOPPED))
+            && verified
+        {
+            return "done".into();
+        }
+        if rec.status == TaskStatus::Cancelled {
+            return "cancelled".into();
+        }
+        if rec.status == TaskStatus::Paused {
+            return "paused".into();
+        }
         if pending_confirmation(rec).is_some() {
-            return if rec.status == TaskStatus::Running {
-                "inflight"
+            return "blocked".into();
+        }
+        if matches!(status, "cleared" | "blocked")
+            || (matches!(status, "done" | "accepted") && !completed)
+        {
+            return if !rec.pending.is_empty() {
+                "queued"
+            } else if verified {
+                "done"
             } else {
-                rec.status.as_str()
+                "paused"
             }
             .into();
         }
         match rec.status {
-            TaskStatus::Paused => return "paused".into(),
-            // confirmation 已回答或撤回后，历史 blocked 不能继续把视图卡在待决。
-            TaskStatus::Blocked if rec.confirmation.is_none() => return "blocked".into(),
-            TaskStatus::Blocked if matches!(status, "" | "blocked") => {
-                return "queued".into();
+            TaskStatus::Blocked if status.is_empty() => {
+                return if verified {
+                    "done"
+                } else if !rec.pending.is_empty() {
+                    "queued"
+                } else {
+                    "paused"
+                }
+                .into();
             }
             TaskStatus::Queued
                 if !rec.pending.is_empty() || matches!(status, "" | "blocked" | "planned") =>
@@ -54,6 +80,7 @@ pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String
     }
     match (status, result) {
         ("error", crate::protocol::STOPPED) => "cancelled".into(),
+        ("cleared" | "blocked" | "continue" | "handoff", _) => "paused".into(),
         _ => status.to_string(),
     }
 }
