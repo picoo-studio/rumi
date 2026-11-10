@@ -42,9 +42,17 @@ impl Inner {
         if let Some(node) = parse_host_node(&job.host) {
             return node;
         }
+        let runner_node = crate::protocol::device_agent_parts(&job.runner)
+            .and_then(|(owner, device, _)| {
+                if device.trim().is_empty() {
+                    None
+                } else {
+                    Some(crate::protocol::device_agent_target(&owner, &device, ""))
+                }
+            });
         let device = job.execution_device.trim();
         if device.is_empty() {
-            return String::new();
+            return runner_node.unwrap_or_default();
         }
         if let Some((owner, _, _)) = crate::protocol::device_agent_parts(&job.runner) {
             return crate::protocol::device_agent_target(&owner, device, "");
@@ -604,6 +612,7 @@ mod tests {
             let first = submit(&mut inner, &runner, false);
             let second = submit(&mut inner, &runner, false);
             assert_eq!(inner.jobs[&second].host, host);
+            inner.jobs.get_mut(&second).unwrap().life = Life::Inflight;
             inner.jobs.get_mut(&second).unwrap().host = "fiction-stale-host".into();
             let pool = inner.task_pool("fiction-owner");
             assert_eq!(pool.devices.len(), 1);
