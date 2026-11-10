@@ -1543,7 +1543,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let dot_column = 4 + number_width;
     let mut in_steps = false;
     let mut current_step_last = false;
-    let mut inline_progress = None;
     let evidence_expanded = ui.tasks.expanded_evidence.as_ref() == Some(&task.id);
     let has_evidence = detail
         .iter()
@@ -1583,9 +1582,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     );
                 }
             }
-            continue;
-        }
-        if inline_progress == Some(index) {
             continue;
         }
         if matches!(line, Detail::Head(_))
@@ -1668,7 +1664,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             Detail::Title(t) => (t, Style::default().add_modifier(Modifier::BOLD)),
             Detail::Goal(t) => (t, Style::default().fg(ui.palette.mist)),
             Detail::Addition { .. } | Detail::Evidence(_) => unreachable!(),
-            Detail::Progress(t) => (t, Style::default().fg(ui.palette.accent)),
+            Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),
             Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
             Detail::FoldedSteps(count) => {
                 rendered = format!("│ {}. 已折叠{count}个步骤", " ".repeat(dot_column - 2));
@@ -1746,25 +1742,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             _ => {}
         }
         let mut text = text.to_string();
-        let mut inline_status = None;
-        if matches!(line, Detail::Step(StepStatus::Running, _)) {
-            if let Some((offset, Detail::Progress(progress))) = detail[index + 1..]
-                .iter()
-                .enumerate()
-                .take_while(|(_, row)| {
-                    !matches!(
-                        row,
-                        Detail::Step(..) | Detail::FoldedSteps(_) | Detail::Head(_)
-                    )
-                })
-                .find(|(_, row)| matches!(row, Detail::Progress(_)))
-            {
-                text.push_str(" · ");
-                text.push_str(progress.trim());
-                inline_status = Some(progress.trim());
-                inline_progress = Some(index + 1 + offset);
-            }
-        }
         if in_steps {
             match line {
                 Detail::Step(..) => {
@@ -1803,6 +1780,12 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     | Detail::Progress(_)
                     | Detail::Body(_)
             );
+        if matches!(line, Detail::Step(..))
+            || (in_steps
+                && matches!(line, Detail::Meta(t) if crate::jobs::step_summary::is_action(t)))
+        {
+            text = crate::jobs::step_summary::elide(&text, width);
+        }
         let start = lines.len();
         let indent = match line {
             Detail::FoldedSteps(_) => dot_column + 2,
@@ -1841,21 +1824,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             .chain((text.is_empty() && matches!(line, Detail::Title(_))).then_some(""))
             .enumerate()
             .flat_map(|(row, t)| {
-                let styled = |text: &str| {
-                    if let Some((body, progress)) = inline_status.and_then(|progress| {
-                        text.strip_suffix(progress).map(|body| (body, progress))
-                    }) {
-                        vec![
-                            Span::styled(body.to_string(), style),
-                            Span::styled(
-                                progress.to_string(),
-                                Style::default().fg(ui.palette.accent),
-                            ),
-                        ]
-                    } else {
-                        vec![Span::styled(text.to_string(), style)]
-                    }
-                };
+                let styled = |text: &str| vec![Span::styled(text.to_string(), style)];
                 let mut spans = Vec::new();
                 if row == 0 && matches!(line, Detail::Title(_)) {
                     if let Some(Detail::Head(header)) =
@@ -7361,6 +7330,69 @@ mod tests {
     }
 
     #[test]
+    fn fictional_summary_uses_theme_color_and_actions_stay_single_line() {
+        use crate::client::theme::{ColorLevel, Palette, ThemeKind};
+
+        for theme in [ThemeKind::Color, ThemeKind::Gray] {
+            for level in [
+                ColorLevel::TrueColor,
+                ColorLevel::Ansi256,
+                ColorLevel::Basic,
+                ColorLevel::None,
+            ] {
+                let mut ui = super::super::tests::sample();
+                ui.palette = Palette::resolve(theme, level);
+                let mut record = task("fiction-detail", "done");
+                let filename = format!("fictional_{}.rs", "long_module_identifier_".repeat(6));
+                record.steps = vec![crate::protocol::TaskStep {
+                    n: 1,
+                    title: "核对虚构产物".into(),
+                    status: StepStatus::Done,
+                    summary: format!(
+                        "#1 · 修改文件 src/{filename} · 过\n当前：已确认差异，保留总结。"
+                    ),
+                    ..Default::default()
+                }];
+                ui.tasks.sync(vec![record]);
+                open_task(&mut ui, "fiction-detail");
+                let mut terminal = Terminal::new(TestBackend::new(100, 35)).unwrap();
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                let area = ui.tasks.detail;
+                let mut prose = String::new();
+                let mut actions = Vec::new();
+                for y in area.y..area.bottom() {
+                    let mut row = String::new();
+                    let mut x = area.x;
+                    while x < area.right() {
+                        let symbol = buffer[(x, y)].symbol();
+                        row.push_str(symbol);
+                        x += unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16;
+                    }
+                    if row.contains("当前：") {
+                        for x in area.x..area.right() {
+                            let cell = &buffer[(x, y)];
+                            if !cell.symbol().trim().is_empty() {
+                                assert_eq!(cell.fg, ui.palette.summary, "{theme:?}/{level:?}");
+                                prose.push_str(cell.symbol());
+                            }
+                        }
+                    }
+                    if row.contains("修改") {
+                        actions.push(row);
+                    }
+                }
+                assert_eq!(prose, "当前：已确认差异，保留总结。");
+                assert_eq!(actions.len(), 1);
+                assert!(actions[0].contains("… · 过"), "{actions:?}");
+                assert!(!actions[0].contains("fictional_"), "{actions:?}");
+            }
+        }
+    }
+
+    #[test]
     fn detail_text_layers_survive_wrapping_and_color_fallbacks() {
         use crate::client::theme::{ColorLevel, Palette, ThemeKind};
         use ratatui::style::Color;
@@ -7401,7 +7433,7 @@ mod tests {
                         ("Q", 90, Color::Reset, true),
                         ("G", 170, ui.palette.mist, false),
                         ("H", 100, ui.palette.mist, false),
-                        ("Z", 105, ui.palette.accent, false),
+                        ("Z", 105, ui.palette.summary, false),
                     ] {
                         let mut found = 0;
                         let mut rows = std::collections::BTreeSet::new();
@@ -7430,7 +7462,7 @@ mod tests {
                         .filter(|ch| !ch.is_whitespace())
                         .collect();
                     for (needle, fg) in [
-                        ("history-note", ui.palette.dim),
+                        ("history-note", ui.palette.summary),
                         ("更新", ui.palette.dim),
                         ("acceptance-check", Color::Reset),
                     ] {

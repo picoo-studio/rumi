@@ -11,6 +11,7 @@ pub mod cron;
 pub mod cron_expr;
 mod persist;
 mod plan;
+pub mod step_summary;
 pub mod task;
 
 #[cfg(test)]

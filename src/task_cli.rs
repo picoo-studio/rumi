@@ -202,12 +202,18 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
         out.push_str(&format!("步骤 {done}/{}\n", rec.steps.len()));
         for s in &rec.steps {
             out.push_str(&format!(
-                "  {} {}. {}  {}\n",
+                "  {} {}. {}  {}{}\n",
                 crate::jobs::control::mark(s.status),
                 s.n,
                 s.title,
-                s.agent
+                s.agent,
+                crate::jobs::step_summary::outcome(s.status)
             ));
+            for line in crate::jobs::step_summary::normalize(&s.summary, s.status).lines() {
+                if !matches!(line.trim(), "过" | "失败") {
+                    out.push_str(&format!("     {line}\n"));
+                }
+            }
         }
     }
     if !rec.acceptance.is_empty() {
@@ -230,7 +236,13 @@ fn show(data: &Path, id: &str) -> i32 {
         return fail(format!("没有任务 {id}（旧任务用 rumi jobs show）"));
     };
     print!("{}", render_record(&rec));
-    for line in task::read_log(data, id).iter().rev().take(10).rev() {
+    for line in task::read_log(data, id)
+        .iter()
+        .rev()
+        .take(10)
+        .rev()
+        .filter(|line| !matches!(line["event"].as_str(), Some("progress" | "tool_event")))
+    {
         println!(
             "  · {} {}",
             line["event"].as_str().unwrap_or(""),

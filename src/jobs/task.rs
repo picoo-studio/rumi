@@ -383,7 +383,9 @@ pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
     }
     let dir = dir(data);
     std::fs::create_dir_all(&dir)?;
-    let bytes = serde_json::to_vec_pretty(rec).map_err(std::io::Error::other)?;
+    let mut rec = rec.clone();
+    super::step_summary::normalize_steps(&mut rec.steps);
+    let bytes = serde_json::to_vec_pretty(&rec).map_err(std::io::Error::other)?;
     let tmp = dir.join(format!("{}.json.tmp", rec.id));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(tmp, dir.join(format!("{}.json", rec.id)))
@@ -394,8 +396,11 @@ pub fn load(data: &Path, id: &str) -> Option<TaskRecord> {
         return None;
     }
     let bytes = std::fs::read(dir(data).join(format!("{id}.json"))).ok()?;
-    match serde_json::from_slice(&bytes) {
-        Ok(rec) => Some(rec),
+    match serde_json::from_slice::<TaskRecord>(&bytes) {
+        Ok(mut rec) => {
+            super::step_summary::normalize_steps(&mut rec.steps);
+            Some(rec)
+        }
         Err(error) => {
             crate::log_err(data, &format!("任务记录损坏 {id}: {error}"));
             None
@@ -689,6 +694,7 @@ fn append_step_note(rec: &mut TaskRecord, note: &str) -> Option<u32> {
         }
         step.summary.push_str(note);
     }
+    step.summary = super::step_summary::normalize(&step.summary, step.status);
     Some(n)
 }
 
@@ -1341,6 +1347,7 @@ pub fn steps_from_plan(
             }
         }
     }
+    super::step_summary::normalize_steps(&mut steps);
     steps.sort_by_key(|s| s.n);
     let cursor = steps
         .iter()
@@ -2586,6 +2593,68 @@ mod tests {
     }
 
     #[test]
+    fn fictional_step_summary_is_shared_by_disk_load_and_task_projection() {
+        let data = tmp("fiction-summary");
+        let mut rec = on_job(&data, &ev("fiction-summary", "", "inflight", "task")).unwrap();
+        rec.steps = vec![TaskStep {
+            n: 1,
+            title: "核对虚构产物".into(),
+            status: StepStatus::Running,
+            ..Default::default()
+        }];
+        save(&data, &rec).unwrap();
+        for text in [
+            "正在等模型（inflight）",
+            "view 0s",
+            "读取 src/fixture.rs",
+            "#1 · 读取文件 fixture.rs · 过",
+            "bash 0s",
+            "执行 命令",
+            "bash 1s",
+            "bash 3s",
+            "#1 · 执行命令 cargo test fixture · 过",
+            "当前：已确认虚构产物，无需改动。",
+        ] {
+            on_progress(&data, "fiction-summary", text);
+        }
+        let mut rec = load(&data, "fiction-summary").unwrap();
+        rec.steps[0].status = StepStatus::Done;
+        save(&data, &rec).unwrap();
+        let disk: TaskRecord = serde_json::from_slice(
+            &std::fs::read(dir(&data).join("fiction-summary.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            disk.steps[0].summary,
+            "读取 fixture.rs · 过\n执行 cargo test fixture · 过 · 3s\n当前：已确认虚构产物，无需改动。"
+        );
+        let loaded = load(&data, "fiction-summary").unwrap();
+        let shown = view(
+            &data,
+            &[row("fiction-summary", "task", "inflight", "room")],
+            "requester-fiction",
+        );
+        assert_eq!(disk.steps, loaded.steps);
+        assert_eq!(shown[0].steps, loaded.steps);
+        assert!(crate::task_cli::render_record(&loaded).contains(&format!(
+            "     {}\n",
+            loaded.steps[0].summary.replace('\n', "\n     ")
+        )));
+        // Legacy snapshots are normalized on read without rewriting the archive.
+        let mut legacy = disk;
+        legacy.steps[0].summary = "正在整理结果中\n#1 · 修改文件 src/fixture.rs · 过".into();
+        let path = dir(&data).join("fiction-summary.json");
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            load(&data, "fiction-summary").unwrap().steps[0].summary,
+            "修改 fixture.rs · 过"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn events_attach_to_current_plan_without_changing_its_size() {
         let data = tmp("plan-evidence");
         on_job(&data, &ev("fiction-plan", "", "inflight", "task")).unwrap();
@@ -2625,9 +2694,7 @@ mod tests {
         assert_eq!(record.events.len(), 3);
         assert_eq!(record.cursor, 1);
         assert_eq!(record.steps[0].status, StepStatus::Running);
-        assert!(record.steps[0]
-            .summary
-            .contains("#1 · 修改文件 fixture.rs · 过"));
+        assert!(record.steps[0].summary.contains("修改 fixture.rs · 过"));
         assert!(record.steps[0]
             .summary
             .contains("cargo test fixture · 失败"));

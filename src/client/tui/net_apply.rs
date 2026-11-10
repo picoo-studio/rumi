@@ -416,7 +416,7 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
     } else {
         normalized_current
     };
-    let mut result = format!("当前：{}", crate::agent::prompt::clip_head(&current, 96));
+    let mut result = format!("当前：{current}");
     let next: Vec<_> = text
         .lines()
         .map(str::trim)
@@ -440,60 +440,10 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
 }
 
 pub(super) fn normalize_step_progress_text(text: &str) -> String {
-    let text = text.trim();
-    let text = text.strip_prefix("当前：").unwrap_or(text).trim();
-    if text.is_empty() {
-        return String::new();
-    }
-    let mut words = text.split_whitespace();
-    let action = words.next().unwrap_or("");
-    let mut rest: Vec<&str> = words.collect();
-    let render = |verb: &str, rest: Vec<&str>| {
-        if rest.is_empty() {
-            verb.to_string()
-        } else {
-            format!("{verb} {}", rest.join(" "))
-        }
-    };
-    let render_with_target = |verb: &str, fallback: &str, rest: Vec<&str>| {
-        if rest.is_empty() || (rest.len() == 1 && (rest[0] == verb || rest[0] == fallback)) {
-            format!("{verb} {fallback}")
-        } else {
-            format!("{verb} {}", rest.join(" "))
-        }
-    };
-    if matches!(
-        action,
-        "读取文件"
-            | "读文"
-            | "读取"
-            | "修改文件"
-            | "改文"
-            | "修改"
-            | "执行命令"
-            | "命令"
-            | "执行"
-            | "调用工具"
-            | "调用"
-            | "检查/测试"
-            | "检测测试"
-            | "测试"
-            | "检索"
-            | "搜索"
-    ) && rest
-        .first()
-        .is_some_and(|first| matches!(*first, "文件" | "命令" | "关键词" | "工具"))
-    {
-        rest.remove(0);
-    }
-    match action {
-        "读取文件" | "读文" | "读取" => render("读取", rest),
-        "修改文件" | "改文" | "修改" => render("修改", rest),
-        "执行命令" | "命令" | "执行" => render_with_target("执行", "命令", rest),
-        "调用工具" | "调用" => render_with_target("调用", "工具", rest),
-        "检索" | "搜索" => render_with_target("检索", "关键词", rest),
-        "检查/测试" | "检测测试" | "测试" => render("测试", rest),
-        _ => text.to_string(),
+    if text.trim().trim_start_matches("当前：").trim().is_empty() {
+        String::new()
+    } else {
+        crate::jobs::step_summary::progress_text(text)
     }
 }
 
@@ -787,11 +737,11 @@ mod boundary_tests {
     #[test]
     fn step_progress_normalizes_legacy_labels_without_losing_targets() {
         for (text, expected) in [
-            (" 当前：读取文件 文件 src/main.rs ", "读取 src/main.rs"),
-            ("修改文件 src/main.rs", "修改 src/main.rs"),
+            (" 当前：读取文件 文件 src/main.rs ", "读取 main.rs"),
+            ("修改文件 src/main.rs", "修改 main.rs"),
             ("执行命令 命令 cargo check", "执行 cargo check"),
             ("调用工具 工具", "调用 工具"),
-            ("搜索", "检索 关键词"),
+            ("搜索", "检索 1 个关键词"),
             ("检查/测试 cargo test", "测试 cargo test"),
             ("等待连接", "等待连接"),
             ("当前： ", ""),

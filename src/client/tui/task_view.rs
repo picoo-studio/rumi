@@ -1,5 +1,6 @@
 //! 任务页的控制动作（P3）与详情呈现（P5）。tasks.rs 只做布局和接线。
 
+use crate::jobs::step_summary::outcome;
 use crate::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo};
 
 /// 列表分组只影响展示，不改变任务状态及控制动作。
@@ -489,41 +490,33 @@ pub(super) fn detail(
             out.push(Detail::Step(
                 s.status,
                 format!(
-                    "{} {:>2}. {}{agent}{}",
+                    "{} {:>2}. {}{agent}{}{}",
                     crate::jobs::control::mark(s.status),
                     s.n,
                     title,
+                    outcome(s.status),
                     span(s, crate::protocol::now_ms())
                 ),
             ));
-            for line in s.summary.lines().filter(|line| visible_step_line(line)) {
+            let summary = crate::jobs::step_summary::with_progress(
+                &s.summary,
+                if s.status == StepStatus::Running {
+                    live.take()
+                } else {
+                    None
+                },
+                s.status,
+            );
+            for line in summary.lines().filter(|line| visible_step_line(line)) {
                 if !line.trim().is_empty()
                     && line.trim() != "过"
                     && !(s.status == StepStatus::Failed && line.trim() == "失败")
-                    && live != Some(line)
                 {
-                    let display = line
-                        .split_once(" · ")
-                        .filter(|(round, _)| {
-                            round
-                                .strip_prefix('#')
-                                .is_some_and(|round| round.parse::<u32>().is_ok())
-                        })
-                        .and_then(|_| line.strip_suffix(" · 过"))
-                        .map(|prefix| format!("{prefix} · pass"));
-                    out.push(Detail::Meta(format!(
-                        "  {}",
-                        display.as_deref().unwrap_or(line)
-                    )));
-                }
-            }
-            if s.status == StepStatus::Running {
-                if let Some(live) = live.take() {
-                    for line in live.lines().filter(|line| visible_step_line(line)) {
-                        if let Some(text) = step_progress_text(line) {
-                            out.push(progress(&text));
-                        }
-                    }
+                    out.push(if crate::jobs::step_summary::is_action(line) {
+                        Detail::Meta(format!("  {line}"))
+                    } else {
+                        progress(line)
+                    });
                 }
             }
             for confirmation in &s.confirmations {
@@ -545,6 +538,12 @@ pub(super) fn detail(
             if folded > 0 && steps.iter().any(|s| s.status == StepStatus::Running) {
                 out.push(Detail::Head("进展（步骤已折叠）".into()));
             }
+            let status = if steps.iter().any(|s| s.status == StepStatus::Running) {
+                StepStatus::Running
+            } else {
+                StepStatus::Done
+            };
+            let live = crate::jobs::step_summary::normalize(live, status);
             for line in live.lines().filter(|line| visible_step_line(line)) {
                 if let Some(text) = step_progress_text(line) {
                     out.push(progress(&text));
@@ -715,11 +714,14 @@ mod tests {
             step_progress_text("当前：读取文件 prompt.rs"),
             Some("读取 prompt.rs".into())
         );
-        assert_eq!(step_progress_text("当前：读文 文件"), Some("读取".into()));
-        assert_eq!(step_progress_text("当前：读取"), Some("读取".into()));
+        assert_eq!(
+            step_progress_text("当前：读文 文件"),
+            Some("读取 文件".into())
+        );
+        assert_eq!(step_progress_text("当前：读取"), Some("读取 文件".into()));
         assert_eq!(
             step_progress_text("当前：修改文件 src/main.rs"),
-            Some("修改 src/main.rs".into())
+            Some("修改 main.rs".into())
         );
         assert_eq!(
             step_progress_text("当前：执行命令 cargo test"),
@@ -743,10 +745,13 @@ mod tests {
             step_progress_text("当前：检测测试 cargo test"),
             Some("测试 cargo test".into())
         );
-        assert_eq!(step_progress_text("当前：检索"), Some("检索 关键词".into()));
+        assert_eq!(
+            step_progress_text("当前：检索"),
+            Some("检索 1 个关键词".into())
+        );
         assert_eq!(
             step_progress_text("当前：检索 检索"),
-            Some("检索 关键词".into())
+            Some("检索 1 个关键词".into())
         );
     }
 
@@ -804,10 +809,11 @@ mod tests {
                     (
                         step.status,
                         format!(
-                            "{} {:>2}. {}  worker",
+                            "{} {:>2}. {}  worker{}",
                             crate::jobs::control::mark(step.status),
                             step.n,
-                            step.title
+                            step.title,
+                            outcome(step.status)
                         ),
                     )
                 })
@@ -899,7 +905,7 @@ mod tests {
         for n in [1, 9, 10, 99, 100] {
             assert!(rows.contains(&Detail::Step(
                 StepStatus::Pending,
-                format!("○ {n:>2}. 执行")
+                format!("○ {n:>2}. 执行 命令")
             )));
         }
         assert!(!format!("{rows:?}").contains("rumi-bot"));
@@ -1059,8 +1065,9 @@ mod tests {
                 assert!(rows.contains(&Detail::Step(
                     status,
                     format!(
-                        "{}  1. 检查通过路径  worker",
-                        crate::jobs::control::mark(status)
+                        "{}  1. 检查通过路径  worker{}",
+                        crate::jobs::control::mark(status),
+                        outcome(status)
                     ),
                 )));
                 assert!(!rows.contains(&Detail::Meta(format!("  {summary}"))));
@@ -1080,7 +1087,7 @@ mod tests {
                 ..TaskStep::default()
             }];
             let rows = detail(&task, &steps, Some("过"), "");
-            assert!(rows.contains(&Detail::Meta(format!("  {summary}"))));
+            assert!(rows.contains(&Detail::Progress(format!("  {summary}"))));
             assert!(rows.contains(&Detail::Progress("  过".into())));
         }
     }
@@ -1105,11 +1112,11 @@ mod tests {
             let rows = detail(&task, &steps, Some("失败"), "");
             assert!(rows.contains(&Detail::Step(
                 StepStatus::Failed,
-                "✗  1. 检查失败路径  worker".into(),
+                "✗  1. 检查失败路径  worker · 失败".into(),
             )));
             for line in summary.lines().filter(|line| line.trim() != "失败") {
                 assert!(
-                    rows.contains(&Detail::Meta(format!("  {line}"))),
+                    rows.contains(&Detail::Progress(format!("  {line}"))),
                     "{rows:?}"
                 );
             }
@@ -1128,7 +1135,7 @@ mod tests {
                 summary: "失败".into(),
                 ..TaskStep::default()
             }];
-            assert!(detail(&task, &steps, None, "").contains(&Detail::Meta("  失败".into())));
+            assert!(detail(&task, &steps, None, "").contains(&Detail::Progress("  失败".into())));
         }
     }
 
@@ -1222,7 +1229,7 @@ mod tests {
                 "{rendered}"
             );
         }
-        assert!(!rendered.contains('过'), "{rendered}");
+        assert_eq!(rendered.matches(" · 过").count(), 1, "{rendered}");
         assert!(rendered.contains("保留摘要"), "{rendered}");
     }
 
@@ -1238,6 +1245,30 @@ mod tests {
             ..Todo::default()
         }];
         assert!(steps_or_plan(&task, None).is_empty());
+    }
+
+    #[test]
+    fn fictional_step_actions_are_single_rows_and_model_summary_stays_verbatim() {
+        let mut task = task();
+        let prose = "当前：已定位虚构差异，暂不修改。";
+        task.steps = vec![TaskStep {
+            n: 1,
+            title: "核对虚构产物".into(),
+            status: StepStatus::Done,
+            summary: format!("读取 src/fixture.rs\nview 0s\n#1 · 读取文件 fixture.rs · 过\n正在整理结果中\n{prose}"),
+            ..Default::default()
+        }];
+        let rows = detail(&task, &task.steps, None, "");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, Detail::Meta(text) if text.contains("fixture.rs")))
+                .count(),
+            1
+        );
+        assert!(rows.contains(&Detail::Meta("  读取 fixture.rs · 过".into())));
+        assert!(rows.contains(&Detail::Progress(format!("  {prose}"))));
+        assert!(!format!("{rows:?}").contains("#1"));
+        assert!(!format!("{rows:?}").contains("正在整理结果中"));
     }
 
     #[test]
@@ -1272,15 +1303,15 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows[start + 1],
-            Detail::Meta("  #2 · 修改 fixture.rs · pass".into())
+            Detail::Meta("  修改 fixture.rs · 过".into())
         );
         assert_eq!(
             rows[start + 2],
-            Detail::Meta("  计划变更：+1 步，原因：补充反向用例".into())
+            Detail::Progress("  计划变更：+1 步，原因：补充反向用例".into())
         );
         assert_eq!(
             rows[start + 3],
-            Detail::Meta("  cargo test fixture: passed".into())
+            Detail::Progress("  cargo test fixture: passed".into())
         );
         let rendered = format!("{rows:?}");
         for forbidden in ["RUMI_LOOP", "acceptance_done", "闭环继续", "验收结论"] {

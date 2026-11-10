@@ -33,6 +33,8 @@ pub struct Palette {
     pub dim: Color,
     pub gold: Color,
     pub mist: Color,
+    /// Model progress sits between system/evidence gray and body white.
+    pub summary: Color,
     pub err: Color,
     pub online: Color,
     pub ink: Color,
@@ -48,6 +50,11 @@ const SELF_CORNER: (u8, u8, u8) = (255, 255, 255);
 const DIM: (u8, u8, u8) = (128, 128, 140);
 const GOLD: (u8, u8, u8) = (214, 178, 92);
 const MIST: (u8, u8, u8) = (168, 170, 178);
+const SUMMARY: (u8, u8, u8) = (
+    MIST.0 + (SELF_CORNER.0 - MIST.0) / 2,
+    MIST.1 + (SELF_CORNER.1 - MIST.1) / 2,
+    MIST.2 + (SELF_CORNER.2 - MIST.2) / 2,
+);
 const ERR: (u8, u8, u8) = (232, 112, 112);
 const ONLINE: (u8, u8, u8) = (72, 199, 116);
 const RULE: (u8, u8, u8) = (189, 147, 249);
@@ -184,6 +191,7 @@ impl Palette {
             dim: Color::Reset,
             gold: Color::Reset,
             mist: Color::Reset,
+            summary: Color::Reset,
             err: Color::Reset,
             online: Color::Reset,
             ink: Color::Reset,
@@ -203,6 +211,7 @@ impl Palette {
                 dim: rgb(DIM),
                 gold: rgb(GOLD),
                 mist: rgb(MIST),
+                summary: rgb(SUMMARY),
                 err: rgb(ERR),
                 online: rgb(ONLINE),
                 ink: Color::Black,
@@ -218,6 +227,7 @@ impl Palette {
                 dim: idx(DIM),
                 gold: idx(GOLD),
                 mist: idx(MIST),
+                summary: idx(SUMMARY),
                 err: idx(ERR),
                 online: idx(ONLINE),
                 ink: Color::Black,
@@ -233,6 +243,7 @@ impl Palette {
                 dim: Color::DarkGray,
                 gold: Color::Yellow,
                 mist: Color::Gray,
+                summary: Color::Gray,
                 err: Color::Red,
                 online: Color::LightGreen,
                 ink: Color::Black,
@@ -256,6 +267,7 @@ impl Palette {
                 err: Color::Indexed(244),
                 peer: Color::Indexed(243),
                 mist: Color::Indexed(241),
+                summary: Color::Indexed(((241u16 + 255) / 2) as u8),
                 dim: Color::Indexed(238),
                 ink: Color::Black,
                 rule: Color::Indexed(238),
@@ -271,6 +283,7 @@ impl Palette {
                 err: Color::DarkGray,
                 peer: Color::DarkGray,
                 mist: Color::DarkGray,
+                summary: Color::Gray,
                 dim: Color::DarkGray,
                 ink: Color::Black,
                 rule: Color::DarkGray,
@@ -335,6 +348,31 @@ mod tests {
         assert_eq!(p.rule, Color::Rgb(189, 147, 249));
         assert_eq!(p.mention, Color::Rgb(90, 170, 255));
         assert_eq!(p.reply, Color::Rgb(168, 168, 168));
+    }
+
+    #[test]
+    fn model_summary_luminance_is_between_evidence_and_body() {
+        let luminance = |color| match color {
+            Color::Rgb(r, g, b) => (u32::from(r) + u32::from(g) + u32::from(b)) / 3,
+            Color::Indexed(index) if index >= 232 => 8 + u32::from(index - 232) * 10,
+            Color::Indexed(index) if index >= 16 => {
+                let index = index - 16;
+                let steps = [0u32, 95, 135, 175, 215, 255];
+                (steps[(index / 36) as usize]
+                    + steps[((index % 36) / 6) as usize]
+                    + steps[(index % 6) as usize])
+                    / 3
+            }
+            other => panic!("unexpected color {other:?}"),
+        };
+        for theme in [ThemeKind::Color, ThemeKind::Gray] {
+            for level in [ColorLevel::TrueColor, ColorLevel::Ansi256] {
+                let p = Palette::resolve(theme, level);
+                assert!(luminance(p.dim) < luminance(p.summary));
+                assert!(luminance(p.mist) < luminance(p.summary));
+                assert!(luminance(p.summary) < luminance(p.self_corner));
+            }
+        }
     }
 
     #[test]

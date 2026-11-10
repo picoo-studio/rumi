@@ -784,25 +784,69 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
     if let Some(task) = task {
         let mut contents = Vec::new();
         if let Some(bubble) = current(ui, task) {
-            if !bubble.status.is_empty() {
-                contents.push(bubble.status.clone());
+            if !bubble.status.is_empty()
+                && !task
+                    .steps
+                    .iter()
+                    .any(|step| step.status == crate::protocol::StepStatus::Running)
+            {
+                contents.push((bubble.status.clone(), ui.palette.summary, false));
             }
             if !bubble.text.is_empty() {
-                contents.push(bubble.text.clone());
+                contents.push((bubble.text.clone(), ui.palette.self_corner, false));
             }
         }
         for step in &task.steps {
-            contents.push(format!("{}. {} · {}", step.n, step.title, step.summary));
+            contents.push((
+                format!(
+                    "{}. {}{}",
+                    step.n,
+                    step.title,
+                    crate::jobs::step_summary::outcome(step.status)
+                ),
+                ui.palette.dim,
+                true,
+            ));
+            let summary = crate::jobs::step_summary::with_progress(
+                &step.summary,
+                current(ui, task)
+                    .filter(|_| step.status == crate::protocol::StepStatus::Running)
+                    .map(|bubble| bubble.status.as_str()),
+                step.status,
+            );
+            for line in summary.lines() {
+                if matches!(line.trim(), "过" | "失败") {
+                    continue;
+                }
+                let action = crate::jobs::step_summary::is_action(line);
+                contents.push((
+                    line.to_string(),
+                    if action {
+                        ui.palette.dim
+                    } else {
+                        ui.palette.summary
+                    },
+                    action,
+                ));
+            }
         }
-        if !task.result.is_empty() && !contents.iter().any(|text| text == &task.result) {
-            contents.push(task.result.clone());
+        if !task.result.is_empty() && !contents.iter().any(|(text, _, _)| text == &task.result) {
+            contents.push((task.result.clone(), ui.palette.self_corner, false));
         }
-        for text in contents {
+        for (text, color, single_line) in contents {
             for line in text.lines() {
+                let line = if single_line {
+                    crate::jobs::step_summary::elide(line, area.width as usize)
+                } else {
+                    line.to_string()
+                };
                 rows.extend(
-                    paint::wrap_spans(vec![Span::raw(line.to_string())], area.width as usize)
-                        .into_iter()
-                        .map(Line::from),
+                    paint::wrap_spans(
+                        vec![Span::styled(line, Style::default().fg(color))],
+                        area.width as usize,
+                    )
+                    .into_iter()
+                    .map(Line::from),
                 );
             }
         }
