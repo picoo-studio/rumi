@@ -2,7 +2,6 @@
 
 use crate::jobs::step_summary::outcome;
 use crate::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo};
-use std::path::PathBuf;
 
 /// 列表分组只影响展示，不改变任务状态及控制动作。
 pub(super) fn group(status: &str) -> usize {
@@ -285,43 +284,6 @@ fn extract_evidence(text: &mut String) -> Vec<Detail> {
     }
     *text = body;
     evidence
-}
-
-fn turn_file(data: &std::path::Path, job_id: &str) -> Option<PathBuf> {
-    let root = data.join("log/t");
-    let exact = root.join(job_id);
-    if exact.is_file() {
-        return Some(exact);
-    }
-    let mut matched: Vec<_> = std::fs::read_dir(&root)
-        .ok()?
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name().into_string().ok()?;
-            name.ends_with(&format!("-{job_id}")).then(|| (name, entry.path()))
-        })
-        .collect();
-    matched.sort_by(|a, b| a.0.cmp(&b.0));
-    matched.pop().map(|(_, path)| path)
-}
-
-fn turn_text(task: &Task) -> Option<String> {
-    let data = crate::data_dir()?;
-    let mut ids = task.jobs.clone();
-    if !ids.iter().any(|id| id == &task.job_id) {
-        ids.push(task.job_id.clone());
-    }
-    for id in ids.iter().rev() {
-        let Some(path) = turn_file(data, id) else {
-            continue;
-        };
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if !text.trim().is_empty() {
-                return Some(text);
-            }
-        }
-    }
-    None
 }
 
 fn aide_evidence(out: &mut Vec<Detail>, session: &crate::evidence::AideSession) {
@@ -703,13 +665,6 @@ pub(super) fn detail(
             decision(&mut out, confirmation);
         }
     }
-    if let Some(full) = turn_text(task) {
-        out.push(Detail::Blank);
-        out.push(Detail::Head("执行全文".into()));
-        for line in full.lines() {
-            out.push(Detail::Body(line.to_string()));
-        }
-    }
     out.push(Detail::Blank);
     out.push(Detail::Meta(priority_meta(task.priority)));
     out.push(Detail::Meta(format!(
@@ -800,6 +755,80 @@ mod tests {
             confirmation: None,
             iteration: None,
         }
+    }
+
+    #[test]
+    fn task_detail_omits_execution_full_text_and_preserves_logs() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let data = crate::test_util::scratch();
+        crate::set_data(data.clone());
+        assert_eq!(crate::data_dir(), Some(data.as_path()));
+        let log_dir = data.join("log/t");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let mut task = task();
+        task.jobs = vec!["earlier-round".into(), task.job_id.clone()];
+        task.goal = "visible task goal".into();
+        task.acceptance = vec!["visible original check".into()];
+        let raw = "private execution transcript\nsecond raw line";
+        let logs = [
+            log_dir.join("earlier-round"),
+            log_dir.join(&task.job_id),
+            log_dir.join(format!("2026-11-10-{}", task.job_id)),
+        ];
+        for path in &logs {
+            std::fs::write(path, raw).unwrap();
+        }
+
+        for status in ["inflight", "tool-wait", "paused", "blocked", "done"] {
+            task.status = status.into();
+            task.result = "visible status reason".into();
+            let before = serde_json::to_value(&task).unwrap();
+            let rows = detail(&task, &[], Some("visible live progress"), "now");
+            let details = format!("{rows:?}");
+            for hidden in [
+                "执行全文",
+                "private execution transcript",
+                "second raw line",
+            ] {
+                assert!(!details.contains(hidden), "{status}: {details}");
+            }
+            assert!(rows.contains(&Detail::Goal(task.goal.clone())));
+            assert!(rows.contains(&Detail::Body("[ ]: visible original check".into())));
+            assert!(rows.contains(&Detail::Meta(priority_meta(task.priority))));
+            assert!(details.contains(if status == "paused" {
+                "visible status reason"
+            } else {
+                "visible live progress"
+            }));
+            assert_eq!(serde_json::to_value(&task).unwrap(), before);
+
+            let mut ui = super::super::tests::sample();
+            ui.tasks.sync(vec![task.clone()]);
+            super::super::tasks::open_task(&mut ui, &task.id);
+            let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let rendered = super::super::tests::frame_text(&terminal);
+            for hidden in [
+                "执行全文",
+                "private execution transcript",
+                "second raw line",
+            ] {
+                assert!(!rendered.contains(hidden), "{status}: {rendered}");
+            }
+            assert!(rendered.contains("visible task goal"), "{rendered}");
+            assert!(rendered.contains("visible original check"), "{rendered}");
+        }
+
+        for path in logs {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(&log_dir).unwrap();
+        std::fs::remove_dir(data.join("log")).unwrap();
+        std::fs::remove_dir(data).unwrap();
     }
 
     #[test]
