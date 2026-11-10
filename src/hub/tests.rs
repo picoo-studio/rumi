@@ -995,16 +995,24 @@ async fn evidence_terminal_writeback_only_for_done_and_blocked() {
             ),
         )
         .await;
-        let terminal = until(&mut alice, |msg| {
-            matches!(msg, ServerMsg::Prog {
-            job_id: id, phase: Phase::Done, ..
-        } if id == &job_id)
-        })
-        .await;
-        let ServerMsg::Prog { text, .. } = terminal else {
-            unreachable!()
-        };
-        assert!(!text.contains(crate::evidence::MARK));
+        if expected {
+            let terminal = until(&mut alice, |msg| {
+                matches!(msg, ServerMsg::Prog {
+                job_id: id, phase: Phase::Done, ..
+            } if id == &job_id)
+            })
+            .await;
+            let ServerMsg::Prog { text, .. } = terminal else {
+                unreachable!()
+            };
+            assert!(!text.contains(crate::evidence::MARK));
+        } else {
+            until(
+                &mut worker,
+                |msg| matches!(msg, ServerMsg::Job { job_id: id, .. } if id != &job_id),
+            )
+            .await;
+        }
         let entries = crate::evidence::Store::new(&data).read().unwrap();
         assert_eq!(!entries.is_empty(), expected, "{decision}");
         if expected {
@@ -3025,6 +3033,191 @@ async fn startup_failure_does_not_retry_or_promote_a_question_to_a_task() {
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
     }
+}
+
+#[tokio::test]
+async fn non_continue_verdicts_still_publish_terminal_messages() {
+    for (phase, marker) in [
+        ("done", ""),
+        ("accepted", r#"{"kind":"task","decision":"done"}"#),
+        (
+            "handoff",
+            r#"{"kind":"task","decision":"handoff","to":"fiction-scribe","task":"记录月石目录"}"#,
+        ),
+        (
+            "blocked",
+            r#"{"kind":"task","decision":"blocked","reason":"缺少月石材料","question":{"prompt":"请提供月石材料","options":[],"allow_input":true}}"#,
+        ),
+    ] {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = hub.inner.lock().await;
+            for name in ["fiction-owner", "fiction-worker", "fiction-scribe"] {
+                inner.clients.insert(name.into(), Outbox::new());
+            }
+            let mut flags = AskFlags::task(None);
+            flags.loop_on = false;
+            let id = inner
+                .assign(
+                    "fiction-worker",
+                    Scope::Room,
+                    "fiction-owner",
+                    None,
+                    "整理星砂档案".into(),
+                    flags,
+                )
+                .unwrap();
+            let body = "星砂档案已核对，月石目录共有三项。";
+            let full = if marker.is_empty() {
+                body.into()
+            } else {
+                format!("{body}\nRUMI_LOOP {marker}")
+            };
+            inner.finish_inflight("fiction-worker", &id, Phase::Done, full);
+            assert!(
+                inner.room.iter().any(|line| matches!(
+                    line,
+                    Hist::Prog { job_id, phase: Phase::Done, text, .. }
+                        if job_id == &id && text == body
+                )),
+                "{phase}"
+            );
+            assert!(
+                queued_frames(&inner, "fiction-owner")
+                    .iter()
+                    .any(|message| matches!(
+                        message,
+                        ServerMsg::Prog { job_id, phase: Phase::Done, text, .. }
+                            if job_id == &id && text == body
+                    )),
+                "{phase}"
+            );
+            let rows = crate::jobs::query(
+                &data,
+                &crate::jobs::JobQuery {
+                    id: Some(id.clone()),
+                    limit: 1,
+                },
+            );
+            assert_eq!(rows[0].phase, phase);
+            if phase == "handoff" {
+                assert!(inner.jobs.values().any(|job| {
+                    job.parent == id && job.runner == "fiction-scribe" && job.life == Life::Inflight
+                }));
+            } else {
+                assert!(inner.jobs.is_empty(), "{phase}");
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn continue_is_silent_in_room_and_still_dispatches_next_job() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    {
+        let mut inner = hub.inner.lock().await;
+        for name in ["fiction-owner", "fiction-worker", "fiction-observer"] {
+            inner.clients.insert(name.into(), Outbox::new());
+        }
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        flags.managed = true;
+        let mut current = inner
+            .assign(
+                "fiction-worker",
+                Scope::Room,
+                "fiction-owner",
+                None,
+                "整理星砂档案".into(),
+                flags,
+            )
+            .unwrap();
+        let root = current.clone();
+        for (index, body) in ["", "星砂档案仍在整理，不应回显到房间。"]
+            .into_iter()
+            .enumerate()
+        {
+            let room_len = inner.room.len();
+            for outbox in inner.clients.values() {
+                outbox.inner.lock().unwrap().q.clear();
+            }
+            let decision = serde_json::json!({
+                "kind": "task",
+                "decision": "continue",
+                "task_id": root,
+                "task": "核对月石目录",
+                "checkpoint": {
+                    "acceptance": "月石目录一致",
+                    "pending": ["核对月石目录"]
+                }
+            });
+            inner.on_client(
+                "fiction-worker",
+                ClientMsg::Prog {
+                    job_id: current.clone(),
+                    scope: Scope::Room,
+                    asker: "fiction-owner".into(),
+                    to: None,
+                    phase: Phase::Done,
+                    text: format!("{body}\nRUMI_LOOP {decision}"),
+                },
+            );
+            assert_eq!(inner.room.len(), room_len, "{body}");
+            for name in ["fiction-owner", "fiction-worker", "fiction-observer"] {
+                assert!(
+                    !queued_frames(&inner, name).iter().any(|message| matches!(
+                        message,
+                        ServerMsg::Sys { .. }
+                            | ServerMsg::Prog {
+                                phase: Phase::Done
+                                    | Phase::Error
+                                    | Phase::Accepted
+                                    | Phase::Blocked,
+                                ..
+                            }
+                    )),
+                    "{name}: {body}"
+                );
+            }
+            let next = queued_frames(&inner, "fiction-worker")
+                .into_iter()
+                .filter_map(|message| match message {
+                    ServerMsg::Job { job_id, text, .. } => Some((job_id, text)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(next.len(), 1);
+            let (next_id, prompt) = &next[0];
+            assert_ne!(next_id, &current);
+            assert!(prompt.contains("整理星砂档案"));
+            assert!(prompt.contains("核对月石目录"));
+            assert!(prompt.contains("月石目录一致"));
+            assert_eq!(inner.jobs.len(), 1);
+            let next_job = &inner.jobs[next_id];
+            assert!(next_job.life == Life::Inflight);
+            assert_eq!(next_job.parent, current);
+            assert_eq!(next_job.iter, index as u32 + 2);
+            let rows = crate::jobs::query(
+                &data,
+                &crate::jobs::JobQuery {
+                    id: Some(current),
+                    limit: 1,
+                },
+            );
+            assert_eq!(rows[0].phase, "continue");
+            current = next_id.clone();
+        }
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
 }
 
 #[tokio::test]

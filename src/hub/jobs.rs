@@ -1,4 +1,5 @@
 //! Hub jobs responsibility.
+//! Continue 仅更新任务状态并续派，不向房间发布终态正文或续跑提示。
 
 #[cfg(test)]
 #[path = "jobs_control_tests.rs"]
@@ -1823,8 +1824,6 @@ impl Inner {
                 self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Continue { task, checkpoint } => {
-                let shown = room_line(&full, "任务尚未完成，正在自动继续处理。");
-                self.emit_terminal(&job, phase, shown);
                 self.spawn_continue(&job, &task, &full, &checkpoint);
             }
             crate::agent::job_loop::Verdict::Handoff { to, task } => {
