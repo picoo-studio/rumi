@@ -439,10 +439,7 @@ mod tests {
             scrollbar_cell(&terminal, bottom),
             ("│".into(), ui.palette.dim)
         );
-        let mut history = InputHist {
-            items: Vec::new(),
-            pos: None,
-        };
+        let mut history = InputHist::default();
         for _ in 0..40 {
             handle_key(
                 &mut ui,
@@ -687,10 +684,7 @@ mod tests {
             assert!(super::in_transcript(&ui, reply.x, reply.y));
             assert!(super::in_transcript(&ui, ask.x, ask.y));
 
-            let mut hist = InputHist {
-                items: Vec::new(),
-                pos: None,
-            };
+            let mut hist = InputHist::default();
             let (x, y) = (reply.x + 1, reply.y);
             for kind in [
                 MouseEventKind::Down(MouseButton::Left),
@@ -726,10 +720,7 @@ mod tests {
         ui.bubbles.push(other);
         running_pool(&mut ui);
         add_history(&mut ui);
-        let mut hist = InputHist {
-            items: Vec::new(),
-            pos: None,
-        };
+        let mut hist = InputHist::default();
         for spin in 0..SPIN.len() {
             ui.spin = spin;
             term.clear().unwrap();

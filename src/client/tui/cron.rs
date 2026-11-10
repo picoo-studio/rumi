@@ -1088,6 +1088,47 @@ mod tests {
     }
 
     #[test]
+    fn iterm_captured_space_repeat_sends_once_until_release() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync_crons(vec![item("a", 0, true)]);
+        open(&mut ui, None);
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut hist = super::super::input::InputHist::default();
+        hist.one_shot.track_releases = true;
+        for _ in 0..3 {
+            super::super::handle_key(
+                &mut ui,
+                Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+                &mut hist,
+                Some(&tx),
+                &mut None,
+            );
+        }
+        assert!(matches!(rx.try_recv(), Ok(ClientMsg::CronControl { .. })));
+        assert!(rx.try_recv().is_err());
+        super::super::handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char(' '),
+                KeyModifiers::NONE,
+                crossterm::event::KeyEventKind::Release,
+            )),
+            &mut hist,
+            Some(&tx),
+            &mut None,
+        );
+        super::super::handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+            &mut hist,
+            Some(&tx),
+            &mut None,
+        );
+        assert!(matches!(rx.try_recv(), Ok(ClientMsg::CronControl { .. })));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn space_controls_cron_with_hidden_chat_draft_but_not_on_repeat() {
         use crossterm::event::KeyEventKind;
         let mut ui = super::super::tests::sample();

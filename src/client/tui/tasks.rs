@@ -7164,6 +7164,61 @@ mod tests {
     }
 
     #[test]
+    fn iterm_detail_shortcuts_ignore_repeated_presses_until_release() {
+        use super::super::input::{handle_key, InputHist};
+
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync(vec![task("long", "inflight")]);
+        open_task(&mut ui, "long");
+        ui.tasks.goal_toggle = true;
+        let mut hist = InputHist::default();
+        hist.one_shot.track_releases = true;
+        let press = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE);
+        for _ in 0..3 {
+            handle_key(&mut ui, Event::Key(press), &mut hist, None, &mut None);
+        }
+        assert_eq!(ui.tasks.expanded_goal.as_deref(), Some("long"));
+        handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('e'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
+            &mut hist,
+            None,
+            &mut None,
+        );
+        handle_key(&mut ui, Event::Key(press), &mut hist, None, &mut None);
+        assert!(ui.tasks.expanded_goal.is_none());
+
+        let press = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE);
+        ui.tasks
+            .hits
+            .push((Rect::new(0, 0, 1, 1), Action::ToggleEvidence));
+        for _ in 0..3 {
+            handle_key(&mut ui, Event::Key(press), &mut hist, None, &mut None);
+        }
+        assert_eq!(ui.tasks.expanded_evidence.as_deref(), Some("long"));
+        handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('v'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
+            &mut hist,
+            None,
+            &mut None,
+        );
+        ui.tasks
+            .hits
+            .push((Rect::new(0, 0, 1, 1), Action::ToggleEvidence));
+        handle_key(&mut ui, Event::Key(press), &mut hist, None, &mut None);
+        assert!(ui.tasks.expanded_evidence.is_none());
+    }
+
+    #[test]
     fn long_goal_folds_to_keep_bottom_visible_and_expands_without_data_changes() {
         for (width, height) in [(80, 24), (120, 26), (160, 40)] {
             let mut ui = super::super::tests::sample();
@@ -8382,6 +8437,7 @@ mod boundary_tests {
         let mut history = InputHist {
             items: vec!["old draft".into()],
             pos: Some(0),
+            ..Default::default()
         };
         for event in [
             Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
