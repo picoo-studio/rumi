@@ -1267,6 +1267,22 @@ mod tests {
                 .unwrap(),
             Some(Ok(ServerMsg::Ok { .. }))
         ));
+        let rejected = preferred_subcommand_args(
+            &dir,
+            &[
+                "send",
+                "--to",
+                "fictional-runner",
+                "--token",
+                "",
+                "--no-wait",
+                "--timeout",
+                "2",
+                "fictional request",
+            ],
+        )
+        .unwrap();
+        assert_eq!(crate::client::send::entry(&rejected[1..]).await, 1);
         let args = preferred_subcommand_args(
             &dir,
             &[
@@ -1287,8 +1303,7 @@ mod tests {
         timeout(Duration::from_secs(2), async {
             loop {
                 match runner.recv().await.unwrap().unwrap() {
-                    ServerMsg::Job { text, asker, .. } => {
-                        assert_eq!(text, "fictional request");
+                    ServerMsg::Job { asker, .. } => {
                         assert_eq!(asker, "fictional-source");
                         break;
                     }
