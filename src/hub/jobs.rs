@@ -2395,6 +2395,16 @@ impl Inner {
                         return;
                     }
                     self.mark_blocked(source, &reason);
+                    if let Some(mut blocked) = crate::jobs::task::load(&self.data, id) {
+                        blocked.status = crate::jobs::task::TaskStatus::Blocked;
+                        blocked.result = reason.clone();
+                        blocked.updated_ms = now_ms();
+                        if let Err(error) = crate::jobs::task::save(&self.data, &blocked) {
+                            self.review_error(&source.asker, &format!("空返回阻断回写失败：{error}"));
+                            self.ack_review(source);
+                            return;
+                        }
+                    }
                     self.queue_review(source, Phase::Blocked, &reason);
                     self.ack_review(source);
                     return;
