@@ -412,7 +412,9 @@ impl Inner {
             Some("任务或对话不能为空")
         } else if to.as_ref().is_some_and(|to| to != runner || to == who) {
             Some("私信只能交给当前对方")
-        } else if self.runner_host(runner).is_none() {
+        } else if self.runner_host(runner).is_none()
+            && (chat || self.resolve_runner(Some(runner)).is_err())
+        {
             Some("执行者不在线")
         } else {
             None
@@ -1327,7 +1329,7 @@ impl Inner {
             flags.continue_of = None;
         }
         let runner = if runner.contains('/') {
-            flags.rumi = self.qualified_rumi(runner);
+            flags.rumi = self.qualified_rumi(runner) || crate::protocol::is_rumi(runner);
             runner.trim()
         } else if flags.rumi || crate::protocol::is_rumi(runner) {
             flags.rumi = true;
@@ -1335,12 +1337,21 @@ impl Inner {
         } else {
             runner.trim()
         };
-        let Some(host) = self.runner_host(runner) else {
-            self.review_error(
-                asker,
-                &format!("无法解析执行 agent 或机器：{runner}；任务未入队"),
-            );
-            return None;
+        let host = match self.runner_host(runner) {
+            Some(host) => host,
+            None if crate::protocol::device_agent_parts(runner)
+                .is_some_and(|(owner, _, _)| owner == "*")
+                && self.resolve_runner(Some(runner)).is_ok() =>
+            {
+                String::new()
+            }
+            None => {
+                self.review_error(
+                    asker,
+                    &format!("无法解析执行 agent 或机器：{runner}；任务未入队"),
+                );
+                return None;
+            }
         };
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);

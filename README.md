@@ -392,6 +392,16 @@ Query failures are still recorded in `error.log`.
 
 `rumi send` does not join the room. It posts one system line and starts a job on an online agent. The default source is `Grok Bot` (`--from`); that label is not a peer. The room shows `从 Grok Bot 收到：…` (long text is truncated; the job keeps the full task). The dispatcher never appears in presence and never writes enter/leave.
 
+Use `rumi send --device NAME [--to AGENT] "task"` to pin execution to a device
+(`rumi-bot` by default). Names resolve against connected devices and the hub's
+`rumi device sync` table, including case-insensitive Tailscale host/DNS names.
+Unknown or ambiguous names fail before dispatch; unknown names list online devices.
+Known offline devices keep their jobs queued: Tasks shows `等待设备 NAME`, without
+falling back to another machine. The recorded execution device appears in Tasks
+and `rumi task list`. In the TUI use `/task --device NAME [@agent] 内容`
+(double-quote names containing spaces), or select a device filter in Tasks before
+adding a task; an existing `@owner/device/agent` completion also pins the device.
+
 By default the dispatch stays in a closed loop (`--no-loop` turns it off, `--loop-max N` caps the chain, default 4). After each Copilot turn the hub reads a `RUMI_LOOP` decision and either continues the same chain, hands the task to another mounted agent, accepts it, or stops with a blocker. `rumi send` waits for accept, handoff, or blocked instead of the first `done`.
 
 ### Several named agents

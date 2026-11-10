@@ -190,6 +190,16 @@ pub(crate) fn render_list_record(rec: &task::TaskRecord) -> String {
 }
 
 fn execution_label(rec: &task::TaskRecord) -> String {
+    if let Some((_, device, agent)) = crate::protocol::device_agent_parts(&rec.runner) {
+        return format!(
+            "{agent}@{}",
+            if rec.execution_device.is_empty() {
+                &device
+            } else {
+                &rec.execution_device
+            }
+        );
+    }
     if rec.execution_device.is_empty() {
         rec.runner.clone()
     } else {

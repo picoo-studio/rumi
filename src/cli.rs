@@ -460,6 +460,8 @@ rumi — 多客户端聊天室，驱动本机 Copilot
 派发选项（rumi send）
   --from SOURCE        通知来源，默认 Grok Bot；仅写通知，不进入房间
   --to RUNNER          指定执行 agent；省略时选唯一在线 agent，否则列出
+  --device NAME        指定执行设备（设备表/Tailscale 名）；默认 agent 为 rumi-bot
+                        设备离线则排队等待，不改派；可与 --to 组合，不可与 --dm 同用
   --dm PEER            改发私信，忽略 --to
   --no-wait            派发后立即退出
   --timeout SECS       等待超时，默认 600 秒

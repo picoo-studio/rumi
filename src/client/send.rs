@@ -33,6 +33,7 @@ pub(crate) fn exit_code(end: WaitEnd) -> i32 {
 struct SendOpts {
     from: String,
     runner: Option<String>,
+    device: Option<String>,
     dm: Option<String>,
     host: String,
     port: u16,
@@ -69,6 +70,7 @@ where
 {
     let mut from = DEFAULT_SOURCE.to_string();
     let mut runner = None;
+    let mut device = None;
     let mut dm = None;
     let mut host = "127.0.0.1".to_string();
     let mut port = 8787u16;
@@ -88,6 +90,13 @@ where
             "--from" => from = next_flag(&mut it, "--from")?,
             // Runner targets (including rumi aliases) are resolved by the hub, not seat validation.
             "--to" => runner = Some(next_flag(&mut it, "--to")?),
+            "--device" => {
+                let value = next_flag(&mut it, "--device")?;
+                if value.trim().is_empty() {
+                    return Err("--device 不能为空".into());
+                }
+                device = Some(value);
+            }
             "--dm" => dm = Some(next_flag(&mut it, "--dm")?),
             "--host" => host = next_flag(&mut it, "--host")?,
             "--port" => {
@@ -128,6 +137,9 @@ where
         return Err("--from 来源须为 1-24 字符，不能含 / 或控制字符".into());
     }
     if let Some(peer) = dm.as_deref() {
+        if device.is_some() {
+            return Err("--device 不能与 --dm 同用，请用 --to 指定执行 agent".into());
+        }
         if !valid_name(peer) {
             return Err("--dm 座位名须为 1-24 字符，不能含空白、/ 或使用 rumi 别名".into());
         }
@@ -135,6 +147,7 @@ where
     Ok(Parsed::Send(SendOpts {
         from,
         runner,
+        device,
         dm,
         host,
         port,
@@ -219,9 +232,7 @@ fn watch_msg(watch: &mut Watch, msg: &ServerMsg) -> Step {
         } => {
             if !watch.acked
                 || asker != &watch.from
-                || !(runner == &watch.runner
-                    || (crate::protocol::is_rumi(runner)
-                        && crate::protocol::is_rumi(&watch.runner)))
+                || !same_runner(&watch.runner, runner)
                 || !same_column(watch, *scope, to)
             {
                 return Step::Quiet;
@@ -253,6 +264,29 @@ fn watch_msg(watch: &mut Watch, msg: &ServerMsg) -> Step {
             }
         }
         _ => Step::Quiet,
+    }
+}
+
+fn same_runner(expected: &str, actual: &str) -> bool {
+    if expected == actual {
+        return true;
+    }
+    match (
+        crate::protocol::device_agent_parts(expected),
+        crate::protocol::device_agent_parts(actual),
+    ) {
+        (Some((owner, device, agent)), Some((other_owner, other_device, other_agent))) => {
+            (owner == "*" || owner == other_owner)
+                && device
+                    .split('.')
+                    .next()
+                    .unwrap_or(&device)
+                    .eq_ignore_ascii_case(other_device.split('.').next().unwrap_or(&other_device))
+                && (agent == other_agent
+                    || crate::protocol::is_rumi(&agent) && crate::protocol::is_rumi(&other_agent))
+        }
+        (None, None) => crate::protocol::is_rumi(expected) && crate::protocol::is_rumi(actual),
+        _ => false,
     }
 }
 
@@ -290,6 +324,23 @@ async fn execute(opts: SendOpts) -> i32 {
     };
     let runner = if let Some(peer) = opts.dm.clone() {
         peer
+    } else if let Some(device) = &opts.device {
+        if opts
+            .runner
+            .as_deref()
+            .is_some_and(|runner| runner.contains('/'))
+        {
+            return fail("--device 不能与设备限定的 --to 同用");
+        }
+        crate::protocol::device_agent_target(
+            "*",
+            device.trim(),
+            opts.runner
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(crate::protocol::RUMI),
+        )
     } else {
         match pick_runner(opts.runner.as_deref(), &agents) {
             Ok(name) => name,
@@ -401,6 +452,51 @@ mod tests {
             Parsed::Send(opts) => opts,
             Parsed::Help => panic!("help"),
         }
+    }
+
+    #[test]
+    fn device_selection_parses_and_watches_only_the_selected_machine() {
+        let opts = parse(&[
+            "--device",
+            "fiction indigo",
+            "--to",
+            "fiction-agent",
+            "task",
+        ]);
+        assert_eq!(opts.device.as_deref(), Some("fiction indigo"));
+        assert_eq!(opts.runner.as_deref(), Some("fiction-agent"));
+        assert!(parse_send_args(args(&["--device"])).is_err());
+        assert!(parse_send_args(args(&["--device", "", "task"])).is_err());
+        assert!(parse_send_args(args(&[
+            "--device",
+            "fiction-indigo",
+            "--dm",
+            "fiction-peer",
+            "task"
+        ]))
+        .is_err());
+        let expected =
+            crate::protocol::device_agent_target("*", "FICTION-INDIGO.tail.example.", "copilot");
+        assert!(same_runner(
+            &expected,
+            &crate::protocol::device_agent_target("*", "fiction-indigo", crate::protocol::RUMI)
+        ));
+        assert!(!same_runner(
+            &expected,
+            &crate::protocol::device_agent_target("*", "fiction-copper", crate::protocol::RUMI)
+        ));
+        assert!(!same_runner(&expected, crate::protocol::RUMI));
+        assert!(crate::protocol::device_agent_parts("*/bad%ZZ/runner").is_none());
+        assert_eq!(
+            crate::protocol::device_agent_parts(&crate::protocol::device_agent_target(
+                "*",
+                "fiction 云/%",
+                "fiction-agent"
+            ))
+            .unwrap()
+            .1,
+            "fiction 云/%"
+        );
     }
 
     #[test]
@@ -759,6 +855,7 @@ mod tests {
         SendOpts {
             from: "Grok Bot".into(),
             runner: None,
+            device: None,
             dm: None,
             host: "127.0.0.1".into(),
             port,
@@ -873,6 +970,78 @@ mod tests {
             ServerMsg::Ok { room, .. } => room,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn device_selection_send_reaches_only_requested_socket_and_finishes() {
+        let (hub, port, dir) = boot().await;
+        let mut clients = Vec::new();
+        for device in ["fiction-copper", "fiction-indigo"] {
+            let mut client = Client::connect("127.0.0.1", port).await.unwrap();
+            client
+                .send(ClientMsg::Join {
+                    name: "fiction-seat".into(),
+                    token: String::new(),
+                    agent: true,
+                    editor: true,
+                    silent: false,
+                    device: device.into(),
+                    client_kind: ClientKind::Desktop,
+                    session: device.into(),
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                client.recv().await.unwrap().unwrap(),
+                ServerMsg::Ok { .. }
+            ));
+            clients.push(client);
+        }
+        for agent in [None, Some("fiction-seat")] {
+            let mut opts = opts(port, &dir, "fiction pinned task");
+            opts.device = Some("FICTION-INDIGO.tail.example.".into());
+            opts.runner = agent.map(str::to_string);
+            opts.loop_on = false;
+            let run = tokio::spawn(execute(opts));
+            let job = until_job(&mut clients[1]).await;
+            let ServerMsg::Job {
+                job_id,
+                scope,
+                asker,
+                to,
+                ..
+            } = job
+            else {
+                unreachable!()
+            };
+            loop {
+                match tokio::time::timeout(Duration::from_millis(30), clients[0].recv()).await {
+                    Ok(Some(Ok(ServerMsg::Job { .. }))) => panic!("other device claimed task"),
+                    Ok(Some(Ok(_))) => {}
+                    Err(_) => break,
+                    other => panic!("unexpected connection result: {other:?}"),
+                }
+            }
+            clients[1]
+                .send(ClientMsg::Prog {
+                    job_id,
+                    scope,
+                    asker,
+                    to,
+                    phase: Phase::Done,
+                    text: "fiction result".into(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(run.await.unwrap(), 0);
+        }
+        let mut invalid = opts(port, &dir, "fiction invalid device");
+        invalid.device = Some("fiction-unknown".into());
+        assert_eq!(execute(invalid).await, 1);
+        assert!(!room(port).await.iter().any(|entry| matches!(entry,
+            Hist::Sys { text, .. } if text.contains("fiction invalid device"))));
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

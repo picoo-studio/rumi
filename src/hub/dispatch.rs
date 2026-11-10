@@ -1073,6 +1073,12 @@ impl Inner {
         explicit: Option<&str>,
         resources: &[String],
     ) -> Result<String, String> {
+        if let Some((owner, device, agent)) = explicit.and_then(crate::protocol::device_agent_parts)
+        {
+            if owner == "*" {
+                return self.resolve_device_runner(&device, &agent);
+            }
+        }
         if let Some(target) = explicit
             .map(str::trim)
             .filter(|target| target.contains('/'))
@@ -1130,6 +1136,74 @@ impl Inner {
         )
     }
 
+    fn resolve_device_runner(&self, requested: &str, agent: &str) -> Result<String, String> {
+        let mut online: Vec<_> = self
+            .device_list()
+            .into_iter()
+            .map(|row| row.device)
+            .collect();
+        online.retain(|name| !name.is_empty());
+        online.sort();
+        online.dedup();
+        let mut known = online.clone();
+        known.extend(crate::client::device::load_linked_devices(&self.data).devices);
+        known.extend(
+            self.device_mounts
+                .keys()
+                .map(|(_, _, device)| device.clone()),
+        );
+        known.extend(self.jobs.values().filter_map(|job| {
+            crate::protocol::device_agent_parts(&job.runner).map(|(_, device, _)| device)
+        }));
+        known.sort();
+        known.dedup();
+        let requested = requested.trim().trim_end_matches('.');
+        let mut matches: Vec<_> = known
+            .iter()
+            .filter(|name| name.eq_ignore_ascii_case(requested))
+            .collect();
+        if matches.is_empty() {
+            matches = known
+                .iter()
+                .filter(|name| {
+                    name.split('.')
+                        .next()
+                        .unwrap_or(name)
+                        .eq_ignore_ascii_case(requested.split('.').next().unwrap_or(requested))
+                })
+                .collect();
+        }
+        let device = match matches.as_slice() {
+            [device] => *device,
+            [] => {
+                return Err(format!(
+                    "未知设备 {requested}；在线设备：{}",
+                    online.join(", ")
+                ))
+            }
+            _ => {
+                return Err(format!(
+                    "设备名 {requested} 不唯一：{}",
+                    matches.into_iter().cloned().collect::<Vec<_>>().join(", ")
+                ))
+            }
+        };
+        let agent = if crate::protocol::is_rumi(agent) {
+            RUMI
+        } else {
+            agent
+        };
+        let target = crate::protocol::device_agent_target("*", device, agent);
+        // Reject ambiguous live seats, but retain an offline target in the queue.
+        if self.device_backends().iter().any(|row| {
+            crate::protocol::device_agent_parts(&row.name)
+                .is_some_and(|(_, name, runner)| name == *device && runner == agent)
+        }) {
+            self.qualified_host(&target)?;
+        }
+        Ok(target)
+    }
+
     // Archive this dispatch without publishing room/history chat.
 }
 
@@ -1175,6 +1249,146 @@ mod runner_selection_tests {
                 depends_on: Vec::new(),
             },
         );
+    }
+
+    #[tokio::test]
+    async fn device_selection_waits_offline_and_only_selected_device_claims() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = join(&mut inner, "fiction-copper");
+            crate::client::device::save_linked_devices(&data, vec!["fiction-indigo".into()])
+                .unwrap();
+            let requested = crate::protocol::device_agent_target(
+                "*",
+                "FICTION-INDIGO.tail.example.",
+                "fiction-pilot",
+            );
+            let selected = inner.resolve_runner(Some(&requested)).unwrap();
+            assert_eq!(
+                selected,
+                crate::protocol::device_agent_target("*", "fiction-indigo", "fiction-pilot")
+            );
+            task(&mut inner, &a, &selected, &[]);
+            let id = inner.jobs.values().next().unwrap().id.clone();
+            assert!(inner.jobs[&id].life == Life::Queued);
+            assert!(inner.jobs[&id].execution_device.is_empty());
+            assert!(inner
+                .waiting_reason(&inner.jobs[&id])
+                .unwrap()
+                .contains("等待设备 fiction-indigo"));
+            let queue: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(data.join("log/queue.json")).unwrap())
+                    .unwrap();
+            assert_eq!(queue[0]["runner"], selected);
+            let task_id = crate::jobs::task::owner(&data, &id).unwrap();
+            let rec = crate::jobs::task::load(&data, &task_id).unwrap();
+            assert!(
+                crate::task_cli::render_list_record(&rec).contains("fiction-pilot@fiction-indigo")
+            );
+            inner.task_subscribers.insert(a.clone());
+            inner.publish_tasks();
+            assert!(inner.clients[&a]
+                .inner
+                .lock()
+                .unwrap()
+                .q
+                .iter()
+                .any(|frame| {
+                    matches!(serde_json::from_slice::<ServerMsg>(&frame.frame[4..]).unwrap(),
+                    ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|task|
+                        task.id == task_id && task.result.contains("等待设备 fiction-indigo")))
+                }));
+            let error = inner
+                .resolve_device_runner("fiction-missing", "fiction-pilot")
+                .unwrap_err();
+            assert!(
+                error.contains("未知设备") && error.contains("fiction-copper"),
+                "{error}"
+            );
+            inner.schedule();
+            assert!(inner.jobs[&id].life == Life::Queued);
+            let b = join(&mut inner, "fiction-indigo");
+            inner.schedule();
+            assert!(inner.jobs[&id].life == Life::Inflight);
+            assert_eq!(job_host(&inner.jobs[&id]), b);
+            assert_eq!(inner.jobs[&id].execution_device, "fiction-indigo");
+            for (host, expected) in [(&a, false), (&b, true)] {
+                let sent = inner.clients[host].inner.lock().unwrap();
+                assert_eq!(
+                    sent.q.iter().any(|frame| {
+                        matches!(serde_json::from_slice::<ServerMsg>(&frame.frame[4..]).unwrap(),
+                        ServerMsg::Job { job_id, .. } if job_id == id)
+                    }),
+                    expected
+                );
+            }
+            inner.on_client(
+                &a,
+                ClientMsg::Prog {
+                    job_id: id.clone(),
+                    scope: Scope::Room,
+                    asker: "fiction-pilot".into(),
+                    to: None,
+                    phase: Phase::Done,
+                    text: "wrong device".into(),
+                },
+            );
+            assert!(
+                inner.jobs.contains_key(&id),
+                "other device cannot finish selected job"
+            );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn device_selection_rejects_ambiguous_names_and_preserves_rumi_offline() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = join(&mut inner, "fiction-copper");
+            crate::client::device::save_linked_devices(
+                &data,
+                vec![
+                    "fiction-owl.one.example".into(),
+                    "fiction-owl.two.example".into(),
+                    "fiction-silver".into(),
+                ],
+            )
+            .unwrap();
+            assert!(inner
+                .resolve_device_runner("fiction-owl", RUMI)
+                .unwrap_err()
+                .contains("不唯一"));
+            let runner = inner
+                .resolve_device_runner("fiction-silver", "copilot")
+                .unwrap();
+            let id = inner
+                .assign(
+                    &runner,
+                    Scope::Room,
+                    "fiction-source",
+                    None,
+                    "fiction task".into(),
+                    AskFlags::task(None),
+                )
+                .unwrap();
+            assert!(inner.jobs[&id].rumi);
+            assert!(inner.jobs[&id].life == Life::Queued);
+            assert!(inner
+                .waiting_reason(&inner.jobs[&id])
+                .unwrap()
+                .contains("不改派"));
+            assert_ne!(job_host(&inner.jobs[&id]), a);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]
