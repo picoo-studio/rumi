@@ -385,6 +385,8 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi agent publish NAME
                         发布指定 agent 规则
   rumi device sync      从 Tailscale 同步设备到 rumi 配置
+  rumi device list      查看设备配置与 roles
+  rumi device role ...  设置设备 roles（如 rumi-dev）
   rumi evidence         管理证据（get/put/list/expire）；--help 查看参数
   rumi upgrade check    检查公网桌面版本
   rumi upgrade install [--target PATH]
@@ -491,7 +493,9 @@ HTTP 派发
   断线后自动重连，未完成任务重新向 hub 申请；已提交未入账的消息重连后补发，
   同一句不会记两次。同机可开多个客户端，互不踢出。
   rumi device sync 读取 tailscale status --json，将设备名写入
-  {{data}}/linked-devices.json（默认 ~/.rumi），可用 --data DIR 指定目录。"
+  {{data}}/linked-devices.json（默认 ~/.rumi），保留已配置 roles。
+  rumi device role set --device NAME --roles rumi-dev
+  可为设备写入职能，供路由策略使用；可用 --data DIR 指定目录。"
     );
 }
 

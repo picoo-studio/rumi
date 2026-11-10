@@ -247,7 +247,6 @@ fn extract_evidence(text: &mut String) -> Vec<Detail> {
                     Ok(session) => aide_evidence(&mut evidence, &session),
                     Err(_) => evidence.push(Detail::Meta("AIDE 证据格式错误".into())),
                 }
-
             }
             continue;
         }

@@ -896,7 +896,6 @@ mod tests {
                     "lost slots at width {width}: {line}"
                 );
             }
-
         }
         ui.task_pool.as_mut().unwrap().slots = vec![None, None, None];
         let line = pool_line(&ui, 80).to_string();
@@ -1398,14 +1397,16 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
         .task_pool
         .as_ref()
         .is_some_and(|pool| pool.slots.iter().any(Option::is_some));
-    let reserve = if submission.is_some() || active { 14 } else { 0 };
+    let reserve = if submission.is_some() || active {
+        14
+    } else {
+        0
+    };
     spans.extend(pool_spans_for_width(
         ui,
         cols.saturating_sub(indent + reserve),
     ));
-    if submission.is_some()
-        || active
-    {
+    if submission.is_some() || active {
         let bubble = pool_bubble(ui);
         spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
         spans.push(Span::styled(

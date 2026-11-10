@@ -641,6 +641,7 @@ impl Inner {
         }
         if action == DeviceAction::List {
             let endpoints = self.device_endpoints();
+            let linked = crate::client::device::load_linked_devices(&self.data);
             let mut devices: Vec<_> = self
                 .seats
                 .iter()
@@ -652,6 +653,7 @@ impl Inner {
                         .map(|e| json!({"name":e.agent,"target":e.target}))
                         .collect();
                     json!({"owner":seat.person,"device":seat.device,"kind":seat.kind,
+                        "roles": linked.roles.get(&seat.device).cloned().unwrap_or_default(),
                         "target":device_agent_target(&seat.person,&seat.device,""),
                         "online":true,"agents":agents})
                 })

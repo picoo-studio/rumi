@@ -1485,6 +1485,25 @@ impl Inner {
         } else {
             runner.trim()
         };
+        if flags.edit
+            && flags.rumi
+            && crate::protocol::device_agent_parts(runner).is_some_and(|(_, device, _)| {
+                !crate::client::device::device_has_role(
+                    &self.data,
+                    &device,
+                    super::scheduler::RUMI_DEV_ROLE,
+                )
+            })
+        {
+            self.review_error(
+                asker,
+                &format!(
+                    "设备不具备 {} 职能，拒收 rumi 仓库修改任务",
+                    super::scheduler::RUMI_DEV_ROLE
+                ),
+            );
+            return None;
+        }
         let host = match self.runner_host(runner) {
             Some(host) => host,
             None if crate::protocol::device_agent_parts(runner)
@@ -1665,7 +1684,7 @@ impl Inner {
         let Some(job) = self.jobs.get(id) else {
             return Ok(None);
         };
-        let Some(host) = self.runner_host(&shown_runner(job)) else {
+        let Some(host) = self.runner_host_for_job(job) else {
             return Ok(None);
         };
         let runner = job.runner.clone();
@@ -2297,6 +2316,83 @@ impl Inner {
             return;
         }
         let owner = crate::jobs::task::owner(&self.data, &parent);
+        let mut owner_record = owner
+            .as_ref()
+            .and_then(|id| crate::jobs::task::load(&self.data, id));
+        if let (Some(id), Some(record)) = (owner.as_ref(), owner_record.as_ref()) {
+            if record.deleted || record.status == crate::jobs::task::TaskStatus::Cancelled || record.pause_req {
+                let reason = if record.deleted {
+                    "任务已删除，忽略自动续跑"
+                } else if record.status == crate::jobs::task::TaskStatus::Cancelled {
+                    "任务已停止，忽略自动续跑"
+                } else {
+                    "任务已暂停，忽略自动续跑"
+                };
+                crate::jobs::task::append_log(
+                    &self.data,
+                    id,
+                    "continue_ignored",
+                    None,
+                    &source.id,
+                    reason,
+                );
+                self.ack_review(source);
+                return;
+            }
+        }
+        let empty_public = crate::agent::job_loop::public_text(full).trim().is_empty();
+        let had_tool_event = owner_record
+            .as_ref()
+            .is_some_and(|record| record.events.iter().any(|step| step.job_id == source.id));
+        if empty_public && !had_tool_event {
+            if let (Some(id), Some(mut record)) = (owner.as_ref(), owner_record.take()) {
+                record.empty_continue_streak = record.empty_continue_streak.saturating_add(1);
+                let streak = record.empty_continue_streak;
+                record.updated_ms = now_ms();
+                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                    self.review_error(&source.asker, &format!("空返回计数保存失败：{error}"));
+                    self.ack_review(source);
+                    return;
+                }
+                crate::jobs::task::append_log(
+                    &self.data,
+                    id,
+                    "continue_empty",
+                    None,
+                    &source.id,
+                    &format!("检测到第 {streak} 次空返回（无正文且无工具事件）"),
+                );
+                if streak >= 2 {
+                    let reason = format!(
+                        "执行端连续 {streak} 次空返回（无正文且无工具事件），已转 blocked，停止自动续跑"
+                    );
+                    record.status = crate::jobs::task::TaskStatus::Blocked;
+                    record.result = reason.clone();
+                    record.updated_ms = now_ms();
+                    if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                        self.review_error(&source.asker, &format!("空返回阻断保存失败：{error}"));
+                        self.ack_review(source);
+                        return;
+                    }
+                    self.mark_blocked(source, &reason);
+                    self.queue_review(source, Phase::Blocked, &reason);
+                    self.ack_review(source);
+                    return;
+                }
+                owner_record = Some(record);
+            }
+        } else if let Some(mut record) = owner_record.take() {
+            if record.empty_continue_streak != 0 {
+                record.empty_continue_streak = 0;
+                record.updated_ms = now_ms();
+                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                    self.review_error(&source.asker, &format!("空返回计数重置失败：{error}"));
+                    self.ack_review(source);
+                    return;
+                }
+            }
+            owner_record = Some(record);
+        }
         // Check before archiving: a new job event can retire the original confirmation.
         if let Some(id) = &owner {
             if let Some(question) = self.pending_task_question(id) {
@@ -2307,7 +2403,9 @@ impl Inner {
         }
         let mut goal = job.goal.clone();
         if let Some(id) = &owner {
-            let record = crate::jobs::task::load(&self.data, id);
+            let record = owner_record
+                .clone()
+                .or_else(|| crate::jobs::task::load(&self.data, id));
             // Only user context updates change requirements; execution steps stay in the prompt.
             if source.foreground
                 || record

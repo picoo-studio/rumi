@@ -223,26 +223,13 @@ impl Inner {
         tx: &Outbox,
         key: &str,
         person: &str,
-        announce: bool,
+        _announce: bool,
         shadowed: bool,
     ) -> Result<(String, u64), String> {
         let gen = self.seats.get(key).map(|s| s.gen).unwrap_or(0);
         self.deliver_ok(tx, key, person);
-        if announce {
-            let suffix = self
-                .seats
-                .get(key)
-                .map(|s| crate::client::device::presence_suffix(s.kind, &s.device))
-                .unwrap_or_default();
-            let text = format!("{person} 进入{suffix}");
-            let ts = now_ms();
-            self.push_room(Hist::Sys {
-                text: text.clone(),
-                ts,
-            });
-            self.fanout(&ServerMsg::Sys { text, ts }, Some(key));
-        }
         self.fanout(&self.presence(), None);
+        self.publish_tasks();
         self.schedule();
         if shadowed {
             self.send_to(
@@ -355,10 +342,6 @@ impl Inner {
             .as_ref()
             .map(|s| s.person.clone())
             .unwrap_or_else(|| name.to_string());
-        let suffix = seat
-            .as_ref()
-            .map(|s| crate::client::device::presence_suffix(s.kind, &s.device))
-            .unwrap_or_default();
         let extra = seat.as_ref().is_some_and(|s| s.person != name);
         let silent = self.silent.remove(name);
         let present = self.clients.remove(name).is_some();
@@ -418,29 +401,11 @@ impl Inner {
         if !present {
             return;
         }
-        let shown = if suffix.is_empty() && !others.is_empty() {
-            "（未知）".to_string()
-        } else {
-            suffix
-        };
-        let text = if shown.is_empty() {
-            leave_text(&self.data, &person, why)
-        } else {
-            match why.map(str::trim).filter(|w| !w.is_empty()) {
-                Some(w) => {
-                    let path = crate::log_err(&self.data, &format!("{person} 离开: {w}"));
-                    format!("{person} 离开: {w}{shown} · {path}")
-                }
-                None => format!("{person} 离开{shown}"),
-            }
-        };
-        let ts = now_ms();
-        self.push_room(Hist::Sys {
-            text: text.clone(),
-            ts,
-        });
-        self.fanout(&ServerMsg::Sys { text, ts }, None);
+        if let Some(w) = why.map(str::trim).filter(|w| !w.is_empty()) {
+            crate::log_err(&self.data, &format!("{person} 离开: {w}"));
+        }
         self.fanout(&self.presence(), None);
+        self.publish_tasks();
         self.schedule();
     }
 

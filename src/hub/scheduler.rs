@@ -4,6 +4,8 @@
 
 use super::*;
 
+pub(super) const RUMI_DEV_ROLE: &str = "rumi-dev";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NodeLimits {
@@ -564,15 +566,129 @@ mod tests {
 
     #[tokio::test]
     async fn node_pool_unqualified_rumi_routes_to_idle_editor() {
-        let hub = hub().await;
+        let scheduler_hub = hub().await;
         let data;
         {
-            let mut inner = hub.inner.lock().await;
+            let mut inner = scheduler_hub.inner.lock().await;
             data = inner.data.clone();
             let a = node(&mut inner, "a", "");
             let b = node(&mut inner, "b", "");
             for _ in 0..crate::protocol::BACKGROUND_SLOTS {
                 submit(&mut inner, &target("a"), 0, &[]);
+            }
+
+            #[tokio::test]
+            async fn rumi_edit_jobs_require_rumi_dev_role() {
+                let hub = hub().await;
+                let data;
+                {
+                    let mut inner = hub.inner.lock().await;
+                    data = inner.data.clone();
+                    let (a, _) = inner
+                        .join(
+                            &Outbox::new(),
+                            ClientMsg::Join {
+                                name: "fiction-owner".into(),
+                                token: String::new(),
+                                agent: true,
+                                editor: true,
+                                silent: false,
+                                device: "fiction-a".into(),
+                                client_kind: ClientKind::Desktop,
+                                session: "a".into(),
+                            },
+                        )
+                        .unwrap();
+                    let (b, _) = inner
+                        .join(
+                            &Outbox::new(),
+                            ClientMsg::Join {
+                                name: "fiction-owner".into(),
+                                token: String::new(),
+                                agent: true,
+                                editor: true,
+                                silent: false,
+                                device: "fiction-b".into(),
+                                client_kind: ClientKind::Desktop,
+                                session: "b".into(),
+                            },
+                        )
+                        .unwrap();
+                    crate::client::device::set_device_roles(
+                        &data,
+                        "fiction-b",
+                        vec![RUMI_DEV_ROLE.into()],
+                    )
+                    .unwrap();
+                    let mut flags = AskFlags::task(None);
+                    flags.task = true;
+                    flags.loop_on = false;
+                    flags.edit = true;
+                    flags.rumi = true;
+                    flags.resources = vec!["fiction-resource".into()];
+                    let id = inner
+                        .assign(
+                            RUMI,
+                            Scope::Room,
+                            "fiction-owner",
+                            None,
+                            "fiction edit".into(),
+                            flags,
+                        )
+                        .unwrap();
+                    assert!(inner.jobs[&id].life == Life::Inflight);
+                    assert_eq!(inner.jobs[&id].host, b);
+                    assert_ne!(inner.jobs[&id].host, a);
+                }
+                hub.shutdown().await;
+                std::fs::remove_dir_all(data).unwrap();
+            }
+
+            #[tokio::test]
+            async fn rumi_edit_jobs_wait_when_no_rumi_dev_online() {
+                let hub = hub().await;
+                let data;
+                {
+                    let mut inner = hub.inner.lock().await;
+                    data = inner.data.clone();
+                    inner
+                        .join(
+                            &Outbox::new(),
+                            ClientMsg::Join {
+                                name: "fiction-owner".into(),
+                                token: String::new(),
+                                agent: true,
+                                editor: true,
+                                silent: false,
+                                device: "fiction-a".into(),
+                                client_kind: ClientKind::Desktop,
+                                session: "a".into(),
+                            },
+                        )
+                        .unwrap();
+                    let mut flags = AskFlags::task(None);
+                    flags.task = true;
+                    flags.loop_on = false;
+                    flags.edit = true;
+                    flags.rumi = true;
+                    let id = inner
+                        .assign(
+                            RUMI,
+                            Scope::Room,
+                            "fiction-owner",
+                            None,
+                            "fiction edit".into(),
+                            flags,
+                        )
+                        .unwrap();
+                    assert!(inner.jobs[&id].life == Life::Queued);
+                    assert!(inner
+                        .waiting_reason(&inner.jobs[&id])
+                        .unwrap()
+                        .contains(RUMI_DEV_ROLE));
+                }
+                hub.shutdown().await;
+                std::fs::remove_dir_all(data).unwrap();
             }
             assert_eq!(inner.runner_host(RUMI), Some(b.clone()));
             let id = submit(&mut inner, RUMI, 0, &[]);
@@ -583,7 +699,7 @@ mod tests {
                 crate::protocol::BACKGROUND_SLOTS
             );
         }
-        hub.shutdown().await;
+        scheduler_hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -2634,6 +2750,40 @@ impl Inner {
             .any(|key| right.resources.contains(key))
     }
 
+    pub(super) fn requires_rumi_dev_role(&self, job: &Job) -> bool {
+        job.edit && job.rumi && !job.chat
+    }
+
+    fn online_rumi_dev_hosts(&self) -> Vec<String> {
+        self.seats
+            .iter()
+            .filter(|(host, seat)| {
+                seat.editor
+                    && self.clients.contains_key(*host)
+                    && crate::client::device::device_has_role(
+                        &self.data,
+                        &seat.device,
+                        RUMI_DEV_ROLE,
+                    )
+            })
+            .map(|(host, _)| host.clone())
+            .collect()
+    }
+
+    pub(super) fn runner_host_for_job(&self, job: &Job) -> Option<String> {
+        if !self.requires_rumi_dev_role(job) {
+            return self.runner_host(&shown_runner(job));
+        }
+        let runner = shown_runner(job);
+        if let Some((_, device, _)) = crate::protocol::device_agent_parts(&runner) {
+            if !crate::client::device::device_has_role(&self.data, &device, RUMI_DEV_ROLE) {
+                return None;
+            }
+            return self.runner_host(&runner);
+        }
+        self.idle_runner_host(self.online_rumi_dev_hosts(), true)
+    }
+
     pub(super) fn eligible(&self, job: &Job) -> bool {
         self.waiting_reason(job).is_none()
     }
@@ -2684,8 +2834,21 @@ impl Inner {
             return Some("任务存在待决问题，等待确认".into());
         }
         let runner = &shown_runner(job);
-        let host = self.runner_host(runner);
+        let host = self.runner_host_for_job(job);
         if host.is_none() {
+            if self.requires_rumi_dev_role(job) {
+                if let Some((_, device, _)) = crate::protocol::device_agent_parts(runner) {
+                    if !crate::client::device::device_has_role(&self.data, &device, RUMI_DEV_ROLE) {
+                        return Some(format!(
+                            "设备 {device} 未配置 {RUMI_DEV_ROLE} 职能，拒收 rumi 仓库修改任务"
+                        ));
+                    }
+                    return Some(format!(
+                        "等待设备 {device}（需在线且具备 {RUMI_DEV_ROLE} 职能）"
+                    ));
+                }
+                return Some(format!("等待具备 {RUMI_DEV_ROLE} 职能的设备接通"));
+            }
             if let Some((_, device, _)) = crate::protocol::device_agent_parts(runner) {
                 return Some(format!("等待设备 {device}（执行者 {runner}；不改派）"));
             }

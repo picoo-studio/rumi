@@ -1,11 +1,11 @@
 //! Headless transport for the shared execution engine; never starts a hub.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -238,8 +238,12 @@ impl Running {
                             done: false,
                             chunk: part.to_string(),
                         };
-                        if let Err(error) = append_turn_chunk(&data_for_chunk, &id_for_chunk, &item) {
-                            crate::log_err(&data_for_chunk, &format!("runner 全文缓冲失败：{error}"));
+                        if let Err(error) = append_turn_chunk(&data_for_chunk, &id_for_chunk, &item)
+                        {
+                            crate::log_err(
+                                &data_for_chunk,
+                                &format!("runner 全文缓冲失败：{error}"),
+                            );
                             continue;
                         }
                         let target = serde_json::json!({
