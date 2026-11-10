@@ -21,6 +21,7 @@ struct Args {
     http_port: u16,
     http_allow_ips: Vec<String>,
     token: String,
+    token_file: Option<PathBuf>,
     name: Option<String>,
     allow_tools: bool,
     accept_dm: bool,
@@ -95,6 +96,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 port: hub.addr.port(),
                 http_port,
                 http_allow_ips: args.http_allow_ips.clone(),
+                token_file: args.token_file.clone(),
             },
         ) {
             crate::log_err_here(&format!("写 hub.json 失败: {e}"));
@@ -234,6 +236,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         http_port: 0,
         http_allow_ips: Vec::new(),
         token: String::new(),
+        token_file: None,
         name: None,
         allow_tools: true,
         accept_dm: true,
@@ -269,6 +272,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                 args.token = next(&mut it, "--token")?;
                 explicit_token = true;
             }
+            "--token-file" => args.token_file = Some(PathBuf::from(next(&mut it, "--token-file")?)),
             "--name" => args.name = Some(next(&mut it, "--name")?),
             "--allow-tools" => args.allow_tools = true,
             "--chat" => args.edit = false,
@@ -281,6 +285,15 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
     }
     if args.serve && args.runner {
         return Err("serve 和 runner 不能同时使用".into());
+    }
+    if let Some(path) = &args.token_file {
+        if !args.serve || explicit_token {
+            return Err("--token-file 仅用于 serve，且不能与 --token 同用".into());
+        }
+        if !args.help {
+            args.token =
+                std::fs::read_to_string(path).map_err(|e| format!("读取 hub 口令文件失败: {e}"))?;
+        }
     }
     if args.service.is_some() && !args.runner {
         return Err("--service 仅用于 runner".into());
@@ -383,6 +396,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --host HOST           hub 地址；显式指定时跳过 prefer-hub.json
   --port PORT           hub 端口，覆盖偏好配置，缺省 8787
   --token TOKEN         共享口令，覆盖偏好配置
+  --token-file FILE     serve 从文件读取口令，不在进程参数中暴露口令
   --data DIR            数据目录，默认 ~/.rumi，也可用 RUMI_DATA
                         客户端未传 --host 时读取其 prefer-hub.json；
                         含 send、task/cron 联网动作；jobs/log 等本地读取不连 hub。
@@ -511,6 +525,7 @@ pub async fn ensure_hub(host: &str, port: u16, token: &str, data: &Path) -> Resu
         port,
         http_port: 0,
         http_allow_ips: Vec::new(),
+        token_file: None,
     };
     start_and_wait(host, token, data, &launch).await
 }
@@ -540,7 +555,6 @@ fn read_spawn_stderr_tail(path: &Path) -> String {
 
 fn hub_start_fail_msg(status: impl std::fmt::Display, stderr_path: &Path) -> String {
     let detail = read_spawn_stderr_tail(stderr_path);
-    let _ = std::fs::remove_file(stderr_path);
     if detail.is_empty() {
         format!("hub 启动失败: {status}")
     } else {
@@ -566,13 +580,11 @@ async fn start_and_wait(
         if read_hub_meta(data).is_some_and(|meta| meta.pid == child.id())
             && can_connect(host, launch.port).await
         {
-            let _ = std::fs::remove_file(&stderr_path);
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let detail = read_spawn_stderr_tail(&stderr_path);
-    let _ = std::fs::remove_file(&stderr_path);
     if detail.is_empty() {
         Err("hub 起不来".into())
     } else {
@@ -624,6 +636,8 @@ struct HubLaunch {
     http_port: u16,
     #[serde(default)]
     http_allow_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_file: Option<PathBuf>,
 }
 
 fn hub_meta_path(data: &Path) -> PathBuf {
@@ -736,6 +750,7 @@ async fn reload_hub_ex(
             port,
             http_port: 0,
             http_allow_ips: Vec::new(),
+            token_file: None,
         },
         None => return Err("hub 缺少启动配置，先用新版重启 hub 一次".into()),
     };
@@ -846,9 +861,47 @@ fn spawn_serve(
     stderr_path: &Path,
 ) -> Result<std::process::Child, String> {
     let exe = hub_spawn_exe()?;
-    let _ = std::fs::create_dir_all(data);
-    let stderr_file = std::fs::File::create(stderr_path)
+    let mut cmd = serve_command(&exe, token, data, launch, stderr_path)?;
+    cmd.spawn().map_err(|e| format!("起 hub 失败: {e}"))
+}
+
+fn serve_command(
+    exe: &Path,
+    token: &str,
+    data: &Path,
+    launch: &HubLaunch,
+    stderr_path: &Path,
+) -> Result<Command, String> {
+    std::fs::create_dir_all(data).map_err(|e| format!("创建 hub 数据目录失败: {e}"))?;
+    let token_file = data.join("hub.token");
+    let tmp = data.join(format!("hub.token.{}.tmp", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|e| format!("创建 hub 口令文件失败: {e}"))?;
+    let saved = file
+        .write_all(token.as_bytes())
+        .and_then(|_| std::fs::rename(&tmp, &token_file));
+    if let Err(e) = saved {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("保存 hub 口令文件失败: {e}"));
+    }
+    let stderr_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(stderr_path)
         .map_err(|e| format!("起 hub 失败: 打不开 stderr 日志: {e}"))?;
+    let stdout_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data.join("hub.stdout.log"))
+        .map_err(|e| format!("起 hub 失败: 打不开 stdout 日志: {e}"))?;
     let mut cmd = Command::new(exe);
     cmd.arg("serve")
         .arg("--port")
@@ -862,11 +915,9 @@ fn spawn_serve(
     for ip in &launch.http_allow_ips {
         cmd.arg("--http-allow-ip").arg(ip);
     }
-    if !token.is_empty() {
-        cmd.arg("--token").arg(token);
-    }
+    cmd.arg("--token-file").arg(&token_file);
     cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(stdout_file)
         .stderr(stderr_file);
     #[cfg(unix)]
     {
@@ -884,7 +935,7 @@ fn spawn_serve(
             });
         }
     }
-    cmd.spawn().map_err(|e| format!("起 hub 失败: {e}"))
+    Ok(cmd)
 }
 
 #[cfg(test)]
@@ -892,6 +943,151 @@ mod tests {
     use super::*;
 
     use crate::test_util::scratch;
+
+    #[test]
+    fn hub_lifecycle_token_file_parsing_rejects_missing_and_conflicting_sources() {
+        let dir = scratch();
+        let path = dir.join("fiction-token");
+        let parse = |extra: &[&str]| {
+            let mut raw = vec![
+                "serve".to_string(),
+                "--token-file".to_string(),
+                path.to_string_lossy().into_owned(),
+            ];
+            raw.extend(extra.iter().map(|s| s.to_string()));
+            parse_args_from(raw.into_iter())
+        };
+        assert!(parse(&[]).err().unwrap().contains("读取 hub 口令文件失败"));
+        std::fs::write(&path, "fiction-secret\n").unwrap();
+        let args = parse(&[]).unwrap();
+        assert_eq!(args.token, "fiction-secret\n");
+        assert_eq!(args.token_file.as_ref(), Some(&path));
+        assert!(parse(&["--token", "other-fiction-secret"])
+            .err()
+            .unwrap()
+            .contains("不能与 --token 同用"));
+        assert!(parse_args_from(
+            ["--token-file".into(), path.to_string_lossy().into_owned()].into_iter()
+        )
+        .err()
+        .unwrap()
+        .contains("仅用于 serve"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hub_lifecycle_spawn_hides_token_and_preserves_recorded_launch() {
+        let dir = scratch();
+        let launch = HubLaunch {
+            host: "0.0.0.0".into(),
+            port: 19876,
+            http_port: 19877,
+            http_allow_ips: vec!["192.0.2.15".into()],
+            token_file: None,
+        };
+        let meta = HubMeta {
+            pid: 4242,
+            exe: "fiction-hub".into(),
+            build: "fiction-build".into(),
+            launch: Some(launch),
+        };
+        write_hub_meta(&dir, &meta).unwrap();
+        let recorded = read_hub_meta(&dir).unwrap().launch.unwrap();
+        let cmd = serve_command(
+            Path::new("fiction-hub"),
+            "fiction-secret",
+            &dir,
+            &recorded,
+            &spawn_stderr_path(&dir),
+        )
+        .unwrap();
+        let raw: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy()).collect();
+        assert!(!raw.iter().any(|arg| arg.contains("fiction-secret")));
+        assert!(!raw.iter().any(|arg| arg == "--token"));
+        let args = parse_args_from(raw.into_iter().map(|arg| arg.into_owned())).unwrap();
+        assert_eq!(args.host, "0.0.0.0");
+        assert_eq!(args.port, 19876);
+        assert_eq!(args.http_port, 19877);
+        assert_eq!(args.http_allow_ips, ["192.0.2.15"]);
+        assert_eq!(args.token, "fiction-secret");
+        assert_eq!(args.token_file, Some(dir.join("hub.token")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dir.join("hub.token"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        publish_hub_meta(
+            &dir,
+            HubLaunch {
+                token_file: args.token_file,
+                ..recorded
+            },
+        )
+        .unwrap();
+        let saved = std::fs::read_to_string(hub_meta_path(&dir)).unwrap();
+        assert!(!saved.contains("fiction-secret"));
+        assert_eq!(
+            read_hub_meta(&dir).unwrap().launch.unwrap().token_file,
+            Some(dir.join("hub.token"))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hub_lifecycle_spawn_detaches_and_keeps_both_logs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch();
+        let exe = dir.join("fiction-hub");
+        std::fs::write(&exe, "#!/bin/sh\nprintf 'fiction-stdout\\n'\nprintf 'fiction-stderr\\n' >&2\nexec /bin/sleep 30\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let stderr = spawn_stderr_path(&dir);
+        let launch = HubLaunch {
+            host: "0.0.0.0".into(),
+            port: 19876,
+            http_port: 0,
+            http_allow_ips: Vec::new(),
+            token_file: None,
+        };
+        let mut cmd = serve_command(&exe, "fiction-secret", &dir, &launch, &stderr).unwrap();
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while read_spawn_stderr_tail(&stderr).is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pgid = Command::new("ps")
+            .args(["-o", "pgid=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        extern "C" {
+            fn getsid(pid: i32) -> i32;
+        }
+        // SAFETY: getsid only reads the session ID of this test's live child.
+        let sid = unsafe { getsid(pid as i32) };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(sid, pid as i32);
+        assert!(pgid.status.success());
+        assert_eq!(
+            String::from_utf8(pgid.stdout).unwrap().trim(),
+            pid.to_string()
+        );
+        assert!(std::fs::read_to_string(dir.join("hub.stdout.log"))
+            .unwrap()
+            .contains("fiction-stdout"));
+        assert!(std::fs::read_to_string(&stderr)
+            .unwrap()
+            .contains("fiction-stderr"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn runner_uses_preferred_hub_and_rejects_conflicting_service_flags() {
@@ -1217,6 +1413,7 @@ mod tests {
                 port: 8787,
                 http_port: 8788,
                 http_allow_ips: Vec::new(),
+                token_file: None,
             },
         )
         .unwrap();
@@ -1232,6 +1429,7 @@ mod tests {
                 port: 8787,
                 http_port: 8788,
                 http_allow_ips: Vec::new(),
+                token_file: None,
             })
         );
         remove_own_hub_meta(&dir);
@@ -1416,6 +1614,7 @@ mod tests {
             port: 8788,
             http_port: 8789,
             http_allow_ips: Vec::new(),
+            token_file: None,
         });
         write_hub_meta(&dir, &meta).unwrap();
         assert!(reload_hub("127.0.0.1", 8787, "", &dir)
@@ -1442,13 +1641,17 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
+        let token_file = dir.join("fiction-original.token");
+        std::fs::write(&token_file, "fiction-reload-secret").unwrap();
 
         let mut child = Command::new(&hub_exe)
             .arg("serve")
             .arg("--port")
             .arg(port.to_string())
             .arg("--host")
-            .arg("127.0.0.1")
+            .arg("0.0.0.0")
+            .arg("--token-file")
+            .arg(&token_file)
             .arg("--data")
             .arg(&dir)
             .stdin(std::process::Stdio::null())
@@ -1475,10 +1678,11 @@ mod tests {
                 exe: "/tmp/rumi-fake-debug".into(),
                 build: "1+1".into(),
                 launch: Some(HubLaunch {
-                    host: "127.0.0.1".into(),
+                    host: "0.0.0.0".into(),
                     port,
                     http_port: 0,
                     http_allow_ips: Vec::new(),
+                    token_file: Some(token_file),
                 }),
             },
         )
@@ -1489,7 +1693,7 @@ mod tests {
             .unwrap_err()
             .contains("不是当前安装"));
 
-        reload_hub_force("127.0.0.1", port, "", &dir)
+        reload_hub_force("127.0.0.1", port, "fiction-reload-secret", &dir)
             .await
             .expect("force reload should replace mismatched exe");
 
@@ -1500,6 +1704,13 @@ mod tests {
         );
 
         let meta = read_hub_meta(&dir).expect("hub.json rewritten");
+        let launch = meta.launch.as_ref().unwrap();
+        assert_eq!(launch.host, "0.0.0.0");
+        assert_eq!(launch.token_file, Some(dir.join("hub.token")));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("hub.token")).unwrap(),
+            "fiction-reload-secret"
+        );
         assert_eq!(meta.exe, hub_exe.to_string_lossy());
         assert_ne!(meta.pid, old_pid);
         assert!(can_connect("127.0.0.1", port).await);
@@ -1520,7 +1731,7 @@ mod tests {
         let msg = hub_start_fail_msg("exit status: 1", &path);
         assert!(msg.contains("exit status: 1"));
         assert!(msg.contains("Address already in use"));
-        assert!(!path.exists());
+        assert!(path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
