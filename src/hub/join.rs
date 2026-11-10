@@ -200,18 +200,19 @@ impl Inner {
         if !editor {
             return false;
         }
-        if self.editor.as_ref().is_some_and(|cur| cur != name) {
-            return true;
+        // 多设备共享执行池：不同人各自的 edit 执行端都能领本设备的任务，不再互相挤占。
+        // rumi 挂载归属只在无人持有、或挂载登记的主人回来时更新，避免谁先连上谁抢走。
+        let take = match self.editor.as_deref() {
+            None => true,
+            Some(cur) => cur != name && self.mounts.get(RUMI).is_some_and(|m| m.owner == name),
+        };
+        if take {
+            self.editor = Some(name.to_string());
+            let mut mount = self.mounts.get(RUMI).cloned().unwrap_or_default();
+            mount.owner = name.to_string();
+            self.mounts.insert(RUMI.to_string(), mount);
+            save_mounts(&self.data, &self.mounts);
         }
-        self.editor = Some(name.to_string());
-        self.mounts.insert(
-            RUMI.to_string(),
-            crate::agent::backends::Mount {
-                owner: name.to_string(),
-                ..Default::default()
-            },
-        );
-        save_mounts(&self.data, &self.mounts);
         self.editors.insert(name.to_string());
         save_editors(&self.data, &self.editors);
         false
