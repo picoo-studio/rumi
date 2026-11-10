@@ -1336,8 +1336,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             };
             let selected = Some(&task.id) == ui.tasks.selected.as_ref();
             let marked = ui.tasks.marked.contains(&task.id);
-            let text = format!(
-                "{} {} {}{}{}",
+            let prefix = format!(
+                "{} {} {}{}",
                 if marked {
                     "✓"
                 } else if selected {
@@ -1352,12 +1352,32 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                         task.queue_order,
                         super::task_view::priority_badge(task.priority)
                     )
+                } else if super::task_view::group(super::task_view::list_status(task))
+                    == super::task_view::group("inflight")
+                    || super::task_view::group(super::task_view::list_status(task))
+                        == super::task_view::group("queued")
+                {
+                    format!("{} ", super::task_view::priority_badge(task.priority))
                 } else {
                     String::new()
                 },
                 task_execution_label(ui, task)
                     .map(|_| format!("@{} · ", task.execution_device))
                     .unwrap_or_default(),
+            );
+            let context = crate::jobs::context::label(task.context_bytes);
+            let width = list_area.width.saturating_sub(2) as usize;
+            // Reserve a title cell even when metadata fills a narrow pane.
+            let prefix_width =
+                width.saturating_sub(unicode_width::UnicodeWidthStr::width(context.as_str()) + 2);
+            let text = format!(
+                "{}{} {}",
+                if prefix_width == 0 {
+                    String::new()
+                } else {
+                    paint::fit(&prefix, prefix_width)
+                },
+                context,
                 crate::agent::copilot::one_line(&task.title)
             );
             row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
@@ -3995,6 +4015,96 @@ mod tests {
     }
 
     #[test]
+    fn pending_tasks_always_show_priority_in_list() {
+        for status in ["queued", "planned", "scheduled", "paused", "cancelled"] {
+            for (priority, badge) in [(12, "P0"), (1, "P1"), (0, "P2")] {
+                for queue_order in [0, 2] {
+                    for width in [80, 120] {
+                        let mut ui = super::super::tests::sample();
+                        let mut pending = task("pending", status);
+                        pending.priority = priority;
+                        pending.queue_order = queue_order;
+                        let mut wip = task("wip", "queued");
+                        wip.title = "[WIP] draft".into();
+                        ui.tasks.sync(vec![pending, wip]);
+                        ui.tasks.sync_crons(vec![crate::protocol::CronItem {
+                            id: "booking".into(),
+                            name: "booking".into(),
+                            runner: "worker".into(),
+                            enabled: true,
+                            next_run: crate::protocol::now_ms() as i64 + 60_000,
+                            ..Default::default()
+                        }]);
+                        set_page(&mut ui, Page::Tasks);
+                        let before = ui.tasks.shown();
+                        let mut terminal = Terminal::new(TestBackend::new(width, 35)).unwrap();
+                        terminal
+                            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                            .unwrap();
+                        let list = ui.tasks.list;
+                        let rendered = text(&terminal)
+                            .lines()
+                            .skip(list.y as usize)
+                            .take(list.height as usize)
+                            .map(|line| {
+                                line.chars()
+                                    .skip(list.x as usize)
+                                    .take(list.width as usize)
+                                    .collect::<String>()
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let prefix = if queue_order > 0 {
+                            format!("#{queue_order} {badge}")
+                        } else {
+                            badge.to_string()
+                        };
+                        assert!(
+                            rendered.contains(&format!("{prefix} [待计量] goal")),
+                            "{status}, {priority}, {queue_order}, {width}: {rendered}"
+                        );
+                        assert!(rendered.contains("P2 [待计量] [WIP]"), "{rendered}");
+                        assert!(rendered.contains("P2 [待计量] 预约"), "{rendered}");
+                        assert!(!rendered.contains("#0"), "{rendered}");
+                        assert_eq!(ui.tasks.shown(), before);
+                        assert!(!ui.want_restart && !ui.want_reload);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn running_tasks_show_same_priority_badge_as_pending_tasks() {
+        for status in ["inflight", "running", "tool-wait"] {
+            for (priority, badge) in [(12, "P0"), (1, "P1"), (0, "P2")] {
+                let mut ui = super::super::tests::sample();
+                let mut active = task("active", status);
+                active.priority = priority;
+                let mut pending = task("pending", "queued");
+                pending.priority = priority;
+                pending.queue_order = 1;
+                ui.tasks.sync(vec![active, pending]);
+                set_page(&mut ui, Page::Tasks);
+                let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+                terminal
+                    .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                    .unwrap();
+                let text = super::super::tests::frame_text(&terminal);
+                assert!(
+                    text.contains(&format!("{badge} [待计量] goal-active")),
+                    "{status}: {text}"
+                );
+                assert!(
+                    text.contains(&format!("#1 {badge} [待计量] goal-pending")),
+                    "{status}: {text}"
+                );
+                assert!(!text.contains("#0"), "{status}: {text}");
+            }
+        }
+    }
+
+    #[test]
     fn blocked_tasks_stay_first_without_changing_group_order_or_queue_metadata() {
         let mut state = State::default();
         let mut queued = task("queued", "queued");
@@ -4036,6 +4146,7 @@ mod tests {
             from: "alice".into(),
             runner: "worker".into(),
             execution_device: String::new(),
+            context_bytes: None,
             title: format!("goal-{id}"),
             status: status.into(),
             result: String::new(),
@@ -4062,6 +4173,94 @@ mod tests {
 
     fn text(terminal: &Terminal<TestBackend>) -> String {
         super::super::tests::frame_text(terminal)
+    }
+
+    #[test]
+    fn context_bytes_match_cli_json_and_tui_in_every_task_group() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-context-display-{}", crate::protocol::nid()));
+        let mut rec = crate::jobs::task::TaskRecord {
+            id: "fiction-orchid".into(),
+            title: "fiction-orchid".into(),
+            goal: "fiction-orchid".into(),
+            runner: "worker".into(),
+            scope: "room".into(),
+            source: crate::jobs::task::TaskSource {
+                from: "alice".into(),
+                ..Default::default()
+            },
+            context_base: Some("fictional role, prior and evidence: 虚构".into()),
+            ..Default::default()
+        };
+        crate::jobs::task::save(&data, &rec).unwrap();
+        crate::jobs::persist(
+            &data, &rec.id, "alice", "worker", "queued", &rec.title, "", 1,
+        );
+        for updated in [false, true] {
+            if updated {
+                rec.steps.push(crate::protocol::TaskStep {
+                    n: 1,
+                    title: "fictional new step".into(),
+                    ..Default::default()
+                });
+                crate::jobs::task::save(&data, &rec).unwrap();
+            }
+            let saved = crate::jobs::task::load(&data, &rec.id).unwrap();
+            let rows = crate::jobs::query(
+                &data,
+                &crate::jobs::JobQuery {
+                    id: None,
+                    limit: 10,
+                },
+            );
+            let projected = crate::jobs::task::view(&data, &rows, "alice")
+                .into_iter()
+                .find(|task| task.id == rec.id)
+                .unwrap();
+            assert_eq!(projected.context_bytes, Some(saved.context_bytes));
+            let json = serde_json::to_value(&projected).unwrap();
+            assert_eq!(json["context_bytes"].as_u64(), Some(saved.context_bytes));
+            let badge = crate::jobs::context::badge(saved.context_bytes);
+            assert!(crate::task_cli::render_record(&saved).contains(&badge));
+            assert!(crate::task_cli::render_list_record(&saved).contains(&badge));
+            for status in ["queued", "inflight", "tool-wait", "blocked", "done"] {
+                let mut row = projected.clone();
+                row.status = status.into();
+                let details = super::super::task_view::detail(&row, &row.steps, None, "now");
+                assert!(details.iter().any(|line| matches!(
+                    line,
+                    super::super::task_view::Detail::Meta(value)
+                        if value == &format!("上下文 {badge}")
+                )));
+                for width in [45, 80, 120] {
+                    let mut ui = super::super::tests::sample();
+                    ui.tasks.sync(vec![row.clone()]);
+                    set_page(&mut ui, Page::Tasks);
+                    let mut terminal = Terminal::new(TestBackend::new(width, 35)).unwrap();
+                    terminal
+                        .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                        .unwrap();
+                    let list = ui.tasks.list;
+                    let rendered = text(&terminal)
+                        .lines()
+                        .skip(list.y as usize)
+                        .take(list.height as usize)
+                        .map(|line| {
+                            line.chars()
+                                .skip(list.x as usize)
+                                .take(list.width as usize)
+                                .collect::<String>()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        rendered.contains(&format!("{badge} f")),
+                        "{status}, {width}: {rendered}"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
@@ -8231,6 +8430,7 @@ mod boundary_tests {
             from: "alice".into(),
             runner: "worker".into(),
             execution_device: String::new(),
+            context_bytes: None,
             title: "goal-copy-target".into(),
             status: "inflight".into(),
             result: String::new(),

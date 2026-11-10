@@ -218,6 +218,14 @@ pub enum ClientMsg {
         target: String,
         result: String,
     },
+    TaskContext {
+        job_id: String,
+        base: String,
+        state: String,
+        context_bytes: u64,
+        #[serde(default)]
+        preview: bool,
+    },
     Join {
         name: String,
         token: String,
@@ -527,6 +535,9 @@ pub enum ServerMsg {
         to: Option<String>,
         text: String,
         ts: u64,
+    },
+    ContextPreview {
+        job: Box<ServerMsg>,
     },
     Job {
         job_id: String,
@@ -991,6 +1002,8 @@ pub struct Task {
     /// Device of the execution connection selected by the hub; empty if unknown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub execution_device: String,
+    #[serde(default)]
+    pub context_bytes: Option<u64>,
     pub title: String,
     pub status: String,
     pub result: String,

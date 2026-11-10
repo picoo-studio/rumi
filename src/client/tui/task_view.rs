@@ -666,6 +666,10 @@ pub(super) fn detail(
     }
     out.push(Detail::Blank);
     out.push(Detail::Meta(priority_meta(task.priority)));
+    out.push(Detail::Meta(format!(
+        "上下文 {}",
+        crate::jobs::context::label(task.context_bytes)
+    )));
     if task.queue_order > 0 {
         out.push(Detail::Meta(format!(
             "计划执行 · 排队 #{}（出队时重检冲突，不抢占）",
@@ -727,6 +731,7 @@ mod tests {
             from: "alice".into(),
             runner: "worker".into(),
             execution_device: String::new(),
+            context_bytes: None,
             title: "goal".into(),
             status: "inflight".into(),
             result: String::new(),

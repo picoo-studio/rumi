@@ -253,6 +253,9 @@ pub struct TaskRecord {
     pub scope: String,
     pub runner: String,
     pub execution_device: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_base: Option<String>,
+    pub context_bytes: u64,
     pub priority: i32,
     pub resources: Vec<String>,
     pub depends_on: Vec<String>,
@@ -399,6 +402,9 @@ pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
     let _lock = snapshot_lock(data, &rec.id)?;
     let mut rec = rec.clone();
     if let Some(previous) = load(data, &rec.id) {
+        if rec.context_base.is_none() {
+            rec.context_base = previous.context_base;
+        }
         let incoming = std::mem::replace(&mut rec.aide_sessions, previous.aide_sessions);
         for session in incoming {
             if !rec
@@ -410,6 +416,14 @@ pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
             }
         }
     }
+    save_snapshot(data, rec)
+}
+
+pub(crate) fn record_context(data: &Path, id: &str, base: String) -> std::io::Result<()> {
+    let _lock = snapshot_lock(data, id)?;
+    let mut rec = load(data, id)
+        .ok_or_else(|| std::io::Error::other(format!("上下文关联任务不存在：{id}")))?;
+    rec.context_base = Some(base);
     save_snapshot(data, rec)
 }
 
@@ -430,6 +444,7 @@ pub(crate) fn bind_aide(
 fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     crate::evidence::aide::checkpoint(&mut rec.checkpoint.evidence, &rec.aide_sessions);
     super::step_summary::normalize_steps(&mut rec.steps);
+    super::context::refresh(&mut rec);
     let bytes = serde_json::to_vec_pretty(&rec).map_err(std::io::Error::other)?;
     let dir = dir(data);
     let tmp = dir.join(format!("{}.json.tmp", rec.id));
@@ -445,6 +460,7 @@ pub fn load(data: &Path, id: &str) -> Option<TaskRecord> {
     match serde_json::from_slice::<TaskRecord>(&bytes) {
         Ok(mut rec) => {
             super::step_summary::normalize_steps(&mut rec.steps);
+            super::context::refresh(&mut rec);
             Some(rec)
         }
         Err(error) => {
@@ -1759,6 +1775,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             task.confirmation = rec.confirmation.clone();
             task.iteration = rec.iteration.or(task.iteration);
             task.execution_device = rec.execution_device.clone();
+            task.context_bytes = super::context::measured_bytes(rec);
             if super::control::pending_confirmation(rec).is_some() {
                 task.runner = rec.runner.clone();
                 task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
@@ -1807,6 +1824,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             from: row.from.clone(),
             runner: row.runner.clone(),
             execution_device: String::new(),
+            context_bytes: None,
             title,
             status: row.phase.clone(),
             result: crate::agent::prompt::clip_ends(&row.result, 2000),

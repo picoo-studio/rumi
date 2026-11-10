@@ -27,6 +27,7 @@ struct Opts {
     question_id: Option<String>,
     version: Option<String>,
     submission_id: Option<String>,
+    json: bool,
 }
 
 pub(crate) async fn entry(args: &[String]) -> i32 {
@@ -45,6 +46,7 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
         question_id: None,
         version: None,
         submission_id: None,
+        json: false,
     };
     let mut words = Vec::new();
     let mut it = args.iter();
@@ -62,6 +64,10 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
             }),
             "--token" => val("--token").map(|v| opts.token = v),
             "--data" => val("--data").map(|v| opts.data = Some(v)),
+            "--json" => {
+                opts.json = true;
+                Ok(())
+            }
             "--from" => val("--from").map(|v| opts.from = Some(v)),
             "--submission-id" => val("--submission-id").map(|v| opts.submission_id = Some(v)),
             "--limit" => val("--limit").and_then(|v| {
@@ -107,8 +113,8 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        [] | ["list"] => list(&data, opts.limit),
-        ["show", id] => show(&data, id),
+        [] | ["list"] => list(&data, opts.limit, opts.json),
+        ["show", id] => show(&data, id, opts.json),
         ["answer", id] => answer(&data, &opts, id).await,
         ["update", id] => control(&data, &opts, id, None).await,
         [verb, id] => {
@@ -129,7 +135,7 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
     }
 }
 
-fn list(data: &Path, limit: usize) -> i32 {
+fn list(data: &Path, limit: usize, json: bool) -> i32 {
     let mut recs = task::list(data);
     let merged = task::merged_ids(data);
     recs.retain(|record| !merged.contains(&record.id));
@@ -146,32 +152,41 @@ fn list(data: &Path, limit: usize) -> i32 {
             }
         })
     });
+    recs.truncate(limit.max(1));
+    if json {
+        return print_json(&recs.iter().map(record_json).collect::<Vec<_>>());
+    }
     if recs.is_empty() {
         println!("没有任务记录");
         return 0;
     }
-    for rec in recs.into_iter().take(limit.max(1)) {
-        let progress = if rec.steps.is_empty() {
-            String::new()
-        } else {
-            let done = rec
-                .steps
-                .iter()
-                .filter(|s| s.status == StepStatus::Done)
-                .count();
-            format!(" {done}/{}", rec.steps.len())
-        };
-        println!(
-            "{}  {:<9} {} {}{}  {}",
-            rec.id,
-            crate::jobs::control::effective(rec.status.as_str(), &rec.result, Some(&rec)),
-            crate::jobs::task::tier_from_priority(rec.priority).code(),
-            execution_label(&rec),
-            progress,
-            rec.title
-        );
+    for rec in recs {
+        println!("{}", render_list_record(&rec));
     }
     0
+}
+
+pub(crate) fn render_list_record(rec: &task::TaskRecord) -> String {
+    let progress = if rec.steps.is_empty() {
+        String::new()
+    } else {
+        let done = rec
+            .steps
+            .iter()
+            .filter(|s| s.status == StepStatus::Done)
+            .count();
+        format!(" {done}/{}", rec.steps.len())
+    };
+    format!(
+        "{}  {:<9} {} {} {}{}  {}",
+        rec.id,
+        crate::jobs::control::effective(rec.status.as_str(), &rec.result, Some(rec)),
+        crate::jobs::task::tier_from_priority(rec.priority).code(),
+        execution_label(rec),
+        crate::jobs::context::label(crate::jobs::context::measured_bytes(rec)),
+        progress,
+        rec.title
+    )
 }
 
 fn execution_label(rec: &task::TaskRecord) -> String {
@@ -184,11 +199,12 @@ fn execution_label(rec: &task::TaskRecord) -> String {
 
 pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
     let mut out = format!(
-        "任务 {}  [{}]\n优先级：{}（{}）\n资源：{}\n目标：{}\n",
+        "任务 {}  [{}]\n优先级：{}（{}）\n上下文：{}\n资源：{}\n目标：{}\n",
         rec.id,
         crate::jobs::control::effective(rec.status.as_str(), &rec.result, Some(rec)),
         crate::jobs::task::tier_from_priority(rec.priority).code(),
         crate::jobs::task::tier_from_priority(rec.priority).note(),
+        crate::jobs::context::label(crate::jobs::context::measured_bytes(rec)),
         rec.resources.join(", "),
         rec.goal.trim()
     );
@@ -242,10 +258,34 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
     out
 }
 
-fn show(data: &Path, id: &str) -> i32 {
+fn record_json(rec: &task::TaskRecord) -> serde_json::Value {
+    let mut value = serde_json::to_value(rec).expect("task records are JSON serializable");
+    let object = value.as_object_mut().expect("task record is an object");
+    object.remove("context_base");
+    object.insert(
+        "context_bytes".into(),
+        serde_json::json!(crate::jobs::context::measured_bytes(rec)),
+    );
+    value
+}
+
+fn print_json(value: &impl serde::Serialize) -> i32 {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err(error) => fail(format!("无法输出任务 JSON：{error}")),
+    }
+}
+
+fn show(data: &Path, id: &str, json: bool) -> i32 {
     let Some(rec) = task::load(data, id) else {
         return fail(format!("没有任务 {id}（旧任务用 rumi jobs show）"));
     };
+    if json {
+        return print_json(&record_json(&rec));
+    }
     print!("{}", render_record(&rec));
     for line in task::read_log(data, id)
         .iter()
@@ -269,7 +309,9 @@ async fn control(data: &Path, opts: &Opts, id: &str, action: Option<TaskAction>)
         && opts.resources.is_none()
         && opts.depends_on.is_none()
     {
-        return fail("update 需要 --priority、--resource / --clear-resources 或 --depends-on / --clear-depends-on");
+        return fail(
+            "update 需要 --priority、--resource / --clear-resources 或 --depends-on / --clear-depends-on",
+        );
     }
     if action.is_some()
         && (opts.priority.is_some() || opts.resources.is_some() || opts.depends_on.is_some())
@@ -430,8 +472,8 @@ fn fail(e: impl std::fmt::Display) -> i32 {
 
 fn print_help() {
     println!(
-        "rumi task [list] [--limit N]\n\
-         rumi task show <id>\n\
+        "rumi task [list] [--limit N] [--json]\n\
+         rumi task show <id> [--json]\n\
          rumi task update <id> [--priority N] [--resource KEY ... | --clear-resources] [--depends-on ID ... | --clear-depends-on] [--from 名字]\n\
          rumi task answer <id> [--choice ID] [--text 文本] [--from 名字] [--question-id Q --version V] [--submission-id ID] [--host H --port P --token T]\n\
          rumi task stop|pause|start|resume|delete <id> [--from 名字] [--host H --port P --token T]\n\
@@ -460,6 +502,30 @@ mod tests {
         rec.execution_device.clear();
         assert_eq!(execution_label(&rec), "fiction-worker");
         assert!(!render_record(&rec).contains("执行者："));
+    }
+
+    #[test]
+    fn context_json_exposes_exact_bytes_without_executor_prompt_and_marks_unknown() {
+        let mut rec = task::TaskRecord {
+            id: "fiction-orchid".into(),
+            goal: "虚构目标".into(),
+            context_base: Some("fictional private executor prompt".into()),
+            ..Default::default()
+        };
+        crate::jobs::context::refresh(&mut rec);
+        let expected = crate::jobs::context::badge(rec.context_bytes);
+        let json = record_json(&rec);
+        assert_eq!(json["context_bytes"].as_u64(), Some(rec.context_bytes));
+        assert!(json.get("context_base").is_none());
+        assert!(!json
+            .to_string()
+            .contains("fictional private executor prompt"));
+        assert!(render_list_record(&rec).contains(&expected));
+        assert!(render_record(&rec).contains(&expected));
+        rec.context_base = None;
+        assert!(record_json(&rec)["context_bytes"].is_null());
+        assert!(render_list_record(&rec).contains("[待计量]"));
+        assert!(render_record(&rec).contains("[待计量]"));
     }
 
     fn seed_blocked_task(data: &Path) {
