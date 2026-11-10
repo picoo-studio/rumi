@@ -4060,8 +4060,10 @@ async fn silent_join_stays_out_of_presence_and_skips_leave() {
             ServerMsg::Sys { text, .. } if text.contains(&name) || text.contains("send") => {
                 saw_enter = true;
             }
+            ServerMsg::Sys { text, .. } if text.contains("进入") || text.contains("离开") => {
+                saw_enter = true;
+            }
             ServerMsg::Presence { peers, .. } => break peers,
-            ServerMsg::Sys { text, .. } if text == "bob 进入" => {}
             other => panic!("unexpected {other:?}"),
         }
     };
@@ -4090,6 +4092,9 @@ async fn silent_join_stays_out_of_presence_and_skips_leave() {
             ServerMsg::Sys { text, .. } if text.contains(&name) || text.contains("离开") => {
                 left = true;
             }
+            ServerMsg::Sys { text, .. } if text.contains("进入") => {
+                left = true;
+            }
             ServerMsg::Presence { peers, .. } => {
                 assert_eq!(
                     peers,
@@ -4097,11 +4102,58 @@ async fn silent_join_stays_out_of_presence_and_skips_leave() {
                 );
                 break;
             }
-            ServerMsg::Sys { text, .. } if text == "cy 进入" => {}
             other => panic!("unexpected {other:?}"),
         }
     }
     assert!(!left, "silent disconnect must not announce leave");
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn join_leave_updates_task_pool_online_state_without_presence_notices() {
+    let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+        .await
+        .unwrap();
+    let mut watch = Conn::join(hub.addr, "watch").await;
+    let _ = until(&mut watch, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let _ = until(&mut watch, |m| matches!(m, ServerMsg::Presence { .. })).await;
+    watch.send(&ClientMsg::Tasks).await;
+    let _ = until(&mut watch, |m| matches!(m, ServerMsg::Tasks { .. })).await;
+
+    let mut mac = Conn::enter_device(hub.addr, "worker", true, "MacBook", ClientKind::Desktop).await;
+    let _ = until(&mut mac, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let mut saw_notice = false;
+    loop {
+        match watch.recv().await {
+            ServerMsg::Sys { text, .. } if text.contains("进入") || text.contains("离开") => {
+                saw_notice = true;
+            }
+            ServerMsg::Tasks {
+                pool: Some(pool), ..
+            } if pool.devices.iter().any(|d| d.name == "MacBook" && d.online) => break,
+            _ => {}
+        }
+    }
+    assert!(!saw_notice, "presence should not emit room system notices");
+
+    drop(mac);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut saw_leave_notice = false;
+    loop {
+        match watch.recv().await {
+            ServerMsg::Sys { text, .. } if text.contains("进入") || text.contains("离开") => {
+                saw_leave_notice = true;
+            }
+            ServerMsg::Tasks {
+                pool: Some(pool), ..
+            } if !pool.devices.iter().any(|d| d.name == "MacBook" && d.online) => break,
+            _ => {}
+        }
+    }
+    assert!(
+        !saw_leave_notice,
+        "disconnect should not emit room system notices"
+    );
     hub.shutdown().await;
 }
 
@@ -4190,17 +4242,12 @@ async fn same_person_two_devices_and_stable_reconnect() {
     };
     assert_eq!(peers, vec!["ada".to_string(), "peek".to_string()]);
     assert_eq!(devices.iter().filter(|d| d.device == "MacBook").count(), 1);
-    assert_eq!(
-            room.iter()
-                .filter(|h| matches!(h, Hist::Sys { text, .. } if text.contains("MacBook") && text.contains("进入")))
-                .count(),
-            1,
-            "stable label reconnect must not look like a new person: {room:?}"
-        );
-    assert!(room.iter().any(|h| matches!(
-        h,
-        Hist::Sys { text, .. } if text.contains("Pixel") && text.contains("进入")
-    )));
+    assert!(
+        !room
+            .iter()
+            .any(|h| matches!(h, Hist::Sys { text, .. } if text.contains("进入") || text.contains("离开"))),
+        "presence changes should not become room system messages: {room:?}"
+    );
 
     let mut ghost = Conn::ghost(hub.addr).await;
     let _ = ghost.recv().await;
@@ -5051,12 +5098,18 @@ async fn disconnect_drops_job_retry_needs_new_say() {
     )
     .await;
     assert!(matches!(cancelled, ServerMsg::Prog { job_id: id, .. } if id == job_id));
-    let left = until(
-        &mut b,
-        |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("离开")),
-    )
-    .await;
-    assert!(matches!(left, ServerMsg::Sys { text, .. } if text.starts_with("alice 离开")));
+    let mut saw_leave_notice = false;
+    let peers_after_drop = loop {
+        match b.recv().await {
+            ServerMsg::Sys { text, .. } if text.contains("离开") => saw_leave_notice = true,
+            ServerMsg::Presence { peers, .. } if !peers.iter().any(|peer| peer == "alice") => {
+                break peers;
+            }
+            _ => {}
+        }
+    };
+    assert!(!saw_leave_notice, "disconnect should not emit leave system notice");
+    assert!(!peers_after_drop.iter().any(|peer| peer == "alice"));
     let mut a = Conn::join(hub.addr, "alice").await;
     let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
     a.send(&ClientMsg::Prog {
