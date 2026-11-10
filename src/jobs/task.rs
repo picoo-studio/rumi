@@ -245,11 +245,17 @@ pub struct TaskRecord {
     pub iteration: Option<crate::protocol::TaskIteration>,
     #[serde(default, deserialize_with = "checkpoint_or_default")]
     pub(crate) checkpoint: crate::agent::job_loop::Checkpoint,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aide_sessions: Vec<crate::evidence::AideSession>,
     pub source: TaskSource,
     pub status: TaskStatus,
     pub kind: TaskKind,
     pub scope: String,
     pub runner: String,
+    pub execution_device: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_base: Option<String>,
+    pub context_bytes: u64,
     pub priority: i32,
     pub resources: Vec<String>,
     pub depends_on: Vec<String>,
@@ -377,15 +383,70 @@ fn safe(id: &str) -> bool {
         && !id.starts_with('.')
 }
 
-pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
-    if !safe(&rec.id) {
+fn snapshot_lock(data: &Path, id: &str) -> std::io::Result<std::fs::File> {
+    if !safe(id) {
         return Err(std::io::Error::other("任务 id 不合法"));
     }
     let dir = dir(data);
     std::fs::create_dir_all(&dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!("{id}.lock")))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
+    let _lock = snapshot_lock(data, &rec.id)?;
     let mut rec = rec.clone();
+    if let Some(previous) = load(data, &rec.id) {
+        if rec.context_base.is_none() {
+            rec.context_base = previous.context_base;
+        }
+        let incoming = std::mem::replace(&mut rec.aide_sessions, previous.aide_sessions);
+        for session in incoming {
+            if !rec
+                .aide_sessions
+                .iter()
+                .any(|current| current.session_id == session.session_id)
+            {
+                rec.aide_sessions.push(session);
+            }
+        }
+    }
+    save_snapshot(data, rec)
+}
+
+pub(crate) fn record_context(data: &Path, id: &str, base: String) -> std::io::Result<()> {
+    let _lock = snapshot_lock(data, id)?;
+    let mut rec = load(data, id)
+        .ok_or_else(|| std::io::Error::other(format!("上下文关联任务不存在：{id}")))?;
+    rec.context_base = Some(base);
+    save_snapshot(data, rec)
+}
+
+pub(crate) fn bind_aide(
+    data: &Path,
+    id: &str,
+    sessions: &[crate::evidence::AideSession],
+) -> std::io::Result<()> {
+    let _lock = snapshot_lock(data, id)?;
+    let mut rec = load(data, id)
+        .ok_or_else(|| std::io::Error::other(format!("AIDE 绑定任务不存在：{id}")))?;
+    for session in sessions {
+        crate::evidence::aide::merge(&mut rec.aide_sessions, session.clone());
+    }
+    save_snapshot(data, rec)
+}
+
+fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
+    crate::evidence::aide::checkpoint(&mut rec.checkpoint.evidence, &rec.aide_sessions);
     super::step_summary::normalize_steps(&mut rec.steps);
+    super::context::refresh(&mut rec);
     let bytes = serde_json::to_vec_pretty(&rec).map_err(std::io::Error::other)?;
+    let dir = dir(data);
     let tmp = dir.join(format!("{}.json.tmp", rec.id));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(tmp, dir.join(format!("{}.json", rec.id)))
@@ -399,6 +460,7 @@ pub fn load(data: &Path, id: &str) -> Option<TaskRecord> {
     match serde_json::from_slice::<TaskRecord>(&bytes) {
         Ok(mut rec) => {
             super::step_summary::normalize_steps(&mut rec.steps);
+            super::context::refresh(&mut rec);
             Some(rec)
         }
         Err(error) => {
@@ -691,6 +753,7 @@ pub struct JobEvent<'a> {
     pub parent: &'a str,
     pub from: &'a str,
     pub runner: &'a str,
+    pub execution_device: &'a str,
     pub phase: &'a str,
     pub text: &'a str,
     pub result: &'a str,
@@ -1152,6 +1215,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     if !confirmation_review {
         rec.runner = ev.runner.to_string();
+        rec.execution_device = ev.execution_device.to_string();
     }
     if ev.phase == "cleared" {
         rec.pending.clear();
@@ -1702,12 +1766,16 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             task.cursor = rec.cursor;
             task.steps = rec.steps.clone();
             task.goal = rec.goal.clone();
+            task.goal
+                .push_str(&crate::evidence::aide::block(&rec.aide_sessions));
             task.scope_note = rec.scope_note.clone();
             task.no_go = rec.no_go.clone();
             task.acceptance = rec.acceptance.clone();
             task.acceptance_result = rec.acceptance_result.clone();
             task.confirmation = rec.confirmation.clone();
             task.iteration = rec.iteration.or(task.iteration);
+            task.execution_device = rec.execution_device.clone();
+            task.context_bytes = super::context::measured_bytes(rec);
             if super::control::pending_confirmation(rec).is_some() {
                 task.runner = rec.runner.clone();
                 task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
@@ -1755,6 +1823,8 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             peer,
             from: row.from.clone(),
             runner: row.runner.clone(),
+            execution_device: String::new(),
+            context_bytes: None,
             title,
             status: row.phase.clone(),
             result: crate::agent::prompt::clip_ends(&row.result, 2000),

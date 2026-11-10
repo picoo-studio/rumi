@@ -247,6 +247,7 @@ impl Inner {
                         parent: &job.parent,
                         from: &job.asker,
                         runner: &runner,
+                        execution_device: &job.execution_device,
                         phase,
                         text: &job.text,
                         result,
@@ -317,9 +318,11 @@ impl Inner {
                             == Some(&task.id)
                 }) {
                     task.job_id = active.id.clone();
+                    task.runner = shown_runner(active);
                     task.status = "inflight".into();
                 }
                 if let Some(job) = self.jobs.get(&task.job_id) {
+                    task.execution_device = job.execution_device.clone();
                     task.priority = job.priority;
                     task.resources = job.resources.clone();
                     if job.life == Life::Queued {
@@ -1353,6 +1356,7 @@ impl Inner {
                 asker: asker.to_string(),
                 runner: runner.to_string(),
                 host,
+                execution_device: String::new(),
                 to,
                 goal: flags.goal.unwrap_or_else(|| text.clone()),
                 text,
@@ -1434,6 +1438,7 @@ impl Inner {
             }
         }
         self.schedule();
+        self.preview_task_context(&job_id);
         Some(job_id)
     }
 
@@ -1442,12 +1447,90 @@ impl Inner {
             return;
         };
         let queued = job.life == Life::Queued;
-        let Some(host) = self.runner_host(&shown_runner(job)) else {
-            return;
-        };
         if queued && !self.eligible(job) {
             return;
         }
+        let asker = job.asker.clone();
+        let (host, request) = match self.job_request(id) {
+            Ok(Some(request)) => request,
+            Ok(None) => return,
+            Err(message) => {
+                crate::log_err(&self.data, &message);
+                self.send_person(
+                    &asker,
+                    &ServerMsg::Err {
+                        message: message.clone(),
+                    },
+                );
+                if let Some(job) = self.jobs.remove(id) {
+                    self.settle(
+                        job,
+                        Phase::Error,
+                        format!("{}{message}", crate::agent::copilot::STARTUP_FAILED),
+                    );
+                }
+                return;
+            }
+        };
+        let job = self.jobs.get_mut(id).unwrap();
+        job.life = Life::Inflight;
+        job.host = host.clone();
+        job.execution_device = self
+            .seats
+            .get(&host)
+            .map(|seat| seat.device.clone())
+            .unwrap_or_default();
+        if queued {
+            if let Err(message) = self.save_queue() {
+                let job = self.jobs.get_mut(id).unwrap();
+                job.life = Life::Queued;
+                job.execution_device.clear();
+                self.send_person(&asker, &ServerMsg::Err { message });
+                return;
+            }
+            self.remember_job(id, "inflight", "");
+        }
+        if let ServerMsg::Job { text, .. } = &request {
+            self.update_status(
+                id,
+                format!(
+                    "{} 正在处理（准备处理 {}；等待接通）",
+                    shown_runner(self.jobs.get(id).unwrap()),
+                    crate::agent::copilot::one_line(text),
+                ),
+            );
+        }
+        self.send_to(&host, &request);
+    }
+
+    fn preview_task_context(&mut self, id: &str) {
+        let Some(job) = self.jobs.get(id) else {
+            return;
+        };
+        if job.life != Life::Queued || job.chat || job.foreground {
+            return;
+        }
+        match self.job_request(id) {
+            Ok(Some((host, request))) => self.send_to(
+                &host,
+                &ServerMsg::ContextPreview {
+                    job: Box::new(request),
+                },
+            ),
+            Ok(None) => {}
+            Err(error) => {
+                crate::log_err(&self.data, &error);
+            }
+        }
+    }
+
+    fn job_request(&self, id: &str) -> Result<Option<(String, ServerMsg)>, String> {
+        let Some(job) = self.jobs.get(id) else {
+            return Ok(None);
+        };
+        let Some(host) = self.runner_host(&shown_runner(job)) else {
+            return Ok(None);
+        };
         let runner = job.runner.clone();
         let voice = if let Some(voice) = self.qualified_voice(&runner) {
             voice
@@ -1484,32 +1567,9 @@ impl Inner {
                 .get(if voice.is_empty() { &runner } else { &voice })
                 .filter(|m| !m.cwd.is_empty())
                 .map(|m| Path::new(&m.cwd));
-            match crate::evidence::Store::new(&self.data).inject_for(
-                cwd,
-                &shown_runner(job),
-                task_id,
-                text.clone(),
-            ) {
-                Ok(injected) => text = injected,
-                Err(error) => {
-                    let message = format!("任务 {id} 证据索引读取失败：{error}");
-                    crate::log_err(&self.data, &message);
-                    self.send_person(
-                        &asker,
-                        &ServerMsg::Err {
-                            message: message.clone(),
-                        },
-                    );
-                    if let Some(job) = self.jobs.remove(id) {
-                        self.settle(
-                            job,
-                            Phase::Error,
-                            format!("{}{message}", crate::agent::copilot::STARTUP_FAILED),
-                        );
-                    }
-                    return;
-                }
-            }
+            text = crate::evidence::Store::new(&self.data)
+                .inject_for(cwd, &shown_runner(job), task_id, text.clone())
+                .map_err(|error| format!("任务 {id} 证据索引读取失败：{error}"))?;
         }
         let mut transcript = self.transcript(scope, &asker, &runner);
         if scope == Scope::Room {
@@ -1548,19 +1608,15 @@ impl Inner {
                 .to_string(),
             });
         }
-        if let Some(job) = self.jobs.get_mut(id) {
-            job.life = Life::Inflight;
-            job.host = host.clone();
-        }
-        if queued {
-            if let Err(message) = self.save_queue() {
-                self.jobs.get_mut(id).unwrap().life = Life::Queued;
-                self.send_person(&asker, &ServerMsg::Err { message });
-                return;
+        if !chat && !foreground {
+            if let Some(task_id) = crate::jobs::task::owner(&self.data, id) {
+                if let Some(rec) = crate::jobs::task::load(&self.data, &task_id) {
+                    transcript.push(Line {
+                        from: crate::jobs::context::STATE_FROM.into(),
+                        text: crate::jobs::context::task_state(&rec),
+                    });
+                }
             }
-        }
-        if queued {
-            self.remember_job(id, "inflight", "");
         }
         let prior = if rumi && !review && !task && !chat && !progress_query {
             self.peer_progress(id, &runner)
@@ -1574,17 +1630,9 @@ impl Inner {
         } else {
             crate::agent::backends::duty(&self.data, &voice).unwrap_or_default()
         };
-        self.update_status(
-            id,
-            format!(
-                "{} 正在处理（准备处理 {}；等待接通）",
-                shown_runner(self.jobs.get(id).unwrap()),
-                crate::agent::copilot::one_line(&text)
-            ),
-        );
-        self.send_to(
-            &host,
-            &ServerMsg::Job {
+        Ok(Some((
+            host,
+            ServerMsg::Job {
                 job_id: id.to_string(),
                 scope,
                 asker,
@@ -1602,7 +1650,7 @@ impl Inner {
                 task,
                 foreground,
             },
-        );
+        )))
     }
 
     pub(super) fn peer_progress(&self, id: &str, runner: &str) -> String {

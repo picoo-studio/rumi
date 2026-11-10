@@ -89,6 +89,8 @@ pub(super) fn bookings(items: &[CronItem], now: i64) -> Vec<Task> {
                 c.runner.clone()
             },
             title: format!("预约 {} · {}", hhmm(c.next_run), c.name),
+            execution_device: String::new(),
+            context_bytes: None,
             status: "scheduled".into(),
             result: String::new(),
             updated_ms: c.next_run.max(0) as u64,
@@ -711,6 +713,8 @@ mod tests {
                 status: "queued".into(),
                 scope: Scope::Room,
                 runner: "worker".into(),
+                execution_device: String::new(),
+                context_bytes: None,
                 job_id: String::new(),
                 jobs: Vec::new(),
                 peer: None,

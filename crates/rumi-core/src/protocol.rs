@@ -9,6 +9,11 @@ pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const RUMI: &str = "rumi-bot";
 
 pub fn is_rumi(name: &str) -> bool {
+    let name = if is_device_agent_target(name) {
+        name.rsplit('/').next().unwrap_or(name)
+    } else {
+        name
+    };
     matches!(name, RUMI | "rumi" | "copilot")
 }
 
@@ -212,6 +217,14 @@ pub enum ClientMsg {
         action: String,
         target: String,
         result: String,
+    },
+    TaskContext {
+        job_id: String,
+        base: String,
+        state: String,
+        context_bytes: u64,
+        #[serde(default)]
+        preview: bool,
     },
     Join {
         name: String,
@@ -522,6 +535,9 @@ pub enum ServerMsg {
         to: Option<String>,
         text: String,
         ts: u64,
+    },
+    ContextPreview {
+        job: Box<ServerMsg>,
     },
     Job {
         job_id: String,
@@ -983,6 +999,11 @@ pub struct Task {
     pub peer: Option<String>,
     pub from: String,
     pub runner: String,
+    /// Device of the execution connection selected by the hub; empty if unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub execution_device: String,
+    #[serde(default)]
+    pub context_bytes: Option<u64>,
     pub title: String,
     pub status: String,
     pub result: String,
@@ -1638,6 +1659,34 @@ mod libc_tm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_rumi_recognizes_qualified_agents_without_accepting_malformed_targets() {
+        for alias in [RUMI, "rumi", "copilot"] {
+            assert!(is_rumi(alias));
+            for (owner, device) in [
+                ("fiction-owner", "fiction-device"),
+                ("fiction owner", "fiction/device"),
+            ] {
+                assert!(is_rumi(&device_agent_target(owner, device, alias)));
+            }
+        }
+        for name in [
+            "fiction-worker",
+            "fiction-owner/fiction-device/fiction-worker",
+            "rumi-bot/fiction-device/fiction-worker",
+            "fiction-owner/rumi-bot/fiction-worker",
+            "fiction-owner/rumi-bot",
+            "/fiction-device/rumi-bot",
+            "fiction-owner//rumi-bot",
+            "fiction-owner/fiction-device/extra/rumi-bot",
+            "fiction owner/fiction-device/rumi-bot",
+            "@fiction-owner/fiction-device/rumi-bot",
+            "fiction-owner/fiction-device/rumi-bot\n",
+        ] {
+            assert!(!is_rumi(name), "{name:?}");
+        }
+    }
 
     #[test]
     fn acceptance_records_require_text_verdict_and_evidence_without_a_conclusion() {

@@ -3,6 +3,52 @@
 use super::*;
 
 impl Inner {
+    fn on_task_context(
+        &mut self,
+        name: &str,
+        job_id: &str,
+        base: String,
+        state: &str,
+        context_bytes: u64,
+        preview: bool,
+    ) -> String {
+        if preview
+            && !self
+                .jobs
+                .get(job_id)
+                .is_some_and(|job| job.life == Life::Queued)
+        {
+            return name.into();
+        }
+        let valid = self.jobs.get(job_id).is_some_and(|job| {
+            if preview {
+                self.runner_host(&shown_runner(job)).as_deref() == Some(name)
+                    && job.life == Life::Queued
+            } else {
+                job_host(job) == name && job.life == Life::Inflight
+            }
+        });
+        let result = (|| -> Result<(), String> {
+            if !valid {
+                return Err("上下文报告不属于当前执行".into());
+            }
+            if crate::jobs::context::assemble(&base, state).len() as u64 != context_bytes {
+                return Err("上下文报告字节数不一致".into());
+            }
+            let id =
+                crate::jobs::task::owner(&self.data, job_id).ok_or("上下文报告缺少关联任务")?;
+            crate::jobs::task::record_context(&self.data, &id, base)
+                .map_err(|error| error.to_string())
+        })();
+        if let Err(message) = result {
+            crate::log_err(&self.data, &message);
+            self.send_to(name, &ServerMsg::Err { message });
+        } else {
+            self.publish_tasks();
+        }
+        name.into()
+    }
+
     fn submit_task_answer(&mut self, name: &str, who: &str, answer: crate::protocol::TaskAnswer) {
         let reply = self.answer_task(who, &answer);
         self.send_to(
@@ -32,14 +78,9 @@ impl Inner {
         if job_host(job) != name || job.life != Life::Inflight {
             return name.to_string();
         }
-        if let Err(error) = crate::jobs::task::record_tool_event(
-            &self.data,
-            job_id,
-            action,
-            target,
-            result,
-            &job.runner,
-        ) {
+        if let Err(error) =
+            crate::agent::aide_poll::record(&self.data, job_id, action, target, result, &job.runner)
+        {
             crate::log_err(&self.data, &error);
         }
         self.publish_tasks();
@@ -371,6 +412,15 @@ impl Inner {
                         },
                     );
                 }
+            }
+            ClientMsg::TaskContext {
+                job_id,
+                base,
+                state,
+                context_bytes,
+                preview,
+            } => {
+                self.on_task_context(name, &job_id, base, &state, context_bytes, preview);
             }
             ClientMsg::TaskEvent {
                 job_id,
@@ -821,6 +871,13 @@ impl Inner {
 
     pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {
         match msg {
+            ClientMsg::TaskContext {
+                job_id,
+                base,
+                state,
+                context_bytes,
+                preview,
+            } => self.on_task_context(name, &job_id, base, &state, context_bytes, preview),
             ClientMsg::TaskEvent {
                 job_id,
                 action,
@@ -1036,6 +1093,9 @@ impl Inner {
             let _ = crate::agent::backends::duty(&self.data, name);
         }
         names.extend(self.device_backends().into_iter().map(|row| row.name));
+        if explicit.is_none() {
+            names.retain(|name| !name.contains('/'));
+        }
         if let Some(name) = explicit.as_deref() {
             if !crate::protocol::is_rumi(name) {
                 let _ = crate::agent::backends::duty(&self.data, name);
@@ -1053,7 +1113,7 @@ impl Inner {
             |name| self.counts(name),
             |name| {
                 let host = self.runner_host(name)?;
-                if background.len() >= crate::protocol::BACKGROUND_SLOTS
+                if self.node_background_count(&host) >= self.node_background_limit(&host).ok()?
                     || background
                         .iter()
                         .any(|job| resources.iter().any(|key| job.resources.contains(key)))
@@ -1115,6 +1175,157 @@ mod runner_selection_tests {
                 depends_on: Vec::new(),
             },
         );
+    }
+
+    #[tokio::test]
+    async fn queued_context_preview_measures_a_first_task_without_starting_it() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let host = join(&mut inner, "fiction-copper");
+            let other = join(&mut inner, "fiction-indigo");
+            let target = crate::protocol::device_agent_target(
+                "fiction-pilot",
+                "fiction-copper",
+                "fiction-pilot",
+            );
+            task(&mut inner, &host, &target, &["fiction-resource"]);
+            task(&mut inner, &host, &target, &["fiction-resource"]);
+            let id = inner
+                .jobs
+                .values()
+                .find(|job| job.life == Life::Queued)
+                .unwrap()
+                .id
+                .clone();
+            let task_id = crate::jobs::task::owner(&data, &id).unwrap();
+            let rec = crate::jobs::task::load(&data, &task_id).unwrap();
+            assert!(rec.context_base.is_none());
+            let messages: Vec<ServerMsg> = inner.clients[&host]
+                .inner
+                .lock()
+                .unwrap()
+                .q
+                .iter()
+                .map(|item| serde_json::from_slice(&item.frame[4..]).unwrap())
+                .collect();
+            let request = messages
+                .into_iter()
+                .find_map(|msg| match msg {
+                    ServerMsg::ContextPreview { job }
+                        if matches!(&*job,
+                    ServerMsg::Job { job_id, .. } if job_id == &id) =>
+                    {
+                        Some(*job)
+                    }
+                    _ => None,
+                })
+                .expect("queued first task must request execution-side preparation");
+            let ServerMsg::Job {
+                transcript, text, ..
+            } = request
+            else {
+                unreachable!()
+            };
+            assert!(text.contains("fiction task"));
+            let state = transcript
+                .iter()
+                .find(|line| line.from == crate::jobs::context::STATE_FROM)
+                .unwrap()
+                .text
+                .clone();
+            assert_eq!(state, crate::jobs::context::task_state(&rec));
+            let base = "fictional prepared executor role\nfictional evidence\n";
+            let bytes = crate::jobs::context::assemble(base, &state).len() as u64;
+            inner.on_client(
+                &other,
+                ClientMsg::TaskContext {
+                    job_id: id.clone(),
+                    base: base.into(),
+                    state: state.clone(),
+                    context_bytes: bytes,
+                    preview: true,
+                },
+            );
+            assert!(crate::jobs::task::load(&data, &task_id)
+                .unwrap()
+                .context_base
+                .is_none());
+            inner.on_client(
+                &host,
+                ClientMsg::TaskContext {
+                    job_id: id.clone(),
+                    base: base.into(),
+                    state,
+                    context_bytes: bytes,
+                    preview: true,
+                },
+            );
+            let saved = crate::jobs::task::load(&data, &task_id).unwrap();
+            assert_eq!(saved.context_bytes, bytes);
+            assert_eq!(saved.context_base.as_deref(), Some(base));
+            assert!(inner.jobs[&id].life == Life::Queued);
+            assert!(inner.jobs[&id].execution_device.is_empty());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_context_report_requires_the_running_host_and_exact_bytes() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let host = join(&mut inner, "fiction-copper");
+            let other = join(&mut inner, "fiction-indigo");
+            let target = crate::protocol::device_agent_target(
+                "fiction-pilot",
+                "fiction-copper",
+                "fiction-pilot",
+            );
+            task(&mut inner, &host, &target, &[]);
+            let id = inner.jobs.values().next().unwrap().id.clone();
+            let task_id = crate::jobs::task::owner(&data, &id).unwrap();
+            let rec = crate::jobs::task::load(&data, &task_id).unwrap();
+            let state = crate::jobs::context::task_state(&rec);
+            let base = "fictional executor role\nfictional prior\n虚构证据\n";
+            let bytes = crate::jobs::context::assemble(base, &state).len() as u64;
+            for (sender, size) in [(&other, bytes), (&host, bytes + 1)] {
+                inner.on_client(
+                    sender,
+                    ClientMsg::TaskContext {
+                        job_id: id.clone(),
+                        base: base.into(),
+                        state: state.clone(),
+                        context_bytes: size,
+                        preview: false,
+                    },
+                );
+                assert!(crate::jobs::task::load(&data, &task_id)
+                    .unwrap()
+                    .context_base
+                    .is_none());
+            }
+            inner.on_client(
+                &host,
+                ClientMsg::TaskContext {
+                    job_id: id,
+                    base: base.into(),
+                    state,
+                    context_bytes: bytes,
+                    preview: false,
+                },
+            );
+            let saved = crate::jobs::task::load(&data, &task_id).unwrap();
+            assert_eq!(saved.context_base.as_deref(), Some(base));
+            assert_eq!(saved.context_bytes, bytes);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]

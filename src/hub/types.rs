@@ -71,6 +71,8 @@ pub(super) struct Job {
     pub(super) runner: String,
     /// Client that actually runs the job. Empty means runner is that client.
     pub(super) host: String,
+    #[serde(default)]
+    pub(super) execution_device: String,
     pub(super) to: Option<String>,
     pub(super) text: String,
     #[serde(skip)]

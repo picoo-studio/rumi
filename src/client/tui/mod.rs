@@ -385,6 +385,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         net_tx = Some(sx);
                         let notes = tx.clone();
                         tokio::spawn(net_loop(read, write, sr, notes));
+                        retain_replayable(&mut queue, &ui.name);
                         let pump = pump_job(
                             &mut inflight,
                             &mut queue,
@@ -454,6 +455,23 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 crate::log_err_here(&format!("压缩结果发送失败：{e}"));
                             }
                         });
+                    }
+                } else if let ServerMsg::ContextPreview { job } = msg {
+                    if let Some(net) = net_tx.clone() {
+                        if let Some(req) = JobReq::from_server(*job, &ui.name) {
+                            let dir = voice_dir(&ui, &req.voice, &cwd);
+                            let role = voice_context(&ui, &req.voice);
+                            tokio::spawn(super::execution::preview_context(
+                                req,
+                                net,
+                                bin.clone(),
+                                dir,
+                                role,
+                                true,
+                            ));
+                        } else {
+                            crate::log_err_here("上下文预备计量缺少任务请求");
+                        }
                     }
                 } else if matches!(msg, ServerMsg::Job { .. }) {
                     let req = JobReq::from_server(msg, &ui.name).expect("job frame");
@@ -625,6 +643,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     mark_reissue(&mut job);
                     queue.push_back(job);
                 }
+                retain_replayable(&mut queue, &ui.name);
                 ui.queued = queue.len();
                 let path = crate::log_err(&opts.data, &format!("连接断了: {why}"));
                 let shown = format!("连接断了: {why}");

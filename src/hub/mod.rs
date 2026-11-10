@@ -112,7 +112,6 @@ pub async fn start_hub(
     let editors = load_editors(&data);
     let mounts = load_mounts(&data);
     let jobs = scheduler::load_queue(&data)?;
-    crate::jobs::task::reconcile(&data)?;
     let seq = jobs
         .values()
         .map(|job| job.seq)
@@ -146,6 +145,11 @@ pub async fn start_hub(
         route_epoch: 0,
         machine: cron::machine_names(),
     }));
+    {
+        let mut state = inner.lock().await;
+        state.settle_answered_confirmations();
+        crate::jobs::task::reconcile(&state.data)?;
+    }
     tokio::spawn(cron::run_ticks(Arc::downgrade(&inner)));
     let (shutdown, mut flag) = watch::channel(false);
     let hub = inner.clone();

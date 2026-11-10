@@ -775,6 +775,213 @@ async fn answered_confirmation_does_not_replace_missing_or_failed_original_verif
 }
 
 #[tokio::test]
+async fn answered_confirmation_with_cleared_history_keeps_fiction_continuation() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        let root = blocked_task(&mut inner);
+        let mut cleared = root.clone();
+        cleared.id = nid();
+        cleared.parent = root.id.clone();
+        inner.archive(&cleared, "cleared", "虚构旧轮已清理");
+        let mut source = root.clone();
+        source.id = nid();
+        source.parent = cleared.id.clone();
+        inner.archive(&source, "blocked", "等待虚构材料");
+        let mut record = task::load(&data, &root.id).unwrap();
+        record.status = TaskStatus::Blocked;
+        record.confirmation = Some(question(&source));
+        task::save(&data, &record).unwrap();
+        inner.clients.remove(&root.runner);
+        let answer = TaskAnswer {
+            task_id: root.id.clone(),
+            question_id: source.id.clone(),
+            version: "fiction-version".into(),
+            submission_id: "fiction-cleared-answer".into(),
+            text: "虚构星砂已备齐".into(),
+            ..Default::default()
+        };
+        inner.answer_task("fiction-owner", &answer).unwrap();
+        let queued = task::load(&data, &root.id).unwrap();
+        assert_eq!(queued.status, TaskStatus::Queued);
+        assert_eq!(queued.pending.len(), 1, "离线执行者须保留持久续跑待办");
+        inner.clients.insert(root.runner.clone(), Outbox::new());
+        let mut record = task::load(&data, &root.id).unwrap();
+        record.depends_on = vec!["fiction-missing-dependency".into()];
+        task::save(&data, &record).unwrap();
+        inner.answer_task("fiction-owner", &answer).unwrap();
+        let next = inner.jobs.values().next().unwrap();
+        assert_eq!(inner.jobs.len(), 1);
+        assert_eq!(next.parent, source.id);
+        assert_eq!(next.submission_id, answer.submission_id);
+        assert!(next.life == Life::Queued);
+        assert!(super::scheduler::load_queue(&data)
+            .unwrap()
+            .contains_key(&next.id));
+        assert!(task::load(&data, &root.id).unwrap().pending.is_empty());
+        inner.answer_task("fiction-owner", &answer).unwrap();
+        assert_eq!(inner.jobs.len(), 1, "重复回答不得重复入队");
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn startup_repairs_answered_fiction_queued_shell_without_restarting_live_hub() {
+    for completed in [false, true] {
+        let original = hub().await;
+        let data;
+        let id;
+        {
+            let mut inner = original.inner.lock().await;
+            data = inner.data.clone();
+            let root = blocked_task(&mut inner);
+            id = root.id.clone();
+            inner.archive(&root, "accepted", "虚构旧轮结果");
+            let mut record = task::load(&data, &id).unwrap();
+            record.status = TaskStatus::Queued;
+            let mut confirmation = question(&root);
+            confirmation.answer = Some(TaskAnswer {
+                task_id: id.clone(),
+                question_id: root.id.clone(),
+                version: "fiction-version".into(),
+                submission_id: format!("fiction-shell-answer-{id}"),
+                text: "虚构月石已备齐".into(),
+                ..Default::default()
+            });
+            record.confirmation = Some(confirmation);
+            record.acceptance = vec!["虚构月石核验".into()];
+            if completed {
+                record.acceptance_result = vec![crate::protocol::AcceptanceResult {
+                    text: record.acceptance[0].clone(),
+                    result: "pass".into(),
+                    evidence: "虚构月石记录已核对".into(),
+                    step: 0,
+                }];
+            }
+            task::save(&data, &record).unwrap();
+            assert!(record.pending.is_empty());
+            assert!(inner.jobs.is_empty());
+            assert!(super::scheduler::load_queue(&data).unwrap().is_empty());
+        }
+        original.shutdown().await;
+        let restored = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = restored.inner.lock().await;
+            let repaired = task::load(&data, &id).unwrap();
+            if completed {
+                assert_eq!(repaired.status, TaskStatus::Done);
+                assert!(repaired.pending.is_empty());
+            } else {
+                assert_eq!(repaired.status, TaskStatus::Queued);
+                assert_eq!(repaired.pending.len(), 1);
+                inner.clients.insert("fiction-worker".into(), Outbox::new());
+                inner.schedule();
+                assert_eq!(inner.jobs.len(), 1);
+                assert_eq!(task::load(&data, &id).unwrap().status, TaskStatus::Running);
+            }
+            inner.schedule();
+            assert_eq!(inner.jobs.len(), usize::from(!completed));
+        }
+        restored.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn startup_marks_unrecoverable_answered_fiction_shell_paused_with_error() {
+    let data = std::env::temp_dir().join(format!("rumi-pending-fiction-{}", nid()));
+    let mut record = task::TaskRecord {
+        id: "fiction-missing-execution-chain".into(),
+        status: TaskStatus::Queued,
+        ..Default::default()
+    };
+    record.confirmation = Some(TaskConfirmation {
+        question: TaskQuestion::default(),
+        answer: Some(TaskAnswer {
+            submission_id: "fiction-missing-chain-answer".into(),
+            ..Default::default()
+        }),
+        step: 0,
+        withdrawn: false,
+    });
+    task::save(&data, &record).unwrap();
+    let restored = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let repaired = task::load(&data, &record.id).unwrap();
+    assert_eq!(repaired.status, TaskStatus::Paused);
+    assert!(repaired.result.contains("执行链不完整"));
+    assert!(repaired.pending.is_empty());
+    restored.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn answered_fiction_recovery_preserves_explicit_stop_pause_delete_and_withdrawal() {
+    let original = hub().await;
+    let data;
+    let mut records = Vec::new();
+    {
+        let mut inner = original.inner.lock().await;
+        data = inner.data.clone();
+        for state in ["paused", "cancelled", "deleted", "withdrawn"] {
+            let root = blocked_task(&mut inner);
+            let mut record = task::load(&data, &root.id).unwrap();
+            record.status = match state {
+                "paused" => TaskStatus::Paused,
+                "cancelled" => TaskStatus::Cancelled,
+                _ => TaskStatus::Queued,
+            };
+            record.deleted = state == "deleted";
+            let mut confirmation = question(&root);
+            confirmation.withdrawn = state == "withdrawn";
+            confirmation.answer = Some(TaskAnswer {
+                task_id: root.id.clone(),
+                question_id: root.id.clone(),
+                version: "fiction-version".into(),
+                submission_id: format!("fiction-protected-{}", root.id),
+                text: "虚构旧回答".into(),
+                ..Default::default()
+            });
+            record.confirmation = Some(confirmation);
+            task::save(&data, &record).unwrap();
+            records.push(record);
+        }
+        inner.schedule();
+        assert!(inner.jobs.is_empty());
+        for record in &records {
+            assert_eq!(task::load(&data, &record.id).unwrap(), *record);
+        }
+    }
+    original.shutdown().await;
+    let restored = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    {
+        let mut inner = restored.inner.lock().await;
+        inner.clients.insert("fiction-worker".into(), Outbox::new());
+        inner.schedule();
+        assert!(inner.jobs.is_empty());
+        for record in &records {
+            let current = task::load(&data, &record.id).unwrap();
+            assert!(current.pending.is_empty());
+            assert_eq!(current.confirmation, record.confirmation);
+            assert_eq!(current.deleted, record.deleted);
+            if matches!(record.status, TaskStatus::Paused | TaskStatus::Cancelled) {
+                assert_eq!(current.status, record.status);
+            }
+        }
+    }
+    restored.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
 async fn answered_confirmation_queues_and_dispatches_unfinished_fiction_task() {
     let hub = hub().await;
     let data;

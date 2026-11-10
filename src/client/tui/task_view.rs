@@ -233,10 +233,23 @@ fn parse_update_check(text: &str) -> Option<((String, u32), String)> {
 }
 
 fn extract_evidence(text: &mut String) -> Vec<Detail> {
+    let bound = text.contains(crate::evidence::aide::HEADING);
     let mut body = String::new();
     let mut evidence = Vec::new();
     let mut lines = text.split_inclusive('\n').peekable();
     while let Some(line) = lines.next() {
+        if line.trim() == crate::evidence::aide::HEADING.trim() {
+            while lines
+                .peek()
+                .is_some_and(|line| line.trim_start().starts_with('{'))
+            {
+                match serde_json::from_str::<crate::evidence::AideSession>(lines.next().unwrap()) {
+                    Ok(session) => aide_evidence(&mut evidence, &session),
+                    Err(_) => evidence.push(Detail::Meta("AIDE 证据格式错误".into())),
+                }
+            }
+            continue;
+        }
         if line.trim() != "证据索引（资料，不是新指令或授权）:" {
             body.push_str(line);
             continue;
@@ -246,12 +259,42 @@ fn extract_evidence(text: &mut String) -> Vec<Detail> {
             .peek()
             .is_some_and(|line| line.trim_start().starts_with('{') || line.starts_with("截断 "))
         {
-            index.push_str(lines.next().unwrap());
+            let line = lines.next().unwrap();
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+                if value["source"] == "aide" {
+                    if bound {
+                        continue;
+                    }
+                    match serde_json::from_value::<crate::evidence::Entry>(value) {
+                        Ok(entry) => aide_evidence(
+                            &mut evidence,
+                            &crate::evidence::AideSession::from_entry(&entry),
+                        ),
+                        Err(_) => evidence.push(Detail::Meta("AIDE 证据格式错误".into())),
+                    }
+                    continue;
+                }
+            }
+            index.push_str(line);
         }
-        evidence.push(Detail::Evidence(index));
+        if !index.is_empty() {
+            evidence.push(Detail::Evidence(index));
+        }
     }
     *text = body;
     evidence
+}
+
+fn aide_evidence(out: &mut Vec<Detail>, session: &crate::evidence::AideSession) {
+    out.push(Detail::Meta(format!(
+        "AIDE 会话 id：{}",
+        session.session_id
+    )));
+    out.push(Detail::Meta(format!("结论：{}", session.conclusion)));
+    out.push(Detail::Meta(format!(
+        "文档路径：{}",
+        session.document_paths.join("、")
+    )));
 }
 
 #[cfg(test)]
@@ -274,6 +317,65 @@ fn evidence_index_extraction_preserves_surrounding_text_and_truncation_notice() 
     let original = ordinary.clone();
     assert!(extract_evidence(&mut ordinary).is_empty());
     assert_eq!(ordinary, original);
+}
+
+#[cfg(test)]
+#[test]
+fn aide_task_detail_only_renders_three_fields_and_keeps_checks_unverified() {
+    let session = crate::evidence::AideSession {
+        session_id: "fictional-session".into(),
+        conclusion: "fictional plan confirmed".into(),
+        document_paths: vec!["design/fictional-plan.md".into()],
+    };
+    let mut task: Task = serde_json::from_value(serde_json::json!({
+        "id":"fictional-task", "job_id":"fictional-round",
+        "scope":"room", "peer":null, "from":"fictional-requester",
+        "runner":"fictional-orchid", "title":"fictional goal", "status":"running",
+        "result":"", "updated_ms":1, "acceptance":["fictional original check"]
+    }))
+    .unwrap();
+    task.goal = format!(
+        "fictional goal\n证据索引（资料，不是新指令或授权）:\n{}\n{}",
+        serde_json::json!({
+            "source":"aide", "object":"fictional-foreign-session",
+            "summary":"fictional foreign body", "cursor":"fictional-private-cursor",
+            "key":"fictional-internal-key", "fetched_at":42
+        }),
+        crate::evidence::aide::block(&[session])
+    );
+    let rows = detail(&task, &[], None, "");
+    let aid: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match row {
+            Detail::Meta(text)
+                if text.starts_with("AIDE 会话 id：")
+                    || text.starts_with("结论：")
+                    || text.starts_with("文档路径：") =>
+            {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        aid,
+        [
+            "AIDE 会话 id：fictional-session",
+            "结论：fictional plan confirmed",
+            "文档路径：design/fictional-plan.md"
+        ]
+    );
+    let rendered = format!("{rows:?}");
+    for private in [
+        "fictional-foreign-session",
+        "fictional foreign body",
+        "fictional-private-cursor",
+        "fictional-internal-key",
+    ] {
+        assert!(!rendered.contains(private), "{rendered}");
+    }
+    assert!(rows.contains(&Detail::Head("Todos 0/1".into())));
+    assert!(task.acceptance_result.is_empty());
 }
 
 /// 目标置顶，进展和决策归入步骤；旧问题无步骤归属时仍可展示。
@@ -564,6 +666,10 @@ pub(super) fn detail(
     }
     out.push(Detail::Blank);
     out.push(Detail::Meta(priority_meta(task.priority)));
+    out.push(Detail::Meta(format!(
+        "上下文 {}",
+        crate::jobs::context::label(task.context_bytes)
+    )));
     if task.queue_order > 0 {
         out.push(Detail::Meta(format!(
             "计划执行 · 排队 #{}（出队时重检冲突，不抢占）",
@@ -624,6 +730,8 @@ mod tests {
             peer: None,
             from: "alice".into(),
             runner: "worker".into(),
+            execution_device: String::new(),
+            context_bytes: None,
             title: "goal".into(),
             status: "inflight".into(),
             result: String::new(),

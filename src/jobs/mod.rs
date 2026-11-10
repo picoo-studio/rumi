@@ -6,6 +6,7 @@
 //! 没有索引的旧 hist 仍能列出。
 
 pub mod archive_clean;
+pub mod context;
 pub mod control;
 pub mod cron;
 pub mod cron_expr;
@@ -196,6 +197,8 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
                 peer,
                 from: origin.from.clone(),
                 runner: row.runner.clone(),
+                execution_device: String::new(),
+                context_bytes: None,
                 title: crate::agent::prompt::clip_head(&origin.task, 600),
                 status: row.phase.clone(),
                 result: crate::agent::prompt::clip_ends(&row.result, 2000),

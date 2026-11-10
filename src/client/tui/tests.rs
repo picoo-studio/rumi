@@ -72,6 +72,8 @@ pub(in crate::client) fn job(text: &str) -> JobReq {
         chat: false,
         task: false,
         foreground: false,
+        context_state: None,
+        context_preview: false,
     }
 }
 
