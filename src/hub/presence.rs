@@ -124,21 +124,16 @@ impl Inner {
         self.clients.contains_key(name) || self.seats.values().any(|s| s.person == name)
     }
 
-    /// Socket that should run jobs for this name. The seat holding the name wins
-    /// when it is an agent; otherwise another agent device of that person.
+    /// An idle agent device of this person for an unqualified runner.
 
     pub(super) fn agent_socket(&self, person: &str) -> Option<String> {
-        if self.seats.get(person).is_some_and(|s| s.agent) && self.clients.contains_key(person) {
-            return Some(person.to_string());
-        }
-        let mut keys: Vec<String> = self
+        let keys: Vec<String> = self
             .seats
             .iter()
             .filter(|(k, s)| s.person == person && s.agent && self.clients.contains_key(k.as_str()))
             .map(|(k, _)| (*k).clone())
             .collect();
-        keys.sort();
-        keys.into_iter().next()
+        self.idle_runner_host(keys, false)
     }
 
     pub(super) fn device_list(&self) -> Vec<Device> {
@@ -234,14 +229,15 @@ impl Inner {
                 .as_ref()
                 .filter(|_| crate::agent::backends::duty(&self.data, RUMI).is_some())
                 .and_then(|person| {
-                    if self.clients.contains_key(person)
-                        && self.seats.get(person).is_none_or(|seat| seat.editor)
-                    {
-                        return Some(person.clone());
-                    }
-                    self.keys_of(person)
+                    let mut hosts: Vec<_> = self
+                        .keys_of(person)
                         .into_iter()
-                        .find(|key| self.seats.get(key).is_some_and(|seat| seat.editor))
+                        .filter(|key| self.seats.get(key).is_some_and(|seat| seat.editor))
+                        .collect();
+                    if self.clients.contains_key(person) && !self.seats.contains_key(person) {
+                        hosts.push(person.clone());
+                    }
+                    self.idle_runner_host(hosts, true)
                 });
         }
         if let Some(mount) = self.mounts.get(runner) {
@@ -251,11 +247,15 @@ impl Inner {
             if let Some(host) = self.registered_mount_host(runner) {
                 return host;
             }
-            return self
-                .clients
-                .contains_key(&mount.owner)
-                .then(|| mount.owner.clone())
-                .or_else(|| self.agent_socket(&mount.owner));
+            let mut hosts: Vec<_> = self
+                .keys_of(&mount.owner)
+                .into_iter()
+                .filter(|key| self.seats.get(key).is_some_and(|seat| seat.agent))
+                .collect();
+            if self.clients.contains_key(&mount.owner) && !self.seats.contains_key(&mount.owner) {
+                hosts.push(mount.owner.clone());
+            }
+            return self.idle_runner_host(hosts, false);
         }
         if let Some(key) = self.agent_socket(runner) {
             return Some(key);

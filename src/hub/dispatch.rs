@@ -1031,6 +1031,9 @@ impl Inner {
             let _ = crate::agent::backends::duty(&self.data, name);
         }
         names.extend(self.device_backends().into_iter().map(|row| row.name));
+        if explicit.is_none() {
+            names.retain(|name| !name.contains('/'));
+        }
         if let Some(name) = explicit.as_deref() {
             if !crate::protocol::is_rumi(name) {
                 let _ = crate::agent::backends::duty(&self.data, name);
@@ -1048,7 +1051,7 @@ impl Inner {
             |name| self.counts(name),
             |name| {
                 let host = self.runner_host(name)?;
-                if background.len() >= crate::protocol::BACKGROUND_SLOTS
+                if self.node_background_count(&host) >= self.node_background_limit(&host).ok()?
                     || background
                         .iter()
                         .any(|job| resources.iter().any(|key| job.resources.contains(key)))

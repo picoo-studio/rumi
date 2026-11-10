@@ -4,6 +4,34 @@ use super::*;
 use crate::client::runner::SESSION;
 
 impl Inner {
+    pub(super) fn idle_runner_host(&self, hosts: Vec<String>, editor: bool) -> Option<String> {
+        let mut hosts: Vec<_> = hosts
+            .into_iter()
+            .filter(|host| self.clients.contains_key(host) && !self.silent.contains(host))
+            .map(|host| self.execution_host(host, editor))
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        let mut ranked = Vec::new();
+        for host in hosts {
+            let limit = match self.node_background_limit(&host) {
+                Ok(limit) => limit,
+                Err(error) => {
+                    crate::log_err(&self.data, &error);
+                    return None;
+                }
+            };
+            let count = self.node_background_count(&host);
+            let generation = self
+                .seats
+                .get(&host)
+                .map(|seat| seat.gen)
+                .unwrap_or_default();
+            ranked.push((count >= limit, count, generation, host));
+        }
+        ranked.into_iter().min().map(|(_, _, _, host)| host)
+    }
+
     pub(super) fn register_device_mount(
         &mut self,
         host: &str,
@@ -32,17 +60,20 @@ impl Inner {
             return None;
         }
         Some(
-            self.seats
-                .iter()
-                .filter(|(host, seat)| {
-                    seat.agent
-                        && self.clients.contains_key(*host)
-                        && registrations.iter().any(|(_, person, device)| {
-                            person == &seat.person && device == &seat.device
-                        })
-                })
-                .min_by_key(|(_, seat)| seat.gen)
-                .map(|(host, _)| host.clone()),
+            self.idle_runner_host(
+                self.seats
+                    .iter()
+                    .filter(|(host, seat)| {
+                        seat.agent
+                            && self.clients.contains_key(*host)
+                            && registrations.iter().any(|(_, person, device)| {
+                                person == &seat.person && device == &seat.device
+                            })
+                    })
+                    .map(|(host, _)| host.clone())
+                    .collect(),
+                crate::protocol::is_rumi(name),
+            ),
         )
     }
 

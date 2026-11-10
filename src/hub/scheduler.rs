@@ -1,8 +1,16 @@
-//! One conversation lane and three non-preemptive background lanes.
+//! One conversation lane and non-preemptive background lanes per execution node.
+//! Optional `execution-nodes.json`: {"default":3,"nodes":{"owner/device":2}}.
+//! Missing limits use BACKGROUND_SLOTS; invalid or zero limits stop dispatch.
 
 use super::*;
 
-const BACKGROUND_LIMIT: usize = crate::protocol::BACKGROUND_SLOTS;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeLimits {
+    default: Option<usize>,
+    #[serde(default)]
+    nodes: HashMap<String, usize>,
+}
 
 pub(super) fn normalize_resources(resources: Vec<String>) -> Result<Vec<String>, String> {
     let mut keys = Vec::new();
@@ -43,6 +51,48 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
 }
 
 impl Inner {
+    pub(super) fn execution_node(&self, host: &str) -> String {
+        self.seats
+            .get(host)
+            .map(|seat| crate::protocol::device_agent_target(&seat.person, &seat.device, ""))
+            // Legacy sockets have no device identity and share the legacy pool.
+            .unwrap_or_default()
+    }
+
+    pub(super) fn node_background_count(&self, host: &str) -> usize {
+        let node = self.execution_node(host);
+        self.jobs
+            .values()
+            .filter(|job| {
+                job.life == Life::Inflight
+                    && !job.foreground
+                    && !job.chat
+                    && self.execution_node(&job.host) == node
+            })
+            .count()
+    }
+
+    pub(super) fn node_background_limit(&self, host: &str) -> Result<usize, String> {
+        let path = self.data.join("execution-nodes.json");
+        let limits = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<NodeLimits>(&bytes)
+                .map_err(|error| format!("节点执行位配置无效：{error}"))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(crate::protocol::BACKGROUND_SLOTS);
+            }
+            Err(error) => return Err(format!("节点执行位配置无法读取：{error}")),
+        };
+        if limits.default == Some(0) || limits.nodes.values().any(|limit| *limit == 0) {
+            return Err("节点执行位配置必须大于零".into());
+        }
+        Ok(limits
+            .nodes
+            .get(&self.execution_node(host))
+            .copied()
+            .or(limits.default)
+            .unwrap_or(crate::protocol::BACKGROUND_SLOTS))
+    }
+
     pub(super) fn validate_dependencies(
         &self,
         who: &str,
@@ -360,6 +410,181 @@ mod tests {
             .values()
             .filter(|job| job.life == Life::Inflight)
             .count()
+    }
+
+    fn node(inner: &mut Inner, device: &str, session: &str) -> String {
+        let (host, _) = inner
+            .join(
+                &Outbox::new(),
+                ClientMsg::Join {
+                    name: "fiction-node-owner".into(),
+                    token: String::new(),
+                    agent: true,
+                    editor: true,
+                    silent: false,
+                    device: device.into(),
+                    client_kind: ClientKind::Desktop,
+                    session: session.into(),
+                },
+            )
+            .unwrap();
+        let mount = crate::agent::backends::Mount {
+            owner: "fiction-node-owner".into(),
+            cwd: inner.data.display().to_string(),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(inner.data.join("agents")).unwrap();
+        std::fs::write(inner.data.join("agents/fiction-node-worker.md"), "worker").unwrap();
+        inner
+            .mounts
+            .insert("fiction-node-worker".into(), mount.clone());
+        inner.register_device_mount(&host, "fiction-node-worker", &mount);
+        host
+    }
+
+    fn target(device: &str) -> String {
+        crate::protocol::device_agent_target("fiction-node-owner", device, "fiction-node-worker")
+    }
+
+    #[tokio::test]
+    async fn node_pool_fourth_job_uses_idle_node_and_each_node_has_default_capacity() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = node(&mut inner, "a", "");
+            let b = node(&mut inner, "b", "");
+            for _ in 0..crate::protocol::BACKGROUND_SLOTS {
+                let id = submit(&mut inner, &target("a"), 0, &[]);
+                assert_eq!(inner.jobs[&id].host, a);
+            }
+            let pinned = submit(&mut inner, &target("a"), 0, &[]);
+            assert!(inner.jobs[&pinned].life == Life::Queued);
+            let automatic = inner.resolve_runner(None).unwrap();
+            assert!(
+                !automatic.contains('/'),
+                "automatic routing must not pin a device"
+            );
+            assert_eq!(inner.runner_host(&automatic), Some(b.clone()));
+            let fourth = submit(&mut inner, "fiction-node-worker", 0, &[]);
+            assert_eq!(inner.jobs[&fourth].host, b);
+            assert!(inner.jobs[&fourth].life == Life::Inflight);
+            for _ in 1..crate::protocol::BACKGROUND_SLOTS {
+                submit(&mut inner, "fiction-node-worker", 0, &[]);
+            }
+            assert_eq!(
+                inner.node_background_count(&a),
+                crate::protocol::BACKGROUND_SLOTS
+            );
+            assert_eq!(
+                inner.node_background_count(&b),
+                crate::protocol::BACKGROUND_SLOTS
+            );
+            let queued = submit(&mut inner, "fiction-node-worker", 0, &[]);
+            assert!(inner.jobs[&queued].life == Life::Queued);
+            assert!(inner.resolve_runner(None).is_err());
+            inner.jobs.remove(&fourth);
+            inner.schedule();
+            assert!(inner.jobs[&queued].life == Life::Inflight);
+            assert_eq!(inner.jobs[&queued].host, b);
+            assert!(inner.jobs[&pinned].life == Life::Queued);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn node_pool_offline_fallback_preserves_cross_node_resource_exclusion() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = node(&mut inner, "a", "");
+            let b = node(&mut inner, "b", "");
+            let first = submit(&mut inner, &target("a"), 0, &["shared"]);
+            let conflict = submit(&mut inner, &target("b"), 0, &["shared"]);
+            assert!(inner.jobs[&conflict].life == Life::Queued);
+            let movable = submit(&mut inner, "fiction-node-worker", 0, &[]);
+            assert_eq!(inner.jobs[&movable].host, b);
+            inner.clients.remove(&b);
+            inner.requeue_runner_host(&b);
+            inner.schedule();
+            assert_eq!(inner.jobs[&movable].host, a);
+            assert!(inner.jobs[&movable].life == Life::Inflight);
+            assert!(inner.runner_host(&target("b")).is_none());
+            assert!(inner.jobs[&conflict].life == Life::Queued);
+            node(&mut inner, "b", "");
+            inner.jobs.remove(&first);
+            inner.schedule();
+            assert!(inner.jobs[&conflict].life == Life::Inflight);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn node_pool_configuration_and_runner_tui_pair_share_capacity() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = node(&mut inner, "a", "");
+            let paired = node(&mut inner, "a", crate::client::runner::SESSION);
+            let b = node(&mut inner, "b", "");
+            assert_eq!(inner.execution_node(&a), inner.execution_node(&paired));
+            std::fs::write(
+                data.join("execution-nodes.json"),
+                r#"{"default":2,"nodes":{"fiction-node-owner/a":1}}"#,
+            )
+            .unwrap();
+            submit(&mut inner, &target("a"), 0, &[]);
+            let pinned = submit(&mut inner, &target("a"), 0, &[]);
+            assert!(inner.jobs[&pinned].life == Life::Queued);
+            for _ in 0..2 {
+                let id = submit(&mut inner, "fiction-node-worker", 0, &[]);
+                assert_eq!(inner.jobs[&id].host, b);
+                assert!(inner.jobs[&id].life == Life::Inflight);
+            }
+            assert_eq!(inner.node_background_count(&paired), 1);
+            let queued = submit(&mut inner, "fiction-node-worker", 0, &[]);
+            assert!(inner.jobs[&queued].life == Life::Queued);
+            for config in [r#"{"default":0}"#, "{", r#"{"nodes":{"other":0}}"#] {
+                std::fs::write(data.join("execution-nodes.json"), config).unwrap();
+                assert!(inner.node_background_limit(&a).is_err());
+                assert!(inner.runner_host("fiction-node-worker").is_none());
+                assert!(inner.waiting_reason(&inner.jobs[&queued]).is_some());
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn node_pool_unqualified_rumi_routes_to_idle_editor() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = node(&mut inner, "a", "");
+            let b = node(&mut inner, "b", "");
+            for _ in 0..crate::protocol::BACKGROUND_SLOTS {
+                submit(&mut inner, &target("a"), 0, &[]);
+            }
+            assert_eq!(inner.runner_host(RUMI), Some(b.clone()));
+            let id = submit(&mut inner, RUMI, 0, &[]);
+            assert_eq!(inner.jobs[&id].host, b);
+            assert!(inner.jobs[&id].life == Life::Inflight);
+            assert_eq!(
+                inner.node_background_count(&a),
+                crate::protocol::BACKGROUND_SLOTS
+            );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]
@@ -2459,7 +2684,8 @@ impl Inner {
             return Some("任务存在待决问题，等待确认".into());
         }
         let runner = &shown_runner(job);
-        if self.runner_host(runner).is_none() {
+        let host = self.runner_host(runner);
+        if host.is_none() {
             let owner = self
                 .mounts
                 .get(runner.as_str())
@@ -2494,7 +2720,12 @@ impl Inner {
                 shown_runner(other)
             ));
         }
-        if background.len() >= BACKGROUND_LIMIT {
+        let host = host.unwrap();
+        let limit = match self.node_background_limit(&host) {
+            Ok(limit) => limit,
+            Err(error) => return Some(error),
+        };
+        if self.node_background_count(&host) >= limit {
             return Some(format!(
                 "等待后台槽位：{}",
                 background
