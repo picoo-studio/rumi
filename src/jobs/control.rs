@@ -546,16 +546,19 @@ pub fn record(
         match action {
             TaskAction::Pause => {
                 rec.pause_req = true;
+                rec.empty_continue_streak = 0;
                 rec.status = TaskStatus::Paused;
                 rec.result = format!("{who} 手动暂停，可续跑");
             }
             TaskAction::Stop => {
                 rec.pause_req = false;
+                rec.empty_continue_streak = 0;
                 rec.status = TaskStatus::Cancelled;
                 rec.pending.clear();
             }
             TaskAction::Start | TaskAction::Resume => {
                 rec.pause_req = false;
+                rec.empty_continue_streak = 0;
                 rec.acceptance_result.clear();
                 rec.verification_repair_attempted = false;
                 if rec.status != TaskStatus::Running {
@@ -564,6 +567,7 @@ pub fn record(
             }
             TaskAction::Delete => {
                 rec.pause_req = false;
+                rec.empty_continue_streak = 0;
                 rec.deleted = true;
                 rec.pending.clear();
             }

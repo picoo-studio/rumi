@@ -277,6 +277,8 @@ pub struct TaskRecord {
     pub workflow_id: Option<String>,
     /// 用户按了暂停：当前 job 的「已停止」终态记成 paused 而不是 cancelled。
     pub pause_req: bool,
+    /// 续跑链路连续空返回（无正文且无工具事件）计数，用于阻断空转。
+    pub empty_continue_streak: u32,
     /// 用户删除了：tasks 页 / 列表不再显示。
     pub deleted: bool,
     /// 归档清理后指向归档目录；空 = 未归档。
@@ -1232,9 +1234,6 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
             TaskStatus::Done if completion_error(&rec).is_some() => TaskStatus::Paused,
             other => other,
         };
-        if !matches!(status, TaskStatus::Queued | TaskStatus::Running) {
-            rec.pause_req = false;
-        }
         if rec.confirmation.as_ref().is_some_and(|confirmation| {
             (status == TaskStatus::Blocked && confirmation.question.id != ev.id)
                 || (status != TaskStatus::Blocked && confirmation.answer.is_none())
@@ -2724,7 +2723,7 @@ mod tests {
                 let rec = on_job(&data, &receipt).unwrap();
                 assert_eq!(rec.status, TaskStatus::Paused);
                 assert_eq!(rec.result, "alice 手动暂停，可续跑");
-                assert!(!rec.pause_req);
+                assert!(rec.pause_req);
                 let mut row = row(&id, "task", terminal, "room");
                 row.result = receipt.result.into();
                 let shown = view(&data, &[row], "alice").remove(0);

@@ -1,6 +1,6 @@
 use super::*;
 use crate::jobs::task::{self, TaskStatus};
-use crate::protocol::{TaskAnswer, TaskConfirmation, TaskQuestion};
+use crate::protocol::{TaskAction, TaskAnswer, TaskConfirmation, TaskQuestion};
 
 async fn hub() -> Hub {
     let data = std::env::temp_dir().join(format!("rumi-pending-fiction-{}", nid()));
@@ -370,6 +370,7 @@ async fn blocked_without_pending_question_dispatches_foreground_followup() {
                 } else {
                     confirmation.withdrawn = true;
                 }
+
                 record.confirmation = Some(confirmation);
             }
             let front = followup(&mut inner);
@@ -392,6 +393,83 @@ async fn blocked_without_pending_question_dispatches_foreground_followup() {
             let next_id = next.id.clone();
             inner.jobs.remove(&next_id);
         }
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn manual_pause_or_stop_prevents_auto_continue_dispatch() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        for state in ["paused", "cancelled"] {
+            let root = blocked_task(&mut inner);
+            if state == "paused" {
+                crate::jobs::control::record(&data, &root.id, TaskAction::Pause, "alice", &root.id)
+                    .unwrap();
+            } else {
+                crate::jobs::control::record(&data, &root.id, TaskAction::Stop, "alice", &root.id)
+                    .unwrap();
+            }
+            let front = followup(&mut inner);
+            continue_task(&mut inner, &front, &root);
+            assert!(
+                !inner.jobs.values().any(|job| job.parent == root.id),
+                "{state} 后不得自动续派"
+            );
+            let saved = task::load(&data, &root.id).unwrap();
+            if state == "paused" {
+                assert_eq!(saved.status, TaskStatus::Paused);
+                assert!(saved.pause_req);
+            } else {
+                assert_eq!(saved.status, TaskStatus::Cancelled);
+            }
+        }
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn consecutive_empty_continue_turns_blocked_without_respawn_loop() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        let root = blocked_task(&mut inner);
+        let mut record = task::load(&data, &root.id).unwrap();
+        record.status = TaskStatus::Running;
+        record.pause_req = false;
+        task::save(&data, &record).unwrap();
+        let front = followup(&mut inner);
+        continue_task(&mut inner, &front, &root);
+        let next = inner
+            .jobs
+            .values()
+            .find(|job| job.parent == root.id)
+            .cloned()
+            .expect("第一次空返回允许一次重试");
+        inner.finish_inflight(
+            &next.runner,
+            &next.id,
+            Phase::Done,
+            format!(
+                "RUMI_LOOP {{\"decision\":\"continue\",\"task\":\"继续虚构任务\",\"task_id\":\"{}\",\"kind\":\"task\"}}",
+                root.id
+            ),
+        );
+        assert!(
+            !inner.jobs.values().any(|job| job.parent == root.id),
+            "连续空返回应停止续派"
+        );
+        let saved = task::load(&data, &root.id).unwrap();
+        assert_eq!(saved.status, TaskStatus::Blocked);
+        assert!(saved.result.contains("连续 2 次空返回"));
+        assert_eq!(saved.empty_continue_streak, 2);
     }
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
