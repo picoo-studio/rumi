@@ -830,6 +830,21 @@ mod boundary_tests {
     use ratatui::backend::TestBackend;
 
     #[test]
+    fn ctrl_c_in_idle_composer_exits() {
+        let mut ui = sample();
+        ui.input = "draft".into();
+        ui.queued = 0;
+        ui.task_pool = None;
+        assert!(handle_key(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            &mut InputHist::default(),
+            None,
+            &mut None,
+        ));
+    }
+
+    #[test]
     fn pending_shortcut_opens_blocked_tasks_without_rich_questions() {
         for kind in ["no-question", "simple-question", "mixed"] {
             let mut ui = sample();
