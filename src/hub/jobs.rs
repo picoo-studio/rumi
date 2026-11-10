@@ -1502,8 +1502,10 @@ impl Inner {
         } else {
             runner.trim()
         };
+        let role_guard_text = flags.goal.as_deref().unwrap_or(&text);
         if flags.edit
             && flags.rumi
+            && super::scheduler::is_rumi_repo_edit_request(role_guard_text)
             && crate::protocol::device_agent_parts(runner).is_some_and(|(_, device, _)| {
                 !crate::client::device::device_has_role(
                     &self.data,
