@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 mod audit;
 pub use audit::{audit_jobs, Audit, RepeatedRead};
+pub(crate) mod aide;
+pub use aide::AideSession;
 mod tools;
 pub use tools::{Tool, ToolsReport};
 
@@ -24,7 +26,8 @@ pub(crate) const CONTRACT: &str = "\
 {\"source\":\"baseline\",\"object\":\"仓库绝对路径\",\"version\":\"HEAD哈希+Cargo.lock内容哈希\",\"summary\":\"实际 cargo 命令、失败测试名集合和结论\"}。\
 至少报告本轮实际取得的 cargo 失败集合基线；没跑过不得编造。version 必须来自该次取证时的 git rev-parse HEAD 和 git hash-object Cargo.lock，用 + 连接；代码、命令范围或环境改变后不能拿旧基线当验收。\
 可选 source=repo（object=文件绝对路径，version=git hash-object 文件）、source=aide（object=session_id，cursor=返回的 last_seq 字符串，cwd=工作目录绝对路径）；AIDE 索引只证明增量游标，不能把旧摘要当远端现状。\
-统一通过 rumi evidence get/put/list/expire 取证；get 返回需重取才重新采集。有 cursor 时使用 incremental_args 仅拉增量；AIDE 调用 get_aide_session，session_id 取 object，since 取 incremental_args.since；收尾 RUMI_EVIDENCE 报告保留 source/object/version 并将新 last_seq 转成 cursor 字符串，框架自动回填索引。其他工具按其参数契约映射通用 cursor，不猜远端版本。预览类 source=preview/tv 默认 publish 事件失效。关键结论可报告 source=conclusion，version 为取得结论时的依据版本。\n\
+统一通过 rumi evidence get/put/list/expire 取证；get 返回需重取才重新采集。有 cursor 时使用 incremental_args 仅拉增量；AIDE 读回工具从本轮配置/工具描述解析，不固定工具名或执行者，session_id 取 object，since 取 incremental_args.since；收尾 RUMI_EVIDENCE 报告保留 source/object/version 并将新 last_seq 转成 cursor 字符串，框架自动回填索引。其他工具按其参数契约映射通用 cursor，不猜远端版本。预览类 source=preview/tv 默认 publish 事件失效。关键结论可报告 source=conclusion，version 为取得结论时的依据版本。\n\
+AIDE 任务绑定：每个新任务新开会话，禁止复用别的任务或目录中的旧会话；续跑优先按本任务已绑定 session_id 读回，不重新搜索或另开会话。创建成功即用 rumi evidence put --json 写入 source=aide、object=会话id、task=当前任务id、summary=读回结论、document_paths=文档路径数组及已有证据字段（key、version、fetched_at）；继续执行前完成绑定，不等 done/blocked。每次读回同样立即 put 更新结论、路径及 cursor；新会话按轮追加，旧会话保留。RUMI_EVIDENCE 的 source=aide 也须带 document_paths。checkpoint/核对证据及房间/任务页的 AIDE 展示只含 session_id、conclusion、document_paths 三项，不展示会话正文、工具名、执行者、游标或内部索引字段；结论仅作读回证据，不自动把任何验收标通过。\n\
 无版本或版本已变的摘要仅供定位，标注需重取，不得当缓存命中。summary 简短且脱敏，正文保留可回查结论，不写密钥。框架负责 key、fetched_at、raw_path 和收尾写盘，不必另写索引或复制日志。\n";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -49,6 +52,8 @@ pub struct Entry {
     pub invalidate_on: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub document_paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +68,8 @@ struct Report {
     cursor: Option<String>,
     #[serde(default)]
     invalidate_on: Vec<String>,
+    #[serde(default)]
+    document_paths: Vec<String>,
 }
 
 pub struct Store {
@@ -105,6 +112,11 @@ impl Entry {
             || self.summary.chars().count() > 1600
             || self.cursor.as_deref().is_some_and(|s| s.trim().is_empty())
             || self.invalidate_on.iter().any(|s| s.trim().is_empty())
+            || self
+                .document_paths
+                .iter()
+                .any(|path| path.trim().is_empty() || path.chars().any(char::is_control))
+            || (self.source == "aide" && self.object.chars().any(char::is_control))
             || self.key != format!("{}:{}@{version}", self.source, self.object)
         {
             return Err(invalid("证据字段/游标/事件为空、摘要过长或 key 与字段不符"));
@@ -113,6 +125,9 @@ impl Entry {
     }
 
     fn scoped(&self, cwd: Option<&Path>, runner: &str, task: Option<&str>) -> bool {
+        if self.source == "aide" && task.is_some() {
+            return self.task.as_deref() == task;
+        }
         if self.task.is_some() && self.task.as_deref() == task {
             return true;
         }
@@ -304,6 +319,27 @@ impl Store {
             .into_iter()
             .map(|entry| (entry.key.clone(), entry))
             .collect();
+        let data = self.root.parent().expect("evidence has data directory");
+        let mut tasks = BTreeMap::new();
+        for entry in entries.iter().filter(|entry| entry.source == "aide") {
+            if index.values().chain(entries).any(|other| {
+                other.source == "aide" && other.object == entry.object && other.task != entry.task
+            }) {
+                return Err(invalid(
+                    "AIDE 会话已有其他任务或无归属历史；不得复用或移除绑定，新任务必须新开会话",
+                ));
+            }
+            let Some(task) = entry.task.as_deref() else {
+                continue;
+            };
+            if !tasks.contains_key(task) {
+                if crate::jobs::task::load(data, task).is_none() {
+                    return Err(invalid(format!("AIDE 绑定任务不存在：{task}")));
+                }
+                tasks.insert(task.to_string(), Vec::new());
+            }
+            aide::merge(tasks.get_mut(task).unwrap(), AideSession::from_entry(entry));
+        }
         for entry in entries {
             index.insert(entry.key.clone(), entry.clone());
         }
@@ -311,7 +347,11 @@ impl Store {
             fs::create_dir_all(self.root.join("jobs"))?;
             atomic_write(&self.root.join(path), body.as_bytes())?;
         }
-        self.save_index(&index.into_values().collect::<Vec<_>>())
+        self.save_index(&index.into_values().collect::<Vec<_>>())?;
+        for (task, sessions) in tasks {
+            crate::jobs::task::bind_aide(data, &task, &sessions)?;
+        }
+        Ok(())
     }
 
     pub fn writeback(&self, job: &str, runner: &str, text: &str) -> io::Result<usize> {
@@ -355,6 +395,7 @@ impl Store {
                 cursor: report.cursor,
                 invalidate_on: report.invalidate_on,
                 task: task.map(str::to_string),
+                document_paths: report.document_paths,
             };
             entry.normalize();
             entry.validate()?;
@@ -390,11 +431,48 @@ impl Store {
         cwd: Option<&Path>,
         runner: &str,
         task: Option<&str>,
-        prompt: String,
+        mut prompt: String,
         limit: usize,
         chars: usize,
     ) -> io::Result<String> {
         let entries = self.read()?;
+        if let Some(task) = task {
+            let data = self.root.parent().expect("evidence has data directory");
+            let sessions = crate::jobs::task::load(data, task)
+                .map(|record| record.aide_sessions)
+                .unwrap_or_default();
+            let mut binding = format!("AIDE 当前任务：{task}。\n");
+            if sessions.is_empty() {
+                binding.push_str("本任务尚未绑定会话；需要 AIDE 时新开会话，禁止复用别的任务的旧会话。创建后立即通过 rumi evidence put 绑定本任务，再继续执行。\n");
+            } else {
+                binding.push_str("续跑优先按下列本任务已绑定 session_id 读回，不重新搜索或另开会话；结论仅供定位，须读回确认远端现状。工具名、执行者从本轮配置/工具描述解析。\n");
+                binding.push_str(&aide::block(&sessions));
+                for session in &sessions {
+                    if let Some(entry) = entries
+                        .iter()
+                        .filter(|entry| {
+                            entry.source == "aide"
+                                && entry.task.as_deref() == Some(task)
+                                && entry.object == session.session_id
+                                && entry.expired != Some(true)
+                        })
+                        .max_by_key(|entry| entry.fetched_at)
+                    {
+                        if let Some(cursor) = &entry.cursor {
+                            binding.push_str(&format!(
+                                "AIDE 读回参数（内部，不展示）：{} {}\n",
+                                serde_json::to_string(&session.session_id)
+                                    .expect("session id serializes"),
+                                incremental_args(cursor)
+                            ));
+                        }
+                    }
+                }
+            }
+            binding.push('\n');
+            let at = prompt.find("当前消息（来自 ").unwrap_or(prompt.len());
+            prompt.insert_str(at, &binding);
+        }
         if entries.is_empty() {
             return Ok(prompt);
         }
@@ -402,7 +480,9 @@ impl Store {
         let mut entries: Vec<_> = entries
             .into_iter()
             .filter(|entry| {
-                entry.expired != Some(true) && entry.scoped(cwd.as_deref(), runner, task)
+                entry.expired != Some(true)
+                    && entry.scoped(cwd.as_deref(), runner, task)
+                    && !(entry.source == "aide" && task.is_some())
             })
             .collect();
         entries.sort_by(|a, b| {
@@ -433,6 +513,9 @@ impl Store {
                 },
                 "comparison": format!("当前版本 {}，取于版本 {}", current.as_deref().unwrap_or("未知"), entry.version.as_deref().unwrap_or("无")),
             });
+            if entry.source == "aide" {
+                row["document_paths"] = serde_json::json!(entry.document_paths);
+            }
             if let Some(cursor) = &entry.cursor {
                 row["cursor"] = serde_json::json!(cursor);
                 row["incremental_args"] = incremental_args(cursor);
@@ -600,6 +683,7 @@ mod tests {
                 cursor: None,
                 invalidate_on: Vec::new(),
                 task: None,
+                document_paths: Vec::new(),
             }
         }
 
@@ -725,6 +809,7 @@ mod tests {
                 cursor: None,
                 invalidate_on: Vec::new(),
                 task: None,
+                document_paths: Vec::new(),
             });
         }
         store.upsert(&entries, None).unwrap();
@@ -825,6 +910,7 @@ mod tests {
                 cursor: None,
                 invalidate_on: Vec::new(),
                 task: None,
+                document_paths: Vec::new(),
             });
         }
         let mut old = entries[24].clone();
