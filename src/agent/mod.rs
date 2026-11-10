@@ -1,5 +1,6 @@
 //! Local worker, model and tool implementations; wiring only.
 
+pub(crate) mod aide_poll;
 pub(crate) mod archive;
 pub(crate) mod backends;
 pub(crate) mod compact;

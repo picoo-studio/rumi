@@ -191,6 +191,24 @@ pub(crate) fn task_id(text: &str) -> Result<String, String> {
         .unwrap_or_default())
 }
 
+pub(crate) fn aide_wait_request(
+    text: &str,
+) -> Result<Option<(super::aide_poll::Request, Value)>, String> {
+    let Some(marker) = marked_value(text)? else {
+        return Ok(None);
+    };
+    if field(&marker, "decision") != "continue" || field(&marker, "kind") != "task" {
+        return Ok(None);
+    }
+    let Some(request) = marker.get("aide_wait") else {
+        return Ok(None);
+    };
+    Ok(Some((
+        super::aide_poll::Request::parse(request.clone())?,
+        marker,
+    )))
+}
+
 pub(crate) fn question(text: &str) -> Result<Option<crate::protocol::TaskQuestion>, String> {
     let Some(value) = marked_value(text)? else {
         return Ok(None);
@@ -308,6 +326,7 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                     if external_blocker(blocked_reason)
                         || external_blocker(&reason)
                         || external_blocker(&public)
+                        || value.as_ref().is_some_and(aide_wait_expired)
                     {
                         apply(decision, input.iter, max)
                     } else if value
@@ -833,6 +852,19 @@ fn push_line(out: &mut String, line: &str) {
     out.push_str(line);
 }
 
+fn aide_wait_expired(value: &Value) -> bool {
+    let wait = &value["aide_wait"];
+    field(value, "decision") == "blocked"
+        && field(value, "blocker_kind") == "external"
+        && !field(value, "reason").is_empty()
+        && !field(wait, "session_id").is_empty()
+        && wait["polls"].as_u64().is_some()
+        && matches!(
+            (wait["elapsed_ms"].as_u64(), wait["timeout_ms"].as_u64()),
+            (Some(elapsed), Some(limit)) if limit > 0 && elapsed >= limit
+        )
+}
+
 fn apply(decision: Decision, iter: u32, max: u32) -> Verdict {
     match decision {
         Decision::Continue { task, .. } if iter >= max => Verdict::Blocked {
@@ -1088,6 +1120,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn aide_poll_expired_wait_blocks_instead_of_technical_retry() {
+        let mut marker = serde_json::json!({
+            "kind": "task", "decision": "blocked", "blocker_kind": "external",
+            "reason": "AIDE wait timed out without a confirmed reply",
+            "aide_wait": {
+                "session_id": "fictional-session", "polls": 3,
+                "elapsed_ms": 1000, "timeout_ms": 1000
+            }
+        });
+        let text = format!("会话尚无有效回复\nRUMI_LOOP {marker}");
+        assert!(matches!(
+            review(&input(&text, true, 1, 4, false)),
+            Verdict::Blocked { .. }
+        ));
+        marker["aide_wait"]["elapsed_ms"] = serde_json::json!(999);
+        assert!(!aide_wait_expired(&marker));
+        marker["aide_wait"]["timeout_ms"] = serde_json::json!(0);
+        assert!(!aide_wait_expired(&marker));
+    }
+
+    #[test]
+    fn aide_poll_request_only_intercepts_explicit_task_continuations() {
+        let mut marker = serde_json::json!({
+            "kind":"task", "decision":"continue", "aide_wait":{
+                "session_id":"fictional-session", "server":"fictional-bridge",
+                "since":42, "timeout_ms":100, "intervals_ms":[1, 2, 4]
+            }
+        });
+        let text = |marker: &Value| format!("AIDE 等待\nRUMI_LOOP {marker}");
+        assert!(aide_wait_request(&text(&marker)).unwrap().is_some());
+        marker["decision"] = serde_json::json!("done");
+        assert!(aide_wait_request(&text(&marker)).unwrap().is_none());
+        marker["decision"] = serde_json::json!("continue");
+        marker["aide_wait"]["intervals_ms"] = serde_json::json!([]);
+        assert!(aide_wait_request(&text(&marker)).is_err());
     }
 
     #[test]
