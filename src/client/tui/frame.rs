@@ -509,14 +509,8 @@ mod tests {
                         .collect();
                     assert_eq!(line, &expected);
                 }
-                assert!(ui
-                    .ask_marks
-                    .iter()
-                    .all(|hit| hit.x + hit.w <= x + cols));
-                assert!(ui
-                    .reply_marks
-                    .iter()
-                    .all(|hit| hit.x + hit.w <= x + cols));
+                assert!(ui.ask_marks.iter().all(|hit| hit.x + hit.w <= x + cols));
+                assert!(ui.reply_marks.iter().all(|hit| hit.x + hit.w <= x + cols));
             }
         }
     }
@@ -533,7 +527,11 @@ mod tests {
         assert!(!text.contains("正在执行"), "{text}");
         assert!(!text.contains("正在执行 正在"), "{text}");
         let y = cell_y(&term, "●/○").unwrap();
-        assert_eq!(y, ui.transcript_origin.1 + ui.transcript_size.1 + 1, "{text}");
+        assert_eq!(
+            y,
+            ui.transcript_origin.1 + ui.transcript_size.1 + 1,
+            "{text}"
+        );
         assert_eq!(y + 2, cell_y(&term, "❯").unwrap(), "{text}");
         assert_static_transcript(&ui);
 
@@ -582,11 +580,12 @@ mod tests {
                 }
                 if width >= 72 {
                     assert!(!pool_row.contains("g 待决"), "{output}");
-                    assert!(!output.lines().last().unwrap().contains("g 待决"), "{output}");
+                    assert!(
+                        !output.lines().last().unwrap().contains("g 待决"),
+                        "{output}"
+                    );
                 }
-                assert!(
-                    UnicodeWidthStr::width(pool_row.trim_end()) < width as usize
-                );
+                assert!(UnicodeWidthStr::width(pool_row.trim_end()) < width as usize);
                 assert!(!output.contains("正在执行 正在"), "{output}");
                 assert_static_transcript(&ui);
             }

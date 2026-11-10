@@ -587,6 +587,23 @@ impl Inner {
         Ok(())
     }
 
+    fn fulfill_confirmation_from_result(&mut self, job: &Job, full: &str) -> Result<bool, String> {
+        use crate::jobs::control::SYSTEM_FULFILL_PREFIX;
+        let Some(link) = crate::agent::job_loop::answers_confirmation(full)? else {
+            return Ok(false);
+        };
+        let answer = crate::protocol::TaskAnswer {
+            task_id: link.task_id,
+            question_id: link.question_id,
+            version: link.version,
+            submission_id: format!("{SYSTEM_FULFILL_PREFIX}{}", job.id),
+            choice: link.choice,
+            text: link.text,
+        };
+        crate::jobs::control::fulfill_confirmation(&self.data, &answer, &job.id, &link.evidence)
+            .map_err(|error| error.message)
+    }
+
     pub(super) fn withdraw_task_answer(
         &mut self,
         who: &str,
@@ -1683,8 +1700,10 @@ impl Inner {
             job.task = false;
         }
         let verdict = self.enforce_completion_gate(&job, phase, &full, verdict);
-        let (verdict, question) = if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
-            && job.review_of.is_empty()
+        let (verdict, question) = if matches!(
+            verdict,
+            crate::agent::job_loop::Verdict::Blocked { .. }
+        ) && job.review_of.is_empty()
         {
             match crate::agent::job_loop::question(&full) {
                 Ok(Some(question)) => (verdict, Some(question)),
@@ -1732,6 +1751,25 @@ impl Inner {
                 let message = format!("任务 {} 证据回写失败：{error}", job.id);
                 crate::log_err(&self.data, &message);
                 self.send_person(&job.asker, &ServerMsg::Err { message });
+            }
+        }
+        if phase == Phase::Done
+            && matches!(
+                verdict,
+                crate::agent::job_loop::Verdict::Pass | crate::agent::job_loop::Verdict::Accept
+            )
+            && job.review_of.is_empty()
+        {
+            match self.fulfill_confirmation_from_result(&job, &full) {
+                Ok(true) => self.publish_tasks(),
+                Ok(false) => {}
+                Err(message) => {
+                    crate::log_err(
+                        &self.data,
+                        &format!("任务 {} 系统兑现 confirmation 失败：{message}", job.id),
+                    );
+                    self.send_person(&job.asker, &ServerMsg::Err { message });
+                }
             }
         }
         match verdict {
@@ -1802,7 +1840,9 @@ impl Inner {
                 let job = &linked;
                 let shown = room_line(
                     &full,
-                    question.as_ref().map_or(reason.as_str(), |q| q.prompt.as_str()),
+                    question
+                        .as_ref()
+                        .map_or(reason.as_str(), |q| q.prompt.as_str()),
                 );
                 self.emit_terminal(job, phase, shown);
                 if let Some(mut question) = question {

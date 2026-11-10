@@ -258,3 +258,102 @@ async fn same_pending_question_only_notifies_once_across_followups() {
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
 }
+
+#[tokio::test]
+async fn done_with_structured_answers_confirmation_auto_fulfills_source_question() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        let root = blocked_task(&mut inner);
+        let mut record = task::load(&data, &root.id).unwrap();
+        record.confirmation = Some(question(&root));
+        record.status = TaskStatus::Blocked;
+        task::save(&data, &record).unwrap();
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        let fulfill_id = inner
+            .assign(
+                "fiction-worker",
+                Scope::Room,
+                "fiction-operator",
+                None,
+                "兑现原确认".into(),
+                flags,
+            )
+            .unwrap();
+        let question = question(&root).question;
+        inner.finish_inflight(
+            "fiction-worker",
+            &fulfill_id,
+            Phase::Done,
+            format!(
+                "兑现完成。\nRUMI_LOOP {{\"kind\":\"task\",\"decision\":\"done\",\"answers_confirmation\":{{\"task_id\":\"{}\",\"question_id\":\"{}\",\"version\":\"{}\",\"text\":\"仅本地\",\"evidence\":\"job://{}#acceptance\"}}}}",
+                root.id, question.id, question.version, fulfill_id
+            ),
+        );
+        let updated = task::load(&data, &root.id).unwrap();
+        let answer = updated
+            .confirmation
+            .as_ref()
+            .and_then(|confirmation| confirmation.answer.as_ref())
+            .expect("系统兑现必须写回 answer");
+        assert!(answer.submission_id.starts_with("system-fulfill:"));
+        assert!(answer.choice.is_none());
+        assert_eq!(answer.text, "仅本地");
+        assert!(!inner.task_has_pending_gate(&root.id));
+        assert!(task::read_log(&data, &root.id).iter().any(|line| {
+            line["event"] == "confirmation:fulfill"
+                && line["job_id"] == fulfill_id
+                && line["note"]
+                    .as_str()
+                    .is_some_and(|note| note.contains("evidence="))
+        }));
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn done_without_structured_answers_confirmation_keeps_source_question_pending() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        let root = blocked_task(&mut inner);
+        let mut record = task::load(&data, &root.id).unwrap();
+        record.confirmation = Some(question(&root));
+        record.status = TaskStatus::Blocked;
+        task::save(&data, &record).unwrap();
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        let id = inner
+            .assign(
+                "fiction-worker",
+                Scope::Room,
+                "fiction-operator",
+                None,
+                "仅汇报进度".into(),
+                flags,
+            )
+            .unwrap();
+        inner.finish_inflight(
+            "fiction-worker",
+            &id,
+            Phase::Done,
+            r#"仅汇报，不处理确认。
+RUMI_LOOP {"kind":"task","decision":"done"}"#
+                .into(),
+        );
+        let updated = task::load(&data, &root.id).unwrap();
+        assert!(updated
+            .confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.answer.is_none() && !confirmation.withdrawn));
+        assert!(inner.task_has_pending_gate(&root.id));
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}

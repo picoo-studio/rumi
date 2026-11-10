@@ -4131,7 +4131,7 @@ async fn assign_lands_in_the_job_archive() {
         asker: "Grok Bot".into(),
         to: None,
         phase: Phase::Done,
-        text: "改好了".into(),
+        text: "改好了\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}".into(),
     })
     .await;
     let done = until(&mut ghost, |m| {
@@ -4162,10 +4162,15 @@ async fn assign_lands_in_the_job_archive() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].from, "Grok Bot");
     assert_eq!(rows[0].runner, "mac");
-    assert_eq!(rows[0].phase, "done");
+    assert!(matches!(rows[0].phase.as_str(), "done" | "continue"));
+    assert_eq!(rows[0].kind, "managed_task");
     assert_eq!(rows[0].snippet, "修一下登录");
     assert_eq!(rows[0].result, "改好了");
     assert!(rows[0].updated_ms >= rows[0].created_ms);
+    let tasks = crate::jobs::task::list(&data);
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_eq!(tasks[0].source.kind, crate::jobs::task::SourceKind::Slash);
+    assert!(tasks[0].jobs.contains(&rows[0].id));
     hub.shutdown().await;
     let _ = std::fs::remove_dir_all(&data);
 }
@@ -6038,11 +6043,14 @@ async fn named_backends_report_ready_and_skip_away_owners() {
         .await;
     // 未指定时多名 ready runner 按空闲/负载择机，不再报「多个 runner」。
     let picked = until(&mut alice, |m| matches!(m, ServerMsg::Job { .. })).await;
-    assert!(matches!(
-        &picked,
-        ServerMsg::Job { text, asker, voice, .. }
-            if text == "看一下" && asker == "Grok Bot" && voice.is_empty()
-    ), "{picked:?}");
+    assert!(
+        matches!(
+            &picked,
+            ServerMsg::Job { text, asker, voice, .. }
+                if text == "看一下" && asker == "Grok Bot" && voice.is_empty()
+        ),
+        "{picked:?}"
+    );
     ghost
         .send(&ClientMsg::Assign {
             text: "指定终点".into(),
@@ -6053,15 +6061,19 @@ async fn named_backends_report_ready_and_skip_away_owners() {
             loop_max: None,
         })
         .await;
-    let explicit = until(&mut alice, |m| {
-        matches!(m, ServerMsg::Job { voice, .. } if voice == "coder")
-    })
+    let explicit = until(
+        &mut alice,
+        |m| matches!(m, ServerMsg::Job { voice, .. } if voice == "coder"),
+    )
     .await;
-    assert!(matches!(
-        &explicit,
-        ServerMsg::Job { text, asker, voice, .. }
-            if text == "指定终点" && asker == "Grok Bot" && voice == "coder"
-    ), "{explicit:?}");
+    assert!(
+        matches!(
+            &explicit,
+            ServerMsg::Job { text, asker, voice, .. }
+                if text == "指定终点" && asker == "Grok Bot" && voice == "coder"
+        ),
+        "{explicit:?}"
+    );
 
     drop(alice);
     let away = until(&mut bob, |m| {

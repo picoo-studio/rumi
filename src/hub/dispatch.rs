@@ -857,6 +857,38 @@ impl Inner {
                 self.send_to(name, &msg);
                 name.to_string()
             }
+            ClientMsg::TaskAnswer { answer } => {
+                let who = match crate::jobs::task::load(&self.data, &answer.task_id) {
+                    Some(record) => record.source.from,
+                    None => String::new(),
+                };
+                let reply = if who.trim().is_empty() {
+                    Err("缺少 --from（找不到任务发起人）".to_string())
+                } else {
+                    self.answer_task(&who, &answer)
+                        .map_err(|error| error.message)
+                };
+                let msg = match reply {
+                    Ok(()) => ServerMsg::TaskAnswerReceipt {
+                        task_id: answer.task_id,
+                        question_id: answer.question_id,
+                        submission_id: answer.submission_id,
+                        accepted: true,
+                        rejection: None,
+                        error: None,
+                    },
+                    Err(message) => ServerMsg::TaskAnswerReceipt {
+                        task_id: answer.task_id,
+                        question_id: answer.question_id,
+                        submission_id: answer.submission_id,
+                        accepted: false,
+                        rejection: None,
+                        error: Some(message),
+                    },
+                };
+                self.send_to(name, &msg);
+                name.to_string()
+            }
             // `rumi cron run|pause|resume|delete|approve|dry` 与 `rumi cron add`：同样以 from 的身份。
             ClientMsg::CronControl { id, action, from } => {
                 let who = from.unwrap_or_default().trim().to_string();
@@ -957,6 +989,8 @@ impl Inner {
             self.send_to(session, &msg);
             self.send_person(&peer, &msg);
             let mut flags = AskFlags::task(Some(session.to_string()));
+            flags.task = true;
+            flags.managed = true;
             flags.loop_on = loop_on.unwrap_or(false);
             flags.rumi = crate::protocol::is_rumi(&peer);
             flags.edit = flags.rumi && self.editors.contains(&from);
@@ -972,6 +1006,8 @@ impl Inner {
         };
         self.note(&dispatch_notice(&from, &text));
         let mut flags = AskFlags::task(Some(session.to_string()));
+        flags.task = true;
+        flags.managed = true;
         flags.loop_on = loop_on.unwrap_or(false);
         flags.rumi = crate::protocol::is_rumi(&runner);
         flags.edit = flags.rumi && self.editors.contains(&from);

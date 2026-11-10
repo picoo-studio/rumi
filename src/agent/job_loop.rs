@@ -86,6 +86,17 @@ enum Decision {
     },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct ConfirmationFulfillment {
+    pub task_id: String,
+    pub question_id: String,
+    pub version: String,
+    pub choice: Option<String>,
+    pub text: String,
+    pub evidence: String,
+}
+
 pub(crate) fn clamp_max(n: u32) -> u32 {
     n.clamp(1, MAX_CAP)
 }
@@ -193,6 +204,28 @@ pub(crate) fn question(text: &str) -> Result<Option<crate::protocol::TaskQuestio
     Ok(Some(question))
 }
 
+pub(crate) fn answers_confirmation(text: &str) -> Result<Option<ConfirmationFulfillment>, String> {
+    let Some(value) = marked_value(text)? else {
+        return Ok(None);
+    };
+    let Some(value) = value
+        .get("answers_confirmation")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    let payload: ConfirmationFulfillment = serde_json::from_value(value.clone())
+        .map_err(|error| format!("answers_confirmation 解析失败：{error}"))?;
+    if payload.task_id.trim().is_empty()
+        || payload.question_id.trim().is_empty()
+        || payload.version.trim().is_empty()
+        || payload.evidence.trim().is_empty()
+    {
+        return Err("answers_confirmation 缺少 task_id/question_id/version/evidence".into());
+    }
+    Ok(Some(payload))
+}
+
 pub(crate) fn resume_task(job: &crate::jobs::JobRecord, update: &str) -> String {
     format!(
         "未完成 task（{}）：\n{}\n\n上次结果或卡点：\n{}\n\n来自 {} 的新消息：\n{}\n\n\
@@ -239,10 +272,7 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                 return recover(&error);
             }
             if matches!(decision, Decision::Done) {
-                let marker_kind = value
-                    .as_ref()
-                    .map(|v| field(v, "kind"))
-                    .unwrap_or_default();
+                let marker_kind = value.as_ref().map(|v| field(v, "kind")).unwrap_or_default();
                 if marker_kind != "task" {
                     return recover("完成态缺少明确 kind；RUMI_LOOP 必须包含 kind=\"task\"");
                 }
@@ -251,38 +281,40 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                 }
             }
             match decision {
-            Decision::Continue { .. } | Decision::Handoff { .. } => {
-                settle_continue(decision, input, max, &reason)
-            }
-            Decision::Blocked { reason: ref blocked_reason } => {
-                let public = public_text(input.text);
-                if external_blocker(blocked_reason)
-                    || external_blocker(&reason)
-                    || external_blocker(&public)
-                {
-                    apply(decision, input.iter, max)
-                } else if value
-                    .as_ref()
-                    .is_some_and(|v| field(v, "blocker_kind") == "technical")
-                    || technical_obstacle(blocked_reason)
-                    || technical_obstacle(&reason)
-                    || technical_obstacle(&public)
-                {
-                    let error = if blocked_reason.trim().is_empty() {
-                        if reason.is_empty() {
-                            public
-                        } else {
-                            reason.clone()
-                        }
-                    } else {
-                        blocked_reason.clone()
-                    };
-                    recover(&error)
-                } else {
-                    apply(decision, input.iter, max)
+                Decision::Continue { .. } | Decision::Handoff { .. } => {
+                    settle_continue(decision, input, max, &reason)
                 }
-            }
-            _ => apply(decision, input.iter, max),
+                Decision::Blocked {
+                    reason: ref blocked_reason,
+                } => {
+                    let public = public_text(input.text);
+                    if external_blocker(blocked_reason)
+                        || external_blocker(&reason)
+                        || external_blocker(&public)
+                    {
+                        apply(decision, input.iter, max)
+                    } else if value
+                        .as_ref()
+                        .is_some_and(|v| field(v, "blocker_kind") == "technical")
+                        || technical_obstacle(blocked_reason)
+                        || technical_obstacle(&reason)
+                        || technical_obstacle(&public)
+                    {
+                        let error = if blocked_reason.trim().is_empty() {
+                            if reason.is_empty() {
+                                public
+                            } else {
+                                reason.clone()
+                            }
+                        } else {
+                            blocked_reason.clone()
+                        };
+                        recover(&error)
+                    } else {
+                        apply(decision, input.iter, max)
+                    }
+                }
+                _ => apply(decision, input.iter, max),
             }
         }
         Ok(None) => {
@@ -1121,7 +1153,30 @@ mod tests {
         assert!(!is_task("RUMI_LOOP invalid"));
     }
 
-
+    #[test]
+    fn answers_confirmation_requires_structured_ids_and_evidence() {
+        let text = r#"ok
+RUMI_LOOP {"kind":"task","decision":"done","answers_confirmation":{"task_id":"t1","question_id":"q1","version":"v1","choice":"scope-local","text":"仅本地","evidence":"job://x-1#acceptance"}}"#;
+        assert_eq!(
+            answers_confirmation(text).unwrap(),
+            Some(ConfirmationFulfillment {
+                task_id: "t1".into(),
+                question_id: "q1".into(),
+                version: "v1".into(),
+                choice: Some("scope-local".into()),
+                text: "仅本地".into(),
+                evidence: "job://x-1#acceptance".into(),
+            })
+        );
+        assert!(answers_confirmation(
+            r#"RUMI_LOOP {"kind":"task","decision":"done","answers_confirmation":{"task_id":"t1","question_id":"q1","version":"","evidence":"job://x-1"}}"#
+        )
+        .is_err());
+        assert_eq!(
+            answers_confirmation(r#"RUMI_LOOP {"kind":"task","decision":"done"}"#).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn marker_continue_handoff_and_cap() {

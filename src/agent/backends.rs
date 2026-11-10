@@ -247,7 +247,8 @@ fn check_dir(raw: &str) -> Result<String, String> {
     if !meta.is_dir() {
         return Err(format!("工作目录不是文件夹：{shown}"));
     }
-    let canon = std::fs::canonicalize(&path).map_err(|_| missing_place_error("工作目录", &shown))?;
+    let canon =
+        std::fs::canonicalize(&path).map_err(|_| missing_place_error("工作目录", &shown))?;
     Ok(shown_place(&canon, current_home().as_deref()))
 }
 
@@ -1139,6 +1140,9 @@ mod tests {
         let err = resolve_place_dir_with_home(&foreign_abs, Some(&run_home)).unwrap_err();
         assert!(err.contains("工作目录不存在"), "{err}");
         assert!(err.contains("改用 ~/... 重新挂载"), "{err}");
-        assert!(!err.contains("sm0397") && !err.contains("briefguo"), "{err}");
+        assert!(
+            !err.contains("sm0397") && !err.contains("briefguo"),
+            "{err}"
+        );
     }
 }
