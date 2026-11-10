@@ -107,11 +107,6 @@ impl Inner {
                 limit: usize::MAX,
             },
         );
-        let cleared: HashSet<_> = rows
-            .iter()
-            .filter(|row| row.phase == "cleared")
-            .map(|row| row.id.clone())
-            .collect();
         for snapshot in snapshots {
             let Some(mut record) = crate::jobs::task::load(&self.data, &snapshot.id) else {
                 self.review_error(&snapshot.source.from, "续派任务记录无法读取");
@@ -148,7 +143,7 @@ impl Inner {
                 }
                 continue;
             }
-            if record.jobs.iter().any(|id| cleared.contains(id)) {
+            if record.deleted || record.status == crate::jobs::task::TaskStatus::Cancelled {
                 record.pending.clear();
                 if let Err(error) = crate::jobs::task::save(&self.data, &record) {
                     self.review_error(&record.source.from, &format!("清空续派待办失败：{error}"));
@@ -244,16 +239,18 @@ impl Inner {
         }
     }
 
-    fn settle_answered_confirmations(&mut self) -> bool {
+    pub(super) fn settle_answered_confirmations(&mut self) -> bool {
         use crate::jobs::{control, task};
         let records: Vec<_> = task::list(&self.data)
             .into_iter()
+            .filter_map(|record| task::load(&self.data, &record.id))
             .filter(|record| {
                 !record.deleted
-                    && matches!(
+                    && (matches!(
                         record.status,
                         task::TaskStatus::Blocked | task::TaskStatus::Planned
-                    )
+                    ) || (record.status == task::TaskStatus::Queued
+                        && record.pending.is_empty()))
                     && record.confirmation.as_ref().is_some_and(|confirmation| {
                         confirmation.answer.is_some() && !confirmation.withdrawn
                     })
@@ -277,6 +274,11 @@ impl Inner {
         );
         let mut changed = false;
         for mut record in records {
+            // An answered queued snapshot without a job or todo lost its continuation.
+            let orphaned = record.status == task::TaskStatus::Queued;
+            if orphaned {
+                record.status = task::TaskStatus::Blocked;
+            }
             let result = control::settle_answered_confirmation(&mut record, &rows)
                 .and_then(|_| task::save(&self.data, &record).map_err(|error| error.to_string()));
             if let Err(error) = result {
@@ -284,6 +286,18 @@ impl Inner {
                     &record.source.from,
                     &format!("已答待决任务状态恢复失败：{error}"),
                 );
+                if orphaned {
+                    record.status = task::TaskStatus::Paused;
+                    record.result = format!("已答待决任务无法续跑：{error}");
+                    record.updated_ms = now_ms();
+                    match task::save(&self.data, &record) {
+                        Ok(()) => changed = true,
+                        Err(error) => self.review_error(
+                            &record.source.from,
+                            &format!("空壳排队状态修正失败：{error}"),
+                        ),
+                    }
+                }
             } else {
                 changed = true;
             }
