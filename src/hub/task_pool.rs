@@ -180,9 +180,8 @@ impl Inner {
             .iter()
             .flat_map(|device| device.slots.iter().map(|slot| slot.state.clone()))
             .collect();
-        if slots.is_empty() {
-            slots.resize(crate::protocol::BACKGROUND_SLOTS, None);
-        }
+        slots.truncate(crate::protocol::BACKGROUND_SLOTS);
+        slots.resize(crate::protocol::BACKGROUND_SLOTS, None);
         TaskPool {
             slots,
             devices,
@@ -495,6 +494,54 @@ mod tests {
                     Some(id.as_str())
                 );
             }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_pool_keeps_legacy_slot_count_when_multiple_devices_expand_capacity() {
+        let data = std::env::temp_dir().join(format!("rumi-pool-legacy-slots-{}", nid()));
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = hub.inner.lock().await;
+            let mut targets = Vec::new();
+            for device in ["fiction-a", "fiction-b"] {
+                inner
+                    .join(
+                        &Outbox::new(),
+                        ClientMsg::Join {
+                            name: "fiction-owner".into(),
+                            token: String::new(),
+                            agent: true,
+                            editor: true,
+                            silent: false,
+                            device: device.into(),
+                            client_kind: ClientKind::Desktop,
+                            session: String::new(),
+                        },
+                    )
+                    .unwrap();
+                targets.push(crate::protocol::device_agent_target(
+                    "fiction-owner",
+                    device,
+                    "fiction-owner",
+                ));
+            }
+            for target in &targets {
+                for _ in 0..crate::protocol::BACKGROUND_SLOTS {
+                    submit(&mut inner, target, false);
+                }
+            }
+            let pool = inner.task_pool("fiction-owner");
+            assert_eq!(pool.devices.len(), 2);
+            assert_eq!(
+                pool.devices.iter().map(|device| device.slots.len()).sum::<usize>(),
+                crate::protocol::BACKGROUND_SLOTS * 2
+            );
+            assert_eq!(pool.slots.len(), crate::protocol::BACKGROUND_SLOTS);
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();

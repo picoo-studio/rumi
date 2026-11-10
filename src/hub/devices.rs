@@ -303,6 +303,37 @@ mod tests {
         hub.shutdown().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[tokio::test]
+    async fn device_target_on_secondary_device_resolves_person_owned_mount() {
+        let (hub, dir) = hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            let (primary, _) = join(&mut inner, "desk-a", true, "");
+            let (secondary, out_secondary) = join(&mut inner, "desk-b", true, "");
+            let (requester, out_requester) = join(&mut inner, "control", false, "");
+            std::fs::write(dir.join("agents/worker.md"), "worker duty").unwrap();
+            inner.mount(&primary, "worker", true, None, None);
+            let target = device_agent_target("alice", "desk-b", "worker");
+            assert_eq!(inner.runner_host(&target), Some(secondary.clone()));
+            inner.devices_request(
+                &requester,
+                "assign-secondary".into(),
+                DeviceAction::Assign,
+                target,
+                "secondary only".into(),
+                String::new(),
+            );
+            let id = reply(&out_requester, "assign-secondary").unwrap()["job_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(frames(&out_secondary).iter().any(|msg| matches!(msg,
+                ServerMsg::Job { job_id, voice, .. } if job_id == &id && voice == "worker")));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -463,11 +494,20 @@ impl Inner {
                     agent: RUMI.into(),
                 });
             }
-            for agent in self.owned_by(host) {
+            let mut owned = self.owned_by(host);
+            owned.extend(self.owned_by(&seat.person));
+            owned.sort();
+            owned.dedup();
+            for agent in owned {
                 if agent == RUMI {
                     continue;
                 }
-                if self.registered_mount_host(&agent).is_some() {
+                if self
+                    .registered_mount_host(&agent)
+                    .and_then(|registered| registered)
+                    .as_deref()
+                    == Some(host.as_str())
+                {
                     continue;
                 }
                 endpoints.push(Endpoint {
