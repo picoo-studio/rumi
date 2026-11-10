@@ -173,6 +173,33 @@ async fn terminal_job_projection_and_restart_reconcile_stale_running_snapshots()
     std::fs::remove_dir_all(data).unwrap();
 }
 
+#[tokio::test]
+async fn startup_projects_paused_snapshot_over_stale_inflight_job_phase() {
+    let data = crate::test_util::scratch();
+    snapshot(
+        &data,
+        "fiction-paused-root",
+        task::TaskStatus::Paused,
+        "room",
+    );
+    row(&data, "fiction-paused-root", "", "inflight", "task", 1);
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    hub.shutdown().await;
+    let rows = jobs::query(
+        &data,
+        &jobs::JobQuery {
+            id: Some("fiction-paused-root".into()),
+            limit: 1,
+        },
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].phase, "paused");
+    assert_eq!(rows[0].result, task::ORPHAN_NOTE);
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 #[test]
 fn terminal_projection_preserves_newer_execution_and_explicit_control_states() {
     use task::TaskStatus;

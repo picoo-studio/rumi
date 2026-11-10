@@ -34,6 +34,12 @@ impl Inner {
         let session = crate::client::device::normalize_session(&session);
         if !device.is_empty() {
             if let Some(key) = self.seat_key(&name, &device, &session) {
+                if editor
+                    && self.clients.contains_key(&key)
+                    && self.seats.get(&key).is_some_and(|seat| seat.editor)
+                {
+                    return Err("同设备同名的 edit 会话已在线，请先关闭现有窗口".into());
+                }
                 return self.takeover(
                     tx,
                     &key,

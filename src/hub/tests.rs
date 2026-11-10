@@ -13,6 +13,76 @@ struct Conn {
 }
 
 #[tokio::test]
+async fn runner_turn_chunks_are_ordered_and_replayed_without_duplication() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let job_id = {
+        let mut inner = hub.inner.lock().await;
+        for name in ["owner", "worker"] {
+            inner.clients.insert(name.into(), Outbox::new());
+        }
+        let mut flags = AskFlags::task(None);
+        flags.managed = true;
+        flags.loop_on = false;
+        inner
+            .assign(
+                "worker",
+                Scope::Room,
+                "owner",
+                None,
+                "fiction-task".into(),
+                flags,
+            )
+            .unwrap()
+    };
+    {
+        let mut inner = hub.inner.lock().await;
+        for (seq, done, chunk) in [
+            (1u64, false, "A"),
+            (2, false, "B"),
+            (2, false, "IGNORED"),
+            (1, false, "IGNORED"),
+            (3, false, "C"),
+            (1, false, "A"),
+            (2, false, "B"),
+            (3, false, "C"),
+            (4, true, ""),
+        ] {
+            inner.on_client(
+                "worker",
+                ClientMsg::TaskEvent {
+                    job_id: job_id.clone(),
+                    action: "turn_chunk".into(),
+                    target: serde_json::json!({"seq":seq, "source":"fiction-device", "done":done})
+                        .to_string(),
+                    result: chunk.into(),
+                },
+            );
+        }
+    }
+    let root = data.join("log/t");
+    let body = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            (name == job_id || name.ends_with(&format!("-{job_id}")))
+                .then(|| std::fs::read_to_string(entry.path()).ok())
+                .flatten()
+        })
+        .next()
+        .unwrap();
+    assert!(body.contains("--- source"), "{body}");
+    assert!(body.contains("runner=worker device=fiction-device"), "{body}");
+    assert!(body.contains("ABC"), "{body}");
+    assert!(!body.contains("IGNORED"), "{body}");
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
 async fn task_merge_hub_system_notice_preserves_sources_and_rechecks_queue() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
@@ -365,6 +435,28 @@ impl Conn {
 
     async fn edit(addr: SocketAddr, name: &str) -> Self {
         Self::enter(addr, name, true, true).await
+    }
+
+    async fn edit_device(addr: SocketAddr, name: &str, device: &str) -> Self {
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let _ = sock.set_nodelay(true);
+        let (r, mut w) = sock.into_split();
+        write_msg(
+            &mut w,
+            &ClientMsg::Join {
+                name: name.into(),
+                token: String::new(),
+                agent: true,
+                editor: true,
+                silent: false,
+                device: device.into(),
+                client_kind: ClientKind::Desktop,
+                session: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        Self { r, w }
     }
 
     async fn enter(addr: SocketAddr, name: &str, agent: bool, editor: bool) -> Self {
@@ -6689,6 +6781,14 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
     .await;
     let rec = crate::jobs::task::load(&data, &first).unwrap();
     assert_eq!(rec.status, crate::jobs::task::TaskStatus::Paused);
+    let pause_note = crate::jobs::task::read_log(&data, &first)
+        .iter()
+        .find(|line| line["event"] == "phase:paused")
+        .and_then(|line| line["note"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert!(pause_note.contains("断线设备："));
+    assert!(pause_note.contains("时间戳："));
     let rows = crate::jobs::query(
         &data,
         &crate::jobs::JobQuery {
@@ -6724,6 +6824,33 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
         matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.len() == 1 && tasks[0].id == first && tasks[0].job_id == second)
     })
     .await;
+}
+
+#[tokio::test]
+async fn same_device_same_name_second_edit_is_rejected_without_takeover() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut first = Conn::edit_device(hub.addr, "fiction-owner", "fiction-device").await;
+    until(&mut first, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut second = Conn::edit_device(hub.addr, "fiction-owner", "fiction-device").await;
+    let ServerMsg::Err { message } =
+        until(&mut second, |msg| matches!(msg, ServerMsg::Err { .. })).await
+    else {
+        unreachable!()
+    };
+    assert!(message.contains("同设备同名的 edit 会话已在线"));
+    {
+        let inner = hub.inner.lock().await;
+        assert_eq!(inner.seats.len(), 1);
+        assert!(inner
+            .seats
+            .get("fiction-owner")
+            .is_some_and(|seat| seat.editor));
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
 }
 
 #[tokio::test]

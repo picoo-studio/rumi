@@ -1238,7 +1238,16 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         crate::log_err(data, &format!("任务记录保存失败 {id}: {error}"));
         return None;
     }
-    append_log(data, &id, &format!("phase:{}", ev.phase), None, ev.id, "");
+    let note = if ev.phase == "paused" {
+        if ev.result.trim().is_empty() {
+            rec.result.as_str()
+        } else {
+            ev.result
+        }
+    } else {
+        ""
+    };
+    append_log(data, &id, &format!("phase:{}", ev.phase), None, ev.id, note);
     Some(rec)
 }
 

@@ -11,6 +11,20 @@ mod pending_tests;
 const DISCONNECTED: &str = "断线取消";
 use super::*;
 
+fn disconnect_pause_note(job: &Job, ts: u64) -> String {
+    let device = if job.execution_device.trim().is_empty() {
+        "未知设备"
+    } else {
+        job.execution_device.trim()
+    };
+    format!(
+        "{}（断线设备：{}；时间戳：{}）",
+        crate::jobs::task::DISCONNECT_NOTE,
+        device,
+        ts
+    )
+}
+
 fn looks_like_code_delivery(full: &str) -> bool {
     let text = crate::agent::job_loop::public_text(full);
     let lower = text.to_lowercase();
@@ -40,6 +54,68 @@ fn looks_like_code_delivery(full: &str) -> bool {
 }
 
 impl Inner {
+    pub(super) fn project_paused_task_jobs_on_startup(&self) {
+        let rows = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        if rows.is_empty() {
+            return;
+        }
+        let records = crate::jobs::task::list(&self.data);
+        if records.is_empty() {
+            return;
+        }
+        let mut views: HashMap<String, Vec<crate::protocol::Task>> = HashMap::new();
+        for record in records {
+            if record.status != crate::jobs::task::TaskStatus::Paused {
+                continue;
+            }
+            let person = record.source.from.trim();
+            if person.is_empty() {
+                continue;
+            }
+            let tasks = views
+                .entry(person.to_string())
+                .or_insert_with(|| crate::jobs::task::view(&self.data, &rows, person));
+            let Some(task) = tasks.iter().find(|task| task.id == record.id) else {
+                continue;
+            };
+            let Some(row) = rows.iter().find(|row| row.id == task.job_id) else {
+                continue;
+            };
+            if !matches!(
+                row.phase.as_str(),
+                "queued" | "inflight" | "running" | "continue" | "handoff"
+            ) {
+                continue;
+            }
+            let result = if record.result.trim().is_empty() {
+                crate::jobs::task::ORPHAN_NOTE.to_string()
+            } else {
+                record.result.clone()
+            };
+            crate::jobs::persist_meta(
+                &self.data,
+                &row.id,
+                &row.from,
+                &row.runner,
+                "paused",
+                &row.task,
+                &result,
+                now_ms(),
+                &row.parent,
+                row.iter,
+                &row.kind,
+                &row.scope,
+                &row.submission_id,
+            );
+        }
+    }
+
     fn is_progress_job(&self, job: &Job) -> bool {
         job.review_of.is_empty()
             && job.images.is_empty()
@@ -1701,7 +1777,7 @@ impl Inner {
         }
         // Prog 也会进 hist；ts 取在落盘之前，合并时同 id 以更晚/同时的 log/jobs 为准。
         let ts = now_ms();
-        self.archive(job, "paused", crate::jobs::task::DISCONNECT_NOTE);
+        self.archive(job, "paused", &disconnect_pause_note(job, ts));
         self.publish(
             &ServerMsg::Prog {
                 job_id: job.id.clone(),

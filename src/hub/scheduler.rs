@@ -291,6 +291,7 @@ impl Inner {
 
     pub(super) fn settle_answered_confirmations(&mut self) -> bool {
         use crate::jobs::{control, task};
+        self.project_paused_task_jobs_on_startup();
         let records: Vec<_> = task::list(&self.data)
             .into_iter()
             .filter_map(|record| task::load(&self.data, &record.id))
