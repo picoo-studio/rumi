@@ -24,46 +24,99 @@ pub(super) fn command_down() -> bool {
 
 pub(super) struct RawTerm {
     pub(super) terminal: Terminal<CrosstermBackend<Stdout>>,
-    pub(super) keyboard_enhancement: bool,
     links: Vec<Rect>,
+    _modes: TerminalModes,
 }
 
-impl RawTerm {
-    pub(super) fn enter() -> io::Result<Self> {
-        enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        let keyboard_enhancement = supports_keyboard_enhancement().unwrap_or(false);
-        // 滚轮交给会话区，终端不要把进程序前的日志翻出来。
+#[derive(Default)]
+struct TerminalModes {
+    raw: bool,
+    alternate_screen: bool,
+    keyboard_enhancement: bool,
+    mouse: bool,
+    bracketed_paste: bool,
+    cursor_hidden: bool,
+}
+
+impl TerminalModes {
+    fn enter(&mut self, out: &mut impl Write, keyboard_enhancement: bool) -> io::Result<()> {
+        self.alternate_screen = true;
+        execute!(out, EnterAlternateScreen)?;
         if keyboard_enhancement {
+            self.keyboard_enhancement = true;
             execute!(
-                stdout,
+                out,
                 PushKeyboardEnhancementFlags(
                     KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
                         | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
                         | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
                         | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                ),
-                EnterAlternateScreen,
-                Clear(ClearType::Purge),
-                EnableMouseCapture,
-                EnableBracketedPaste,
-                crossterm::cursor::Hide
-            )?;
-        } else {
-            execute!(
-                stdout,
-                EnterAlternateScreen,
-                Clear(ClearType::Purge),
-                EnableMouseCapture,
-                EnableBracketedPaste,
-                crossterm::cursor::Hide
+                )
             )?;
         }
+        execute!(out, Clear(ClearType::Purge))?;
+        self.mouse = true;
+        execute!(out, EnableMouseCapture)?;
+        self.bracketed_paste = true;
+        execute!(out, EnableBracketedPaste)?;
+        self.cursor_hidden = true;
+        execute!(out, crossterm::cursor::Hide)
+    }
+
+    fn restore(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let mut first_error = None;
+        macro_rules! restore {
+            ($field:ident, $command:expr) => {
+                if self.$field {
+                    if let Err(error) = execute!(out, $command) {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                    self.$field = false;
+                }
+            };
+        }
+        restore!(keyboard_enhancement, PopKeyboardEnhancementFlags);
+        restore!(mouse, DisableMouseCapture);
+        restore!(bracketed_paste, DisableBracketedPaste);
+        restore!(alternate_screen, LeaveAlternateScreen);
+        restore!(cursor_hidden, crossterm::cursor::Show);
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for TerminalModes {
+    fn drop(&mut self) {
+        if let Err(error) = self.restore(&mut io::stdout()) {
+            eprintln!("rumi: failed to restore terminal modes: {error}");
+        }
+        if self.raw {
+            if let Err(error) = disable_raw_mode() {
+                eprintln!("rumi: failed to disable terminal raw mode: {error}");
+            }
+        }
+    }
+}
+
+impl RawTerm {
+    pub(super) fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let mut modes = TerminalModes {
+            raw: true,
+            ..Default::default()
+        };
+        let mut stdout = io::stdout();
+        let keyboard_enhancement = supports_keyboard_enhancement().unwrap_or(false);
+        modes.enter(&mut stdout, keyboard_enhancement)?;
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
         Ok(Self {
             terminal,
-            keyboard_enhancement,
             links: Vec::new(),
+            _modes: modes,
         })
     }
 
@@ -121,27 +174,84 @@ fn emit_links<B: Backend + Write>(backend: &mut B, runs: &[LinkRun]) -> io::Resu
     Write::flush(backend)
 }
 
-impl Drop for RawTerm {
-    fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        if self.keyboard_enhancement {
-            let _ = execute!(self.terminal.backend_mut(), PopKeyboardEnhancementFlags);
-        }
-
-        let _ = execute!(
-            self.terminal.backend_mut(),
-            DisableMouseCapture,
-            DisableBracketedPaste,
-            LeaveAlternateScreen,
-            crossterm::cursor::Show
-        );
-        let _ = Write::flush(self.terminal.backend_mut());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct FailFlush {
+        output: Vec<u8>,
+        flushes: usize,
+        fail_at: usize,
+    }
+
+    impl Write for FailFlush {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            if self.flushes == self.fail_at {
+                return Err(io::Error::other("injected flush failure"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn keyboard_enhancement_is_pushed_and_popped_on_alternate_screen() {
+        let mut modes = TerminalModes::default();
+        let mut output = Vec::new();
+        modes.enter(&mut output, true).unwrap();
+        modes.restore(&mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let enter = output.find("\x1b[?1049h").unwrap();
+        let push = output.find("\x1b[>15u").unwrap();
+        let pop = output.find("\x1b[<1u").unwrap();
+        let leave = output.find("\x1b[?1049l").unwrap();
+        assert!(enter < push && push < pop && pop < leave);
+    }
+
+    #[test]
+    fn terminal_modes_without_keyboard_enhancement_do_not_change_keyboard_stack() {
+        let mut modes = TerminalModes::default();
+        let mut output = Vec::new();
+        modes.enter(&mut output, false).unwrap();
+        modes.restore(&mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("\x1b[?1049h"));
+        assert!(output.contains("\x1b[?1049l"));
+        assert!(!output.contains("\x1b[>15u"));
+        assert!(!output.contains("\x1b[<1u"));
+    }
+
+    #[test]
+    fn terminal_modes_restore_after_partial_setup_failure() {
+        let mut modes = TerminalModes::default();
+        let mut output = FailFlush {
+            fail_at: 3,
+            ..Default::default()
+        };
+        assert!(modes.enter(&mut output, true).is_err());
+        modes.restore(&mut output).unwrap();
+        let output = String::from_utf8(output.output).unwrap();
+        assert!(output.find("\x1b[>15u").unwrap() < output.find("\x1b[<1u").unwrap());
+        assert!(output.find("\x1b[<1u").unwrap() < output.find("\x1b[?1049l").unwrap());
+    }
+
+    #[test]
+    fn terminal_modes_continue_restoring_after_output_failure() {
+        let mut modes = TerminalModes::default();
+        let mut output = FailFlush::default();
+        modes.enter(&mut output, true).unwrap();
+        output.fail_at = output.flushes + 1;
+        assert!(modes.restore(&mut output).is_err());
+        let output = String::from_utf8(output.output).unwrap();
+        assert!(output.contains("\x1b[?1049l"));
+        assert!(output.contains("\x1b[?25h"));
+    }
 
     #[test]
     fn osc8_is_written_to_backend_and_wide_cells_do_not_overwrite_labels() {
