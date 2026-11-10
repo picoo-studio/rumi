@@ -1512,9 +1512,6 @@ impl Inner {
         } else {
             crate::agent::backends::duty(&self.data, &voice).unwrap_or_default()
         };
-        if !prior.is_empty() {
-            self.note(&format!("{asker}，前一段走到：{prior}。"));
-        }
         self.update_status(
             id,
             format!(
