@@ -545,7 +545,61 @@ pub fn merge(
 }
 
 /// 全部可读的任务记录（不含已删除），新的在前。损坏的跳过。
+/// 终态复用任务视图投影；读取不改写快照。
 pub fn list(data: &Path) -> Vec<TaskRecord> {
+    let mut records = snapshots(data);
+    if records.is_empty() {
+        return records;
+    }
+    let rows = super::query(
+        data,
+        &super::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    );
+    let people: std::collections::HashSet<_> = records
+        .iter()
+        .map(|record| record.source.from.as_str())
+        .collect();
+    let projected: std::collections::HashMap<_, _> = people
+        .into_iter()
+        .flat_map(|person| view(data, &rows, person))
+        .map(|task| (task.id.clone(), task))
+        .collect();
+    for record in &mut records {
+        let Some(task) = projected.get(&record.id) else {
+            continue;
+        };
+        let Some(row) = rows.iter().find(|row| row.id == task.job_id) else {
+            continue;
+        };
+        if matches!(
+            row.phase.as_str(),
+            "done" | "accepted" | "error" | "failed" | "cleared" | "paused" | "cancelled"
+        ) {
+            if let Some(status) = TaskStatus::from_phase(&task.status, &task.result) {
+                record.status = status;
+            }
+            if row.phase == "cleared" {
+                record.pending.clear();
+            }
+        }
+    }
+    records
+}
+
+/// 启动时修复旧快照；列表投影本身不写盘。
+pub fn reconcile(data: &Path) -> std::io::Result<()> {
+    for record in list(data) {
+        if load(data, &record.id).as_ref() != Some(&record) {
+            save(data, &record)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn snapshots(data: &Path) -> Vec<TaskRecord> {
     let mut out = all(data);
     out.retain(|r| !r.deleted);
     out
@@ -1578,6 +1632,11 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
     use std::collections::{HashMap, HashSet};
     let recs: HashMap<String, TaskRecord> =
         all(data).into_iter().map(|r| (r.id.clone(), r)).collect();
+    let cleared: HashSet<_> = rows
+        .iter()
+        .filter(|row| row.phase == "cleared")
+        .map(|row| row.id.as_str())
+        .collect();
     // A persisted task is its own control boundary, even if its first job
     // references an older conversation or another task.
     let mut rows = rows.to_vec();
@@ -1598,7 +1657,9 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
                 .values()
                 .find(|rec| rec.id == row.id || rec.jobs.contains(&row.id))
             {
-                row.phase = super::control::effective("cleared", &row.result, Some(rec));
+                let mut rec = rec.clone();
+                rec.pending.clear();
+                row.phase = super::control::effective("cleared", &row.result, Some(&rec));
             }
         }
     }
@@ -1608,6 +1669,11 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
     tasks.retain(|task| !deleted.contains(&task.id) && !merged.contains(&task.id));
     for task in &mut tasks {
         if let Some(rec) = recs.get(&task.id) {
+            let mut rec = rec.clone();
+            if cleared.contains(task.job_id.as_str()) {
+                rec.pending.clear();
+            }
+            let rec = &rec;
             for job in &rec.jobs {
                 if !task.jobs.contains(job) {
                     task.jobs.push(job.clone());

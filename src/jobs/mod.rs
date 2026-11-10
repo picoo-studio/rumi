@@ -100,7 +100,7 @@ pub(crate) fn phase_name(phase: Phase) -> &'static str {
 pub fn query(data: &Path, q: &JobQuery) -> Vec<JobRecord> {
     let mut rows = load_all(data);
     // A merged plan is committed in one task snapshot, before any execution exists.
-    for record in task::list(data) {
+    for record in task::snapshots(data) {
         if record.merged_from.is_empty() || rows.iter().any(|row| row.id == record.id) {
             continue;
         }
@@ -385,10 +385,16 @@ fn load_all(data: &Path) -> Vec<JobRecord> {
         })
         .collect();
     let known: HashSet<_> = rows.iter().map(|row| row.id.clone()).collect();
-    for record in task::list(data) {
+    for record in task::snapshots(data) {
         if known.contains(&record.id) {
             continue;
         }
+        // A snapshot-only root anchors its jobs, but is not a newer execution event.
+        let updated_ms = if record.jobs.iter().any(|id| known.contains(id)) {
+            record.created_ms
+        } else {
+            record.updated_ms
+        };
         rows.push(JobRecord {
             submission_id: record.source.submission_id,
             id: record.id,
@@ -399,7 +405,7 @@ fn load_all(data: &Path) -> Vec<JobRecord> {
             task: record.goal,
             result: record.result,
             created_ms: record.created_ms,
-            updated_ms: record.updated_ms,
+            updated_ms,
             parent: String::new(),
             iter: 0,
             kind: "managed_task".into(),

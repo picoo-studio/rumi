@@ -112,6 +112,7 @@ pub async fn start_hub(
     let editors = load_editors(&data);
     let mounts = load_mounts(&data);
     let jobs = scheduler::load_queue(&data)?;
+    crate::jobs::task::reconcile(&data)?;
     let seq = jobs
         .values()
         .map(|job| job.seq)

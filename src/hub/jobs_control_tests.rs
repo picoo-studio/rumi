@@ -70,6 +70,146 @@ fn view(data: &std::path::Path, person: &str) -> Vec<crate::protocol::Task> {
 }
 
 #[tokio::test]
+async fn terminal_job_projection_and_restart_reconcile_stale_running_snapshots() {
+    use task::TaskStatus;
+    let data = crate::test_util::scratch();
+    let cases = [
+        ("cleared", "", false, TaskStatus::Paused),
+        ("cleared", "", true, TaskStatus::Done),
+        ("done", "", true, TaskStatus::Done),
+        ("done", "", false, TaskStatus::Paused),
+        ("accepted", "", false, TaskStatus::Paused),
+        ("accepted", "", true, TaskStatus::Done),
+        ("error", "fiction failure", false, TaskStatus::Failed),
+        (
+            "error",
+            crate::protocol::STOPPED,
+            false,
+            TaskStatus::Cancelled,
+        ),
+        ("paused", "", false, TaskStatus::Paused),
+        ("cancelled", "", false, TaskStatus::Cancelled),
+    ];
+    for (index, (phase, result, verified, _)) in cases.iter().enumerate() {
+        let id = format!("fiction-terminal-{index}");
+        let job = format!("fiction-terminal-job-{index}");
+        snapshot(&data, &id, TaskStatus::Running, "room");
+        let mut record = task::load(&data, &id).unwrap();
+        record.jobs.push(job.clone());
+        record.created_ms = 1;
+        record.updated_ms = 30;
+        if index % 2 == 1 {
+            record.scope = "dm".into();
+        }
+        record.acceptance = vec!["fiction outcome".into()];
+        if *phase == "cleared" {
+            record.pending.push(task::PendingContinuation {
+                parent: job.clone(),
+                runner: "fiction-worker".into(),
+                text: "fiction stale continuation".into(),
+                ..Default::default()
+            });
+        }
+        if *verified {
+            record.acceptance_result = vec![task::AcceptanceResult {
+                text: record.acceptance[0].clone(),
+                result: "pass".into(),
+                evidence: "fiction receipt".into(),
+                ..Default::default()
+            }];
+        }
+        task::save(&data, &record).unwrap();
+        jobs::persist_meta(
+            &data,
+            &job,
+            "fiction-owner",
+            "fiction-worker",
+            phase,
+            "fiction goal",
+            result,
+            20,
+            &id,
+            1,
+            "task",
+            &record.scope,
+            "",
+        );
+    }
+    // Both an event-backed root and a snapshot-only root must settle.
+    row(&data, "fiction-terminal-0", "", "continue", "task", 10);
+    for (index, (_, _, _, expected)) in cases.iter().enumerate() {
+        let id = format!("fiction-terminal-{index}");
+        assert_eq!(
+            task::list(&data)
+                .iter()
+                .find(|record| record.id == id)
+                .unwrap()
+                .status,
+            *expected
+        );
+        assert_eq!(task::load(&data, &id).unwrap().status, TaskStatus::Running);
+        assert_eq!(
+            view(&data, "fiction-owner")
+                .iter()
+                .find(|task| task.id == id)
+                .and_then(|task| TaskStatus::from_phase(&task.status, &task.result)),
+            Some(*expected)
+        );
+    }
+    // Loading repairs disk before any client subscribes or a new job event arrives.
+    for _ in 0..2 {
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        assert!(hub.inner.lock().await.jobs.is_empty());
+        for (index, (_, _, _, expected)) in cases.iter().enumerate() {
+            let id = format!("fiction-terminal-{index}");
+            let record = task::load(&data, &id).unwrap();
+            assert_eq!(record.status, *expected);
+            assert!(record.pending.is_empty());
+        }
+        hub.shutdown().await;
+    }
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[test]
+fn terminal_projection_preserves_newer_execution_and_explicit_control_states() {
+    use task::TaskStatus;
+    let data = crate::test_util::scratch();
+    for (id, status) in [
+        ("fiction-newer", TaskStatus::Running),
+        ("fiction-stopped", TaskStatus::Cancelled),
+        ("fiction-paused", TaskStatus::Paused),
+        ("fiction-question", TaskStatus::Blocked),
+    ] {
+        snapshot(&data, id, status, "room");
+        row(&data, id, "", "cleared", "task", 10);
+    }
+    let mut record = task::load(&data, "fiction-newer").unwrap();
+    record.jobs.push("fiction-newer-child".into());
+    task::save(&data, &record).unwrap();
+    row(
+        &data,
+        "fiction-newer-child",
+        "fiction-newer",
+        "inflight",
+        "task",
+        20,
+    );
+    task::reconcile(&data).unwrap();
+    for (id, expected) in [
+        ("fiction-newer", TaskStatus::Running),
+        ("fiction-stopped", TaskStatus::Cancelled),
+        ("fiction-paused", TaskStatus::Paused),
+        ("fiction-question", TaskStatus::Blocked),
+    ] {
+        assert_eq!(task::load(&data, id).unwrap().status, expected);
+    }
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
 async fn listed_snapshots_keep_their_control_boundary_and_displayed_status() {
     use task::TaskStatus;
     for action in [TaskAction::Stop, TaskAction::Delete] {
