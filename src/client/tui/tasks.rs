@@ -50,6 +50,10 @@ pub(super) struct State {
     last_answer: Option<crate::protocol::TaskAnswer>,
     withdrawing: bool,
     answer_focus: Option<(String, String, usize)>,
+    detail_cache: Option<DetailLayoutCache>,
+    detail_cache_hits: u64,
+    detail_cache_full_builds: u64,
+    detail_cache_incremental_appends: u64,
 }
 
 struct MergeForm {
@@ -92,6 +96,35 @@ struct Plan {
     items: Vec<Todo>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct DetailLayoutKey {
+    task_id: String,
+    width: usize,
+    height: usize,
+    focus: Option<usize>,
+    draft_choice: Option<String>,
+    draft_text: String,
+    draft_cursor: usize,
+    draft_accepted: bool,
+    draft_error: String,
+    submit_phase: u8,
+    question_id: Option<String>,
+    question_option_ids: Vec<String>,
+    question_allow_input: bool,
+}
+
+#[derive(Clone)]
+struct DetailLayoutCache {
+    key: DetailLayoutKey,
+    detail: Vec<super::task_view::Detail>,
+    title_lines: Vec<Line<'static>>,
+    body_lines: Vec<Line<'static>>,
+    answer_hits: Vec<(usize, usize, Action)>,
+    focused_row: Option<usize>,
+    has_evidence: bool,
+    goal_toggle: bool,
+}
+
 #[derive(Clone)]
 enum Action {
     Filter(Option<String>),
@@ -125,6 +158,10 @@ enum ListRow {
 }
 
 impl State {
+    fn clear_detail_cache(&mut self) {
+        self.detail_cache = None;
+    }
+
     fn pending_filters(records: &[&Task]) -> Vec<usize> {
         PENDING_FILTERS
             .iter()
@@ -186,6 +223,7 @@ impl State {
         self.goal_toggle = false;
         self.hits.clear();
         self.answer_focus = None;
+        self.clear_detail_cache();
     }
 
     pub fn sync(&mut self, records: Vec<Task>) {
@@ -490,6 +528,114 @@ fn row_style(palette: &crate::client::theme::Palette, selected: bool, status: &s
     } else {
         Style::default().fg(palette.mist)
     }
+}
+
+fn submit_phase(draft: &AnswerDraft) -> u8 {
+    if draft.accepted {
+        1
+    } else if draft
+        .sent_ms
+        .is_some_and(|sent| crate::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS)
+    {
+        2
+    } else if draft.submission.is_some() {
+        3
+    } else if !draft.error.is_empty() {
+        4
+    } else {
+        0
+    }
+}
+
+fn can_incremental_append_additions<'a>(
+    cached: &'a [super::task_view::Detail],
+    current: &'a [super::task_view::Detail],
+) -> Option<&'a [super::task_view::Detail]> {
+    if current.len() <= cached.len() {
+        return None;
+    }
+    let stable_prefix = cached
+        .iter()
+        .zip(current.iter())
+        .all(|(left, right)| match (left, right) {
+            (
+                super::task_view::Detail::Meta(left),
+                super::task_view::Detail::Meta(right),
+            ) if left.starts_with("更新：") && right.starts_with("更新：") => true,
+            (
+                super::task_view::Detail::Addition {
+                    source: left_source,
+                    job_id: left_job_id,
+                    round: left_round,
+                    text: left_text,
+                    ..
+                },
+                super::task_view::Detail::Addition {
+                    source: right_source,
+                    job_id: right_job_id,
+                    round: right_round,
+                    text: right_text,
+                    ..
+                },
+            ) => {
+                left_source == right_source
+                    && left_job_id == right_job_id
+                    && left_round == right_round
+                    && left_text == right_text
+            }
+            _ => left == right,
+        });
+    if !stable_prefix {
+        return None;
+    }
+    let appended = &current[cached.len()..];
+    if appended
+        .iter()
+        .all(|line| matches!(line, super::task_view::Detail::Addition { .. }))
+    {
+        Some(appended)
+    } else {
+        None
+    }
+}
+
+fn render_addition_lines(
+    source: &str,
+    text: &str,
+    width: usize,
+    style_dim: Style,
+    style_text: Style,
+) -> Vec<Line<'static>> {
+    let prefix = format!("<< {source} ");
+    let prefix_width = unicode_width::UnicodeWidthStr::width(prefix.as_str());
+    let indent = if prefix_width < width { prefix_width } else { 0 };
+    let mut out = Vec::new();
+    for (row, text) in text.lines().chain(text.is_empty().then_some("")).enumerate() {
+        let mut content = Vec::new();
+        if indent == 0 && row == 0 {
+            content.push(Span::styled(prefix.clone(), style_dim));
+        }
+        content.push(Span::styled(text.to_string(), style_text));
+        for (wrapped_row, content) in paint::wrap_spans(content, width.saturating_sub(indent).max(1))
+            .into_iter()
+            .enumerate()
+        {
+            let mut spans = Vec::new();
+            if indent > 0 {
+                spans.push(Span::styled(
+                    if row == 0 && wrapped_row == 0 {
+                        prefix.clone()
+                    } else {
+                        " ".repeat(indent)
+                    },
+                    style_dim,
+                ));
+            }
+            spans.extend(content);
+            out.push(Line::from(spans));
+        }
+    }
+    out
 }
 
 pub(super) fn set_page(ui: &mut UiState, page: Page) {
@@ -1163,6 +1309,7 @@ fn draw_merge(frame: &mut Frame, ui: &mut UiState, area: Rect) {
             Action::MergeGoal(index),
         ));
     }
+
     frame.render_widget(Paragraph::new(lines), parts[1]);
     let custom = form.choice == form.ids.len();
     let prefix = if custom {
@@ -1568,437 +1715,502 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .confirmation
         .as_ref()
         .map(|confirmation| &confirmation.question);
-    let mut lines: Vec<Line> = Vec::new();
-    let mut answer_hits = Vec::new();
-    let mut focused_row = None;
-    let goal_last = detail
-        .iter()
-        .rposition(|row| matches!(row, super::task_view::Detail::Goal(_)));
-    let mut title_end = 0;
-    let mut goal_start = 0;
-    let mut goal_end = 0;
-    let step_rows: Vec<usize> = detail
-        .iter()
-        .enumerate()
-        .filter_map(|(index, line)| {
-            matches!(line, super::task_view::Detail::Step(..)).then_some(index)
-        })
-        .collect();
-    let step_last: std::collections::HashSet<usize> =
-        step_rows.last().copied().into_iter().collect();
-    let number_width = detail
-        .iter()
-        .filter_map(|row| match row {
-            super::task_view::Detail::Step(_, text) => text
-                .split_once(". ")
-                .and_then(|(prefix, _)| prefix.split_once(' '))
-                .map(|(_, number)| number.trim().len()),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(2)
-        .max(2);
-    let dot_column = 4 + number_width;
-    let mut in_steps = false;
-    let mut current_step_last = false;
     let evidence_expanded = ui.tasks.expanded_evidence.as_ref() == Some(&task.id);
-    let has_evidence = detail
-        .iter()
-        .any(|row| matches!(row, super::task_view::Detail::Evidence(_)));
-    for (index, line) in detail.iter().enumerate() {
-        use super::task_view::Detail;
-        if let Detail::Evidence(text) = line {
-            let start = lines.len();
-            lines.extend(
-                paint::wrap_spans(
-                    vec![Span::styled(
-                        if evidence_expanded {
-                            "[-] 证据索引（收起 v）"
-                        } else {
-                            "[+] 证据索引（展开 v）"
-                        },
-                        Style::default().fg(ui.palette.dim),
-                    )],
-                    width,
-                )
-                .into_iter()
-                .map(Line::from),
-            );
-            answer_hits.push((start, lines.len(), Action::ToggleEvidence));
-            if evidence_expanded {
-                for line in text.lines() {
-                    lines.extend(
-                        paint::wrap_spans(
-                            vec![Span::styled(
-                                line.to_string(),
-                                Style::default().fg(ui.palette.dim),
-                            )],
+    let expanded = ui.tasks.expanded_goal.as_ref() == Some(&task.id);
+    let focus = ui
+        .tasks
+        .answer_focus
+        .as_ref()
+        .and_then(|(id, question_id, focus)| {
+            (id == &task.id && question.is_some_and(|q| question_id == &q.id)).then_some(*focus)
+        });
+    let key = DetailLayoutKey {
+        task_id: task.id.clone(),
+        width,
+        height: detail_area.height as usize,
+        focus,
+        draft_choice: draft.choice.clone(),
+        draft_text: draft.text.clone(),
+        draft_cursor: draft.cursor,
+        draft_accepted: draft.accepted,
+        draft_error: draft.error.clone(),
+        submit_phase: submit_phase(&draft),
+        question_id: question.map(|q| q.id.clone()),
+        question_option_ids: question
+            .map(|q| q.options.iter().map(|option| option.id.clone()).collect())
+            .unwrap_or_default(),
+        question_allow_input: question.is_some_and(|q| q.allow_input),
+    };
+    let mut title_lines: Vec<Line<'static>> = Vec::new();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut answer_hits: Vec<(usize, usize, Action)> = Vec::new();
+    let mut focused_row: Option<usize> = None;
+    let mut has_evidence = false;
+    let mut goal_toggle = false;
+    let mut cache_used = false;
+    if let Some(cache) = ui.tasks.detail_cache.as_mut() {
+        if cache.key == key && cache.detail == detail {
+            ui.tasks.detail_cache_hits = ui.tasks.detail_cache_hits.saturating_add(1);
+            title_lines = cache.title_lines.clone();
+            lines = cache.body_lines.clone();
+            answer_hits = cache.answer_hits.clone();
+            focused_row = cache.focused_row;
+            has_evidence = cache.has_evidence;
+            goal_toggle = cache.goal_toggle;
+            cache_used = true;
+        } else if cache.key == key {
+            if let Some(appended) = can_incremental_append_additions(&cache.detail, &detail) {
+                for row in appended {
+                    if let super::task_view::Detail::Addition { source, text, .. } = row {
+                        cache.body_lines.extend(render_addition_lines(
+                            source,
+                            text,
                             width,
-                        )
-                        .into_iter()
-                        .map(Line::from),
-                    );
-                }
-            }
-            continue;
-        }
-        if matches!(line, Detail::Head(_))
-            && matches!(detail.get(index + 1), Some(Detail::Title(_)))
-        {
-            continue;
-        }
-        if let Detail::Addition { source, text, .. } = line {
-            let prefix = format!("<< {source} ");
-            let prefix_width = unicode_width::UnicodeWidthStr::width(prefix.as_str());
-            let indent = if prefix_width < width {
-                prefix_width
-            } else {
-                0
-            };
-            for (row, text) in text
-                .lines()
-                .chain(text.is_empty().then_some(""))
-                .enumerate()
-            {
-                let mut content = Vec::new();
-                if indent == 0 && row == 0 {
-                    content.push(Span::styled(
-                        prefix.clone(),
-                        Style::default().fg(ui.palette.dim),
-                    ));
-                }
-                content.push(Span::styled(
-                    text.to_string(),
-                    Style::default().fg(ui.palette.mist),
-                ));
-                for (wrapped_row, content) in paint::wrap_spans(content, width - indent)
-                    .into_iter()
-                    .enumerate()
-                {
-                    let mut spans = Vec::new();
-                    if indent > 0 {
-                        spans.push(Span::styled(
-                            if row == 0 && wrapped_row == 0 {
-                                prefix.clone()
-                            } else {
-                                " ".repeat(indent)
-                            },
                             Style::default().fg(ui.palette.dim),
+                            Style::default().fg(ui.palette.mist),
                         ));
                     }
-                    spans.extend(content);
-                    lines.push(Line::from(spans));
                 }
+                cache.detail = detail.clone();
+                ui.tasks.detail_cache_incremental_appends =
+                    ui.tasks.detail_cache_incremental_appends.saturating_add(1);
+                title_lines = cache.title_lines.clone();
+                lines = cache.body_lines.clone();
+                answer_hits = cache.answer_hits.clone();
+                focused_row = cache.focused_row;
+                has_evidence = cache.has_evidence;
+                goal_toggle = cache.goal_toggle;
+                cache_used = true;
             }
-            continue;
         }
-        let mut action = None;
-        let rendered;
-        let (text, mut style) = match line {
-            Detail::StepsStart => {
-                in_steps = true;
-                continue;
-            }
-            Detail::Blank => {
-                lines.push(Line::default());
-                continue;
-            }
-            Detail::Step(status, t) => (
-                t,
-                match status {
-                    StepStatus::Done | StepStatus::Skipped => Style::default().fg(ui.palette.dim),
-                    StepStatus::Running => Style::default(),
-                    StepStatus::Pending => Style::default().fg(ui.palette.mist),
-                    StepStatus::Failed => Style::default().fg(ui.palette.err),
-                },
-            ),
-            Detail::Head(t) => (
-                t,
-                Style::default()
-                    .fg(ui.palette.mist)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Detail::Body(t) => (t, Style::default()),
-            Detail::Title(t) => (t, Style::default().add_modifier(Modifier::BOLD)),
-            Detail::Goal(t) => (t, Style::default().fg(ui.palette.mist)),
-            Detail::Addition { .. } | Detail::Evidence(_) => unreachable!(),
-            Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),
-            Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
-            Detail::FoldedSteps(count) => {
-                rendered = format!("│ {}. 已折叠{count}个步骤", " ".repeat(dot_column - 2));
-                (&rendered, Style::default().fg(ui.palette.dim))
-            }
-            Detail::Choice(index, label) => {
-                let selected = question
-                    .and_then(|q| q.options.get(*index))
-                    .is_some_and(|option| draft.choice.as_ref() == Some(&option.id));
-                rendered = format!(
-                    "{} {}. {label}",
-                    if selected { "●" } else { "○" },
-                    index + 1
-                );
-                action = Some((Action::AnswerChoice(*index), *index));
-                (&rendered, Style::default())
-            }
-            Detail::AnswerInput => {
-                let mut text = draft.text.clone();
-                if draft.submission.is_none() {
-                    let byte = text
-                        .char_indices()
-                        .nth(draft.cursor)
-                        .map_or(text.len(), |(i, _)| i);
-                    text.insert_str(byte, "▏");
-                }
-                rendered = format!("输入：{text}");
-                action = Some((Action::AnswerInput, question.map_or(0, |q| q.options.len())));
-                (&rendered, Style::default())
-            }
-            Detail::AnswerSubmit => {
-                rendered = if draft.accepted {
-                    "已提交 · 回答已接收（不代表任务完成）".to_string()
-                } else if draft.sent_ms.is_some_and(|sent| {
-                    crate::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS
-                }) {
-                    "提交中 · 等待回执".to_string()
-                } else if draft.submission.is_some() {
-                    format!(
-                        "[重试同一回答] {}",
-                        if draft.error.is_empty() {
-                            "未收到回执，回答已保留"
-                        } else {
-                            &draft.error
-                        }
+    }
+    if !cache_used {
+        ui.tasks.detail_cache_full_builds = ui.tasks.detail_cache_full_builds.saturating_add(1);
+        let mut all_lines: Vec<Line<'static>> = Vec::new();
+        let mut all_answer_hits = Vec::new();
+        let mut all_focused_row = None;
+        let goal_last = detail
+            .iter()
+            .rposition(|row| matches!(row, super::task_view::Detail::Goal(_)));
+        let mut title_end = 0;
+        let mut goal_start = 0;
+        let mut goal_end = 0;
+        let step_rows: Vec<usize> = detail
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                matches!(line, super::task_view::Detail::Step(..)).then_some(index)
+            })
+            .collect();
+        let step_last: std::collections::HashSet<usize> =
+            step_rows.last().copied().into_iter().collect();
+        let number_width = detail
+            .iter()
+            .filter_map(|row| match row {
+                super::task_view::Detail::Step(_, text) => text
+                    .split_once(". ")
+                    .and_then(|(prefix, _)| prefix.split_once(' '))
+                    .map(|(_, number)| number.trim().len()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(2)
+            .max(2);
+        let dot_column = 4 + number_width;
+        let mut in_steps = false;
+        let mut current_step_last = false;
+        has_evidence = detail
+            .iter()
+            .any(|row| matches!(row, super::task_view::Detail::Evidence(_)));
+        for (index, line) in detail.iter().enumerate() {
+            use super::task_view::Detail;
+            if let Detail::Evidence(text) = line {
+                let start = all_lines.len();
+                all_lines.extend(
+                    paint::wrap_spans(
+                        vec![Span::styled(
+                            if evidence_expanded {
+                                "[-] 证据索引（收起 v）"
+                            } else {
+                                "[+] 证据索引（展开 v）"
+                            },
+                            Style::default().fg(ui.palette.dim),
+                        )],
+                        width,
                     )
-                } else if !draft.error.is_empty() {
-                    format!("[提交回答] {}", draft.error)
-                } else {
-                    "[提交回答] 方向键选择，空格选中，Enter 提交".to_string()
-                };
-                action = Some((
-                    Action::AnswerSubmit,
-                    question.map_or(0, |q| q.options.len() + usize::from(q.allow_input)),
-                ));
-                (
-                    &rendered,
-                    Style::default().fg(if draft.error.is_empty() {
-                        ui.palette.accent
-                    } else {
-                        ui.palette.err
-                    }),
-                )
-            }
-        };
-        match line {
-            Detail::Head(_) => {
-                in_steps = false;
-                current_step_last = false;
-            }
-            Detail::Step(..) => {
-                in_steps = true;
-                current_step_last = step_last.contains(&index);
-            }
-            _ => {}
-        }
-        let mut text = text.to_string();
-        if in_steps {
-            match line {
-                Detail::Step(..) => {
-                    let lead = if current_step_last { "└ " } else { "├ " };
-                    if let Some((prefix, body)) = text.split_once(". ") {
-                        if let Some((mark, number)) = prefix.split_once(' ') {
-                            text = format!("{mark} {:>number_width$}. {body}", number.trim());
-                        }
+                    .into_iter()
+                    .map(Line::from),
+                );
+                all_answer_hits.push((start, all_lines.len(), Action::ToggleEvidence));
+                if evidence_expanded {
+                    for line in text.lines() {
+                        all_lines.extend(
+                            paint::wrap_spans(
+                                vec![Span::styled(
+                                    line.to_string(),
+                                    Style::default().fg(ui.palette.dim),
+                                )],
+                                width,
+                            )
+                            .into_iter()
+                            .map(Line::from),
+                        );
                     }
-                    text = format!("{lead}{text}");
                 }
-                Detail::Meta(_) | Detail::Progress(_) | Detail::Body(_)
-                    if text.starts_with("  ") =>
-                {
-                    let lead = if current_step_last { "  " } else { "│ " };
-                    let body = text.strip_prefix("  ").unwrap();
-                    text = format!(
-                        "{lead}{}  {}",
-                        " ".repeat(dot_column - 2),
-                        body.strip_prefix("· ").unwrap_or(body)
+                continue;
+            }
+            if matches!(line, Detail::Head(_))
+                && matches!(detail.get(index + 1), Some(Detail::Title(_)))
+            {
+                continue;
+            }
+            if let Detail::Addition { source, text, .. } = line {
+                all_lines.extend(render_addition_lines(
+                    source,
+                    text,
+                    width,
+                    Style::default().fg(ui.palette.dim),
+                    Style::default().fg(ui.palette.mist),
+                ));
+                continue;
+            }
+            let mut action = None;
+            let rendered;
+            let (text, mut style) = match line {
+                Detail::StepsStart => {
+                    in_steps = true;
+                    continue;
+                }
+                Detail::Blank => {
+                    all_lines.push(Line::default());
+                    continue;
+                }
+                Detail::Step(status, t) => (
+                    t,
+                    match status {
+                        StepStatus::Done | StepStatus::Skipped => {
+                            Style::default().fg(ui.palette.dim)
+                        }
+                        StepStatus::Running => Style::default(),
+                        StepStatus::Pending => Style::default().fg(ui.palette.mist),
+                        StepStatus::Failed => Style::default().fg(ui.palette.err),
+                    },
+                ),
+                Detail::Head(t) => (
+                    t,
+                    Style::default()
+                        .fg(ui.palette.mist)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Detail::Body(t) => (t, Style::default()),
+                Detail::Title(t) => (t, Style::default().add_modifier(Modifier::BOLD)),
+                Detail::Goal(t) => (t, Style::default().fg(ui.palette.mist)),
+                Detail::Addition { .. } | Detail::Evidence(_) => unreachable!(),
+                Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),
+                Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
+                Detail::FoldedSteps(count) => {
+                    rendered = format!("│ {}. 已折叠{count}个步骤", " ".repeat(dot_column - 2));
+                    (&rendered, Style::default().fg(ui.palette.dim))
+                }
+                Detail::Choice(index, label) => {
+                    let selected = question
+                        .and_then(|q| q.options.get(*index))
+                        .is_some_and(|option| draft.choice.as_ref() == Some(&option.id));
+                    rendered = format!(
+                        "{} {}. {label}",
+                        if selected { "●" } else { "○" },
+                        index + 1
                     );
+                    action = Some((Action::AnswerChoice(*index), *index));
+                    (&rendered, Style::default())
                 }
-                Detail::Choice(..) | Detail::AnswerInput | Detail::AnswerSubmit => {
-                    let lead = if current_step_last { "  " } else { "│ " };
-                    text = format!("{lead}{}  {text}", " ".repeat(dot_column - 2));
+                Detail::AnswerInput => {
+                    let mut text = draft.text.clone();
+                    if draft.submission.is_none() {
+                        let byte = text
+                            .char_indices()
+                            .nth(draft.cursor)
+                            .map_or(text.len(), |(i, _)| i);
+                        text.insert_str(byte, "▏");
+                    }
+                    rendered = format!("输入：{text}");
+                    action = Some((Action::AnswerInput, question.map_or(0, |q| q.options.len())));
+                    (&rendered, Style::default())
+                }
+                Detail::AnswerSubmit => {
+                    rendered = if draft.accepted {
+                        "已提交 · 回答已接收（不代表任务完成）".to_string()
+                    } else if draft.sent_ms.is_some_and(|sent| {
+                        crate::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS
+                    }) {
+                        "提交中 · 等待回执".to_string()
+                    } else if draft.submission.is_some() {
+                        format!(
+                            "[重试同一回答] {}",
+                            if draft.error.is_empty() {
+                                "未收到回执，回答已保留"
+                            } else {
+                                &draft.error
+                            }
+                        )
+                    } else if !draft.error.is_empty() {
+                        format!("[提交回答] {}", draft.error)
+                    } else {
+                        "[提交回答] 方向键选择，空格选中，Enter 提交".to_string()
+                    };
+                    action = Some((
+                        Action::AnswerSubmit,
+                        question.map_or(0, |q| q.options.len() + usize::from(q.allow_input)),
+                    ));
+                    (
+                        &rendered,
+                        Style::default().fg(if draft.error.is_empty() {
+                            ui.palette.accent
+                        } else {
+                            ui.palette.err
+                        }),
+                    )
+                }
+            };
+            match line {
+                Detail::Head(_) => {
+                    in_steps = false;
+                    current_step_last = false;
+                }
+                Detail::Step(..) => {
+                    in_steps = true;
+                    current_step_last = step_last.contains(&index);
                 }
                 _ => {}
             }
-        }
-        let step_content = in_steps
-            && matches!(
-                line,
-                Detail::Step(..)
-                    | Detail::FoldedSteps(_)
-                    | Detail::Meta(_)
-                    | Detail::Progress(_)
-                    | Detail::Body(_)
-            );
-        if matches!(line, Detail::Step(..))
-            || (in_steps
-                && matches!(line, Detail::Meta(t) if crate::jobs::step_summary::is_action(t)))
-        {
-            text = crate::jobs::step_summary::elide(&text, width);
-        }
-        let start = lines.len();
-        let indent = match line {
-            Detail::FoldedSteps(_) => dot_column + 2,
-            Detail::Step(..) => text.split_once(". ").map_or(0, |(prefix, _)| {
-                unicode_width::UnicodeWidthStr::width(prefix) + 2
-            }),
-            Detail::Body(t) if !in_steps && (t.starts_with("[ ]: ") || t.starts_with("[x]: ")) => 5,
-            Detail::Meta(t) | Detail::Progress(t) | Detail::Body(t)
-                if in_steps && t.starts_with("  ") =>
-            {
-                dot_column + 2
-            }
-            Detail::Choice(..) | Detail::AnswerInput | Detail::AnswerSubmit if in_steps => {
-                dot_column + 2
-            }
-            _ => 0,
-        };
-        let indent = indent.min(width.saturating_sub(1));
-        if let Some((_, index)) = &action {
-            if ui
-                .tasks
-                .answer_focus
-                .as_ref()
-                .is_some_and(|(id, question_id, focus)| {
-                    id == &task.id
-                        && question.is_some_and(|q| question_id == &q.id)
-                        && index == focus
-                })
-            {
-                style = style.add_modifier(Modifier::REVERSED);
-                focused_row = Some(lines.len());
-            }
-        }
-        let rendered_lines = text
-            .lines()
-            .chain((text.is_empty() && matches!(line, Detail::Title(_))).then_some(""))
-            .enumerate()
-            .flat_map(|(row, t)| {
-                let styled = |text: &str| vec![Span::styled(text.to_string(), style)];
-                let mut spans = Vec::new();
-                if row == 0 && matches!(line, Detail::Title(_)) {
-                    if let Some(Detail::Head(header)) =
-                        index.checked_sub(1).and_then(|i| detail.get(i))
-                    {
-                        spans.push(Span::styled(
-                            format!("{header} "),
-                            Style::default()
-                                .fg(ui.palette.mist)
-                                .add_modifier(Modifier::BOLD),
-                        ));
+            let mut text = text.to_string();
+            if in_steps {
+                match line {
+                    Detail::Step(..) => {
+                        let lead = if current_step_last { "└ " } else { "├ " };
+                        if let Some((prefix, body)) = text.split_once(". ") {
+                            if let Some((mark, number)) = prefix.split_once(' ') {
+                                text = format!("{mark} {:>number_width$}. {body}", number.trim());
+                            }
+                        }
+                        text = format!("{lead}{text}");
                     }
+                    Detail::Meta(_) | Detail::Progress(_) | Detail::Body(_)
+                        if text.starts_with("  ") =>
+                    {
+                        let lead = if current_step_last { "  " } else { "│ " };
+                        let body = text.strip_prefix("  ").unwrap();
+                        text = format!(
+                            "{lead}{}  {}",
+                            " ".repeat(dot_column - 2),
+                            body.strip_prefix("· ").unwrap_or(body)
+                        );
+                    }
+                    Detail::Choice(..) | Detail::AnswerInput | Detail::AnswerSubmit => {
+                        let lead = if current_step_last { "  " } else { "│ " };
+                        text = format!("{lead}{}  {text}", " ".repeat(dot_column - 2));
+                    }
+                    _ => {}
                 }
-                if indent == 0 {
-                    spans.extend(styled(t));
-                    return paint::wrap_spans(spans, width);
-                }
-                let (prefix, body) = if row == 0 {
-                    let byte = t
-                        .char_indices()
-                        .find(|(byte, _)| {
-                            unicode_width::UnicodeWidthStr::width(&t[..*byte]) >= indent
-                        })
-                        .map_or(t.len(), |(byte, _)| byte);
-                    (&t[..byte], &t[byte..])
-                } else {
-                    ("", t)
-                };
-                let mut continuation = format!(
-                    "{}{}",
-                    if in_steps && !current_step_last {
-                        "│ "
-                    } else {
-                        ""
-                    },
-                    " ".repeat(indent.saturating_sub(if in_steps && !current_step_last {
-                        2
-                    } else {
-                        0
-                    }))
+            }
+            let step_content = in_steps
+                && matches!(
+                    line,
+                    Detail::Step(..)
+                        | Detail::FoldedSteps(_)
+                        | Detail::Meta(_)
+                        | Detail::Progress(_)
+                        | Detail::Body(_)
                 );
-                if (step_content || (in_steps && action.is_some())) && indent >= 2 {
-                    continuation.truncate(continuation.len() - 2);
-                    continuation.push_str("  ");
+            if matches!(line, Detail::Step(..))
+                || (in_steps
+                    && matches!(line, Detail::Meta(t) if crate::jobs::step_summary::is_action(t)))
+            {
+                text = crate::jobs::step_summary::elide(&text, width);
+            }
+            let start = all_lines.len();
+            let indent = match line {
+                Detail::FoldedSteps(_) => dot_column + 2,
+                Detail::Step(..) => text.split_once(". ").map_or(0, |(prefix, _)| {
+                    unicode_width::UnicodeWidthStr::width(prefix) + 2
+                }),
+                Detail::Body(t)
+                    if !in_steps && (t.starts_with("[ ]: ") || t.starts_with("[x]: ")) =>
+                {
+                    5
                 }
-                paint::wrap_spans(styled(body), width - indent)
-                    .into_iter()
+                Detail::Meta(t) | Detail::Progress(t) | Detail::Body(t)
+                    if in_steps && t.starts_with("  ") =>
+                {
+                    dot_column + 2
+                }
+                Detail::Choice(..) | Detail::AnswerInput | Detail::AnswerSubmit if in_steps => {
+                    dot_column + 2
+                }
+                _ => 0,
+            };
+            let indent = indent.min(width.saturating_sub(1));
+            if let Some((_, index)) = &action {
+                if focus.is_some_and(|focused| *index == focused) {
+                    style = style.add_modifier(Modifier::REVERSED);
+                    all_focused_row = Some(all_lines.len());
+                }
+            }
+            let rendered_lines =
+                text.lines()
+                    .chain((text.is_empty() && matches!(line, Detail::Title(_))).then_some(""))
                     .enumerate()
-                    .map(|(wrapped_row, content)| {
-                        let mut spans = vec![Span::styled(
-                            if row == 0 && wrapped_row == 0 {
-                                prefix.to_string()
-                            } else {
-                                continuation.clone()
-                            },
-                            style,
-                        )];
-                        spans.extend(content);
-                        spans
+                    .flat_map(|(row, t)| {
+                        let styled = |text: &str| vec![Span::styled(text.to_string(), style)];
+                        let mut spans = Vec::new();
+                        if row == 0 && matches!(line, Detail::Title(_)) {
+                            if let Some(Detail::Head(header)) =
+                                index.checked_sub(1).and_then(|i| detail.get(i))
+                            {
+                                spans.push(Span::styled(
+                                    format!("{header} "),
+                                    Style::default()
+                                        .fg(ui.palette.mist)
+                                        .add_modifier(Modifier::BOLD),
+                                ));
+                            }
+                        }
+                        if indent == 0 {
+                            spans.extend(styled(t));
+                            return paint::wrap_spans(spans, width);
+                        }
+                        let (prefix, body) = if row == 0 {
+                            let byte = t
+                                .char_indices()
+                                .find(|(byte, _)| {
+                                    unicode_width::UnicodeWidthStr::width(&t[..*byte]) >= indent
+                                })
+                                .map_or(t.len(), |(byte, _)| byte);
+                            (&t[..byte], &t[byte..])
+                        } else {
+                            ("", t)
+                        };
+                        let mut continuation =
+                            format!(
+                                "{}{}",
+                                if in_steps && !current_step_last {
+                                    "│ "
+                                } else {
+                                    ""
+                                },
+                                " ".repeat(indent.saturating_sub(
+                                    if in_steps && !current_step_last { 2 } else { 0 }
+                                ))
+                            );
+                        if (step_content || (in_steps && action.is_some())) && indent >= 2 {
+                            continuation.truncate(continuation.len() - 2);
+                            continuation.push_str("  ");
+                        }
+                        paint::wrap_spans(styled(body), width.saturating_sub(indent).max(1))
+                            .into_iter()
+                            .enumerate()
+                            .map(|(wrapped_row, content)| {
+                                let mut spans = vec![Span::styled(
+                                    if row == 0 && wrapped_row == 0 {
+                                        prefix.to_string()
+                                    } else {
+                                        continuation.clone()
+                                    },
+                                    style,
+                                )];
+                                spans.extend(content);
+                                spans
+                            })
+                            .collect()
                     })
-                    .collect()
+                    .map(Line::from)
+                    .collect::<Vec<_>>();
+            if matches!(line, Detail::FoldedSteps(_)) {
+                all_lines.push(Line::styled(
+                    format!("│ {}. ", " ".repeat(dot_column - 2)),
+                    Style::default().fg(ui.palette.dim),
+                ));
+            }
+            all_lines.extend(rendered_lines);
+            if matches!(line, Detail::FoldedSteps(_)) {
+                all_lines.push(Line::styled(
+                    format!("│ {}. ", " ".repeat(dot_column - 2)),
+                    Style::default().fg(ui.palette.dim),
+                ));
+            }
+            if matches!(line, Detail::Title(_)) {
+                title_end = all_lines.len();
+                goal_start = title_end;
+            }
+            if Some(index) == goal_last {
+                goal_end = all_lines.len();
+            }
+            if let Some((action, _)) = action {
+                all_answer_hits.push((start, all_lines.len(), action));
+            }
+        }
+        let goal_rows = goal_end.saturating_sub(goal_start);
+        let title_height = title_end.min(detail_area.height as usize);
+        let body_area = Rect {
+            y: detail_area.y + title_height as u16,
+            height: detail_area.height.saturating_sub(title_height as u16),
+            ..detail_area
+        };
+        let height = body_area.height as usize;
+        let preview = (height / 3).clamp(1, 6).min(
+            height
+                .saturating_sub(all_lines.len().saturating_sub(title_end + goal_rows))
+                .max(1),
+        );
+        goal_toggle = goal_rows > preview;
+        if goal_toggle && !expanded {
+            let removed = goal_rows - preview;
+            all_lines.drain(goal_start + preview..goal_end);
+            if preview > 1 {
+                all_lines[goal_start + preview - 1] =
+                    Line::styled("…", Style::default().fg(ui.palette.dim));
+            }
+            for (start, end, _) in &mut all_answer_hits {
+                *start = start.saturating_sub(removed);
+                *end = end.saturating_sub(removed);
+            }
+            all_focused_row = all_focused_row.map(|row| row.saturating_sub(removed));
+        }
+        let mut built_title = all_lines;
+        let built_body = built_title.split_off(title_end);
+        let built_hits = all_answer_hits
+            .into_iter()
+            .filter_map(|(start, end, action)| {
+                let start = start.saturating_sub(title_end);
+                let end = end.saturating_sub(title_end);
+                (start < end).then_some((start, end, action))
             })
-            .map(Line::from)
             .collect::<Vec<_>>();
-        if matches!(line, Detail::FoldedSteps(_)) {
-            lines.push(Line::styled(
-                format!("│ {}. ", " ".repeat(dot_column - 2)),
-                Style::default().fg(ui.palette.dim),
-            ));
-        }
-        lines.extend(rendered_lines);
-        if matches!(line, Detail::FoldedSteps(_)) {
-            lines.push(Line::styled(
-                format!("│ {}. ", " ".repeat(dot_column - 2)),
-                Style::default().fg(ui.palette.dim),
-            ));
-        }
-        if matches!(line, Detail::Title(_)) {
-            title_end = lines.len();
-            goal_start = title_end;
-        }
-        if Some(index) == goal_last {
-            goal_end = lines.len();
-        }
-        if let Some((action, _)) = action {
-            answer_hits.push((start, lines.len(), action));
-        }
+        let built_focus = all_focused_row.map(|row| row.saturating_sub(title_end));
+        let cache = DetailLayoutCache {
+            key: key.clone(),
+            detail: detail.clone(),
+            title_lines: built_title,
+            body_lines: built_body,
+            answer_hits: built_hits,
+            focused_row: built_focus,
+            has_evidence,
+            goal_toggle,
+        };
+        title_lines = cache.title_lines.clone();
+        lines = cache.body_lines.clone();
+        answer_hits = cache.answer_hits.clone();
+        focused_row = cache.focused_row;
+        ui.tasks.detail_cache = Some(cache);
     }
-    let goal_rows = goal_end.saturating_sub(goal_start);
-    let title_height = title_end.min(detail_area.height as usize);
+    ui.tasks.goal_toggle = goal_toggle;
+    let title_height = title_lines.len().min(detail_area.height as usize);
     let body_area = Rect {
         y: detail_area.y + title_height as u16,
         height: detail_area.height.saturating_sub(title_height as u16),
         ..detail_area
     };
     let height = body_area.height as usize;
-    let preview = (height / 3).clamp(1, 6).min(
-        height
-            .saturating_sub(lines.len().saturating_sub(title_end + goal_rows))
-            .max(1),
-    );
-    ui.tasks.goal_toggle = goal_rows > preview;
-    let expanded = ui.tasks.expanded_goal.as_ref() == Some(&task.id);
-    if ui.tasks.goal_toggle && !expanded {
-        let removed = goal_rows - preview;
-        lines.drain(goal_start + preview..goal_end);
-        if preview > 1 {
-            lines[goal_start + preview - 1] =
-                Line::styled("…", Style::default().fg(ui.palette.dim));
-        }
-        for (start, end, _) in &mut answer_hits {
-            *start = start.saturating_sub(removed);
-            *end = end.saturating_sub(removed);
-        }
-        focused_row = focused_row.map(|row| row.saturating_sub(removed));
-    }
     let mut controls = Vec::new();
     if has_evidence {
         controls.push((
@@ -2035,8 +2247,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), parts[1]);
     ui.tasks.detail = detail_column;
-    let mut title_lines = lines;
-    let lines = title_lines.split_off(title_end);
     let content_length = lines.len();
     ui.tasks.detail_max = if height == 0 {
         0
@@ -2044,10 +2254,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         content_length.saturating_sub(height)
     };
     ui.tasks.detail_scroll = ui.tasks.detail_scroll.min(ui.tasks.detail_max);
-    if let Some(row) = focused_row
-        .filter(|_| height > 0)
-        .map(|row| row.saturating_sub(title_end))
-    {
+    if let Some(row) = focused_row.filter(|_| height > 0) {
         if row < ui.tasks.detail_scroll {
             ui.tasks.detail_scroll = row;
         } else if row >= ui.tasks.detail_scroll + height {
@@ -2055,10 +2262,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         }
     }
     for (start, end, action) in answer_hits {
-        let start = start.saturating_sub(title_end).max(ui.tasks.detail_scroll);
-        let end = end
-            .saturating_sub(title_end)
-            .min(ui.tasks.detail_scroll + height);
+        let start = start.max(ui.tasks.detail_scroll);
+        let end = end.min(ui.tasks.detail_scroll + height);
         if start < end {
             let y = start - ui.tasks.detail_scroll;
             ui.tasks.hits.push((
@@ -4339,6 +4544,75 @@ mod tests {
 
     fn text(terminal: &Terminal<TestBackend>) -> String {
         super::super::tests::frame_text(terminal)
+    }
+
+    #[test]
+    fn detail_layout_cache_hits_without_content_change() {
+        use std::time::Instant;
+        let mut ui = super::super::tests::sample();
+        ui.tasks.page = Page::Tasks;
+        let mut record = task("cache-hit", "blocked");
+        record.goal = format!(
+            "缓存命中样本\n{}",
+            "虚构执行全文段落\n".repeat(4000)
+        );
+        ui.tasks.sync(vec![record]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let start = Instant::now();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let cold = start.elapsed();
+        assert_eq!(ui.tasks.detail_cache_full_builds, 1);
+        let start = Instant::now();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let warm = start.elapsed();
+        assert_eq!(ui.tasks.detail_cache_full_builds, 1);
+        assert!(ui.tasks.detail_cache_hits >= 1);
+        eprintln!(
+            "detail layout benchmark cold={}ms warm={}ms",
+            cold.as_millis(),
+            warm.as_millis()
+        );
+    }
+
+    #[test]
+    fn detail_layout_incrementally_appends_additions() {
+        let cached = vec![
+            super::super::task_view::Detail::Head("任务".into()),
+            super::super::task_view::Detail::Addition {
+                source: "#1".into(),
+                job_id: "append".into(),
+                round: 1,
+                text: "第一段".into(),
+                last: true,
+            },
+        ];
+        let current = vec![
+            super::super::task_view::Detail::Head("任务".into()),
+            super::super::task_view::Detail::Addition {
+                source: "#1".into(),
+                job_id: "append".into(),
+                round: 1,
+                text: "第一段".into(),
+                last: false,
+            },
+            super::super::task_view::Detail::Addition {
+                source: "#2".into(),
+                job_id: "append".into(),
+                round: 2,
+                text: "第二段".into(),
+                last: true,
+            },
+        ];
+        let appended = can_incremental_append_additions(&cached, &current).unwrap();
+        assert_eq!(appended.len(), 1);
+        assert!(matches!(
+            appended[0],
+            super::super::task_view::Detail::Addition { ref source, .. } if source == "#2"
+        ));
     }
 
     #[test]
