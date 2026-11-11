@@ -94,9 +94,7 @@ fn label(ui: &UiState, task: &Task) -> String {
 }
 
 pub(super) fn enabled(ui: &UiState) -> bool {
-    PROGRESS_PANEL_ENABLED
-        && ui.tasks.page == tasks::Page::Current
-        && ui.tasks.records().iter().any(|task| visible(task, ui))
+    ui.tasks.page == tasks::Page::Current && ui.tasks.records().iter().any(|task| visible(task, ui))
 }
 
 fn status_task(ui: &UiState) -> Option<&Task> {
@@ -120,9 +118,6 @@ fn status_task(ui: &UiState) -> Option<&Task> {
 
 pub(super) fn draw_status(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     ui.progress.clear_frame_marks();
-    if !PROGRESS_PANEL_ENABLED {
-        return;
-    }
     let area = area.intersection(frame.area());
     if area.width == 0 || area.height == 0 {
         return;
@@ -136,12 +131,14 @@ pub(super) fn draw_status(frame: &mut Frame, ui: &mut UiState, area: Rect) {
 fn status(ui: &UiState, area: Rect) -> (Line<'static>, Vec<(Rect, String)>, Option<Rect>) {
     let line = super::activity::pool_line(ui, area.width);
     let mut hits = Vec::new();
-    let task = status_task(ui);
-    if let Some(task) = task {
-        hits.push((
-            Rect::new(area.x, area.y, line.width() as u16, 1),
-            task.id.clone(),
-        ));
+    if PROGRESS_PANEL_ENABLED {
+        let task = status_task(ui);
+        if let Some(task) = task {
+            hits.push((
+                Rect::new(area.x, area.y, line.width() as u16, 1),
+                task.id.clone(),
+            ));
+        }
     }
     (line, hits, None)
 }
@@ -287,10 +284,26 @@ mod tests {
     }
 
     #[test]
-    fn progress_panel_toggle_disables_status_hint_drawer_and_interaction() {
+    fn progress_panel_toggle_keeps_status_line_but_disables_drawer_and_interaction() {
         let mut ui = sample();
         ui.tasks.sync(vec![task("room", Scope::Room)]);
-        assert!(!enabled(&ui));
+        progress(
+            &mut ui,
+            "room",
+            Scope::Room,
+            Phase::Thinking,
+            "当前：编译中",
+            false,
+        );
+        super::super::tests::running_pool(&mut ui);
+        assert!(enabled(&ui));
+        let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        assert!(status_text(&ui).contains("编译中"), "{}", status_text(&ui));
+        assert!(ui.progress.hits.is_empty());
+        ui.progress.selected = Some("room".into());
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        assert!(!frame_text(&terminal).contains("进展：任务-room"));
         assert!(!open(&ui));
         assert!(!click(&mut ui, 0, 0));
         assert!(!key(
