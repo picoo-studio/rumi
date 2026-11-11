@@ -57,10 +57,10 @@ pub(crate) struct FixCard {
 }
 
 #[derive(Debug, Clone)]
-struct AideCard {
-    goal: String,
-    target: String,
-    output: String,
+pub(crate) struct AideCard {
+    pub(crate) goal: String,
+    pub(crate) target: String,
+    pub(crate) output: String,
 }
 
 #[derive(Debug, Clone)]
@@ -288,7 +288,7 @@ pub(crate) fn format_fix_card(title: &str, fix: &FixCard) -> String {
     )
 }
 
-fn format_aide_card(title: &str, aide: &AideCard) -> String {
+pub(crate) fn format_aide_card(title: &str, aide: &AideCard) -> String {
     format!(
         "【AIDE卡】\n标题：{title}\n目标：{goal}\nAIDE 项目/需求：{target}\n产出形式：{output}\n规则：每任务新开 AIDE 会话、等待与读回规则。\n\n验收：\n- 核对表记录会话 id、结论、文档路径。\n- 结论须附 AIDE 原文或文档片段引用，无引用不判通过。",
         goal = aide.goal,
@@ -298,6 +298,7 @@ fn format_aide_card(title: &str, aide: &AideCard) -> String {
 }
 
 const FIX_PENDING_PREFIX: &str = "待确认：";
+const AIDE_PENDING_PREFIX: &str = "待确认：";
 
 pub(crate) fn infer_fix_card_from_brief(brief: &str) -> FixCard {
     let title = brief.trim();
@@ -321,6 +322,51 @@ pub(crate) fn infer_fix_card_from_brief(brief: &str) -> FixCard {
         targeted_test,
         files,
     }
+}
+
+pub(crate) fn infer_aide_card_from_brief(brief: &str) -> AideCard {
+    let title = brief.trim();
+    let normalized = if title.is_empty() {
+        "未提供需求描述"
+    } else {
+        title
+    };
+    let target = infer_aide_target(normalized);
+    let output = infer_aide_output(normalized);
+    AideCard {
+        goal: normalized.to_string(),
+        target,
+        output,
+    }
+}
+
+fn infer_aide_target(brief: &str) -> String {
+    for token in brief.split(|ch: char| ch.is_whitespace() || ch == '，' || ch == '。') {
+        let candidate = token
+            .trim_matches(|ch: char| matches!(ch, ',' | '"' | '\'' | '`' | '(' | ')' | '[' | ']'))
+            .trim();
+        if looks_like_source_path(candidate) {
+            return candidate.to_string();
+        }
+    }
+    format!("{AIDE_PENDING_PREFIX}补充 AIDE 项目/需求目标")
+}
+
+fn infer_aide_output(brief: &str) -> String {
+    let lower = brief.to_lowercase();
+    if lower.contains("结论") || lower.contains("decision") {
+        return "结论 + 证据引用".into();
+    }
+    if lower.contains("清单") || lower.contains("checklist") || lower.contains("list") {
+        return "核对清单 + 证据引用".into();
+    }
+    if lower.contains("报告") || lower.contains("report") {
+        return "分析报告 + 证据引用".into();
+    }
+    if lower.contains("修复") || lower.contains("fix") {
+        return "修复建议 + 证据引用".into();
+    }
+    format!("{AIDE_PENDING_PREFIX}补充期望产出形式")
 }
 
 fn infer_fix_files(brief: &str) -> Vec<String> {
@@ -967,6 +1013,18 @@ mod tests {
         assert!(opts.text.contains("核对文档并形成结论"));
         assert!(opts.text.contains("AIDE 项目 A"));
         assert!(opts.text.contains("风险清单 + 决策建议"));
+    }
+
+    #[test]
+    fn infer_aide_card_from_brief_falls_back_to_pending_fields() {
+        let aide = infer_aide_card_from_brief("帮我在 AIDE 里看一下这个问题");
+        assert_eq!(aide.goal, "帮我在 AIDE 里看一下这个问题");
+        assert!(aide.target.starts_with(AIDE_PENDING_PREFIX));
+        assert!(aide.output.starts_with(AIDE_PENDING_PREFIX));
+
+        let aide = infer_aide_card_from_brief("核对 src/client/tui/mod.rs 并输出结论");
+        assert_eq!(aide.target, "src/client/tui/mod.rs");
+        assert_eq!(aide.output, "结论 + 证据引用");
     }
 
     #[test]

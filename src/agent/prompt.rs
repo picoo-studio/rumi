@@ -65,6 +65,56 @@ pub(crate) fn section_from(body: &str, name: &str) -> Result<String, String> {
     Ok(format!("{text}\n"))
 }
 
+pub(crate) fn declares_aide_capability(duty: &str) -> bool {
+    let mut in_capability_section = false;
+    for line in duty.lines() {
+        let trimmed = line.trim();
+        if let Some(name) = trimmed.strip_prefix("## ") {
+            let heading = name.trim().to_ascii_lowercase();
+            in_capability_section = matches!(
+                heading.as_str(),
+                "能力" | "能力声明" | "capability" | "capabilities"
+            );
+            continue;
+        }
+        if !in_capability_section || trimmed.is_empty() {
+            continue;
+        }
+        let item = trimmed
+            .trim_start_matches(|ch: char| {
+                ch == '-' || ch == '*' || ch == '+' || ch.is_whitespace()
+            })
+            .trim();
+        if item.eq_ignore_ascii_case("aide") {
+            return true;
+        }
+        if let Some((key, value)) = item.split_once(':') {
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim();
+            if key == "aide" && capability_truthy(value) {
+                return true;
+            }
+            if matches!(
+                key.as_str(),
+                "capability" | "capabilities" | "tool" | "tools"
+            ) && value
+                .split([',', ' ', '、'])
+                .any(|token| token.eq_ignore_ascii_case("aide"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn capability_truthy(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on" | "enabled"
+    )
+}
+
 pub(crate) fn read_agent() -> Result<String, String> {
     match crate::data_dir() {
         Some(dir) => read_agent_from(dir),
@@ -725,6 +775,21 @@ mod tests {
             voice_lead("coder", "修代码"),
             "你的名字是 coder。用这个身份回话，默认使用简体中文。界面已显示发送者，回复正文不要加名字前缀或署名。\n职责：\n修代码\n"
         );
+    }
+
+    #[test]
+    fn aide_capability_requires_a_declaration_section() {
+        let declared = "## 角色\n执行任务\n## 能力\n- AIDE\n";
+        assert!(declares_aide_capability(declared));
+        let declared = "## 能力声明\naide: true\n";
+        assert!(declares_aide_capability(declared));
+        let declared = "## capabilities\n- tools: shell,aide,git\n";
+        assert!(declares_aide_capability(declared));
+
+        let plain_text = "我会用 AIDE 做事，但没有声明段";
+        assert!(!declares_aide_capability(plain_text));
+        let disabled = "## 能力\naide: false\n";
+        assert!(!declares_aide_capability(disabled));
     }
 
     #[test]
