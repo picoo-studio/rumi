@@ -11,6 +11,7 @@ mod jobs_cli;
 pub(crate) mod offline;
 mod protocol;
 mod release;
+mod service_cli;
 mod task_cli;
 #[cfg(test)]
 mod test_util;
