@@ -151,6 +151,7 @@ pub async fn start_hub(
         let mut state = inner.lock().await;
         state.settle_answered_confirmations();
         crate::jobs::task::reconcile(&state.data)?;
+        state.reconcile_running_task_liveness(None, now_ms());
     }
     tokio::spawn(cron::run_ticks(Arc::downgrade(&inner)));
     let (shutdown, mut flag) = watch::channel(false);

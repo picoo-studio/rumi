@@ -2019,6 +2019,8 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
 pub const ORPHAN_NOTE: &str = "hub 重启后已暂停，可续跑";
 /// 客户端/执行者断线时任务落 paused 的说明。
 pub const DISCONNECT_NOTE: &str = "客户端断线，已暂停，可续跑";
+/// 执行端进程已不在（重启/断线/租约超时）时任务落 paused 的说明。
+pub const EXECUTION_LOST_NOTE: &str = "执行端重启/断线，进程已不在";
 
 /// hub 内存里已没有的排队/执行任务（hub 重启或失联）显示为 paused，可续跑，不再算失败。
 /// 返回是否改了。
@@ -2038,15 +2040,22 @@ pub fn pause_orphan(task: &mut crate::protocol::Task, alive: bool) -> bool {
 
 /// 把记录落成 paused（有记录才写）。
 pub fn mark_paused(data: &Path, id: &str) {
+    mark_paused_with_reason(data, id, ORPHAN_NOTE);
+}
+
+/// 把运行中的记录落成 paused（有记录才写），并记录给定原因。
+pub fn mark_paused_with_reason(data: &Path, id: &str, reason: &str) -> bool {
     if let Some(mut rec) = load(data, id) {
         if matches!(rec.status, TaskStatus::Queued | TaskStatus::Running) {
             rec.status = TaskStatus::Paused;
-            rec.result = ORPHAN_NOTE.into();
+            rec.result = reason.into();
             if save(data, &rec).is_ok() {
-                append_log(data, id, "paused", None, "", ORPHAN_NOTE);
+                append_log(data, id, "paused", None, "", reason);
+                return true;
             }
         }
     }
+    false
 }
 
 #[cfg(test)]
