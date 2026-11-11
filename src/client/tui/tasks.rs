@@ -3265,8 +3265,8 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
         } else {
             task_device_option(arg)?
         };
-        let (arg, priority, resources, depends_on) = if chat {
-            (arg, None, Vec::new(), Vec::new())
+        let (arg, options) = if chat {
+            (arg, SubmissionOpts::default())
         } else {
             submission_options(arg)?
         };
@@ -3291,6 +3291,11 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
         if runner.is_empty() || text.is_empty() {
             return Err("用法 /task [@agent] 内容 或 /chat [@agent] 内容");
         }
+        let text = if let Some(card) = &options.fix {
+            format_fix_card(&text, card)
+        } else {
+            text
+        };
         let runner = if let Some(device) = device {
             if to.is_some() || runner.contains('/') {
                 return Err("--device 仅用于房间任务，不能与设备限定的 @agent 同用");
@@ -3306,9 +3311,9 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
                 text,
                 runner,
                 to,
-                priority: priority.unwrap_or(crate::jobs::task::AUTO_PRIORITY),
-                resources,
-                depends_on,
+                priority: options.priority.unwrap_or(crate::jobs::task::AUTO_PRIORITY),
+                resources: options.resources,
+                depends_on: options.depends_on,
             }
         };
         net.ok_or("没有发出去，请检查连接")?
@@ -3429,12 +3434,29 @@ fn task_command(arg: &str) -> Result<Option<ClientMsg>, &'static str> {
     }
 }
 
-fn submission_options(
-    mut arg: &str,
-) -> Result<(&str, Option<i32>, Vec<String>, Vec<String>), &'static str> {
-    let mut priority = None;
-    let mut resources = Vec::new();
-    let mut depends_on = Vec::new();
+#[derive(Default)]
+struct SubmissionOpts {
+    priority: Option<i32>,
+    resources: Vec<String>,
+    depends_on: Vec<String>,
+    fix: Option<FixCard>,
+}
+
+#[derive(Clone)]
+struct FixCard {
+    phenomenon: String,
+    rule: String,
+    targeted_test: String,
+    files: Vec<String>,
+}
+
+fn submission_options(mut arg: &str) -> Result<(&str, SubmissionOpts), &'static str> {
+    let mut options = SubmissionOpts::default();
+    let mut task_type = None::<String>;
+    let mut phenomenon = None::<String>;
+    let mut rule = None::<String>;
+    let mut targeted_test = None::<String>;
+    let mut files = Vec::<String>::new();
     arg = arg.trim_start();
     while arg.starts_with("--") {
         let (flag, rest) = arg
@@ -3447,22 +3469,83 @@ fn submission_options(
                 let code = value
                     .parse()
                     .map_err(|_| "优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
-                priority = Some(
+                options.priority = Some(
                     crate::jobs::task::priority_from_code(code)
                         .ok_or("优先级仅支持 P0/P1/P2（输入 0/1/2）")?,
                 );
             }
-            "--resource" if !value.is_empty() => resources.push(value.into()),
-            "--depends-on" if !value.is_empty() => depends_on.push(value.into()),
+            "--resource" if !value.is_empty() => options.resources.push(value.into()),
+            "--depends-on" if !value.is_empty() => options.depends_on.push(value.into()),
+            "--type" if !value.is_empty() => task_type = Some(value.to_string()),
+            "--phenomenon" if !value.is_empty() => phenomenon = Some(value.to_string()),
+            "--rule" if !value.is_empty() => rule = Some(value.to_string()),
+            "--targeted-test" if !value.is_empty() => targeted_test = Some(value.to_string()),
+            "--file" if !value.is_empty() => files.push(value.to_string()),
             _ => {
                 return Err(
-                    "任务选项仅支持 --priority 数值、--resource 资源、--depends-on 完整任务id",
+                    "任务选项仅支持 --priority、--resource、--depends-on、--type fix、--phenomenon、--rule、--targeted-test、--file",
                 )
             }
         }
         arg = rest.trim_start();
     }
-    Ok((arg, priority, resources, depends_on))
+    if let Some(task_type) = task_type {
+        if task_type != "fix" {
+            return Err("--type 仅支持 fix");
+        }
+        let Some(phenomenon) = phenomenon
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        else {
+            return Err("修复卡缺少 --phenomenon");
+        };
+        let Some(rule) = rule
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        else {
+            return Err("修复卡缺少 --rule");
+        };
+        let Some(targeted_test) = targeted_test
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        else {
+            return Err("修复卡缺少 --targeted-test");
+        };
+        let files: Vec<String> = files
+            .into_iter()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect();
+        if files.is_empty() {
+            return Err("修复卡缺少 --file（至少一个预计改动文件）");
+        }
+        for file in &files {
+            options.resources.push(format!("file:{file}"));
+        }
+        options.fix = Some(FixCard {
+            phenomenon,
+            rule,
+            targeted_test,
+            files,
+        });
+        options.priority = Some(crate::jobs::task::PriorityTier::P1.scheduler_value());
+    }
+    Ok((arg, options))
+}
+
+fn format_fix_card(title: &str, fix: &FixCard) -> String {
+    let files = fix
+        .files
+        .iter()
+        .map(|file| format!("- {file}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "【修复卡】\n标题：{title}\n现象：{phenomenon}\n规则：{rule}\n定向测试：{targeted_test}\n预计改动文件：\n{files}\n\n执行约束：\n- 必须在 worktree 提交，仅提交本卡文件。\n- 提交前必须 fetch + rebase 最新 origin/main；非快进冲突需重试 fetch + rebase，禁止 force push。\n- 必须执行并汇报：定向测试 + cargo build；全量测试只记录，不作为本卡验收阻断。\n- 不得触碰主目录未提交改动。\n- 推送使用 git push origin HEAD:main。\n\n收尾回写：\n- 提交信息必须包含任务卡号与一句验收结论。\n- 推送后在结果里回写提交 sha 与文件清单，并追加一行：RUMI_COMMIT {{\"sha\":\"<commit>\",\"message\":\"<subject>\",\"files\":[\"<path>\"]}}。\n- rumi_plan 计划需沿用本卡字段（现象/规则/定向测试）。",
+        phenomenon = fix.phenomenon,
+        rule = fix.rule,
+        targeted_test = fix.targeted_test
+    )
 }
 
 #[cfg(test)]
@@ -3930,6 +4013,26 @@ mod tests {
         assert!(rx.try_recv().is_err());
         send(&mut ui, Some(&tx), "--depends-on", false);
         assert!(rx.try_recv().is_err());
+        send(
+            &mut ui,
+            Some(&tx),
+            "--type fix --rule invariant --targeted-test cargo_test --file src/a.rs @worker fix title",
+            false,
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(ui.toast.contains("--phenomenon"));
+        send(
+            &mut ui,
+            Some(&tx),
+            "--type fix --phenomenon 点击无响应 --rule invariant --targeted-test cargo_test --file src/a.rs @worker fix title",
+            false,
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::Task {
+                resources, text, ..
+            } if resources.contains(&"file:src/a.rs".to_string()) && text.contains("【修复卡】")
+        ));
         send(
             &mut ui,
             Some(&tx),

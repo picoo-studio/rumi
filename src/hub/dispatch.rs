@@ -460,11 +460,17 @@ impl Inner {
                 text,
                 runner,
                 from,
+                priority,
+                resources,
+                depends_on,
                 to,
                 loop_on,
                 loop_max,
             } => {
-                return self.dispatch(name, text, runner, from, to, loop_on, loop_max);
+                return self.dispatch(
+                    name, text, runner, from, priority, resources, depends_on, to, loop_on,
+                    loop_max,
+                );
             }
             ClientMsg::Rename { name: next } => return self.rename(name, &next),
             ClientMsg::Grant { name: who, on } => return self.grant(name, &who, on),
@@ -951,10 +957,15 @@ impl Inner {
                 text,
                 runner,
                 from,
+                priority,
+                resources,
+                depends_on,
                 to,
                 loop_on,
                 loop_max,
-            } => self.dispatch(name, text, runner, from, to, loop_on, loop_max),
+            } => self.dispatch(
+                name, text, runner, from, priority, resources, depends_on, to, loop_on, loop_max,
+            ),
             // `rumi task stop|pause|start|resume`：以 from 的身份操作，结果用 Err / Notice 回给这条连接。
             ClientMsg::TaskControl { id, action, from } => {
                 let who = from.unwrap_or_default().trim().to_string();
@@ -1023,6 +1034,9 @@ impl Inner {
         text: String,
         runner: Option<String>,
         from: Option<String>,
+        priority: Option<i32>,
+        resources: Vec<String>,
+        depends_on: Vec<String>,
         to: Option<String>,
         loop_on: Option<bool>,
         _loop_max: Option<u32>,
@@ -1048,6 +1062,24 @@ impl Inner {
             );
             return session.to_string();
         }
+        let resources = match super::scheduler::normalize_resources(resources) {
+            Ok(resources) => resources,
+            Err(message) => {
+                self.send_to(session, &ServerMsg::Err { message });
+                return session.to_string();
+            }
+        };
+        if !depends_on.is_empty() {
+            self.send_to(
+                session,
+                &ServerMsg::Err {
+                    message: "rumi send 派发暂不支持 --depends-on，请在 Tasks 页创建任务后设置依赖"
+                        .into(),
+                },
+            );
+            return session.to_string();
+        }
+        let priority = priority.unwrap_or(crate::jobs::task::AUTO_PRIORITY);
         let peer = to.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         if let Some(peer) = peer {
             if !self.live(&peer) {
@@ -1078,6 +1110,9 @@ impl Inner {
             flags.loop_on = loop_on.unwrap_or(false);
             flags.rumi = crate::protocol::is_rumi(&peer);
             flags.edit = flags.rumi && self.editors.contains(&from);
+            flags.priority = priority;
+            flags.resources = resources.clone();
+            flags.depends_on = depends_on.clone();
             self.assign(&peer, Scope::Dm, &from, Some(peer.clone()), text, flags);
             return session.to_string();
         }
@@ -1115,6 +1150,9 @@ impl Inner {
         flags.loop_on = loop_on.unwrap_or(false);
         flags.rumi = crate::protocol::is_rumi(&runner);
         flags.edit = flags.rumi && self.editors.contains(&from);
+        flags.priority = priority;
+        flags.resources = resources;
+        flags.depends_on = depends_on;
         self.assign(&runner, Scope::Room, &from, None, text, flags);
         session.to_string()
     }
@@ -2014,6 +2052,9 @@ mod runner_selection_tests {
                 None,
                 from.clone(),
                 None,
+                Vec::new(),
+                Vec::new(),
+                None,
                 None,
                 None,
             );
@@ -2029,6 +2070,9 @@ mod runner_selection_tests {
                 "请用 max-bridge 做身份校验".into(),
                 None,
                 from.clone(),
+                None,
+                Vec::new(),
+                Vec::new(),
                 None,
                 None,
                 None,
@@ -2047,6 +2091,9 @@ mod runner_selection_tests {
                 "继续 max-bridge 身份任务".into(),
                 Some(wrong),
                 from,
+                None,
+                Vec::new(),
+                Vec::new(),
                 None,
                 None,
                 None,
@@ -2099,7 +2146,7 @@ mod runner_selection_tests {
     }
 
     #[tokio::test]
-    async fn automatic_task_rejects_global_resource_conflicts_but_explicit_task_queues() {
+    async fn automatic_task_with_global_resource_conflict_queues() {
         let hub = hub().await;
         let data;
         {
@@ -2108,12 +2155,13 @@ mod runner_selection_tests {
             let a = join(&mut inner, "fiction-copper");
             join(&mut inner, "fiction-indigo");
             task(&mut inner, &a, "fiction-pilot", &["fiction-lock"]);
+            let first_id = inner.jobs.values().next().unwrap().id.clone();
             assert_eq!(
                 inner.resolve_runner(Some("fiction-pilot")).unwrap(),
                 "fiction-pilot"
             );
             task(&mut inner, &a, "", &[" fiction-lock "]);
-            assert_eq!(inner.jobs.len(), 1, "资源门闩是全 Hub 级，不能换设备绕过");
+            assert_eq!(inner.jobs.len(), 2, "资源冲突时应入队等待，不应直接丢弃");
             let resources = vec!["fiction-lock".into()];
             assert_eq!(
                 inner
@@ -2121,14 +2169,17 @@ mod runner_selection_tests {
                     .unwrap_err(),
                 "没有可用 runner：槽位已满或资源冲突"
             );
-            task(&mut inner, &a, "fiction-pilot", &["fiction-lock"]);
             let queued = inner
                 .jobs
                 .values()
-                .find(|job| job.life == Life::Queued)
+                .find(|job| job.life == Life::Queued && job.id != first_id)
                 .unwrap();
-            assert!(inner.waiting_reason(queued).unwrap().contains("资源冲突"));
-            assert_eq!(queued.runner, "fiction-pilot");
+            assert!(inner.waiting_reason(queued).is_some());
+            assert!(queued
+                .resources
+                .iter()
+                .any(|resource| resource == "fiction-lock"));
+            inner.jobs.remove(&first_id);
             assert!(inner
                 .resolve_runner_for_resources(None, &["fiction-other".into()])
                 .is_ok());

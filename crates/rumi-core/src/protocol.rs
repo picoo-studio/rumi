@@ -252,6 +252,15 @@ pub enum ClientMsg {
         runner: Option<String>,
         #[serde(default)]
         from: Option<String>,
+        /// Optional scheduler priority; defaults to hub policy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<i32>,
+        /// Scheduler resource keys (for example `file:src/lib.rs`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        resources: Vec<String>,
+        /// Exact task ids that must finish before this dispatch can start.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        depends_on: Vec<String>,
         /// DM peer. Empty means the room.
         #[serde(default)]
         to: Option<String>,

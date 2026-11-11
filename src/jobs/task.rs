@@ -264,6 +264,12 @@ pub struct TaskRecord {
     pub no_go: Vec<String>,
     pub acceptance: Vec<String>,
     pub acceptance_result: Vec<AcceptanceResult>,
+    /// Commit sha reported by executor output (RUMI_COMMIT marker).
+    pub commit_sha: String,
+    /// Files reported with commit sha.
+    pub commit_files: Vec<String>,
+    /// Commit message/title reported with the commit marker.
+    pub commit_message: String,
     /// A missing/malformed verification report gets one repair per execution chain.
     pub verification_repair_attempted: bool,
     pub refs: Vec<String>,
@@ -299,6 +305,40 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+struct CommitReceipt {
+    sha: String,
+    files: Vec<String>,
+    message: String,
+}
+
+fn parse_commit_receipt(result: &str) -> Option<CommitReceipt> {
+    let marker = result
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("RUMI_COMMIT "))?;
+    let receipt: CommitReceipt = serde_json::from_str(marker).ok()?;
+    let sha = receipt.sha.trim();
+    if !(7..=40).contains(&sha.len()) || !sha.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    let files: Vec<String> = receipt
+        .files
+        .iter()
+        .map(|file| file.trim().to_string())
+        .filter(|file| !file.is_empty())
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    Some(CommitReceipt {
+        sha: sha.to_string(),
+        files,
+        message: receipt.message.trim().to_string(),
+    })
 }
 
 pub fn confirmation_step(rec: &TaskRecord) -> u32 {
@@ -812,7 +852,8 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
         .filter(|check| !check.trim().is_empty())
         .map(|check| check.trim())
         .collect();
-    if checks.is_empty() {
+    let is_fix_card = rec.goal.contains("【修复卡】");
+    if checks.is_empty() && !is_fix_card {
         return None;
     }
     for check in &checks {
@@ -836,6 +877,14 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
         .any(|result| !checks.iter().any(|check| *check == result.text.trim()))
     {
         return Some("验收回报包含未约定依据，不能标记完成");
+    }
+    if is_fix_card {
+        if rec.commit_sha.is_empty() || rec.commit_files.is_empty() {
+            return Some("修复卡缺少提交 sha/文件清单回写，不能标记完成");
+        }
+        if rec.commit_message.trim().is_empty() || !rec.commit_message.contains(&rec.id) {
+            return Some("修复卡提交信息需包含任务卡号，不能标记完成");
+        }
     }
     None
 }
@@ -1309,6 +1358,11 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     if !ev.result.is_empty() && !confirmation_review && !pause_receipt {
         rec.result = ev.result.to_string();
+        if let Some(receipt) = parse_commit_receipt(ev.result) {
+            rec.commit_sha = receipt.sha;
+            rec.commit_files = receipt.files;
+            rec.commit_message = receipt.message;
+        }
     }
     if !confirmation_review {
         let status = super::control::effective(ev.phase, ev.result, Some(&rec));
@@ -3844,6 +3898,42 @@ mod tests {
         done.status = "done".into();
         assert!(!pause_orphan(&mut done, false));
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn commit_receipt_marker_updates_sha_and_file_list() {
+        let data = tmp("commit-receipt");
+        on_job(&data, &ev("commit-receipt", "", "queued", "task")).unwrap();
+        let result = "已完成\nRUMI_COMMIT {\"sha\":\"12e20ca73e9087eda08ea9beca1785ba84135558\",\"files\":[\"src/a.rs\",\"src/b.rs\"]}";
+        let mut event = ev("commit-receipt", "", "done", "task");
+        event.result = result;
+        let rec = on_job(&data, &event).unwrap();
+        assert_eq!(rec.commit_sha, "12e20ca73e9087eda08ea9beca1785ba84135558");
+        assert_eq!(rec.commit_files, vec!["src/a.rs", "src/b.rs"]);
+
+        let mut event = ev("commit-receipt", "", "done", "task");
+        event.result = "RUMI_COMMIT {\"sha\":\"bad\",\"files\":[]}";
+        let rec = on_job(&data, &event).unwrap();
+        assert_eq!(rec.commit_sha, "12e20ca73e9087eda08ea9beca1785ba84135558");
+        assert_eq!(rec.commit_files, vec!["src/a.rs", "src/b.rs"]);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn fix_card_completion_requires_commit_message_with_task_id() {
+        let mut rec = TaskRecord {
+            id: "task-1".into(),
+            goal: "【修复卡】".into(),
+            commit_sha: "12e20ca".into(),
+            commit_files: vec!["src/a.rs".into()],
+            ..Default::default()
+        };
+        rec.commit_message = "fix: summary".into();
+        assert!(completion_error(&rec)
+            .unwrap()
+            .contains("提交信息需包含任务卡号"));
+        rec.commit_message = "task-1 fix: summary".into();
+        assert_eq!(completion_error(&rec), None);
     }
 
     #[test]

@@ -54,6 +54,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let code = crate::client::send::entry(&raw[1..]).await;
         std::process::exit(code);
     }
+    if raw.first().map(String::as_str) == Some("fix") {
+        let mut args = vec!["--type".to_string(), "fix".to_string()];
+        args.extend_from_slice(&raw[1..]);
+        let code = crate::client::send::entry(&args).await;
+        std::process::exit(code);
+    }
     if raw.first().map(String::as_str) == Some("cron") {
         let code = crate::cron_cli::entry(&raw[1..]).await;
         std::process::exit(code);
@@ -176,7 +182,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, String> {
-    let Some(command @ ("send" | "task" | "cron")) = raw.first().map(String::as_str) else {
+    let Some(command @ ("send" | "fix" | "task" | "cron")) = raw.first().map(String::as_str) else {
         return Ok(raw);
     };
     let mut data = None;
@@ -210,7 +216,9 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
         }
     }
     // jobs/log and task/cron list/show read local records, not a Hub connection.
-    if explicit_host || (command != "send" && matches!(action, None | Some("list" | "show"))) {
+    if explicit_host
+        || (command != "send" && command != "fix" && matches!(action, None | Some("list" | "show")))
+    {
         return Ok(raw);
     }
     let hub = crate::client::device::load_preferred_hub(&data_dir(data))?;
@@ -380,6 +388,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi [选项]           进入房间
   rumi serve [选项]     前台运行 hub
   rumi send [选项] TEXT 派发任务，默认等待执行完成
+  rumi fix  [选项] TEXT 修复卡（等价于 send --type fix）
 
 命令
   rumi task             查看、控制任务；--help 查看参数
@@ -474,6 +483,11 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --timeout SECS       等待超时，默认 600 秒
   --loop / --no-loop   开启 / 关闭闭环，默认开启，不限制轮数
                         --loop-max 已废弃，请移除此参数
+  --type fix           使用修复卡模板；必填 --phenomenon/--rule/--targeted-test/--file
+  --phenomenon TEXT    修复卡现象（仅 --type fix）
+  --rule TEXT          修复卡规则（仅 --type fix）
+  --targeted-test TEXT 修复卡定向测试（仅 --type fix）
+  --file PATH          预计改动文件（可重复；仅 --type fix）
 
   连接与数据选项同上。进度写入 stdout；闭环等待验收、交接或卡住。
   房间仅留「从 SOURCE 收到：…」通知，过长截断；完整任务写入 Job，

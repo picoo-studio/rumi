@@ -43,7 +43,17 @@ struct SendOpts {
     timeout: Duration,
     /// 默认开。失败或没做完会再派，直到验收、交接或卡住。
     loop_on: bool,
+    priority: Option<i32>,
+    resources: Vec<String>,
     text: String,
+}
+
+#[derive(Debug, Clone)]
+struct FixCard {
+    phenomenon: String,
+    rule: String,
+    targeted_test: String,
+    files: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -79,6 +89,11 @@ where
     let mut no_wait = false;
     let mut timeout = Duration::from_secs(600);
     let mut loop_on = true;
+    let mut task_type = String::new();
+    let mut phenomenon = None;
+    let mut rule = None;
+    let mut targeted_test = None;
+    let mut files: Vec<String> = Vec::new();
     let mut help = false;
     let mut text = Vec::new();
 
@@ -109,6 +124,11 @@ where
             "--no-wait" => no_wait = true,
             "--loop" => loop_on = true,
             "--no-loop" => loop_on = false,
+            "--type" => task_type = next_flag(&mut it, "--type")?,
+            "--phenomenon" => phenomenon = Some(next_flag(&mut it, "--phenomenon")?),
+            "--rule" => rule = Some(next_flag(&mut it, "--rule")?),
+            "--targeted-test" => targeted_test = Some(next_flag(&mut it, "--targeted-test")?),
+            "--file" => files.push(next_flag(&mut it, "--file")?),
             "--loop-max" => {
                 return Err(
                     "--loop-max 已废弃：闭环不再限制轮数，请移除此参数；关闭闭环请用 --no-loop"
@@ -132,6 +152,38 @@ where
     if text.is_empty() {
         return Err("缺少任务文本".into());
     }
+    let fix = if task_type.trim().is_empty() {
+        None
+    } else if task_type.trim() != "fix" {
+        return Err("--type 仅支持 fix".into());
+    } else {
+        let phenomenon = phenomenon
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or("修复卡缺少 --phenomenon")?;
+        let rule = rule
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or("修复卡缺少 --rule")?;
+        let targeted_test = targeted_test
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or("修复卡缺少 --targeted-test")?;
+        let files: Vec<String> = files
+            .into_iter()
+            .map(|file| file.trim().to_string())
+            .filter(|file| !file.is_empty())
+            .collect();
+        if files.is_empty() {
+            return Err("修复卡缺少 --file（至少一个预计改动文件）".into());
+        }
+        Some(FixCard {
+            phenomenon,
+            rule,
+            targeted_test,
+            files,
+        })
+    };
     let from = from.trim().to_string();
     if !valid_source(&from) {
         return Err("--from 来源须为 1-24 字符，不能含 / 或控制字符".into());
@@ -144,6 +196,19 @@ where
             return Err("--dm 座位名须为 1-24 字符，不能含空白、/ 或使用 rumi 别名".into());
         }
     }
+    let mut resources = Vec::new();
+    let mut priority = None;
+    let text = if let Some(fix) = fix {
+        priority = Some(crate::jobs::task::PriorityTier::P1.scheduler_value());
+        resources = fix
+            .files
+            .iter()
+            .map(|file| format!("file:{file}"))
+            .collect();
+        format_fix_card(&text, &fix)
+    } else {
+        text
+    };
     Ok(Parsed::Send(SendOpts {
         from,
         runner,
@@ -156,8 +221,25 @@ where
         no_wait,
         timeout,
         loop_on,
+        priority,
+        resources,
         text,
     }))
+}
+
+fn format_fix_card(title: &str, fix: &FixCard) -> String {
+    let files = fix
+        .files
+        .iter()
+        .map(|file| format!("- {file}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "【修复卡】\n标题：{title}\n现象：{phenomenon}\n规则：{rule}\n定向测试：{targeted_test}\n预计改动文件：\n{files}\n\n执行约束：\n- 必须在 worktree 提交，仅提交本卡文件。\n- 提交前必须 fetch + rebase 最新 origin/main；非快进冲突需重试 fetch + rebase，禁止 force push。\n- 必须执行并汇报：定向测试 + cargo build；全量测试只记录，不作为本卡验收阻断。\n- 不得触碰主目录未提交改动。\n- 推送使用 git push origin HEAD:main。\n\n收尾回写：\n- 提交信息必须包含任务卡号与一句验收结论。\n- 推送后在结果里回写提交 sha 与文件清单，并追加一行：RUMI_COMMIT {{\"sha\":\"<commit>\",\"message\":\"<subject>\",\"files\":[\"<path>\"]}}。\n- rumi_plan 计划需沿用本卡字段（现象/规则/定向测试）。",
+        phenomenon = fix.phenomenon,
+        rule = fix.rule,
+        targeted_test = fix.targeted_test
+    )
 }
 
 fn next_flag<I, S>(it: &mut I, flag: &str) -> Result<String, String>
@@ -348,13 +430,16 @@ async fn execute(opts: SendOpts) -> i32 {
         }
     };
     if let Err(e) = client
-        .assign_with(
+        .assign_task_with(
             &text,
             &opts.from,
             Some(runner.clone()),
             opts.dm.clone(),
             Some(opts.loop_on),
             None,
+            opts.priority,
+            opts.resources.clone(),
+            Vec::new(),
         )
         .await
     {
@@ -675,6 +760,32 @@ mod tests {
                 .unwrap_err()
                 .contains("--loop-max 已废弃"));
         }
+        assert!(parse_send_args(args(&[
+            "--type",
+            "fix",
+            "--rule",
+            "不能回退",
+            "--targeted-test",
+            "cargo test fix_card",
+            "--file",
+            "src/lib.rs",
+            "修复问题",
+        ]))
+        .unwrap_err()
+        .contains("--phenomenon"));
+        assert!(parse_send_args(args(&[
+            "--type",
+            "fix",
+            "--phenomenon",
+            "点击后无响应",
+            "--rule",
+            "不能回退",
+            "--targeted-test",
+            "cargo test fix_card",
+            "修复问题",
+        ]))
+        .unwrap_err()
+        .contains("--file"));
     }
 
     #[test]
@@ -864,6 +975,8 @@ mod tests {
             no_wait: false,
             timeout: Duration::from_secs(5),
             loop_on: true,
+            priority: None,
+            resources: Vec::new(),
             text: text.into(),
         }
     }
