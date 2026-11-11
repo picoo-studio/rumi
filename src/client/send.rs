@@ -49,11 +49,11 @@ struct SendOpts {
 }
 
 #[derive(Debug, Clone)]
-struct FixCard {
-    phenomenon: String,
-    rule: String,
-    targeted_test: String,
-    files: Vec<String>,
+pub(crate) struct FixCard {
+    pub(crate) phenomenon: String,
+    pub(crate) rule: String,
+    pub(crate) targeted_test: String,
+    pub(crate) files: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -227,7 +227,7 @@ where
     }))
 }
 
-fn format_fix_card(title: &str, fix: &FixCard) -> String {
+pub(crate) fn format_fix_card(title: &str, fix: &FixCard) -> String {
     let files = fix
         .files
         .iter()
@@ -240,6 +240,76 @@ fn format_fix_card(title: &str, fix: &FixCard) -> String {
         rule = fix.rule,
         targeted_test = fix.targeted_test
     )
+}
+
+const FIX_PENDING_PREFIX: &str = "待确认：";
+
+pub(crate) fn infer_fix_card_from_brief(brief: &str) -> FixCard {
+    let title = brief.trim();
+    let normalized = if title.is_empty() {
+        "未提供问题描述"
+    } else {
+        title
+    };
+    let files = infer_fix_files(normalized);
+    let targeted_test = if files
+        .iter()
+        .any(|file| file.starts_with(FIX_PENDING_PREFIX))
+    {
+        "待确认：补充覆盖本改动的最小定向测试命令（例如 cargo test --locked <name>）".to_string()
+    } else {
+        "待确认：补充覆盖本改动的最小定向测试命令".to_string()
+    };
+    FixCard {
+        phenomenon: normalized.to_string(),
+        rule: "修复后保持既有行为一致，并补充最小回归验证。".to_string(),
+        targeted_test,
+        files,
+    }
+}
+
+fn infer_fix_files(brief: &str) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for token in brief.split(|ch: char| ch.is_whitespace() || ch == '，' || ch == '。') {
+        let candidate = token
+            .trim_matches(|ch: char| matches!(ch, ',' | '"' | '\'' | '`' | '(' | ')' | '[' | ']'))
+            .trim();
+        if looks_like_source_path(candidate) {
+            files.push(candidate.to_string());
+        }
+    }
+    if files.is_empty() {
+        let lower = brief.to_lowercase();
+        let mut push = |keyword: &str, path: &str| {
+            if lower.contains(keyword) {
+                files.push(path.to_string());
+            }
+        };
+        push("/fix", "src/client/tui/mod.rs");
+        push("tui", "src/client/tui/mod.rs");
+        push("task", "src/client/tui/tasks.rs");
+        push("send", "src/client/send.rs");
+        push("cli", "src/cli.rs");
+    }
+    files.sort();
+    files.dedup();
+    if files.is_empty() {
+        files.push("待确认：预计改动文件".to_string());
+    }
+    files
+}
+
+fn looks_like_source_path(candidate: &str) -> bool {
+    if candidate.is_empty() || candidate.starts_with('-') {
+        return false;
+    }
+    let has_slash = candidate.contains('/');
+    let has_ext = candidate.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && (1..=8).contains(&ext.len())
+    });
+    has_slash && has_ext
 }
 
 fn next_flag<I, S>(it: &mut I, flag: &str) -> Result<String, String>
@@ -760,6 +830,7 @@ mod tests {
                 .unwrap_err()
                 .contains("--loop-max 已废弃"));
         }
+
         assert!(parse_send_args(args(&[
             "--type",
             "fix",
@@ -786,6 +857,24 @@ mod tests {
         ]))
         .unwrap_err()
         .contains("--file"));
+    }
+
+    #[test]
+    fn infer_fix_card_picks_paths_from_brief() {
+        let fix = infer_fix_card_from_brief("修一下 src/client/tui/mod.rs 的 /fix 草稿预览");
+        assert_eq!(
+            fix.phenomenon,
+            "修一下 src/client/tui/mod.rs 的 /fix 草稿预览"
+        );
+        assert!(fix.files.iter().any(|f| f == "src/client/tui/mod.rs"));
+    }
+
+    #[test]
+    fn infer_fix_card_falls_back_to_pending_file() {
+        let fix = infer_fix_card_from_brief("修复一下任务创建不正确");
+        assert!(!fix.rule.trim().is_empty());
+        assert!(!fix.targeted_test.trim().is_empty());
+        assert!(!fix.files.is_empty());
     }
 
     #[test]
