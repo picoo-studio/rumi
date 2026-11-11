@@ -152,6 +152,20 @@ fn looks_like_code_delivery(full: &str) -> bool {
     })
 }
 
+fn fix_card_auto_finalize_prompt(task_id: &str, error: &str) -> String {
+    format!(
+        "该任务尚未满足“提交并推 main 才算完成”：{error}。\n\
+按机制自动收尾，不要直接 done：\n\
+1) 在 worktree 里仅提交本卡改动文件（不得夹带主目录他人未提交改动）。\n\
+2) 提交信息必须含任务卡号 {task_id} 与一句验收结论。\n\
+3) 执行 fetch + rebase origin/main；非快进冲突时继续重试 fetch+rebase，禁止 force push。\n\
+4) 执行本卡定向测试与 cargo build。\n\
+5) 推送 git push origin HEAD:main。\n\
+6) 在结果回写提交 sha 与文件清单，并追加：RUMI_COMMIT {{\"sha\":\"<commit>\",\"message\":\"<subject>\",\"files\":[\"<path>\"]}}。\n\
+如任一步骤失败：输出明确失败原因并用 blocked 收口（不判 done，不空转续跑）。"
+    )
+}
+
 impl Inner {
     fn task_inflight_alive(&self, task_id: &str, device: Option<&str>) -> bool {
         self.jobs.values().any(|job| {
@@ -2421,6 +2435,52 @@ impl Inner {
             return verdict;
         }
         let record = self.task_record_for_gate(job);
+        let mut completion_probe = record.clone();
+        if let Some(probe) = completion_probe.as_mut() {
+            if probe.goal != job.goal {
+                probe.goal = job.goal.clone();
+            }
+            crate::jobs::task::apply_commit_receipt_from_result(probe, full);
+        }
+        if self.requires_rumi_dev_role(job)
+            && job.review_of.is_empty()
+            && job.goal.contains("【修复卡】")
+        {
+            let task_id = crate::jobs::task::owner(&self.data, &job.id).unwrap_or_else(|| {
+                completion_probe
+                    .as_ref()
+                    .map(|probe| probe.id.clone())
+                    .unwrap_or_else(|| job.id.clone())
+            });
+            let (commit_sha, commit_files, commit_message) = completion_probe
+                .as_ref()
+                .map(|probe| {
+                    (
+                        probe.commit_sha.trim().to_string(),
+                        probe.commit_files.clone(),
+                        probe.commit_message.trim().to_string(),
+                    )
+                })
+                .unwrap_or_default();
+            if commit_sha.is_empty() || commit_files.is_empty() {
+                return crate::agent::job_loop::Verdict::Continue {
+                    task: fix_card_auto_finalize_prompt(
+                        &task_id,
+                        crate::jobs::task::FIX_CARD_MISSING_COMMIT_RECEIPT_ERROR,
+                    ),
+                    checkpoint: crate::agent::job_loop::Checkpoint::default(),
+                };
+            }
+            if commit_message.is_empty() || !commit_message.contains(&task_id) {
+                return crate::agent::job_loop::Verdict::Continue {
+                    task: fix_card_auto_finalize_prompt(
+                        &task_id,
+                        crate::jobs::task::FIX_CARD_MISSING_TASK_ID_IN_COMMIT_MESSAGE_ERROR,
+                    ),
+                    checkpoint: crate::agent::job_loop::Checkpoint::default(),
+                };
+            }
+        }
         let implementation = record
             .as_ref()
             .is_some_and(|rec| rec.kind == crate::jobs::task::TaskKind::Planned)
@@ -3173,6 +3233,179 @@ mod progress_query_tests {
         )
         .await
         .unwrap()
+    }
+
+    #[cfg(test)]
+    mod fix_card_completion_gate_tests {
+        use super::*;
+
+        async fn hub() -> Hub {
+            start_hub(
+                "127.0.0.1",
+                0,
+                String::new(),
+                std::env::temp_dir().join(format!("rumi-fix-card-gate-{}", nid())),
+            )
+            .await
+            .unwrap()
+        }
+
+        fn fix_card_goal() -> String {
+            "【修复卡】\n标题：修复示例\n现象：示例现象\n规则：修复 src/hub/jobs.rs\n定向测试：cargo test fix_card".into()
+        }
+
+        fn assign_fix_card(inner: &mut Inner, runner: &str, edit: bool, rumi: bool) -> String {
+            let mut target_runner = runner.to_string();
+            if rumi {
+                let device = "fiction-rumi-dev";
+                inner
+                    .join(
+                    &Outbox::new(),
+                    ClientMsg::Join {
+                        name: "fiction-owner".into(),
+                        token: String::new(),
+                        agent: true,
+                        editor: true,
+                        silent: false,
+                        device: device.into(),
+                        client_kind: ClientKind::Desktop,
+                        session: "fix-card-gate".into(),
+                    },
+                )
+                .unwrap();
+                crate::client::device::set_device_roles(
+                    &inner.data,
+                    device,
+                    vec![super::super::scheduler::RUMI_DEV_ROLE.into()],
+                )
+                .unwrap();
+                target_runner = crate::protocol::device_agent_target("fiction-owner", device, RUMI);
+            } else {
+                inner.clients.insert(runner.into(), Outbox::new());
+            }
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.managed = true;
+            flags.edit = edit;
+            flags.rumi = rumi;
+            flags.goal = Some(fix_card_goal());
+            inner
+                .assign(
+                    &target_runner,
+                    Scope::Room,
+                    "fiction-owner",
+                    None,
+                    "请修复 src/hub/jobs.rs".into(),
+                    flags,
+                )
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn rumi_dev_fix_card_done_without_commit_receipt_turns_into_continue() {
+            let hub = hub().await;
+            let data;
+            {
+                let mut inner = hub.inner.lock().await;
+                data = inner.data.clone();
+                let root = assign_fix_card(&mut inner, RUMI, true, true);
+                assert!(inner.requires_rumi_dev_role(&inner.jobs[&root]));
+                let host = inner.jobs[&root].host.clone();
+                inner.finish_inflight(
+                    &host,
+                    &root,
+                    Phase::Done,
+                    "结论：修复完成并验收通过。\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}".into(),
+                );
+                let record = crate::jobs::task::load(&data, &root).unwrap();
+                let followup_text = inner
+                    .jobs
+                    .values()
+                    .find(|job| job.parent == root)
+                    .map(|job| job.text.clone())
+                    .or_else(|| record.pending.first().map(|pending| pending.text.clone()))
+                    .expect("should schedule auto finalize continuation");
+                assert!(
+                    followup_text.contains("按机制自动收尾"),
+                    "{followup_text}"
+                );
+                let rows = crate::jobs::query(
+                    &data,
+                    &crate::jobs::JobQuery {
+                        id: Some(root),
+                        limit: 1,
+                    },
+                );
+                assert_eq!(rows[0].phase, "continue");
+            }
+            hub.shutdown().await;
+            std::fs::remove_dir_all(data).unwrap();
+        }
+
+        #[tokio::test]
+        async fn rumi_dev_fix_card_done_with_commit_message_missing_task_id_turns_into_continue() {
+            let hub = hub().await;
+            let data;
+            {
+                let mut inner = hub.inner.lock().await;
+                data = inner.data.clone();
+                let root = assign_fix_card(&mut inner, RUMI, true, true);
+                assert!(inner.requires_rumi_dev_role(&inner.jobs[&root]));
+                let host = inner.jobs[&root].host.clone();
+                let full = "结论：修复完成并验收通过。\nRUMI_COMMIT {\"sha\":\"12e20ca73e9087eda08ea9beca1785ba84135558\",\"message\":\"fix: 验收通过\",\"files\":[\"src/hub/jobs.rs\"]}\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}";
+                inner.finish_inflight(&host, &root, Phase::Done, full.into());
+                let record = crate::jobs::task::load(&data, &root).unwrap();
+                let followup_text = inner
+                    .jobs
+                    .values()
+                    .find(|job| job.parent == root)
+                    .map(|job| job.text.clone())
+                    .or_else(|| record.pending.first().map(|pending| pending.text.clone()))
+                    .expect("should enforce card-id commit message");
+                assert!(followup_text.contains("提交信息必须含任务卡号"));
+                let rows = crate::jobs::query(
+                    &data,
+                    &crate::jobs::JobQuery {
+                        id: Some(root),
+                        limit: 1,
+                    },
+                );
+                assert_eq!(rows[0].phase, "continue");
+            }
+            hub.shutdown().await;
+            std::fs::remove_dir_all(data).unwrap();
+        }
+
+        #[tokio::test]
+        async fn non_rumi_repo_edit_tasks_are_not_forced_into_auto_finalize() {
+            let hub = hub().await;
+            let data;
+            {
+                let mut inner = hub.inner.lock().await;
+                data = inner.data.clone();
+                let root = assign_fix_card(&mut inner, "fiction-worker", false, false);
+                inner.finish_inflight(
+                    "fiction-worker",
+                    &root,
+                    Phase::Done,
+                    "完成\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}".into(),
+                );
+                assert!(!inner
+                    .jobs
+                    .values()
+                    .any(|job| job.text.contains("按机制自动收尾")));
+                let rows = crate::jobs::query(
+                    &data,
+                    &crate::jobs::JobQuery {
+                        id: Some(root),
+                        limit: 1,
+                    },
+                );
+                assert_ne!(rows[0].phase, "continue");
+            }
+            hub.shutdown().await;
+            std::fs::remove_dir_all(data).unwrap();
+        }
     }
 
     fn task(inner: &mut Inner) -> String {

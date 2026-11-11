@@ -315,6 +315,11 @@ struct CommitReceipt {
     message: String,
 }
 
+pub(crate) const FIX_CARD_MISSING_COMMIT_RECEIPT_ERROR: &str =
+    "修复卡缺少提交 sha/文件清单回写，不能标记完成";
+pub(crate) const FIX_CARD_MISSING_TASK_ID_IN_COMMIT_MESSAGE_ERROR: &str =
+    "修复卡提交信息需包含任务卡号，不能标记完成";
+
 fn parse_commit_receipt(result: &str) -> Option<CommitReceipt> {
     let marker = result
         .lines()
@@ -339,6 +344,14 @@ fn parse_commit_receipt(result: &str) -> Option<CommitReceipt> {
         files,
         message: receipt.message.trim().to_string(),
     })
+}
+
+pub(crate) fn apply_commit_receipt_from_result(rec: &mut TaskRecord, result: &str) {
+    if let Some(receipt) = parse_commit_receipt(result) {
+        rec.commit_sha = receipt.sha;
+        rec.commit_files = receipt.files;
+        rec.commit_message = receipt.message;
+    }
 }
 
 pub fn confirmation_step(rec: &TaskRecord) -> u32 {
@@ -880,10 +893,10 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
     }
     if is_fix_card {
         if rec.commit_sha.is_empty() || rec.commit_files.is_empty() {
-            return Some("修复卡缺少提交 sha/文件清单回写，不能标记完成");
+            return Some(FIX_CARD_MISSING_COMMIT_RECEIPT_ERROR);
         }
         if rec.commit_message.trim().is_empty() || !rec.commit_message.contains(&rec.id) {
-            return Some("修复卡提交信息需包含任务卡号，不能标记完成");
+            return Some(FIX_CARD_MISSING_TASK_ID_IN_COMMIT_MESSAGE_ERROR);
         }
     }
     None
@@ -1358,11 +1371,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     if !ev.result.is_empty() && !confirmation_review && !pause_receipt {
         rec.result = ev.result.to_string();
-        if let Some(receipt) = parse_commit_receipt(ev.result) {
-            rec.commit_sha = receipt.sha;
-            rec.commit_files = receipt.files;
-            rec.commit_message = receipt.message;
-        }
+        apply_commit_receipt_from_result(&mut rec, ev.result);
     }
     if !confirmation_review {
         let status = super::control::effective(ev.phase, ev.result, Some(&rec));
