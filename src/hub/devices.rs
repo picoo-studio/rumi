@@ -617,7 +617,27 @@ impl Inner {
                 })
                 .collect();
             devices.sort_by_key(|row| row["target"].as_str().unwrap_or("").to_string());
-            self.devices_reply(who, id, Ok(json!({"devices":devices})));
+            let mut merged: Vec<Value> = Vec::with_capacity(devices.len());
+            for row in devices {
+                if let Some(existing) = merged
+                    .iter_mut()
+                    .find(|existing| existing["target"] == row["target"])
+                {
+                    let Some(existing_agents) = existing["agents"].as_array_mut() else {
+                        continue;
+                    };
+                    if let Some(row_agents) = row["agents"].as_array() {
+                        for agent in row_agents {
+                            if !existing_agents.contains(agent) {
+                                existing_agents.push(agent.clone());
+                            }
+                        }
+                    }
+                } else {
+                    merged.push(row);
+                }
+            }
+            self.devices_reply(who, id, Ok(json!({"devices":merged})));
             return;
         }
         match action {

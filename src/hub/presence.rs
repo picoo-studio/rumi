@@ -150,6 +150,7 @@ impl Inner {
             })
             .collect();
         list.sort_by(|a, b| (&a.name, &a.device).cmp(&(&b.name, &b.device)));
+        list.dedup_by(|a, b| a.name == b.name && a.device == b.device);
         list
     }
 

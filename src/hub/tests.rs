@@ -75,7 +75,10 @@ async fn runner_turn_chunks_are_ordered_and_replayed_without_duplication() {
         .next()
         .unwrap();
     assert!(body.contains("--- source"), "{body}");
-    assert!(body.contains("runner=worker device=fiction-device"), "{body}");
+    assert!(
+        body.contains("runner=worker device=fiction-device"),
+        "{body}"
+    );
     assert!(body.contains("ABC"), "{body}");
     assert!(!body.contains("IGNORED"), "{body}");
     hub.shutdown().await;
@@ -4783,6 +4786,45 @@ async fn rename_updates_presence() {
     let peers = until(&mut a, |m| matches!(m, ServerMsg::Presence { .. })).await;
     assert!(matches!(peers, ServerMsg::Presence { peers, .. } if peers == vec!["ada".to_string()]));
     hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn rename_merges_same_device_identity_without_duplicate_presence() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut source = Conn::edit_device(hub.addr, "SUNMI的MacBookAir", "SMC20511").await;
+    let _ = until(&mut source, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let mut target = Conn::edit_device(hub.addr, "纪朋元", "SMC20511").await;
+    let _ = until(&mut target, |m| matches!(m, ServerMsg::Ok { .. })).await;
+
+    source
+        .send(&ClientMsg::Rename {
+            name: "纪朋元".into(),
+        })
+        .await;
+    assert!(matches!(
+        until(&mut source, |m| matches!(m, ServerMsg::Name { .. })).await,
+        ServerMsg::Name { name } if name == "纪朋元"
+    ));
+    let _ = until(&mut target, |m| matches!(m, ServerMsg::Presence { .. })).await;
+
+    let inner = hub.inner.lock().await;
+    let devices = inner.device_list();
+    assert_eq!(
+        devices
+            .iter()
+            .filter(|device| device.name == "纪朋元" && device.device == "SMC20511")
+            .count(),
+        1
+    );
+    assert!(devices
+        .iter()
+        .all(|device| device.name != "SUNMI的MacBookAir"));
+    drop(inner);
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
 }
 
 #[tokio::test]

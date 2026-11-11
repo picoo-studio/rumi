@@ -471,7 +471,10 @@ impl Inner {
             );
             return old.to_string();
         }
-        if self.clients.contains_key(&new) || self.mounts.contains_key(&new) {
+        if self.clients.contains_key(&new) {
+            if self.can_merge_people(old, &new) {
+                return self.merge_people(old, &new);
+            }
             self.send_to(
                 old,
                 &ServerMsg::Err {
@@ -541,6 +544,163 @@ impl Inner {
         new
     }
 
+    fn can_merge_people(&self, old: &str, new: &str) -> bool {
+        let old_keys = self.keys_of(old);
+        let new_keys = self.keys_of(new);
+        if old_keys.is_empty() || new_keys.is_empty() {
+            return false;
+        }
+        let devices = |keys: &[String]| {
+            keys.iter()
+                .filter_map(|key| self.seats.get(key))
+                .map(|seat| seat.device.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let old_devices = devices(&old_keys);
+        let new_devices = devices(&new_keys);
+        old_devices.len() == 1
+            && new_devices.len() == 1
+            && old_devices == new_devices
+            && !old_devices.contains("")
+    }
+
+    /// Merge a duplicate live identity into an existing identity on the same
+    /// physical device. Historical names are rewritten before the old seats
+    /// are re-keyed, so jobs and private context keep pointing at one person.
+    fn merge_people(&mut self, old: &str, new: &str) -> String {
+        let source_keys = self.keys_of(old);
+        let mut caller_key = new.to_string();
+        let mut moved = Vec::new();
+        for key in source_keys {
+            let Some(mut seat) = self.seats.remove(&key) else {
+                continue;
+            };
+            let Some(tx) = self.clients.remove(&key) else {
+                continue;
+            };
+            seat.person = new.to_string();
+            let candidate = if key == old {
+                format!("/{new}/{}/merged-{}", seat.device, seat.gen)
+            } else {
+                key.replacen(&format!("/{old}/"), &format!("/{new}/"), 1)
+            };
+            let target =
+                if self.clients.contains_key(&candidate) || self.seats.contains_key(&candidate) {
+                    format!("/{new}/{}/merged-{}", seat.device, self.next_gen())
+                } else {
+                    candidate
+                };
+            if key == old {
+                caller_key = target.clone();
+            }
+            self.clients.insert(target.clone(), tx);
+            self.seats.insert(target.clone(), seat);
+            moved.push((target, key));
+        }
+        let host_map: std::collections::HashMap<_, _> = moved
+            .iter()
+            .map(|(target, source)| (source.clone(), target.clone()))
+            .collect();
+
+        if self.agents.remove(old) {
+            self.agents.insert(new.to_string());
+        }
+        for mount in self.mounts.values_mut() {
+            if mount.owner == old {
+                mount.owner = new.to_string();
+            }
+        }
+        if self.editor.as_deref() == Some(old) {
+            self.editor = Some(new.to_string());
+        }
+        if self.editors.remove(old) {
+            self.editors.insert(new.to_string());
+            save_editors(&self.data, &self.editors);
+        }
+        for job in self.jobs.values_mut() {
+            if let Some(target) = host_map.get(&job.host) {
+                job.host = target.clone();
+            }
+            if job.runner == old {
+                job.runner = new.to_string();
+            }
+            if job.host == old {
+                job.host = new.to_string();
+            }
+            if job.asker == old {
+                job.asker = new.to_string();
+            }
+            if job.to.as_deref() == Some(old) {
+                job.to = Some(new.to_string());
+            }
+            if job.watch.as_deref() == Some(old) {
+                job.watch = Some(new.to_string());
+            }
+            for value in [&mut job.runner, &mut job.host] {
+                *value = rename_device_target(value, old, new);
+            }
+        }
+        for event in self.reviews.values_mut() {
+            if event.asker == old {
+                event.asker = new.to_string();
+            }
+            event.runner = rename_device_target(&event.runner, old, new);
+        }
+        for pending in self.compacting.values_mut() {
+            if pending.owner == old {
+                pending.owner = new.to_string();
+            }
+            pending.key = rename_pair_key(&pending.key, old, new);
+        }
+        if self.task_subscribers.remove(old) {
+            self.task_subscribers.insert(new.to_string());
+        }
+        if self.cron_subscribers.remove(old) {
+            self.cron_subscribers.insert(new.to_string());
+        }
+        let device_mounts = std::mem::take(&mut self.device_mounts);
+        self.device_mounts = device_mounts
+            .into_iter()
+            .map(|((agent, person, device), mount)| {
+                (
+                    (
+                        if agent == old { new.to_string() } else { agent },
+                        if person == old {
+                            new.to_string()
+                        } else {
+                            person
+                        },
+                        device,
+                    ),
+                    mount,
+                )
+            })
+            .collect();
+        self.rekey_dms(old, new);
+        crate::agent::backends::save(&self.data, &self.mounts);
+        let _ = self.save_queue();
+        self.route_epoch = self.route_epoch.wrapping_add(1);
+
+        for (target, _) in moved {
+            self.send_to(
+                &target,
+                &ServerMsg::Name {
+                    name: new.to_string(),
+                },
+            );
+        }
+        let text = format!("{old} 已合并到 {new}");
+        let ts = now_ms();
+        self.push_room(Hist::Sys {
+            text: text.clone(),
+            ts,
+        });
+        self.fanout(&ServerMsg::Sys { text, ts }, None);
+        self.fanout(&self.presence(), None);
+        self.schedule();
+        caller_key
+    }
+
     pub(super) fn rekey_seat(&mut self, old: &str, new: &str) {
         if let Some(mut seat) = self.seats.remove(old) {
             seat.person = new.to_string();
@@ -603,4 +763,23 @@ impl Inner {
         }
         self.save();
     }
+}
+
+fn rename_device_target(value: &str, old: &str, new: &str) -> String {
+    let Some((owner, device, agent)) = crate::protocol::device_agent_parts(value) else {
+        return value.to_string();
+    };
+    crate::protocol::device_agent_target(
+        if owner == old { new } else { &owner },
+        &device,
+        if agent == old { new } else { &agent },
+    )
+}
+
+fn rename_pair_key(value: &str, old: &str, new: &str) -> String {
+    value
+        .split('\0')
+        .map(|part| if part == old { new } else { part })
+        .collect::<Vec<_>>()
+        .join("\0")
 }
