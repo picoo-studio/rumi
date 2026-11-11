@@ -306,7 +306,6 @@ impl Inner {
     pub(super) fn settle_answered_confirmations(&mut self) -> bool {
         use crate::jobs::{control, task};
         crate::jobs::enable_cache(&self.data);
-        self.project_paused_task_jobs_on_startup();
         let records = task::matching(&self.data, |record| {
             !record.deleted
                 && (matches!(

@@ -173,6 +173,11 @@ pub async fn start_hub(
             }
         }
     });
+    // 先开始接登录，再在阻塞线程做一次暂停任务投影，避免占满当前线程导致登录超时。
+    let data = inner.lock().await.data.clone();
+    tokio::task::spawn_blocking(move || jobs::project_paused_task_jobs(&data))
+        .await
+        .map_err(std::io::Error::other)?;
     Ok(Hub {
         addr,
         #[cfg(test)]

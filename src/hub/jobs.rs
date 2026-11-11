@@ -312,9 +312,12 @@ impl Inner {
         changed
     }
 
-    pub(super) fn project_paused_task_jobs_on_startup(&self) {
+}
+
+/// 只在 hub 启动后做一次。不可放进每次 settle/cron：会全量拉取 job 档案并在任务视图里走根节点，单线程运行时被占满后新登录全部超时。
+pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
         let rows = crate::jobs::query(
-            &self.data,
+            data,
             &crate::jobs::JobQuery {
                 id: None,
                 limit: usize::MAX,
@@ -323,7 +326,7 @@ impl Inner {
         if rows.is_empty() {
             return;
         }
-        let records = crate::jobs::task::matching(&self.data, |record| {
+        let records = crate::jobs::task::matching(data, |record| {
             !record.deleted && record.status == crate::jobs::task::TaskStatus::Paused
         });
         if records.is_empty() {
@@ -340,7 +343,7 @@ impl Inner {
             }
             let tasks = views
                 .entry(person.to_string())
-                .or_insert_with(|| crate::jobs::task::view(&self.data, &rows, person));
+                .or_insert_with(|| crate::jobs::task::view(data, &rows, person));
             let Some(task) = tasks.iter().find(|task| task.id == record.id) else {
                 continue;
             };
@@ -359,7 +362,7 @@ impl Inner {
                 record.result.clone()
             };
             crate::jobs::persist_meta(
-                &self.data,
+                data,
                 &row.id,
                 &row.from,
                 &row.runner,
@@ -374,8 +377,9 @@ impl Inner {
                 &row.submission_id,
             );
         }
-    }
+}
 
+impl Inner {
     fn is_progress_job(&self, job: &Job) -> bool {
         job.review_of.is_empty()
             && job.images.is_empty()

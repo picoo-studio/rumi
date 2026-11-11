@@ -201,6 +201,46 @@ async fn startup_projects_paused_snapshot_over_stale_inflight_job_phase() {
 }
 
 #[tokio::test]
+async fn settle_does_not_reproject_paused_jobs_on_each_tick() {
+    let data = crate::test_util::scratch();
+    snapshot(
+        &data,
+        "fiction-paused-root",
+        task::TaskStatus::Paused,
+        "room",
+    );
+    row(&data, "fiction-paused-root", "", "inflight", "task", 1);
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    // 启动投影会把 inflight 写成 paused。再写一条更新的 inflight，settle 不应再次覆盖。
+    // 持锁避免 cron 的存活核对插入；时间戳必须晚于投影写入的 now_ms。
+    {
+        let mut inner = hub.inner.lock().await;
+        row(
+            &data,
+            "fiction-paused-root",
+            "",
+            "inflight",
+            "task",
+            now_ms().saturating_add(1_000),
+        );
+        inner.settle_answered_confirmations();
+        let rows = jobs::query(
+            &data,
+            &jobs::JobQuery {
+                id: Some("fiction-paused-root".into()),
+                limit: 1,
+            },
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].phase, "inflight");
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
 async fn startup_pauses_orphan_running_task_with_execution_lost_reason() {
     let data = crate::test_util::scratch();
     snapshot(
