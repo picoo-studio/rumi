@@ -137,6 +137,7 @@ impl Inner {
     }
 
     pub(super) fn device_list(&self) -> Vec<Device> {
+        let linked = crate::client::device::load_linked_devices(&self.data);
         let mut list: Vec<Device> = self
             .seats
             .iter()
@@ -147,6 +148,7 @@ impl Inner {
                 name: s.person.clone(),
                 device: s.device.clone(),
                 kind: s.kind,
+                roles: linked.roles.get(&s.device).cloned().unwrap_or_default(),
             })
             .collect();
         list.sort_by(|a, b| (&a.name, &a.device).cmp(&(&b.name, &b.device)));

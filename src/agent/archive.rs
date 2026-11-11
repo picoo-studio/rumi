@@ -6,9 +6,10 @@
 //! 注入提示的只有 [`prompt_note`]：自动是上一轮一行摘要；用户点了日志才附摘录。
 //! 分节和截断在 src/agent/prompt.rs。整份 log/chat 不进提示。
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -153,23 +154,7 @@ pub fn open_turn_with_relay(
     let root = dir.join("log");
     let tdir = root.join("t");
     std::fs::create_dir_all(&tdir).ok()?;
-    let _g = index_mu().lock().unwrap();
-    let mut ts = crate::protocol::now_ms();
-    match File::open(root.join("index")) {
-        Ok(file) => {
-            for line in BufReader::new(file).lines() {
-                let line = line.ok()?;
-                if let Some(hit) = parse_hit(&line) {
-                    if hit.id == id {
-                        ts = hit.ts;
-                        break;
-                    }
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
+    let ts = turn_ts_cache_lookup(dir, id).unwrap_or_else(crate::protocol::now_ms);
     let legacy = tdir.join(id);
     let path = if legacy.try_exists().ok()? {
         legacy
@@ -525,6 +510,7 @@ fn append_chat(dir: &Path, ts: u64, scope: &str, from: &str, text: &str) {
 }
 
 fn append_index(dir: &Path, line: &str) -> std::io::Result<()> {
+    let _g = index_mu().lock().unwrap();
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
@@ -559,6 +545,102 @@ fn index_lines(dir: &Path) -> Vec<String> {
 fn index_mu() -> &'static Mutex<()> {
     static M: OnceLock<Mutex<()>> = OnceLock::new();
     M.get_or_init(|| Mutex::new(()))
+}
+
+#[derive(Default)]
+struct IndexCache {
+    by_dir: HashMap<PathBuf, DirIndexCache>,
+}
+
+#[derive(Default)]
+struct DirIndexCache {
+    by_id: HashMap<String, u64>,
+    scanned_len: u64,
+    initialized: bool,
+    #[cfg(test)]
+    scan_count: usize,
+}
+
+fn turn_ts_cache() -> &'static Mutex<IndexCache> {
+    static C: OnceLock<Mutex<IndexCache>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(IndexCache::default()))
+}
+
+fn turn_ts_cache_lookup(dir: &Path, id: &str) -> Option<u64> {
+    let key = dir.to_path_buf();
+    {
+        let cache = turn_ts_cache().lock().unwrap();
+        if let Some(ts) = cache
+            .by_dir
+            .get(&key)
+            .and_then(|entry| entry.by_id.get(id))
+            .copied()
+        {
+            return Some(ts);
+        }
+    }
+
+    let (hits, scanned_len, from_start) = scan_index_for_cache(dir).ok()?;
+    {
+        let mut cache = turn_ts_cache().lock().unwrap();
+        let entry = cache.by_dir.entry(key).or_default();
+        if from_start {
+            entry.by_id.clear();
+            entry.initialized = true;
+        }
+        for (hit_id, hit_ts) in hits {
+            entry.by_id.entry(hit_id).or_insert(hit_ts);
+        }
+        entry.scanned_len = scanned_len;
+        #[cfg(test)]
+        {
+            entry.scan_count += 1;
+        }
+        entry.by_id.get(id).copied()
+    }
+}
+
+fn scan_index_for_cache(dir: &Path) -> std::io::Result<(Vec<(String, u64)>, u64, bool)> {
+    let key = dir.to_path_buf();
+    let index = dir.join("log/index");
+    let start = {
+        let cache = turn_ts_cache().lock().unwrap();
+        cache.by_dir.get(&key).and_then(|entry| {
+            if entry.initialized {
+                Some(entry.scanned_len)
+            } else {
+                None
+            }
+        })
+    };
+
+    let mut file = File::open(index)?;
+    let len = file.metadata()?.len();
+    let mut from_start = false;
+    let mut start = start.unwrap_or(0);
+    if start > len {
+        start = 0;
+        from_start = true;
+    } else if start == 0 {
+        from_start = true;
+    }
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut reader = BufReader::new(file);
+    if start > 0 {
+        // 从上次游标继续时跳过当前残行，避免从半行开始解析。
+        let mut skip = String::new();
+        let _ = reader.read_line(&mut skip)?;
+    }
+    let mut hits = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        if let Some(hit) = parse_hit(&line) {
+            hits.push((hit.id, hit.ts));
+        }
+    }
+    Ok((hits, len, from_start))
 }
 
 struct Hit {
@@ -788,6 +870,38 @@ mod tests {
         assert_eq!(body.matches("first\n").count(), 1, "{body}");
         let latest = index_lines(&dir);
         assert_eq!(parse_hit(latest.last().unwrap()).unwrap().ts, hit.ts);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn index_scan_count_for(dir: &Path) -> usize {
+        let cache = turn_ts_cache().lock().unwrap();
+        cache
+            .by_dir
+            .get(dir)
+            .map(|entry| entry.scan_count)
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn open_turn_reuses_cached_index_lookup_for_same_id() {
+        let dir = scratch();
+        std::fs::create_dir_all(dir.join("log/t")).unwrap();
+        let mut index = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("log/index"))
+            .unwrap();
+        writeln!(index, "10 aa-1 ada first").unwrap();
+        for n in 0..30_000u32 {
+            writeln!(index, "{} bb-{n} bea {}", 11 + n as u64, "x".repeat(40)).unwrap();
+        }
+        drop(index);
+
+        let before = index_scan_count_for(&dir);
+        drop(open_turn(&dir, "aa-1", "ada", "chunk-1").unwrap());
+        drop(open_turn(&dir, "aa-1", "ada", "chunk-2").unwrap());
+        let after = index_scan_count_for(&dir);
+        assert_eq!(after - before, 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

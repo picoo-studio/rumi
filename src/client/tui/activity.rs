@@ -1,8 +1,9 @@
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 
-use crate::protocol::{Phase, Scope};
+use crate::protocol::{Phase, Scope, TaskPoolSlot};
 
 use super::{paint, visible, Bubble, Kind, UiState};
 
@@ -171,7 +172,8 @@ mod tests {
     use crate::client::tui::tests::{assert_static_transcript, frame_text, sample};
     use crate::client::tui::{apply_server, frame, View};
     use crate::protocol::{
-        now_ms, ExecutionState, LiveTurn, Scope, ServerMsg, TaskPool, TaskPoolDevice, TaskPoolSlot,
+        now_ms, ClientKind, Device, ExecutionState, LiveTurn, Scope, ServerMsg, TaskPool,
+        TaskPoolDevice, TaskPoolSlot,
     };
     use ratatui::{backend::TestBackend, Terminal};
     use unicode_width::UnicodeWidthStr;
@@ -896,7 +898,6 @@ mod tests {
                     "lost slots at width {width}: {line}"
                 );
             }
-
         }
         ui.task_pool.as_mut().unwrap().slots = vec![None, None, None];
         let line = pool_line(&ui, 80).to_string();
@@ -1044,9 +1045,59 @@ mod tests {
             turns: vec![],
         });
         let wide = pool_line(&ui, 80).to_string();
-        assert!(wide.contains("SMC ●●○  Mac ●○○"), "{wide}");
+        assert!(wide.contains("SMC ●●○"), "{wide}");
+        assert!(wide.contains("Mac ●○○"), "{wide}");
         let narrow = pool_line(&ui, 20).to_string();
-        assert!(narrow.contains("3/6 2机"), "{narrow}");
+        assert!(!narrow.contains("机"), "{narrow}");
+    }
+
+    #[test]
+    fn pool_groups_duplicate_device_labels_by_tui_name() {
+        let mut ui = sample();
+        snapshot(&mut ui, &[]);
+        ui.devices = vec![
+            Device {
+                name: "alice".into(),
+                device: "SMC20511".into(),
+                kind: ClientKind::Desktop,
+                roles: Vec::new(),
+            },
+            Device {
+                name: "bob".into(),
+                device: "SMC20511".into(),
+                kind: ClientKind::Desktop,
+                roles: Vec::new(),
+            },
+        ];
+        ui.task_pool = Some(TaskPool {
+            slots: vec![Some(ExecutionState::Running), Some(ExecutionState::Running), None],
+            devices: vec![
+                TaskPoolDevice {
+                    name: "SMC20511".into(),
+                    online: true,
+                    capacity: 1,
+                    slots: vec![TaskPoolSlot {
+                        state: Some(ExecutionState::Running),
+                        task_id: Some("a".into()),
+                    }],
+                },
+                TaskPoolDevice {
+                    name: "SMC20511".into(),
+                    online: true,
+                    capacity: 1,
+                    slots: vec![TaskPoolSlot {
+                        state: Some(ExecutionState::Running),
+                        task_id: Some("b".into()),
+                    }],
+                },
+            ],
+            queued: 0,
+            turns: vec![],
+        });
+        let line = pool_line(&ui, 80).to_string();
+        assert!(line.contains("alice ●"), "{line}");
+        assert!(line.contains("bob ●"), "{line}");
+        assert!(!line.contains("SMC20511"), "{line}");
     }
 
     #[test]
@@ -1398,14 +1449,16 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
         .task_pool
         .as_ref()
         .is_some_and(|pool| pool.slots.iter().any(Option::is_some));
-    let reserve = if submission.is_some() || active { 14 } else { 0 };
+    let reserve = if submission.is_some() || active {
+        14
+    } else {
+        0
+    };
     spans.extend(pool_spans_for_width(
         ui,
         cols.saturating_sub(indent + reserve),
     ));
-    if submission.is_some()
-        || active
-    {
+    if submission.is_some() || active {
         let bubble = pool_bubble(ui);
         spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
         spans.push(Span::styled(
@@ -1438,17 +1491,8 @@ pub(super) fn pool_spans(ui: &UiState) -> Vec<Span<'static>> {
     legacy_pool_spans(ui)
 }
 
-fn pool_spans_for_width(ui: &UiState, max_width: usize) -> Vec<Span<'static>> {
-    let full = pool_spans(ui);
-    if !ui
-        .task_pool
-        .as_ref()
-        .is_some_and(|pool| !pool.devices.is_empty())
-        || Line::from(full.clone()).width() <= max_width
-    {
-        return full;
-    }
-    compact_pool_spans(ui)
+fn pool_spans_for_width(ui: &UiState, _max_width: usize) -> Vec<Span<'static>> {
+    pool_spans(ui)
 }
 
 fn legacy_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
@@ -1475,29 +1519,67 @@ fn legacy_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
 }
 
 fn device_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
+    fn base_device_name(label: &str) -> &str {
+        label.split_once(" 超额").map_or(label, |(base, _)| base)
+    }
+
     let mut spans = Vec::new();
     let Some(pool) = &ui.task_pool else {
         return legacy_pool_spans(ui);
     };
-    for (index, device) in pool.devices.iter().enumerate() {
-        if index > 0 {
+
+    let mut owners_by_device: HashMap<&str, Vec<&str>> = HashMap::new();
+    for seat in &ui.devices {
+        if seat.name.is_empty() || seat.device.is_empty() {
+            continue;
+        }
+        let owners = owners_by_device.entry(seat.device.as_str()).or_default();
+        if !owners.iter().any(|owner| *owner == seat.name.as_str()) {
+            owners.push(seat.name.as_str());
+        }
+    }
+    let mut owner_pick: HashMap<&str, usize> = HashMap::new();
+    let mut grouped: BTreeMap<String, (bool, Vec<TaskPoolSlot>)> = BTreeMap::new();
+    for device in &pool.devices {
+        let label = base_device_name(&device.name);
+        let name = owners_by_device.get(label).and_then(|owners| {
+            if owners.is_empty() {
+                return None;
+            }
+            let index = owner_pick.entry(label).or_insert(0);
+            let picked = owners[*index % owners.len()];
+            *index += 1;
+            Some(picked.to_string())
+        });
+        let key = name.unwrap_or_else(|| device.name.clone());
+        let entry = grouped.entry(key).or_insert_with(|| (false, Vec::new()));
+        entry.0 |= device.online;
+        entry.1.extend(device.slots.iter().cloned());
+    }
+    if grouped.values().all(|(_, slots)| slots.is_empty()) {
+        return legacy_pool_spans(ui);
+    }
+
+    let mut rendered = 0usize;
+    for (name, (online, slots)) in grouped {
+        if name.is_empty() && slots.is_empty() {
+            continue;
+        }
+        if rendered > 0 {
             spans.push(Span::raw("  "));
         }
-        let name_color = if device.online {
+        let name_color = if online {
             ui.palette.self_corner
         } else {
             ui.palette.dim
         };
-        spans.push(Span::styled(
-            device.name.clone(),
-            Style::default().fg(name_color),
-        ));
+        spans.push(Span::styled(name, Style::default().fg(name_color)));
         spans.push(Span::raw(" "));
-        for slot in &device.slots {
+        for slot in slots {
             let (symbol, color) = if slot.state.is_some() {
                 (
                     "●",
-                    if device.online {
+                    if online {
                         ui.palette.accent
                     } else {
                         ui.palette.dim
@@ -1508,44 +1590,11 @@ fn device_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
             };
             spans.push(Span::styled(symbol, Style::default().fg(color)));
         }
+        rendered += 1;
     }
     if spans.is_empty() {
         legacy_pool_spans(ui)
     } else {
         spans
     }
-}
-
-fn compact_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
-    let Some(pool) = &ui.task_pool else {
-        return legacy_pool_spans(ui);
-    };
-    if pool.devices.is_empty() {
-        return legacy_pool_spans(ui);
-    }
-    let total = pool
-        .devices
-        .iter()
-        .map(|device| device.slots.len())
-        .sum::<usize>();
-    let running = pool
-        .devices
-        .iter()
-        .flat_map(|device| device.slots.iter())
-        .filter(|slot| slot.state.is_some())
-        .count();
-    vec![
-        Span::styled(
-            format!("{running}/{total}"),
-            Style::default().fg(if running > 0 {
-                ui.palette.accent
-            } else {
-                ui.palette.dim
-            }),
-        ),
-        Span::styled(
-            format!(" {}机", pool.devices.len()),
-            Style::default().fg(ui.palette.dim),
-        ),
-    ]
 }

@@ -28,11 +28,42 @@ fn node_label(node: &str) -> String {
 struct DeviceView {
     online: bool,
     capacity: usize,
+    overflow: usize,
     name: String,
     slots: Vec<TaskPoolSlot>,
 }
 
 impl Inner {
+    fn pool_device_node(&self, job: &Job) -> String {
+        let node = self.execution_node(&job.host);
+        if !node.is_empty() {
+            return node;
+        }
+        if let Some(node) = parse_host_node(&job.host) {
+            return node;
+        }
+        let runner_node =
+            crate::protocol::device_agent_parts(&job.runner).and_then(|(owner, device, _)| {
+                if device.trim().is_empty() {
+                    None
+                } else {
+                    Some(crate::protocol::device_agent_target(&owner, &device, ""))
+                }
+            });
+        let device = job.execution_device.trim();
+        if device.is_empty() {
+            return runner_node.unwrap_or_default();
+        }
+        if let Some((owner, _, _)) = crate::protocol::device_agent_parts(&job.runner) {
+            return crate::protocol::device_agent_target(&owner, device, "");
+        }
+        self.seats
+            .values()
+            .find(|seat| seat.agent && seat.device == device)
+            .map(|seat| crate::protocol::device_agent_target(&seat.person, &seat.device, ""))
+            .unwrap_or_default()
+    }
+
     pub(super) fn task_pool(&self, person: &str) -> TaskPool {
         let visible = |job: &Job| {
             job.scope == Scope::Room
@@ -85,6 +116,7 @@ impl Inner {
                 .or_insert_with(|| DeviceView {
                     online: true,
                     capacity: limit,
+                    overflow: 0,
                     name: if seat.device.trim().is_empty() {
                         node_label(&node)
                     } else {
@@ -98,17 +130,13 @@ impl Inner {
             devices.entry(node.clone()).or_insert_with(|| DeviceView {
                 online: false,
                 capacity: *limit,
+                overflow: 0,
                 name: node_label(node),
                 slots: Vec::new(),
             });
         }
         for job in active.iter().filter(|job| !job.foreground && !job.chat) {
-            let node = self
-                .seats
-                .get(&job.host)
-                .map(|seat| crate::protocol::device_agent_target(&seat.person, &seat.device, ""))
-                .or_else(|| parse_host_node(&job.host))
-                .unwrap_or_else(|| job.execution_device.clone());
+            let node = self.pool_device_node(job);
             let state = match &job.execution {
                 ExecutionState::ToolWait { started_ms, .. } if !visible(job) => {
                     ExecutionState::ToolWait {
@@ -126,6 +154,7 @@ impl Inner {
             let entry = devices.entry(node.clone()).or_insert_with(|| DeviceView {
                 online: node_online.contains(&node),
                 capacity: limit,
+                overflow: 0,
                 name: if job.execution_device.trim().is_empty() {
                     node_label(&node)
                 } else {
@@ -133,10 +162,7 @@ impl Inner {
                 },
                 slots: Vec::new(),
             });
-            if entry.slots.len() >= entry.capacity {
-                entry.capacity = entry.slots.len() + 1;
-            }
-            while entry.slots.len() < entry.capacity {
+            while entry.online && entry.slots.len() < entry.capacity {
                 entry.slots.push(TaskPoolSlot {
                     state: None,
                     task_id: None,
@@ -145,11 +171,13 @@ impl Inner {
             if let Some(slot) = entry.slots.iter_mut().find(|slot| slot.state.is_none()) {
                 slot.state = Some(state);
                 slot.task_id = Some(job.id.clone());
-            } else {
+            } else if entry.slots.len() < entry.capacity {
                 entry.slots.push(TaskPoolSlot {
                     state: Some(state),
                     task_id: Some(job.id.clone()),
                 });
+            } else {
+                entry.overflow += 1;
             }
             if !job.host.is_empty() {
                 entry.online |= self.seats.contains_key(&job.host);
@@ -161,11 +189,14 @@ impl Inner {
                 if device.capacity == 0 {
                     device.capacity = default_limit.max(1);
                 }
-                while device.slots.len() < device.capacity {
+                while device.online && device.slots.len() < device.capacity {
                     device.slots.push(TaskPoolSlot {
                         state: None,
                         task_id: None,
                     });
+                }
+                if device.overflow > 0 {
+                    device.name = format!("{} 超额{}", device.name, device.overflow);
                 }
                 TaskPoolDevice {
                     name: device.name,
@@ -180,9 +211,8 @@ impl Inner {
             .iter()
             .flat_map(|device| device.slots.iter().map(|slot| slot.state.clone()))
             .collect();
-        if slots.is_empty() {
-            slots.resize(crate::protocol::BACKGROUND_SLOTS, None);
-        }
+        slots.truncate(crate::protocol::BACKGROUND_SLOTS);
+        slots.resize(crate::protocol::BACKGROUND_SLOTS, None);
         TaskPool {
             slots,
             devices,
@@ -495,6 +525,171 @@ mod tests {
                     Some(id.as_str())
                 );
             }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_pool_keeps_legacy_slot_count_when_multiple_devices_expand_capacity() {
+        let data = std::env::temp_dir().join(format!("rumi-pool-legacy-slots-{}", nid()));
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = hub.inner.lock().await;
+            let mut targets = Vec::new();
+            for device in ["fiction-a", "fiction-b"] {
+                inner
+                    .join(
+                        &Outbox::new(),
+                        ClientMsg::Join {
+                            name: "fiction-owner".into(),
+                            token: String::new(),
+                            agent: true,
+                            editor: true,
+                            silent: false,
+                            device: device.into(),
+                            client_kind: ClientKind::Desktop,
+                            session: String::new(),
+                        },
+                    )
+                    .unwrap();
+                targets.push(crate::protocol::device_agent_target(
+                    "fiction-owner",
+                    device,
+                    "fiction-owner",
+                ));
+            }
+            for target in &targets {
+                for _ in 0..crate::protocol::BACKGROUND_SLOTS {
+                    submit(&mut inner, target, false);
+                }
+            }
+            let pool = inner.task_pool("fiction-owner");
+            assert_eq!(pool.devices.len(), 2);
+            assert_eq!(
+                pool.devices
+                    .iter()
+                    .map(|device| device.slots.len())
+                    .sum::<usize>(),
+                crate::protocol::BACKGROUND_SLOTS * 2
+            );
+            assert_eq!(pool.slots.len(), crate::protocol::BACKGROUND_SLOTS);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_pool_merges_slots_and_tasks_under_same_device_node_key() {
+        let data = std::env::temp_dir().join(format!("rumi-pool-merge-node-{}", nid()));
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = hub.inner.lock().await;
+            let (host, _) = inner
+                .join(
+                    &Outbox::new(),
+                    ClientMsg::Join {
+                        name: "fiction-owner".into(),
+                        token: String::new(),
+                        agent: true,
+                        editor: true,
+                        silent: false,
+                        device: "fiction-merge-device".into(),
+                        client_kind: ClientKind::Desktop,
+                        session: String::new(),
+                    },
+                )
+                .unwrap();
+            let runner = crate::protocol::device_agent_target(
+                "fiction-owner",
+                "fiction-merge-device",
+                "fiction-owner",
+            );
+            let first = submit(&mut inner, &runner, false);
+            let second = submit(&mut inner, &runner, false);
+            assert_eq!(inner.jobs[&second].host, host);
+            inner.jobs.get_mut(&second).unwrap().life = Life::Inflight;
+            inner.jobs.get_mut(&second).unwrap().host = "fiction-stale-host".into();
+            let pool = inner.task_pool("fiction-owner");
+            assert_eq!(pool.devices.len(), 1);
+            assert_eq!(pool.devices[0].capacity, crate::protocol::BACKGROUND_SLOTS);
+            assert_eq!(
+                pool.devices[0]
+                    .slots
+                    .iter()
+                    .filter(|slot| slot.state.is_some())
+                    .count(),
+                2
+            );
+            assert!(pool.turns.iter().any(|turn| turn.job_id == first));
+            assert!(pool.turns.iter().any(|turn| turn.job_id == second));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_pool_does_not_expand_capacity_when_running_jobs_overflow() {
+        let data = std::env::temp_dir().join(format!("rumi-pool-no-expand-{}", nid()));
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = hub.inner.lock().await;
+            let runner = crate::protocol::device_agent_target(
+                "fiction-owner",
+                "fiction-overflow-device",
+                "fiction-owner",
+            );
+            let mut ids = Vec::new();
+            for _ in 0..(crate::protocol::BACKGROUND_SLOTS + 1) {
+                ids.push(submit(&mut inner, &runner, false));
+            }
+            let overflow = ids.last().unwrap().clone();
+            let host = inner.jobs[&ids[0]].host.clone();
+            let job = inner.jobs.get_mut(&overflow).unwrap();
+            job.life = Life::Inflight;
+            job.host = host;
+            let pool = inner.task_pool("fiction-owner");
+            assert_eq!(pool.devices.len(), 1);
+            let device = &pool.devices[0];
+            assert_eq!(device.capacity, crate::protocol::BACKGROUND_SLOTS);
+            assert_eq!(device.slots.len(), crate::protocol::BACKGROUND_SLOTS);
+            assert!(device.name.contains("超额1"));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_pool_offline_devices_do_not_contribute_empty_available_slots() {
+        let data = std::env::temp_dir().join(format!("rumi-pool-offline-slots-{}", nid()));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            data.join("execution-nodes.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "nodes": {
+                    crate::protocol::device_agent_target("fiction-owner", "fiction-offline-device", ""): 3
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let inner = hub.inner.lock().await;
+            let pool = inner.task_pool("fiction-owner");
+            assert_eq!(pool.devices.len(), 1);
+            assert!(!pool.devices[0].online);
+            assert_eq!(pool.devices[0].capacity, 3);
+            assert!(pool.devices[0].slots.is_empty());
+            assert!(pool.slots.iter().all(Option::is_none));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();

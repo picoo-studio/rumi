@@ -217,6 +217,7 @@ pub struct PendingContinuation {
     pub parent: String,
     pub runner: String,
     pub text: String,
+    pub ready_at_ms: u64,
     pub iter: u32,
     pub loop_on: bool,
     pub loop_max: u32,
@@ -277,6 +278,12 @@ pub struct TaskRecord {
     pub workflow_id: Option<String>,
     /// 用户按了暂停：当前 job 的「已停止」终态记成 paused 而不是 cancelled。
     pub pause_req: bool,
+    /// 续跑链路连续空返回（无正文且无工具事件）计数，用于阻断空转。
+    pub empty_continue_streak: u32,
+    /// 续跑链路连续技术错误（同错误且无新证据）计数，用于阻断重复空转。
+    pub technical_continue_streak: u32,
+    /// 上一轮技术错误原文（去首尾空白）。
+    pub technical_continue_error: String,
     /// 用户删除了：tasks 页 / 列表不再显示。
     pub deleted: bool,
     /// 归档清理后指向归档目录；空 = 未归档。
@@ -398,7 +405,9 @@ fn snapshot_lock(data: &Path, id: &str) -> std::io::Result<std::fs::File> {
 pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
     let _lock = snapshot_lock(data, &rec.id)?;
     let mut rec = rec.clone();
-    if let Some(previous) = load(data, &rec.id) {
+    if let Some(previous) =
+        super::cache::fresh_record(data, &rec.id).unwrap_or_else(|| load_disk(data, &rec.id))
+    {
         let incoming = std::mem::replace(&mut rec.aide_sessions, previous.aide_sessions);
         for session in incoming {
             if !rec
@@ -419,7 +428,8 @@ pub(crate) fn bind_aide(
     sessions: &[crate::evidence::AideSession],
 ) -> std::io::Result<()> {
     let _lock = snapshot_lock(data, id)?;
-    let mut rec = load(data, id)
+    let mut rec = super::cache::fresh_record(data, id)
+        .unwrap_or_else(|| load_disk(data, id))
         .ok_or_else(|| std::io::Error::other(format!("AIDE 绑定任务不存在：{id}")))?;
     for session in sessions {
         crate::evidence::aide::merge(&mut rec.aide_sessions, session.clone());
@@ -434,13 +444,24 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     let dir = dir(data);
     let tmp = dir.join(format!("{}.json.tmp", rec.id));
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(tmp, dir.join(format!("{}.json", rec.id)))
+    std::fs::rename(tmp, dir.join(format!("{}.json", rec.id)))?;
+    super::cache::saved(data, rec);
+    Ok(())
 }
 
 pub fn load(data: &Path, id: &str) -> Option<TaskRecord> {
     if !safe(id) {
         return None;
     }
+    if let Some(record) = super::cache::with(data, |state| state.records.get(id).cloned()) {
+        return record;
+    }
+    load_disk(data, id)
+}
+
+pub(super) fn load_disk(data: &Path, id: &str) -> Option<TaskRecord> {
+    #[cfg(test)]
+    super::cache::disk_read(data);
     let bytes = std::fs::read(dir(data).join(format!("{id}.json"))).ok()?;
     match serde_json::from_slice::<TaskRecord>(&bytes) {
         Ok(mut rec) => {
@@ -646,12 +667,35 @@ pub fn reconcile(data: &Path) -> std::io::Result<()> {
 }
 
 pub(super) fn snapshots(data: &Path) -> Vec<TaskRecord> {
-    let mut out = all(data);
-    out.retain(|r| !r.deleted);
-    out
+    matching(data, |record| !record.deleted)
+}
+
+pub(crate) fn matching(data: &Path, predicate: impl Fn(&TaskRecord) -> bool) -> Vec<TaskRecord> {
+    // 谓词必须在放锁后执行。缓存是 std Mutex，不可重入；谓词里再调
+    // owner/load（它们会进入 cache::with）会把当前线程卡死。
+    if let Some(mut records) = super::cache::with(data, |state| {
+        state.records.values().cloned().collect::<Vec<_>>()
+    }) {
+        records.retain(|record| predicate(record));
+        records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+        return records;
+    }
+    all_disk(data).into_iter().filter(predicate).collect()
 }
 
 fn all(data: &Path) -> Vec<TaskRecord> {
+    if let Some(mut records) = super::cache::with(data, |state| {
+        state.records.values().cloned().collect::<Vec<_>>()
+    }) {
+        records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+        return records;
+    }
+    all_disk(data)
+}
+
+pub(super) fn all_disk(data: &Path) -> Vec<TaskRecord> {
+    #[cfg(test)]
+    super::cache::disk_read(data);
     let Ok(entries) = std::fs::read_dir(dir(data)) else {
         return Vec::new();
     };
@@ -660,7 +704,7 @@ fn all(data: &Path) -> Vec<TaskRecord> {
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
             let id = name.strip_suffix(".json")?;
-            load(data, id)
+            safe(id).then(|| load_disk(data, id)).flatten()
         })
         .collect();
     out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
@@ -716,6 +760,11 @@ pub fn owner(data: &Path, job_id: &str) -> Option<String> {
     if !safe(job_id) {
         return None;
     }
+    if let Some(owner) = super::cache::with(data, |state| state.owners.get(job_id).cloned()) {
+        return owner;
+    }
+    #[cfg(test)]
+    super::cache::disk_read(data);
     let id = std::fs::read_to_string(dir(data).join("job").join(job_id)).ok()?;
     let id = id.trim();
     safe(id).then(|| id.to_string())
@@ -727,7 +776,12 @@ fn link(data: &Path, job_id: &str, task_id: &str) {
     }
     let jdir = dir(data).join("job");
     let _ = std::fs::create_dir_all(&jdir);
-    let _ = std::fs::write(jdir.join(job_id), task_id);
+    match std::fs::write(jdir.join(job_id), task_id) {
+        Ok(()) => super::cache::linked(data, job_id, task_id),
+        Err(error) => {
+            crate::log_err(data, &format!("任务归属保存失败 {job_id}: {error}"));
+        }
+    }
 }
 
 /// hub 留档时的一次 job 快照。
@@ -799,6 +853,28 @@ fn append_step_note(rec: &mut TaskRecord, note: &str) -> Option<u32> {
     Some(n)
 }
 
+fn append_progress_event(rec: &mut TaskRecord, job_id: &str, text: &str, ts: u64) -> Option<u32> {
+    if rec
+        .events
+        .last()
+        .is_some_and(|step| step.job_id == job_id && step.title == text)
+    {
+        return None;
+    }
+    let n = rec.events.last().map_or(1, |step| step.n.saturating_add(1));
+    rec.events.push(TaskStep {
+        n,
+        title: text.to_string(),
+        status: StepStatus::Running,
+        agent: rec.runner.clone(),
+        started_ms: ts,
+        ended_ms: 0,
+        job_id: job_id.to_string(),
+        ..TaskStep::default()
+    });
+    Some(n)
+}
+
 fn update_step_checks(rec: &mut TaskRecord, now: u64) {
     if rec.acceptance_result.is_empty() {
         return;
@@ -836,10 +912,12 @@ fn update_step_checks(rec: &mut TaskRecord, now: u64) {
         if step.started_ms == 0 {
             step.started_ms = now;
         }
-        step.ended_ms = if matches!(step.status, StepStatus::Done | StepStatus::Failed) {
-            now
-        } else {
-            0
+        step.ended_ms = match step.status {
+            StepStatus::Done | StepStatus::Failed | StepStatus::Skipped if step.ended_ms == 0 => {
+                now
+            }
+            StepStatus::Done | StepStatus::Failed | StepStatus::Skipped => step.ended_ms,
+            _ => 0,
         };
     }
     rec.cursor = rec
@@ -847,6 +925,33 @@ fn update_step_checks(rec: &mut TaskRecord, now: u64) {
         .iter()
         .find(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
         .map_or(0, |step| step.n);
+}
+
+fn is_terminal_task_status(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Paused
+    )
+}
+
+fn settle_step_endings(steps: &mut [TaskStep], task_terminal: bool, ts: u64) {
+    for step in steps {
+        if step.ended_ms == 0
+            && (task_terminal
+                || matches!(
+                    step.status,
+                    StepStatus::Done | StepStatus::Failed | StepStatus::Skipped
+                ))
+        {
+            step.ended_ms = ts;
+        }
+    }
+}
+
+fn settle_unended_steps(rec: &mut TaskRecord, ts: u64) {
+    let task_terminal = is_terminal_task_status(rec.status);
+    settle_step_endings(&mut rec.steps, task_terminal, ts);
+    settle_step_endings(&mut rec.events, task_terminal, ts);
 }
 
 pub fn on_progress(data: &Path, job_id: &str, text: &str) {
@@ -857,20 +962,21 @@ pub fn on_progress(data: &Path, job_id: &str, text: &str) {
         return;
     };
     let text = crate::agent::job_loop::progress_text(text);
-    if text.is_empty()
-        || rec
-            .steps
-            .last()
-            .is_some_and(|step| step.job_id == job_id && step.summary == text)
-    {
+    if text.is_empty() {
         return;
     }
+    let now = crate::protocol::now_ms();
     let step = append_step_note(&mut rec, &text);
+    let event = append_progress_event(&mut rec, job_id, &text, now);
+    if step.is_none() && event.is_none() {
+        return;
+    }
+    rec.updated_ms = now;
     if let Err(error) = save(data, &rec) {
         crate::log_err(data, &format!("任务进展保存失败 {id}: {error}"));
         return;
     }
-    append_log(data, &id, "progress", step, job_id, &text);
+    append_log(data, &id, "progress", step.or(event), job_id, &text);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1186,9 +1292,6 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
             TaskStatus::Done if completion_error(&rec).is_some() => TaskStatus::Paused,
             other => other,
         };
-        if !matches!(status, TaskStatus::Queued | TaskStatus::Running) {
-            rec.pause_req = false;
-        }
         if rec.confirmation.as_ref().is_some_and(|confirmation| {
             (status == TaskStatus::Blocked && confirmation.question.id != ev.id)
                 || (status != TaskStatus::Blocked && confirmation.answer.is_none())
@@ -1214,6 +1317,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         }
     }
     update_step_checks(&mut rec, ev.ts);
+    settle_unended_steps(&mut rec, ev.ts);
     if rec.status == TaskStatus::Done && rec.kind == TaskKind::Simple && !ev.review {
         rec.cursor = 0;
     }
@@ -1638,6 +1742,7 @@ pub fn on_plan_update(
         }
     }
     update_step_checks(&mut rec, now);
+    settle_unended_steps(&mut rec, now);
     rec.updated_ms = now;
     if let Err(error) = save(data, &rec) {
         crate::log_err(data, &format!("任务计划保存失败：{error}"));
@@ -1721,8 +1826,15 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
         }
     }
     let mut tasks = super::task_list(&rows, person);
-    let deleted: HashSet<String> = deleted_ids(data);
-    let merged = merged_ids(data);
+    let deleted: HashSet<String> = recs
+        .values()
+        .filter(|rec| rec.deleted)
+        .map(|rec| rec.id.clone())
+        .collect();
+    let merged: HashSet<String> = recs
+        .values()
+        .flat_map(|rec| rec.merged_from.iter().cloned())
+        .collect();
     tasks.retain(|task| !deleted.contains(&task.id) && !merged.contains(&task.id));
     for task in &mut tasks {
         if let Some(rec) = recs.get(&task.id) {
@@ -1757,7 +1869,11 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
                 .unwrap_or_default()
                 .to_string();
             task.cursor = rec.cursor;
-            task.steps = rec.steps.clone();
+            task.steps = if rec.steps.is_empty() {
+                rec.events.clone()
+            } else {
+                rec.steps.clone()
+            };
             task.goal = rec.goal.clone();
             task.goal
                 .push_str(&crate::evidence::aide::block(&rec.aide_sessions));
@@ -1768,7 +1884,15 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             task.confirmation = rec.confirmation.clone();
             task.iteration = rec.iteration.or(task.iteration);
             task.execution_device = rec.execution_device.clone();
-            task.context_bytes = Some(super::context::measured_bytes(rec));
+            task.context_bytes = Some(
+                if cleared.contains(task.job_id.as_str()) && !recs[&task.id].pending.is_empty() {
+                    super::context::measured_bytes(rec)
+                } else {
+                    super::cache::with(data, |state| state.bytes.get(&rec.id).copied())
+                        .flatten()
+                        .unwrap_or_else(|| super::context::measured_bytes(rec))
+                },
+            );
             if super::control::pending_confirmation(rec).is_some() {
                 task.runner = rec.runner.clone();
                 task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
@@ -1930,6 +2054,47 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn matching_predicate_may_call_owner_without_reentering_the_cache_lock() {
+        let data = tmp("matching-owner");
+        save(
+            &data,
+            &TaskRecord {
+                id: "fiction-task".into(),
+                status: TaskStatus::Queued,
+                goal: "虚构目标".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let jobs = data.join("log/task/job");
+        std::fs::create_dir_all(&jobs).unwrap();
+        std::fs::write(jobs.join("fiction-job"), "fiction-task").unwrap();
+        crate::jobs::enable_cache(&data);
+        let data_for_match = data.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let matched = matching(&data_for_match, |record| {
+                owner(&data_for_match, "fiction-job").as_deref() == Some(record.id.as_str())
+            });
+            let _ = tx.send(
+                matched
+                    .into_iter()
+                    .map(|record| record.id)
+                    .collect::<Vec<_>>(),
+            );
+        });
+        let ids = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(ids) => ids,
+            Err(_) => {
+                eprintln!("matching 谓词在持有任务缓存锁时调用 owner，线程自死锁");
+                std::process::exit(101);
+            }
+        };
+        assert_eq!(ids, vec!["fiction-task".to_string()]);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     fn ev<'a>(id: &'a str, parent: &'a str, phase: &'a str, kind: &'a str) -> JobEvent<'a> {
@@ -2668,7 +2833,7 @@ mod tests {
                 let rec = on_job(&data, &receipt).unwrap();
                 assert_eq!(rec.status, TaskStatus::Paused);
                 assert_eq!(rec.result, "alice 手动暂停，可续跑");
-                assert!(!rec.pause_req);
+                assert!(rec.pause_req);
                 let mut row = row(&id, "task", terminal, "room");
                 row.result = receipt.result.into();
                 let shown = view(&data, &[row], "alice").remove(0);
@@ -2986,6 +3151,88 @@ mod tests {
         .unwrap();
         assert_eq!(done.status, TaskStatus::Done);
         assert_eq!(done.steps.len(), 2);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn completed_steps_keep_first_ended_timestamp_when_checks_recompute() {
+        let mut rec = TaskRecord {
+            acceptance: vec!["产物存在".into()],
+            acceptance_result: vec![crate::protocol::AcceptanceResult {
+                text: "产物存在".into(),
+                result: "pass".into(),
+                evidence: "fixture.rs:42".into(),
+                step: 1,
+            }],
+            steps: vec![TaskStep {
+                n: 1,
+                started_ms: 1_000,
+                ended_ms: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        update_step_checks(&mut rec, 80_000);
+        assert_eq!(rec.steps[0].status, StepStatus::Done);
+        assert_eq!(rec.steps[0].ended_ms, 80_000);
+        update_step_checks(&mut rec, 95_000);
+        assert_eq!(rec.steps[0].status, StepStatus::Done);
+        assert_eq!(rec.steps[0].ended_ms, 80_000);
+    }
+
+    #[test]
+    fn terminal_tasks_fill_missing_ended_ms_and_do_not_grow_afterwards() {
+        let data = tmp("terminal-step-ended-ms");
+        let id = "terminal-step-ended-ms";
+        on_job(&data, &ev(id, "", "inflight", "task")).unwrap();
+        let mut rec = load(&data, id).unwrap();
+        rec.steps = vec![
+            TaskStep {
+                n: 1,
+                status: StepStatus::Running,
+                started_ms: 100,
+                ended_ms: 0,
+                ..Default::default()
+            },
+            TaskStep {
+                n: 2,
+                status: StepStatus::Pending,
+                started_ms: 200,
+                ended_ms: 0,
+                ..Default::default()
+            },
+            TaskStep {
+                n: 3,
+                status: StepStatus::Done,
+                started_ms: 50,
+                ended_ms: 300,
+                ..Default::default()
+            },
+        ];
+        save(&data, &rec).unwrap();
+        let done = on_job(
+            &data,
+            &JobEvent {
+                ts: 500,
+                ..ev(id, "", "done", "task")
+            },
+        )
+        .unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        assert_eq!(done.steps[0].ended_ms, 500);
+        assert_eq!(done.steps[1].ended_ms, 500);
+        assert_eq!(done.steps[2].ended_ms, 300);
+        let done_again = on_job(
+            &data,
+            &JobEvent {
+                ts: 900,
+                ..ev(id, "", "done", "task")
+            },
+        )
+        .unwrap();
+        assert_eq!(done_again.steps[0].ended_ms, 500);
+        assert_eq!(done_again.steps[1].ended_ms, 500);
+        assert_eq!(done_again.steps[2].ended_ms, 300);
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -3629,5 +3876,31 @@ mod tests {
         let rec = on_plan(&data, "m-1", "w", &redo).unwrap();
         assert_eq!(rec.steps[0].status, StepStatus::Pending);
         assert_eq!(rec.cursor, 1);
+    }
+
+    #[test]
+    fn progress_without_plan_persists_events_and_refreshes_updated_ms() {
+        let data = tmp("progress-events");
+        on_job(&data, &ev("p-1", "", "inflight", "task")).unwrap();
+        let before = load(&data, "p-1").unwrap().updated_ms;
+        on_progress(&data, "p-1", "当前：读取文件 src/main.rs");
+        let rec = load(&data, "p-1").unwrap();
+        assert!(rec.updated_ms >= before);
+        assert_eq!(rec.events.len(), 1);
+        assert_eq!(rec.events[0].title, "当前：读取文件 src/main.rs");
+        assert_eq!(rec.events[0].status, StepStatus::Running);
+        assert_eq!(rec.events[0].job_id, "p-1");
+    }
+
+    #[test]
+    fn view_uses_events_when_plan_steps_are_empty() {
+        let data = tmp("view-events");
+        on_job(&data, &ev("e-1", "", "inflight", "task")).unwrap();
+        on_progress(&data, "e-1", "当前：执行命令 cargo test");
+        let rows = vec![row("e-1", "task", "inflight", "room")];
+        let shown = view(&data, &rows, "alice");
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].steps.len(), 1);
+        assert_eq!(shown[0].steps[0].title, "当前：执行命令 cargo test");
     }
 }

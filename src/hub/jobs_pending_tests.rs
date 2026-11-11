@@ -1,6 +1,7 @@
 use super::*;
 use crate::jobs::task::{self, TaskStatus};
-use crate::protocol::{TaskAnswer, TaskConfirmation, TaskQuestion};
+use crate::protocol::{TaskAction, TaskAnswer, TaskConfirmation, TaskQuestion};
+use crate::wire::write_msg;
 
 async fn hub() -> Hub {
     let data = std::env::temp_dir().join(format!("rumi-pending-fiction-{}", nid()));
@@ -67,6 +68,18 @@ fn continue_task(inner: &mut Inner, front: &Job, root: &Job) {
         Phase::Done,
         format!(
             "RUMI_LOOP {{\"decision\":\"continue\",\"task\":\"继续虚构任务\",\"task_id\":\"{}\",\"kind\":\"task\"}}",
+            root.id
+        ),
+    );
+}
+
+fn continue_with_technical_error(inner: &mut Inner, front: &Job, root: &Job, reason: &str) {
+    inner.finish_inflight(
+        &front.runner,
+        &front.id,
+        Phase::Done,
+        format!(
+            "RUMI_LOOP {{\"decision\":\"continue\",\"task\":\"技术障碍，不是产品取舍。真实错误：{reason}。先查证已有工具结果；同一路径最多两次且无新证据必须换路，修复工具桥、使用替代工具、交接已挂载且有能力的执行者或在授权范围内创造缺失环境。用户已要求创造环境时须实际尝试并留证据，不能同文再次 blocked。副作用未知不得盲目重放；保留真实错误，不得改称业务环境缺失。\",\"task_id\":\"{}\",\"kind\":\"task\"}}",
             root.id
         ),
     );
@@ -370,6 +383,7 @@ async fn blocked_without_pending_question_dispatches_foreground_followup() {
                 } else {
                     confirmation.withdrawn = true;
                 }
+
                 record.confirmation = Some(confirmation);
             }
             let front = followup(&mut inner);
@@ -392,6 +406,144 @@ async fn blocked_without_pending_question_dispatches_foreground_followup() {
             let next_id = next.id.clone();
             inner.jobs.remove(&next_id);
         }
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn manual_pause_or_stop_prevents_auto_continue_dispatch() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        for state in ["paused", "cancelled"] {
+            let root = blocked_task(&mut inner);
+            if state == "paused" {
+                crate::jobs::control::record(&data, &root.id, TaskAction::Pause, "alice", &root.id)
+                    .unwrap();
+            } else {
+                crate::jobs::control::record(&data, &root.id, TaskAction::Stop, "alice", &root.id)
+                    .unwrap();
+            }
+            let front = followup(&mut inner);
+            continue_task(&mut inner, &front, &root);
+            assert!(
+                !inner.jobs.values().any(|job| job.parent == root.id),
+                "{state} 后不得自动续派"
+            );
+            let saved = task::load(&data, &root.id).unwrap();
+            if state == "paused" {
+                assert_eq!(saved.status, TaskStatus::Paused);
+                assert!(saved.pause_req);
+            } else {
+                assert_eq!(saved.status, TaskStatus::Cancelled);
+            }
+        }
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn consecutive_empty_continue_turns_blocked_without_respawn_loop() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        let root = blocked_task(&mut inner);
+        let mut record = task::load(&data, &root.id).unwrap();
+        record.status = TaskStatus::Running;
+        record.pause_req = false;
+        task::save(&data, &record).unwrap();
+        let front = followup(&mut inner);
+        continue_task(&mut inner, &front, &root);
+        let next = inner
+            .jobs
+            .values()
+            .find(|job| job.parent == root.id)
+            .cloned()
+            .expect("第一次空返回允许一次重试");
+        inner.finish_inflight(
+            &next.runner,
+            &next.id,
+            Phase::Done,
+            format!(
+                "RUMI_LOOP {{\"decision\":\"continue\",\"task\":\"继续虚构任务\",\"task_id\":\"{}\",\"kind\":\"task\"}}",
+                root.id
+            ),
+        );
+        assert!(
+            !inner.jobs.values().any(|job| job.parent == root.id),
+            "连续空返回应停止续派"
+        );
+        let saved = task::load(&data, &root.id).unwrap();
+        assert_eq!(saved.status, TaskStatus::Blocked);
+        assert!(saved.result.contains("连续 2 次空返回"));
+        assert_eq!(saved.empty_continue_streak, 2);
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn preflight_place_error_blocks_without_second_continue() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        let root = blocked_task(&mut inner);
+        let mut record = task::load(&data, &root.id).unwrap();
+        record.status = TaskStatus::Running;
+        record.pause_req = false;
+        task::save(&data, &record).unwrap();
+        let front = followup(&mut inner);
+        continue_with_technical_error(
+            &mut inner,
+            &front,
+            &root,
+            "工作目录不存在：/Users/sm0397/Documents/GitHub/max-restaurant",
+        );
+        assert!(
+            !inner.jobs.values().any(|job| job.parent == root.id),
+            "执行前路径错误应立即停续跑"
+        );
+        let saved = task::load(&data, &root.id).unwrap();
+        assert_eq!(saved.status, TaskStatus::Blocked);
+        assert!(saved.result.contains("工作目录不存在"));
+        assert_eq!(saved.technical_continue_streak, 1);
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn same_technical_error_streak_blocks_on_repeat() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        let root = blocked_task(&mut inner);
+        let mut record = task::load(&data, &root.id).unwrap();
+        record.status = TaskStatus::Running;
+        record.pause_req = false;
+        record.technical_continue_error = "工具桥连接失败".into();
+        record.technical_continue_streak = 1;
+        task::save(&data, &record).unwrap();
+        let front = followup(&mut inner);
+        continue_with_technical_error(&mut inner, &front, &root, "工具桥连接失败");
+        assert!(
+            !inner.jobs.values().any(|job| job.parent == root.id),
+            "同错重复应直接阻断"
+        );
+        let saved = task::load(&data, &root.id).unwrap();
+        assert_eq!(saved.status, TaskStatus::Blocked);
+        assert!(saved.result.contains("工具桥连接失败"));
+        assert_eq!(saved.technical_continue_streak, 2);
     }
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
@@ -1346,4 +1498,217 @@ RUMI_LOOP {"kind":"task","decision":"done"}"#
     }
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
+}
+
+fn answered_record(id: &str, status: TaskStatus, past: &str) -> task::TaskRecord {
+    task::TaskRecord {
+        id: id.into(),
+        title: "虚构夜巡".into(),
+        goal: "虚构目标：核对月相".into(),
+        original_request: "虚构目标：核对月相".into(),
+        source: task::TaskSource {
+            from: "fiction-owner".into(),
+            ..Default::default()
+        },
+        status,
+        scope: "room".into(),
+        runner: "fiction-worker".into(),
+        result: "虚构上次结果".into(),
+        acceptance: vec!["虚构验收".into()],
+        jobs: vec![past.into()],
+        confirmation: Some(TaskConfirmation {
+            withdrawn: false,
+            step: 0,
+            question: TaskQuestion {
+                id: past.into(),
+                version: "fiction-version".into(),
+                prompt: "是否继续虚构夜巡？".into(),
+                allow_input: true,
+                ..Default::default()
+            },
+            answer: Some(TaskAnswer {
+                task_id: id.into(),
+                question_id: past.into(),
+                version: "fiction-version".into(),
+                submission_id: format!("fiction-answer-{id}"),
+                choice: None,
+                text: "是".into(),
+            }),
+        }),
+        created_ms: 1,
+        updated_ms: 1,
+        ..Default::default()
+    }
+}
+
+fn queued_background_job(id: &str, parent: &str, submission_id: &str, seq: u64) -> Job {
+    Job {
+        id: id.into(),
+        scope: Scope::Room,
+        asker: "fiction-owner".into(),
+        runner: "fiction-worker".into(),
+        host: String::new(),
+        execution_device: String::new(),
+        to: None,
+        text: "虚构续跑".into(),
+        sent_text: String::new(),
+        goal: "虚构目标：核对月相".into(),
+        images: Vec::new(),
+        answer: String::new(),
+        status: String::new(),
+        execution: crate::protocol::ExecutionState::Running,
+        life: Life::Queued,
+        seq,
+        edit: false,
+        rumi: false,
+        watch: None,
+        relay_path: Vec::new(),
+        loop_on: true,
+        loop_max: 4,
+        loop_total: None,
+        parent: parent.into(),
+        iter: 2,
+        task: true,
+        review_of: String::new(),
+        chat: false,
+        isolated_stop: false,
+        managed: true,
+        submission_id: submission_id.into(),
+        accepted_ms: 0,
+        foreground: false,
+        priority: 0,
+        resources: Vec::new(),
+        depends_on: Vec::new(),
+        held: false,
+    }
+}
+
+/// 磁盘上已有已答确认，并且队列里还有后台 job 时，启动不能卡死事件循环。
+/// 自死锁发生在不可重入的任务缓存锁上，超时后直接结束进程，避免测试线程一直占着锁。
+#[tokio::test(flavor = "current_thread")]
+async fn startup_settles_answered_confirmation_without_deadlocking_the_loop() {
+    let data = std::env::temp_dir().join(format!("rumi-answered-lock-{}", nid()));
+    let _ = std::fs::remove_dir_all(&data);
+    let cases = [
+        ("fiction-owned", TaskStatus::Queued, "fiction-past-owned"),
+        (
+            "fiction-blocked",
+            TaskStatus::Blocked,
+            "fiction-past-blocked",
+        ),
+        (
+            "fiction-planned",
+            TaskStatus::Planned,
+            "fiction-past-planned",
+        ),
+        ("fiction-orphan", TaskStatus::Queued, "fiction-past-orphan"),
+    ];
+    for (id, status, past) in cases {
+        task::save(&data, &answered_record(id, status, past)).unwrap();
+        crate::agent::archive::append_job_context(
+            &data,
+            1,
+            past,
+            "fiction-owner",
+            "fiction-worker",
+            "blocked",
+            "虚构目标：核对月相",
+            "虚构上次结果",
+            "",
+            1,
+            "managed_task",
+            "room",
+        );
+    }
+    let owner_dir = data.join("log/task/job");
+    std::fs::create_dir_all(&owner_dir).unwrap();
+    std::fs::write(owner_dir.join("fiction-continue"), "fiction-owned").unwrap();
+    let queued = vec![
+        queued_background_job(
+            "fiction-continue",
+            "fiction-past-owned",
+            "fiction-answer-fiction-owned",
+            1,
+        ),
+        queued_background_job(
+            "fiction-other",
+            "fiction-past-other",
+            "fiction-other-submit",
+            2,
+        ),
+    ];
+    std::fs::write(
+        data.join("log/queue.json"),
+        serde_json::to_vec(&queued).unwrap(),
+    )
+    .unwrap();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        if done_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .is_err()
+        {
+            eprintln!("已答确认启动或登录卡死：事件循环没有在时限内继续处理 Join");
+            std::process::exit(101);
+        }
+    });
+    let _release_watchdog = Done(done_tx);
+
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .expect("hub");
+    let owned = task::load(&data, "fiction-owned").unwrap();
+    assert_eq!(owned.status, TaskStatus::Queued);
+    assert!(owned.pending.is_empty(), "已有归属 job 时不能再补一条续跑");
+    for id in ["fiction-blocked", "fiction-planned", "fiction-orphan"] {
+        let record = task::load(&data, id).unwrap();
+        assert_eq!(record.status, TaskStatus::Queued, "{id}");
+        assert_eq!(record.pending.len(), 1, "{id}");
+        assert!(record.pending[0].text.contains('是'), "{id}");
+        assert!(record
+            .confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.answer.is_some()));
+    }
+
+    let mut sock = TcpStream::connect(hub.addr).await.unwrap();
+    write_msg(
+        &mut sock,
+        &ClientMsg::Join {
+            name: "fiction-observer".into(),
+            token: String::new(),
+            agent: false,
+            editor: false,
+            silent: false,
+            device: "fiction-desk".into(),
+            client_kind: ClientKind::Desktop,
+            session: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_msg::<ServerMsg>(&mut sock),
+    )
+    .await
+    .expect("登录没有回应")
+    .expect("frame");
+    assert!(matches!(reply, ServerMsg::Ok { name, .. } if name == "fiction-observer"));
+    let owned = task::load(&data, "fiction-owned").unwrap();
+    assert!(owned.pending.is_empty());
+    hub.shutdown().await;
+    drop(sock);
+    drop(_release_watchdog);
+    watchdog.join().unwrap();
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+struct Done(std::sync::mpsc::Sender<()>);
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
 }

@@ -200,18 +200,19 @@ impl Inner {
         if !editor {
             return false;
         }
-        if self.editor.as_ref().is_some_and(|cur| cur != name) {
-            return true;
+        // 多设备共享执行池：不同人各自的 edit 执行端都能领本设备的任务，不再互相挤占。
+        // rumi 挂载归属只在无人持有、或挂载登记的主人回来时更新，避免谁先连上谁抢走。
+        let take = match self.editor.as_deref() {
+            None => true,
+            Some(cur) => cur != name && self.mounts.get(RUMI).is_some_and(|m| m.owner == name),
+        };
+        if take {
+            self.editor = Some(name.to_string());
+            let mut mount = self.mounts.get(RUMI).cloned().unwrap_or_default();
+            mount.owner = name.to_string();
+            self.mounts.insert(RUMI.to_string(), mount);
+            save_mounts(&self.data, &self.mounts);
         }
-        self.editor = Some(name.to_string());
-        self.mounts.insert(
-            RUMI.to_string(),
-            crate::agent::backends::Mount {
-                owner: name.to_string(),
-                ..Default::default()
-            },
-        );
-        save_mounts(&self.data, &self.mounts);
         self.editors.insert(name.to_string());
         save_editors(&self.data, &self.editors);
         false
@@ -222,26 +223,13 @@ impl Inner {
         tx: &Outbox,
         key: &str,
         person: &str,
-        announce: bool,
+        _announce: bool,
         shadowed: bool,
     ) -> Result<(String, u64), String> {
         let gen = self.seats.get(key).map(|s| s.gen).unwrap_or(0);
         self.deliver_ok(tx, key, person);
-        if announce {
-            let suffix = self
-                .seats
-                .get(key)
-                .map(|s| crate::client::device::presence_suffix(s.kind, &s.device))
-                .unwrap_or_default();
-            let text = format!("{person} 进入{suffix}");
-            let ts = now_ms();
-            self.push_room(Hist::Sys {
-                text: text.clone(),
-                ts,
-            });
-            self.fanout(&ServerMsg::Sys { text, ts }, Some(key));
-        }
         self.fanout(&self.presence(), None);
+        self.publish_tasks();
         self.schedule();
         if shadowed {
             self.send_to(
@@ -354,10 +342,6 @@ impl Inner {
             .as_ref()
             .map(|s| s.person.clone())
             .unwrap_or_else(|| name.to_string());
-        let suffix = seat
-            .as_ref()
-            .map(|s| crate::client::device::presence_suffix(s.kind, &s.device))
-            .unwrap_or_default();
         let extra = seat.as_ref().is_some_and(|s| s.person != name);
         let silent = self.silent.remove(name);
         let present = self.clients.remove(name).is_some();
@@ -417,29 +401,11 @@ impl Inner {
         if !present {
             return;
         }
-        let shown = if suffix.is_empty() && !others.is_empty() {
-            "（未知）".to_string()
-        } else {
-            suffix
-        };
-        let text = if shown.is_empty() {
-            leave_text(&self.data, &person, why)
-        } else {
-            match why.map(str::trim).filter(|w| !w.is_empty()) {
-                Some(w) => {
-                    let path = crate::log_err(&self.data, &format!("{person} 离开: {w}"));
-                    format!("{person} 离开: {w}{shown} · {path}")
-                }
-                None => format!("{person} 离开{shown}"),
-            }
-        };
-        let ts = now_ms();
-        self.push_room(Hist::Sys {
-            text: text.clone(),
-            ts,
-        });
-        self.fanout(&ServerMsg::Sys { text, ts }, None);
+        if let Some(w) = why.map(str::trim).filter(|w| !w.is_empty()) {
+            crate::log_err(&self.data, &format!("{person} 离开: {w}"));
+        }
         self.fanout(&self.presence(), None);
+        self.publish_tasks();
         self.schedule();
     }
 

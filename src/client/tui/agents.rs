@@ -290,7 +290,14 @@ pub(super) fn presence_hint(ui: &UiState, name: &str) -> String {
     }
     let body = seats
         .iter()
-        .map(|d| crate::client::device::presence_label(d.kind, &d.device))
+        .map(|d| {
+            let label = crate::client::device::presence_label(d.kind, &d.device);
+            if d.roles.is_empty() {
+                label
+            } else {
+                format!("{label} [{}]", d.roles.join(","))
+            }
+        })
         .collect::<Vec<_>>()
         .join("、");
     if mine {
@@ -328,11 +335,13 @@ mod boundary_tests {
                 name: "ada".into(),
                 device: "MacBook".into(),
                 kind: ClientKind::Desktop,
+                roles: Vec::new(),
             },
             Device {
                 name: "ada".into(),
                 device: "Pixel".into(),
                 kind: ClientKind::Phone,
+                roles: Vec::new(),
             },
         ];
         ui.peers = vec!["ada".into()];

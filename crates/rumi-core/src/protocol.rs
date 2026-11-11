@@ -133,6 +133,8 @@ pub struct Device {
     pub device: String,
     #[serde(default, skip_serializing_if = "is_unknown_kind")]
     pub kind: ClientKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
