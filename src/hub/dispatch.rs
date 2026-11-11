@@ -1123,6 +1123,9 @@ impl Inner {
         host: &str,
         text: &str,
     ) -> Result<Option<String>, String> {
+        if let Some(explicit) = self.explicit_runner_hint_from_text(text)? {
+            return Ok(Some(explicit));
+        }
         if let Some(device) = self.identity_device_hint(host, text)? {
             return Ok(Some(crate::protocol::device_agent_target(
                 "*", &device, RUMI,
@@ -1139,6 +1142,34 @@ impl Inner {
             &seat.device,
             RUMI,
         )))
+    }
+
+    fn explicit_runner_hint_from_text(&self, text: &str) -> Result<Option<String>, String> {
+        let Some(address) = text.trim_start().strip_prefix('@') else {
+            return Ok(None);
+        };
+        let separator = |c: char| c.is_whitespace() || "，。！？、,.!?:：;；".contains(c);
+        let token = address
+            .split(separator)
+            .next()
+            .map(str::trim)
+            .unwrap_or_default();
+        if token.is_empty() {
+            return Ok(None);
+        }
+        if token.contains('/') {
+            self.qualified_host(token)?;
+            return Ok(Some(token.to_string()));
+        }
+        let candidate = if crate::protocol::is_rumi(token) {
+            RUMI.to_string()
+        } else {
+            token.to_string()
+        };
+        if self.resolve_runner(Some(candidate.as_str())).is_err() {
+            return Err(format!("显式 @{} 无法解析为可执行目标", token));
+        }
+        Ok(Some(candidate))
     }
 
     fn identity_server_hint(&self, text: &str) -> Option<String> {
@@ -1203,6 +1234,9 @@ impl Inner {
         explicit: Option<&str>,
         resources: &[String],
     ) -> Result<String, String> {
+        if let Some(mounted) = self.resolve_explicit_mount_runner(explicit)? {
+            return Ok(mounted);
+        }
         if let Some((owner, device, agent)) = explicit.and_then(crate::protocol::device_agent_parts)
         {
             if owner == "*" {
@@ -1264,6 +1298,34 @@ impl Inner {
                 )
             },
         )
+    }
+
+    fn resolve_explicit_mount_runner(&self, explicit: Option<&str>) -> Result<Option<String>, String> {
+        let Some(name) = explicit
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.contains('/'))
+        else {
+            return Ok(None);
+        };
+        if crate::protocol::is_rumi(name) || !self.mounts.contains_key(name) {
+            return Ok(None);
+        }
+        let mut devices: Vec<String> = self
+            .device_mounts
+            .keys()
+            .filter(|(agent, _, _)| agent == name)
+            .map(|(_, _, device)| device.clone())
+            .collect();
+        devices.sort();
+        devices.dedup();
+        match devices.as_slice() {
+            [] => Ok(None),
+            [device] => self.resolve_device_runner(device, name).map(Some),
+            _ => Err(format!(
+                "执行者 {name} 挂载在多个设备：{}；请显式指定 */设备/{name}",
+                devices.join(", ")
+            )),
+        }
     }
 
     fn resolve_device_runner(&self, requested: &str, agent: &str) -> Result<String, String> {
@@ -1534,6 +1596,46 @@ mod runner_selection_tests {
                 .unwrap()
                 .contains("不改派"));
             assert_ne!(job_host(&inner.jobs[&id]), a);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_at_runner_routes_to_registered_mount_device() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            std::fs::create_dir_all(data.join("agents")).unwrap();
+            std::fs::write(data.join("agents/max-restaurant.md"), "fiction duty").unwrap();
+            let requester = join(&mut inner, "fiction-copper");
+            let mounted = join(&mut inner, "fiction-indigo");
+            inner.mount(
+                &mounted,
+                "max-restaurant",
+                true,
+                Some("/Users/sm0397/Documents/GitHub/max-restaurant".into()),
+                None,
+            );
+            let expected = crate::protocol::device_agent_target(
+                "*",
+                "fiction-indigo",
+                "max-restaurant",
+            );
+            inner.on_client(
+                &requester,
+                ClientMsg::Say {
+                    text: "@max-restaurant 看看tv的进展怎么样".into(),
+                    ask: true,
+                    runner: None,
+                    id: String::new(),
+                },
+            );
+            let job = inner.jobs.values().next().expect("job queued");
+            assert_eq!(job.runner, expected);
+            assert_eq!(job_host(job), mounted);
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
