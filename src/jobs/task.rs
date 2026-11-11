@@ -217,6 +217,7 @@ pub struct PendingContinuation {
     pub parent: String,
     pub runner: String,
     pub text: String,
+    pub ready_at_ms: u64,
     pub iter: u32,
     pub loop_on: bool,
     pub loop_max: u32,
@@ -279,6 +280,10 @@ pub struct TaskRecord {
     pub pause_req: bool,
     /// 续跑链路连续空返回（无正文且无工具事件）计数，用于阻断空转。
     pub empty_continue_streak: u32,
+    /// 续跑链路连续技术错误（同错误且无新证据）计数，用于阻断重复空转。
+    pub technical_continue_streak: u32,
+    /// 上一轮技术错误原文（去首尾空白）。
+    pub technical_continue_error: String,
     /// 用户删除了：tasks 页 / 列表不再显示。
     pub deleted: bool,
     /// 归档清理后指向归档目录；空 = 未归档。

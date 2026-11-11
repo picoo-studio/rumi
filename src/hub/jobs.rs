@@ -9,6 +9,8 @@ mod control_tests;
 mod pending_tests;
 
 const DISCONNECTED: &str = "断线取消";
+const CONTINUE_BACKOFF_BASE_MS: u64 = 1_500;
+const CONTINUE_BACKOFF_MAX_MS: u64 = 15_000;
 use super::*;
 
 struct TaskJobView {
@@ -2331,6 +2333,39 @@ impl Inner {
         Ok(linked)
     }
 
+    fn continue_backoff_ms(iter: u32) -> u64 {
+        let exp = iter.saturating_sub(1).min(4);
+        let delay = CONTINUE_BACKOFF_BASE_MS.saturating_mul(1u64 << exp);
+        delay.min(CONTINUE_BACKOFF_MAX_MS)
+    }
+
+    fn technical_continue_reason(task: &str) -> Option<String> {
+        let prefix = "技术障碍，不是产品取舍。真实错误：";
+        let rest = task.trim().strip_prefix(prefix)?;
+        let reason = rest
+            .split('。')
+            .next()
+            .map(str::trim)
+            .unwrap_or_default();
+        (!reason.is_empty()).then(|| reason.to_string())
+    }
+
+    fn is_preflight_place_or_path_error(reason: &str) -> bool {
+        [
+            "工作目录不存在",
+            "工作目录不是文件夹",
+            "上下文文件不存在",
+            "上下文不是文件",
+            "改用 ~/... 重新挂载",
+            "无法解析执行 agent 或机器",
+            "未知设备",
+            "设备名",
+            "不唯一",
+        ]
+        .iter()
+        .any(|needle| reason.contains(needle))
+    }
+
     pub(super) fn spawn_continue(
         &mut self,
         job: &Job,
@@ -2373,6 +2408,7 @@ impl Inner {
         let mut owner_record = owner
             .as_ref()
             .and_then(|id| crate::jobs::task::load(&self.data, id));
+        let technical_reason = Self::technical_continue_reason(task);
         if let (Some(id), Some(record)) = (owner.as_ref(), owner_record.as_ref()) {
             if record.deleted
                 || record.status == crate::jobs::task::TaskStatus::Cancelled
@@ -2396,6 +2432,67 @@ impl Inner {
                 self.ack_review(source);
                 return;
             }
+        }
+        if let (Some(id), Some(mut record), Some(reason)) = (
+            owner.as_ref(),
+            owner_record.take(),
+            technical_reason.clone(),
+        ) {
+            let reason = reason.trim().to_string();
+            let repeated = record.technical_continue_error == reason;
+            record.technical_continue_streak = if repeated {
+                record.technical_continue_streak.saturating_add(1)
+            } else {
+                1
+            };
+            record.technical_continue_error = reason.clone();
+            let streak = record.technical_continue_streak;
+            record.updated_ms = now_ms();
+            if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                self.review_error(&source.asker, &format!("技术错误计数保存失败：{error}"));
+                self.ack_review(source);
+                return;
+            }
+            crate::jobs::task::append_log(
+                &self.data,
+                id,
+                "continue_technical",
+                None,
+                &source.id,
+                &format!("检测到第 {streak} 次技术错误：{reason}"),
+            );
+            if Self::is_preflight_place_or_path_error(&reason) || streak >= 2 {
+                let blocked_reason = format!(
+                    "停止自动续跑：{reason}；目标执行者 {runner} 需在其挂载设备上执行（离线则等待，不改派）",
+                    runner = shown_runner(source)
+                );
+                record.status = crate::jobs::task::TaskStatus::Blocked;
+                record.result = blocked_reason.clone();
+                record.pending.clear();
+                record.updated_ms = now_ms();
+                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                    self.review_error(&source.asker, &format!("技术错误阻断保存失败：{error}"));
+                    self.ack_review(source);
+                    return;
+                }
+                self.mark_blocked(source, &blocked_reason);
+                self.queue_review(source, Phase::Blocked, &blocked_reason);
+                self.ack_review(source);
+                return;
+            }
+            owner_record = Some(record);
+        } else if let Some(mut record) = owner_record.take() {
+            if record.technical_continue_streak != 0 || !record.technical_continue_error.is_empty() {
+                record.technical_continue_streak = 0;
+                record.technical_continue_error.clear();
+                record.updated_ms = now_ms();
+                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                    self.review_error(&source.asker, &format!("技术错误计数重置失败：{error}"));
+                    self.ack_review(source);
+                    return;
+                }
+            }
+            owner_record = Some(record);
         }
         let empty_public = crate::agent::job_loop::public_text(full).trim().is_empty();
         let had_tool_event = owner_record
@@ -2540,6 +2637,7 @@ impl Inner {
         flags.priority = job.priority;
         flags.resources = job.resources.clone();
         flags.depends_on = job.depends_on.clone();
+        let technical_backoff = technical_reason.is_some();
         if let Some(id) = owner {
             let has_active_chain = self.jobs.values().any(|active| {
                 !active.foreground
@@ -2563,9 +2661,10 @@ impl Inner {
                         return;
                     };
                     record.pending.push(crate::jobs::task::PendingContinuation {
-                        parent,
+                        parent: parent.clone(),
                         runner: job.runner.clone(),
                         text: next,
+                        ready_at_ms: now_ms() + Self::continue_backoff_ms(source.iter),
                         iter: flags.iter,
                         loop_on: flags.loop_on,
                         loop_max: flags.loop_max,
@@ -2585,6 +2684,36 @@ impl Inner {
                     self.publish_tasks();
                     return;
                 }
+            }
+            if technical_backoff {
+                let Some(mut record) = crate::jobs::task::load(&self.data, &id) else {
+                    self.review_error(&source.asker, "续派任务记录无法读取");
+                    return;
+                };
+                record.pending.push(crate::jobs::task::PendingContinuation {
+                    parent: parent.clone(),
+                    runner: job.runner.clone(),
+                    text: next,
+                    ready_at_ms: now_ms() + Self::continue_backoff_ms(source.iter),
+                    iter: flags.iter,
+                    loop_on: flags.loop_on,
+                    loop_max: flags.loop_max,
+                    loop_total: flags.loop_total,
+                    watch: flags.watch,
+                    relay_path: flags.relay_path,
+                    edit: flags.edit,
+                    rumi: flags.rumi,
+                    review_of: flags.review_of,
+                    submission_id: flags.submission_id,
+                    to: job.to.clone(),
+                });
+                record.status = crate::jobs::task::TaskStatus::Running;
+                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                    self.review_error(&source.asker, &format!("续派待办保存失败：{error}"));
+                    return;
+                }
+                self.publish_tasks();
+                return;
             }
         }
         self.assign(

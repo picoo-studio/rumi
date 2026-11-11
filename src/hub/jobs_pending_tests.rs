@@ -73,6 +73,18 @@ fn continue_task(inner: &mut Inner, front: &Job, root: &Job) {
     );
 }
 
+fn continue_with_technical_error(inner: &mut Inner, front: &Job, root: &Job, reason: &str) {
+    inner.finish_inflight(
+        &front.runner,
+        &front.id,
+        Phase::Done,
+        format!(
+            "RUMI_LOOP {{\"decision\":\"continue\",\"task\":\"技术障碍，不是产品取舍。真实错误：{reason}。先查证已有工具结果；同一路径最多两次且无新证据必须换路，修复工具桥、使用替代工具、交接已挂载且有能力的执行者或在授权范围内创造缺失环境。用户已要求创造环境时须实际尝试并留证据，不能同文再次 blocked。副作用未知不得盲目重放；保留真实错误，不得改称业务环境缺失。\",\"task_id\":\"{}\",\"kind\":\"task\"}}",
+            root.id
+        ),
+    );
+}
+
 fn notices(inner: &Inner) -> Vec<String> {
     inner
         .room
@@ -471,6 +483,67 @@ async fn consecutive_empty_continue_turns_blocked_without_respawn_loop() {
         assert_eq!(saved.status, TaskStatus::Blocked);
         assert!(saved.result.contains("连续 2 次空返回"));
         assert_eq!(saved.empty_continue_streak, 2);
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn preflight_place_error_blocks_without_second_continue() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        let root = blocked_task(&mut inner);
+        let mut record = task::load(&data, &root.id).unwrap();
+        record.status = TaskStatus::Running;
+        record.pause_req = false;
+        task::save(&data, &record).unwrap();
+        let front = followup(&mut inner);
+        continue_with_technical_error(
+            &mut inner,
+            &front,
+            &root,
+            "工作目录不存在：/Users/sm0397/Documents/GitHub/max-restaurant",
+        );
+        assert!(
+            !inner.jobs.values().any(|job| job.parent == root.id),
+            "执行前路径错误应立即停续跑"
+        );
+        let saved = task::load(&data, &root.id).unwrap();
+        assert_eq!(saved.status, TaskStatus::Blocked);
+        assert!(saved.result.contains("工作目录不存在"));
+        assert_eq!(saved.technical_continue_streak, 1);
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn same_technical_error_streak_blocks_on_repeat() {
+    let hub = hub().await;
+    let data;
+    {
+        let mut inner = hub.inner.lock().await;
+        data = inner.data.clone();
+        let root = blocked_task(&mut inner);
+        let mut record = task::load(&data, &root.id).unwrap();
+        record.status = TaskStatus::Running;
+        record.pause_req = false;
+        record.technical_continue_error = "工具桥连接失败".into();
+        record.technical_continue_streak = 1;
+        task::save(&data, &record).unwrap();
+        let front = followup(&mut inner);
+        continue_with_technical_error(&mut inner, &front, &root, "工具桥连接失败");
+        assert!(
+            !inner.jobs.values().any(|job| job.parent == root.id),
+            "同错重复应直接阻断"
+        );
+        let saved = task::load(&data, &root.id).unwrap();
+        assert_eq!(saved.status, TaskStatus::Blocked);
+        assert!(saved.result.contains("工具桥连接失败"));
+        assert_eq!(saved.technical_continue_streak, 2);
     }
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();

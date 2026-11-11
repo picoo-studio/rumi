@@ -176,6 +176,9 @@ impl Inner {
             let Some(pending) = record.pending.first().cloned() else {
                 continue;
             };
+            if pending.ready_at_ms > 0 && now_ms() < pending.ready_at_ms {
+                continue;
+            }
             if crate::jobs::task::answer_withdrawn(&record, &pending.submission_id) {
                 record.pending.remove(0);
                 if let Err(error) = crate::jobs::task::save(&self.data, &record) {
