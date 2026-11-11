@@ -1045,7 +1045,7 @@ mod tests {
         let wide = pool_line(&ui, 80).to_string();
         assert!(wide.contains("SMC ●●○  Mac ●○○"), "{wide}");
         let narrow = pool_line(&ui, 20).to_string();
-        assert!(narrow.contains("3/6 2机"), "{narrow}");
+        assert!(!narrow.contains("机"), "{narrow}");
     }
 
     #[test]
@@ -1439,17 +1439,8 @@ pub(super) fn pool_spans(ui: &UiState) -> Vec<Span<'static>> {
     legacy_pool_spans(ui)
 }
 
-fn pool_spans_for_width(ui: &UiState, max_width: usize) -> Vec<Span<'static>> {
-    let full = pool_spans(ui);
-    if !ui
-        .task_pool
-        .as_ref()
-        .is_some_and(|pool| !pool.devices.is_empty())
-        || Line::from(full.clone()).width() <= max_width
-    {
-        return full;
-    }
-    compact_pool_spans(ui)
+fn pool_spans_for_width(ui: &UiState, _max_width: usize) -> Vec<Span<'static>> {
+    pool_spans(ui)
 }
 
 fn legacy_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
@@ -1515,38 +1506,4 @@ fn device_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
     } else {
         spans
     }
-}
-
-fn compact_pool_spans(ui: &UiState) -> Vec<Span<'static>> {
-    let Some(pool) = &ui.task_pool else {
-        return legacy_pool_spans(ui);
-    };
-    if pool.devices.is_empty() {
-        return legacy_pool_spans(ui);
-    }
-    let total = pool
-        .devices
-        .iter()
-        .map(|device| device.slots.len())
-        .sum::<usize>();
-    let running = pool
-        .devices
-        .iter()
-        .flat_map(|device| device.slots.iter())
-        .filter(|slot| slot.state.is_some())
-        .count();
-    vec![
-        Span::styled(
-            format!("{running}/{total}"),
-            Style::default().fg(if running > 0 {
-                ui.palette.accent
-            } else {
-                ui.palette.dim
-            }),
-        ),
-        Span::styled(
-            format!(" {}机", pool.devices.len()),
-            Style::default().fg(ui.palette.dim),
-        ),
-    ]
 }

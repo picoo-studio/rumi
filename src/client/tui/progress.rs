@@ -11,6 +11,8 @@ use crate::protocol::{now_ms, Phase, Scope, Task};
 
 use super::{paint, tasks, Bubble, Kind, UiState, View};
 
+const PROGRESS_PANEL_ENABLED: bool = false;
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) submission: Option<super::activity::Submission>,
@@ -92,7 +94,9 @@ fn label(ui: &UiState, task: &Task) -> String {
 }
 
 pub(super) fn enabled(ui: &UiState) -> bool {
-    ui.tasks.page == tasks::Page::Current && ui.tasks.records().iter().any(|task| visible(task, ui))
+    PROGRESS_PANEL_ENABLED
+        && ui.tasks.page == tasks::Page::Current
+        && ui.tasks.records().iter().any(|task| visible(task, ui))
 }
 
 fn status_task(ui: &UiState) -> Option<&Task> {
@@ -116,6 +120,9 @@ fn status_task(ui: &UiState) -> Option<&Task> {
 
 pub(super) fn draw_status(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     ui.progress.clear_frame_marks();
+    if !PROGRESS_PANEL_ENABLED {
+        return;
+    }
     let area = area.intersection(frame.area());
     if area.width == 0 || area.height == 0 {
         return;
@@ -140,6 +147,10 @@ fn status(ui: &UiState, area: Rect) -> (Line<'static>, Vec<(Rect, String)>, Opti
 }
 
 pub(super) fn draw_hint(frame: &mut Frame, ui: &mut UiState, area: Rect) {
+    if !PROGRESS_PANEL_ENABLED {
+        ui.progress.pending_hit = None;
+        return;
+    }
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -172,10 +183,13 @@ pub(super) fn status_text(ui: &UiState) -> String {
 }
 
 pub(super) fn open(ui: &UiState) -> bool {
-    ui.progress.selected.is_some()
+    PROGRESS_PANEL_ENABLED && ui.progress.selected.is_some()
 }
 
 pub(super) fn click(ui: &mut UiState, x: u16, y: u16) -> bool {
+    if !PROGRESS_PANEL_ENABLED {
+        return false;
+    }
     if open(ui) {
         return true;
     }
@@ -270,6 +284,19 @@ mod tests {
             .map(Line::to_string)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn progress_panel_toggle_disables_status_hint_drawer_and_interaction() {
+        let mut ui = sample();
+        ui.tasks.sync(vec![task("room", Scope::Room)]);
+        assert!(!enabled(&ui));
+        assert!(!open(&ui));
+        assert!(!click(&mut ui, 0, 0));
+        assert!(!key(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)
+        ));
     }
 
     #[test]
@@ -715,6 +742,9 @@ mod tests {
 }
 
 pub(super) fn key(ui: &mut UiState, key: KeyEvent) -> bool {
+    if !PROGRESS_PANEL_ENABLED {
+        return false;
+    }
     if open(ui) {
         match key.code {
             KeyCode::Esc => ui.progress.selected = None,
@@ -754,6 +784,9 @@ pub(super) fn key(ui: &mut UiState, key: KeyEvent) -> bool {
 }
 
 pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
+    if !PROGRESS_PANEL_ENABLED {
+        return;
+    }
     let Some(id) = ui.progress.selected.as_deref() else {
         return;
     };
