@@ -1070,7 +1070,11 @@ mod tests {
             },
         ];
         ui.task_pool = Some(TaskPool {
-            slots: vec![Some(ExecutionState::Running), Some(ExecutionState::Running), None],
+            slots: vec![
+                Some(ExecutionState::Running),
+                Some(ExecutionState::Running),
+                None,
+            ],
             devices: vec![
                 TaskPoolDevice {
                     name: "SMC20511".into(),

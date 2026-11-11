@@ -3931,14 +3931,20 @@ mod tests {
             &data,
             "close-previous-running",
             "runner-fiction",
-            &[step(1, TodoStatus::InProgress), step(2, TodoStatus::Pending)],
+            &[
+                step(1, TodoStatus::InProgress),
+                step(2, TodoStatus::Pending),
+            ],
         )
         .unwrap();
         let rec = on_plan(
             &data,
             "close-previous-running",
             "runner-fiction",
-            &[step(1, TodoStatus::InProgress), step(2, TodoStatus::InProgress)],
+            &[
+                step(1, TodoStatus::InProgress),
+                step(2, TodoStatus::InProgress),
+            ],
         )
         .unwrap();
         assert_eq!(

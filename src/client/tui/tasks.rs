@@ -1466,14 +1466,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     {
         set_device_filter(ui, None);
     }
-    if ui
-        .tasks
-        .agent
-        .as_ref()
-        .is_some_and(|agent| {
-            !ui.tasks.agents.contains(agent) && !records.iter().any(|task| task.runner == *agent)
-        })
-    {
+    if ui.tasks.agent.as_ref().is_some_and(|agent| {
+        !ui.tasks.agents.contains(agent) && !records.iter().any(|task| task.runner == *agent)
+    }) {
         ui.tasks.set_agent(None);
     }
     let records: Vec<_> = records
@@ -8484,7 +8479,10 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("执行者：helper+mist-island"), "{rendered}");
+        assert!(
+            rendered.contains("执行者：helper+mist-island"),
+            "{rendered}"
+        );
         assert!(
             !area_text(&terminal, ui.tasks.list).contains("helper+mist-island"),
             "{rendered}"
@@ -8597,7 +8595,10 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         let list_text = area_text(&terminal, ui.tasks.list);
-        assert!(!list_text.contains("fiction-owner+mist-island"), "{rendered}");
+        assert!(
+            !list_text.contains("fiction-owner+mist-island"),
+            "{rendered}"
+        );
         assert!(
             rendered.contains("执行者：fiction-owner+mist-island"),
             "{rendered}"

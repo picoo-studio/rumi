@@ -1131,6 +1131,11 @@ impl Inner {
         if let Some(explicit) = self.explicit_runner_hint_from_text(text)? {
             return Ok(Some(explicit));
         }
+        if let Some(device) = self.link_device_hint(host, text)? {
+            return Ok(Some(crate::protocol::device_agent_target(
+                "*", &device, RUMI,
+            )));
+        }
         if let Some(device) = self.identity_device_hint(host, text)? {
             return Ok(Some(crate::protocol::device_agent_target(
                 "*", &device, RUMI,
@@ -1175,6 +1180,38 @@ impl Inner {
             return Err(format!("显式 @{} 无法解析为可执行目标", token));
         }
         Ok(Some(candidate))
+    }
+
+    fn link_device_hint(&self, host: &str, text: &str) -> Result<Option<String>, String> {
+        let Some(binding) = super::link_mcp::detect(&self.data, text) else {
+            return Ok(None);
+        };
+        let mut devices = super::link_mcp::devices_for_binding(&self.data, &binding);
+        if devices.is_empty() {
+            return Err(super::link_mcp::missing_device_message(
+                &self.data,
+                self.seats.get(host).map(|seat| seat.device.as_str()),
+                &binding,
+            ));
+        }
+        devices.sort();
+        devices.dedup();
+        let local = self
+            .seats
+            .get(host)
+            .map(|seat| seat.device.clone())
+            .unwrap_or_default();
+        if !local.is_empty() && devices.iter().any(|device| device == &local) {
+            return Ok(Some(local));
+        }
+        if devices.len() == 1 {
+            return Ok(devices.into_iter().next());
+        }
+        Err(format!(
+            "链接 {} 所需 MCP 能力在多个设备上存在：{}；请显式指定目标设备",
+            binding.domain,
+            devices.join(", ")
+        ))
     }
 
     fn identity_server_hint(&self, text: &str) -> Option<String> {
@@ -1224,6 +1261,23 @@ impl Inner {
     }
 
     fn identity_runner_rejection(&self, runner: &str, text: &str) -> Option<String> {
+        if let Some(binding) = super::link_mcp::detect(&self.data, text) {
+            let all = super::link_mcp::devices_for_binding(&self.data, &binding);
+            if all.is_empty() {
+                return Some(super::link_mcp::missing_device_message(
+                    &self.data, None, &binding,
+                ));
+            }
+            if let Some((_, device, _)) = crate::protocol::device_agent_parts(runner) {
+                if !super::link_mcp::device_supports_binding(&self.data, &device, &binding) {
+                    return Some(format!(
+                        "设备 {device} 未配置链接 {} 所需 MCP 能力 {}；请派到具备该能力的设备",
+                        binding.domain,
+                        binding.capabilities.join("、")
+                    ));
+                }
+            }
+        }
         let server = self.identity_server_hint(text)?;
         let (_, device, _) = crate::protocol::device_agent_parts(runner)?;
         if crate::client::device::device_has_mcp_server(&self.data, &device, &server) {
@@ -1305,7 +1359,10 @@ impl Inner {
         )
     }
 
-    fn resolve_explicit_mount_runner(&self, explicit: Option<&str>) -> Result<Option<String>, String> {
+    fn resolve_explicit_mount_runner(
+        &self,
+        explicit: Option<&str>,
+    ) -> Result<Option<String>, String> {
         let Some(name) = explicit
             .map(str::trim)
             .filter(|name| !name.is_empty() && !name.contains('/'))
@@ -1624,11 +1681,8 @@ mod runner_selection_tests {
                 Some("/Users/sm0397/Documents/GitHub/max-restaurant".into()),
                 None,
             );
-            let expected = crate::protocol::device_agent_target(
-                "*",
-                "fiction-indigo",
-                "max-restaurant",
-            );
+            let expected =
+                crate::protocol::device_agent_target("*", "fiction-indigo", "max-restaurant");
             inner.on_client(
                 &requester,
                 ClientMsg::Say {
@@ -1868,6 +1922,66 @@ mod runner_selection_tests {
                     .count(),
                 0
             );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn alidocs_link_routes_to_device_with_dingtalk_mcp() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = join(&mut inner, "fiction-copper");
+            join(&mut inner, "smc20502");
+            crate::client::device::save_linked_devices(
+                &data,
+                vec!["fiction-copper".into(), "smc20502".into()],
+            )
+            .unwrap();
+            crate::client::device::set_device_mcp_servers(
+                &data,
+                "smc20502",
+                vec!["dingtalk-doc-reader".into()],
+            )
+            .unwrap();
+            let hinted = inner
+                .hinted_runner_for_unqualified_room(
+                    &a,
+                    "请整理 https://alidocs.dingtalk.com/i/nodes/G1DKw2zgV2R0ozlktdrx4pYZVB5r9YAn",
+                )
+                .unwrap()
+                .expect("device hint");
+            assert!(crate::protocol::device_agent_parts(&hinted)
+                .is_some_and(|(_, device, agent)| device == "smc20502" && agent == RUMI));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn alidocs_link_without_mcp_device_turns_into_pending_confirmation() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = join(&mut inner, "fiction-copper");
+            crate::client::device::save_linked_devices(
+                &data,
+                vec!["fiction-copper".into(), "fiction-indigo".into()],
+            )
+            .unwrap();
+            let error = inner
+                .hinted_runner_for_unqualified_room(
+                    &a,
+                    "看下这个文档 https://alidocs.dingtalk.com/i/nodes/G1DKw2zgV2R0ozlktdrx4pYZVB5r9YAn",
+                )
+                .unwrap_err();
+            assert!(error.contains("待确认"), "{error}");
+            assert!(error.contains("dingtalk"), "{error}");
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();

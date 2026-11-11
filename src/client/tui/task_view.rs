@@ -646,11 +646,7 @@ pub(super) fn detail(
             ));
             let summary = crate::jobs::step_summary::with_progress(
                 &s.summary,
-                if active {
-                    live.take()
-                } else {
-                    None
-                },
+                if active { live.take() } else { None },
                 s.status,
             );
             for line in summary.lines().filter(|line| visible_step_line(line)) {
@@ -1154,7 +1150,10 @@ mod tests {
                 } else {
                     String::new()
                 };
-                assert_eq!(span(&inflight, &step, None, 1_000 + elapsed, true), expected);
+                assert_eq!(
+                    span(&inflight, &step, None, 1_000 + elapsed, true),
+                    expected
+                );
             }
         }
         assert_eq!(

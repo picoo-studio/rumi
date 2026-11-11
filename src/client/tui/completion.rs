@@ -158,8 +158,10 @@ pub(super) fn naming_arg(input: &str) -> bool {
 pub(super) fn agent_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
     let slash_scoped = typed.contains('/');
     let mut names = vec![RUMI.to_string()];
-    let mut qualified_devices: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
-        std::collections::BTreeMap::new();
+    let mut qualified_devices: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<String>,
+    > = std::collections::BTreeMap::new();
     for name in extra_agents(ui) {
         if slash_scoped {
             names.push(name);
@@ -194,7 +196,12 @@ pub(super) fn agent_hits(ui: &UiState, typed: &str, start: usize, end: usize) ->
                 qualified_devices
                     .get(&name)
                     .filter(|devices| !devices.is_empty())
-                    .map(|devices| format!("设备: {}", devices.iter().cloned().collect::<Vec<_>>().join("、")))
+                    .map(|devices| {
+                        format!(
+                            "设备: {}",
+                            devices.iter().cloned().collect::<Vec<_>>().join("、")
+                        )
+                    })
                     .unwrap_or_default()
             },
             replace: format!("@{name} "),
@@ -431,11 +438,9 @@ mod boundary_tests {
         ui.cursor = 1;
         let merged: Vec<_> = hits(&ui).into_iter().collect();
         assert!(merged.iter().any(|h| h.replace == "@test-agent "));
-        assert!(
-            merged
-                .iter()
-                .any(|h| h.replace == "@test-agent " && h.hint == "设备: desk-a、desk-b")
-        );
+        assert!(merged
+            .iter()
+            .any(|h| h.replace == "@test-agent " && h.hint == "设备: desk-a、desk-b"));
         assert!(!merged.iter().any(|h| h.replace == format!("@{a} ")));
         assert!(!merged.iter().any(|h| h.replace == format!("@{b} ")));
         ui.input = "@test-owner/".into();
