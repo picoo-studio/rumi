@@ -166,16 +166,24 @@ fn list(data: &Path, limit: usize, json: bool) -> i32 {
     0
 }
 
+fn display_steps(rec: &task::TaskRecord) -> &[task::TaskStep] {
+    if rec.steps.is_empty() {
+        &rec.events
+    } else {
+        &rec.steps
+    }
+}
+
 pub(crate) fn render_list_record(rec: &task::TaskRecord) -> String {
-    let progress = if rec.steps.is_empty() {
+    let steps = display_steps(rec);
+    let progress = if steps.is_empty() {
         String::new()
     } else {
-        let done = rec
-            .steps
+        let done = steps
             .iter()
             .filter(|s| s.status == StepStatus::Done)
             .count();
-        format!(" {done}/{}", rec.steps.len())
+        format!(" {done}/{}", steps.len())
     };
     format!(
         "{}  {:<9} {} {} {}{}  {}",
@@ -230,14 +238,14 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
     if !rec.no_go.is_empty() {
         out.push_str(&format!("范围与禁区：{}\n", rec.no_go.join("；")));
     }
-    if !rec.steps.is_empty() {
-        let done = rec
-            .steps
+    let steps = display_steps(rec);
+    if !steps.is_empty() {
+        let done = steps
             .iter()
             .filter(|s| s.status == StepStatus::Done)
             .count();
-        out.push_str(&format!("步骤 {done}/{}\n", rec.steps.len()));
-        for s in &rec.steps {
+        out.push_str(&format!("步骤 {done}/{}\n", steps.len()));
+        for s in steps {
             out.push_str(&format!(
                 "  {} {}. {}  {}{}\n",
                 crate::jobs::control::mark(s.status),
@@ -532,6 +540,24 @@ mod tests {
         assert_eq!(record_json(&rec)["context_bytes"].as_u64(), Some(bytes));
         assert!(render_list_record(&rec).contains(&expected));
         assert!(render_record(&rec).contains(&expected));
+    }
+
+    #[test]
+    fn render_uses_events_when_steps_are_empty() {
+        let rec = task::TaskRecord {
+            events: vec![task::TaskStep {
+                n: 1,
+                title: "执行命令 cargo test".into(),
+                status: StepStatus::Running,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let listed = render_list_record(&rec);
+        assert!(listed.contains(" 0/1"));
+        let detail = render_record(&rec);
+        assert!(detail.contains("步骤 0/1"));
+        assert!(detail.contains("执行命令 cargo test"));
     }
 
     fn seed_blocked_task(data: &Path) {

@@ -734,6 +734,7 @@ impl Inner {
                     Phase::Thinking | Phase::Note => {
                         let text = crate::agent::job_loop::progress_text(&text);
                         crate::jobs::task::on_progress(&self.data, &job_id, &text);
+                        let ts = now_ms();
                         if let Some(job) = self.jobs.get_mut(&job_id) {
                             let step = text.trim();
                             if !step.is_empty() {
@@ -743,6 +744,8 @@ impl Inner {
                         let Some(job) = self.jobs.get(&job_id) else {
                             return name.to_string();
                         };
+                        self.touch_job_progress(job, ts);
+                        self.publish_tasks();
                         let watch = job.watch.clone();
                         let msg = ServerMsg::Prog {
                             job_id,
@@ -752,7 +755,7 @@ impl Inner {
                             to: job.to.clone(),
                             phase,
                             text,
-                            ts: now_ms(),
+                            ts,
                         };
                         self.relay_prog(&msg, watch.as_deref());
                     }
