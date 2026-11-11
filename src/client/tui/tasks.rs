@@ -914,7 +914,7 @@ fn task_execution_label(ui: &UiState, task: &Task) -> Option<String> {
         return None;
     }
     let (owner, device) = task_execution_name_device(ui, task)?;
-    Some(format!("{owner}+{device}"))
+    Some(format!("{owner}({device})"))
 }
 
 fn task_runner_agent(task: &Task) -> String {
@@ -3933,7 +3933,7 @@ mod tests {
         ui.tasks.sync(vec![record.clone()]);
         assert_eq!(
             task_execution_label(&ui, &record).as_deref(),
-            Some("fiction-agent+fiction indigo")
+            Some("fiction-agent(fiction indigo)")
         );
         ui.tasks.device = Some("fiction indigo".into());
         assert!(matches_target(&ui, &record));
@@ -3966,7 +3966,7 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         assert!(
-            rendered.contains("fiction-agent+fiction indigo"),
+            rendered.contains("fiction-agent(fiction indigo)"),
             "{rendered}"
         );
         assert!(rendered.contains("等待设备 fiction indigo"), "{rendered}");
@@ -8583,11 +8583,11 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         assert!(
-            rendered.contains("执行者：helper+mist-island"),
+            rendered.contains("执行者：helper(mist-island)"),
             "{rendered}"
         );
         assert!(
-            !area_text(&terminal, ui.tasks.list).contains("helper+mist-island"),
+            !area_text(&terminal, ui.tasks.list).contains("helper(mist-island)"),
             "{rendered}"
         );
         assert!(!rendered.contains("agent:"), "{rendered}");
@@ -8620,12 +8620,12 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("执行者：alice+mist-island"), "{rendered}");
+        assert!(rendered.contains("执行者：alice(mist-island)"), "{rendered}");
         assert!(
-            !area_text(&terminal, ui.tasks.list).contains("alice+mist-island"),
+            !area_text(&terminal, ui.tasks.list).contains("alice(mist-island)"),
             "{rendered}"
         );
-        assert!(!rendered.contains("alice+kite-garden"), "{rendered}");
+        assert!(!rendered.contains("alice(kite-garden)"), "{rendered}");
         assert!(!rendered.contains("agent:"), "{rendered}");
     }
 
@@ -8655,18 +8655,18 @@ mod tests {
                     .draw(|frame| super::super::frame::draw(frame, &mut ui))
                     .unwrap();
                 let rendered = text(&terminal);
-                let executor = format!("fiction-owner+mist-island");
+                let executor = format!("fiction-owner(mist-island)");
                 if multi {
                     let list_text = area_text(&terminal, ui.tasks.list);
                     assert!(
-                        !list_text.contains("fiction-owner+mist-island"),
+                        !list_text.contains("fiction-owner(mist-island)"),
                         "{status}: {rendered}"
                     );
                     assert!(
                         rendered.contains(&format!("执行者：{executor}")),
                         "{status}: {rendered}"
                     );
-                    assert!(!rendered.contains("fiction-owner+kite-garden"));
+                    assert!(!rendered.contains("fiction-owner(kite-garden)"));
                 } else {
                     assert!(!rendered.contains(&executor), "{status}: {rendered}");
                     assert!(!rendered.contains("执行者："), "{status}: {rendered}");
@@ -8699,11 +8699,11 @@ mod tests {
         let rendered = text(&terminal);
         let list_text = area_text(&terminal, ui.tasks.list);
         assert!(
-            !list_text.contains("fiction-owner+mist-island"),
+            !list_text.contains("fiction-owner(mist-island)"),
             "{rendered}"
         );
         assert!(
-            rendered.contains("执行者：fiction-owner+mist-island"),
+            rendered.contains("执行者：fiction-owner(mist-island)"),
             "{rendered}"
         );
     }
