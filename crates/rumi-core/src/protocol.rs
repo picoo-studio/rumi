@@ -18,18 +18,19 @@ pub fn is_rumi(name: &str) -> bool {
 }
 
 /// Old desktop retry captions are presentation, not a new task body.
-/// A multiline quote retains the new reply below it, never executes the quote.
+/// Multiline replies are not retry captions: keep their quoted context intact.
 pub fn replayed_text(text: &str) -> Option<&str> {
     let caption = text.strip_prefix("↩ ")?;
-    let first = caption.split('\n').next()?;
-    let (speaker, body) = first.split_once('：').or_else(|| first.split_once(": "))?;
+    if caption.contains('\n') {
+        return None;
+    }
+    let (speaker, body) = caption
+        .split_once('：')
+        .or_else(|| caption.split_once(": "))?;
     if speaker.trim().is_empty() || speaker.chars().count() > 64 {
         return None;
     }
-    Some(match text.split_once('\n') {
-        Some((_, reply)) => reply,
-        None => body,
-    })
+    Some(body)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2038,7 +2039,8 @@ fn retry_caption_is_not_task_text_and_retry_keeps_job_identity() {
         replayed_text("↩ briefguo的MacStudio：建一个餐厅预览"),
         Some("建一个餐厅预览")
     );
-    assert_eq!(replayed_text("↩ bob：旧问题\n继续验收"), Some("继续验收"));
+    assert_eq!(replayed_text("↩ bob：旧问题\n继续验收"), None);
+    assert_eq!(replayed_text("↩ bob: old question\nnew answer"), None);
     assert_eq!(replayed_text("↩ bob: legacy"), Some("legacy"));
     assert_eq!(replayed_text("用户正常重复提交"), None);
     assert_eq!(replayed_text("↩ 没有分隔符"), None);
