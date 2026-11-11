@@ -303,7 +303,8 @@ pub(crate) fn set_device_roles(
         linked.roles.insert(device.clone(), roles);
     }
     linked.roles = normalize_roles(std::mem::take(&mut linked.roles), &linked.devices);
-    linked.mcp_servers = normalize_mcp_servers(std::mem::take(&mut linked.mcp_servers), &linked.devices);
+    linked.mcp_servers =
+        normalize_mcp_servers(std::mem::take(&mut linked.mcp_servers), &linked.devices);
     linked.synced_ms = crate::protocol::now_ms();
     let bytes =
         serde_json::to_vec(&linked).map_err(|e| format!("序列化 linked-devices 失败: {e}"))?;
@@ -380,7 +381,8 @@ pub(crate) fn set_device_mcp_servers(
         linked.mcp_servers.insert(device.clone(), servers);
     }
     linked.roles = normalize_roles(std::mem::take(&mut linked.roles), &linked.devices);
-    linked.mcp_servers = normalize_mcp_servers(std::mem::take(&mut linked.mcp_servers), &linked.devices);
+    linked.mcp_servers =
+        normalize_mcp_servers(std::mem::take(&mut linked.mcp_servers), &linked.devices);
     linked.synced_ms = crate::protocol::now_ms();
     let bytes =
         serde_json::to_vec(&linked).map_err(|e| format!("序列化 linked-devices 失败: {e}"))?;
@@ -684,18 +686,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rumi-linked-mcp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        save_linked_devices(
-            &dir,
-            vec!["briefguodeMac-Studio".into(), "SMC20567".into()],
-        )
-        .unwrap();
+        save_linked_devices(&dir, vec!["briefguodeMac-Studio".into(), "SMC20567".into()]).unwrap();
         set_device_mcp_servers(
             &dir,
             "briefguodeMac-Studio",
             vec![" Max-Bridge ".into(), "AIDE Session".into()],
         )
         .unwrap();
-        assert!(device_has_mcp_server(&dir, "briefguodeMac-Studio", "max-bridge"));
+        assert!(device_has_mcp_server(
+            &dir,
+            "briefguodeMac-Studio",
+            "max-bridge"
+        ));
         assert_eq!(
             device_mcp_servers(&dir, "briefguodeMac-Studio"),
             vec!["aide-session".to_string(), "max-bridge".to_string()]

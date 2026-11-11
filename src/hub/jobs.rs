@@ -2402,7 +2402,10 @@ impl Inner {
                         blocked.result = reason.clone();
                         blocked.updated_ms = now_ms();
                         if let Err(error) = crate::jobs::task::save(&self.data, &blocked) {
-                            self.review_error(&source.asker, &format!("空返回阻断回写失败：{error}"));
+                            self.review_error(
+                                &source.asker,
+                                &format!("空返回阻断回写失败：{error}"),
+                            );
                             self.ack_review(source);
                             return;
                         }

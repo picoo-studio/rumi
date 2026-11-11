@@ -2705,7 +2705,6 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
     }
-
 }
 
 impl Inner {
