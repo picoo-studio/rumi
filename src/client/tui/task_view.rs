@@ -147,6 +147,40 @@ fn visible_step_line(line: &str) -> bool {
     .any(|forbidden| line.contains(forbidden))
 }
 
+fn waiting_targets(task: &Task, live: Option<&str>) -> Vec<String> {
+    if task.status != "queued" {
+        return Vec::new();
+    }
+    let mut targets = Vec::new();
+    if let Some(text) = live {
+        for prefix in ["等待设备 ", "等待任务 ", "等待依赖 "] {
+            if let Some(rest) = text.split(prefix).nth(1) {
+                let object = rest
+                    .split(['（', '）', '，', ',', '；', ';', '。', '\n'])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !object.is_empty() {
+                    targets.push(format!("{prefix}{object}"));
+                }
+            }
+        }
+    }
+    targets.extend(
+        task.resources
+            .iter()
+            .filter(|resource| {
+                resource.starts_with("file:")
+                    || resource.starts_with("device:")
+                    || resource.starts_with("task:")
+            })
+            .cloned(),
+    );
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
 fn step_progress_text(line: &str) -> Option<String> {
     let text = super::net_apply::normalize_step_progress_text(line);
     (!text.is_empty()).then(|| text.to_string())
@@ -716,6 +750,10 @@ pub(super) fn detail(
             task.queue_order
         )));
     }
+    let waiting = waiting_targets(task, live);
+    if !waiting.is_empty() {
+        out.push(Detail::Meta(format!("等待对象：{}", waiting.join(", "))));
+    }
     if !task.resources.is_empty() {
         out.push(Detail::Meta(format!("资源：{}", task.resources.join(", "))));
     }
@@ -873,11 +911,21 @@ mod tests {
     #[test]
     fn scheduling_resources_and_dependencies_survive_snapshot_and_render() {
         let mut task = task();
+        task.status = "queued".into();
         task.resources = vec!["file:/repo/src/lib.rs".into(), "device:fixture".into()];
         task.depends_on = vec!["upstream".into()];
         let mut json = serde_json::to_value(&task).unwrap();
         let decoded: Task = serde_json::from_value(json.clone()).unwrap();
-        let details = detail(&decoded, &[], None, "");
+        let details = detail(
+            &decoded,
+            &[],
+            Some("排队：等待设备 fiction-indigo（执行者 ...）"),
+            "",
+        );
+        assert!(
+            details.iter().any(|line| matches!(line, Detail::Meta(text)
+            if text == "等待对象：device:fixture, file:/repo/src/lib.rs, 等待设备 fiction-indigo"))
+        );
         assert!(details.iter().any(|line| matches!(line, Detail::Meta(text)
             if text == "资源：file:/repo/src/lib.rs, device:fixture")));
         assert!(details.iter().any(|line| matches!(line, Detail::Meta(text)

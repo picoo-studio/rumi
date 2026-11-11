@@ -3,6 +3,8 @@
 use super::*;
 
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
+const OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT: u64 = 3 * 60 * 60 * 1000;
+const OFFLINE_QUEUE_WAIT_REMIND_ENV: &str = "RUMI_OFFLINE_QUEUE_WAIT_REMIND_MS";
 
 #[derive(Deserialize)]
 struct TurnChunkMeta {
@@ -12,6 +14,157 @@ struct TurnChunkMeta {
 }
 
 impl Inner {
+    fn offline_queue_wait_remind_ms(&self) -> u64 {
+        std::env::var(OFFLINE_QUEUE_WAIT_REMIND_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT)
+    }
+
+    fn format_wait_window(ms: u64) -> String {
+        if ms >= 3_600_000 {
+            format!("{} 小时", (ms + 3_599_999) / 3_600_000)
+        } else {
+            format!("{} 分钟", (ms + 59_999) / 60_000)
+        }
+    }
+
+    fn runner_workdir_issue(&self, runner: &str) -> Option<String> {
+        let (_, device, agent) = crate::protocol::device_agent_parts(runner)?;
+        if agent.trim().is_empty() {
+            return None;
+        }
+        let mount = self
+            .device_mounts
+            .iter()
+            .find_map(|((name, owner, mounted_device), mount)| {
+                if mounted_device != &device || !name.eq_ignore_ascii_case(&agent) {
+                    return None;
+                }
+                let Some((target_owner, _, _)) = crate::protocol::device_agent_parts(runner) else {
+                    return None;
+                };
+                if target_owner != "*" && !owner.eq_ignore_ascii_case(&target_owner) {
+                    return None;
+                }
+                Some(mount)
+            });
+        let Some(mount) = mount else {
+            return Some(format!("设备 {device} 的执行者 {agent} 缺少工作目录挂载"));
+        };
+        let cwd = mount.cwd.trim();
+        if cwd.is_empty() {
+            return Some(format!("设备 {device} 的执行者 {agent} 未设置工作目录"));
+        }
+        if !std::path::Path::new(cwd).exists() {
+            return Some(format!(
+                "设备 {device} 的执行者 {agent} 工作目录不存在：{cwd}"
+            ));
+        }
+        None
+    }
+
+    fn preflight_issue_for_dispatch(&self, runner: &str, text: &str) -> Option<String> {
+        self.identity_runner_rejection(runner, text)
+            .or_else(|| self.runner_workdir_issue(runner))
+    }
+
+    fn block_queued_job_with_confirmation(
+        &mut self,
+        job_id: &str,
+        reason: &str,
+        title: &str,
+        options: Vec<crate::protocol::TaskOption>,
+    ) {
+        let Some(job) = self.jobs.get(job_id).cloned() else {
+            return;
+        };
+        if let Some(task_id) = crate::jobs::task::owner(&self.data, job_id) {
+            if let Some(mut record) = crate::jobs::task::load(&self.data, &task_id) {
+                crate::jobs::task::archive_confirmation(&mut record);
+                record.confirmation = Some(crate::protocol::TaskConfirmation {
+                    withdrawn: false,
+                    step: 0,
+                    question: crate::protocol::TaskQuestion {
+                        id: task_id.clone(),
+                        version: format!("{task_id}:{}", now_ms()),
+                        title: title.to_string(),
+                        prompt: reason.to_string(),
+                        default_option: options.first().map(|option| option.id.clone()),
+                        options,
+                        allow_input: true,
+                        ..Default::default()
+                    },
+                    answer: None,
+                });
+                crate::jobs::task::bind_confirmation(&mut record);
+                record.status = crate::jobs::task::TaskStatus::Blocked;
+                record.result = reason.to_string();
+                record.updated_ms = now_ms();
+                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                    crate::log_err(&self.data, &format!("任务待确认保存失败：{error}"));
+                }
+            }
+        }
+        self.jobs.remove(job_id);
+        if let Err(message) = self.save_queue() {
+            self.review_error(&job.asker, &message);
+        }
+        self.mark_blocked(&job, reason);
+        self.publish_tasks();
+    }
+
+    fn apply_offline_queue_timeout(&mut self, now: u64, timeout_ms: u64) {
+        let stale: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                job.life == Life::Queued
+                    && !job.foreground
+                    && !job.chat
+                    && self.runner_host_for_job(job).is_none()
+                    && crate::protocol::is_device_agent_target(&shown_runner(job))
+                    && now.saturating_sub(job.accepted_ms) >= timeout_ms
+            })
+            .map(|job| job.id.clone())
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let window = Self::format_wait_window(timeout_ms);
+        for id in stale {
+            let Some(job) = self.jobs.get(&id) else {
+                continue;
+            };
+            let runner = shown_runner(job);
+            let Some((_, device, _)) = crate::protocol::device_agent_parts(&runner) else {
+                continue;
+            };
+            let reason =
+                format!("等待设备 {device} 已超过 {window}；请选择继续等或取消（不自动改派）");
+            self.block_queued_job_with_confirmation(
+                &id,
+                &reason,
+                "离线排队超时",
+                vec![
+                    crate::protocol::TaskOption {
+                        id: "continue_wait".into(),
+                        label: "继续等待".into(),
+                        cost: "保持原设备排队，不改派".into(),
+                        explanation: None,
+                    },
+                    crate::protocol::TaskOption {
+                        id: "cancel".into(),
+                        label: "取消任务".into(),
+                        cost: "终止当前任务链，不再自动续跑".into(),
+                        explanation: None,
+                    },
+                ],
+            );
+        }
+    }
+
     fn submit_task_answer(&mut self, name: &str, who: &str, answer: crate::protocol::TaskAnswer) {
         let reply = self.answer_task(who, &answer);
         self.send_to(
@@ -918,6 +1071,7 @@ impl Inner {
     }
 
     pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {
+        self.apply_offline_queue_timeout(now_ms(), self.offline_queue_wait_remind_ms());
         match msg {
             ClientMsg::TaskEvent {
                 job_id,
@@ -1139,10 +1293,7 @@ impl Inner {
                 return session.to_string();
             }
         };
-        if let Some(message) = self.identity_runner_rejection(&runner, &text) {
-            self.send_to(session, &ServerMsg::Err { message });
-            return session.to_string();
-        }
+        let preflight_issue = self.preflight_issue_for_dispatch(&runner, &text);
         self.note(&dispatch_notice(&from, &text));
         let mut flags = AskFlags::task(Some(session.to_string()));
         flags.task = true;
@@ -1153,7 +1304,15 @@ impl Inner {
         flags.priority = priority;
         flags.resources = resources;
         flags.depends_on = depends_on;
-        self.assign(&runner, Scope::Room, &from, None, text, flags);
+        let assigned = self.assign(&runner, Scope::Room, &from, None, text, flags);
+        if let (Some(job_id), Some(issue)) = (assigned, preflight_issue) {
+            self.block_queued_job_with_confirmation(
+                &job_id,
+                &issue,
+                "派发前预检未通过",
+                Vec::new(),
+            );
+        }
         session.to_string()
     }
 
@@ -2183,6 +2342,137 @@ mod runner_selection_tests {
             assert!(inner
                 .resolve_runner_for_resources(None, &["fiction-other".into()])
                 .is_ok());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_preflight_blocks_when_identity_capability_is_missing() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let requester = join(&mut inner, "fiction-copper");
+            join(&mut inner, "fiction-indigo");
+            crate::client::device::save_linked_devices(
+                &data,
+                vec!["fiction-copper".into(), "fiction-indigo".into()],
+            )
+            .unwrap();
+            crate::client::device::set_device_mcp_servers(
+                &data,
+                "fiction-indigo",
+                vec!["max-bridge".into()],
+            )
+            .unwrap();
+            let wrong = crate::protocol::device_agent_target("*", "fiction-copper", RUMI);
+            inner.dispatch(
+                &requester,
+                "请用 max-bridge 做身份校验".into(),
+                Some(wrong),
+                Some("fiction-pilot".into()),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+            );
+            let blocked = crate::jobs::task::list(&data)
+                .into_iter()
+                .find(|record| record.goal.contains("max-bridge"))
+                .expect("blocked task");
+            assert_eq!(blocked.status, crate::jobs::task::TaskStatus::Blocked);
+            let prompt = blocked
+                .confirmation
+                .as_ref()
+                .expect("pending confirmation")
+                .question
+                .prompt
+                .clone();
+            assert!(prompt.contains("未配置身份能力 max-bridge"), "{prompt}");
+            assert!(!inner
+                .jobs
+                .values()
+                .any(|job| job.text.contains("max-bridge") && job.life == Life::Inflight));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_queue_timeout_turns_into_confirmation_with_continue_or_cancel() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let requester = join(&mut inner, "fiction-copper");
+            let offline = join(&mut inner, "fiction-indigo");
+            std::fs::create_dir_all(data.join("agents")).unwrap();
+            std::fs::write(data.join("agents/fiction-worker.md"), "fiction duty").unwrap();
+            inner.mount(
+                &offline,
+                "fiction-worker",
+                true,
+                Some(data.display().to_string()),
+                None,
+            );
+            inner.drop_peer(&offline, None);
+            crate::client::device::save_linked_devices(&data, vec!["fiction-indigo".into()])
+                .unwrap();
+            let target =
+                crate::protocol::device_agent_target("*", "fiction-indigo", "fiction-worker");
+            inner.dispatch(
+                &requester,
+                "离线排队提醒测试".into(),
+                Some(target),
+                Some("fiction-pilot".into()),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+            );
+            let queued_id = inner
+                .jobs
+                .values()
+                .find(|job| job.text == "离线排队提醒测试")
+                .map(|job| job.id.clone())
+                .expect("queued job");
+            if let Some(job) = inner.jobs.get_mut(&queued_id) {
+                job.accepted_ms = now_ms().saturating_sub(10_000);
+            }
+            inner.apply_offline_queue_timeout(now_ms(), 1_000);
+            assert!(
+                !inner.jobs.contains_key(&queued_id),
+                "timeout reminder should stop queued execution"
+            );
+            let blocked = crate::jobs::task::owner(&data, &queued_id)
+                .and_then(|id| crate::jobs::task::load(&data, &id))
+                .expect("blocked task record");
+            assert_eq!(blocked.status, crate::jobs::task::TaskStatus::Blocked);
+            let question = &blocked
+                .confirmation
+                .as_ref()
+                .expect("timeout confirmation")
+                .question;
+            assert!(
+                question.prompt.contains("继续等或取消"),
+                "{}",
+                question.prompt
+            );
+            assert_eq!(
+                question
+                    .options
+                    .iter()
+                    .map(|option| option.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["continue_wait", "cancel"]
+            );
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
