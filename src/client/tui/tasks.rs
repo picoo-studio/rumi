@@ -1628,13 +1628,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 } else {
                     String::new()
                 },
-                task_execution_name_device(ui, task)
-                    .filter(|_| show_task_execution_label(ui, task))
-                    .map(|(name, device)| {
-                        let shown = device_label_with_roles(ui, &device);
-                        format!("{name}+{shown} · ")
-                    })
-                    .unwrap_or_default(),
+                "",
             );
             let context = crate::jobs::context::label(task.context_bytes);
             let width = list_area.width.saturating_sub(2) as usize;
@@ -1860,6 +1854,31 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             .collect();
         let step_last: std::collections::HashSet<usize> =
             step_rows.last().copied().into_iter().collect();
+        let active_step_row = detail
+            .iter()
+            .rposition(|row| matches!(row, super::task_view::Detail::Step(StepStatus::Running, _)))
+            .map(|running| {
+                let mut active = running;
+                for (index, row) in detail.iter().enumerate().skip(running + 1) {
+                    match row {
+                        super::task_view::Detail::Step(..) => break,
+                        super::task_view::Detail::Progress(_) => active = index,
+                        super::task_view::Detail::Meta(text)
+                            if text.starts_with("  ")
+                                && crate::jobs::step_summary::is_action(text) =>
+                        {
+                            active = index;
+                        }
+                        super::task_view::Detail::Meta(_)
+                        | super::task_view::Detail::Body(_)
+                        | super::task_view::Detail::Choice(..)
+                        | super::task_view::Detail::AnswerInput
+                        | super::task_view::Detail::AnswerSubmit => {}
+                        _ => break,
+                    }
+                }
+                active
+            });
         let number_width = detail
             .iter()
             .filter_map(|row| match row {
@@ -2028,6 +2047,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     )
                 }
             };
+            if active_step_row == Some(index) {
+                style = style.fg(ui.palette.accent);
+            }
             match line {
                 Detail::Head(_) => {
                     in_steps = false;
@@ -4600,6 +4622,13 @@ mod tests {
 
     fn text(terminal: &Terminal<TestBackend>) -> String {
         super::super::tests::frame_text(terminal)
+    }
+
+    fn area_text(terminal: &Terminal<TestBackend>, area: Rect) -> String {
+        let buffer = terminal.backend().buffer();
+        (area.y..area.bottom())
+            .flat_map(|y| (area.x..area.right()).map(move |x| buffer[(x, y)].symbol()))
+            .collect()
     }
 
     #[test]
@@ -8433,7 +8462,11 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("helper+mist-island"), "{rendered}");
+        assert!(rendered.contains("执行者：helper+mist-island"), "{rendered}");
+        assert!(
+            !area_text(&terminal, ui.tasks.list).contains("helper+mist-island"),
+            "{rendered}"
+        );
         assert!(!rendered.contains("agent:"), "{rendered}");
     }
 
@@ -8464,7 +8497,11 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("alice+mist-island"), "{rendered}");
+        assert!(rendered.contains("执行者：alice+mist-island"), "{rendered}");
+        assert!(
+            !area_text(&terminal, ui.tasks.list).contains("alice+mist-island"),
+            "{rendered}"
+        );
         assert!(!rendered.contains("alice+kite-garden"), "{rendered}");
         assert!(!rendered.contains("agent:"), "{rendered}");
     }
@@ -8497,24 +8534,11 @@ mod tests {
                 let rendered = text(&terminal);
                 let executor = format!("fiction-owner+mist-island");
                 if multi {
-                    let list = ui.tasks.list;
-                    let list_text = terminal
-                        .backend()
-                        .buffer()
-                        .content
-                        .chunks(140)
-                        .skip(list.y as usize)
-                        .take(list.height as usize)
-                        .map(|row| {
-                            row.iter()
-                                .skip(list.x as usize)
-                                .take(list.width as usize)
-                                .map(|cell| cell.symbol())
-                                .collect::<String>()
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    assert!(list_text.contains("fiction-owner+mist-island"), "{status}: {rendered}");
+                    let list_text = area_text(&terminal, ui.tasks.list);
+                    assert!(
+                        !list_text.contains("fiction-owner+mist-island"),
+                        "{status}: {rendered}"
+                    );
                     assert!(
                         rendered.contains(&format!("执行者：{executor}")),
                         "{status}: {rendered}"
@@ -8528,6 +8552,34 @@ mod tests {
                 assert!(task_execution_label(&ui, &record).is_none());
             }
         }
+    }
+
+    #[test]
+    fn executor_hidden_in_task_rows_while_detail_keeps_executor() {
+        let mut ui = super::super::tests::sample();
+        ui.linked_device_count = 2;
+        ui.devices = vec![Device {
+            name: "fiction-owner".into(),
+            device: "mist-island".into(),
+            kind: ClientKind::Desktop,
+            roles: Vec::new(),
+        }];
+        let mut record = task("device", "inflight");
+        record.runner = "helper".into();
+        record.execution_device = "mist-island".into();
+        ui.tasks.sync(vec![record]);
+        let mut terminal = Terminal::new(TestBackend::new(140, 28)).unwrap();
+        set_page(&mut ui, Page::Tasks);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = text(&terminal);
+        let list_text = area_text(&terminal, ui.tasks.list);
+        assert!(!list_text.contains("fiction-owner+mist-island"), "{rendered}");
+        assert!(
+            rendered.contains("执行者：fiction-owner+mist-island"),
+            "{rendered}"
+        );
     }
 
     fn five_step(status: &str) -> Task {
@@ -8722,7 +8774,7 @@ mod tests {
         assert!(!rendered.contains("[继续 ␣]"));
         assert!(!rendered.contains("[终止"));
         assert!(!rendered.contains("qq"));
-        // 步骤行配色：✓ dim，● 正文，○ mist，✗ err。
+        // 步骤行配色：✓ dim，● 当前进行中用主题色，○ mist，✗ err。
         let buf = terminal.backend().buffer().clone();
         let fg_of = |needle: &str| {
             for y in 0..buf.area.height {
@@ -8743,6 +8795,41 @@ mod tests {
         assert_eq!(fg_of("✓  1."), ui.palette.dim);
         assert_eq!(fg_of("○  5."), ui.palette.mist);
         assert_eq!(fg_of("✗  4."), ui.palette.err);
+        assert_eq!(fg_of("●  3."), ui.palette.accent);
+    }
+
+    #[test]
+    fn running_progress_line_uses_accent_and_step_line_stays_default() {
+        let mut ui = super::super::tests::sample();
+        let mut record = five_step("inflight");
+        if let Some(step) = record.steps.iter_mut().find(|step| step.n == 3) {
+            step.status = StepStatus::Running;
+            step.summary = "child-progress-line".into();
+        }
+        ui.tasks.sync(vec![record]);
+        set_page(&mut ui, Page::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let fg_of = |needle: &str| {
+            for y in 0..buf.area.height {
+                let row: String = (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect();
+                if row.contains(needle) {
+                    let x = (0..buf.area.width)
+                        .find(|x| {
+                            buf[(*x, y)].symbol() == needle.chars().next().unwrap().to_string()
+                        })
+                        .unwrap();
+                    return buf[(x, y)].fg;
+                }
+            }
+            panic!("找不到 {needle}");
+        };
+        assert_eq!(fg_of("child-progress-line"), ui.palette.accent);
         assert_eq!(fg_of("●  3."), ratatui::style::Color::Reset);
     }
 

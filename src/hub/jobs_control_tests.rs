@@ -200,6 +200,113 @@ async fn startup_projects_paused_snapshot_over_stale_inflight_job_phase() {
     std::fs::remove_dir_all(data).unwrap();
 }
 
+#[tokio::test]
+async fn startup_pauses_orphan_running_task_with_execution_lost_reason() {
+    let data = crate::test_util::scratch();
+    snapshot(
+        &data,
+        "fiction-orphan-running",
+        task::TaskStatus::Running,
+        "room",
+    );
+    row(&data, "fiction-orphan-running", "", "inflight", "task", 1);
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    hub.shutdown().await;
+    let record = task::load(&data, "fiction-orphan-running").unwrap();
+    assert_eq!(record.status, task::TaskStatus::Paused);
+    assert!(record.result.contains(task::EXECUTION_LOST_NOTE));
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn liveness_reconcile_keeps_live_inflight_task_unchanged() {
+    let data = crate::test_util::scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    {
+        let mut inner = hub.inner.lock().await;
+        inner
+            .join(
+                &Outbox::new(),
+                ClientMsg::Join {
+                    name: "fiction-worker".into(),
+                    token: String::new(),
+                    agent: true,
+                    editor: false,
+                    silent: false,
+                    device: "fiction-device".into(),
+                    client_kind: ClientKind::Desktop,
+                    session: String::new(),
+                },
+            )
+            .unwrap();
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        flags.managed = true;
+        flags.loop_on = false;
+        flags.goal = Some("fiction goal".into());
+        let job_id = inner
+            .assign(
+                "fiction-worker",
+                Scope::Room,
+                "fiction-owner",
+                None,
+                "fiction goal".into(),
+                flags,
+            )
+            .unwrap();
+        let task_id = crate::jobs::task::owner(&data, &job_id).unwrap_or(job_id.clone());
+        let before = task::load(&data, &task_id).unwrap();
+        assert_eq!(before.status, task::TaskStatus::Running);
+        inner.reconcile_running_task_liveness(None, now_ms());
+        let after = task::load(&data, &task_id).unwrap();
+        assert_eq!(after.status, task::TaskStatus::Running);
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn auto_paused_orphan_task_can_resume() {
+    let data = crate::test_util::scratch();
+    snapshot(&data, "fiction-resume", task::TaskStatus::Running, "room");
+    row(&data, "fiction-resume", "", "inflight", "task", 1);
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    {
+        let mut inner = hub.inner.lock().await;
+        inner
+            .join(
+                &Outbox::new(),
+                ClientMsg::Join {
+                    name: "fiction-worker".into(),
+                    token: String::new(),
+                    agent: true,
+                    editor: false,
+                    silent: false,
+                    device: "fiction-device".into(),
+                    client_kind: ClientKind::Desktop,
+                    session: String::new(),
+                },
+            )
+            .unwrap();
+        inner
+            .control_task("fiction-owner", "fiction-resume", TaskAction::Resume)
+            .unwrap();
+    }
+    let resumed = task::load(&data, "fiction-resume").unwrap();
+    assert!(matches!(
+        resumed.status,
+        task::TaskStatus::Queued | task::TaskStatus::Running
+    ));
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 #[test]
 fn terminal_projection_preserves_newer_execution_and_explicit_control_states() {
     use task::TaskStatus;

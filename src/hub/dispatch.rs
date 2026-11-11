@@ -721,7 +721,12 @@ impl Inner {
                     return name.to_string();
                 }
                 match phase {
-                    Phase::Pulse => self.update_execution(&job_id, &text),
+                    Phase::Pulse => {
+                        self.update_execution(&job_id, &text);
+                        if let Some(job) = self.jobs.get(&job_id) {
+                            self.touch_job_progress(job, now_ms());
+                        }
+                    }
                     Phase::Streaming | Phase::Replace => {
                         // 不扇出；全文留给空 Done 的终态评审。
                         if let Some(job) = self.jobs.get_mut(&job_id) {

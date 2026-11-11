@@ -11,6 +11,7 @@ mod pending_tests;
 const DISCONNECTED: &str = "断线取消";
 const CONTINUE_BACKOFF_BASE_MS: u64 = 1_500;
 const CONTINUE_BACKOFF_MAX_MS: u64 = 15_000;
+const RUNNER_HEARTBEAT_LEASE_MS: u64 = 180_000;
 use super::*;
 
 struct TaskJobView {
@@ -118,6 +119,10 @@ fn disconnect_pause_note(job: &Job, ts: u64) -> String {
     )
 }
 
+fn task_owner(data: &Path, job: &Job) -> Option<String> {
+    crate::jobs::task::owner(data, &job.id).or_else(|| (job.task || job.managed).then(|| job.id.clone()))
+}
+
 fn looks_like_code_delivery(full: &str) -> bool {
     let text = crate::agent::job_loop::public_text(full);
     let lower = text.to_lowercase();
@@ -147,6 +152,137 @@ fn looks_like_code_delivery(full: &str) -> bool {
 }
 
 impl Inner {
+    fn task_inflight_alive(&self, task_id: &str, device: Option<&str>) -> bool {
+        self.jobs.values().any(|job| {
+            if job.life != Life::Inflight || job.foreground || job.chat {
+                return false;
+            }
+            if task_owner(&self.data, job).as_deref() != Some(task_id) {
+                return false;
+            }
+            let Some(want_device) = device else {
+                return true;
+            };
+            let actual = if job.execution_device.trim().is_empty() {
+                self.seats
+                    .get(&job.host)
+                    .map(|seat| seat.device.as_str())
+                    .unwrap_or_default()
+            } else {
+                job.execution_device.as_str()
+            };
+            actual == want_device
+        })
+    }
+
+    fn hold_task_queue(&mut self, task_id: &str) -> bool {
+        let mut changed = false;
+        for job in self.jobs.values_mut() {
+            if job.life != Life::Queued
+                || job.foreground
+                || job.chat
+                || job.held
+                || task_owner(&self.data, job).as_deref() != Some(task_id)
+            {
+                continue;
+            }
+            job.held = true;
+            changed = true;
+        }
+        changed
+    }
+
+    fn latest_row_ts(&self, job_id: &str) -> Option<u64> {
+        crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: Some(job_id.to_string()),
+                limit: 1,
+            },
+        )
+        .into_iter()
+        .next()
+        .map(|row| row.updated_ms)
+    }
+
+    pub(super) fn reconcile_running_task_liveness(&mut self, device: Option<&str>, now: u64) -> bool {
+        let stale_inflight: Vec<String> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                if job.life != Life::Inflight
+                    || job.foreground
+                    || job.chat
+                    || !(job.task || job.managed)
+                {
+                    return false;
+                }
+                if let Some(want) = device {
+                    let actual = if job.execution_device.trim().is_empty() {
+                        self.seats
+                            .get(&job.host)
+                            .map(|seat| seat.device.as_str())
+                            .unwrap_or_default()
+                    } else {
+                        job.execution_device.as_str()
+                    };
+                    if actual != want {
+                        return false;
+                    }
+                }
+                let last = self.latest_row_ts(&job.id).unwrap_or(job.accepted_ms);
+                now.saturating_sub(last) > RUNNER_HEARTBEAT_LEASE_MS
+            })
+            .map(|job| job.id.clone())
+            .collect();
+
+        let mut changed = false;
+        let mut queue_changed = false;
+        for job_id in stale_inflight {
+            let Some(job) = self.jobs.remove(&job_id) else {
+                continue;
+            };
+            if let Some(task_id) = task_owner(&self.data, &job) {
+                queue_changed |= self.hold_task_queue(&task_id);
+                let _ = crate::jobs::task::mark_paused_with_reason(
+                    &self.data,
+                    &task_id,
+                    crate::jobs::task::EXECUTION_LOST_NOTE,
+                );
+            }
+            self.archive(&job, "paused", crate::jobs::task::EXECUTION_LOST_NOTE);
+            changed = true;
+        }
+
+        let records = crate::jobs::task::matching(&self.data, |record| {
+            !record.deleted && record.status == crate::jobs::task::TaskStatus::Running
+        });
+        for record in records {
+            if let Some(want) = device {
+                if record.execution_device.trim() != want {
+                    continue;
+                }
+            }
+            if self.task_inflight_alive(&record.id, device) {
+                continue;
+            }
+            if crate::jobs::task::mark_paused_with_reason(
+                &self.data,
+                &record.id,
+                crate::jobs::task::EXECUTION_LOST_NOTE,
+            ) {
+                queue_changed |= self.hold_task_queue(&record.id);
+                changed = true;
+            }
+        }
+        if queue_changed {
+            if let Err(error) = self.save_queue() {
+                crate::log_err(&self.data, &format!("孤儿任务暂停后队列持久化失败：{error}"));
+            }
+        }
+        changed
+    }
+
     pub(super) fn project_paused_task_jobs_on_startup(&self) {
         let rows = crate::jobs::query(
             &self.data,
