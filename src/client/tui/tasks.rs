@@ -1628,13 +1628,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 } else {
                     String::new()
                 },
-                task_execution_name_device(ui, task)
-                    .filter(|_| show_task_execution_label(ui, task))
-                    .map(|(name, device)| {
-                        let shown = device_label_with_roles(ui, &device);
-                        format!("{name}+{shown} · ")
-                    })
-                    .unwrap_or_default(),
+                "",
             );
             let context = crate::jobs::context::label(task.context_bytes);
             let width = list_area.width.saturating_sub(2) as usize;
@@ -4600,6 +4594,13 @@ mod tests {
 
     fn text(terminal: &Terminal<TestBackend>) -> String {
         super::super::tests::frame_text(terminal)
+    }
+
+    fn area_text(terminal: &Terminal<TestBackend>, area: Rect) -> String {
+        let buffer = terminal.backend().buffer();
+        (area.y..area.bottom())
+            .flat_map(|y| (area.x..area.right()).map(move |x| buffer[(x, y)].symbol()))
+            .collect()
     }
 
     #[test]
@@ -8433,7 +8434,11 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("helper+mist-island"), "{rendered}");
+        assert!(rendered.contains("执行者：helper+mist-island"), "{rendered}");
+        assert!(
+            !area_text(&terminal, ui.tasks.list).contains("helper+mist-island"),
+            "{rendered}"
+        );
         assert!(!rendered.contains("agent:"), "{rendered}");
     }
 
@@ -8464,7 +8469,11 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("alice+mist-island"), "{rendered}");
+        assert!(rendered.contains("执行者：alice+mist-island"), "{rendered}");
+        assert!(
+            !area_text(&terminal, ui.tasks.list).contains("alice+mist-island"),
+            "{rendered}"
+        );
         assert!(!rendered.contains("alice+kite-garden"), "{rendered}");
         assert!(!rendered.contains("agent:"), "{rendered}");
     }
@@ -8497,24 +8506,11 @@ mod tests {
                 let rendered = text(&terminal);
                 let executor = format!("fiction-owner+mist-island");
                 if multi {
-                    let list = ui.tasks.list;
-                    let list_text = terminal
-                        .backend()
-                        .buffer()
-                        .content
-                        .chunks(140)
-                        .skip(list.y as usize)
-                        .take(list.height as usize)
-                        .map(|row| {
-                            row.iter()
-                                .skip(list.x as usize)
-                                .take(list.width as usize)
-                                .map(|cell| cell.symbol())
-                                .collect::<String>()
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    assert!(list_text.contains("fiction-owner+mist-island"), "{status}: {rendered}");
+                    let list_text = area_text(&terminal, ui.tasks.list);
+                    assert!(
+                        !list_text.contains("fiction-owner+mist-island"),
+                        "{status}: {rendered}"
+                    );
                     assert!(
                         rendered.contains(&format!("执行者：{executor}")),
                         "{status}: {rendered}"
@@ -8528,6 +8524,34 @@ mod tests {
                 assert!(task_execution_label(&ui, &record).is_none());
             }
         }
+    }
+
+    #[test]
+    fn executor_hidden_in_task_rows_while_detail_keeps_executor() {
+        let mut ui = super::super::tests::sample();
+        ui.linked_device_count = 2;
+        ui.devices = vec![Device {
+            name: "fiction-owner".into(),
+            device: "mist-island".into(),
+            kind: ClientKind::Desktop,
+            roles: Vec::new(),
+        }];
+        let mut record = task("device", "inflight");
+        record.runner = "helper".into();
+        record.execution_device = "mist-island".into();
+        ui.tasks.sync(vec![record]);
+        let mut terminal = Terminal::new(TestBackend::new(140, 28)).unwrap();
+        set_page(&mut ui, Page::Tasks);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = text(&terminal);
+        let list_text = area_text(&terminal, ui.tasks.list);
+        assert!(!list_text.contains("fiction-owner+mist-island"), "{rendered}");
+        assert!(
+            rendered.contains("执行者：fiction-owner+mist-island"),
+            "{rendered}"
+        );
     }
 
     fn five_step(status: &str) -> Task {
