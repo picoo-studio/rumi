@@ -60,6 +60,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let code = crate::client::send::entry(&args).await;
         std::process::exit(code);
     }
+    if raw.first().map(String::as_str) == Some("aide") {
+        let mut args = vec!["--type".to_string(), "aide".to_string()];
+        args.extend_from_slice(&raw[1..]);
+        let code = crate::client::send::entry(&args).await;
+        std::process::exit(code);
+    }
     if raw.first().map(String::as_str) == Some("cron") {
         let code = crate::cron_cli::entry(&raw[1..]).await;
         std::process::exit(code);
@@ -182,7 +188,9 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, String> {
-    let Some(command @ ("send" | "fix" | "task" | "cron")) = raw.first().map(String::as_str) else {
+    let Some(command @ ("send" | "fix" | "aide" | "task" | "cron")) =
+        raw.first().map(String::as_str)
+    else {
         return Ok(raw);
     };
     let mut data = None;
@@ -217,7 +225,10 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
     }
     // jobs/log and task/cron list/show read local records, not a Hub connection.
     if explicit_host
-        || (command != "send" && command != "fix" && matches!(action, None | Some("list" | "show")))
+        || (command != "send"
+            && command != "fix"
+            && command != "aide"
+            && matches!(action, None | Some("list" | "show")))
     {
         return Ok(raw);
     }
@@ -389,6 +400,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi serve [选项]     前台运行 hub
   rumi send [选项] TEXT 派发任务，默认等待执行完成
   rumi fix  [选项] TEXT 修复卡（等价于 send --type fix）
+  rumi aide [选项] TEXT AIDE 卡（等价于 send --type aide）
 
 命令
   rumi task             查看、控制任务；--help 查看参数
@@ -483,11 +495,16 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --timeout SECS       等待超时，默认 600 秒
   --loop / --no-loop   开启 / 关闭闭环，默认开启，不限制轮数
                         --loop-max 已废弃，请移除此参数
-  --type fix           使用修复卡模板；必填 --phenomenon/--rule/--targeted-test/--file
+  --type fix|aide      使用内置卡模板
+                        fix 必填 --phenomenon/--rule/--targeted-test/--file
+                        aide 必填 --goal/--target/--output
   --phenomenon TEXT    修复卡现象（仅 --type fix）
   --rule TEXT          修复卡规则（仅 --type fix）
   --targeted-test TEXT 修复卡定向测试（仅 --type fix）
   --file PATH          预计改动文件（可重复；仅 --type fix）
+  --goal TEXT          AIDE 卡目标（仅 --type aide）
+  --target TEXT        AIDE 项目/需求（仅 --type aide）
+  --output TEXT        AIDE 产出形式（仅 --type aide）
 
   连接与数据选项同上。进度写入 stdout；闭环等待验收、交接或卡住。
   房间仅留「从 SOURCE 收到：…」通知，过长截断；完整任务写入 Job，
@@ -1164,7 +1181,7 @@ mod tests {
             r#"{"host":"pool.example.invalid","port":18787,"token":"fictional-token"}"#,
         )
         .unwrap();
-        for command in ["send", "task", "cron"] {
+        for command in ["send", "fix", "aide", "task", "cron"] {
             let args = preferred_subcommand_args(&dir, &[command, "run", "fictional-id"]).unwrap();
             assert_eq!(
                 &args[args.len() - 6..],
@@ -1259,6 +1276,7 @@ mod tests {
             assert_eq!(args.len(), flags.len() + 2);
         }
         assert!(preferred_subcommand_args(&dir, &["send", "fictional request"]).is_err());
+        assert!(preferred_subcommand_args(&dir, &["aide", "fictional request"]).is_err());
         assert!(preferred_subcommand_args(&dir, &["task", "pause", "fictional-id"]).is_err());
         assert!(preferred_subcommand_args(&dir, &["cron", "pause", "fictional-id"]).is_err());
         std::fs::remove_dir_all(dir).unwrap();

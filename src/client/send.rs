@@ -56,6 +56,19 @@ pub(crate) struct FixCard {
     pub(crate) files: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+struct AideCard {
+    goal: String,
+    target: String,
+    output: String,
+}
+
+#[derive(Debug, Clone)]
+enum Card {
+    Fix(FixCard),
+    Aide(AideCard),
+}
+
 #[derive(Debug)]
 enum Parsed {
     Help,
@@ -93,6 +106,9 @@ where
     let mut phenomenon = None;
     let mut rule = None;
     let mut targeted_test = None;
+    let mut goal = None;
+    let mut target = None;
+    let mut output = None;
     let mut files: Vec<String> = Vec::new();
     let mut help = false;
     let mut text = Vec::new();
@@ -128,6 +144,9 @@ where
             "--phenomenon" => phenomenon = Some(next_flag(&mut it, "--phenomenon")?),
             "--rule" => rule = Some(next_flag(&mut it, "--rule")?),
             "--targeted-test" => targeted_test = Some(next_flag(&mut it, "--targeted-test")?),
+            "--goal" => goal = Some(next_flag(&mut it, "--goal")?),
+            "--target" => target = Some(next_flag(&mut it, "--target")?),
+            "--output" => output = Some(next_flag(&mut it, "--output")?),
             "--file" => files.push(next_flag(&mut it, "--file")?),
             "--loop-max" => {
                 return Err(
@@ -152,37 +171,59 @@ where
     if text.is_empty() {
         return Err("缺少任务文本".into());
     }
-    let fix = if task_type.trim().is_empty() {
+    let card = if task_type.trim().is_empty() {
         None
-    } else if task_type.trim() != "fix" {
-        return Err("--type 仅支持 fix".into());
     } else {
-        let phenomenon = phenomenon
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .ok_or("修复卡缺少 --phenomenon")?;
-        let rule = rule
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .ok_or("修复卡缺少 --rule")?;
-        let targeted_test = targeted_test
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .ok_or("修复卡缺少 --targeted-test")?;
-        let files: Vec<String> = files
-            .into_iter()
-            .map(|file| file.trim().to_string())
-            .filter(|file| !file.is_empty())
-            .collect();
-        if files.is_empty() {
-            return Err("修复卡缺少 --file（至少一个预计改动文件）".into());
+        match task_type.trim() {
+            "fix" => {
+                let phenomenon = phenomenon
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .ok_or("修复卡缺少 --phenomenon")?;
+                let rule = rule
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .ok_or("修复卡缺少 --rule")?;
+                let targeted_test = targeted_test
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .ok_or("修复卡缺少 --targeted-test")?;
+                let files: Vec<String> = files
+                    .into_iter()
+                    .map(|file| file.trim().to_string())
+                    .filter(|file| !file.is_empty())
+                    .collect();
+                if files.is_empty() {
+                    return Err("修复卡缺少 --file（至少一个预计改动文件）".into());
+                }
+                Some(Card::Fix(FixCard {
+                    phenomenon,
+                    rule,
+                    targeted_test,
+                    files,
+                }))
+            }
+            "aide" => {
+                let goal = goal
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .ok_or("AIDE 卡缺少 --goal")?;
+                let target = target
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .ok_or("AIDE 卡缺少 --target")?;
+                let output = output
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .ok_or("AIDE 卡缺少 --output")?;
+                Some(Card::Aide(AideCard {
+                    goal,
+                    target,
+                    output,
+                }))
+            }
+            _ => return Err("--type 仅支持 fix 或 aide".into()),
         }
-        Some(FixCard {
-            phenomenon,
-            rule,
-            targeted_test,
-            files,
-        })
     };
     let from = from.trim().to_string();
     if !valid_source(&from) {
@@ -198,14 +239,19 @@ where
     }
     let mut resources = Vec::new();
     let mut priority = None;
-    let text = if let Some(fix) = fix {
-        priority = Some(crate::jobs::task::PriorityTier::P1.scheduler_value());
-        resources = fix
-            .files
-            .iter()
-            .map(|file| format!("file:{file}"))
-            .collect();
-        format_fix_card(&text, &fix)
+    let text = if let Some(card) = card {
+        match card {
+            Card::Fix(fix) => {
+                priority = Some(crate::jobs::task::PriorityTier::P1.scheduler_value());
+                resources = fix
+                    .files
+                    .iter()
+                    .map(|file| format!("file:{file}"))
+                    .collect();
+                format_fix_card(&text, &fix)
+            }
+            Card::Aide(aide) => format_aide_card(&text, &aide),
+        }
     } else {
         text
     };
@@ -239,6 +285,15 @@ pub(crate) fn format_fix_card(title: &str, fix: &FixCard) -> String {
         phenomenon = fix.phenomenon,
         rule = fix.rule,
         targeted_test = fix.targeted_test
+    )
+}
+
+fn format_aide_card(title: &str, aide: &AideCard) -> String {
+    format!(
+        "【AIDE卡】\n标题：{title}\n目标：{goal}\nAIDE 项目/需求：{target}\n产出形式：{output}\n规则：每任务新开 AIDE 会话、等待与读回规则。\n\n验收：\n- 核对表记录会话 id、结论、文档路径。\n- 结论须附 AIDE 原文或文档片段引用，无引用不判通过。",
+        goal = aide.goal,
+        target = aide.target,
+        output = aide.output
     )
 }
 
@@ -857,6 +912,61 @@ mod tests {
         ]))
         .unwrap_err()
         .contains("--file"));
+        assert!(parse_send_args(args(&[
+            "--type",
+            "aide",
+            "--target",
+            "AIDE 项目",
+            "--output",
+            "结论清单",
+            "调研任务",
+        ]))
+        .unwrap_err()
+        .contains("--goal"));
+        assert!(parse_send_args(args(&[
+            "--type",
+            "aide",
+            "--goal",
+            "核对文档",
+            "--output",
+            "结论清单",
+            "调研任务",
+        ]))
+        .unwrap_err()
+        .contains("--target"));
+        assert!(parse_send_args(args(&[
+            "--type",
+            "aide",
+            "--goal",
+            "核对文档",
+            "--target",
+            "AIDE 项目",
+            "调研任务",
+        ]))
+        .unwrap_err()
+        .contains("--output"));
+    }
+
+    #[test]
+    fn parse_aide_type_formats_card_with_session_rule() {
+        let opts = parse(&[
+            "--type",
+            "aide",
+            "--goal",
+            "核对文档并形成结论",
+            "--target",
+            "AIDE 项目 A",
+            "--output",
+            "风险清单 + 决策建议",
+            "AIDE 卡标题",
+        ]);
+        assert!(opts.text.contains("【AIDE卡】"));
+        assert!(opts
+            .text
+            .contains("规则：每任务新开 AIDE 会话、等待与读回规则。"));
+        assert!(opts.text.contains("核对文档并形成结论"));
+        assert!(opts.text.contains("AIDE 项目 A"));
+        assert!(opts.text.contains("风险清单 + 决策建议"));
     }
 
     #[test]

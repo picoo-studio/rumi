@@ -73,6 +73,27 @@ pub(crate) fn checkpoint(evidence: &mut Vec<String>, sessions: &[AideSession]) {
     }
 }
 
+pub(crate) fn has_reference(evidence: &str, sessions: &[AideSession]) -> bool {
+    let evidence = evidence.trim();
+    if evidence.is_empty() {
+        return false;
+    }
+    sessions.iter().any(|session| {
+        (!session.session_id.trim().is_empty() && evidence.contains(&session.session_id))
+            || session
+                .document_paths
+                .iter()
+                .filter(|path| !path.trim().is_empty())
+                .any(|path| evidence.contains(path))
+            || session
+                .conclusion
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.chars().count() >= 8)
+                .any(|line| evidence.contains(line))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,5 +367,24 @@ mod tests {
         );
         assert_eq!(projected.acceptance, record.acceptance);
         assert_eq!(projected.acceptance_result, record.acceptance_result);
+    }
+
+    #[test]
+    fn aide_reference_requires_session_or_document_or_quoted_conclusion() {
+        let sessions = [AideSession {
+            session_id: "fictional-session".into(),
+            conclusion: "fictional readback conclusion line".into(),
+            document_paths: vec!["design/fictional-plan.md".into()],
+        }];
+        assert!(!has_reference("仅写通过，不给出处", &sessions));
+        assert!(has_reference("session: fictional-session", &sessions));
+        assert!(has_reference(
+            "见 design/fictional-plan.md 第 8 行",
+            &sessions
+        ));
+        assert!(has_reference(
+            "摘录：fictional readback conclusion line",
+            &sessions
+        ));
     }
 }

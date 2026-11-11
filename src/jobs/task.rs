@@ -883,6 +883,11 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
         if result.result != "pass" || result.evidence.trim().is_empty() {
             return Some("验收依据未通过或缺少证据，不能标记完成");
         }
+        if acceptance_requires_aide_reference(check)
+            && !crate::evidence::aide::has_reference(&result.evidence, &rec.aide_sessions)
+        {
+            return Some("AIDE 结论验收缺少引用证据，不能标记完成");
+        }
     }
     if rec
         .acceptance_result
@@ -900,6 +905,11 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
         }
     }
     None
+}
+
+fn acceptance_requires_aide_reference(check: &str) -> bool {
+    check.contains("结论")
+        && (check.contains("引用") || check.contains("原文") || check.contains("片段"))
 }
 
 fn append_step_note(rec: &mut TaskRecord, note: &str) -> Option<u32> {
@@ -2721,6 +2731,30 @@ mod tests {
             "自动续派不得重置补格式次数"
         );
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn aide_conclusion_acceptance_requires_reference_evidence() {
+        let mut rec = TaskRecord {
+            acceptance: vec!["结论须附 AIDE 原文或文档片段引用".into()],
+            acceptance_result: vec![AcceptanceResult {
+                text: "结论须附 AIDE 原文或文档片段引用".into(),
+                result: "pass".into(),
+                evidence: "通过".into(),
+                ..Default::default()
+            }],
+            aide_sessions: vec![crate::evidence::AideSession {
+                session_id: "fictional-session".into(),
+                conclusion: "fictional readback line".into(),
+                document_paths: vec!["design/fictional.md".into()],
+            }],
+            ..Default::default()
+        };
+        assert!(completion_error(&rec)
+            .unwrap()
+            .contains("AIDE 结论验收缺少引用证据"));
+        rec.acceptance_result[0].evidence = "引用 session fictional-session".into();
+        assert_eq!(completion_error(&rec), None);
     }
 
     #[test]
