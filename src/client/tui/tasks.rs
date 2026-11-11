@@ -554,37 +554,39 @@ fn can_incremental_append_additions<'a>(
     if current.len() <= cached.len() {
         return None;
     }
-    let stable_prefix = cached
-        .iter()
-        .zip(current.iter())
-        .all(|(left, right)| match (left, right) {
-            (
-                super::task_view::Detail::Meta(left),
-                super::task_view::Detail::Meta(right),
-            ) if left.starts_with("更新：") && right.starts_with("更新：") => true,
-            (
-                super::task_view::Detail::Addition {
-                    source: left_source,
-                    job_id: left_job_id,
-                    round: left_round,
-                    text: left_text,
-                    ..
-                },
-                super::task_view::Detail::Addition {
-                    source: right_source,
-                    job_id: right_job_id,
-                    round: right_round,
-                    text: right_text,
-                    ..
-                },
-            ) => {
-                left_source == right_source
-                    && left_job_id == right_job_id
-                    && left_round == right_round
-                    && left_text == right_text
-            }
-            _ => left == right,
-        });
+    let stable_prefix =
+        cached
+            .iter()
+            .zip(current.iter())
+            .all(|(left, right)| match (left, right) {
+                (super::task_view::Detail::Meta(left), super::task_view::Detail::Meta(right))
+                    if left.starts_with("更新：") && right.starts_with("更新：") =>
+                {
+                    true
+                }
+                (
+                    super::task_view::Detail::Addition {
+                        source: left_source,
+                        job_id: left_job_id,
+                        round: left_round,
+                        text: left_text,
+                        ..
+                    },
+                    super::task_view::Detail::Addition {
+                        source: right_source,
+                        job_id: right_job_id,
+                        round: right_round,
+                        text: right_text,
+                        ..
+                    },
+                ) => {
+                    left_source == right_source
+                        && left_job_id == right_job_id
+                        && left_round == right_round
+                        && left_text == right_text
+                }
+                _ => left == right,
+            });
     if !stable_prefix {
         return None;
     }
@@ -608,17 +610,26 @@ fn render_addition_lines(
 ) -> Vec<Line<'static>> {
     let prefix = format!("<< {source} ");
     let prefix_width = unicode_width::UnicodeWidthStr::width(prefix.as_str());
-    let indent = if prefix_width < width { prefix_width } else { 0 };
+    let indent = if prefix_width < width {
+        prefix_width
+    } else {
+        0
+    };
     let mut out = Vec::new();
-    for (row, text) in text.lines().chain(text.is_empty().then_some("")).enumerate() {
+    for (row, text) in text
+        .lines()
+        .chain(text.is_empty().then_some(""))
+        .enumerate()
+    {
         let mut content = Vec::new();
         if indent == 0 && row == 0 {
             content.push(Span::styled(prefix.clone(), style_dim));
         }
         content.push(Span::styled(text.to_string(), style_text));
-        for (wrapped_row, content) in paint::wrap_spans(content, width.saturating_sub(indent).max(1))
-            .into_iter()
-            .enumerate()
+        for (wrapped_row, content) in
+            paint::wrap_spans(content, width.saturating_sub(indent).max(1))
+                .into_iter()
+                .enumerate()
         {
             let mut spans = Vec::new();
             if indent > 0 {
@@ -4552,10 +4563,7 @@ mod tests {
         let mut ui = super::super::tests::sample();
         ui.tasks.page = Page::Tasks;
         let mut record = task("cache-hit", "blocked");
-        record.goal = format!(
-            "缓存命中样本\n{}",
-            "虚构执行全文段落\n".repeat(4000)
-        );
+        record.goal = format!("缓存命中样本\n{}", "虚构执行全文段落\n".repeat(4000));
         ui.tasks.sync(vec![record]);
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         let start = Instant::now();

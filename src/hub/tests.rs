@@ -4120,7 +4120,8 @@ async fn join_leave_updates_task_pool_online_state_without_presence_notices() {
     watch.send(&ClientMsg::Tasks).await;
     let _ = until(&mut watch, |m| matches!(m, ServerMsg::Tasks { .. })).await;
 
-    let mut mac = Conn::enter_device(hub.addr, "worker", true, "MacBook", ClientKind::Desktop).await;
+    let mut mac =
+        Conn::enter_device(hub.addr, "worker", true, "MacBook", ClientKind::Desktop).await;
     let _ = until(&mut mac, |m| matches!(m, ServerMsg::Ok { .. })).await;
     let mut saw_notice = false;
     loop {
@@ -5108,7 +5109,10 @@ async fn disconnect_drops_job_retry_needs_new_say() {
             _ => {}
         }
     };
-    assert!(!saw_leave_notice, "disconnect should not emit leave system notice");
+    assert!(
+        !saw_leave_notice,
+        "disconnect should not emit leave system notice"
+    );
     assert!(!peers_after_drop.iter().any(|peer| peer == "alice"));
     let mut a = Conn::join(hub.addr, "alice").await;
     let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;

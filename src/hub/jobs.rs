@@ -390,6 +390,41 @@ impl Inner {
         self.archive(job, phase, result);
     }
 
+    pub(super) fn touch_job_progress(&self, job: &Job, ts: u64) {
+        if self.is_progress_job(job) {
+            return;
+        }
+        let kind = if job.managed {
+            "managed_task"
+        } else if !job.review_of.is_empty() {
+            "review"
+        } else if job.task {
+            "task"
+        } else {
+            ""
+        };
+        let scope = if job.scope == Scope::Room {
+            "room"
+        } else {
+            "dm"
+        };
+        crate::jobs::persist_meta(
+            &self.data,
+            &job.id,
+            &job.asker,
+            &shown_runner(job),
+            "inflight",
+            &job.text,
+            "",
+            ts,
+            &job.parent,
+            job.iter,
+            kind,
+            scope,
+            &job.submission_id,
+        );
+    }
+
     pub(super) fn archive(&self, job: &Job, phase: &str, result: &str) {
         let ts = now_ms();
         let kind = if job.managed {
@@ -2402,7 +2437,10 @@ impl Inner {
                         blocked.result = reason.clone();
                         blocked.updated_ms = now_ms();
                         if let Err(error) = crate::jobs::task::save(&self.data, &blocked) {
-                            self.review_error(&source.asker, &format!("空返回阻断回写失败：{error}"));
+                            self.review_error(
+                                &source.asker,
+                                &format!("空返回阻断回写失败：{error}"),
+                            );
                             self.ack_review(source);
                             return;
                         }

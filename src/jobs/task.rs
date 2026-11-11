@@ -848,6 +848,28 @@ fn append_step_note(rec: &mut TaskRecord, note: &str) -> Option<u32> {
     Some(n)
 }
 
+fn append_progress_event(rec: &mut TaskRecord, job_id: &str, text: &str, ts: u64) -> Option<u32> {
+    if rec
+        .events
+        .last()
+        .is_some_and(|step| step.job_id == job_id && step.title == text)
+    {
+        return None;
+    }
+    let n = rec.events.last().map_or(1, |step| step.n.saturating_add(1));
+    rec.events.push(TaskStep {
+        n,
+        title: text.to_string(),
+        status: StepStatus::Running,
+        agent: rec.runner.clone(),
+        started_ms: ts,
+        ended_ms: 0,
+        job_id: job_id.to_string(),
+        ..TaskStep::default()
+    });
+    Some(n)
+}
+
 fn update_step_checks(rec: &mut TaskRecord, now: u64) {
     if rec.acceptance_result.is_empty() {
         return;
@@ -906,20 +928,21 @@ pub fn on_progress(data: &Path, job_id: &str, text: &str) {
         return;
     };
     let text = crate::agent::job_loop::progress_text(text);
-    if text.is_empty()
-        || rec
-            .steps
-            .last()
-            .is_some_and(|step| step.job_id == job_id && step.summary == text)
-    {
+    if text.is_empty() {
         return;
     }
+    let now = crate::protocol::now_ms();
     let step = append_step_note(&mut rec, &text);
+    let event = append_progress_event(&mut rec, job_id, &text, now);
+    if step.is_none() && event.is_none() {
+        return;
+    }
+    rec.updated_ms = now;
     if let Err(error) = save(data, &rec) {
         crate::log_err(data, &format!("任务进展保存失败 {id}: {error}"));
         return;
     }
-    append_log(data, &id, "progress", step, job_id, &text);
+    append_log(data, &id, "progress", step.or(event), job_id, &text);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1810,7 +1833,11 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
                 .unwrap_or_default()
                 .to_string();
             task.cursor = rec.cursor;
-            task.steps = rec.steps.clone();
+            task.steps = if rec.steps.is_empty() {
+                rec.events.clone()
+            } else {
+                rec.steps.clone()
+            };
             task.goal = rec.goal.clone();
             task.goal
                 .push_str(&crate::evidence::aide::block(&rec.aide_sessions));
@@ -3731,5 +3758,31 @@ mod tests {
         let rec = on_plan(&data, "m-1", "w", &redo).unwrap();
         assert_eq!(rec.steps[0].status, StepStatus::Pending);
         assert_eq!(rec.cursor, 1);
+    }
+
+    #[test]
+    fn progress_without_plan_persists_events_and_refreshes_updated_ms() {
+        let data = tmp("progress-events");
+        on_job(&data, &ev("p-1", "", "inflight", "task")).unwrap();
+        let before = load(&data, "p-1").unwrap().updated_ms;
+        on_progress(&data, "p-1", "当前：读取文件 src/main.rs");
+        let rec = load(&data, "p-1").unwrap();
+        assert!(rec.updated_ms >= before);
+        assert_eq!(rec.events.len(), 1);
+        assert_eq!(rec.events[0].title, "当前：读取文件 src/main.rs");
+        assert_eq!(rec.events[0].status, StepStatus::Running);
+        assert_eq!(rec.events[0].job_id, "p-1");
+    }
+
+    #[test]
+    fn view_uses_events_when_plan_steps_are_empty() {
+        let data = tmp("view-events");
+        on_job(&data, &ev("e-1", "", "inflight", "task")).unwrap();
+        on_progress(&data, "e-1", "当前：执行命令 cargo test");
+        let rows = vec![row("e-1", "task", "inflight", "room")];
+        let shown = view(&data, &rows, "alice");
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].steps.len(), 1);
+        assert_eq!(shown[0].steps[0].title, "当前：执行命令 cargo test");
     }
 }
