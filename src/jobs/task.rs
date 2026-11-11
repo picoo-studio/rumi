@@ -666,14 +666,12 @@ pub(super) fn snapshots(data: &Path) -> Vec<TaskRecord> {
 }
 
 pub(crate) fn matching(data: &Path, predicate: impl Fn(&TaskRecord) -> bool) -> Vec<TaskRecord> {
+    // 谓词必须在放锁后执行。缓存是 std Mutex，不可重入；谓词里再调
+    // owner/load（它们会进入 cache::with）会把当前线程卡死。
     if let Some(mut records) = super::cache::with(data, |state| {
-        state
-            .records
-            .values()
-            .filter(|record| predicate(record))
-            .cloned()
-            .collect::<Vec<_>>()
+        state.records.values().cloned().collect::<Vec<_>>()
     }) {
+        records.retain(|record| predicate(record));
         records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
         return records;
     }
@@ -1993,6 +1991,47 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn matching_predicate_may_call_owner_without_reentering_the_cache_lock() {
+        let data = tmp("matching-owner");
+        save(
+            &data,
+            &TaskRecord {
+                id: "fiction-task".into(),
+                status: TaskStatus::Queued,
+                goal: "虚构目标".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let jobs = data.join("log/task/job");
+        std::fs::create_dir_all(&jobs).unwrap();
+        std::fs::write(jobs.join("fiction-job"), "fiction-task").unwrap();
+        crate::jobs::enable_cache(&data);
+        let data_for_match = data.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let matched = matching(&data_for_match, |record| {
+                owner(&data_for_match, "fiction-job").as_deref() == Some(record.id.as_str())
+            });
+            let _ = tx.send(
+                matched
+                    .into_iter()
+                    .map(|record| record.id)
+                    .collect::<Vec<_>>(),
+            );
+        });
+        let ids = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(ids) => ids,
+            Err(_) => {
+                eprintln!("matching 谓词在持有任务缓存锁时调用 owner，线程自死锁");
+                std::process::exit(101);
+            }
+        };
+        assert_eq!(ids, vec!["fiction-task".to_string()]);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     fn ev<'a>(id: &'a str, parent: &'a str, phase: &'a str, kind: &'a str) -> JobEvent<'a> {
