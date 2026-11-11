@@ -227,6 +227,14 @@ impl Inner {
         shadowed: bool,
     ) -> Result<(String, u64), String> {
         let gen = self.seats.get(key).map(|s| s.gen).unwrap_or(0);
+        if let Some(device) = self
+            .seats
+            .get(key)
+            .filter(|seat| seat.agent)
+            .map(|seat| seat.device.clone())
+        {
+            self.reconcile_running_task_liveness(Some(&device), now_ms());
+        }
         self.deliver_ok(tx, key, person);
         self.fanout(&self.presence(), None);
         self.publish_tasks();

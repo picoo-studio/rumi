@@ -3035,6 +3035,7 @@ impl Inner {
             return;
         }
         self.scheduling = true;
+        let reconciled = self.reconcile_running_task_liveness(None, now_ms());
         let retired = self.retire_pending_reviews();
         let settled = self.settle_answered_confirmations();
         self.activate_pending();
@@ -3080,7 +3081,7 @@ impl Inner {
             self.update_status(&id, status);
         }
         self.scheduling = false;
-        if changed || settled || retired {
+        if changed || settled || retired || reconciled {
             self.publish_tasks();
         }
     }

@@ -917,11 +917,18 @@ fn task_execution_label(ui: &UiState, task: &Task) -> Option<String> {
     Some(format!("{owner}+{device}"))
 }
 
+fn task_runner_agent(task: &Task) -> String {
+    crate::protocol::device_agent_parts(&task.runner)
+        .map(|(_, _, agent)| agent.trim().to_string())
+        .filter(|agent| !agent.is_empty())
+        .unwrap_or_else(|| task.runner.clone())
+}
+
 fn matches_target(ui: &UiState, task: &Task) -> bool {
     ui.tasks
         .agent
         .as_ref()
-        .is_none_or(|agent| &task.runner == agent)
+        .is_none_or(|agent| task.runner == *agent || task_runner_agent(task) == *agent)
         && ui.tasks.device.as_deref().is_none_or(|device| {
             task.execution_device == device
                 || task.execution_device.is_empty()
@@ -1431,7 +1438,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     if inner.is_empty() {
         return;
     }
-    ui.tasks.agents = records.iter().map(|task| task.runner.clone()).collect();
+    ui.tasks.agents = records.iter().map(task_runner_agent).collect();
     ui.tasks.agents.sort();
     ui.tasks.agents.dedup();
     ui.tasks.devices = ui
@@ -1463,7 +1470,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .tasks
         .agent
         .as_ref()
-        .is_some_and(|agent| !ui.tasks.agents.contains(agent))
+        .is_some_and(|agent| {
+            !ui.tasks.agents.contains(agent) && !records.iter().any(|task| task.runner == *agent)
+        })
     {
         ui.tasks.set_agent(None);
     }
@@ -8404,6 +8413,19 @@ mod tests {
         assert!(matches_target(&ui, &t));
         t.execution_device.clear();
         assert!(!matches_target(&ui, &t));
+    }
+
+    #[test]
+    fn executor_filter_merges_device_target_to_agent_alias_and_keeps_exact_target_compatibility() {
+        let mut ui = super::super::tests::sample();
+        let target = crate::protocol::device_agent_target("test-owner", "mist-island", "helper");
+        let mut t = task("aliased", "queued");
+        t.runner = target.clone();
+        ui.tasks.sync(vec![t.clone()]);
+        ui.tasks.set_agent(Some("helper".into()));
+        assert!(matches_target(&ui, &t));
+        ui.tasks.set_agent(Some(target));
+        assert!(matches_target(&ui, &t));
     }
 
     #[test]
