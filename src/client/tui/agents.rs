@@ -292,10 +292,25 @@ pub(super) fn presence_hint(ui: &UiState, name: &str) -> String {
         .iter()
         .map(|d| {
             let label = crate::client::device::presence_label(d.kind, &d.device);
-            if d.roles.is_empty() {
+            let with_roles = if d.roles.is_empty() {
                 label
             } else {
                 format!("{label} [{}]", d.roles.join(","))
+            };
+            let mut status = Vec::new();
+            if !d.sha.is_empty() {
+                status.push(format!("sha {}", d.sha));
+            }
+            if !d.update_state.is_empty() && d.update_state != "idle" {
+                status.push(format!("状态 {}", d.update_state));
+            }
+            if !d.update_error.is_empty() {
+                status.push(format!("失败 {}", d.update_error));
+            }
+            if status.is_empty() {
+                with_roles
+            } else {
+                format!("{with_roles} · {}", status.join(" · "))
             }
         })
         .collect::<Vec<_>>()
@@ -336,12 +351,18 @@ mod boundary_tests {
                 device: "MacBook".into(),
                 kind: ClientKind::Desktop,
                 roles: Vec::new(),
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
             },
             Device {
                 name: "ada".into(),
                 device: "Pixel".into(),
                 kind: ClientKind::Phone,
                 roles: Vec::new(),
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
             },
         ];
         ui.peers = vec!["ada".into()];
@@ -352,6 +373,24 @@ mod boundary_tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].show, "@ada");
         assert_eq!(hits[0].hint, "桌面 · MacBook、手机 · Pixel");
+    }
+
+    #[test]
+    fn presence_hint_shows_sha_and_update_failure() {
+        let mut ui = sample();
+        ui.devices = vec![Device {
+            name: "ada".into(),
+            device: "MacBook".into(),
+            kind: ClientKind::Desktop,
+            roles: vec!["rumi-dev".into()],
+            sha: "abc123def456".into(),
+            update_state: "failed".into(),
+            update_error: "工作区不干净".into(),
+        }];
+        assert_eq!(
+            presence_hint(&ui, "ada"),
+            "桌面 · MacBook [rumi-dev] · sha abc123def456 · 状态 failed · 失败 工作区不干净"
+        );
     }
 
     #[test]

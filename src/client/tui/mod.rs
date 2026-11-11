@@ -594,6 +594,12 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     apply_server(&mut ui, msg);
                     if joined {
                         if let Some(net) = &net_tx {
+                            let snapshot = crate::client::device::local_update_snapshot(&cwd);
+                            let _ = net.try_send(ClientMsg::DeviceStatus {
+                                sha: snapshot.sha,
+                                update_state: snapshot.update_state,
+                                update_error: snapshot.update_error,
+                            });
                             if net.try_send(ClientMsg::Tasks).is_err() {
                                 ui.toast = "任务列表请求没发出去".into();
                             }

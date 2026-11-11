@@ -657,6 +657,9 @@ impl Inner {
                         .collect();
                     json!({"owner":seat.person,"device":seat.device,"kind":seat.kind,
                         "roles": linked.roles.get(&seat.device).cloned().unwrap_or_default(),
+                        "sha": seat.sha.clone(),
+                        "update_state": seat.update_state.clone(),
+                        "update_error": seat.update_error.clone(),
                         "target":device_agent_target(&seat.person,&seat.device,""),
                         "online":true,"agents":agents})
                 })

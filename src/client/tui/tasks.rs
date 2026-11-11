@@ -926,10 +926,33 @@ fn device_roles(ui: &UiState, device: &str) -> Vec<String> {
 
 fn device_label_with_roles(ui: &UiState, device: &str) -> String {
     let roles = device_roles(ui, device);
-    if roles.is_empty() {
+    let base = if roles.is_empty() {
         device.to_string()
     } else {
         format!("{device}[{}]", roles.join(","))
+    };
+    let status = ui
+        .devices
+        .iter()
+        .find(|seat| seat.device == device)
+        .map(|seat| {
+            let mut parts = Vec::new();
+            if !seat.sha.is_empty() {
+                parts.push(format!("sha {}", seat.sha));
+            }
+            if !seat.update_state.is_empty() && seat.update_state != "idle" {
+                parts.push(seat.update_state.clone());
+            }
+            if !seat.update_error.is_empty() {
+                parts.push(format!("失败 {}", seat.update_error));
+            }
+            parts
+        })
+        .unwrap_or_default();
+    if status.is_empty() {
+        base
+    } else {
+        format!("{base}·{}", status.join("·"))
     }
 }
 
@@ -8433,6 +8456,9 @@ mod tests {
                 device: device.into(),
                 kind: ClientKind::Desktop,
                 roles: Vec::new(),
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
             })
             .collect();
         let mut records = Vec::new();
@@ -8488,6 +8514,9 @@ mod tests {
                 device: "mist-island".into(),
                 kind: ClientKind::Desktop,
                 roles: vec!["rumi-dev".into()],
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
             }];
             let mut t = task("role", "queued");
             t.runner =
@@ -8502,6 +8531,7 @@ mod tests {
             let rendered = text(&terminal);
             assert!(rendered.contains("mist-island[rumi-dev]"), "{rendered}");
         }
+
         let bar = ui.tasks.device_bar;
         assert!(wheel(&mut ui, bar.x, bar.y, MouseEventKind::ScrollUp));
         assert!(ui.tasks.device.is_none());
@@ -8535,6 +8565,9 @@ mod tests {
             device: "mist-island".into(),
             kind: ClientKind::Desktop,
             roles: Vec::new(),
+            sha: String::new(),
+            update_state: String::new(),
+            update_error: String::new(),
         }];
         let mut t = task("single", "queued");
         t.runner = crate::protocol::device_agent_target("test-owner", "mist-island", "test-agent");
@@ -8623,12 +8656,18 @@ mod tests {
                 device: "mist-island".into(),
                 kind: ClientKind::Desktop,
                 roles: Vec::new(),
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
             },
             Device {
                 name: "other".into(),
                 device: "kite-garden".into(),
                 kind: ClientKind::Desktop,
                 roles: Vec::new(),
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
             },
         ];
         ui.tasks.sync(vec![t]);
@@ -8668,6 +8707,9 @@ mod tests {
             device: "kite-garden".into(),
             kind: ClientKind::Desktop,
             roles: Vec::new(),
+            sha: String::new(),
+            update_state: String::new(),
+            update_error: String::new(),
         }];
         ui.tasks.sync(vec![t]);
         set_page(&mut ui, Page::Tasks);
@@ -8699,6 +8741,9 @@ mod tests {
                         device: device.into(),
                         kind: ClientKind::Desktop,
                         roles: Vec::new(),
+                        sha: String::new(),
+                        update_state: String::new(),
+                        update_error: String::new(),
                     })
                     .collect();
                 let mut record = task("device", status);
@@ -8742,6 +8787,9 @@ mod tests {
             device: "mist-island".into(),
             kind: ClientKind::Desktop,
             roles: Vec::new(),
+            sha: String::new(),
+            update_state: String::new(),
+            update_error: String::new(),
         }];
         let mut record = task("device", "inflight");
         record.runner = "helper".into();

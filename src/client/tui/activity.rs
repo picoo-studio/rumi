@@ -1061,12 +1061,18 @@ mod tests {
                 device: "SMC20511".into(),
                 kind: ClientKind::Desktop,
                 roles: Vec::new(),
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
             },
             Device {
                 name: "bob".into(),
                 device: "SMC20511".into(),
                 kind: ClientKind::Desktop,
                 roles: Vec::new(),
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
             },
         ];
         ui.task_pool = Some(TaskPool {

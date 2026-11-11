@@ -136,6 +136,12 @@ pub struct Device {
     pub kind: ClientKind,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub update_state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub update_error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +161,15 @@ pub enum ClientMsg {
     },
     DevicePong {
         id: String,
+    },
+    /// Presence-only update status for this live device seat.
+    DeviceStatus {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        sha: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        update_state: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        update_error: String,
     },
     Tasks,
     TaskAnswer {

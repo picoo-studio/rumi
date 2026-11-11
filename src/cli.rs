@@ -1,5 +1,6 @@
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use std::process::Command;
@@ -26,8 +27,25 @@ struct Args {
     allow_tools: bool,
     accept_dm: bool,
     edit: bool,
+    auto_spawn_hub: bool,
     data: Option<String>,
     help: bool,
+}
+
+static AUTO_SPAWN_HUB: AtomicBool = AtomicBool::new(true);
+
+fn set_auto_spawn_hub(enabled: bool) {
+    AUTO_SPAWN_HUB.store(enabled, Ordering::Relaxed);
+}
+
+fn auto_spawn_hub_enabled(data: &Path) -> bool {
+    if !AUTO_SPAWN_HUB.load(Ordering::Relaxed) {
+        return false;
+    }
+    match crate::client::device::load_preferred_hub(data) {
+        Ok(hub) => hub.host.is_none(),
+        Err(_) => true,
+    }
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -143,6 +161,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err("名字 1-24，不能有空格或 /".into());
         }
     }
+    set_auto_spawn_hub(args.auto_spawn_hub);
     let opts = ClientOpts {
         host: args.host,
         port: args.port,
@@ -264,6 +283,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         allow_tools: true,
         accept_dm: true,
         edit: true,
+        auto_spawn_hub: true,
         data: None,
         help: false,
     };
@@ -328,6 +348,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         let hub = crate::client::device::load_preferred_hub(&data_dir(args.data.as_deref()))?;
         if let Some(host) = hub.host {
             args.host = host;
+            args.auto_spawn_hub = false;
         }
         if !explicit_port {
             if let Some(port) = hub.port {
@@ -339,6 +360,8 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                 args.token = token;
             }
         }
+    } else if explicit_host {
+        args.auto_spawn_hub = false;
     }
     Ok(args)
 }
@@ -562,6 +585,9 @@ pub async fn ensure_hub(host: &str, port: u16, token: &str, data: &Path) -> Resu
     if !is_loopback(host) {
         return Err("hub 不在".into());
     }
+    if !auto_spawn_hub_enabled(data) {
+        return Err("hub 不在（已配置 hub，断线仅重连）".into());
+    }
     let launch = HubLaunch {
         host: host.into(),
         port,
@@ -729,6 +755,37 @@ pub(crate) fn take_hub_note() -> Option<String> {
     HUB_NOTE.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// 只把近期仍在推进的任务视为 running，避免崩溃残留永久阻塞 hub 重启。
+const ACTIVE_JOB_WINDOW_MS: u64 = 6 * 60 * 60 * 1000;
+
+fn job_is_running(phase: &str, updated_ms: u64, now_ms: u64) -> bool {
+    matches!(
+        phase,
+        "queued" | "inflight" | "thinking" | "streaming" | "pulse" | "note"
+    ) && now_ms.saturating_sub(updated_ms) < ACTIVE_JOB_WINDOW_MS
+}
+
+fn active_running_jobs(data: &Path) -> usize {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    crate::jobs::query(
+        data,
+        &crate::jobs::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    )
+    .iter()
+    .filter(|record| job_is_running(&record.phase, record.updated_ms, now_ms))
+    .count()
+}
+
+fn hub_reload_deferred_reason(active: usize) -> Option<String> {
+    (active > 0).then(|| format!("有 {active} 个 running 任务，hub 延后重启"))
+}
+
 fn note_stale_hub(data: &Path) {
     // 没有 hub.json 的老 hub，或 exe 不是这次的二进制，不动。
     let Some(meta) = read_hub_meta(data) else {
@@ -798,6 +855,9 @@ async fn reload_hub_ex(
     };
     if launch.port != port {
         return Err("hub.json 端口与当前连接不符，未重启".into());
+    }
+    if let Some(reason) = hub_reload_deferred_reason(active_running_jobs(data)) {
+        return Err(reason);
     }
     stop_hub(meta.pid, host, port).await;
     if can_connect(host, port).await {
@@ -1592,6 +1652,7 @@ mod tests {
                 }
                 let before = std::fs::read(hub_meta_path(&dir)).ok();
                 for _ in 0..2 {
+                    set_auto_spawn_hub(true);
                     timeout(
                         Duration::from_secs(1),
                         ensure_hub("127.0.0.1", port, "secret", &dir),
@@ -1619,6 +1680,27 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn configured_loopback_hub_disconnect_only_reconnects_without_spawning_local_hub() {
+        let dir = scratch();
+        std::fs::write(
+            dir.join("prefer-hub.json"),
+            r#"{"host":"127.0.0.1","port":18787}"#,
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        set_auto_spawn_hub(true);
+        let err = ensure_hub("127.0.0.1", port, "secret", &dir)
+            .await
+            .unwrap_err();
+        assert!(err.contains("断线仅重连"));
+        assert!(!hub_meta_path(&dir).exists());
+        assert!(take_hub_note().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn hub_is_old_only_for_same_exe_and_different_build() {
         let exe = "/tmp/rumi";
@@ -1630,6 +1712,25 @@ mod tests {
         assert!(!hub_is_old("", &old, exe, &new));
         assert!(!hub_is_old(exe, &old, "", &new));
         assert!(!hub_is_old(exe, &old, exe, ""));
+    }
+
+    #[test]
+    fn running_jobs_defer_hub_reload_until_idle() {
+        assert_eq!(hub_reload_deferred_reason(0), None);
+        assert_eq!(
+            hub_reload_deferred_reason(2).as_deref(),
+            Some("有 2 个 running 任务，hub 延后重启")
+        );
+        let now = ACTIVE_JOB_WINDOW_MS * 8;
+        assert!(job_is_running("inflight", now - 1000, now));
+        assert!(job_is_running("queued", now, now));
+        assert!(!job_is_running("done", now, now));
+        assert!(!job_is_running("blocked", now, now));
+        assert!(!job_is_running(
+            "streaming",
+            now - ACTIVE_JOB_WINDOW_MS,
+            now
+        ));
     }
 
     #[test]

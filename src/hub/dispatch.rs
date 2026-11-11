@@ -261,6 +261,19 @@ impl Inner {
                 self.device_pong(name, &id);
                 return name.into();
             }
+            ClientMsg::DeviceStatus {
+                sha,
+                update_state,
+                update_error,
+            } => {
+                if let Some(seat) = self.seats.get_mut(name) {
+                    seat.sha = sha.trim().to_string();
+                    seat.update_state = update_state.trim().to_string();
+                    seat.update_error = update_error.trim().to_string();
+                    self.fanout(&self.presence(), None);
+                }
+                return name.into();
+            }
             _ => {}
         }
         if self.silent.contains(name) {
@@ -345,7 +358,9 @@ impl Inner {
             msg => (msg, Vec::new()),
         };
         match msg {
-            ClientMsg::Devices { .. } | ClientMsg::DevicePong { .. } => unreachable!(),
+            ClientMsg::Devices { .. }
+            | ClientMsg::DevicePong { .. }
+            | ClientMsg::DeviceStatus { .. } => unreachable!(),
             ClientMsg::TaskAnswerWithdraw { answer } => {
                 let reply = self.withdraw_task_answer(&who, &answer);
                 self.send_to(
