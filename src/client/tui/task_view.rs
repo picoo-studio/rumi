@@ -89,13 +89,33 @@ pub(super) enum Detail {
     Blank,
 }
 
-fn span(step: &TaskStep, now: u64) -> String {
-    let end = if step.ended_ms == 0 {
-        now
+fn task_ended(task: &Task) -> bool {
+    crate::jobs::task::TaskStatus::from_phase(&task.status, &task.result).is_some_and(|status| {
+        matches!(
+            status,
+            crate::jobs::task::TaskStatus::Done
+                | crate::jobs::task::TaskStatus::Failed
+                | crate::jobs::task::TaskStatus::Cancelled
+                | crate::jobs::task::TaskStatus::Paused
+        )
+    })
+}
+
+fn span(task: &Task, step: &TaskStep, next: Option<&TaskStep>, now: u64) -> String {
+    let end = if step.status == StepStatus::Running && !task_ended(task) {
+        Some(now)
+    } else if step.ended_ms > 0 {
+        Some(step.ended_ms)
+    } else if next.is_some_and(|step| step.started_ms > 0) {
+        next.map(|step| step.started_ms)
+    } else if task.updated_ms > 0 {
+        Some(task.updated_ms)
     } else {
-        step.ended_ms
+        None
     };
-    let elapsed = end.saturating_sub(step.started_ms);
+    let elapsed = end
+        .unwrap_or(step.started_ms)
+        .saturating_sub(step.started_ms);
     if step.started_ms > 0 && elapsed > 60_000 {
         format!(" · {} s", elapsed / 1000)
     } else {
@@ -558,6 +578,7 @@ pub(super) fn detail(
         out.push(Detail::Head(notice));
     }
     if !steps.is_empty() || live.is_some() || task.confirmation.is_some() {
+        let now = crate::protocol::now_ms();
         out.push(Detail::Blank);
         out.push(Detail::StepsStart);
         for (index, s) in steps.iter().enumerate() {
@@ -597,7 +618,7 @@ pub(super) fn detail(
                     s.n,
                     title,
                     outcome(s.status),
-                    span(s, crate::protocol::now_ms())
+                    span(task, s, steps.get(index + 1), now)
                 ),
             ));
             let summary = crate::jobs::step_summary::with_progress(
@@ -1094,10 +1115,13 @@ mod tests {
     }
 
     #[test]
-    fn elapsed_only_appears_above_sixty_seconds_for_running_and_finished_steps() {
+    fn elapsed_only_appears_above_sixty_seconds_with_correct_end_timestamp() {
+        let mut inflight = task();
+        inflight.updated_ms = 80_000;
         for elapsed in [0, 59_000, 60_000, 60_001, 61_000, 75_000] {
             for ended_ms in [0, 1_000 + elapsed] {
                 let step = TaskStep {
+                    status: StepStatus::Running,
                     started_ms: 1_000,
                     ended_ms,
                     ..Default::default()
@@ -1107,18 +1131,70 @@ mod tests {
                 } else {
                     String::new()
                 };
-                assert_eq!(span(&step, 1_000 + elapsed), expected);
+                assert_eq!(span(&inflight, &step, None, 1_000 + elapsed), expected);
             }
         }
-        assert_eq!(span(&TaskStep::default(), u64::MAX), "");
+        assert_eq!(span(&inflight, &TaskStep::default(), None, u64::MAX), "");
         assert_eq!(
             span(
+                &inflight,
+                &TaskStep {
+                    status: StepStatus::Done,
+                    started_ms: 1_000,
+                    ended_ms: 0,
+                    ..Default::default()
+                },
+                Some(&TaskStep {
+                    started_ms: 70_000,
+                    ..Default::default()
+                }),
+                u64::MAX
+            ),
+            " · 69 s"
+        );
+        assert_eq!(
+            span(
+                &inflight,
                 &TaskStep {
                     started_ms: 100,
                     ended_ms: 50,
                     ..Default::default()
                 },
+                None,
                 100
+            ),
+            ""
+        );
+        let mut terminal = task();
+        terminal.status = "done".into();
+        terminal.updated_ms = 71_000;
+        assert_eq!(
+            span(
+                &terminal,
+                &TaskStep {
+                    status: StepStatus::Running,
+                    started_ms: 1_000,
+                    ended_ms: 0,
+                    ..Default::default()
+                },
+                None,
+                u64::MAX
+            ),
+            " · 70 s"
+        );
+        let mut no_fallback = task();
+        no_fallback.updated_ms = 0;
+        assert_eq!(
+            span(
+                &no_fallback,
+                &TaskStep {
+                    status: StepStatus::Done,
+                    started_ms: 1_000,
+                    ended_ms: 0,
+                    ..Default::default()
+                },
+                None,
+                u64::MAX
             ),
             ""
         );

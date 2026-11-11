@@ -912,10 +912,12 @@ fn update_step_checks(rec: &mut TaskRecord, now: u64) {
         if step.started_ms == 0 {
             step.started_ms = now;
         }
-        step.ended_ms = if matches!(step.status, StepStatus::Done | StepStatus::Failed) {
-            now
-        } else {
-            0
+        step.ended_ms = match step.status {
+            StepStatus::Done | StepStatus::Failed | StepStatus::Skipped if step.ended_ms == 0 => {
+                now
+            }
+            StepStatus::Done | StepStatus::Failed | StepStatus::Skipped => step.ended_ms,
+            _ => 0,
         };
     }
     rec.cursor = rec
@@ -923,6 +925,33 @@ fn update_step_checks(rec: &mut TaskRecord, now: u64) {
         .iter()
         .find(|step| !matches!(step.status, StepStatus::Done | StepStatus::Skipped))
         .map_or(0, |step| step.n);
+}
+
+fn is_terminal_task_status(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Paused
+    )
+}
+
+fn settle_step_endings(steps: &mut [TaskStep], task_terminal: bool, ts: u64) {
+    for step in steps {
+        if step.ended_ms == 0
+            && (task_terminal
+                || matches!(
+                    step.status,
+                    StepStatus::Done | StepStatus::Failed | StepStatus::Skipped
+                ))
+        {
+            step.ended_ms = ts;
+        }
+    }
+}
+
+fn settle_unended_steps(rec: &mut TaskRecord, ts: u64) {
+    let task_terminal = is_terminal_task_status(rec.status);
+    settle_step_endings(&mut rec.steps, task_terminal, ts);
+    settle_step_endings(&mut rec.events, task_terminal, ts);
 }
 
 pub fn on_progress(data: &Path, job_id: &str, text: &str) {
@@ -1288,6 +1317,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         }
     }
     update_step_checks(&mut rec, ev.ts);
+    settle_unended_steps(&mut rec, ev.ts);
     if rec.status == TaskStatus::Done && rec.kind == TaskKind::Simple && !ev.review {
         rec.cursor = 0;
     }
@@ -1712,6 +1742,7 @@ pub fn on_plan_update(
         }
     }
     update_step_checks(&mut rec, now);
+    settle_unended_steps(&mut rec, now);
     rec.updated_ms = now;
     if let Err(error) = save(data, &rec) {
         crate::log_err(data, &format!("任务计划保存失败：{error}"));
@@ -3120,6 +3151,88 @@ mod tests {
         .unwrap();
         assert_eq!(done.status, TaskStatus::Done);
         assert_eq!(done.steps.len(), 2);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn completed_steps_keep_first_ended_timestamp_when_checks_recompute() {
+        let mut rec = TaskRecord {
+            acceptance: vec!["产物存在".into()],
+            acceptance_result: vec![crate::protocol::AcceptanceResult {
+                text: "产物存在".into(),
+                result: "pass".into(),
+                evidence: "fixture.rs:42".into(),
+                step: 1,
+            }],
+            steps: vec![TaskStep {
+                n: 1,
+                started_ms: 1_000,
+                ended_ms: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        update_step_checks(&mut rec, 80_000);
+        assert_eq!(rec.steps[0].status, StepStatus::Done);
+        assert_eq!(rec.steps[0].ended_ms, 80_000);
+        update_step_checks(&mut rec, 95_000);
+        assert_eq!(rec.steps[0].status, StepStatus::Done);
+        assert_eq!(rec.steps[0].ended_ms, 80_000);
+    }
+
+    #[test]
+    fn terminal_tasks_fill_missing_ended_ms_and_do_not_grow_afterwards() {
+        let data = tmp("terminal-step-ended-ms");
+        let id = "terminal-step-ended-ms";
+        on_job(&data, &ev(id, "", "inflight", "task")).unwrap();
+        let mut rec = load(&data, id).unwrap();
+        rec.steps = vec![
+            TaskStep {
+                n: 1,
+                status: StepStatus::Running,
+                started_ms: 100,
+                ended_ms: 0,
+                ..Default::default()
+            },
+            TaskStep {
+                n: 2,
+                status: StepStatus::Pending,
+                started_ms: 200,
+                ended_ms: 0,
+                ..Default::default()
+            },
+            TaskStep {
+                n: 3,
+                status: StepStatus::Done,
+                started_ms: 50,
+                ended_ms: 300,
+                ..Default::default()
+            },
+        ];
+        save(&data, &rec).unwrap();
+        let done = on_job(
+            &data,
+            &JobEvent {
+                ts: 500,
+                ..ev(id, "", "done", "task")
+            },
+        )
+        .unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        assert_eq!(done.steps[0].ended_ms, 500);
+        assert_eq!(done.steps[1].ended_ms, 500);
+        assert_eq!(done.steps[2].ended_ms, 300);
+        let done_again = on_job(
+            &data,
+            &JobEvent {
+                ts: 900,
+                ..ev(id, "", "done", "task")
+            },
+        )
+        .unwrap();
+        assert_eq!(done_again.steps[0].ended_ms, 500);
+        assert_eq!(done_again.steps[1].ended_ms, 500);
+        assert_eq!(done_again.steps[2].ended_ms, 300);
         std::fs::remove_dir_all(data).unwrap();
     }
 

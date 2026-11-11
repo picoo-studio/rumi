@@ -854,16 +854,67 @@ fn device_label_with_roles(ui: &UiState, device: &str) -> String {
     }
 }
 
-fn task_execution_label(ui: &UiState, task: &Task) -> Option<String> {
-    if let Some((owner, device, agent)) = crate::protocol::device_agent_parts(&task.runner) {
-        if owner == "*" {
-            return Some(format!("{agent}@{device}"));
+fn task_execution_name_device(ui: &UiState, task: &Task) -> Option<(String, String)> {
+    let runner_parts = crate::protocol::device_agent_parts(&task.runner);
+    let runner_owner = runner_parts
+        .as_ref()
+        .map(|(owner, _, _)| owner.trim().to_string());
+    let runner_device = runner_parts
+        .as_ref()
+        .map(|(_, device, _)| device.trim().to_string());
+    let runner_agent = runner_parts
+        .as_ref()
+        .map(|(_, _, agent)| agent.trim().to_string());
+    let device = task.execution_device.trim();
+    let device = if !device.is_empty() {
+        device.to_string()
+    } else if let Some(runner_device) = runner_device {
+        if runner_device.is_empty() {
+            return None;
         }
-    }
-    if !device_dimension_enabled(ui) || task.execution_device.is_empty() {
+        runner_device
+    } else {
+        return None;
+    };
+    let runner_is_wildcard = runner_owner.as_deref() == Some("*");
+    let owner_from_runner = runner_owner.and_then(|owner| {
+        if owner.is_empty() || owner == "*" {
+            None
+        } else {
+            Some(owner)
+        }
+    });
+    let owner_from_device = ui
+        .devices
+        .iter()
+        .find(|seat| seat.device == device)
+        .map(|seat| seat.name.clone())
+        .filter(|name| !name.is_empty());
+    let owner_from_backend = ui
+        .backends
+        .iter()
+        .find(|backend| backend.name == task.runner)
+        .map(|backend| backend.owner.trim().to_string())
+        .filter(|owner| !owner.is_empty());
+    let owner = owner_from_runner
+        .or(owner_from_device)
+        .or(owner_from_backend)
+        .or_else(|| runner_agent.filter(|_| runner_is_wildcard))
+        .unwrap_or_else(|| task.runner.clone());
+    Some((owner, device))
+}
+
+fn show_task_execution_label(ui: &UiState, task: &Task) -> bool {
+    crate::protocol::is_device_agent_target(&task.runner)
+        || (device_dimension_enabled(ui) && !task.execution_device.is_empty())
+}
+
+fn task_execution_label(ui: &UiState, task: &Task) -> Option<String> {
+    if !show_task_execution_label(ui, task) {
         return None;
     }
-    Some(format!("{}@{}", task.runner, task.execution_device))
+    let (owner, device) = task_execution_name_device(ui, task)?;
+    Some(format!("{owner}+{device}"))
 }
 
 fn matches_target(ui: &UiState, task: &Task) -> bool {
@@ -1577,17 +1628,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 } else {
                     String::new()
                 },
-                task_execution_label(ui, task)
-                    .map(|_| {
-                        let device = if task.execution_device.is_empty() {
-                            crate::protocol::device_agent_parts(&task.runner)
-                                .map(|(_, device, _)| device)
-                                .unwrap_or_default()
-                        } else {
-                            task.execution_device.clone()
-                        };
+                task_execution_name_device(ui, task)
+                    .filter(|_| show_task_execution_label(ui, task))
+                    .map(|(name, device)| {
                         let shown = device_label_with_roles(ui, &device);
-                        format!("@{shown} · ")
+                        format!("{name}+{shown} · ")
                     })
                     .unwrap_or_default(),
             );
@@ -3779,7 +3824,7 @@ mod tests {
         ui.tasks.sync(vec![record.clone()]);
         assert_eq!(
             task_execution_label(&ui, &record).as_deref(),
-            Some("fiction-agent@fiction indigo")
+            Some("fiction-agent+fiction indigo")
         );
         ui.tasks.device = Some("fiction indigo".into());
         assert!(matches_target(&ui, &record));
@@ -3812,7 +3857,7 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         assert!(
-            rendered.contains("fiction-agent@fiction indigo"),
+            rendered.contains("fiction-agent+fiction indigo"),
             "{rendered}"
         );
         assert!(rendered.contains("等待设备 fiction indigo"), "{rendered}");
@@ -8388,7 +8433,7 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("helper@mist-island"), "{rendered}");
+        assert!(rendered.contains("helper+mist-island"), "{rendered}");
         assert!(!rendered.contains("agent:"), "{rendered}");
     }
 
@@ -8419,8 +8464,8 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("helper@mist-island"), "{rendered}");
-        assert!(!rendered.contains("helper@kite-garden"), "{rendered}");
+        assert!(rendered.contains("alice+mist-island"), "{rendered}");
+        assert!(!rendered.contains("alice+kite-garden"), "{rendered}");
         assert!(!rendered.contains("agent:"), "{rendered}");
     }
 
@@ -8450,7 +8495,7 @@ mod tests {
                     .draw(|frame| super::super::frame::draw(frame, &mut ui))
                     .unwrap();
                 let rendered = text(&terminal);
-                let executor = format!("{RUMI}@mist-island");
+                let executor = format!("fiction-owner+mist-island");
                 if multi {
                     let list = ui.tasks.list;
                     let list_text = terminal
@@ -8469,12 +8514,12 @@ mod tests {
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
-                    assert!(list_text.contains("@mist-island"), "{status}: {rendered}");
+                    assert!(list_text.contains("fiction-owner+mist-island"), "{status}: {rendered}");
                     assert!(
                         rendered.contains(&format!("执行者：{executor}")),
                         "{status}: {rendered}"
                     );
-                    assert!(!rendered.contains(&format!("{RUMI}@kite-garden")));
+                    assert!(!rendered.contains("fiction-owner+kite-garden"));
                 } else {
                     assert!(!rendered.contains(&executor), "{status}: {rendered}");
                     assert!(!rendered.contains("执行者："), "{status}: {rendered}");
