@@ -300,6 +300,7 @@ mod dispatch;
 mod history;
 mod jobs;
 mod join;
+mod link_mcp;
 mod mount;
 mod outbox;
 mod presence;

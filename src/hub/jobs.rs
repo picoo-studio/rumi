@@ -120,7 +120,8 @@ fn disconnect_pause_note(job: &Job, ts: u64) -> String {
 }
 
 fn task_owner(data: &Path, job: &Job) -> Option<String> {
-    crate::jobs::task::owner(data, &job.id).or_else(|| (job.task || job.managed).then(|| job.id.clone()))
+    crate::jobs::task::owner(data, &job.id)
+        .or_else(|| (job.task || job.managed).then(|| job.id.clone()))
 }
 
 fn looks_like_code_delivery(full: &str) -> bool {
@@ -205,7 +206,11 @@ impl Inner {
         .map(|row| row.updated_ms)
     }
 
-    pub(super) fn reconcile_running_task_liveness(&mut self, device: Option<&str>, now: u64) -> bool {
+    pub(super) fn reconcile_running_task_liveness(
+        &mut self,
+        device: Option<&str>,
+        now: u64,
+    ) -> bool {
         let stale_inflight: Vec<String> = self
             .jobs
             .values()
@@ -277,7 +282,10 @@ impl Inner {
         }
         if queue_changed {
             if let Err(error) = self.save_queue() {
-                crate::log_err(&self.data, &format!("孤儿任务暂停后队列持久化失败：{error}"));
+                crate::log_err(
+                    &self.data,
+                    &format!("孤儿任务暂停后队列持久化失败：{error}"),
+                );
             }
         }
         changed
@@ -1893,6 +1901,10 @@ impl Inner {
         let asker = job.asker.clone();
         let to = job.to.clone();
         let mut text = job.text.clone();
+        if let Some(hint) = super::link_mcp::executor_hint_sentence(&self.data, &text) {
+            text.push_str("\n\n");
+            text.push_str(&hint);
+        }
         let images = job.images.clone();
         let edit = job.edit;
         let rumi = job.rumi;
@@ -2478,11 +2490,7 @@ impl Inner {
     fn technical_continue_reason(task: &str) -> Option<String> {
         let prefix = "技术障碍，不是产品取舍。真实错误：";
         let rest = task.trim().strip_prefix(prefix)?;
-        let reason = rest
-            .split('。')
-            .next()
-            .map(str::trim)
-            .unwrap_or_default();
+        let reason = rest.split('。').next().map(str::trim).unwrap_or_default();
         (!reason.is_empty()).then(|| reason.to_string())
     }
 
@@ -2618,7 +2626,8 @@ impl Inner {
             }
             owner_record = Some(record);
         } else if let Some(mut record) = owner_record.take() {
-            if record.technical_continue_streak != 0 || !record.technical_continue_error.is_empty() {
+            if record.technical_continue_streak != 0 || !record.technical_continue_error.is_empty()
+            {
                 record.technical_continue_streak = 0;
                 record.technical_continue_error.clear();
                 record.updated_ms = now_ms();
