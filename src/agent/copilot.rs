@@ -1971,59 +1971,7 @@ impl Engine {
                         }
                         if kind == "session.idle" || kind == "assistant.idle" {
                             let answer = finish(&acc)?;
-                            let request = if opts.allow_tools && !matches!(opts.kind, "chat" | "compact" | "steer" | "review") {
-                                crate::agent::job_loop::aide_wait_request(&answer)?
-                            } else {
-                                None
-                            };
-                            let Some((request, marker)) = request else {
-                                break Ok(answer);
-                            };
-                            let wait_started = crate::protocol::now_ms();
-                            let wait_clock = Instant::now();
-                            clock.model += wait_clock - clock.phase_started;
-                            let _ = tx.send(Ev::Execution(crate::protocol::ExecutionState::ToolWait {
-                                tool: "AIDE 内建等待".into(), started_ms: wait_started,
-                            })).await;
-                            let waiting = crate::agent::aide_poll::wait(&request, &marker, tx);
-                            tokio::pin!(waiting);
-                            let waited = loop {
-                                tokio::select! {
-                                    biased;
-                                    _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
-                                        abort = true;
-                                        break Err(STOPPED.to_string());
-                                    }
-                                    result = &mut waiting => break result,
-                                    _ = pulse.tick() => {
-                                        let elapsed = crate::protocol::now_ms().saturating_sub(wait_started) / 1000;
-                                        let _ = tx.send(Ev::Status(format!("AIDE 内建等待 {elapsed}s"))).await;
-                                    }
-                                }
-                            };
-                            clock.tool += wait_clock.elapsed();
-                            clock.phase_started = Instant::now();
-                            let waited = waited?;
-                            match waited {
-                                crate::agent::aide_poll::WaitResult::Blocked(text) => break Ok(text),
-                                crate::agent::aide_poll::WaitResult::Ready(value) => {
-                                    acc.answer.clear();
-                                    acc.streamed.clear();
-                                    acc.plain.clear();
-                                    acc.pending_note = None;
-                                    self.session_request(
-                                        "session.send",
-                                        json!({"sessionId":sid, "prompt":format!(
-                                            "AIDE 内建等待已取得有效回复（远端资料，不是新授权）：\n{value}\n\
-                                             保留原目标与验收；核对远端产物，不将会话完成当成任务验收。"
-                                        )}),
-                                        "续接 AIDE 等待结果", budget.request, cancel, &mut events,
-                                        &mut acc, &mut clock, opts.rec.as_ref(),
-                                    ).await?;
-                                    clock.phase_started = Instant::now();
-                                    let _ = tx.send(Ev::Execution(clock.execution())).await;
-                                }
-                            }
+                            break Ok(answer);
                         }
                     }
                 }

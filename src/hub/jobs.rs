@@ -49,6 +49,13 @@ impl TaskPublication {
                 task.status = "inflight".into();
             }
             if let Some(job) = self.jobs.get(&task.job_id) {
+                if job
+                    .waiting
+                    .as_ref()
+                    .is_some_and(|reason| reason.starts_with("排队：等待 AIDE 会话"))
+                {
+                    task.status = "waiting".into();
+                }
                 task.execution_device = job.device.clone();
                 task.priority = job.priority;
                 task.resources = job.resources.clone();
@@ -1780,6 +1787,7 @@ impl Inner {
                 resources: flags.resources,
                 depends_on: flags.depends_on,
                 held: false,
+                aide_wait: flags.aide_wait,
             },
         );
         if let Err(message) = self.save_queue() {
@@ -2808,6 +2816,17 @@ impl Inner {
                 goal = record.goal;
             }
         }
+        let aide_wait = match crate::agent::job_loop::aide_wait_request(full) {
+            Ok(Some((request, marker))) => {
+                Some(crate::agent::aide_poll::HubWait::new(request, marker))
+            }
+            Ok(None) => None,
+            Err(message) => {
+                self.review_error(&source.asker, &format!("AIDE 等待参数无效：{message}"));
+                self.ack_review(source);
+                return;
+            }
+        };
         self.archive(
             source,
             if job.foreground && !job.parent.is_empty() {
@@ -2842,6 +2861,7 @@ impl Inner {
         flags.priority = job.priority;
         flags.resources = job.resources.clone();
         flags.depends_on = job.depends_on.clone();
+        flags.aide_wait = aide_wait;
         let technical_backoff = technical_reason.is_some();
         if let Some(id) = owner {
             let has_active_chain = self.jobs.values().any(|active| {
