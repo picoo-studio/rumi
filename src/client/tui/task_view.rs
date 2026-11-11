@@ -101,8 +101,19 @@ fn task_ended(task: &Task) -> bool {
     })
 }
 
-fn span(task: &Task, step: &TaskStep, next: Option<&TaskStep>, now: u64) -> String {
-    let end = if step.status == StepStatus::Running && !task_ended(task) {
+fn active_running_step_index(task: &Task, steps: &[TaskStep]) -> Option<usize> {
+    if task_ended(task) {
+        return None;
+    }
+    steps
+        .iter()
+        .enumerate()
+        .rfind(|(_, step)| step.status == StepStatus::Running)
+        .map(|(index, _)| index)
+}
+
+fn span(task: &Task, step: &TaskStep, next: Option<&TaskStep>, now: u64, active: bool) -> String {
+    let end = if active {
         Some(now)
     } else if step.ended_ms > 0 {
         Some(step.ended_ms)
@@ -416,6 +427,7 @@ pub(super) fn detail(
         )
     });
     let mut live = pause_note.as_deref().or(live.filter(|x| !x.is_empty()));
+    let active_running = active_running_step_index(task, steps);
     let progress = |text: &str| {
         let text = format!("  {text}");
         if paused {
@@ -610,20 +622,31 @@ pub(super) fn detail(
             } else {
                 title.as_str()
             };
+            let active = active_running == Some(index);
+            let display_status = if s.status == StepStatus::Running && !active {
+                StepStatus::Done
+            } else {
+                s.status
+            };
+            let outcome = if s.status == StepStatus::Running && !active {
+                String::new()
+            } else {
+                outcome(display_status).to_string()
+            };
             out.push(Detail::Step(
-                s.status,
+                display_status,
                 format!(
                     "{} {:>2}. {}{agent}{}{}",
-                    crate::jobs::control::mark(s.status),
+                    crate::jobs::control::mark(display_status),
                     s.n,
                     title,
-                    outcome(s.status),
-                    span(task, s, steps.get(index + 1), now)
+                    outcome,
+                    span(task, s, steps.get(index + 1), now, active)
                 ),
             ));
             let summary = crate::jobs::step_summary::with_progress(
                 &s.summary,
-                if s.status == StepStatus::Running {
+                if active {
                     live.take()
                 } else {
                     None
@@ -658,10 +681,10 @@ pub(super) fn detail(
             }
         }
         if let Some(live) = live {
-            if folded > 0 && steps.iter().any(|s| s.status == StepStatus::Running) {
+            if folded > 0 && active_running.is_some() {
                 out.push(Detail::Head("进展（步骤已折叠）".into()));
             }
-            let status = if steps.iter().any(|s| s.status == StepStatus::Running) {
+            let status = if active_running.is_some() {
                 StepStatus::Running
             } else {
                 StepStatus::Done
@@ -1131,10 +1154,13 @@ mod tests {
                 } else {
                     String::new()
                 };
-                assert_eq!(span(&inflight, &step, None, 1_000 + elapsed), expected);
+                assert_eq!(span(&inflight, &step, None, 1_000 + elapsed, true), expected);
             }
         }
-        assert_eq!(span(&inflight, &TaskStep::default(), None, u64::MAX), "");
+        assert_eq!(
+            span(&inflight, &TaskStep::default(), None, u64::MAX, false),
+            ""
+        );
         assert_eq!(
             span(
                 &inflight,
@@ -1148,7 +1174,8 @@ mod tests {
                     started_ms: 70_000,
                     ..Default::default()
                 }),
-                u64::MAX
+                u64::MAX,
+                false
             ),
             " · 69 s"
         );
@@ -1161,7 +1188,8 @@ mod tests {
                     ..Default::default()
                 },
                 None,
-                100
+                100,
+                false
             ),
             ""
         );
@@ -1178,7 +1206,8 @@ mod tests {
                     ..Default::default()
                 },
                 None,
-                u64::MAX
+                u64::MAX,
+                true
             ),
             " · 70 s"
         );
@@ -1194,9 +1223,41 @@ mod tests {
                     ..Default::default()
                 },
                 None,
-                u64::MAX
+                u64::MAX,
+                false
             ),
             ""
+        );
+    }
+
+    #[test]
+    fn only_latest_running_step_keeps_live_status_and_timer() {
+        let mut task = task();
+        task.updated_ms = 120_000;
+        let mut steps = steps();
+        steps[0].status = StepStatus::Running;
+        steps[0].started_ms = 1_000;
+        steps[1].status = StepStatus::Running;
+        steps[1].started_ms = 70_000;
+        let rows = detail(&task, &steps, Some("working"), "now");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, Detail::Step(StepStatus::Running, _)))
+                .count(),
+            1
+        );
+        assert!(rows.iter().any(|row| {
+            matches!(
+                row,
+                Detail::Step(StepStatus::Done, text)
+                    if text.contains("step-1") && text.contains("69 s")
+            )
+        }));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| **row == Detail::Progress("  working".into()))
+                .count(),
+            1
         );
     }
 

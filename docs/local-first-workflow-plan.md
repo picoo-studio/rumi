@@ -346,6 +346,7 @@ done
 - `Enter` 发送 current 输入；Tab 补全，Shift-Tab 反向选择；无补全候选时 Tab/Shift-Tab 可切换 `current/tasks`；Ctrl-Space 也可启动补全，↑↓选择候选。
 - current 页的 PageUp/PageDown 按视口翻 transcript；tasks 页的 PageUp/PageDown 翻任务列表。鼠标滚轮按悬停区域滚动，任务页列表与详情分别滚动。
 - 可点击主页签、任务页筛选/任务行/操作按钮；transcript 支持选择复制、点击名字补 `@名字`、引用回复，以及对错误提示执行交接。
+- 引用回复的 `↩ 原消息` 首行与下方新回复一同回填、持久化并进入 AI 输入；房间和私信一致。仅单行旧版重试标题沿用去标题兼容，不剥离多行回复的引用。
 - `tasks` 页不编辑/粘贴/发送输入；Tab/Shift-Tab 返回 current。当前输入框支持多行输入及图片粘贴。
 - 底部提示会随连接、补全、图片、排队、私信和当前页状态变化。
 

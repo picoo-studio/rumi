@@ -13,6 +13,94 @@ struct Conn {
 }
 
 #[tokio::test]
+async fn reply_quotes_survive_receipt_history_and_model_prompt() {
+    for scope in [Scope::Room, Scope::Dm] {
+        for (sent, expected) in [
+            ("↩ bob：旧问题\n继续验收", "↩ bob：旧问题\n继续验收"),
+            (
+                "↩ bob: old question\nnew answer",
+                "↩ bob: old question\nnew answer",
+            ),
+            ("普通消息\n第二行", "普通消息\n第二行"),
+            ("↩ bob：旧版重试", "旧版重试"),
+        ] {
+            let data = scratch();
+            let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+                .await
+                .unwrap();
+            {
+                let mut inner = hub.inner.lock().await;
+                for name in ["sender-fiction", "runner-fiction"] {
+                    inner.clients.insert(name.into(), Outbox::new());
+                }
+                let msg = if scope == Scope::Room {
+                    ClientMsg::Say {
+                        text: sent.into(),
+                        ask: true,
+                        runner: Some("runner-fiction".into()),
+                        id: "reply-fiction".into(),
+                    }
+                } else {
+                    ClientMsg::Dm {
+                        to: "runner-fiction".into(),
+                        text: sent.into(),
+                        ask: true,
+                        id: "reply-fiction".into(),
+                    }
+                };
+                inner.on_client("sender-fiction", msg);
+                assert_eq!(inner.jobs.values().next().unwrap().text, expected);
+                let frames = queued_frames(&inner, "sender-fiction");
+                assert!(
+                    frames.iter().any(|msg| {
+                        matches!(msg, ServerMsg::Msg { id, text, .. }
+                        if id == "reply-fiction" && text == expected)
+                    }),
+                    "receipt lost reply: {scope:?} {sent}"
+                );
+                let frames = queued_frames(&inner, "runner-fiction");
+                let (text, transcript) = frames
+                    .iter()
+                    .find_map(|msg| match msg {
+                        ServerMsg::Job {
+                            text, transcript, ..
+                        } => Some((text, transcript)),
+                        _ => None,
+                    })
+                    .expect("reply was not dispatched");
+                assert!(text.starts_with(expected), "dispatched input lost reply");
+                let prompt = crate::agent::copilot::prompt_for(
+                    "## ROOM_TOOLS\nfiction\n## CONTEXT\nfiction\n",
+                    scope,
+                    "sender-fiction",
+                    text,
+                    transcript,
+                    true,
+                    false,
+                )
+                .unwrap();
+                assert!(prompt.contains(expected), "model input lost reply");
+                let (room, dm, _, _) = load_disk(&data);
+                let history = if scope == Scope::Room {
+                    &room
+                } else {
+                    &dm[&pair("sender-fiction", "runner-fiction")]
+                };
+                assert!(
+                    history.iter().any(|msg| {
+                        matches!(msg, Hist::Msg { id, text, .. }
+                        if id == "reply-fiction" && text == expected)
+                    }),
+                    "persisted history lost reply"
+                );
+            }
+            hub.shutdown().await;
+            std::fs::remove_dir_all(data).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn runner_turn_chunks_are_ordered_and_replayed_without_duplication() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())

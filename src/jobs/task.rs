@@ -1470,6 +1470,34 @@ fn step_status(s: TodoStatus) -> StepStatus {
     }
 }
 
+fn settle_previous_running_steps(steps: &mut [TaskStep], now: u64) {
+    let Some(keep_n) = steps
+        .iter()
+        .filter(|step| step.status == StepStatus::Running)
+        .map(|step| step.n)
+        .max()
+    else {
+        return;
+    };
+    let keep_started = steps
+        .iter()
+        .find(|step| step.n == keep_n)
+        .map_or(0, |step| step.started_ms);
+    let close_ts = if keep_started > 0 { keep_started } else { now };
+    for step in steps {
+        if step.status != StepStatus::Running || step.n == keep_n {
+            continue;
+        }
+        step.status = StepStatus::Done;
+        if step.started_ms == 0 {
+            step.started_ms = close_ts;
+        }
+        if step.ended_ms == 0 {
+            step.ended_ms = close_ts.max(step.started_ms);
+        }
+    }
+}
+
 /// `rumi_plan` 快照 → steps/cursor（单向）。按序号 n（缺省按位置）对齐旧步骤：
 /// 保留起止时间；已 done 的步骤若新 plan 标 pending 或缺失，保留 done（除非 redo）。
 /// 返回 (steps, cursor, 被保留的序号)。
@@ -1562,6 +1590,7 @@ pub fn steps_from_plan(
             }
         }
     }
+    settle_previous_running_steps(&mut steps, now);
     super::step_summary::normalize_steps(&mut steps);
     steps.sort_by_key(|s| s.n);
     let cursor = steps
@@ -3885,6 +3914,46 @@ mod tests {
         let rec = on_plan(&data, "m-1", "w", &redo).unwrap();
         assert_eq!(rec.steps[0].status, StepStatus::Pending);
         assert_eq!(rec.cursor, 1);
+    }
+
+    #[test]
+    fn plan_update_closes_previous_running_step_with_ended_ms() {
+        let data = tmp("close-previous-running");
+        on_job(&data, &ev("close-previous-running", "", "inflight", "task")).unwrap();
+        let step = |n: u32, status: TodoStatus| Todo {
+            id: format!("s{n}"),
+            n: Some(n),
+            title: format!("步{n}"),
+            status,
+            ..Default::default()
+        };
+        on_plan(
+            &data,
+            "close-previous-running",
+            "runner-fiction",
+            &[step(1, TodoStatus::InProgress), step(2, TodoStatus::Pending)],
+        )
+        .unwrap();
+        let rec = on_plan(
+            &data,
+            "close-previous-running",
+            "runner-fiction",
+            &[step(1, TodoStatus::InProgress), step(2, TodoStatus::InProgress)],
+        )
+        .unwrap();
+        assert_eq!(
+            rec.steps
+                .iter()
+                .filter(|step| step.status == StepStatus::Running)
+                .count(),
+            1
+        );
+        let step1 = rec.steps.iter().find(|step| step.n == 1).unwrap();
+        let step2 = rec.steps.iter().find(|step| step.n == 2).unwrap();
+        assert_eq!(step1.status, StepStatus::Done);
+        assert!(step1.ended_ms > 0);
+        assert_eq!(step1.ended_ms, step2.started_ms);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

@@ -66,6 +66,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let code = crate::device_cli::entry(&raw[1..]);
         std::process::exit(code);
     }
+    if raw.first().map(String::as_str) == Some("service") {
+        let code = crate::service_cli::entry(&raw[1..]);
+        std::process::exit(code);
+    }
     if matches!(raw.first().map(String::as_str), Some("jobs" | "log")) {
         let code = crate::jobs_cli::entry(&raw[1..]);
         std::process::exit(code);
@@ -287,8 +291,8 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         return Err("serve 和 runner 不能同时使用".into());
     }
     if let Some(path) = &args.token_file {
-        if !args.serve || explicit_token {
-            return Err("--token-file 仅用于 serve，且不能与 --token 同用".into());
+        if (!args.serve && !args.runner) || explicit_token {
+            return Err("--token-file 仅用于 serve/runner，且不能与 --token 同用".into());
         }
         if !args.help {
             args.token =
@@ -387,6 +391,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi device sync      从 Tailscale 同步设备到 rumi 配置
   rumi device list      查看设备配置与 roles
   rumi device role ...  设置设备 roles（如 rumi-dev）
+  rumi service ...      安装/卸载/查看本机 launchd 守护（hub/runner）
   rumi evidence         管理证据（get/put/list/expire）；--help 查看参数
   rumi upgrade check    检查公网桌面版本
   rumi upgrade install [--target PATH]
@@ -398,7 +403,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --host HOST           hub 地址；显式指定时跳过 prefer-hub.json
   --port PORT           hub 端口，覆盖偏好配置，缺省 8787
   --token TOKEN         共享口令，覆盖偏好配置
-  --token-file FILE     serve 从文件读取口令，不在进程参数中暴露口令
+  --token-file FILE     serve/runner 从文件读取口令，不在进程参数中暴露口令
   --data DIR            数据目录，默认 ~/.rumi，也可用 RUMI_DATA
                         客户端未传 --host 时读取其 prefer-hub.json；
                         含 send、task/cron 联网动作；jobs/log 等本地读取不连 hub。
@@ -977,7 +982,7 @@ mod tests {
         )
         .err()
         .unwrap()
-        .contains("仅用于 serve"));
+        .contains("仅用于 serve/runner"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
