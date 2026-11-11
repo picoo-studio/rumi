@@ -1854,6 +1854,31 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             .collect();
         let step_last: std::collections::HashSet<usize> =
             step_rows.last().copied().into_iter().collect();
+        let active_step_row = detail
+            .iter()
+            .rposition(|row| matches!(row, super::task_view::Detail::Step(StepStatus::Running, _)))
+            .map(|running| {
+                let mut active = running;
+                for (index, row) in detail.iter().enumerate().skip(running + 1) {
+                    match row {
+                        super::task_view::Detail::Step(..) => break,
+                        super::task_view::Detail::Progress(_) => active = index,
+                        super::task_view::Detail::Meta(text)
+                            if text.starts_with("  ")
+                                && crate::jobs::step_summary::is_action(text) =>
+                        {
+                            active = index;
+                        }
+                        super::task_view::Detail::Meta(_)
+                        | super::task_view::Detail::Body(_)
+                        | super::task_view::Detail::Choice(..)
+                        | super::task_view::Detail::AnswerInput
+                        | super::task_view::Detail::AnswerSubmit => {}
+                        _ => break,
+                    }
+                }
+                active
+            });
         let number_width = detail
             .iter()
             .filter_map(|row| match row {
@@ -2022,6 +2047,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     )
                 }
             };
+            if active_step_row == Some(index) {
+                style = style.fg(ui.palette.accent);
+            }
             match line {
                 Detail::Head(_) => {
                     in_steps = false;
@@ -8746,7 +8774,7 @@ mod tests {
         assert!(!rendered.contains("[继续 ␣]"));
         assert!(!rendered.contains("[终止"));
         assert!(!rendered.contains("qq"));
-        // 步骤行配色：✓ dim，● 正文，○ mist，✗ err。
+        // 步骤行配色：✓ dim，● 当前进行中用主题色，○ mist，✗ err。
         let buf = terminal.backend().buffer().clone();
         let fg_of = |needle: &str| {
             for y in 0..buf.area.height {
@@ -8767,6 +8795,41 @@ mod tests {
         assert_eq!(fg_of("✓  1."), ui.palette.dim);
         assert_eq!(fg_of("○  5."), ui.palette.mist);
         assert_eq!(fg_of("✗  4."), ui.palette.err);
+        assert_eq!(fg_of("●  3."), ui.palette.accent);
+    }
+
+    #[test]
+    fn running_progress_line_uses_accent_and_step_line_stays_default() {
+        let mut ui = super::super::tests::sample();
+        let mut record = five_step("inflight");
+        if let Some(step) = record.steps.iter_mut().find(|step| step.n == 3) {
+            step.status = StepStatus::Running;
+            step.summary = "child-progress-line".into();
+        }
+        ui.tasks.sync(vec![record]);
+        set_page(&mut ui, Page::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let fg_of = |needle: &str| {
+            for y in 0..buf.area.height {
+                let row: String = (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect();
+                if row.contains(needle) {
+                    let x = (0..buf.area.width)
+                        .find(|x| {
+                            buf[(*x, y)].symbol() == needle.chars().next().unwrap().to_string()
+                        })
+                        .unwrap();
+                    return buf[(x, y)].fg;
+                }
+            }
+            panic!("找不到 {needle}");
+        };
+        assert_eq!(fg_of("child-progress-line"), ui.palette.accent);
         assert_eq!(fg_of("●  3."), ratatui::style::Color::Reset);
     }
 
