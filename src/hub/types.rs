@@ -33,6 +33,7 @@ pub(super) struct AskFlags {
     pub(super) priority: i32,
     pub(super) resources: Vec<String>,
     pub(super) depends_on: Vec<String>,
+    pub(super) aide_wait: Option<crate::agent::aide_poll::HubWait>,
 }
 
 impl AskFlags {
@@ -59,6 +60,7 @@ impl AskFlags {
             priority: crate::jobs::task::AUTO_PRIORITY,
             resources: Vec::new(),
             depends_on: Vec::new(),
+            aide_wait: None,
         }
     }
 }
@@ -114,6 +116,8 @@ pub(super) struct Job {
     pub(super) depends_on: Vec<String>,
     #[serde(default)]
     pub(super) held: bool,
+    #[serde(default)]
+    pub(super) aide_wait: Option<crate::agent::aide_poll::HubWait>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -1580,6 +1580,7 @@ fn queued_background_job(id: &str, parent: &str, submission_id: &str, seq: u64) 
         resources: Vec::new(),
         depends_on: Vec::new(),
         held: false,
+        aide_wait: None,
     }
 }
 

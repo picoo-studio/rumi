@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, Todo, RUMI};
 
 use super::workflow_ui;
-use super::{paint, Kind, UiState, View};
+use super::{paint, Bubble, Kind, UiState, View};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -47,6 +47,7 @@ pub(super) struct State {
     pane_mode: PaneMode,
     hits: Vec<(Rect, Action)>,
     answers: HashMap<(String, String), AnswerDraft>,
+    fix_draft: Option<FixDraft>,
     last_answer: Option<crate::protocol::TaskAnswer>,
     withdrawing: bool,
     answer_focus: Option<(String, String, usize)>,
@@ -61,6 +62,12 @@ struct MergeForm {
     choice: usize,
     text: String,
     cursor: usize,
+}
+
+#[derive(Clone)]
+struct FixDraft {
+    title: String,
+    card: crate::client::send::FixCard,
 }
 #[derive(Default, Clone)]
 struct AnswerDraft {
@@ -673,6 +680,78 @@ pub(super) fn horizontal_pane_key(ui: &mut UiState, right: bool) {
         (PaneMode::DetailOnly, false) => PaneMode::Split,
         (mode, _) => mode,
     };
+}
+
+pub(super) fn fix(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
+    let raw = arg.trim();
+    if raw.is_empty() {
+        ui.toast =
+            "用法 /fix 一句话问题描述（生成草稿）；/fix confirm 提交；/fix cancel 取消".into();
+        return;
+    }
+    if raw == "cancel" {
+        ui.tasks.fix_draft = None;
+        ui.toast = "已取消 /fix 草稿".into();
+        return;
+    }
+    if raw == "confirm" {
+        let Some(draft) = ui.tasks.fix_draft.clone() else {
+            ui.toast = "没有待确认的 /fix 草稿".into();
+            return;
+        };
+        let text = crate::client::send::format_fix_card(&draft.title, &draft.card);
+        let resources = draft
+            .card
+            .files
+            .iter()
+            .map(|file| format!("file:{file}"))
+            .collect();
+        let msg = ClientMsg::Task {
+            text,
+            runner: crate::protocol::device_agent_target("*", "rumi-dev", RUMI),
+            to: None,
+            priority: crate::jobs::task::PriorityTier::P1.scheduler_value(),
+            resources,
+            depends_on: Vec::new(),
+        };
+        let result = net
+            .ok_or("没有发出去，请检查连接")
+            .and_then(|tx| tx.try_send(msg).map_err(|_| "没有发出去，请检查连接"));
+        match result {
+            Ok(()) => {
+                ui.tasks.fix_draft = None;
+                ui.toast = "已提交 /fix 修复卡任务请求".into();
+            }
+            Err(message) => {
+                ui.toast = message.into();
+                ui.input = "/fix confirm".into();
+                ui.cursor = ui.input.chars().count();
+            }
+        }
+        return;
+    }
+    let draft = FixDraft {
+        title: raw.to_string(),
+        card: crate::client::send::infer_fix_card_from_brief(raw),
+    };
+    let preview = crate::client::send::format_fix_card(&draft.title, &draft.card);
+    ui.tasks.fix_draft = Some(draft);
+    ui.bubbles.push(Bubble {
+        job_id: None,
+        scope: Scope::Room,
+        peer: None,
+        kind: Kind::Sys,
+        from: RUMI.into(),
+        text: format!(
+            "【/fix 草稿预览｜未提交】\n{preview}\n\n确认：/fix confirm\n取消：/fix cancel"
+        ),
+        status: String::new(),
+        phase: Phase::Done,
+        ts: crate::protocol::now_ms(),
+    });
+    ui.follow = true;
+    ui.scroll = 0;
+    ui.toast = "已生成 /fix 草稿，输入 /fix confirm 提交".into();
 }
 
 pub(super) fn toggle(ui: &mut UiState) {
@@ -3292,7 +3371,7 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
             return Err("用法 /task [@agent] 内容 或 /chat [@agent] 内容");
         }
         let text = if let Some(card) = &options.fix {
-            format_fix_card(&text, card)
+            crate::client::send::format_fix_card(&text, card)
         } else {
             text
         };
@@ -3439,15 +3518,7 @@ struct SubmissionOpts {
     priority: Option<i32>,
     resources: Vec<String>,
     depends_on: Vec<String>,
-    fix: Option<FixCard>,
-}
-
-#[derive(Clone)]
-struct FixCard {
-    phenomenon: String,
-    rule: String,
-    targeted_test: String,
-    files: Vec<String>,
+    fix: Option<crate::client::send::FixCard>,
 }
 
 fn submission_options(mut arg: &str) -> Result<(&str, SubmissionOpts), &'static str> {
@@ -3522,7 +3593,7 @@ fn submission_options(mut arg: &str) -> Result<(&str, SubmissionOpts), &'static 
         for file in &files {
             options.resources.push(format!("file:{file}"));
         }
-        options.fix = Some(FixCard {
+        options.fix = Some(crate::client::send::FixCard {
             phenomenon,
             rule,
             targeted_test,
@@ -3531,21 +3602,6 @@ fn submission_options(mut arg: &str) -> Result<(&str, SubmissionOpts), &'static 
         options.priority = Some(crate::jobs::task::PriorityTier::P1.scheduler_value());
     }
     Ok((arg, options))
-}
-
-fn format_fix_card(title: &str, fix: &FixCard) -> String {
-    let files = fix
-        .files
-        .iter()
-        .map(|file| format!("- {file}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "【修复卡】\n标题：{title}\n现象：{phenomenon}\n规则：{rule}\n定向测试：{targeted_test}\n预计改动文件：\n{files}\n\n执行约束：\n- 必须在 worktree 提交，仅提交本卡文件。\n- 提交前必须 fetch + rebase 最新 origin/main；非快进冲突需重试 fetch + rebase，禁止 force push。\n- 必须执行并汇报：定向测试 + cargo build；全量测试只记录，不作为本卡验收阻断。\n- 不得触碰主目录未提交改动。\n- 推送使用 git push origin HEAD:main。\n\n收尾回写：\n- 提交信息必须包含任务卡号与一句验收结论。\n- 推送后在结果里回写提交 sha 与文件清单，并追加一行：RUMI_COMMIT {{\"sha\":\"<commit>\",\"message\":\"<subject>\",\"files\":[\"<path>\"]}}。\n- rumi_plan 计划需沿用本卡字段（现象/规则/定向测试）。",
-        phenomenon = fix.phenomenon,
-        rule = fix.rule,
-        targeted_test = fix.targeted_test
-    )
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ pub(super) fn handle_cmd(
             "tasks" => tasks::toggle(ui),
             "cron" => cron::command(ui, net_tx, arg),
             "task" | "chat" => tasks::send(ui, net_tx, arg, cmd == "chat"),
+            "fix" => tasks::fix(ui, net_tx, arg),
             "workflow" => workflow_ui::route(ui, arg),
             "quit" | "q" => return true,
             "update" => ui.want_update = true,
@@ -76,7 +77,7 @@ pub(super) fn handle_cmd(
                 ui.toast = if ui.name.is_empty() {
                     "/name 起名，Tab 补本机名".into()
                 } else {
-                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /reload 重启 hub 和 TUI  /stop 停下  /clear 清空  /compact 压缩上下文".into()
+                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /task 提交任务  /fix 一句话生成修复卡草稿并确认提交  /reload 重启 hub 和 TUI  /stop 停下  /clear 清空  /compact 压缩上下文".into()
                 };
             }
             _ => {
@@ -453,6 +454,53 @@ mod boundary_tests {
         assert_eq!(ui.bubbles.len(), before);
         handle_cmd(&mut ui, "/compact", None, &mut inflight);
         assert!(ui.toast.contains("还没连上"));
+    }
+
+    #[test]
+    fn fix_command_previews_and_confirms_task_to_rumi_dev() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut ui = sample();
+        let mut inflight = None;
+        assert!(!handle_cmd(
+            &mut ui,
+            "/fix TUI 没有 /fix 一句话派修复卡",
+            Some(&tx),
+            &mut inflight
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(ui
+            .bubbles
+            .last()
+            .is_some_and(|bubble| bubble.text.contains("【/fix 草稿预览｜未提交】")));
+        assert!(!handle_cmd(
+            &mut ui,
+            "/fix confirm",
+            Some(&tx),
+            &mut inflight
+        ));
+        let ClientMsg::Task {
+            text,
+            runner,
+            priority,
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("must send task");
+        };
+        assert!(text.contains("【修复卡】"));
+        assert!(text.contains("现象："));
+        assert!(text.contains("规则："));
+        assert!(text.contains("定向测试："));
+        assert!(text.contains("预计改动文件："));
+        assert_eq!(
+            runner,
+            crate::protocol::device_agent_target("*", "rumi-dev", RUMI)
+        );
+        assert_eq!(
+            priority,
+            crate::jobs::task::PriorityTier::P1.scheduler_value()
+        );
+        assert_eq!(ui.toast, "已提交 /fix 修复卡任务请求");
     }
 
     #[test]
