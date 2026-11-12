@@ -8,6 +8,7 @@ mod device_cli;
 pub mod evidence;
 mod evidence_cli;
 mod hub;
+mod hub_tunnel;
 mod jobs;
 mod jobs_cli;
 pub(crate) mod offline;

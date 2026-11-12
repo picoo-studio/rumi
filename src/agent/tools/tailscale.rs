@@ -135,6 +135,13 @@ fn summarize_status(status: &Value, include_offline: bool) -> Result<Value, Stri
 }
 
 fn run_ssh(target: &str, command: &str) -> Result<Value, String> {
+    let destination = resolve_destination(target)?;
+    let output = execute_ssh(&mut ssh_command(&destination, command))
+        .map_err(|e| format!("[ssh_failed] 执行 tailscale ssh 失败: {e}"))?;
+    ssh_result(&destination, output)
+}
+
+pub(crate) fn resolve_destination(target: &str) -> Result<String, String> {
     let (explicit_user, host) = parse_target(target)?;
     let status = run_status()?;
     let peer = resolve_peer(&status, host)?;
@@ -142,10 +149,7 @@ fn run_ssh(target: &str, command: &str) -> Result<Value, String> {
         .filter(|home| !home.is_empty())
         .map(|home| PathBuf::from(home).join(".rumi/tailscale.json"));
     let user = resolve_user(explicit_user, peer, config_path.as_deref())?;
-    let destination = format!("{user}@{}", peer_address(peer)?);
-    let output = execute_ssh(&mut ssh_command(&destination, command))
-        .map_err(|e| format!("[ssh_failed] 执行 tailscale ssh 失败: {e}"))?;
-    ssh_result(&destination, output)
+    Ok(format!("{user}@{}", peer_address(peer)?))
 }
 
 fn parse_target(target: &str) -> Result<(Option<&str>, &str), String> {

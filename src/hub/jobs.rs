@@ -513,6 +513,20 @@ impl Inner {
         }
     }
 
+    pub(super) fn note_fallback_reason(&mut self, job_id: &str, reason: &str) {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return;
+        }
+        let status = self
+            .jobs
+            .get(job_id)
+            .map(|job| format!("{}；{reason}", shown_runner(job)))
+            .unwrap_or_else(|| reason.to_string());
+        crate::jobs::task::on_progress(&self.data, job_id, reason);
+        self.update_status(job_id, status);
+    }
+
     /// 追加到 log/jobs。不改房间、不改 log/chat、不改 hist.json。
 
     pub(super) fn find_line(&self, id: &str) -> Option<Hist> {
@@ -783,6 +797,7 @@ impl Inner {
         priority: i32,
         resources: Vec<String>,
         depends_on: Vec<String>,
+        fallback_reason: Option<String>,
     ) {
         let text = text.trim().to_string();
         let runner = runner.trim();
@@ -876,7 +891,11 @@ impl Inner {
         ) {
             return;
         }
-        self.assign(runner, scope, who, to, text, flags);
+        if let Some(job_id) = self.assign(runner, scope, who, to, text, flags) {
+            if let Some(reason) = fallback_reason.as_deref() {
+                self.note_fallback_reason(&job_id, reason);
+            }
+        }
     }
 
     pub(super) fn answer_task(

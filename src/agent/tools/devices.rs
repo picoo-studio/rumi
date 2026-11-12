@@ -51,22 +51,55 @@ impl Tool for Devices {
     }
 
     fn description(&self) -> &'static str {
-        "Manage devices on the current Rumi hub directly. action=list returns connected devices and exact agent targets; ping and connection_status require an exact target and wait for its round-trip receipt; assign requires target and text and returns a queued job id, not completion. Copy targets from list; never broadcast to a user or infer connectivity from presence."
+        "Manage devices on the current Rumi hub. list returns exact agent targets; ping and connection_status wait for a receipt; assign only queues work. tunnel_connect creates a temporary local SSH tunnel to a uniquely resolved Tailscale device, without switching or starting a runner. tunnel_status only checks that tunnel; it does not prove Hub authentication."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type":"object","additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["list","ping","assign","connection_status"]},
+                "action":{"type":"string","enum":["list","ping","assign","connection_status","tunnel_connect","tunnel_status"]},
                 "target":{"type":"string","description":"Copy an exact device or agent target from list for ping; assign requires an agent target"},
-                "text":{"type":"string","description":"Task text; required only for assign"}
+                "text":{"type":"string","description":"Task text; required only for assign"},
+                "local_port":{"type":"integer","minimum":1,"maximum":65535},
+                "remote_port":{"type":"integer","minimum":1,"maximum":65535}
             },
             "required":["action"]
         })
     }
 
     fn call(&self, args: &Value) -> Result<Value, String> {
+        let action = args.get("action").and_then(Value::as_str);
+        if matches!(action, Some("tunnel_connect" | "tunnel_status")) {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct TunnelArgs {
+                action: String,
+                #[serde(default)]
+                target: String,
+                local_port: Option<u16>,
+                remote_port: Option<u16>,
+            }
+            let opts: TunnelArgs = serde_json::from_value(args.clone())
+                .map_err(|error| format!("隧道参数无效：{error}"))?;
+            let data = crate::data_dir().ok_or("当前进程没有数据目录")?;
+            return if opts.action == "tunnel_status" {
+                if !opts.target.is_empty() || opts.local_port.is_some() || opts.remote_port.is_some() {
+                    return Err("tunnel_status 不接受其他参数".into());
+                }
+                crate::hub_tunnel::status(data)
+            } else {
+                if opts.target.trim().is_empty() {
+                    return Err("tunnel_connect 需要 Tailscale 目标设备".into());
+                }
+                crate::hub_tunnel::connect(
+                    data,
+                    &opts.target,
+                    opts.local_port.ok_or("tunnel_connect 需要 local_port")?,
+                    opts.remote_port.ok_or("tunnel_connect 需要 remote_port")?,
+                )
+            };
+        }
         let mut args = args.clone();
         let status = args.get("action").and_then(Value::as_str) == Some("connection_status");
         if status {
