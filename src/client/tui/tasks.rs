@@ -932,6 +932,18 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
             .highlight_style(tab_style(ui, true)),
         header,
     );
+    let tabs_width = widths.iter().sum::<u16>() + 2;
+    let version_area = Rect {
+        x: header.x + tabs_width.min(header.width),
+        width: header.width.saturating_sub(tabs_width),
+        ..header
+    };
+    frame.render_widget(
+        Paragraph::new(crate::BUILD_TITLE)
+            .alignment(ratatui::layout::Alignment::Right)
+            .style(Style::default().fg(ui.palette.dim)),
+        version_area,
+    );
     ui.tasks.page_area = areas[2];
     if ui.tasks.page == Page::Cron {
         super::cron::draw(frame, ui, areas[2]);

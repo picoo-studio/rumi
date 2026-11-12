@@ -26,6 +26,13 @@ use std::sync::OnceLock;
 
 static DATA: OnceLock<PathBuf> = OnceLock::new();
 
+pub(crate) const BUILD_TITLE: &str = concat!(
+    "Rumi v",
+    env!("CARGO_PKG_VERSION"),
+    ".",
+    env!("RUMI_BUILD_COMMIT")
+);
+
 pub(crate) fn set_data(dir: PathBuf) {
     let _ = DATA.set(dir);
 }

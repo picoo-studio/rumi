@@ -6,6 +6,11 @@ The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (
 
 HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow the permissions allowlist below.
 
+桌面顶部标签栏右侧显示 `Rumi v<包版本>.<7 位提交 ID>`，例如 `Rumi v0.1.1.1962564`。
+版本取自 `Cargo.toml`，提交 ID 在构建时从 Git HEAD 固定写入，不随运行目录变化。
+源码构建需要 Git 和有效的仓库提交；切换提交后重新构建会更新标识。
+`rumi --version` 继续输出原有格式，运行中的 Hub/TUI 不会自动重启。
+
 ## 桌面公网更新
 
 桌面、Hub 和 runner 启动后在后台检查版本（8 秒超时），不等待网络、不自动安装。
