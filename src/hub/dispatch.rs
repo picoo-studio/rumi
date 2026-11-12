@@ -484,32 +484,40 @@ impl Inner {
                     }
                 };
                 let raw = runner.trim().to_string();
-                let hinted = if raw.is_empty() {
-                    match self.hinted_runner_for_unqualified_room(name, &text) {
-                        Ok(Some(hint)) => Some(hint),
-                        Ok(None) => None,
+                let (runner, fallback_reason) = if raw.is_empty() {
+                    match self.resolve_unqualified_room_runner(name, &text, &resources) {
+                        Ok(resolved) => resolved,
                         Err(message) => {
                             self.send_to(name, &ServerMsg::Err { message });
                             return name.to_string();
                         }
                     }
                 } else {
-                    Some(raw)
-                };
-                let runner = match self.resolve_runner_for_resources(hinted.as_deref(), &resources)
-                {
-                    Ok(runner) => runner,
-                    Err(message) => {
-                        self.send_to(name, &ServerMsg::Err { message });
-                        return name.to_string();
-                    }
+                    let runner = match self.resolve_runner_for_resources(Some(raw.as_str()), &resources)
+                    {
+                        Ok(runner) => runner,
+                        Err(message) => {
+                            self.send_to(name, &ServerMsg::Err { message });
+                            return name.to_string();
+                        }
+                    };
+                    (runner, None)
                 };
                 if let Some(message) = self.identity_runner_rejection(&runner, &text) {
                     self.send_to(name, &ServerMsg::Err { message });
                     return name.to_string();
                 }
                 self.start_independent(
-                    name, &who, text, runner, to, false, priority, resources, depends_on,
+                    name,
+                    &who,
+                    text,
+                    runner,
+                    to,
+                    false,
+                    priority,
+                    resources,
+                    depends_on,
+                    fallback_reason,
                 );
             }
             ClientMsg::Talk { text, runner, to } => {
@@ -523,6 +531,7 @@ impl Inner {
                     0,
                     Vec::new(),
                     Vec::new(),
+                    None,
                 );
             }
             ClientMsg::TaskUpdate {
@@ -1306,28 +1315,28 @@ impl Inner {
             self.assign(&peer, Scope::Dm, &from, Some(peer.clone()), text, flags);
             return session.to_string();
         }
-        let hinted = if runner
+        let (runner, fallback_reason) = if runner
             .as_deref()
             .map(|runner| runner.trim().is_empty())
             .unwrap_or(true)
         {
-            match self.hinted_runner_for_unqualified_room(session, &text) {
-                Ok(Some(hint)) => Some(hint),
-                Ok(None) => None,
+            match self.resolve_unqualified_room_runner(session, &text, &resources) {
+                Ok((runner, reason)) => (runner, reason),
                 Err(message) => {
                     self.send_to(session, &ServerMsg::Err { message });
                     return session.to_string();
                 }
             }
         } else {
-            runner
-        };
-        let runner = match self.resolve_runner(hinted.as_deref()) {
-            Ok(name) => name,
-            Err(message) => {
-                self.send_to(session, &ServerMsg::Err { message });
-                return session.to_string();
-            }
+            let hinted = runner;
+            let runner = match self.resolve_runner_for_resources(hinted.as_deref(), &resources) {
+                Ok(name) => name,
+                Err(message) => {
+                    self.send_to(session, &ServerMsg::Err { message });
+                    return session.to_string();
+                }
+            };
+            (runner, None)
         };
         let preflight_issue = self.preflight_issue_for_dispatch(&runner, &text);
         self.note(&dispatch_notice(&from, &text));
@@ -1341,6 +1350,9 @@ impl Inner {
         flags.resources = resources;
         flags.depends_on = depends_on;
         let assigned = self.assign(&runner, Scope::Room, &from, None, text, flags);
+        if let (Some(job_id), Some(reason)) = (assigned.clone(), fallback_reason.as_deref()) {
+            self.note_fallback_reason(&job_id, reason);
+        }
         if let (Some(job_id), Some(issue)) = (assigned, preflight_issue) {
             self.block_queued_job_with_confirmation(
                 &job_id,
@@ -1764,6 +1776,7 @@ mod runner_selection_tests {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
             let a = join(&mut inner, "fiction-copper");
+            let b = join(&mut inner, "fiction-indigo");
             crate::client::device::save_linked_devices(&data, vec!["fiction-indigo".into()])
                 .unwrap();
             let requested = crate::protocol::device_agent_target(
@@ -1815,7 +1828,7 @@ mod runner_selection_tests {
             );
             inner.schedule();
             assert!(inner.jobs[&id].life == Life::Queued);
-            let b = join(&mut inner, "fiction-indigo");
+            join(&mut inner, "fiction-indigo");
             inner.schedule();
             assert!(inner.jobs[&id].life == Life::Inflight);
             assert_eq!(job_host(&inner.jobs[&id]), b);
@@ -2229,6 +2242,36 @@ mod runner_selection_tests {
             data = inner.data.clone();
             let a = join(&mut inner, "fiction-copper");
             join(&mut inner, "fiction-indigo");
+            let mount_root = data.join("mounts");
+            std::fs::create_dir_all(&mount_root).unwrap();
+            let copper_cwd = mount_root.join("fiction-copper");
+            let indigo_cwd = mount_root.join("fiction-indigo");
+            std::fs::create_dir_all(&copper_cwd).unwrap();
+            std::fs::create_dir_all(&indigo_cwd).unwrap();
+            inner.mounts.insert(
+                RUMI.to_string(),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: copper_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
+            inner.device_mounts.insert(
+                (RUMI.to_string(), "fiction-pilot".into(), "fiction-copper".into()),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: copper_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
+            inner.device_mounts.insert(
+                (RUMI.to_string(), "fiction-pilot".into(), "fiction-indigo".into()),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: indigo_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
             crate::client::device::save_linked_devices(
                 &data,
                 vec!["fiction-copper".into(), "fiction-indigo".into()],
@@ -2240,7 +2283,7 @@ mod runner_selection_tests {
                 vec!["max-bridge".into()],
             )
             .unwrap();
-            let from = Some("fiction-source".into());
+            let from = Some("fiction_source".into());
             inner.dispatch(
                 &a,
                 "普通房间任务".into(),
