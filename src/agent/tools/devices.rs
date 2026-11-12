@@ -307,12 +307,11 @@ mod tests {
         .unwrap();
         let status_dir = dir.clone();
         let status_target = physical.clone();
-        let error = tokio::task::spawn_blocking(move || {
-            connection_status(&status_dir, &status_target)
-        })
-        .await
-        .unwrap()
-        .unwrap_err();
+        let error =
+            tokio::task::spawn_blocking(move || connection_status(&status_dir, &status_target))
+                .await
+                .unwrap()
+                .unwrap_err();
         assert!(!error.contains("wrong-test-secret"), "{error}");
 
         let conn = connection();
