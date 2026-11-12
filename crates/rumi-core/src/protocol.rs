@@ -395,6 +395,15 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// Hub 侧任务审计：增量扫描并按规则保守校准。
+    AuditRun {
+        #[serde(default)]
+        dry: bool,
+        #[serde(default)]
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
 }
 
 /// One named copilot in the room. `state` is `mounted`, `online`, or `ready`.

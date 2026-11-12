@@ -14,6 +14,63 @@ struct TurnChunkMeta {
 }
 
 impl Inner {
+    fn start_audit_run(
+        &mut self,
+        seat: &str,
+        who: &str,
+        dry: bool,
+        task: String,
+        from: Option<String>,
+    ) {
+        let Some(out) = self.clients.get(seat).cloned() else {
+            return;
+        };
+        let data = self.data.clone();
+        let source = from.unwrap_or_else(|| who.to_string()).trim().to_string();
+        tokio::spawn(async move {
+            let options = crate::audit::RunOptions {
+                dry,
+                task: task.trim().to_string(),
+                from: source,
+            };
+            let result =
+                tokio::task::spawn_blocking(move || crate::audit::run(&data, options)).await;
+            let message = match result {
+                Ok(Ok(report)) => ServerMsg::Sys {
+                    text: if report.findings.is_empty() && report.cards.is_empty() {
+                        format!(
+                            "audit {} 完成：{}（watermark={}）",
+                            report.id,
+                            if report.note.is_empty() {
+                                "无新发现"
+                            } else {
+                                &report.note
+                            },
+                            report.next_watermark_ms
+                        )
+                    } else {
+                        format!(
+                            "audit {} 完成：扫描 {}，校准 {}，发现 {}，机制卡 {}",
+                            report.id,
+                            report.scanned,
+                            report.changed,
+                            report.findings.len(),
+                            report.cards.len()
+                        )
+                    },
+                    ts: now_ms(),
+                },
+                Ok(Err(error)) => ServerMsg::Err {
+                    message: format!("audit 失败：{error}"),
+                },
+                Err(error) => ServerMsg::Err {
+                    message: format!("audit 任务异常：{error}"),
+                },
+            };
+            let _ = deliver(&out, &message);
+        });
+    }
+
     fn offline_queue_wait_remind_ms(&self) -> u64 {
         std::env::var(OFFLINE_QUEUE_WAIT_REMIND_ENV)
             .ok()
@@ -441,6 +498,9 @@ impl Inner {
                     Err(message) => ServerMsg::Err { message },
                 };
                 self.send_to(name, &msg);
+            }
+            ClientMsg::AuditRun { dry, task, from } => {
+                self.start_audit_run(name, &who, dry, task, from);
             }
             ClientMsg::Task {
                 text,
@@ -1183,6 +1243,10 @@ impl Inner {
                     Err(message) => ServerMsg::Err { message },
                 };
                 self.send_to(name, &msg);
+                name.to_string()
+            }
+            ClientMsg::AuditRun { dry, task, from } => {
+                self.start_audit_run(name, "", dry, task, from);
                 name.to_string()
             }
             _ => {

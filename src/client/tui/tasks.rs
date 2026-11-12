@@ -48,6 +48,7 @@ pub(super) struct State {
     hits: Vec<(Rect, Action)>,
     answers: HashMap<(String, String), AnswerDraft>,
     fix_draft: Option<FixDraft>,
+    audit_draft: Option<AuditDraft>,
     last_answer: Option<crate::protocol::TaskAnswer>,
     withdrawing: bool,
     answer_focus: Option<(String, String, usize)>,
@@ -55,6 +56,89 @@ pub(super) struct State {
     detail_cache_hits: u64,
     detail_cache_full_builds: u64,
     detail_cache_incremental_appends: u64,
+}
+
+pub(super) fn audit(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
+    let raw = arg.trim();
+    if raw == "cancel" {
+        ui.tasks.audit_draft = None;
+        ui.toast = "已取消 /audit 草稿".into();
+        return;
+    }
+    if raw == "confirm" {
+        let Some(draft) = ui.tasks.audit_draft.clone() else {
+            ui.toast = "没有待确认的 /audit 草稿".into();
+            return;
+        };
+        let msg = ClientMsg::AuditRun {
+            dry: draft.dry,
+            task: draft.task,
+            from: (!draft.from.is_empty()).then_some(draft.from),
+        };
+        let result = net
+            .ok_or("没有发出去，请检查连接")
+            .and_then(|tx| tx.try_send(msg).map_err(|_| "没有发出去，请检查连接"));
+        match result {
+            Ok(()) => {
+                ui.tasks.audit_draft = None;
+                ui.toast = "已提交 /audit 请求".into();
+            }
+            Err(message) => {
+                ui.toast = message.into();
+                ui.input = "/audit confirm".into();
+                ui.cursor = ui.input.chars().count();
+            }
+        }
+        return;
+    }
+    let mut dry = false;
+    let mut task = String::new();
+    let mut from = String::new();
+    if raw.is_empty() {
+        from = ui.name.clone();
+    } else {
+        let mut words = raw.split_whitespace().collect::<Vec<_>>();
+        if words.first().is_some_and(|word| *word == "dry") {
+            dry = true;
+            words.remove(0);
+        }
+        if words.len() >= 2 && words[0] == "from" {
+            from = words[1].to_string();
+            task = words[2..].join(" ");
+        } else if !words.is_empty() {
+            task = words.join(" ");
+            from = ui.name.clone();
+        }
+    }
+    let draft = AuditDraft { dry, task, from };
+    let scope = if draft.task.is_empty() {
+        "增量变动 + 当前 blocked"
+    } else {
+        &draft.task
+    };
+    ui.tasks.audit_draft = Some(draft.clone());
+    ui.bubbles.push(Bubble {
+        job_id: None,
+        scope: Scope::Room,
+        peer: None,
+        kind: Kind::Sys,
+        from: RUMI.into(),
+        text: format!(
+            "【/audit 草稿预览｜未提交】\n范围：{scope}\ndry：{}\nfrom：{}\n当前水位：提交后由 hub 侧读取\n\n确认：/audit confirm\n取消：/audit cancel",
+            if draft.dry { "是" } else { "否" },
+            if draft.from.is_empty() {
+                "(默认)".to_string()
+            } else {
+                draft.from
+            },
+        ),
+        status: String::new(),
+        phase: Phase::Done,
+        ts: crate::protocol::now_ms(),
+    });
+    ui.follow = true;
+    ui.scroll = 0;
+    ui.toast = "已生成 /audit 草稿，输入 /audit confirm 提交".into();
 }
 
 struct MergeForm {
@@ -68,6 +152,13 @@ struct MergeForm {
 struct FixDraft {
     title: String,
     card: crate::client::send::FixCard,
+}
+
+#[derive(Clone)]
+struct AuditDraft {
+    dry: bool,
+    task: String,
+    from: String,
 }
 #[derive(Default, Clone)]
 struct AnswerDraft {
@@ -8718,7 +8809,10 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("执行者：alice(mist-island)"), "{rendered}");
+        assert!(
+            rendered.contains("执行者：alice(mist-island)"),
+            "{rendered}"
+        );
         assert!(
             !area_text(&terminal, ui.tasks.list).contains("alice(mist-island)"),
             "{rendered}"

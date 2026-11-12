@@ -33,6 +33,10 @@ pub enum TaskStatus {
     Cancelled,
 }
 
+pub fn audit_submission(submission_id: &str) -> bool {
+    submission_id.starts_with(AUDIT_SUBMISSION)
+}
+
 impl TaskStatus {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -170,10 +174,12 @@ pub enum SourceKind {
     Api,
     /// 定时任务到点建的任务（submission_id 以 `cron:` 开头）。
     Cron,
+    Audit,
 }
 
 /// 定时任务派发的 submission_id 前缀：`cron:<cron_id>:<run_id>`。
 pub const CRON_SUBMISSION: &str = "cron:";
+pub const AUDIT_SUBMISSION: &str = "audit:";
 
 /// 从 submission_id 取定时任务 id。
 pub fn cron_of(submission_id: &str) -> Option<&str> {
@@ -190,6 +196,7 @@ impl SourceKind {
             Self::Agent => "agent",
             Self::Api => "api",
             Self::Cron => "cron",
+            Self::Audit => "audit",
         }
     }
 }
@@ -1222,6 +1229,9 @@ fn read_tool_events(data: &Path, job_id: &str) -> Vec<ToolEvent> {
 fn source_of(ev: &JobEvent) -> SourceKind {
     if cron_of(ev.submission_id).is_some() {
         return SourceKind::Cron;
+    }
+    if audit_submission(ev.submission_id) {
+        return SourceKind::Audit;
     }
     match ev.kind {
         "task" | "managed_task" => SourceKind::Slash,
