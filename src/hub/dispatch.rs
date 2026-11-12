@@ -929,7 +929,10 @@ impl Inner {
                     }
                     Phase::Thinking | Phase::Note => {
                         let text = crate::agent::job_loop::progress_text(&text);
-                        crate::jobs::task::on_progress(&self.data, &job_id, &text);
+                        // Tool status/timer updates have no call identity and belong only in live state.
+                        if phase == Phase::Note {
+                            crate::jobs::task::on_progress(&self.data, &job_id, &text);
+                        }
                         let ts = now_ms();
                         if let Some(job) = self.jobs.get_mut(&job_id) {
                             let step = text.trim();

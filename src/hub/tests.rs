@@ -4793,6 +4793,132 @@ async fn streaming_is_not_relayed_done_keeps_answer() {
 }
 
 #[tokio::test]
+async fn tool_status_ticks_only_replace_live_progress_and_keep_independent_results() {
+    use crate::protocol::{StepStatus, Todo, TodoStatus};
+
+    for planned in [false, true] {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = hub.inner.lock().await;
+            for name in ["owner", "worker"] {
+                inner.clients.insert(name.into(), Outbox::new());
+            }
+            let mut flags = AskFlags::task(None);
+            flags.managed = true;
+            flags.loop_on = false;
+            let job_id = inner
+                .assign(
+                    "worker",
+                    Scope::Room,
+                    "owner",
+                    None,
+                    "核对工具进度".into(),
+                    flags,
+                )
+                .unwrap();
+            if planned {
+                crate::jobs::task::on_plan(
+                    &data,
+                    &job_id,
+                    "worker",
+                    &[Todo {
+                        id: "check".into(),
+                        title: "核对工具".into(),
+                        status: TodoStatus::InProgress,
+                        ..Default::default()
+                    }],
+                )
+                .unwrap();
+            }
+            for result in ["过", "失败", "过"] {
+                for text in [
+                    "调用 rumi_tailscale",
+                    "rumi_tailscale 1s",
+                    "rumi_tailscale 2s",
+                    "other_tool 3s",
+                ] {
+                    inner.on_client(
+                        "worker",
+                        ClientMsg::Prog {
+                            job_id: job_id.clone(),
+                            scope: Scope::Room,
+                            asker: "owner".into(),
+                            to: None,
+                            phase: Phase::Thinking,
+                            text: text.into(),
+                        },
+                    );
+                    assert_eq!(inner.jobs[&job_id].status, text);
+                    let rec = crate::jobs::task::load(&data, &job_id).unwrap();
+                    assert!(rec.events.iter().all(|event| event.ended_ms > 0));
+                    assert!(rec.steps.iter().all(|step| !step.summary.contains("1s")
+                        && !step.summary.contains("2s")
+                        && !step.summary.contains("3s")));
+                }
+                inner.on_client(
+                    "worker",
+                    ClientMsg::TaskEvent {
+                        job_id: job_id.clone(),
+                        action: "调用".into(),
+                        target: "rumi_tailscale".into(),
+                        result: result.into(),
+                    },
+                );
+            }
+            let rec = crate::jobs::task::load(&data, &job_id).unwrap();
+            assert_eq!(rec.events.len(), 3);
+            assert_eq!(
+                rec.events
+                    .iter()
+                    .map(|event| event.status)
+                    .collect::<Vec<_>>(),
+                [StepStatus::Done, StepStatus::Failed, StepStatus::Done]
+            );
+            assert!(rec
+                .events
+                .iter()
+                .all(|event| event.title == "调用 rumi_tailscale"));
+            inner.on_client(
+                "worker",
+                ClientMsg::Prog {
+                    job_id: job_id.clone(),
+                    scope: Scope::Room,
+                    asker: "owner".into(),
+                    to: None,
+                    phase: Phase::Note,
+                    text: "当前：工具核对完成".into(),
+                },
+            );
+            let rec = crate::jobs::task::load(&data, &job_id).unwrap();
+            assert_eq!(rec.events.len(), 4);
+            assert_eq!(rec.events[3].title, "当前：工具核对完成");
+            if planned {
+                assert_eq!(rec.steps.len(), 1);
+                assert!(rec.steps[0].summary.contains("工具核对完成"));
+            } else {
+                let rows = crate::jobs::query(
+                    &data,
+                    &crate::jobs::JobQuery {
+                        id: None,
+                        limit: usize::MAX,
+                    },
+                );
+                let task = crate::jobs::task::view(&data, &rows, "owner")
+                    .into_iter()
+                    .find(|task| task.id == job_id)
+                    .unwrap();
+                assert_eq!(task.steps, rec.events);
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn progress_updates_live_task_and_only_result_reaches_history() {
     let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
         .await

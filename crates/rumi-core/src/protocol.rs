@@ -1073,6 +1073,8 @@ pub struct Task {
     pub title: String,
     pub status: String,
     pub result: String,
+    #[serde(default)]
+    pub created_ms: u64,
     pub updated_ms: u64,
     #[serde(default)]
     pub priority: i32,
