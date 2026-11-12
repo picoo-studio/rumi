@@ -4,7 +4,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs};
 use ratatui::Frame;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use tokio::sync::mpsc;
 
 use crate::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, Todo, RUMI};
@@ -47,6 +47,7 @@ pub(super) struct State {
     pane_mode: PaneMode,
     hits: Vec<(Rect, Action)>,
     answers: HashMap<(String, String), AnswerDraft>,
+    optimistic_deleted: HashMap<String, u64>,
     fix_draft: Option<FixDraft>,
     audit_draft: Option<AuditDraft>,
     last_answer: Option<crate::protocol::TaskAnswer>,
@@ -88,6 +89,7 @@ struct AnswerDraft {
 }
 
 const ANSWER_WAIT_MS: u64 = 15_000;
+const OPTIMISTIC_DELETE_HOLD_MS: u64 = 12_000;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
@@ -241,6 +243,14 @@ impl State {
     }
 
     pub fn sync(&mut self, records: Vec<Task>) {
+        let now = crate::protocol::now_ms();
+        let incoming_ids: HashSet<&str> = records.iter().map(|task| task.id.as_str()).collect();
+        self.optimistic_deleted
+            .retain(|id, until| *until > now && incoming_ids.contains(id.as_str()));
+        let records: Vec<Task> = records
+            .into_iter()
+            .filter(|task| !self.optimistic_deleted.contains_key(&task.id))
+            .collect();
         for task in &records {
             if let Some(confirmation) = &task.confirmation {
                 let key = (task.id.clone(), confirmation.question.id.clone());
@@ -3038,6 +3048,10 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
         ui.toast = "还没连上，没删".into();
         return;
     }
+    ui.tasks.optimistic_deleted.insert(
+        id.clone(),
+        crate::protocol::now_ms().saturating_add(OPTIMISTIC_DELETE_HOLD_MS),
+    );
     let shown = ui.tasks.shown();
     let records: Vec<_> = shown
         .iter()
@@ -6659,6 +6673,35 @@ mod tests {
                 assert_eq!(ui.tasks.agent.as_deref(), Some("worker"));
             }
         }
+    }
+
+    #[test]
+    fn task_delete_hides_stale_snapshots_until_hub_catches_up_or_hold_expires() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync(vec![task("first", "paused"), task("second", "queued")]);
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.selected = Some("first".into());
+        let (tx, mut rx) = mpsc::channel(1);
+        delete_key(&mut ui, Some(&tx));
+        delete_key(&mut ui, Some(&tx));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::TaskControl { id, action: TaskAction::Delete, .. } if id == "first"
+        ));
+        assert!(!ui.tasks.records.iter().any(|task| task.id == "first"));
+
+        // Hub 快照短暂滞后仍包含已删除任务：本地保持隐藏，避免“删了又回来”闪烁。
+        ui.tasks.sync(vec![task("first", "paused"), task("second", "queued")]);
+        assert!(!ui.tasks.records.iter().any(|task| task.id == "first"));
+
+        // Hub 不再返回该任务后，乐观删除标记应被清理。
+        ui.tasks.sync(vec![task("second", "queued")]);
+        assert!(!ui.tasks.optimistic_deleted.contains_key("first"));
+
+        // 若 hub 长时间仍返回该任务（如删除被拒绝），超时后允许回显，避免永久隐藏。
+        ui.tasks.optimistic_deleted.insert("first".into(), 0);
+        ui.tasks.sync(vec![task("first", "paused"), task("second", "queued")]);
+        assert!(ui.tasks.records.iter().any(|task| task.id == "first"));
     }
 
     #[test]

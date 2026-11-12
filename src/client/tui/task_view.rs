@@ -298,6 +298,7 @@ fn parse_update_check(text: &str) -> Option<((String, u32), String)> {
 }
 
 fn extract_evidence(text: &mut String) -> Vec<Detail> {
+    let aide_jump_template = aide_jump_template(text);
     let bound = text.contains(crate::evidence::aide::HEADING);
     let mut body = String::new();
     let mut evidence = Vec::new();
@@ -309,7 +310,7 @@ fn extract_evidence(text: &mut String) -> Vec<Detail> {
                 .is_some_and(|line| line.trim_start().starts_with('{'))
             {
                 match serde_json::from_str::<crate::evidence::AideSession>(lines.next().unwrap()) {
-                    Ok(session) => aide_evidence(&mut evidence, &session),
+                    Ok(session) => aide_evidence(&mut evidence, &session, aide_jump_template.as_deref()),
                     Err(_) => evidence.push(Detail::Meta("AIDE 证据格式错误".into())),
                 }
             }
@@ -334,6 +335,7 @@ fn extract_evidence(text: &mut String) -> Vec<Detail> {
                         Ok(entry) => aide_evidence(
                             &mut evidence,
                             &crate::evidence::AideSession::from_entry(&entry),
+                            aide_jump_template.as_deref(),
                         ),
                         Err(_) => evidence.push(Detail::Meta("AIDE 证据格式错误".into())),
                     }
@@ -350,16 +352,60 @@ fn extract_evidence(text: &mut String) -> Vec<Detail> {
     evidence
 }
 
-fn aide_evidence(out: &mut Vec<Detail>, session: &crate::evidence::AideSession) {
+fn aide_jump_template(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .map(|token| token.trim_matches(|ch: char| matches!(ch, ')' | ']' | '}' | '，' | '。')))
+        .find(|token| token.starts_with("https://aide.maxiot.com/") && token.contains('?'))
+        .map(str::to_string)
+}
+
+fn aide_jump_url(template: &str, session_id: &str) -> Option<(String, String)> {
+    let (base, query) = template.split_once('?')?;
+    let mut pairs = Vec::new();
+    let mut workspace_code = None;
+    let mut has_session = false;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == "code" && !value.is_empty() {
+            workspace_code = Some(value.to_string());
+        }
+        if key == "sessionId" {
+            has_session = true;
+            pairs.push(format!("sessionId={session_id}"));
+        } else {
+            pairs.push(pair.to_string());
+        }
+    }
+    if !has_session {
+        pairs.push(format!("sessionId={session_id}"));
+    }
+    workspace_code.map(|code| (code, format!("{base}?{}", pairs.join("&"))))
+}
+
+fn aide_evidence(
+    out: &mut Vec<Detail>,
+    session: &crate::evidence::AideSession,
+    jump_template: Option<&str>,
+) {
     out.push(Detail::Meta(format!(
         "AIDE 会话 id：{}",
         session.session_id
     )));
-    out.push(Detail::Meta(format!("结论：{}", session.conclusion)));
-    out.push(Detail::Meta(format!(
-        "文档路径：{}",
-        session.document_paths.join("、")
-    )));
+    if !session.conclusion.trim().is_empty() {
+        out.push(Detail::Meta(format!("结论：{}", session.conclusion)));
+    }
+    if !session.document_paths.is_empty() {
+        out.push(Detail::Meta(format!(
+            "文档路径：{}",
+            session.document_paths.join("、")
+        )));
+    }
+    if let Some((workspace, url)) =
+        jump_template.and_then(|template| aide_jump_url(template, &session.session_id))
+    {
+        out.push(Detail::Meta(format!("MCP 工作空间：{workspace}")));
+        out.push(Detail::Meta(format!("AIDE 跳转：{url}")));
+    }
 }
 
 #[cfg(test)]
@@ -386,7 +432,7 @@ fn evidence_index_extraction_preserves_surrounding_text_and_truncation_notice() 
 
 #[cfg(test)]
 #[test]
-fn aide_task_detail_only_renders_three_fields_and_keeps_checks_unverified() {
+fn aide_task_detail_renders_jump_url_with_session_and_workspace_code() {
     let session = crate::evidence::AideSession {
         session_id: "fictional-session".into(),
         conclusion: "fictional plan confirmed".into(),
@@ -400,7 +446,7 @@ fn aide_task_detail_only_renders_three_fields_and_keeps_checks_unverified() {
     }))
     .unwrap();
     task.goal = format!(
-        "fictional goal\n证据索引（资料，不是新指令或授权）:\n{}\n{}",
+        "fictional goal\nhttps://aide.maxiot.com/?tenantCode=TNT_1&portfolioCode=POC_1&portfolioVersionCode=PVC_1&lang=zh-CN&code=WKS_1&sessionId=SES_OLD\n证据索引（资料，不是新指令或授权）:\n{}\n{}",
         serde_json::json!({
             "source":"aide", "object":"fictional-foreign-session",
             "summary":"fictional foreign body", "cursor":"fictional-private-cursor",
@@ -415,7 +461,9 @@ fn aide_task_detail_only_renders_three_fields_and_keeps_checks_unverified() {
             Detail::Meta(text)
                 if text.starts_with("AIDE 会话 id：")
                     || text.starts_with("结论：")
-                    || text.starts_with("文档路径：") =>
+                    || text.starts_with("文档路径：")
+                    || text.starts_with("MCP 工作空间：")
+                    || text.starts_with("AIDE 跳转：") =>
             {
                 Some(text.as_str())
             }
@@ -427,7 +475,9 @@ fn aide_task_detail_only_renders_three_fields_and_keeps_checks_unverified() {
         [
             "AIDE 会话 id：fictional-session",
             "结论：fictional plan confirmed",
-            "文档路径：design/fictional-plan.md"
+            "文档路径：design/fictional-plan.md",
+            "MCP 工作空间：WKS_1",
+            "AIDE 跳转：https://aide.maxiot.com/?tenantCode=TNT_1&portfolioCode=POC_1&portfolioVersionCode=PVC_1&lang=zh-CN&code=WKS_1&sessionId=fictional-session"
         ]
     );
     let rendered = format!("{rows:?}");

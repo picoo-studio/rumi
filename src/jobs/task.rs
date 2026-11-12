@@ -155,6 +155,44 @@ pub fn priority_from_code(code: i32) -> Option<i32> {
     }
 }
 
+fn aide_session_ids_from_text(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for token in text.split_whitespace().map(|token| {
+        token.trim_matches(|ch: char| matches!(ch, ')' | ']' | '}' | '，' | '。' | '"' | '\''))
+    }) {
+        if !token.starts_with("https://aide.maxiot.com/") {
+            continue;
+        }
+        let Some((_, query)) = token.split_once('?') else {
+            continue;
+        };
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if key == "sessionId" && !value.is_empty() && !ids.iter().any(|id| id == value) {
+                ids.push(value.to_string());
+            }
+        }
+    }
+    ids
+}
+
+fn bind_aide_session_ids(rec: &mut TaskRecord) {
+    for session_id in aide_session_ids_from_text(&rec.goal) {
+        if rec
+            .aide_sessions
+            .iter()
+            .any(|session| session.session_id == session_id)
+        {
+            continue;
+        }
+        rec.aide_sessions.push(crate::evidence::AideSession {
+            session_id,
+            conclusion: String::new(),
+            document_paths: Vec::new(),
+        });
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
@@ -1321,6 +1359,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         created_ms: ev.ts,
         ..TaskRecord::default()
     });
+    bind_aide_session_ids(&mut rec);
     if !rec.jobs.iter().any(|j| j == ev.id) {
         rec.jobs.push(ev.id.to_string());
         link(data, ev.id, &id);
@@ -1464,6 +1503,7 @@ pub fn merge_requirement(
         "\n\n新增要求（来源 {} 第 {} 轮）：\n{}",
         update.source, update.round, update.text
     ));
+    bind_aide_session_ids(&mut rec);
     if !update.acceptance.trim().is_empty() && !rec.acceptance.contains(&update.acceptance) {
         rec.acceptance.push(update.acceptance.clone());
     }
@@ -1778,6 +1818,7 @@ pub fn on_plan_update(
             if rec.requirement_updates.is_empty() {
                 rec.goal = meta.goal.trim().to_string();
             }
+            bind_aide_session_ids(&mut rec);
         }
         if !meta.scope.trim().is_empty() {
             rec.scope_note = meta.scope.trim().to_string();
@@ -1921,8 +1962,26 @@ fn kind_str(k: TaskKind) -> &'static str {
 pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::protocol::Task> {
     use crate::protocol::{Scope, Task};
     use std::collections::{HashMap, HashSet};
-    let recs: HashMap<String, TaskRecord> =
+    let mut recs: HashMap<String, TaskRecord> =
         all(data).into_iter().map(|r| (r.id.clone(), r)).collect();
+    if super::cache::with(data, |_| ()).is_some() {
+        for id in rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<HashSet<_>>()
+        {
+            let refreshed = super::cache::fresh_record(data, id)
+                .unwrap_or_else(|| load_disk(data, id));
+            match refreshed {
+                Some(record) => {
+                    recs.insert(id.to_string(), record);
+                }
+                None => {
+                    recs.remove(id);
+                }
+            }
+        }
+    }
     let cleared: HashSet<_> = rows
         .iter()
         .filter(|row| row.phase == "cleared")
@@ -2541,6 +2600,30 @@ mod tests {
             Some(PriorityTier::P2.scheduler_value())
         );
         assert_eq!(priority_from_code(3), None);
+    }
+
+    #[test]
+    fn on_job_binds_aide_session_id_from_goal_url_without_duplicates_across_rounds() {
+        let data = tmp("aide-bind-session");
+        let mut first = ev("aide-root", "", "inflight", "task");
+        first.text = "AIDE 任务\nhttps://aide.maxiot.com/?tenantCode=TNT&code=WKS_1&sessionId=SES_1";
+        let rec = on_job(&data, &first).unwrap();
+        assert_eq!(
+            rec.aide_sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["SES_1"]
+        );
+        assert!(rec.aide_sessions[0].conclusion.is_empty());
+        assert!(rec.aide_sessions[0].document_paths.is_empty());
+
+        let mut second = ev("aide-round-2", "aide-root", "inflight", "task");
+        second.text = "AIDE 续跑\nhttps://aide.maxiot.com/?tenantCode=TNT&code=WKS_1&sessionId=SES_1";
+        let next = on_job(&data, &second).unwrap();
+        assert_eq!(next.aide_sessions.len(), 1);
+        assert_eq!(next.aide_sessions[0].session_id, "SES_1");
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
@@ -3798,6 +3881,39 @@ mod tests {
         )
         .unwrap();
         assert!(!load_view().contains(&"t-x".to_string()));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn view_refreshes_stale_cached_record_before_projecting_deleted_state() {
+        let data = tmp("stale-cache-delete");
+        super::super::cache::enable(&data);
+        super::super::persist_meta(
+            &data, "t-stale", "bob", "max", "done", "目标", "", 10, "", 1, "task", "room", "",
+        );
+        let mut rec = TaskRecord {
+            id: "t-stale".into(),
+            ..Default::default()
+        };
+        save(&data, &rec).unwrap();
+        let load_view = || {
+            let rows = super::super::query(
+                &data,
+                &super::super::JobQuery {
+                    id: None,
+                    limit: usize::MAX,
+                },
+            );
+            view(&data, &rows, "bob")
+                .into_iter()
+                .map(|task| task.id)
+                .collect::<Vec<_>>()
+        };
+        assert!(load_view().contains(&"t-stale".to_string()));
+        rec.deleted = true;
+        let bytes = serde_json::to_vec_pretty(&rec).unwrap();
+        std::fs::write(dir(&data).join("t-stale.json"), bytes).unwrap();
+        assert!(!load_view().contains(&"t-stale".to_string()));
         let _ = std::fs::remove_dir_all(&data);
     }
 
