@@ -969,6 +969,10 @@ impl Inner {
         flags.foreground = true;
         flags.images = images;
         flags.submission_id = submission_id;
+        if super::scheduler::is_rumi_repo_edit_request(&text) {
+            flags.task = true;
+            flags.managed = true;
+        }
         self.assign(runner, Scope::Room, asker, None, text, flags);
     }
 

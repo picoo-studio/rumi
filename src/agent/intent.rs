@@ -16,7 +16,12 @@ pub fn parse(text: &str) -> Intent {
     if t.is_empty() || refuses(t) {
         return Intent::Chat;
     }
-    if edit_verb(t) || t.contains("自我完善") || t.contains("自己改") || states_want(t) {
+    if edit_verb(t)
+        || fix_flow_feedback(t)
+        || t.contains("自我完善")
+        || t.contains("自己改")
+        || states_want(t)
+    {
         return Intent::Edit;
     }
     if defect(t) || maybe(t) {
@@ -175,6 +180,31 @@ fn edit_verb(t: &str) -> bool {
         || t.contains('修')
 }
 
+fn fix_flow_feedback(t: &str) -> bool {
+    if asking(t) {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    let mentions_fix_flow = t.contains("fix流程")
+        || t.contains("fix 流程")
+        || t.contains("修复流")
+        || lower.contains("fix flow");
+    let asks_change = [
+        "没自动",
+        "没有自动",
+        "自动进入",
+        "触发",
+        "识别",
+        "改进",
+        "优化",
+        "你看看",
+        "看一下",
+    ]
+    .iter()
+    .any(|cue| t.contains(cue));
+    mentions_fix_flow && asks_change
+}
+
 fn defect(t: &str) -> bool {
     [
         "bug",
@@ -292,6 +322,10 @@ mod tests {
         );
         assert_eq!(
             parse("我感觉目前的/agent命令，有两个问题，1 不能持久化，没有永久存在 2 要支持我跟你对话期间，可以创建agent，你应该要帮我把意图判断改进一下"),
+            Intent::Edit
+        );
+        assert_eq!(
+            parse("这个处理，没有自动进入fix流程，我觉得意图识别需要改进一下 这个你看看"),
             Intent::Edit
         );
         assert_eq!(parse("怎么创建 agent"), Intent::Chat);

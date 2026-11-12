@@ -4073,6 +4073,37 @@ async fn rumi_edit_runs_on_editor_if_granted() {
 }
 
 #[tokio::test]
+async fn rumi_fix_feedback_auto_enters_managed_task_flow() {
+    let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+        .await
+        .unwrap();
+    let mut owner = Conn::edit(hub.addr, "owner").await;
+    let _ = until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let mut asker = Conn::join(hub.addr, "bob").await;
+    let _ = until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
+
+    asker
+        .send(&ClientMsg::Say {
+            text: "这个处理，没有自动进入fix流程，我觉得意图识别需要改进一下 这个你看看".into(),
+            ask: true,
+            runner: Some(RUMI.into()),
+            id: String::new(),
+        })
+        .await;
+    let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
+    assert!(matches!(
+        job,
+        ServerMsg::Job {
+            rumi: true,
+            task: true,
+            foreground: true,
+            ..
+        }
+    ));
+    hub.shutdown().await;
+}
+
+#[tokio::test]
 async fn offline_dm_errors() {
     let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
         .await
