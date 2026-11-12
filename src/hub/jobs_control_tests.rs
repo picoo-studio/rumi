@@ -456,8 +456,6 @@ async fn listed_snapshots_keep_their_control_boundary_and_displayed_status() {
                 }
                 let action = if rec.status == TaskStatus::Done {
                     TaskAction::Delete
-                } else if rec.status == TaskStatus::Planned {
-                    TaskAction::Stop
                 } else {
                     action
                 };

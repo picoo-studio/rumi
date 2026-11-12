@@ -6503,7 +6503,10 @@ mod tests {
         first.from = ui.name.clone();
         let mut run = task("run", "inflight");
         run.from = ui.name.clone();
-        ui.tasks.sync(vec![first, task("second", "queued"), run]);
+        let mut planned = task("planned", "planned");
+        planned.from = ui.name.clone();
+        ui.tasks
+            .sync(vec![first, task("second", "queued"), run, planned]);
         set_page(&mut ui, Page::Tasks);
         let mut hist = super::super::input::InputHist::default();
         let d = || Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
@@ -6540,6 +6543,14 @@ mod tests {
             Ok(ClientMsg::TaskControl { id, action: TaskAction::Delete, .. }) if id == "run"
         ));
         assert!(!ui.tasks.records.iter().any(|t| t.id == "run"));
+        ui.tasks.selected = Some("planned".into());
+        let _ = super::super::handle_key(&mut ui, d(), &mut hist, Some(&tx), &mut None);
+        let _ = super::super::handle_key(&mut ui, d(), &mut hist, Some(&tx), &mut None);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::TaskControl { id, action: TaskAction::Delete, .. }) if id == "planned"
+        ));
+        assert!(!ui.tasks.records.iter().any(|t| t.id == "planned"));
     }
 
     #[test]

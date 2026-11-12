@@ -504,7 +504,7 @@ fn print_help() {
          rumi task answer <id> [--choice ID] [--text 文本] [--from 名字] [--question-id Q --version V] [--submission-id ID] [--host H --port P --token T]\n\
          rumi task stop|pause|start|resume|delete <id> [--from 名字] [--host H --port P --token T]\n\
          \n\
-         pause 可续跑；stop 后不自动续跑，可用 start 显式重启并保留进度；resume 从上次未完成的步骤接着做；delete 只删已结束或已暂停的任务。"
+         pause 可续跑；stop 后不自动续跑，可用 start 显式重启并保留进度；resume 从上次未完成的步骤接着做；delete 可直接删除 planned（待开始），或删除已结束、已暂停、阻塞且没有存活 job 的任务。"
     );
 }
 
