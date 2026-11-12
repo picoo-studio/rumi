@@ -998,12 +998,7 @@ impl Inner {
             flags.task = true;
             flags.managed = true;
         }
-        let runner = if flags.edit && flags.task {
-            self.rumi_edit_runner(runner, asker)
-        } else {
-            runner.to_string()
-        };
-        self.assign(&runner, Scope::Room, asker, None, text, flags);
+        self.assign(runner, Scope::Room, asker, None, text, flags);
     }
 
     pub(super) fn retry_job(
@@ -1426,24 +1421,6 @@ impl Inner {
             return Some("本机无空槽，已按现有规则回落派发".into());
         }
         None
-    }
-
-    fn rumi_edit_runner(&self, runner: &str, asker: &str) -> String {
-        if let Some((_, device, _)) = crate::protocol::device_agent_parts(runner) {
-            if crate::client::device::device_has_role(&self.data, &device, super::scheduler::RUMI_DEV_ROLE)
-            {
-                return runner.to_string();
-            }
-        }
-        if let Some(host) = self.idle_runner_host(self.online_rumi_dev_hosts(), true) {
-            if let Some(seat) = self.seats.get(&host) {
-                return crate::protocol::device_agent_target(&seat.person, &seat.device, RUMI);
-            }
-        }
-        if let Some(seat) = self.seats.get(asker) {
-            return crate::protocol::device_agent_target("*", &seat.device, RUMI);
-        }
-        runner.to_string()
     }
 
     fn hinted_runner_for_unqualified_room(
@@ -2012,52 +1989,30 @@ mod runner_selection_tests {
     }
 
     #[tokio::test]
-    async fn rumi_edit_rejects_device_without_rumi_dev_role() {
+    async fn rumi_edit_accepts_sender_device_without_rumi_dev_role() {
         let hub = hub().await;
         let data;
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
-            join(&mut inner, "fiction-copper");
-            let mut flags = AskFlags::task(None);
-            flags.task = true;
-            flags.loop_on = false;
-            flags.edit = true;
-            flags.rumi = true;
-            let runner = crate::protocol::device_agent_target("*", "fiction-copper", RUMI);
-            assert!(inner
-                .assign(
-                    &runner,
-                    Scope::Room,
-                    "fiction-source",
-                    None,
-                    "请修改 src/hub/jobs.rs 并提交".into(),
-                    flags,
-                )
-                .is_none());
-            assert!(inner.jobs.is_empty());
-            crate::client::device::set_device_roles(
-                &data,
-                "fiction-copper",
-                vec!["rumi-dev".into()],
-            )
-            .unwrap();
-            let mut flags = AskFlags::task(None);
-            flags.task = true;
-            flags.loop_on = false;
-            flags.edit = true;
-            flags.rumi = true;
-            let id = inner
-                .assign(
-                    &runner,
-                    Scope::Room,
-                    "fiction-source",
-                    None,
-                    "请修改 src/hub/jobs.rs 并提交".into(),
-                    flags,
-                )
-                .unwrap();
-            assert!(inner.jobs.contains_key(&id));
+            let host = join_editor(&mut inner, "fiction-copper");
+            let asker = inner
+                .seats
+                .get(&host)
+                .expect("sender editor seat")
+                .person
+                .clone();
+            inner.start_rumi(
+                &asker,
+                RUMI,
+                "请修改 src/hub/jobs.rs 并提交".into(),
+                Vec::new(),
+                String::new(),
+            );
+            let job = inner.jobs.values().next().expect("job queued");
+            assert!(job.edit && job.rumi);
+            assert_eq!(job.host, host);
+            assert_eq!(job.execution_device, "fiction-copper");
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -2491,30 +2446,13 @@ mod runner_selection_tests {
     }
 
     #[tokio::test]
-    async fn start_rumi_routes_to_selected_device_and_rejects_non_rumi_dev_device() {
+    async fn start_rumi_keeps_edit_on_sender_device_without_role() {
         let hub = hub().await;
         let data;
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
             let a = join_editor(&mut inner, "fiction-copper");
-            let b = join_editor(&mut inner, "fiction-indigo");
-            inner.on_client(
-                &a,
-                ClientMsg::Say {
-                    text: "请修改 src/hub/jobs.rs 并提交".into(),
-                    ask: true,
-                    runner: None,
-                    id: String::new(),
-                },
-            );
-            assert!(inner.jobs.is_empty());
-            crate::client::device::set_device_roles(
-                &data,
-                "fiction-copper",
-                vec![super::super::scheduler::RUMI_DEV_ROLE.into()],
-            )
-            .unwrap();
             inner.on_client(
                 &a,
                 ClientMsg::Say {
@@ -2529,38 +2467,9 @@ mod runner_selection_tests {
                 .values()
                 .find(|job| job.text.contains("请修改 src/hub/jobs.rs 并提交"))
                 .unwrap();
+            assert_eq!(job_host(job), a);
             assert!(crate::protocol::device_agent_parts(&job.runner)
                 .is_some_and(|(_, device, agent)| device == "fiction-copper" && agent == RUMI));
-
-            crate::client::device::set_device_roles(
-                &data,
-                "fiction-copper",
-                Vec::new(),
-            )
-            .unwrap();
-            crate::client::device::set_device_roles(
-                &data,
-                "fiction-indigo",
-                vec![super::super::scheduler::RUMI_DEV_ROLE.into()],
-            )
-            .unwrap();
-            inner.on_client(
-                &a,
-                ClientMsg::Say {
-                    text: "请修改 src/hub/dispatch.rs 并提交".into(),
-                    ask: true,
-                    runner: None,
-                    id: String::new(),
-                },
-            );
-            let rerouted = inner
-                .jobs
-                .values()
-                .find(|job| job.text.contains("请修改 src/hub/dispatch.rs 并提交"))
-                .unwrap();
-            assert_eq!(job_host(rerouted), b);
-            assert!(crate::protocol::device_agent_parts(&rerouted.runner)
-                .is_some_and(|(_, device, agent)| device == "fiction-indigo" && agent == RUMI));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();

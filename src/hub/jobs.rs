@@ -1741,27 +1741,6 @@ impl Inner {
         } else {
             runner.trim()
         };
-        let role_guard_text = flags.goal.as_deref().unwrap_or(&text);
-        if flags.edit
-            && flags.rumi
-            && super::scheduler::is_rumi_repo_edit_request(role_guard_text)
-            && crate::protocol::device_agent_parts(runner).is_some_and(|(_, device, _)| {
-                !crate::client::device::device_has_role(
-                    &self.data,
-                    &device,
-                    super::scheduler::RUMI_DEV_ROLE,
-                )
-            })
-        {
-            self.review_error(
-                asker,
-                &format!(
-                    "设备不具备 {} 职能，拒收 rumi 仓库修改任务",
-                    super::scheduler::RUMI_DEV_ROLE
-                ),
-            );
-            return None;
-        }
         let host = match self.runner_host(runner) {
             Some(host) => host,
             None if crate::protocol::device_agent_parts(runner)
@@ -2487,7 +2466,10 @@ impl Inner {
             }
             crate::jobs::task::apply_commit_receipt_from_result(probe, full);
         }
-        if self.requires_rumi_dev_role(job)
+        if job.edit
+            && job.rumi
+            && !job.chat
+            && super::scheduler::is_rumi_repo_edit_request(&job.goal)
             && job.review_of.is_empty()
             && job.goal.contains("【修复卡】")
         {
@@ -3376,28 +3358,22 @@ mod progress_query_tests {
         fn assign_fix_card(inner: &mut Inner, runner: &str, edit: bool, rumi: bool) -> String {
             let mut target_runner = runner.to_string();
             if rumi {
-                let device = "fiction-rumi-dev";
+                let device = "fiction-device";
                 inner
                     .join(
-                    &Outbox::new(),
-                    ClientMsg::Join {
-                        name: "fiction-owner".into(),
-                        token: String::new(),
-                        agent: true,
-                        editor: true,
-                        silent: false,
-                        device: device.into(),
-                        client_kind: ClientKind::Desktop,
-                        session: "fix-card-gate".into(),
-                    },
-                )
-                .unwrap();
-                crate::client::device::set_device_roles(
-                    &inner.data,
-                    device,
-                    vec![super::super::scheduler::RUMI_DEV_ROLE.into()],
-                )
-                .unwrap();
+                        &Outbox::new(),
+                        ClientMsg::Join {
+                            name: "fiction-owner".into(),
+                            token: String::new(),
+                            agent: true,
+                            editor: true,
+                            silent: false,
+                            device: device.into(),
+                            client_kind: ClientKind::Desktop,
+                            session: "fix-card-gate".into(),
+                        },
+                    )
+                    .unwrap();
                 target_runner = crate::protocol::device_agent_target("fiction-owner", device, RUMI);
             } else {
                 inner.clients.insert(runner.into(), Outbox::new());
@@ -3421,14 +3397,13 @@ mod progress_query_tests {
         }
 
         #[tokio::test]
-        async fn rumi_dev_fix_card_done_without_commit_receipt_turns_into_continue() {
+        async fn rumi_fix_card_done_without_commit_receipt_turns_into_continue() {
             let hub = hub().await;
             let data;
             {
                 let mut inner = hub.inner.lock().await;
                 data = inner.data.clone();
                 let root = assign_fix_card(&mut inner, RUMI, true, true);
-                assert!(inner.requires_rumi_dev_role(&inner.jobs[&root]));
                 let host = inner.jobs[&root].host.clone();
                 inner.finish_inflight(
                     &host,
@@ -3444,10 +3419,7 @@ mod progress_query_tests {
                     .map(|job| job.text.clone())
                     .or_else(|| record.pending.first().map(|pending| pending.text.clone()))
                     .expect("should schedule auto finalize continuation");
-                assert!(
-                    followup_text.contains("按机制自动收尾"),
-                    "{followup_text}"
-                );
+                assert!(followup_text.contains("按机制自动收尾"), "{followup_text}");
                 let rows = crate::jobs::query(
                     &data,
                     &crate::jobs::JobQuery {
@@ -3462,14 +3434,13 @@ mod progress_query_tests {
         }
 
         #[tokio::test]
-        async fn rumi_dev_fix_card_done_with_commit_message_missing_task_id_turns_into_continue() {
+        async fn rumi_fix_card_done_with_commit_message_missing_task_id_turns_into_continue() {
             let hub = hub().await;
             let data;
             {
                 let mut inner = hub.inner.lock().await;
                 data = inner.data.clone();
                 let root = assign_fix_card(&mut inner, RUMI, true, true);
-                assert!(inner.requires_rumi_dev_role(&inner.jobs[&root]));
                 let host = inner.jobs[&root].host.clone();
                 let full = "结论：修复完成并验收通过。\nRUMI_COMMIT {\"sha\":\"12e20ca73e9087eda08ea9beca1785ba84135558\",\"message\":\"fix: 验收通过\",\"files\":[\"src/hub/jobs.rs\"]}\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}";
                 inner.finish_inflight(&host, &root, Phase::Done, full.into());

@@ -458,7 +458,7 @@ mod boundary_tests {
     }
 
     #[test]
-    fn fix_command_previews_and_confirms_task_to_rumi_dev() {
+    fn fix_command_previews_and_confirms_task_to_rumi() {
         let (tx, mut rx) = mpsc::channel(2);
         let mut ui = sample();
         let mut inflight = None;
@@ -493,10 +493,7 @@ mod boundary_tests {
         assert!(text.contains("规则："));
         assert!(text.contains("定向测试："));
         assert!(text.contains("预计改动文件："));
-        assert_eq!(
-            runner,
-            crate::protocol::device_agent_target("*", "rumi-dev", RUMI)
-        );
+        assert_eq!(runner, RUMI);
         assert_eq!(
             priority,
             crate::jobs::task::PriorityTier::P1.scheduler_value()

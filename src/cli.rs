@@ -447,7 +447,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
                         验证已配置 Hub 的认证及目标设备回执
   rumi device tunnel-connect --device TARGET --local-port PORT --remote-port PORT [--data DIR]
   rumi device tunnel-status [--data DIR]
-  rumi device role ...  设置设备 roles（如 rumi-dev）
+  rumi device role ...  设置设备通用职能标签
   rumi service ...      安装/卸载/查看本机 launchd 守护（hub/runner）
   rumi evidence         管理证据（get/put/list/expire）；--help 查看参数
   rumi upgrade check    检查公网桌面版本
@@ -566,8 +566,8 @@ HTTP 派发
   同一句不会记两次。同机可开多个客户端，互不踢出。
   rumi device sync 读取 tailscale status --json，将设备名写入
   {{data}}/linked-devices.json（默认 ~/.rumi），保留已配置 roles。
-  rumi device role set --device NAME --roles rumi-dev
-  可为设备写入职能，供路由策略使用；可用 --data DIR 指定目录。"
+  rumi device role set --device NAME --roles ROLE[,ROLE...]
+  可为设备写入通用标签，供展示使用；可用 --data DIR 指定目录。"
     );
 }
 

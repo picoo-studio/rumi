@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::jobs::task::{self, SourceKind, TaskKind, TaskRecord, TaskSource, TaskStatus};
-use crate::protocol::{device_agent_target, nid, now_ms, StepStatus, TaskStep, RUMI};
+use crate::protocol::{nid, now_ms, StepStatus, TaskStep, RUMI};
 
 pub const STREAK_LIMIT: u32 = 3;
 pub const PROPOSALS_FILE: &str = "log/audit/proposals.jsonl";
@@ -17,7 +17,6 @@ pub const RUNS_DIR: &str = "log/audit/runs";
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub live_jobs: HashSet<String>,
-    pub rumi_dev: HashSet<String>,
     /// agent 名 → 已挂载设备。
     pub agent_devices: HashMap<String, BTreeSet<String>>,
 }
@@ -372,7 +371,7 @@ fn create_proposal_task(
         },
         status: TaskStatus::Planned,
         kind: TaskKind::Planned,
-        runner: device_agent_target("*", "rumi-dev", RUMI),
+        runner: RUMI.into(),
         created_ms: now,
         updated_ms: now,
         acceptance: vec![
@@ -426,17 +425,6 @@ fn agent_of_runner(runner: &str) -> String {
         .to_string()
 }
 
-fn looks_like_rumi_code(slim: &Slim) -> bool {
-    let blob = format!("{} {}", slim.title, slim.resources.join(" "));
-    let lower = blob.to_lowercase();
-    lower.contains("rumi")
-        && (lower.contains("src/")
-            || blob.contains("修改 rumi")
-            || blob.contains("rumi 修改")
-            || blob.contains("【修复卡】")
-            || blob.contains("【机制】"))
-}
-
 fn check_one(slim: &Slim, snap: &Snapshot) -> Vec<Finding> {
     if slim.deleted || slim.id.is_empty() {
         return Vec::new();
@@ -475,19 +463,6 @@ fn check_one(slim: &Slim, snap: &Snapshot) -> Vec<Finding> {
             grade: Grade::G1,
             proposal_key: "same-error-gate".into(),
         });
-    }
-    if looks_like_rumi_code(slim) && !slim.execution_device.is_empty() && !snap.rumi_dev.is_empty()
-    {
-        let device = slim.execution_device.trim();
-        if !snap.rumi_dev.iter().any(|name| name == device) {
-            out.push(Finding {
-                kind: FindingKind::RumiDevRoute,
-                task_id: slim.id.clone(),
-                summary: format!("rumi 代码修改落到非 rumi-dev 设备 {device}"),
-                grade: Grade::G2,
-                proposal_key: "rumi-dev-route".into(),
-            });
-        }
     }
     let agent = agent_of_runner(&slim.runner);
     if !agent.is_empty() && !slim.execution_device.is_empty() {
@@ -605,8 +580,8 @@ fn proposal_title(finding: &Finding) -> (String, String) {
                 .into(),
         ),
         FindingKind::RumiDevRoute => (
-            "【机制】rumi 代码修改必须路由到 rumi-dev 设备".into(),
-            "标了 rumi 代码修改的任务不得落到非 rumi-dev 设备执行。".into(),
+            "【历史审核】旧版 rumi-dev 路由发现".into(),
+            "此发现来自旧版规则，不再作为当前设备路由限制。".into(),
         ),
         FindingKind::IdentityRoute => (
             "【机制】身份相关任务必须落到持有该身份的设备".into(),
@@ -620,11 +595,7 @@ fn proposal_title(finding: &Finding) -> (String, String) {
 }
 
 fn should_precipitate(finding: &Finding) -> bool {
-    finding.grade == Grade::G1
-        || matches!(
-            finding.kind,
-            FindingKind::RumiDevRoute | FindingKind::IdentityRoute
-        )
+    finding.grade == Grade::G1 || matches!(finding.kind, FindingKind::IdentityRoute)
 }
 
 fn slim_from_id(data: &Path, id: &str) -> Option<Slim> {
@@ -1020,30 +991,4 @@ mod tests {
         std::fs::remove_dir_all(&data).ok();
     }
 
-    #[test]
-    fn audit_flags_rumi_dev_misroute_without_hardcoded_ids() {
-        let data = tmp();
-        let mut rec = base("fiction-misroute", TaskStatus::Planned);
-        rec.title = "【修复卡】修 rumi 调度".into();
-        rec.resources = vec!["file:src/hub/dispatch.rs".into()];
-        rec.execution_device = "fiction-other-box".into();
-        save_rec(&data, rec);
-        let mut snap = Snapshot::default();
-        snap.rumi_dev.insert("fiction-dev-box".into());
-        let report = run(
-            &data,
-            &snap,
-            &Options {
-                dry: true,
-                from: "织".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert!(report
-            .findings
-            .iter()
-            .any(|f| f.kind == FindingKind::RumiDevRoute && f.task_id == "fiction-misroute"));
-        std::fs::remove_dir_all(&data).ok();
-    }
 }

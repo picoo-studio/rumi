@@ -18,17 +18,6 @@ impl Inner {
     pub(super) fn audit_snapshot(&self) -> Snapshot {
         let mut snap = Snapshot {
             live_jobs: self.jobs.keys().cloned().collect(),
-            rumi_dev: crate::client::device::load_linked_devices(&self.data)
-                .devices
-                .into_iter()
-                .filter(|name| {
-                    crate::client::device::device_has_role(
-                        &self.data,
-                        name,
-                        crate::hub::scheduler::RUMI_DEV_ROLE,
-                    )
-                })
-                .collect(),
             agent_devices: Default::default(),
         };
         for ((agent, _owner, device), _) in &self.device_mounts {

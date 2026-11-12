@@ -721,7 +721,7 @@ pub(super) fn fix(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: 
             .collect();
         let msg = ClientMsg::Task {
             text,
-            runner: crate::protocol::device_agent_target("*", "rumi-dev", RUMI),
+            runner: RUMI.into(),
             to: None,
             priority: crate::jobs::task::PriorityTier::P1.scheduler_value(),
             resources,
