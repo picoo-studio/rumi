@@ -302,8 +302,7 @@ impl State {
         self.records = records;
         self.marked
             .retain(|id| self.records.iter().any(|task| &task.id == id));
-        // 卡住待决置顶；组内按 hub 排队顺序，其余保持原顺序。
-        self.records.sort_by_key(Self::task_order);
+        self.records.sort_by(Self::task_order);
         if self
             .selected
             .as_ref()
@@ -340,19 +339,26 @@ impl State {
     /// 列表要画的：真实任务 + 预约行，按分组稳定排序。
     fn shown(&self) -> Vec<Task> {
         let mut all: Vec<Task> = self.records.iter().chain(&self.bookings).cloned().collect();
-        all.sort_by_key(Self::task_order);
+        all.sort_by(Self::task_order);
         all
     }
 
-    fn task_order(task: &Task) -> (usize, u64) {
-        (
-            super::task_view::group(super::task_view::list_status(task)),
-            if task.queue_order == 0 {
-                u64::MAX
+    fn task_order(a: &Task, b: &Task) -> std::cmp::Ordering {
+        let group = |task: &Task| super::task_view::group(super::task_view::list_status(task));
+        group(a).cmp(&group(b)).then_with(|| {
+            if group(a) == super::task_view::group("running") {
+                b.priority
+                    .cmp(&a.priority)
+                    .then_with(|| a.created_ms.cmp(&b.created_ms))
+                    .then_with(|| a.id.cmp(&b.id))
             } else {
-                task.queue_order
-            },
-        )
+                let queue = |task: &Task| match task.queue_order {
+                    0 => u64::MAX,
+                    order => order,
+                };
+                queue(a).cmp(&queue(b))
+            }
+        })
     }
 
     pub(super) fn selected_id(&self) -> Option<&str> {
@@ -4794,6 +4800,95 @@ mod tests {
     }
 
     #[test]
+    fn running_tasks_sort_stably_by_priority_then_creation_across_refreshes() {
+        let mut ui = super::super::tests::sample();
+        let mut records: Vec<_> = [
+            ("low", "inflight", i32::MIN, 1),
+            ("newer", "running", 1, 30),
+            ("tie-b", "tool-wait", 1, 20),
+            ("tie-a", "waiting", 1, 20),
+            ("older", "inflight", 1, 10),
+            ("high", "running", i32::MAX, 100),
+        ]
+        .into_iter()
+        .map(|(id, status, priority, created_ms)| {
+            let mut record = task(id, status);
+            record.priority = priority;
+            record.created_ms = created_ms;
+            record
+        })
+        .collect();
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.selected = Some("tie-b".into());
+        let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+        for refresh in 0..6 {
+            records.rotate_left(1);
+            records.reverse();
+            for (index, record) in records.iter_mut().enumerate() {
+                record.updated_ms = (refresh * 100 + index) as u64;
+                record.queue_order = (index + 1) as u64;
+                record.status = ["inflight", "running", "tool-wait", "waiting"][index % 4].into();
+            }
+            ui.tasks.sync(records.clone());
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let expected = ["high", "older", "tie-a", "tie-b", "newer", "low"];
+            assert_eq!(
+                ui.tasks
+                    .records
+                    .iter()
+                    .map(|task| task.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                ui.tasks
+                    .shown()
+                    .iter()
+                    .map(|task| task.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(ui.tasks.selected_id(), Some("tie-b"));
+            let rendered = area_text(&terminal, ui.tasks.list);
+            for pair in expected.windows(2) {
+                assert!(
+                    rendered.find(&format!("goal-{}", pair[0])).unwrap()
+                        < rendered.find(&format!("goal-{}", pair[1])).unwrap(),
+                    "{rendered}"
+                );
+            }
+            assert!(!ui.want_restart && !ui.want_reload);
+        }
+    }
+
+    #[test]
+    fn running_tasks_from_older_hub_have_deterministic_order() {
+        let mut state = State::default();
+        let mut records: Vec<_> = ["b", "a"]
+            .into_iter()
+            .map(|id| {
+                let mut value = serde_json::to_value(task(id, "inflight")).unwrap();
+                value.as_object_mut().unwrap().remove("created_ms");
+                serde_json::from_value::<Task>(value).unwrap()
+            })
+            .collect();
+        for _ in 0..2 {
+            records.reverse();
+            state.sync(records.clone());
+            assert_eq!(
+                state
+                    .shown()
+                    .iter()
+                    .map(|task| task.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["a", "b"]
+            );
+        }
+    }
+
+    #[test]
     fn running_tasks_show_same_priority_badge_as_pending_tasks() {
         for status in ["inflight", "running", "tool-wait"] {
             for (priority, badge) in [(12, "P0"), (1, "P1"), (0, "P2")] {
@@ -4849,7 +4944,7 @@ mod tests {
         let mut resumed = records;
         resumed[1].status = "inflight".into();
         state.sync(resumed.clone());
-        let expected = [4, 0, 1, 5, 2, 3]
+        let expected = [4, 1, 0, 5, 2, 3]
             .map(|index| resumed[index].clone())
             .to_vec();
         assert_eq!(state.shown(), expected);
@@ -4869,6 +4964,7 @@ mod tests {
             title: format!("goal-{id}"),
             status: status.into(),
             result: String::new(),
+            created_ms: 1,
             updated_ms: 1,
             priority: 0,
             resources: Vec::new(),
@@ -9470,6 +9566,7 @@ mod boundary_tests {
             title: "goal-copy-target".into(),
             status: "inflight".into(),
             result: String::new(),
+            created_ms: 1,
             updated_ms: 1,
             priority: 0,
             resources: Vec::new(),

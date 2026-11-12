@@ -2027,6 +2027,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
                 task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
             }
             task.priority = rec.priority;
+            task.created_ms = rec.created_ms;
             task.resources = rec.resources.clone();
             task.depends_on = rec.depends_on.clone();
             task.status = super::control::effective(&task.status, &task.result, Some(rec));
@@ -2085,6 +2086,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             title,
             status: row.phase.clone(),
             result: crate::agent::prompt::clip_ends(&row.result, 2000),
+            created_ms: row.created_ms,
             updated_ms: row.updated_ms,
             priority: 0,
             resources: Vec::new(),
@@ -2782,6 +2784,28 @@ mod tests {
             .contains("AIDE 结论验收缺少引用证据"));
         rec.acceptance_result[0].evidence = "引用 session fictional-session".into();
         assert_eq!(completion_error(&rec), None);
+    }
+
+    #[test]
+    fn task_view_preserves_creation_time_across_continuations() {
+        let data = tmp("view-creation-time");
+        let mut record = on_job(&data, &ev("origin", "", "inflight", "managed_task")).unwrap();
+        record.created_ms = 5;
+        save(&data, &record).unwrap();
+        let mut origin = row("origin", "managed_task", "inflight", "room");
+        origin.created_ms = 10;
+        let mut continuation = row("next", "managed_task", "inflight", "room");
+        continuation.parent = origin.id.clone();
+        continuation.created_ms = 20;
+        continuation.updated_ms = 30;
+        let rows = [origin, continuation];
+        let snapshot = view(&data, &rows, "alice");
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].created_ms, 5);
+        assert_eq!(snapshot[0].updated_ms, 30);
+        let legacy = super::super::task_list(&rows, "alice");
+        assert_eq!(legacy[0].created_ms, 10);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

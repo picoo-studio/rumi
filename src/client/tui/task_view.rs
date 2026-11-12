@@ -813,6 +813,7 @@ mod tests {
             title: "goal".into(),
             status: "inflight".into(),
             result: String::new(),
+            created_ms: 0,
             updated_ms: 0,
             priority: 0,
             resources: Vec::new(),
