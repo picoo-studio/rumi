@@ -2895,16 +2895,19 @@ impl Inner {
 
     pub(super) fn runner_host_for_job(&self, job: &Job) -> Option<String> {
         if !self.requires_rumi_dev_role(job) {
-            return self.runner_host(&shown_runner(job));
+            return self.runner_host(&shown_runner(job))
+                .filter(|host| !self.draining_runners.contains(host));
         }
         let runner = shown_runner(job);
         if let Some((_, device, _)) = crate::protocol::device_agent_parts(&runner) {
             if !crate::client::device::device_has_role(&self.data, &device, RUMI_DEV_ROLE) {
                 return None;
             }
-            return self.runner_host(&runner);
+            return self.runner_host(&runner)
+                .filter(|host| !self.draining_runners.contains(host));
         }
         self.idle_runner_host(self.online_rumi_dev_hosts(), true)
+            .filter(|host| !self.draining_runners.contains(host))
     }
 
     pub(super) fn eligible(&self, job: &Job) -> bool {

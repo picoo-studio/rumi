@@ -247,6 +247,20 @@ impl Inner {
 
     pub(super) fn on_client(&mut self, name: &str, msg: ClientMsg) -> String {
         match msg {
+            ClientMsg::RunnerDrain { id } => {
+                if id.is_empty() || id.len() > 128 {
+                    self.send_to(name, &ServerMsg::Err { message: "排空请求 id 无效".into() });
+                } else if self.seats.get(name).is_some_and(|seat| {
+                    seat.agent && seat.session == crate::client::runner::SESSION
+                }) {
+                    self.draining_runners.insert(name.to_string());
+                    self.send_to(name, &ServerMsg::RunnerDrainAck { id });
+                    self.schedule();
+                } else {
+                    self.send_to(name, &ServerMsg::Err { message: "只有 Runner 可以排空自身".into() });
+                }
+                return name.into();
+            }
             ClientMsg::Devices {
                 id,
                 action,
@@ -358,7 +372,8 @@ impl Inner {
             msg => (msg, Vec::new()),
         };
         match msg {
-            ClientMsg::Devices { .. }
+            ClientMsg::RunnerDrain { .. }
+            | ClientMsg::Devices { .. }
             | ClientMsg::DevicePong { .. }
             | ClientMsg::DeviceStatus { .. } => unreachable!(),
             ClientMsg::TaskAnswerWithdraw { answer } => {

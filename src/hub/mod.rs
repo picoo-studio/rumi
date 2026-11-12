@@ -41,6 +41,7 @@ pub(super) struct Inner {
     seats: HashMap<String, Seat>,
     seat_gen: u64,
     device_probes: HashMap<String, devices::Probe>,
+    draining_runners: HashSet<String>,
     agents: HashSet<String>,
     /// Mounted agent name -> owner and optional place. Not a peer. Kept across disconnect.
     mounts: HashMap<String, crate::agent::backends::Mount>,
@@ -126,6 +127,7 @@ pub async fn start_hub(
         seats: HashMap::new(),
         seat_gen: 0,
         device_probes: HashMap::new(),
+        draining_runners: HashSet::new(),
         agents: HashSet::new(),
         mounts,
         device_mounts: HashMap::new(),

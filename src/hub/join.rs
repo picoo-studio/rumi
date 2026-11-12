@@ -349,6 +349,7 @@ impl Inner {
     }
 
     pub(super) fn drop_peer(&mut self, name: &str, why: Option<&str>) {
+        self.draining_runners.remove(name);
         self.compacting.retain(|_, pending| pending.owner != name);
         let runner_pair = self.has_runner_pair(name);
         if runner_pair {

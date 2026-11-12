@@ -147,6 +147,9 @@ pub struct Device {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
+    RunnerDrain {
+        id: String,
+    },
     /// Device-scoped operations. The target is an opaque directory entry, not a user broadcast.
     Devices {
         id: String,
@@ -503,6 +506,9 @@ pub fn device_agent_parts(target: &str) -> Option<(String, String, String)> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    RunnerDrainAck {
+        id: String,
+    },
     TaskMerged {
         scope: Scope,
         asker: String,

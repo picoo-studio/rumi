@@ -258,6 +258,49 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn runner_drain_ack_prevents_later_dispatch() {
+        let (hub, data, agent) = fixture().await;
+        let out = Outbox::new();
+        let mut inner = hub.inner.lock().await;
+        let (key, _) = inner
+            .join(
+                &out,
+                ClientMsg::Join {
+                    name: "fiction-owner".into(),
+                    token: String::new(),
+                    agent: true,
+                    editor: true,
+                    silent: false,
+                    device: "fiction-device".into(),
+                    client_kind: ClientKind::Desktop,
+                    session: SESSION.into(),
+                },
+            )
+            .unwrap();
+        inner.on_client(&key, ClientMsg::RunnerDrain { id: "drain".into() });
+        assert!(frames(&out).iter().any(|message| matches!(
+            message, ServerMsg::RunnerDrainAck { id } if id == "drain"
+        )));
+        let id = inner
+            .assign(
+                &agent,
+                Scope::Room,
+                "fiction-requester",
+                None,
+                "must wait".into(),
+                AskFlags::task(None),
+            )
+            .unwrap();
+        assert_eq!(inner.jobs[&id].life, Life::Queued);
+        assert!(!frames(&out).iter().any(|message| matches!(
+            message, ServerMsg::Job { job_id, .. } if job_id == &id
+        )));
+        drop(inner);
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn runner_without_tui_mounts_executes_and_reports() {
