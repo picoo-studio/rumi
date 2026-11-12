@@ -78,6 +78,12 @@ impl TaskPublication {
 
 type PendingPublication = Arc<StdMutex<Option<TaskPublication>>>;
 
+fn queued_waiting_from_status(status: &str) -> Option<String> {
+    let marker = "（排队中：";
+    let (_, rest) = status.split_once(marker)?;
+    Some(rest.trim_end_matches('）').to_string())
+}
+
 fn queue_task_publication(snapshot: TaskPublication) {
     static PENDING: std::sync::OnceLock<StdMutex<HashMap<usize, PendingPublication>>> =
         std::sync::OnceLock::new();
@@ -676,7 +682,11 @@ impl Inner {
 
     pub(super) fn send_tasks(&self, name: &str) {
         if let Some(snapshot) = self.task_publication(name) {
-            deliver(&snapshot.out, &snapshot.message());
+            if tokio::runtime::Handle::try_current().is_ok() {
+                queue_task_publication(snapshot);
+            } else {
+                deliver(&snapshot.out, &snapshot.message());
+            }
         }
     }
 
@@ -700,10 +710,14 @@ impl Inner {
                         device: job.execution_device.clone(),
                         priority: job.priority,
                         resources: job.resources.clone(),
-                        waiting: (job.life == Life::Queued).then(|| {
-                            self.waiting_reason(job)
+                        waiting: (job.life == Life::Queued).then(|| match queued_waiting_from_status(
+                            &job.status,
+                        ) {
+                            Some(reason) => format!("排队：{reason}"),
+                            None => self
+                                .waiting_reason(job)
                                 .map(|reason| format!("排队：{reason}"))
-                                .unwrap_or_else(|| "等待调度派发".into())
+                                .unwrap_or_else(|| "等待调度派发".into()),
                         }),
                         queue_order: self.queue_order(id),
                     },
@@ -3257,6 +3271,68 @@ mod progress_query_tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn task_publication_uses_cache_without_per_task_disk_reads() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            crate::jobs::enable_cache(&data);
+            inner.clients.insert("fiction-owner".into(), Outbox::new());
+            inner.task_subscribers.insert("fiction-owner".into());
+            for index in 0..220 {
+                let id = format!("fiction-cache-{index}");
+                let ts = now_ms().saturating_add(index as u64);
+                let rec = crate::jobs::task::TaskRecord {
+                    id: id.clone(),
+                    title: format!("虚构任务 {index}"),
+                    goal: format!("虚构目标 {index}"),
+                    source: crate::jobs::task::TaskSource {
+                        kind: crate::jobs::task::SourceKind::Chat,
+                        from: "fiction-owner".into(),
+                        ..Default::default()
+                    },
+                    status: crate::jobs::task::TaskStatus::Queued,
+                    runner: "fiction-worker".into(),
+                    scope: "room".into(),
+                    created_ms: ts,
+                    updated_ms: ts,
+                    ..Default::default()
+                };
+                crate::jobs::task::save(&data, &rec).unwrap();
+                crate::jobs::persist_meta(
+                    &data,
+                    &id,
+                    "fiction-owner",
+                    "fiction-worker",
+                    "queued",
+                    &rec.goal,
+                    "",
+                    ts,
+                    "",
+                    0,
+                    "managed_task",
+                    "room",
+                    "",
+                );
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        let baseline = crate::jobs::disk_reads(&data);
+        {
+            let inner = hub.inner.lock().await;
+            for _ in 0..8 {
+                inner.publish_tasks();
+            }
+            inner.send_tasks("fiction-owner");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+        assert_eq!(crate::jobs::disk_reads(&data), baseline);
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[cfg(test)]
