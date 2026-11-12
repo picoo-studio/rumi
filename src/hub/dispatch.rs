@@ -710,23 +710,21 @@ impl Inner {
                 }
                 let raw = runner.filter(|r| !r.trim().is_empty());
                 let runner = if ask {
-                    let hinted = if raw.is_none() {
-                        match self.hinted_runner_for_unqualified_room(name, &text) {
-                            Ok(Some(hint)) => Some(hint),
-                            Ok(None) => None,
+                    if let Some(explicit) = raw.as_deref() {
+                        match self.resolve_runner_for_resources(Some(explicit), &[]) {
+                            Ok(runner) => runner,
                             Err(message) => {
                                 self.send_to(name, &ServerMsg::Err { message });
                                 return name.to_string();
                             }
                         }
                     } else {
-                        raw.clone()
-                    };
-                    match self.resolve_runner(hinted.as_deref()) {
-                        Ok(runner) => runner,
-                        Err(message) => {
-                            self.send_to(name, &ServerMsg::Err { message });
-                            return name.to_string();
+                        match self.resolve_unqualified_room_runner(name, &text, &[]) {
+                            Ok((runner, _)) => runner,
+                            Err(message) => {
+                                self.send_to(name, &ServerMsg::Err { message });
+                                return name.to_string();
+                            }
                         }
                     }
                 } else {
@@ -997,7 +995,12 @@ impl Inner {
             flags.task = true;
             flags.managed = true;
         }
-        self.assign(runner, Scope::Room, asker, None, text, flags);
+        let runner = if flags.edit && flags.task {
+            self.rumi_edit_runner(runner, asker)
+        } else {
+            runner.to_string()
+        };
+        self.assign(&runner, Scope::Room, asker, None, text, flags);
     }
 
     pub(super) fn retry_job(
@@ -1391,7 +1394,22 @@ impl Inner {
     }
 
     fn sender_device_fallback_reason(&self, runner: &str) -> Option<String> {
-        let host = self.runner_host(runner).filter(|host| self.clients.contains_key(host));
+        let host = crate::protocol::device_agent_parts(runner)
+            .and_then(|(_, device, agent)| {
+                let editor = crate::protocol::is_rumi(&agent);
+                let hosts: Vec<_> = self
+                    .seats
+                    .iter()
+                    .filter(|(host, seat)| {
+                        seat.device == device
+                            && self.clients.contains_key(*host)
+                            && if editor { seat.editor } else { seat.agent }
+                    })
+                    .map(|(host, _)| host.clone())
+                    .collect();
+                self.idle_runner_host(hosts, editor)
+            })
+            .or_else(|| self.runner_host(runner).filter(|host| self.clients.contains_key(host)));
         let Some(host) = host else {
             return Some("本机设备不在线，已按现有规则回落派发".into());
         };
@@ -1405,6 +1423,24 @@ impl Inner {
             return Some("本机无空槽，已按现有规则回落派发".into());
         }
         None
+    }
+
+    fn rumi_edit_runner(&self, runner: &str, asker: &str) -> String {
+        if let Some((_, device, _)) = crate::protocol::device_agent_parts(runner) {
+            if crate::client::device::device_has_role(&self.data, &device, super::scheduler::RUMI_DEV_ROLE)
+            {
+                return runner.to_string();
+            }
+        }
+        if let Some(host) = self.idle_runner_host(self.online_rumi_dev_hosts(), true) {
+            if let Some(seat) = self.seats.get(&host) {
+                return crate::protocol::device_agent_target(&seat.person, &seat.device, RUMI);
+            }
+        }
+        if let Some(seat) = self.seats.get(asker) {
+            return crate::protocol::device_agent_target("*", &seat.device, RUMI);
+        }
+        runner.to_string()
     }
 
     fn hinted_runner_for_unqualified_room(
@@ -2098,54 +2134,36 @@ mod runner_selection_tests {
                 "fiction-copper",
                 "fiction-pilot",
             );
-            task(&mut inner, &a, &target_a, &[]);
             task(&mut inner, &a, "", &[]);
-            assert_eq!(
-                inner.jobs.values().filter(|job| job_host(job) == b).count(),
-                0
-            );
-            task(&mut inner, &a, &target_a, &[]);
             task(&mut inner, &b, "", &[]);
-            assert_eq!(
-                inner.jobs.values().filter(|job| job_host(job) == a).count(),
-                2
-            );
-            assert_eq!(
-                inner.jobs.values().filter(|job| job_host(job) == b).count(),
-                0
-            );
-            assert_eq!(
-                inner
-                    .jobs
-                    .values()
-                    .filter(|job| job.life == Life::Queued)
-                    .count(),
-                2
-            );
-            assert!(inner
-                .jobs
-                .values()
-                .filter(|job| job.life == Life::Queued)
-                .all(|job| {
-                    crate::protocol::device_agent_parts(&job.runner).is_some_and(
-                        |(_, device, agent)| {
-                            matches!(device.as_str(), "fiction-copper" | "fiction-indigo")
-                                && agent == RUMI
-                        },
-                    )
-                }));
-            assert!(inner
-                .jobs
-                .values()
-                .filter(|job| job_host(job) == a)
-                .all(|job| job.life == Life::Inflight));
+            task(&mut inner, &b, &target_a, &[]);
+            assert_eq!(inner.jobs.values().filter(|job| job_host(job) == a).count(), 2);
+            assert_eq!(inner.jobs.values().filter(|job| job_host(job) == b).count(), 1);
             assert_eq!(
                 inner
                     .jobs
                     .values()
                     .filter(|job| job_host(job) == a && job.runner == target_a)
                     .count(),
-                2
+                1
+            );
+            assert!(inner.jobs.values().any(|job| {
+                job_host(job) == a
+                    && crate::protocol::device_agent_parts(&job.runner)
+                        .is_some_and(|(_, device, agent)| device == "fiction-copper" && agent == RUMI)
+            }));
+            assert!(inner.jobs.values().any(|job| {
+                job_host(job) == b
+                    && crate::protocol::device_agent_parts(&job.runner)
+                        .is_some_and(|(_, device, agent)| device == "fiction-indigo" && agent == RUMI)
+            }));
+            assert_eq!(
+                inner
+                    .jobs
+                    .values()
+                    .filter(|job| job.life == Life::Queued)
+                    .count(),
+                0
             );
             assert_eq!(inner.resolve_runner(None).unwrap(), "fiction-pilot");
             assert_eq!(inner.resolve_runner(Some(&target_a)).unwrap(), target_a);
@@ -2163,6 +2181,47 @@ mod runner_selection_tests {
                 .unwrap_err()
                 .contains("不在线"));
             assert_eq!(inner.jobs.len(), 4);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unqualified_room_task_falls_back_when_sender_device_has_no_slot() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = join(&mut inner, "fiction-copper");
+            let b = join(&mut inner, "fiction-indigo");
+            let target_a =
+                crate::protocol::device_agent_target("fiction-pilot", "fiction-copper", RUMI);
+            for _ in 0..crate::protocol::BACKGROUND_SLOTS {
+                task(&mut inner, &a, &target_a, &[]);
+            }
+            inner.on_client(
+                &a,
+                ClientMsg::Task {
+                    text: "本机满载回落测试".into(),
+                    runner: String::new(),
+                    to: None,
+                    priority: 0,
+                    resources: Vec::new(),
+                    depends_on: Vec::new(),
+                },
+            );
+            let fallback = inner
+                .jobs
+                .values()
+                .find(|job| job.text == "本机满载回落测试")
+                .unwrap();
+            assert_eq!(job_host(fallback), b);
+            assert!(
+                fallback.status.contains("回落派发"),
+                "status={}",
+                fallback.status
+            );
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -2239,6 +2298,7 @@ mod runner_selection_tests {
                     "请整理 https://alidocs.dingtalk.com/i/nodes/G1DKw2zgV2R0ozlktdrx4pYZVB5r9YAn",
                 )
                 .unwrap()
+                .0
                 .expect("device hint");
             assert!(crate::protocol::device_agent_parts(&hinted)
                 .is_some_and(|(_, device, agent)| device == "smc20502" && agent == RUMI));
@@ -2390,6 +2450,7 @@ mod runner_selection_tests {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
             let a = join_editor(&mut inner, "fiction-copper");
+            let b = join_editor(&mut inner, "fiction-indigo");
             inner.on_client(
                 &a,
                 ClientMsg::Say {
@@ -2415,9 +2476,43 @@ mod runner_selection_tests {
                     id: String::new(),
                 },
             );
-            let job = inner.jobs.values().next().unwrap();
+            let job = inner
+                .jobs
+                .values()
+                .find(|job| job.text.contains("请修改 src/hub/jobs.rs 并提交"))
+                .unwrap();
             assert!(crate::protocol::device_agent_parts(&job.runner)
                 .is_some_and(|(_, device, agent)| device == "fiction-copper" && agent == RUMI));
+
+            crate::client::device::set_device_roles(
+                &data,
+                "fiction-copper",
+                Vec::new(),
+            )
+            .unwrap();
+            crate::client::device::set_device_roles(
+                &data,
+                "fiction-indigo",
+                vec![super::super::scheduler::RUMI_DEV_ROLE.into()],
+            )
+            .unwrap();
+            inner.on_client(
+                &a,
+                ClientMsg::Say {
+                    text: "请修改 src/hub/dispatch.rs 并提交".into(),
+                    ask: true,
+                    runner: None,
+                    id: String::new(),
+                },
+            );
+            let rerouted = inner
+                .jobs
+                .values()
+                .find(|job| job.text.contains("请修改 src/hub/dispatch.rs 并提交"))
+                .unwrap();
+            assert_eq!(job_host(rerouted), b);
+            assert!(crate::protocol::device_agent_parts(&rerouted.runner)
+                .is_some_and(|(_, device, agent)| device == "fiction-indigo" && agent == RUMI));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();

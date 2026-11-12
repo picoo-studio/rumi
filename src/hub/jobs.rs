@@ -506,25 +506,25 @@ impl Inner {
                 self.send_person(to, msg);
             }
         }
-
-        pub(super) fn note_fallback_reason(&mut self, job_id: &str, reason: &str) {
-            let reason = reason.trim();
-            if reason.is_empty() {
-                return;
-            }
-            let status = self
-                .jobs
-                .get(job_id)
-                .map(|job| format!("{}；{reason}", shown_runner(job)))
-                .unwrap_or_else(|| reason.to_string());
-            crate::jobs::task::on_progress(&self.data, job_id, reason);
-            self.update_status(job_id, status);
-        }
         if let Some(w) = watch {
             if w != runner && w != asker && to.as_deref() != Some(w) {
                 self.send_to(w, msg);
             }
         }
+    }
+
+    pub(super) fn note_fallback_reason(&mut self, job_id: &str, reason: &str) {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return;
+        }
+        let status = self
+            .jobs
+            .get(job_id)
+            .map(|job| format!("{}；{reason}", shown_runner(job)))
+            .unwrap_or_else(|| reason.to_string());
+        crate::jobs::task::on_progress(&self.data, job_id, reason);
+        self.update_status(job_id, status);
     }
 
     /// 追加到 log/jobs。不改房间、不改 log/chat、不改 hist.json。

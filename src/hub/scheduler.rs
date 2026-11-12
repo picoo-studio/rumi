@@ -852,6 +852,7 @@ mod tests {
                 0,
                 Vec::new(),
                 vec![upstream.clone(), upstream.clone()],
+                None,
             );
             let dependent = inner
                 .jobs
@@ -2877,7 +2878,7 @@ impl Inner {
         job.edit && job.rumi && !job.chat && is_rumi_repo_edit_request(&job.goal)
     }
 
-    fn online_rumi_dev_hosts(&self) -> Vec<String> {
+    pub(super) fn online_rumi_dev_hosts(&self) -> Vec<String> {
         self.seats
             .iter()
             .filter(|(host, seat)| {
