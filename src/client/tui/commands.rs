@@ -78,7 +78,7 @@ pub(super) fn handle_cmd(
                 ui.toast = if ui.name.is_empty() {
                     "/name 起名，Tab 补本机名".into()
                 } else {
-                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /task 提交任务  /fix 一句话生成修复卡草稿并确认提交  /audit 生成审计草稿并确认提交  /reload 重启 hub 和 TUI  /stop 停下  /clear 清空  /compact 压缩上下文".into()
+                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /task 提交任务  /fix 一句话生成修复卡草稿并确认提交  /audit 审核并校准任务  /reload 重启 hub 和 TUI  /stop 停下  /clear 清空  /compact 压缩上下文".into()
                 };
             }
             _ => {
@@ -505,26 +505,48 @@ mod boundary_tests {
     }
 
     #[test]
-    fn slash_audit_previews_confirms_and_cancels() {
+    fn audit_command_previews_and_confirms_audit_run() {
         let (tx, mut rx) = mpsc::channel(2);
         let mut ui = sample();
         let mut inflight = None;
-        assert!(!handle_cmd(&mut ui, "/audit", Some(&tx), &mut inflight));
+        assert!(!handle_cmd(
+            &mut ui,
+            "/audit fiction-task",
+            Some(&tx),
+            &mut inflight
+        ));
         assert!(rx.try_recv().is_err());
         assert!(ui
             .bubbles
             .last()
-            .is_some_and(|bubble| bubble.text.contains("【/audit 草稿预览｜未提交】")));
+            .is_some_and(|bubble| bubble.text.contains("【/audit 草稿预览｜未提交】")
+                && bubble.text.contains("fiction-task")));
         assert!(!handle_cmd(
             &mut ui,
             "/audit confirm",
             Some(&tx),
             &mut inflight
         ));
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            ClientMsg::AuditRun { dry: false, .. }
+        let ClientMsg::AuditRun { dry, task_id, from } = rx.try_recv().unwrap() else {
+            panic!("must send audit run");
+        };
+        assert!(!dry);
+        assert_eq!(task_id, "fiction-task");
+        assert!(from.is_none());
+        assert_eq!(ui.toast, "已提交 /audit 审核请求");
+        assert!(!handle_cmd(&mut ui, "/audit dry", Some(&tx), &mut inflight));
+        assert!(!handle_cmd(
+            &mut ui,
+            "/audit confirm",
+            Some(&tx),
+            &mut inflight
         ));
+        let ClientMsg::AuditRun { dry, task_id, .. } = rx.try_recv().unwrap() else {
+            panic!("must send dry audit");
+        };
+        assert!(dry);
+        assert!(task_id.is_empty());
+        assert!(!handle_cmd(&mut ui, "/audit", Some(&tx), &mut inflight));
         assert!(!handle_cmd(
             &mut ui,
             "/audit cancel",

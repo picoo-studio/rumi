@@ -1,189 +1,164 @@
-use std::path::Path;
-use std::time::Duration;
+//! `rumi audit`：走官方 hub 审核任务，本机只读查询也经 hub，避免扫到旁路数据目录。
 
 use rumi_core::client::Client;
 
+use crate::audit;
+
 use crate::protocol::{ClientMsg, ServerMsg};
 
-const WAIT: Duration = Duration::from_secs(15);
+const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-#[derive(Default)]
-struct Opts {
-    host: String,
-    port: u16,
-    token: String,
-    data: Option<String>,
-    task: Option<String>,
-    from: Option<String>,
-}
-
-pub(crate) async fn entry(args: &[String]) -> i32 {
-    let mut opts = Opts {
-        host: "127.0.0.1".into(),
-        port: 8787,
-        ..Default::default()
-    };
-    let mut words = Vec::new();
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        let mut val = |flag: &str| it.next().cloned().ok_or_else(|| format!("缺少 {flag}"));
-        let result: Result<(), String> = match arg.as_str() {
-            "-h" | "--help" => {
-                print_help();
-                return 0;
-            }
-            "--host" => val("--host").map(|v| opts.host = v),
-            "--port" => val("--port").and_then(|v| {
-                opts.port = v.parse().map_err(|_| "端口不对".to_string())?;
-                Ok(())
-            }),
-            "--token" => val("--token").map(|v| opts.token = v),
-            "--data" => val("--data").map(|v| opts.data = Some(v)),
-            "--task" => val("--task").map(|v| opts.task = Some(v)),
-            "--from" => val("--from").map(|v| opts.from = Some(v)),
-            other if other.starts_with('-') => Err(format!("未知参数 {other}")),
-            other => {
-                words.push(other.to_string());
-                Ok(())
-            }
-        };
-        if let Err(error) = result {
-            return fail(error);
-        }
-    }
-    let data = crate::cli::data_dir(opts.data.as_deref());
-    match words
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        [] | ["status"] => status(&data),
-        ["show"] => show(&data, None),
-        ["show", id] => show(&data, Some(id)),
-        ["run"] => request(&opts, false).await,
-        ["dry"] => request(&opts, true).await,
-        _ => {
-            print_help();
-            2
-        }
-    }
-}
-
-fn status(data: &Path) -> i32 {
-    match crate::audit::status(data) {
-        Ok(status) => {
-            println!(
-                "watermark={} latest_run={}",
-                status.cursor.watermark_ms,
-                if status.latest_run.is_empty() {
-                    "none"
-                } else {
-                    &status.latest_run
-                }
-            );
-            0
-        }
-        Err(error) => fail(error),
-    }
-}
-
-fn show(data: &Path, id: Option<&str>) -> i32 {
-    match crate::audit::show(data, id) {
-        Ok(report) => {
-            println!(
-                "run={} dry={} scanned={} changed={} watermark={}",
-                report.id,
-                report.options.dry,
-                report.scanned,
-                report.changed,
-                report.next_watermark_ms
-            );
-            if report.findings.is_empty() && report.cards.is_empty() {
-                println!(
-                    "{}",
-                    if report.note.is_empty() {
-                        "无新发现"
-                    } else {
-                        &report.note
-                    }
-                );
-                return 0;
-            }
-            for finding in &report.findings {
-                println!(
-                    "- [{}] {} {}",
-                    finding.task_id, finding.code, finding.summary
-                );
-            }
-            for card in &report.cards {
-                println!("- [{}] {} {}", card.level, card.key, card.title);
-            }
-            0
-        }
-        Err(error) => fail(error),
-    }
-}
-
-async fn request(opts: &Opts, dry: bool) -> i32 {
-    let mut client = match Client::connect_silent(&opts.host, opts.port, &opts.token).await {
-        Ok(client) => client,
-        Err(error) => return fail(error),
-    };
-    match tokio::time::timeout(WAIT, client.recv()).await {
-        Ok(Some(Ok(ServerMsg::Ok { .. }))) => {}
-        Ok(Some(Ok(ServerMsg::Err { message }))) => return fail(format!("进不去: {message}")),
-        _ => return fail("登录没有回应"),
-    }
-    if let Err(error) = client
-        .send(ClientMsg::AuditRun {
-            dry,
-            task: opts.task.clone().unwrap_or_default(),
-            from: opts.from.clone(),
-        })
-        .await
-    {
-        return fail(error);
-    }
-    loop {
-        match tokio::time::timeout(WAIT, client.recv()).await {
-            Ok(Some(Ok(ServerMsg::Sys { text, .. }))) => {
-                println!("{text}");
-                return 0;
-            }
-            Ok(Some(Ok(ServerMsg::Err { message }))) => return fail(message),
-            Ok(Some(Ok(_))) => continue,
-            _ => return fail("hub 没有回应（旧 hub 不认 audit 消息，需升级重启）"),
-        }
-    }
-}
-
-fn fail(error: impl std::fmt::Display) -> i32 {
-    eprintln!("rumi audit: {error}");
-    1
-}
-
-fn print_help() {
+pub fn print_help() {
     println!(
-        "rumi audit status|show [run_id] [--data DIR]\n\
-         rumi audit run|dry [--task ID] [--from 名字] [--host H --port P --token T]\n\
-         \n\
-         run/dry 走 hub 执行增量审计；status/show 只读本地落盘记录。\n\
-         未显式传 --host 时沿用 prefer-hub 注入 host/port/token。"
+        "\
+rumi audit — 按任务日志审核并校准任务，改进编排与策略，必要时沉淀机制
+
+用法
+  rumi audit run [--task ID] [--from 名字]
+  rumi audit dry [--task ID] [--from 名字]
+  rumi audit show [RUN_ID]
+  rumi audit status
+
+说明
+  默认连 prefer-hub（官方 hub），在服务端增量扫描任务记录。
+  不改目标与验收，不自动启动或恢复已取消、需显式启动的任务。
+  日志证明的僵死运行、空转、同一技术错误会先暂停。
+  会话里用 /audit，先预览再 /audit confirm。
+  本命令不改动现有 cron。"
     );
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub async fn entry(raw: &[String]) -> i32 {
+    if raw.iter().any(|a| a == "-h" || a == "--help") || raw.is_empty() {
+        print_help();
+        return 0;
+    }
+    let action = raw[0].as_str();
+    match action {
+        "run" | "dry" | "show" | "status" => {}
+        _ => {
+            eprintln!("未知子命令 {action}。见 rumi audit --help");
+            return 2;
+        }
+    }
+    match parse(raw) {
+        Err(error) => {
+            eprintln!("{error}");
+            2
+        }
+        Ok(req) => match request(req).await {
+            Ok(text) => {
+                if !text.is_empty() {
+                    println!("{text}");
+                }
+                0
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                1
+            }
+        },
+    }
+}
 
-    #[test]
-    fn audit_help_runs() {
-        assert_eq!(
-            tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(entry(&["--help".into()])),
-            0
-        );
+struct Req {
+    msg: ClientMsg,
+    host: String,
+    port: u16,
+    token: String,
+}
+
+fn parse(raw: &[String]) -> Result<Req, String> {
+    let mut host = None;
+    let mut port = None;
+    let mut token = None;
+    let mut data = None;
+    let mut from = None;
+    let mut task_id = String::new();
+    let mut show_id = String::new();
+    let action = raw[0].as_str();
+    let mut it = raw[1..].iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--host" => host = Some(need(arg, it.next())?),
+            "--port" => {
+                let value = need(arg, it.next())?;
+                port = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--port 不是数字: {value}"))?,
+                );
+            }
+            "--token" => token = Some(need(arg, it.next())?),
+            "--data" => data = Some(need(arg, it.next())?),
+            "--from" => from = Some(need(arg, it.next())?),
+            "--task" => task_id = need(arg, it.next())?,
+            flag if flag.starts_with('-') => return Err(format!("未知参数 {flag}")),
+            word if action == "show" && show_id.is_empty() => show_id = word.to_string(),
+            word => return Err(format!("多余参数 {word}")),
+        }
+    }
+    let msg = match action {
+        "run" | "dry" => ClientMsg::AuditRun {
+            dry: action == "dry",
+            task_id,
+            from,
+        },
+        "show" | "status" => ClientMsg::AuditQuery {
+            action: action.into(),
+            id: show_id,
+            from,
+        },
+        _ => unreachable!(),
+    };
+    let _ = data;
+    Ok(Req {
+        msg,
+        host: host.unwrap_or_else(|| "127.0.0.1".into()),
+        port: port.unwrap_or(8787),
+        token: token.unwrap_or_default(),
+    })
+}
+
+fn need(flag: &str, value: Option<&String>) -> Result<String, String> {
+    value
+        .cloned()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("缺少 {flag}"))
+}
+
+async fn request(req: Req) -> Result<String, String> {
+    let mut client = Client::connect_silent(&req.host, req.port, &req.token)
+        .await
+        .map_err(|e| format!("连不上 hub: {e}"))?;
+    match tokio::time::timeout(WAIT, client.recv()).await {
+        Ok(Some(Ok(ServerMsg::Ok { .. }))) => {}
+        Ok(Some(Ok(ServerMsg::Err { message }))) => return Err(format!("进不去: {message}")),
+        _ => return Err("登录没有回应".into()),
+    }
+    client
+        .send(req.msg)
+        .await
+        .map_err(|e| format!("发送失败: {e}"))?;
+    loop {
+        match tokio::time::timeout(WAIT, client.recv()).await {
+            Ok(Some(Ok(ServerMsg::Sys { text, .. }))) => return Ok(text),
+            Ok(Some(Ok(ServerMsg::Err { message }))) => return Err(message),
+            Ok(Some(Ok(_))) => continue,
+            _ => return Err("hub 没有回应（旧 hub 不认 audit 消息，需升级重启）".into()),
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn format_local(data: &std::path::Path, id: &str) -> String {
+    if id.is_empty() {
+        audit::latest_run(data)
+            .map(|run| audit::format_run(&run))
+            .unwrap_or_else(|| "还没有审核记录".into())
+    } else {
+        audit::load_run(data, id)
+            .map(|run| audit::format_run(&run))
+            .unwrap_or_else(|| format!("没有这条审核记录: {id}"))
     }
 }

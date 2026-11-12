@@ -395,12 +395,20 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
-    /// Hub 侧任务审计：增量扫描并按规则保守校准。
+    /// 任务审核。`dry` 只出报告。`task_id` 空则按游标增量扫。旧客户端字段名 `task` 仍可解析。
     AuditRun {
         #[serde(default)]
         dry: bool,
+        #[serde(default, alias = "task")]
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// 查询审核记录。`action` 为 `show` 或 `status`。
+    AuditQuery {
+        action: String,
         #[serde(default)]
-        task: String,
+        id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
@@ -2108,5 +2116,31 @@ mod cron_wire_tests {
         ));
         let msg: ClientMsg = serde_json::from_str(r#"{"t":"cron_save","def":"{}"}"#).unwrap();
         assert!(matches!(msg, ClientMsg::CronSave { from: None, .. }));
+        let msg: ClientMsg =
+            serde_json::from_str(r#"{"t":"audit_run","dry":true,"task_id":"fiction-1"}"#).unwrap();
+        let legacy: ClientMsg =
+            serde_json::from_str(r#"{"t":"audit_run","dry":true,"task":"fiction-1"}"#).unwrap();
+        assert!(matches!(
+            &legacy,
+            ClientMsg::AuditRun { task_id, .. } if task_id == "fiction-1"
+        ));
+        assert!(matches!(
+            msg,
+            ClientMsg::AuditRun {
+                dry: true,
+                task_id,
+                from: None
+            } if task_id == "fiction-1"
+        ));
+        let msg: ClientMsg =
+            serde_json::from_str(r#"{"t":"audit_query","action":"status"}"#).unwrap();
+        assert!(matches!(
+            msg,
+            ClientMsg::AuditQuery {
+                action,
+                id,
+                from: None
+            } if action == "status" && id.is_empty()
+        ));
     }
 }

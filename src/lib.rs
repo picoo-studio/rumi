@@ -1,5 +1,5 @@
 mod agent;
-mod audit;
+pub(crate) mod audit;
 mod audit_cli;
 mod cli;
 mod client;

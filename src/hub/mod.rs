@@ -226,6 +226,32 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                         if gen != 0 && !h.seats.get(&who).is_some_and(|seat| seat.gen == gen) {
                             break;
                         }
+                        if matches!(&m, ClientMsg::AuditQuery { .. }) {
+                            let msg = match h.audit_query(m) {
+                                Ok(text) => ServerMsg::Sys { text, ts: now_ms() },
+                                Err(message) => ServerMsg::Err { message },
+                            };
+                            h.send_to(&who, &msg);
+                            h.deliver_reviews();
+                            continue;
+                        }
+                        if matches!(&m, ClientMsg::AuditRun { .. }) {
+                            match h.begin_audit(&who, m) {
+                                Ok(req) => {
+                                    drop(h);
+                                    let hub = hub.clone();
+                                    tokio::spawn(async move {
+                                        audit::finish(hub, req).await;
+                                    });
+                                    continue;
+                                }
+                                Err(message) => {
+                                    h.send_to(&who, &ServerMsg::Err { message });
+                                    h.deliver_reviews();
+                                    continue;
+                                }
+                            }
+                        }
                         if let Some(request) = h.agent_route_request(&who, &m) {
                             drop(h);
                             let result = crate::agent::local_intent::route(
@@ -299,6 +325,7 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
     out.close();
 }
 
+mod audit;
 mod clear;
 mod cron;
 mod devices;

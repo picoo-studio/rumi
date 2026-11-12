@@ -58,89 +58,6 @@ pub(super) struct State {
     detail_cache_incremental_appends: u64,
 }
 
-pub(super) fn audit(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
-    let raw = arg.trim();
-    if raw == "cancel" {
-        ui.tasks.audit_draft = None;
-        ui.toast = "已取消 /audit 草稿".into();
-        return;
-    }
-    if raw == "confirm" {
-        let Some(draft) = ui.tasks.audit_draft.clone() else {
-            ui.toast = "没有待确认的 /audit 草稿".into();
-            return;
-        };
-        let msg = ClientMsg::AuditRun {
-            dry: draft.dry,
-            task: draft.task,
-            from: (!draft.from.is_empty()).then_some(draft.from),
-        };
-        let result = net
-            .ok_or("没有发出去，请检查连接")
-            .and_then(|tx| tx.try_send(msg).map_err(|_| "没有发出去，请检查连接"));
-        match result {
-            Ok(()) => {
-                ui.tasks.audit_draft = None;
-                ui.toast = "已提交 /audit 请求".into();
-            }
-            Err(message) => {
-                ui.toast = message.into();
-                ui.input = "/audit confirm".into();
-                ui.cursor = ui.input.chars().count();
-            }
-        }
-        return;
-    }
-    let mut dry = false;
-    let mut task = String::new();
-    let mut from = String::new();
-    if raw.is_empty() {
-        from = ui.name.clone();
-    } else {
-        let mut words = raw.split_whitespace().collect::<Vec<_>>();
-        if words.first().is_some_and(|word| *word == "dry") {
-            dry = true;
-            words.remove(0);
-        }
-        if words.len() >= 2 && words[0] == "from" {
-            from = words[1].to_string();
-            task = words[2..].join(" ");
-        } else if !words.is_empty() {
-            task = words.join(" ");
-            from = ui.name.clone();
-        }
-    }
-    let draft = AuditDraft { dry, task, from };
-    let scope = if draft.task.is_empty() {
-        "增量变动 + 当前 blocked"
-    } else {
-        &draft.task
-    };
-    ui.tasks.audit_draft = Some(draft.clone());
-    ui.bubbles.push(Bubble {
-        job_id: None,
-        scope: Scope::Room,
-        peer: None,
-        kind: Kind::Sys,
-        from: RUMI.into(),
-        text: format!(
-            "【/audit 草稿预览｜未提交】\n范围：{scope}\ndry：{}\nfrom：{}\n当前水位：提交后由 hub 侧读取\n\n确认：/audit confirm\n取消：/audit cancel",
-            if draft.dry { "是" } else { "否" },
-            if draft.from.is_empty() {
-                "(默认)".to_string()
-            } else {
-                draft.from
-            },
-        ),
-        status: String::new(),
-        phase: Phase::Done,
-        ts: crate::protocol::now_ms(),
-    });
-    ui.follow = true;
-    ui.scroll = 0;
-    ui.toast = "已生成 /audit 草稿，输入 /audit confirm 提交".into();
-}
-
 struct MergeForm {
     ids: Vec<String>,
     choice: usize,
@@ -157,8 +74,7 @@ struct FixDraft {
 #[derive(Clone)]
 struct AuditDraft {
     dry: bool,
-    task: String,
-    from: String,
+    task_id: String,
 }
 #[derive(Default, Clone)]
 struct AnswerDraft {
@@ -843,6 +759,83 @@ pub(super) fn fix(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: 
     ui.follow = true;
     ui.scroll = 0;
     ui.toast = "已生成 /fix 草稿，输入 /fix confirm 提交".into();
+}
+
+pub(super) fn audit(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
+    let raw = arg.trim();
+    if raw == "cancel" {
+        ui.tasks.audit_draft = None;
+        ui.toast = "已取消 /audit 草稿".into();
+        return;
+    }
+    if raw == "confirm" {
+        let Some(draft) = ui.tasks.audit_draft.clone() else {
+            ui.toast = "没有待确认的 /audit 草稿".into();
+            return;
+        };
+        let msg = ClientMsg::AuditRun {
+            dry: draft.dry,
+            task_id: draft.task_id,
+            from: None,
+        };
+        let result = net
+            .ok_or("没有发出去，请检查连接")
+            .and_then(|tx| tx.try_send(msg).map_err(|_| "没有发出去，请检查连接"));
+        match result {
+            Ok(()) => {
+                ui.tasks.audit_draft = None;
+                ui.toast = "已提交 /audit 审核请求".into();
+            }
+            Err(message) => {
+                ui.toast = message.into();
+                ui.input = "/audit confirm".into();
+                ui.cursor = ui.input.chars().count();
+            }
+        }
+        return;
+    }
+    let dry = raw == "dry" || raw.starts_with("dry ");
+    let task_id = if raw == "dry" {
+        String::new()
+    } else if let Some(rest) = raw.strip_prefix("dry ") {
+        rest.trim().to_string()
+    } else {
+        raw.to_string()
+    };
+    ui.tasks.audit_draft = Some(AuditDraft { dry, task_id });
+    push_audit_preview(ui);
+}
+
+fn push_audit_preview(ui: &mut UiState) {
+    let Some(draft) = ui.tasks.audit_draft.as_ref() else {
+        return;
+    };
+    let mode = if draft.dry {
+        "预演，只出报告"
+    } else {
+        "正式执行：校准已证实的僵死运行和空转，必要时沉淀机制卡"
+    };
+    let scope = if draft.task_id.is_empty() {
+        "范围：按游标增量审核全部有变动或未完成的任务".to_string()
+    } else {
+        format!("范围：只审核任务 {}", draft.task_id)
+    };
+    ui.bubbles.push(Bubble {
+        job_id: None,
+        scope: Scope::Room,
+        peer: None,
+        kind: Kind::Sys,
+        from: RUMI.into(),
+        text: format!(
+            "【/audit 草稿预览｜未提交】\n{scope}\n方式：{mode}\n不改目标与验收，不自动启动或恢复已取消的任务。\n\n确认：/audit confirm\n取消：/audit cancel"
+        ),
+        status: String::new(),
+        phase: Phase::Done,
+        ts: crate::protocol::now_ms(),
+    });
+    ui.follow = true;
+    ui.scroll = 0;
+    ui.toast = "已生成 /audit 草稿，输入 /audit confirm 提交".into();
 }
 
 pub(super) fn toggle(ui: &mut UiState) {

@@ -174,6 +174,7 @@ pub enum SourceKind {
     Api,
     /// 定时任务到点建的任务（submission_id 以 `cron:` 开头）。
     Cron,
+    /// 任务审核跑出来的记录或沉淀卡。
     Audit,
 }
 
