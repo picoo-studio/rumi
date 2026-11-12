@@ -2129,6 +2129,36 @@ mod runner_selection_tests {
             data = inner.data.clone();
             let a = join(&mut inner, "fiction-copper");
             let b = join(&mut inner, "fiction-indigo");
+            let mount_root = data.join("mounts");
+            std::fs::create_dir_all(&mount_root).unwrap();
+            let copper_cwd = mount_root.join("fiction-copper");
+            let indigo_cwd = mount_root.join("fiction-indigo");
+            std::fs::create_dir_all(&copper_cwd).unwrap();
+            std::fs::create_dir_all(&indigo_cwd).unwrap();
+            inner.mounts.insert(
+                RUMI.to_string(),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: copper_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
+            inner.device_mounts.insert(
+                (RUMI.to_string(), "fiction-pilot".into(), "fiction-copper".into()),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: copper_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
+            inner.device_mounts.insert(
+                (RUMI.to_string(), "fiction-pilot".into(), "fiction-indigo".into()),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: indigo_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
             let target_a = crate::protocol::device_agent_target(
                 "fiction-pilot",
                 "fiction-copper",
