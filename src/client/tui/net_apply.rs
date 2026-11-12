@@ -130,6 +130,33 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         ServerMsg::Crons { crons } => {
             ui.tasks.sync_crons(crons);
         }
+        ServerMsg::Audit {
+            run_id,
+            dry,
+            summary,
+        } => {
+            let text = format!(
+                "【/audit 执行结果】\n{} {}\n{}",
+                if dry { "dry" } else { "run" },
+                run_id,
+                summary
+            );
+            park_above_live(
+                ui,
+                Bubble {
+                    job_id: None,
+                    scope: Scope::Room,
+                    peer: None,
+                    kind: Kind::Sys,
+                    from: RUMI.into(),
+                    text,
+                    status: String::new(),
+                    phase: Phase::Done,
+                    ts: crate::protocol::now_ms(),
+                },
+            );
+            ui.toast = "已收到 /audit 结果摘要".into();
+        }
         ServerMsg::Plan {
             job_id,
             scope,

@@ -43,6 +43,7 @@ pub(super) const CMDS: &[(&str, &str, bool)] = &[
     ("name", "起名或改名", true),
     ("agent", "列出、挂载或卸载 agent", true),
     ("fix", "一句话生成修复卡草稿", true),
+    ("audit", "生成审计草稿并确认执行", true),
     ("stop", "停掉当前任务", false),
     ("clear", "清空当前会话", false),
     ("compact", "压缩当前会话上下文", false),

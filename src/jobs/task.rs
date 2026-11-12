@@ -166,6 +166,7 @@ pub enum SourceKind {
     Chat,
     Send,
     Slash,
+    Audit,
     Agent,
     Api,
     /// 定时任务到点建的任务（submission_id 以 `cron:` 开头）。
@@ -187,6 +188,7 @@ impl SourceKind {
             Self::Chat => "chat",
             Self::Send => "send",
             Self::Slash => "slash",
+            Self::Audit => "audit",
             Self::Agent => "agent",
             Self::Api => "api",
             Self::Cron => "cron",
@@ -1220,6 +1222,12 @@ fn read_tool_events(data: &Path, job_id: &str) -> Vec<ToolEvent> {
 }
 
 fn source_of(ev: &JobEvent) -> SourceKind {
+    if ev
+        .submission_id
+        .starts_with(crate::audit::SUBMISSION_PREFIX)
+    {
+        return SourceKind::Audit;
+    }
     if cron_of(ev.submission_id).is_some() {
         return SourceKind::Cron;
     }

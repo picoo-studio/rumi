@@ -442,6 +442,12 @@ impl Inner {
                 };
                 self.send_to(name, &msg);
             }
+            ClientMsg::Audit { action, task, from } => {
+                let from = from.unwrap_or(who);
+                let msg = self.run_audit(&from, action, task);
+                self.send_to(name, &msg);
+                self.publish_tasks();
+            }
             ClientMsg::Task {
                 text,
                 runner,
@@ -1185,6 +1191,19 @@ impl Inner {
                 self.send_to(name, &msg);
                 name.to_string()
             }
+            ClientMsg::Audit { action, task, from } => {
+                let who = from.unwrap_or_default().trim().to_string();
+                let msg = if who.is_empty() {
+                    ServerMsg::Err {
+                        message: "缺少 --from".into(),
+                    }
+                } else {
+                    self.run_audit(&who, action, task)
+                };
+                self.send_to(name, &msg);
+                self.publish_tasks();
+                name.to_string()
+            }
             _ => {
                 self.send_to(
                     name,
@@ -1329,6 +1348,46 @@ impl Inner {
             );
         }
         session.to_string()
+    }
+
+    fn run_audit(
+        &mut self,
+        from: &str,
+        action: crate::protocol::AuditAction,
+        task: Option<String>,
+    ) -> ServerMsg {
+        let from = from.trim().to_string();
+        if from.is_empty() {
+            return ServerMsg::Err {
+                message: "缺少审计发起人".into(),
+            };
+        }
+        let mut active_task_ids = std::collections::HashSet::new();
+        for (job_id, job) in &self.jobs {
+            if !matches!(job.life, Life::Queued | Life::Inflight) || (!job.task && !job.managed) {
+                continue;
+            }
+            if let Some(task_id) = crate::jobs::task::owner(&self.data, job_id) {
+                active_task_ids.insert(task_id);
+            }
+        }
+        let data = self.data.clone();
+        let req = crate::audit::Request {
+            dry: matches!(action, crate::protocol::AuditAction::Dry),
+            from,
+            task,
+        };
+        let result = std::thread::spawn(move || crate::audit::run(&data, req, &active_task_ids))
+            .join()
+            .unwrap_or_else(|_| Err("audit 执行线程异常退出".into()));
+        match result {
+            Ok(run) => ServerMsg::Audit {
+                run_id: run.id,
+                dry: run.dry,
+                summary: run.summary,
+            },
+            Err(message) => ServerMsg::Err { message },
+        }
     }
 
     pub(super) fn resolve_runner(&self, explicit: Option<&str>) -> Result<String, String> {

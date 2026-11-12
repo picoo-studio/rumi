@@ -92,6 +92,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let code = crate::task_cli::entry(&raw[1..]).await;
         std::process::exit(code);
     }
+    if raw.first().map(String::as_str) == Some("audit") {
+        let code = crate::audit_cli::entry(&raw[1..]).await;
+        std::process::exit(code);
+    }
     if raw.first().map(String::as_str) == Some("device") {
         let code = crate::device_cli::entry(&raw[1..]);
         std::process::exit(code);
@@ -207,7 +211,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, String> {
-    let Some(command @ ("send" | "fix" | "aide" | "task" | "cron")) =
+    let Some(command @ ("send" | "fix" | "aide" | "task" | "cron" | "audit")) =
         raw.first().map(String::as_str)
     else {
         return Ok(raw);
@@ -247,7 +251,7 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
         || (command != "send"
             && command != "fix"
             && command != "aide"
-            && matches!(action, None | Some("list" | "show")))
+            && matches!(action, None | Some("list" | "show" | "status")))
     {
         return Ok(raw);
     }
@@ -428,6 +432,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
 命令
   rumi task             查看、控制任务；--help 查看参数
   rumi cron             查看、管理定时任务；--help 查看参数
+  rumi audit            审计任务日志并校准；--help 查看参数
   rumi jobs [ID]        最近派发 / 查看一条记录，rumi log 为别名
   rumi agent pull       从 git 拉取 agent 规则
   rumi agent publish NAME
@@ -450,7 +455,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --token-file FILE     serve/runner 从文件读取口令，不在进程参数中暴露口令
   --data DIR            数据目录，默认 ~/.rumi，也可用 RUMI_DATA
                         客户端未传 --host 时读取其 prefer-hub.json；
-                        含 send、task/cron 联网动作；jobs/log 等本地读取不连 hub。
+                        含 send、task/cron/audit 联网动作；jobs/log 等本地读取不连 hub。
                         未配置 host 时默认 127.0.0.1，serve 不读取偏好
 
 客户端选项
@@ -1241,7 +1246,7 @@ mod tests {
             r#"{"host":"pool.example.invalid","port":18787,"token":"fictional-token"}"#,
         )
         .unwrap();
-        for command in ["send", "fix", "aide", "task", "cron"] {
+        for command in ["send", "fix", "aide", "task", "cron", "audit"] {
             let args = preferred_subcommand_args(&dir, &[command, "run", "fictional-id"]).unwrap();
             assert_eq!(
                 &args[args.len() - 6..],
@@ -1312,6 +1317,7 @@ mod tests {
             vec!["task", "answer", "fictional-id", "--text", "--help"],
             vec!["task", "pause", "fictional-id", "--json"],
             vec!["cron", "update", "fictional-id", "--json", "--host"],
+            vec!["audit", "run", "--task", "--help"],
         ] {
             let args = preferred_subcommand_args(&dir, &flags).unwrap();
             assert_eq!(&args[args.len() - 2..], ["--token", "fictional-token"]);
@@ -1328,6 +1334,8 @@ mod tests {
             vec!["task", "list"],
             vec!["task", "--json", "show", "fictional-id"],
             vec!["cron", "show", "fictional-id"],
+            vec!["audit", "status"],
+            vec!["audit", "show", "fictional-id"],
             vec!["jobs"],
             vec!["log", "fictional-id"],
             vec!["serve"],

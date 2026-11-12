@@ -1,4 +1,6 @@
 mod agent;
+mod audit;
+mod audit_cli;
 mod cli;
 mod client;
 mod cron_cli;

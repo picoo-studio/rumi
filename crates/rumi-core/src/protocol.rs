@@ -395,6 +395,14 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// 触发任务日志审计；run 会校准，dry 只产出报告。
+    Audit {
+        action: AuditAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
 }
 
 /// One named copilot in the room. `state` is `mounted`, `online`, or `ready`.
@@ -645,6 +653,19 @@ pub enum ServerMsg {
     Crons {
         crons: Vec<CronItem>,
     },
+    /// 审计执行结果摘要；详情落盘到 log/audit/runs/<id>.json。
+    Audit {
+        run_id: String,
+        dry: bool,
+        summary: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditAction {
+    Run,
+    Dry,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
