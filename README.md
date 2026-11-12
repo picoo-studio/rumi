@@ -371,6 +371,15 @@ cargo build --release
 ./target/release/rumi serve --host 0.0.0.0 --port 8787 --token secret
 ```
 
+已安装 `rumi` 时，可后台启动 Hub，关闭终端后仍运行：
+
+```sh
+nohup rumi serve --host 127.0.0.1 --port 8787 > "$HOME/rumi-hub.log" 2>&1 &
+```
+
+查看日志：`tail -f ~/rumi-hub.log`。停止 Hub：`kill <启动时显示的进程号>`。
+其他设备需要连接时，将 `127.0.0.1` 改为 `0.0.0.0`；原有 `--token`、`--data` 参数需照带。
+
 On the Mac that should run Copilot and apply edits, join with `--edit` (the default):
 
 ```sh
