@@ -51,14 +51,14 @@ impl Tool for Devices {
     }
 
     fn description(&self) -> &'static str {
-        "Manage devices on the current Rumi hub directly. action=list returns connected devices and exact agent targets; ping requires a target and waits for that device's round-trip receipt; assign requires target and text and returns a queued job id, not completion. Copy targets from list; never broadcast to a user or infer connectivity from presence. Routine list/ping needs no extra confirmation."
+        "Manage devices on the current Rumi hub directly. action=list returns connected devices and exact agent targets; ping and connection_status require an exact target and wait for its round-trip receipt; assign requires target and text and returns a queued job id, not completion. Copy targets from list; never broadcast to a user or infer connectivity from presence."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type":"object","additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["list","ping","assign"]},
+                "action":{"type":"string","enum":["list","ping","assign","connection_status"]},
                 "target":{"type":"string","description":"Copy an exact device or agent target from list for ping; assign requires an agent target"},
                 "text":{"type":"string","description":"Task text; required only for assign"}
             },
@@ -67,8 +67,13 @@ impl Tool for Devices {
     }
 
     fn call(&self, args: &Value) -> Result<Value, String> {
-        let args: Args = serde_json::from_value(args.clone())
-            .map_err(|error| format!("设备工具参数无效：{error}"))?;
+        let mut args = args.clone();
+        let status = args.get("action").and_then(Value::as_str) == Some("connection_status");
+        if status {
+            args["action"] = json!("ping");
+        }
+        let args: Args =
+            serde_json::from_value(args).map_err(|error| format!("设备工具参数无效：{error}"))?;
         if args.action != DeviceAction::List && args.target.trim().is_empty() {
             return Err("设备工具缺少 target；请从 list 复制精确目标".into());
         }
@@ -83,8 +88,41 @@ impl Tool for Devices {
         let connection = CONNECTION
             .get()
             .ok_or("当前进程没有 Rumi 连接，设备工具不可用")?;
-        request(connection, args)
+        let result = request(connection, args)?;
+        if status {
+            Ok(json!({"hub_authenticated":true,"device":result}))
+        } else {
+            Ok(result)
+        }
     }
+}
+
+pub(crate) fn connection_status(data: &std::path::Path, target: &str) -> Result<Value, String> {
+    if target.trim().is_empty() {
+        return Err("连接状态需要从设备列表取得精确 target".into());
+    }
+    let hub = crate::client::device::load_preferred_hub(data)?;
+    let host = hub.host.ok_or("未配置 Hub 地址，不能验证目标 Hub")?;
+    let connection = Connection {
+        host,
+        port: hub.port.unwrap_or(8787),
+        token: hub.token.unwrap_or_default(),
+        owner: Mutex::new(String::new()),
+    };
+    let target = target.to_owned();
+    let result = std::thread::spawn(move || {
+        request(
+            &connection,
+            Args {
+                action: DeviceAction::Ping,
+                target,
+                text: String::new(),
+            },
+        )
+    })
+    .join()
+    .map_err(|_| "连接状态检查线程异常退出".to_string())??;
+    Ok(json!({"hub_authenticated":true,"device":result}))
 }
 
 fn request(connection: &Connection, args: Args) -> Result<Value, String> {
@@ -157,6 +195,8 @@ mod tests {
             json!({}),
             json!({"action":"other"}),
             json!({"action":"ping"}),
+            json!({"action":"connection_status"}),
+            json!({"action":"connection_status","target":"alice/desk","text":"ignored"}),
             json!({"action":"assign","target":"alice/desk/alice"}),
             json!({"action":"list","text":"do not ignore"}),
             json!({"action":"list","token":"do not accept credentials"}),
@@ -235,6 +275,45 @@ mod tests {
             .to_string();
         let physical = listed["devices"][0]["target"].as_str().unwrap().to_string();
         assert_eq!(target, "alice/desk/alice");
+
+        std::fs::write(
+            dir.join("prefer-hub.json"),
+            json!({"host":"127.0.0.1","port":port,"token":"test-secret"}).to_string(),
+        )
+        .unwrap();
+        let status_dir = dir.clone();
+        let status_target = physical.clone();
+        let status =
+            tokio::task::spawn_blocking(move || connection_status(&status_dir, &status_target));
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(2), agent.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let ServerMsg::DevicePing { id } = message {
+                agent.send(ClientMsg::DevicePong { id }).await.unwrap();
+                break;
+            }
+        }
+        let status = status.await.unwrap().unwrap();
+        assert_eq!(status["hub_authenticated"], true);
+        assert_eq!(status["device"]["acknowledged"], true);
+
+        std::fs::write(
+            dir.join("prefer-hub.json"),
+            json!({"host":"127.0.0.1","port":port,"token":"wrong-test-secret"}).to_string(),
+        )
+        .unwrap();
+        let status_dir = dir.clone();
+        let status_target = physical.clone();
+        let error = tokio::task::spawn_blocking(move || {
+            connection_status(&status_dir, &status_target)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(!error.contains("wrong-test-secret"), "{error}");
 
         let conn = connection();
         let assigned = tokio::task::spawn_blocking(move || {

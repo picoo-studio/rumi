@@ -97,6 +97,23 @@ pub(crate) fn entry(args: &[String]) -> i32 {
             }
             0
         }
+        "connection-status" => {
+            if !role.is_empty() || !roles.is_empty() {
+                eprintln!("connection-status 不接受 --role 或 --roles");
+                return 1;
+            }
+            let dir = crate::cli::data_dir(data.as_deref());
+            match crate::agent::tools::devices::connection_status(&dir, &device) {
+                Ok(result) => {
+                    println!("{result}");
+                    0
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            }
+        }
         "role" => {
             let dir = crate::cli::data_dir(data.as_deref());
             match subaction {
@@ -177,7 +194,7 @@ pub(crate) fn entry(args: &[String]) -> i32 {
         }
         _ => {
             eprintln!(
-                "用法: rumi device sync [--data DIR]\n      rumi device list [--data DIR]\n      rumi device role <set|add|remove> ..."
+                "用法: rumi device sync [--data DIR]\n      rumi device list [--data DIR]\n      rumi device connection-status --device TARGET [--data DIR]\n      rumi device role <set|add|remove> ..."
             );
             1
         }

@@ -443,6 +443,8 @@ rumi — 多客户端聊天室，驱动本机 Copilot
                         发布指定 agent 规则
   rumi device sync      从 Tailscale 同步设备到 rumi 配置
   rumi device list      查看设备配置与 roles
+  rumi device connection-status --device TARGET [--data DIR]
+                        验证已配置 Hub 的认证及目标设备回执
   rumi device role ...  设置设备 roles（如 rumi-dev）
   rumi service ...      安装/卸载/查看本机 launchd 守护（hub/runner）
   rumi evidence         管理证据（get/put/list/expire）；--help 查看参数

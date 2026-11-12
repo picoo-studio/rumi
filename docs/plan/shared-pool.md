@@ -69,6 +69,12 @@ Duty 只描述职责语义；Place（cwd/context）按领取任务的执行设�
 不要手拼或硬编码 `person/device/rumi`，更不能用用户广播替代设备定向派发。
 `assign` 返回 job_id 仅表示入队，不表示执行完成。
 
+检查已配置的 Hub 与精确设备目标时，可在本机运行
+`rumi device connection-status --device 'person/device/agent' --data DIR`；
+该命令读取该数据目录的 Hub 地址和口令，并要求定向 ping 回执。
+工具 `rumi_devices` 的 `connection_status` 动作在当前 Hub 上做同样的检查。
+这只是连接诊断，不建立隧道，也不切换或重启 Runner。
+
 ## 验收清单
 
 - 虚构 prefer-hub 文件能被加载；无文件/空配置保持默认。
