@@ -170,12 +170,11 @@ pub enum SourceKind {
     Chat,
     Send,
     Slash,
+    Audit,
     Agent,
     Api,
     /// 定时任务到点建的任务（submission_id 以 `cron:` 开头）。
     Cron,
-    /// 任务审核跑出来的记录或沉淀卡。
-    Audit,
 }
 
 /// 定时任务派发的 submission_id 前缀：`cron:<cron_id>:<run_id>`。
@@ -194,10 +193,10 @@ impl SourceKind {
             Self::Chat => "chat",
             Self::Send => "send",
             Self::Slash => "slash",
+            Self::Audit => "audit",
             Self::Agent => "agent",
             Self::Api => "api",
             Self::Cron => "cron",
-            Self::Audit => "audit",
         }
     }
 }

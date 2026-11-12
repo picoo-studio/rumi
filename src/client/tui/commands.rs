@@ -557,6 +557,14 @@ mod boundary_tests {
     }
 
     #[test]
+    fn slash_audit_confirm_without_draft_shows_hint() {
+        let mut ui = sample();
+        let mut inflight = None;
+        handle_cmd(&mut ui, "/audit confirm", None, &mut inflight);
+        assert_eq!(ui.toast, "没有待确认的 /audit 草稿");
+    }
+
+    #[test]
     fn clear_opens_a_fresh_column() {
         let (tx, mut rx) = mpsc::channel(1);
         let mut ui = sample();

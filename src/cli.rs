@@ -1321,6 +1321,7 @@ mod tests {
             vec!["task", "answer", "fictional-id", "--text", "--help"],
             vec!["task", "pause", "fictional-id", "--json"],
             vec!["cron", "update", "fictional-id", "--json", "--host"],
+            vec!["audit", "run", "--task", "--help"],
         ] {
             let args = preferred_subcommand_args(&dir, &flags).unwrap();
             assert_eq!(&args[args.len() - 2..], ["--token", "fictional-token"]);
@@ -1337,6 +1338,8 @@ mod tests {
             vec!["task", "list"],
             vec!["task", "--json", "show", "fictional-id"],
             vec!["cron", "show", "fictional-id"],
+            vec!["audit", "status"],
+            vec!["audit", "show", "fictional-id"],
             vec!["jobs"],
             vec!["log", "fictional-id"],
             vec!["serve"],
