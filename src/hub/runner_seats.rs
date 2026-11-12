@@ -292,7 +292,7 @@ mod tests {
                 AskFlags::task(None),
             )
             .unwrap();
-        assert_eq!(inner.jobs[&id].life, Life::Queued);
+        assert!(matches!(inner.jobs[&id].life, Life::Queued));
         assert!(!frames(&out).iter().any(|message| matches!(
             message, ServerMsg::Job { job_id, .. } if job_id == &id
         )));
