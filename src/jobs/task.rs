@@ -955,6 +955,20 @@ fn append_progress_event(rec: &mut TaskRecord, job_id: &str, text: &str, ts: u64
     Some(n)
 }
 
+fn is_elapsed_seconds_tick(token: &str) -> bool {
+    token
+        .strip_suffix('s')
+        .is_some_and(|seconds| !seconds.is_empty() && seconds.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_aide_wait_tick(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some((prefix, token)) = trimmed.rsplit_once(' ') else {
+        return false;
+    };
+    prefix.trim_end() == "AIDE 内建等待" && is_elapsed_seconds_tick(token)
+}
+
 fn update_step_checks(rec: &mut TaskRecord, now: u64) {
     if rec.acceptance_result.is_empty() {
         return;
@@ -1043,6 +1057,9 @@ pub fn on_progress(data: &Path, job_id: &str, text: &str) {
     };
     let text = crate::agent::job_loop::progress_text(text);
     if text.is_empty() {
+        return;
+    }
+    if is_aide_wait_tick(&text) {
         return;
     }
     let now = crate::protocol::now_ms();
@@ -4118,6 +4135,17 @@ mod tests {
         assert_eq!(rec.events[0].title, "当前：读取文件 src/main.rs");
         assert_eq!(rec.events[0].status, StepStatus::Running);
         assert_eq!(rec.events[0].job_id, "p-1");
+    }
+
+    #[test]
+    fn aide_wait_tick_progress_does_not_persist_step_or_event() {
+        let data = tmp("aide-wait-tick");
+        on_job(&data, &ev("w-1", "", "inflight", "task")).unwrap();
+        on_progress(&data, "w-1", "AIDE 内建等待 1s");
+        on_progress(&data, "w-1", "AIDE 内建等待 2s");
+        let rec = load(&data, "w-1").unwrap();
+        assert!(rec.events.is_empty());
+        assert!(rec.steps.is_empty());
     }
 
     #[test]
