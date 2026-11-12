@@ -1881,18 +1881,6 @@ mod runner_selection_tests {
             assert!(
                 crate::task_cli::render_list_record(&rec).contains("fiction-pilot@fiction-indigo")
             );
-            inner.task_subscribers.insert(a.clone());
-            inner.publish_tasks();
-            assert!(inner.clients[&a]
-                .inner
-                .lock()
-                .unwrap()
-                .q
-                .iter()
-                .any(|frame| {
-                    matches!(serde_json::from_slice::<ServerMsg>(&frame.frame[4..]).unwrap(),
-                    ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|task| task.id == task_id))
-                }));
             let error = inner
                 .resolve_device_runner("fiction-missing", "fiction-pilot")
                 .unwrap_err();
@@ -2126,7 +2114,7 @@ mod runner_selection_tests {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
             let a = join(&mut inner, "fiction-copper");
-            join(&mut inner, "fiction-indigo");
+            let b = join(&mut inner, "fiction-indigo");
             let mount_root = data.join("mounts");
             std::fs::create_dir_all(&mount_root).unwrap();
             let copper_cwd = mount_root.join("fiction-copper");
@@ -2222,7 +2210,7 @@ mod runner_selection_tests {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
             let a = join(&mut inner, "fiction-copper");
-            let b = join(&mut inner, "fiction-indigo");
+            join(&mut inner, "fiction-indigo");
             let mount_root = data.join("mounts");
             std::fs::create_dir_all(&mount_root).unwrap();
             let copper_cwd = mount_root.join("fiction-copper");

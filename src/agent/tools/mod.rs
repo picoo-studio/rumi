@@ -11,7 +11,7 @@
 pub(crate) mod devices;
 mod echo;
 pub(crate) mod plan;
-mod tailscale;
+pub(crate) mod tailscale;
 pub(crate) mod workflow;
 
 use serde_json::{json, Value};

@@ -11,6 +11,8 @@ pub(crate) fn entry(args: &[String]) -> i32 {
     let mut device = String::new();
     let mut role = String::new();
     let mut roles = String::new();
+    let mut local_port = None;
+    let mut remote_port = None;
     let mut i = 0usize;
     if let Some(first) = args.first() {
         if !first.starts_with('-') {
@@ -56,12 +58,30 @@ pub(crate) fn entry(args: &[String]) -> i32 {
                 }
                 roles = args[i].clone();
             }
+            "--local-port" | "--remote-port" => {
+                let flag = args[i].as_str();
+                i += 1;
+                let port = args.get(i).and_then(|value| value.parse::<u16>().ok());
+                if port.is_none() || port == Some(0) {
+                    eprintln!("{flag} 须为 1-65535");
+                    return 1;
+                }
+                if flag == "--local-port" {
+                    local_port = port;
+                } else {
+                    remote_port = port;
+                }
+            }
             other => {
                 eprintln!("未知参数 {other}");
                 return 1;
             }
         }
         i += 1;
+    }
+    if action != "tunnel-connect" && (local_port.is_some() || remote_port.is_some()) {
+        eprintln!("端口参数仅用于 tunnel-connect");
+        return 1;
     }
     match action {
         "sync" => {
@@ -101,6 +121,24 @@ pub(crate) fn entry(args: &[String]) -> i32 {
             if !role.is_empty() || !roles.is_empty() {
                 eprintln!("connection-status 不接受 --role 或 --roles");
                 return 1;
+            }
+            "tunnel-connect" | "tunnel-status" => {
+                let dir = crate::cli::data_dir(data.as_deref());
+                let result = if action == "tunnel-status" {
+                    if !device.is_empty() || local_port.is_some() || remote_port.is_some() || !role.is_empty() || !roles.is_empty() {
+                        Err("tunnel-status 不接受这些参数".into())
+                    } else {
+                        crate::hub_tunnel::status(&dir)
+                    }
+                } else if device.is_empty() || local_port.is_none() || remote_port.is_none() || !role.is_empty() || !roles.is_empty() {
+                    Err("tunnel-connect 需要 --device、--local-port 和 --remote-port".into())
+                } else {
+                    crate::hub_tunnel::connect(&dir, &device, local_port.unwrap(), remote_port.unwrap())
+                };
+                match result {
+                    Ok(value) => { println!("{value}"); 0 }
+                    Err(error) => { eprintln!("{error}"); 1 }
+                }
             }
             let dir = crate::cli::data_dir(data.as_deref());
             match crate::agent::tools::devices::connection_status(&dir, &device) {
