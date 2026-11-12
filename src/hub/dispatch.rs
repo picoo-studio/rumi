@@ -1368,35 +1368,75 @@ impl Inner {
         self.resolve_runner_for_resources(explicit, &[])
     }
 
+    fn resolve_unqualified_room_runner(
+        &self,
+        host: &str,
+        text: &str,
+        resources: &[String],
+    ) -> Result<(String, Option<String>), String> {
+        let (hinted, from_sender_device) = self.hinted_runner_for_unqualified_room(host, text)?;
+        if from_sender_device {
+            let Some(preferred) = hinted.as_deref() else {
+                return self
+                    .resolve_runner_for_resources(None, resources)
+                    .map(|runner| (runner, None));
+            };
+            if let Some(reason) = self.sender_device_fallback_reason(preferred) {
+                let fallback = self.resolve_runner_for_resources(None, resources)?;
+                return Ok((fallback, Some(reason)));
+            }
+        }
+        self.resolve_runner_for_resources(hinted.as_deref(), resources)
+            .map(|runner| (runner, None))
+    }
+
+    fn sender_device_fallback_reason(&self, runner: &str) -> Option<String> {
+        let host = self.runner_host(runner).filter(|host| self.clients.contains_key(host));
+        let Some(host) = host else {
+            return Some("本机设备不在线，已按现有规则回落派发".into());
+        };
+        let limit = match self.node_background_limit(&host) {
+            Ok(limit) => limit,
+            Err(error) => {
+                return Some(format!("本机执行位配置异常（{error}），已按现有规则回落派发"));
+            }
+        };
+        if self.node_background_count(&host) >= limit {
+            return Some("本机无空槽，已按现有规则回落派发".into());
+        }
+        None
+    }
+
     fn hinted_runner_for_unqualified_room(
         &self,
         host: &str,
         text: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<(Option<String>, bool), String> {
         if let Some(explicit) = self.explicit_runner_hint_from_text(text)? {
-            return Ok(Some(explicit));
+            return Ok((Some(explicit), false));
         }
         if let Some(device) = self.link_device_hint(host, text)? {
-            return Ok(Some(crate::protocol::device_agent_target(
-                "*", &device, RUMI,
-            )));
+            return Ok((
+                Some(crate::protocol::device_agent_target("*", &device, RUMI)),
+                false,
+            ));
         }
         if let Some(device) = self.identity_device_hint(host, text)? {
-            return Ok(Some(crate::protocol::device_agent_target(
-                "*", &device, RUMI,
-            )));
+            return Ok((
+                Some(crate::protocol::device_agent_target("*", &device, RUMI)),
+                false,
+            ));
         }
         let Some(seat) = self.seats.get(host) else {
-            return Ok(None);
+            return Ok((None, false));
         };
         if seat.device.trim().is_empty() {
-            return Ok(None);
+            return Ok((None, false));
         }
-        Ok(Some(crate::protocol::device_agent_target(
-            "*",
-            &seat.device,
-            RUMI,
-        )))
+        Ok((
+            Some(crate::protocol::device_agent_target("*", &seat.device, RUMI)),
+            true,
+        ))
     }
 
     fn explicit_runner_hint_from_text(&self, text: &str) -> Result<Option<String>, String> {
