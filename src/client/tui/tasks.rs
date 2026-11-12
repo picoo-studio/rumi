@@ -9183,6 +9183,48 @@ mod tests {
     }
 
     #[test]
+    fn waiting_task_stays_in_running_group_and_keeps_pause_control() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync(vec![
+            task("done", "done"),
+            task("failed", "failed"),
+            task("waiting", "waiting"),
+        ]);
+        let order: Vec<_> = ui
+            .tasks
+            .records
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect();
+        assert_eq!(order, ["waiting", "done", "failed"]);
+        let records = ui.tasks.records.iter().collect::<Vec<_>>();
+        assert_eq!(
+            ui.tasks.list_rows(&records),
+            [
+                ListRow::Header("运行中"),
+                ListRow::Task(0),
+                ListRow::Blank,
+                ListRow::Header("已结束"),
+                ListRow::Task(1),
+                ListRow::Task(2),
+            ]
+        );
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.selected = Some("waiting".into());
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = text(&terminal);
+        assert!(rendered.contains("␣ 暂停"), "{rendered}");
+        assert_eq!(ui.tasks.records[0].status, "waiting");
+        for status in ["done", "accepted", "failed", "error"] {
+            assert_eq!(super::super::task_view::group(status), 3);
+            assert!(super::super::task_view::toggle_action(status).is_err());
+        }
+    }
+
+    #[test]
     fn list_groups_in_order_with_dim_headers_and_ended_has_no_actions() {
         let mut ui = super::super::tests::sample();
         let mut done = task("d", "accepted");

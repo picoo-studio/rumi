@@ -1055,7 +1055,7 @@ pub fn on_progress(data: &Path, job_id: &str, text: &str) {
         return;
     };
     let text = crate::agent::job_loop::progress_text(text);
-    if text.is_empty() {
+    if super::step_summary::progress_text(&text).is_empty() {
         return;
     }
     if is_aide_wait_tick(&text) {

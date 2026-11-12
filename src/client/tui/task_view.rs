@@ -7,7 +7,7 @@ use crate::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo};
 pub(super) fn group(status: &str) -> usize {
     match status {
         "blocked" => 0,
-        "inflight" | "running" | "tool-wait" => 1,
+        "inflight" | "running" | "tool-wait" | "waiting" => 1,
         "queued" | "planned" | "scheduled" | "paused" | "cancelled" => 2,
         _ => 3,
     }
@@ -775,7 +775,7 @@ pub(super) fn detail(
 #[cfg(test)]
 pub(super) fn actions(status: &str) -> Vec<(TaskAction, &'static str)> {
     match status {
-        "inflight" | "running" | "tool-wait" => vec![(TaskAction::Pause, "暂停 ␣")],
+        "inflight" | "running" | "tool-wait" | "waiting" => vec![(TaskAction::Pause, "暂停 ␣")],
         "paused" | "blocked" => vec![(TaskAction::Resume, "继续 ␣")],
         "planned" | "queued" => vec![(TaskAction::Start, "启动 ␣")],
         "cancelled" => vec![(TaskAction::Start, "重启 ␣")],
@@ -786,7 +786,7 @@ pub(super) fn actions(status: &str) -> Vec<(TaskAction, &'static str)> {
 /// 空格：运行中→暂停；paused/blocked→继续；planned/queued→启动；cancelled→重启。
 pub(super) fn toggle_action(status: &str) -> Result<TaskAction, &'static str> {
     match status {
-        "inflight" | "running" | "tool-wait" => Ok(TaskAction::Pause),
+        "inflight" | "running" | "tool-wait" | "waiting" => Ok(TaskAction::Pause),
         "paused" | "blocked" => Ok(TaskAction::Resume),
         "planned" | "queued" | "cancelled" => Ok(TaskAction::Start),
         "done" | "accepted" => Err("任务已结束，没有可暂停或继续的"),
@@ -942,6 +942,7 @@ mod tests {
             "inflight",
             "running",
             "tool-wait",
+            "waiting",
             "queued",
             "planned",
             "scheduled",
@@ -951,7 +952,7 @@ mod tests {
             "error",
         ];
         let groups: Vec<_> = statuses.iter().map(|status| group(status)).collect();
-        assert_eq!(groups, [0, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3]);
+        assert_eq!(groups, [0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3]);
         assert_eq!(GROUPS, ["待决", "运行中", "待开始", "已结束"]);
         let (rows, at) = list_rows(&statuses);
         let headers: Vec<_> = rows
@@ -962,7 +963,7 @@ mod tests {
             })
             .collect();
         assert_eq!(headers, GROUPS);
-        assert_eq!(at, [1, 4, 5, 6, 9, 10, 11, 12, 13, 16, 17]);
+        assert_eq!(at, [1, 4, 5, 6, 7, 10, 11, 12, 13, 14, 17, 18]);
         for (index, row) in at.iter().enumerate() {
             assert_eq!(rows[*row], ListRow::Task(index));
         }
@@ -2288,6 +2289,7 @@ mod tests {
     #[test]
     fn space_toggles_by_status() {
         assert_eq!(toggle_action("inflight"), Ok(TaskAction::Pause));
+        assert_eq!(toggle_action("waiting"), Ok(TaskAction::Pause));
         assert_eq!(toggle_action("paused"), Ok(TaskAction::Resume));
         assert_eq!(toggle_action("blocked"), Ok(TaskAction::Resume));
         assert_eq!(toggle_action("planned"), Ok(TaskAction::Start));
@@ -2298,6 +2300,7 @@ mod tests {
             ("inflight", TaskAction::Pause, "暂停 ␣"),
             ("running", TaskAction::Pause, "暂停 ␣"),
             ("tool-wait", TaskAction::Pause, "暂停 ␣"),
+            ("waiting", TaskAction::Pause, "暂停 ␣"),
             ("paused", TaskAction::Resume, "继续 ␣"),
             ("blocked", TaskAction::Resume, "继续 ␣"),
             ("planned", TaskAction::Start, "启动 ␣"),

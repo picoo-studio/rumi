@@ -194,6 +194,9 @@ impl TurnClock {
         match self.active.values().min_by_key(|(started, _)| *started) {
             Some((started, label)) => {
                 let name = label.trim();
+                if name.ends_with("send_aide_message") {
+                    return "正在发送 AIDE 消息".into();
+                }
                 let elapsed = started.elapsed().as_secs();
                 if name.is_empty() {
                     format!("工具 {}s", elapsed)
@@ -638,9 +641,13 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
     } else {
         None
     };
-    let keyword = arg_str(data, "session_id")
-        .and_then(|session| crate::agent::aide_poll::target(name, &session))
-        .or_else(|| tool_keyword(data, name, &command));
+    let keyword = if name.ends_with("send_aide_message") {
+        Some("send_aide_message".into())
+    } else {
+        arg_str(data, "session_id")
+            .and_then(|session| crate::agent::aide_poll::target(name, &session))
+            .or_else(|| tool_keyword(data, name, &command))
+    };
     ToolRun {
         label,
         keyword,
@@ -651,6 +658,14 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
 }
 
 fn tool_status(run: &ToolRun, elapsed: Option<Duration>, fallback: &'static str) -> String {
+    if run.keyword.as_deref() == Some("send_aide_message") {
+        return if elapsed.is_some() {
+            "正在等模型（inflight）"
+        } else {
+            "正在发送 AIDE 消息"
+        }
+        .into();
+    }
     let action = short_action(run.label, fallback);
     let mut target = tool_target(run, fallback);
     if matches!(action, "检索" | "执行" | "调用") && (target.is_empty() || target == action) {
@@ -3031,6 +3046,137 @@ mod tests {
         let resolved_from_cache = resolve_spawn_bin(Path::new(&bin_name)).unwrap();
         assert_eq!(resolved_from_cache, bin);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn aide_send_status_has_no_timer_and_preserves_execution_deadline() {
+        let mut clock = TurnClock::new(Instant::now());
+        clock.begin();
+        clock.observe(&json!({
+            "type": "external_tool.requested",
+            "data": {"toolCallId": "send", "toolName": "max-bridge-send_aide_message"}
+        }));
+        clock.active.get_mut("send").unwrap().0 = Instant::now() - Duration::from_secs(51);
+        let deadline = clock.deadline(TurnBudget::default()).0;
+        assert_eq!(clock.status(), "正在发送 AIDE 消息");
+        assert_eq!(clock.status(), "正在发送 AIDE 消息");
+        assert_eq!(clock.deadline(TurnBudget::default()).0, deadline);
+        assert!(
+            matches!(clock.execution(), crate::protocol::ExecutionState::ToolWait { tool, .. }
+            if tool == "max-bridge-send_aide_message")
+        );
+        clock.observe(&json!({
+            "type": "tool.execution_complete", "data": {"toolCallId": "send"}
+        }));
+        assert_eq!(clock.execution(), crate::protocol::ExecutionState::Running);
+    }
+
+    #[test]
+    fn aide_send_keeps_one_task_record_without_progress_ticks() {
+        use crate::jobs::task;
+        use crate::protocol::{StepStatus, TaskStep};
+
+        for name in ["send_aide_message", "max-bridge-send_aide_message"] {
+            for (success, result, status) in [
+                (Some(true), "过", StepStatus::Done),
+                (Some(false), "失败", StepStatus::Failed),
+                (None, "未确认", StepStatus::Pending),
+            ] {
+                for planned in [false, true] {
+                    let data = crate::test_util::scratch();
+                    let mut rec = task::on_job(
+                        &data,
+                        &task::JobEvent {
+                            id: "send-job",
+                            from: "alice",
+                            runner: "worker",
+                            phase: "inflight",
+                            text: "发送消息",
+                            kind: "task",
+                            scope: "room",
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    if planned {
+                        rec.steps.push(TaskStep {
+                            n: 1,
+                            title: "发送消息".into(),
+                            status: StepStatus::Running,
+                            ..Default::default()
+                        });
+                        task::save(&data, &rec).unwrap();
+                    }
+                    let mut acc = Acc::default();
+                    let mut events = Vec::new();
+                    feed(
+                        &mut acc,
+                        &json!({
+                            "type": "tool.execution_start",
+                            "data": {"toolCallId": "send", "toolName": name,
+                                "arguments": {"session_id": "PRIVATE", "message": "PRIVATE"}}
+                        })
+                        .to_string(),
+                        &mut events,
+                    );
+                    acc.tools.get_mut("send").unwrap().started =
+                        Some(Instant::now() - Duration::from_secs(51));
+                    for _ in 0..3 {
+                        task::on_progress(&data, "send-job", "正在发送 AIDE 消息");
+                    }
+                    feed(
+                        &mut acc,
+                        &json!({
+                            "type": "tool.execution_complete",
+                            "data": {"toolCallId": "send", "success": success}
+                        })
+                        .to_string(),
+                        &mut events,
+                    );
+                    let mut receipts = 0;
+                    for event in events {
+                        match event {
+                            Ev::Status(text) => {
+                                assert!(
+                                    matches!(
+                                        text.as_str(),
+                                        "正在发送 AIDE 消息" | "正在等模型（inflight）"
+                                    ),
+                                    "{text}"
+                                );
+                                task::on_progress(&data, "send-job", &text);
+                            }
+                            Ev::ToolEvent {
+                                action,
+                                target,
+                                result,
+                            } => {
+                                receipts += 1;
+                                task::record_tool_event(
+                                    &data, "send-job", &action, &target, &result, "worker",
+                                )
+                                .unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(receipts, 1);
+                    let rec = task::load(&data, "send-job").unwrap();
+                    assert_eq!(rec.events.len(), 1);
+                    assert_eq!(rec.events[0].title, "调用 send_aide_message");
+                    assert_eq!(rec.events[0].summary, result);
+                    assert_eq!(rec.events[0].status, status);
+                    if planned {
+                        assert_eq!(rec.steps.len(), 1);
+                        assert_eq!(
+                            rec.steps[0].summary,
+                            format!("调用 send_aide_message · {result}")
+                        );
+                    }
+                    std::fs::remove_dir_all(data).unwrap();
+                }
+            }
+        }
     }
 
     #[test]
