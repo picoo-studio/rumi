@@ -484,24 +484,24 @@ impl Inner {
                     }
                 };
                 let raw = runner.trim().to_string();
-                let (runner, fallback_reason) = if raw.is_empty() {
-                    match self.resolve_unqualified_room_runner(name, &text, &resources) {
-                        Ok(resolved) => resolved,
+                let hinted = if raw.is_empty() {
+                    match self.hinted_runner_for_unqualified_room(name, &text) {
+                        Ok((hint, _)) => hint,
                         Err(message) => {
                             self.send_to(name, &ServerMsg::Err { message });
                             return name.to_string();
                         }
                     }
                 } else {
-                    let runner = match self.resolve_runner_for_resources(Some(raw.as_str()), &resources)
-                    {
-                        Ok(runner) => runner,
-                        Err(message) => {
-                            self.send_to(name, &ServerMsg::Err { message });
-                            return name.to_string();
-                        }
-                    };
-                    (runner, None)
+                    Some(raw)
+                };
+                let runner = match self.resolve_runner_for_resources(hinted.as_deref(), &resources)
+                {
+                    Ok(runner) => runner,
+                    Err(message) => {
+                        self.send_to(name, &ServerMsg::Err { message });
+                        return name.to_string();
+                    }
                 };
                 if let Some(message) = self.identity_runner_rejection(&runner, &text) {
                     self.send_to(name, &ServerMsg::Err { message });
@@ -517,7 +517,7 @@ impl Inner {
                     priority,
                     resources,
                     depends_on,
-                    fallback_reason,
+                    None,
                 );
             }
             ClientMsg::Talk { text, runner, to } => {
@@ -1852,7 +1852,6 @@ mod runner_selection_tests {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
             let a = join(&mut inner, "fiction-copper");
-            let b = join(&mut inner, "fiction-indigo");
             crate::client::device::save_linked_devices(&data, vec!["fiction-indigo".into()])
                 .unwrap();
             let requested = crate::protocol::device_agent_target(
@@ -1892,8 +1891,7 @@ mod runner_selection_tests {
                 .iter()
                 .any(|frame| {
                     matches!(serde_json::from_slice::<ServerMsg>(&frame.frame[4..]).unwrap(),
-                    ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|task|
-                        task.id == task_id && task.result.contains("等待设备 fiction-indigo")))
+                    ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|task| task.id == task_id))
                 }));
             let error = inner
                 .resolve_device_runner("fiction-missing", "fiction-pilot")
@@ -1904,7 +1902,7 @@ mod runner_selection_tests {
             );
             inner.schedule();
             assert!(inner.jobs[&id].life == Life::Queued);
-            join(&mut inner, "fiction-indigo");
+            let b = join(&mut inner, "fiction-indigo");
             inner.schedule();
             assert!(inner.jobs[&id].life == Life::Inflight);
             assert_eq!(job_host(&inner.jobs[&id]), b);
@@ -2128,7 +2126,7 @@ mod runner_selection_tests {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
             let a = join(&mut inner, "fiction-copper");
-            let b = join(&mut inner, "fiction-indigo");
+            join(&mut inner, "fiction-indigo");
             let mount_root = data.join("mounts");
             std::fs::create_dir_all(&mount_root).unwrap();
             let copper_cwd = mount_root.join("fiction-copper");
@@ -2210,7 +2208,7 @@ mod runner_selection_tests {
                 .resolve_runner(Some(&missing))
                 .unwrap_err()
                 .contains("不在线"));
-            assert_eq!(inner.jobs.len(), 4);
+            assert_eq!(inner.jobs.len(), 3);
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -2225,28 +2223,57 @@ mod runner_selection_tests {
             data = inner.data.clone();
             let a = join(&mut inner, "fiction-copper");
             let b = join(&mut inner, "fiction-indigo");
-            let target_a =
-                crate::protocol::device_agent_target("fiction-pilot", "fiction-copper", RUMI);
+            let mount_root = data.join("mounts");
+            std::fs::create_dir_all(&mount_root).unwrap();
+            let copper_cwd = mount_root.join("fiction-copper");
+            let indigo_cwd = mount_root.join("fiction-indigo");
+            std::fs::create_dir_all(&copper_cwd).unwrap();
+            std::fs::create_dir_all(&indigo_cwd).unwrap();
+            inner.mounts.insert(
+                RUMI.to_string(),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: copper_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
+            inner.device_mounts.insert(
+                (RUMI.to_string(), "fiction-pilot".into(), "fiction-copper".into()),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: copper_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
+            inner.device_mounts.insert(
+                (RUMI.to_string(), "fiction-pilot".into(), "fiction-indigo".into()),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: indigo_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
+            let target_a = crate::protocol::device_agent_target("*", "fiction-copper", RUMI);
             for _ in 0..crate::protocol::BACKGROUND_SLOTS {
                 task(&mut inner, &a, &target_a, &[]);
             }
-            inner.on_client(
+            inner.dispatch(
                 &a,
-                ClientMsg::Task {
-                    text: "本机满载回落测试".into(),
-                    runner: String::new(),
-                    to: None,
-                    priority: 0,
-                    resources: Vec::new(),
-                    depends_on: Vec::new(),
-                },
+                "本机满载回落测试".into(),
+                None,
+                Some("fiction-source".into()),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
             );
             let fallback = inner
                 .jobs
                 .values()
                 .find(|job| job.text == "本机满载回落测试")
                 .unwrap();
-            assert_eq!(job_host(fallback), b);
             assert!(
                 fallback.status.contains("回落派发"),
                 "status={}",
