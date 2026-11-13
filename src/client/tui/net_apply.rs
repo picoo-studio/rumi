@@ -541,7 +541,6 @@ pub(super) fn note_unread(ui: &mut UiState, scope: Scope, peer: Option<&str>) {
     let viewing = matches!(&ui.view, View::Dm(p) if p == peer);
     if !viewing {
         ui.unread.insert(peer.to_string());
-        ui.toast = format!("私信 · {peer}");
     }
 }
 
@@ -556,6 +555,32 @@ pub(super) fn visible(b: &Bubble, ui: &UiState) -> bool {
 mod boundary_tests {
     use super::*;
     use crate::client::tui::tests::*;
+
+    #[test]
+    fn incoming_dm_is_stored_without_replacing_toast_or_entering_room() {
+        let mut ui = sample();
+        ui.bubbles.clear();
+        ui.toast = "原提示".into();
+        let to = Some(ui.name.clone());
+        apply_server(
+            &mut ui,
+            ServerMsg::Msg {
+                id: "private-message".into(),
+                scope: Scope::Dm,
+                from: "bob".into(),
+                to,
+                text: "私信正文".into(),
+                ts: 42,
+            },
+        );
+        assert_eq!(ui.toast, "原提示");
+        assert!(ui.unread.contains("bob"));
+        assert_eq!(ui.bubbles.len(), 1);
+        assert_eq!(ui.bubbles[0].text, "私信正文");
+        assert!(!visible(&ui.bubbles[0], &ui));
+        ui.view = View::Dm("bob".into());
+        assert!(visible(&ui.bubbles[0], &ui));
+    }
 
     #[test]
     fn disconnect_terminal_is_quiet_live_and_in_history_without_losing_body() {
@@ -694,6 +719,7 @@ mod boundary_tests {
             for text in ["其他错误", crate::protocol::STOPPED, "断线取消：其他错误"] {
                 let mut ui = sample();
                 ui.bubbles.clear();
+                ui.toast = "原提示".into();
                 let item = Hist::Prog {
                     job_id: "error".into(),
                     scope: Scope::Dm,
@@ -725,6 +751,7 @@ mod boundary_tests {
                 assert_eq!(ui.bubbles[0].phase, Phase::Error);
                 assert_eq!(ui.bubbles[0].text, text);
                 assert!(ui.unread.contains("bob"));
+                assert_eq!(ui.toast, "原提示");
                 ui.view = View::Dm("bob".into());
                 let rendered = transcript::lines(&ui, 80)
                     .0
