@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -269,6 +270,7 @@ pub struct Opts {
     pub prompt_log: Option<String>,
     pub kind: &'static str,
     pub allow_tools: bool,
+    pub mcp_config: Option<String>,
     pub rec: Option<std::sync::Arc<crate::agent::archive::Rec>>,
 }
 
@@ -1294,7 +1296,7 @@ pub fn finish(acc: &Acc) -> Result<String, String> {
 }
 
 pub async fn warm(bin: PathBuf, full: bool) -> Result<(), String> {
-    engine_for(&bin, full).await.map(|_| ())
+    engine_for(&bin, full, None).await.map(|_| ())
 }
 
 fn startup_error(opts: &Opts, started: Instant, error: String) -> String {
@@ -1324,7 +1326,7 @@ pub async fn run(
     }
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
     let started = Instant::now();
-    let engine = engine_for(&opts.bin, opts.kind != "chat")
+    let engine = engine_for(&opts.bin, opts.kind != "chat", opts.mcp_config.as_deref())
         .await
         .map_err(|error| startup_error(&opts, started, error))?;
     engine.turn(&opts, &tx, &mut cancel, started).await
@@ -1342,7 +1344,8 @@ pub async fn run_side(
     opts.allow_tools = false;
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
     let started = Instant::now();
-    let engine = engine_for_key(&side_key(&opts.bin), &opts.bin, false, None)
+    let key = side_key(&opts.bin, opts.mcp_config.as_deref());
+    let engine = engine_for_key(&key, &opts.bin, false, None, opts.mcp_config.as_deref())
         .await
         .map_err(|error| startup_error(&opts, started, error))?;
     engine.turn(&opts, &tx, &mut cancel, started).await
@@ -1357,6 +1360,7 @@ pub(crate) async fn compact(bin: PathBuf, cwd: PathBuf, prompt: String) -> Resul
         prompt_log: None,
         kind: "compact",
         allow_tools: false,
+        mcp_config: None,
         rec: None,
     };
     let (tx, mut rx) = mpsc::channel(32);
@@ -1364,7 +1368,7 @@ pub(crate) async fn compact(bin: PathBuf, cwd: PathBuf, prompt: String) -> Resul
     let run = async {
         let started = Instant::now();
         let key = format!("compact\0{}", opts.bin.display());
-        let engine = engine_for_key(&key, &opts.bin, false, None).await?;
+        let engine = engine_for_key(&key, &opts.bin, false, None, None).await?;
         engine.turn(&opts, &tx, &mut cancelled, started).await
     };
     let drain = async { while rx.recv().await.is_some() {} };
@@ -1374,8 +1378,8 @@ pub(crate) async fn compact(bin: PathBuf, cwd: PathBuf, prompt: String) -> Resul
     }
 }
 
-fn side_key(bin: &Path) -> String {
-    format!("side\0{}", bin.display())
+fn side_key(bin: &Path, mcp_config: Option<&str>) -> String {
+    format!("side\0{}\0{}", bin.display(), mcp_fingerprint(mcp_config))
 }
 
 /// One copilot process per mounted agent. Does not share the chat engine.
@@ -1390,26 +1394,39 @@ pub async fn run_voice(
     }
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
     let started = Instant::now();
-    let key = voice_key(voice, &opts.bin, &opts.cwd);
+    let key = voice_key(voice, &opts.bin, &opts.cwd, opts.mcp_config.as_deref());
     let key = if opts.kind == "chat" {
         format!(
-            "chat\0{voice}\0{}\0{}",
+            "chat\0{voice}\0{}\0{}\0{}",
             opts.bin.display(),
-            opts.cwd.display()
+            opts.cwd.display(),
+            mcp_fingerprint(opts.mcp_config.as_deref())
         )
     } else {
         key
     };
-    let engine = engine_for_key(&key, &opts.bin, opts.kind != "chat", Some(&opts.cwd))
-        .await
-        .map_err(|error| startup_error(&opts, started, error))?;
+    let engine = engine_for_key(
+        &key,
+        &opts.bin,
+        opts.kind != "chat",
+        Some(&opts.cwd),
+        opts.mcp_config.as_deref(),
+    )
+    .await
+    .map_err(|error| startup_error(&opts, started, error))?;
     engine.turn(&opts, &tx, &mut cancel, started).await
 }
 
 pub async fn warm_voice(voice: &str, bin: PathBuf, cwd: &Path) -> Result<(), String> {
-    engine_for_key(&voice_key(voice, &bin, cwd), &bin, true, Some(cwd))
-        .await
-        .map(|_| ())
+    engine_for_key(
+        &voice_key(voice, &bin, cwd, None),
+        &bin,
+        true,
+        Some(cwd),
+        None,
+    )
+    .await
+    .map(|_| ())
 }
 
 pub fn drop_voice(voice: &str) {
@@ -1429,8 +1446,13 @@ pub fn drop_voice(voice: &str) {
     }
 }
 
-fn voice_key(voice: &str, bin: &Path, cwd: &Path) -> String {
-    format!("voice\0{voice}\0{}\0{}", bin.display(), cwd.display())
+fn voice_key(voice: &str, bin: &Path, cwd: &Path, mcp_config: Option<&str>) -> String {
+    format!(
+        "voice\0{voice}\0{}\0{}\0{}",
+        bin.display(),
+        cwd.display(),
+        mcp_fingerprint(mcp_config)
+    )
 }
 
 fn pool() -> &'static Mutex<HashMap<String, Arc<Engine>>> {
@@ -1447,8 +1469,19 @@ fn key_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-fn bin_key(bin: &Path, full: bool) -> String {
-    format!("{}\0{}", bin.display(), if full { "full" } else { "chat" })
+fn bin_key(bin: &Path, full: bool, mcp_config: Option<&str>) -> String {
+    format!(
+        "{}\0{}\0{}",
+        bin.display(),
+        if full { "full" } else { "chat" },
+        mcp_fingerprint(mcp_config)
+    )
+}
+
+fn mcp_fingerprint(config: Option<&str>) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    config.unwrap_or("").hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 fn voice_name(key: &str) -> Option<String> {
@@ -1543,8 +1576,12 @@ pub fn voice_ready(name: &str) -> bool {
         .any(|(key, engine)| voice_name(key).as_deref() == Some(name) && engine.healthy())
 }
 
-async fn engine_for(bin: &Path, full: bool) -> Result<Arc<Engine>, String> {
-    engine_for_key(&bin_key(bin, full), bin, full, None).await
+async fn engine_for(
+    bin: &Path,
+    full: bool,
+    mcp_config: Option<&str>,
+) -> Result<Arc<Engine>, String> {
+    engine_for_key(&bin_key(bin, full, mcp_config), bin, full, None, mcp_config).await
 }
 
 async fn engine_for_key(
@@ -1552,6 +1589,7 @@ async fn engine_for_key(
     bin: &Path,
     full: bool,
     cwd: Option<&Path>,
+    mcp_config: Option<&str>,
 ) -> Result<Arc<Engine>, String> {
     let voice = voice_name(key);
     let epoch = next_epoch();
@@ -1565,7 +1603,7 @@ async fn engine_for_key(
         existing.kill();
     }
     let bin = resolve_spawn_bin(bin)?;
-    let engine = match Engine::spawn(&bin, full, voice.clone(), epoch, cwd).await {
+    let engine = match Engine::spawn(&bin, full, voice.clone(), epoch, cwd, mcp_config).await {
         Ok(engine) => engine,
         Err(err) => {
             if let Some(name) = &voice {
@@ -1593,13 +1631,21 @@ async fn engine_for_key(
 
 #[cfg(test)]
 pub(crate) fn stop_bin(bin: &Path) {
-    for full in [false, true] {
-        if let Some(engine) = pool().lock().unwrap().remove(&bin_key(bin, full)) {
-            engine.kill();
-        }
-        if let Some(engine) = pool().lock().unwrap().remove(&side_key(bin)) {
-            engine.kill();
-        }
+    let needle = format!("\0{}\0", bin.display());
+    let side = format!("side\0{}", bin.display());
+    let doomed: Vec<_> = {
+        let mut pool = pool().lock().unwrap();
+        let keys: Vec<_> = pool
+            .keys()
+            .filter(|key| key.contains(&needle) || key.starts_with(&side))
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| pool.remove(&key))
+            .collect()
+    };
+    for engine in doomed {
+        engine.kill();
     }
 }
 
@@ -1656,6 +1702,21 @@ fn fallback_token() -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
+fn write_spawn_mcp_config(config: &str) -> Result<PathBuf, String> {
+    let path =
+        std::env::temp_dir().join(format!("rumi-mcp-{}.json", mcp_fingerprint(Some(config))));
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(config) {
+        std::fs::write(&path, config).map_err(|error| format!("写入任务 MCP 配置失败: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| format!("设置任务 MCP 配置权限失败: {error}"))?;
+        }
+    }
+    Ok(path)
+}
+
 impl Engine {
     async fn spawn(
         bin: &Path,
@@ -1663,6 +1724,7 @@ impl Engine {
         voice: Option<String>,
         epoch: u64,
         cwd: Option<&Path>,
+        mcp_config: Option<&str>,
     ) -> Result<Arc<Engine>, String> {
         let mut cmd = Command::new(bin);
         cmd.args(server_args(full))
@@ -1673,6 +1735,13 @@ impl Engine {
             .kill_on_drop(true);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
+        }
+        let mcp_path = match mcp_config {
+            Some(config) => Some(write_spawn_mcp_config(config)?),
+            None => crate::client::device::managed_mcp_config_path(),
+        };
+        if let Some(path) = mcp_path {
+            cmd.env("COPILOT_MCP_CONFIG", path);
         }
         // SSH 等拿不到钥匙串的会话里，copilot 读不到登录态。没设令牌变量时，
         // 用数据目录里的 copilot.token（权限 600，只读不写日志）补上。
@@ -4261,6 +4330,7 @@ process.stdin.on("end", () => process.exit(0));
             prompt_log: None,
             kind: "test",
             allow_tools: true,
+            mcp_config: None,
             rec: None,
         };
         let run = tokio::spawn(async move { run(opts, tx, crx).await });
@@ -4424,6 +4494,7 @@ else if (msg.method === "session.create") {
             prompt_log: None,
             kind: "test",
             allow_tools: true,
+            mcp_config: None,
             rec: None,
         }
     }
@@ -4449,7 +4520,9 @@ else if (msg.method === "session.create") {
 }
 "#,
         ));
-        let engine = Engine::spawn(&bin, false, None, 0, None).await.unwrap();
+        let engine = Engine::spawn(&bin, false, None, 0, None, None)
+            .await
+            .unwrap();
         let mut opts = budget_opts(&bin, Path::new("/tmp"), "hey");
         opts.kind = "chat";
         opts.allow_tools = false;
@@ -4568,7 +4641,9 @@ else if (msg.method === "session.create") {
 }
 "#,
         ));
-        let engine = Engine::spawn(&bin, false, None, 0, None).await.unwrap();
+        let engine = Engine::spawn(&bin, false, None, 0, None, None)
+            .await
+            .unwrap();
         let opts = budget_opts(&bin, Path::new("/tmp"), "fictional wait");
         let (tx, mut rx) = mpsc::channel(128);
         let (_stop, mut cancel) = watch::channel(false);
@@ -4628,7 +4703,7 @@ else if (msg.method === "session.create") {
         let bin = PathBuf::from("copilot");
         let candidate_model = std::env::var("RUMI_BENCH_MODEL").ok();
         let engine = Stop(
-            Engine::spawn(&bin, true, None, 0, Some(&dir))
+            Engine::spawn(&bin, true, None, 0, Some(&dir), None)
                 .await
                 .unwrap(),
         );
@@ -4761,7 +4836,7 @@ child.on("exit", code => process.exit(code ?? 1));
         let mut engines = Vec::new();
         for (path, full) in [(&legacy, true), (&bin, false)] {
             let started = Instant::now();
-            let engine = Engine::spawn(path, full, None, 0, Some(&cwd))
+            let engine = Engine::spawn(path, full, None, 0, Some(&cwd), None)
                 .await
                 .unwrap();
             engines.push((Stop(engine), started.elapsed().as_millis()));
@@ -4936,7 +5011,9 @@ else if (msg.method === "session.create") {
             "bad-create",
             "missing-envelope",
         ] {
-            let engine = Engine::spawn(&bin, true, None, 0, None).await.unwrap();
+            let engine = Engine::spawn(&bin, true, None, 0, None, None)
+                .await
+                .unwrap();
             let cwd = dir.join(mode);
             std::fs::create_dir_all(&cwd).unwrap();
             let mut opts = budget_opts(&bin, &cwd, mode);
@@ -5054,7 +5131,9 @@ else if (msg.method === "session.create") {
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("requests.jsonl");
         let bin = budget_mock(&log);
-        let engine = Engine::spawn(&bin, true, None, 0, None).await.unwrap();
+        let engine = Engine::spawn(&bin, true, None, 0, None, None)
+            .await
+            .unwrap();
         let budget = TurnBudget {
             request: Duration::from_secs(2),
             model: Duration::from_millis(80),
@@ -5145,7 +5224,9 @@ else if (msg.method === "session.create") {
         let dir = std::env::temp_dir().join(format!("rumi-setup-{}", session_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bin = budget_mock(&dir.join("requests.jsonl"));
-        let engine = Engine::spawn(&bin, true, None, 0, None).await.unwrap();
+        let engine = Engine::spawn(&bin, true, None, 0, None, None)
+            .await
+            .unwrap();
         let budget = TurnBudget {
             request: Duration::from_millis(80),
             model: Duration::from_millis(80),

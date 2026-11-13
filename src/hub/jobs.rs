@@ -1757,6 +1757,7 @@ impl Inner {
         let asker = job.asker.clone();
         let to = job.to.clone();
         let mut text = job.text.clone();
+        let mcp_config = self.mcp_configs.get(&asker).cloned();
         let images = job.images.clone();
         let edit = job.edit;
         let rumi = job.rumi;
@@ -1850,6 +1851,7 @@ impl Inner {
                 asker,
                 to,
                 text,
+                mcp_config,
                 images,
                 transcript,
                 edit,
@@ -2342,11 +2344,7 @@ impl Inner {
     fn technical_continue_reason(task: &str) -> Option<String> {
         let prefix = "技术障碍，不是产品取舍。真实错误：";
         let rest = task.trim().strip_prefix(prefix)?;
-        let reason = rest
-            .split('。')
-            .next()
-            .map(str::trim)
-            .unwrap_or_default();
+        let reason = rest.split('。').next().map(str::trim).unwrap_or_default();
         (!reason.is_empty()).then(|| reason.to_string())
     }
 
@@ -2482,7 +2480,8 @@ impl Inner {
             }
             owner_record = Some(record);
         } else if let Some(mut record) = owner_record.take() {
-            if record.technical_continue_streak != 0 || !record.technical_continue_error.is_empty() {
+            if record.technical_continue_streak != 0 || !record.technical_continue_error.is_empty()
+            {
                 record.technical_continue_streak = 0;
                 record.technical_continue_error.clear();
                 record.updated_ms = now_ms();

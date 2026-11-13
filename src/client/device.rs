@@ -422,9 +422,99 @@ pub(crate) fn normalize_mcp_server(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+pub(crate) fn mcp_config_path(data: &Path) -> PathBuf {
+    data.join("mcp.json")
+}
+
+pub(crate) fn prepare_mcp_config(data: &Path) -> Result<Option<String>, String> {
+    let target = mcp_config_path(data);
+    let source = std::env::var_os("COPILOT_MCP_CONFIG")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|home| home.join(".copilot/mcp-config.json"))
+                .filter(|path| path.is_file())
+        });
+    if let Some(source) = source.filter(|path| path != &target) {
+        let config = read_mcp_config_file(&source)?;
+        save_mcp_config(data, &config)?;
+        return Ok(Some(config));
+    }
+    if target.is_file() {
+        return read_mcp_config_file(&target).map(Some);
+    }
+    Ok(None)
+}
+
+pub(crate) fn save_mcp_config(data: &Path, config: &str) -> Result<(), String> {
+    validate_mcp_config(config)?;
+    std::fs::create_dir_all(data).map_err(|e| format!("创建 MCP 配置目录失败: {e}"))?;
+    let path = mcp_config_path(data);
+    let tmp = data.join("mcp.json.tmp");
+    std::fs::write(&tmp, config).map_err(|e| format!("写入 MCP 配置失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("设置 MCP 配置权限失败: {e}"))?;
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("保存 MCP 配置失败: {e}")
+    })
+}
+
+pub(crate) fn apply_mcp_config(data: &Path, config: Option<&str>) -> Result<(), String> {
+    match config {
+        Some(config) => save_mcp_config(data, config),
+        None => {
+            let path = mcp_config_path(data);
+            match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(format!("清理 MCP 配置失败: {error}")),
+            }
+        }
+    }
+}
+
+fn read_mcp_config_file(path: &Path) -> Result<String, String> {
+    let config =
+        std::fs::read_to_string(path).map_err(|e| format!("读取 MCP 配置失败: {}", e.kind()))?;
+    validate_mcp_config(&config)?;
+    Ok(config)
+}
+
+fn validate_mcp_config(config: &str) -> Result<(), String> {
+    if config.len() > 1024 * 1024 {
+        return Err("MCP 配置超过 1 MiB 限制".into());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(config).map_err(|_| "MCP 配置 JSON 不合法".to_string())?;
+    let Some(object) = value.as_object() else {
+        return Err("MCP 配置必须是 JSON 对象".into());
+    };
+    if !object
+        .get("mcpServers")
+        .or_else(|| object.get("servers"))
+        .is_some_and(serde_json::Value::is_object)
+    {
+        return Err("MCP 配置缺少 mcpServers/servers 对象".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn managed_mcp_config_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("COPILOT_MCP_CONFIG").map(PathBuf::from) {
         return Some(path);
+    }
+    if let Some(data) = crate::data_dir() {
+        let managed = mcp_config_path(data);
+        if managed.is_file() {
+            return Some(managed);
+        }
     }
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let managed = home.join(".rumi/mcp.json");
@@ -626,6 +716,22 @@ mod tests {
         std::fs::write(dir.join("device"), "Pixel\n").unwrap();
         assert_eq!(stable_device(&dir), "Pixel");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_config_is_copied_into_data_and_rejects_non_mcp_json() {
+        let dir = crate::test_util::scratch();
+        let config = r#"{"mcpServers":{"fictional":{"url":"https://example.invalid"}}}"#;
+        save_mcp_config(&dir, config).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(mcp_config_path(&dir)).unwrap(),
+            config
+        );
+        assert_eq!(
+            save_mcp_config(&dir, r#"{"notMcp":{}}"#).unwrap_err(),
+            "MCP 配置缺少 mcpServers/servers 对象"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

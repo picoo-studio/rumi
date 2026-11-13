@@ -342,6 +342,10 @@ pub(crate) async fn connection(
     )
     .await
     .map_err(|e| e.to_string())?;
+    let config = crate::client::device::prepare_mcp_config(&opts.data)?;
+    write_msg(&mut write, &ClientMsg::McpConfig { config })
+        .await
+        .map_err(|e| e.to_string())?;
     let hello = timeout(Duration::from_secs(10), read_msg::<ServerMsg>(&mut read))
         .await
         .map_err(|_| "hub 登录超时".to_string())?
@@ -441,11 +445,25 @@ pub(crate) async fn connection(
                         Err(error) => break 'connection Err(error.to_string()),
                     };
                     match msg {
+                        ServerMsg::McpConfig { config: Some(config) } => {
+                            if let Err(error) =
+                                crate::client::device::save_mcp_config(&opts.data, &config)
+                            {
+                                crate::log_err(&opts.data, &format!("runner MCP 配置保存失败: {error}"));
+                            }
+                        }
                         ServerMsg::Job { .. } => {
                             let job = JobReq::from_server(msg, &name).expect("job frame");
                             if job.scope == Scope::Dm && !opts.accept_dm {
                                 finish(&net, &job, Err("未接受私信任务".into())).await;
                             } else {
+                                if let Err(error) = crate::client::device::apply_mcp_config(
+                                    &opts.data,
+                                    job.mcp_config.as_deref(),
+                                ) {
+                                    finish(&net, &job, Err(error)).await;
+                                    continue 'connection;
+                                }
                                 let place = places.get(&job.voice);
                                 let dir = match place.map(|p| p.0.as_str()).filter(|p| !p.is_empty()) {
                                     Some(raw) => match backends::resolve_place_dir(raw) {

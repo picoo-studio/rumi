@@ -104,6 +104,10 @@ pub(super) async fn dial(
     )
     .await
     .map_err(|e| e.to_string())?;
+    let config = crate::client::device::prepare_mcp_config(data)?;
+    write_msg(&mut w, &ClientMsg::McpConfig { config })
+        .await
+        .map_err(|e| e.to_string())?;
     Ok((r, w))
 }
 
