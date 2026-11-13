@@ -2365,8 +2365,12 @@ impl Rpc {
                     "result": result,
                 })
             }
-            "hooks.invoke" | "systemMessage.transform" => {
-                json!({"jsonrpc": "2.0", "id": id, "result": Value::Null})
+            "hooks.invoke" => {
+                // SDK 无钩子输出时仍返回对象；null 会让 preToolUse 拒绝所有工具。
+                json!({"jsonrpc": "2.0", "id": id, "result": {}})
+            }
+            "systemMessage.transform" => {
+                json!({"jsonrpc": "2.0", "id": id, "result": {"sections": params["sections"]}})
             }
             _ => {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "unsupported"}})
@@ -4519,6 +4523,57 @@ else if (msg.method === "session.create") {
             kind: "test",
             allow_tools: true,
             rec: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_callbacks_return_protocol_objects_without_overrides() {
+        for version in [2, 3] {
+            let bin = write_mock(&rpc_script(
+                &format!(
+                    r#"emit({{jsonrpc:"2.0", id:msg.id, result:{{protocolVersion:{version}}}}});"#
+                ),
+                r#"
+else if (msg.method === "test.callback") {
+  pending = msg.id;
+  emit({jsonrpc:"2.0", id:"callback", method:msg.params.method, params:msg.params.params});
+} else if (msg.id === "callback") {
+  if (msg.error || !msg.result || typeof msg.result !== "object" || Array.isArray(msg.result)) {
+    emit({jsonrpc:"2.0", id:pending, error:{code:-32603, message:"invalid SDK callback response: expected object"}});
+  } else {
+    emit({jsonrpc:"2.0", id:pending, result:msg.result});
+  }
+}
+"#,
+            ).replace("let buf = Buffer.alloc(0);", "let buf = Buffer.alloc(0);\nlet pending;"));
+            let engine = Engine::spawn(&bin, false, None, 0, None).await.unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                for hook in ["sessionStart", "userPromptSubmitted", "preToolUse", "postToolUse", "sessionEnd", "errorOccurred"] {
+                    let result = engine.rpc.call("test.callback", json!({
+                        "method": "hooks.invoke",
+                        "params": {"sessionId": "sid", "hookType": hook, "input": {
+                            "toolCalls": [{"id": "read", "name": "view", "args": {"path": "file.rs"}}]
+                        }}
+                    })).await?;
+                    assert_eq!(result, json!({}), "hook must not override tool permissions or input");
+                }
+                for sections in [json!({}), json!({
+                    "identity": {"content": "original identity"},
+                    "safety": {"content": "original safety"}
+                })] {
+                    let result = engine.rpc.call("test.callback", json!({
+                        "method": "systemMessage.transform",
+                        "params": {"sessionId": "sid", "sections": sections}
+                    })).await?;
+                    assert_eq!(result, json!({"sections": sections}));
+                }
+                Ok::<_, String>(())
+            }).await;
+            engine.kill();
+            std::fs::remove_file(bin).unwrap();
+            result
+                .expect("SDK callback timed out")
+                .expect("SDK callback failed");
         }
     }
 
