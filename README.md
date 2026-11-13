@@ -94,9 +94,12 @@ systemctl --user enable --now rumi-runner.service
 
 不要求注销后继续运行时，无须启用 linger。启用 linger 涉及系统策略，按本机管理要求处理。
 
-### Local-first workflow (design in progress on `local`)
+### 当前范围
 
-This workflow is **not implemented**; there is no supported `/workflow` command yet. **Human review is only two files:** [requirements (G1)](docs/local-first-workflow-requirements.md) and [plan (G2)](docs/local-first-workflow-plan.md). Former spec/baseline content lives as appendices inside those two files—see [docs/README.md](docs/README.md). The optional [`scripts/prepare-local-model.sh`](scripts/prepare-local-model.sh) is manual environment preparation for Ollama/local-intent experiments, not part of workflow execution and not authorized by the current plan.
+保留聊天、Copilot 任务执行与控制、多设备 runner、AIDE 和业务定时任务。
+移除本地 workflow / 离线模型工作流实验，以及独立的 `rumi audit` / `/audit`
+审核校准功能及其协议入口；旧客户端的审核请求不再受支持。
+已有任务、日志和证据缓存不删除，任务验收、确认、暂停续跑及现有可选本地意图路由保持不变。
 
 ## Context the agent sees
 

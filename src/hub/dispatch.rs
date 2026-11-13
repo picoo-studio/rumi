@@ -462,7 +462,6 @@ impl Inner {
                 };
                 self.send_to(name, &msg);
             }
-            ClientMsg::AuditRun { .. } | ClientMsg::AuditQuery { .. } => {}
             ClientMsg::Task {
                 text,
                 runner,
@@ -1259,7 +1258,6 @@ impl Inner {
                 self.send_to(name, &msg);
                 name.to_string()
             }
-            ClientMsg::AuditRun { .. } | ClientMsg::AuditQuery { .. } => name.to_string(),
             _ => {
                 self.send_to(
                     name,

@@ -326,7 +326,6 @@ pub struct TaskRecord {
     /// 下一个要跑（或正在跑）的步骤序号；0 表示没有步骤或全部完成。
     pub cursor: u32,
     pub jobs: Vec<String>,
-    pub workflow_id: Option<String>,
     /// 用户按了暂停：当前 job 的「已停止」终态记成 paused 而不是 cancelled。
     pub pause_req: bool,
     /// 续跑链路连续空返回（无正文且无工具事件）计数，用于阻断空转。
@@ -2640,15 +2639,22 @@ mod tests {
                 ..TaskStep::default()
             }],
             cursor: 1,
-            workflow_id: Some("w".into()),
             ..TaskRecord::default()
         };
         save(&data, &rec).unwrap();
         assert_eq!(load(&data, "a-1"), Some(rec));
-        std::fs::write(data.join("log/task/old.json"), r#"{"id":"old","x":1}"#).unwrap();
+        std::fs::write(
+            data.join("log/task/old.json"),
+            r#"{"id":"old","x":1,"workflow_id":"retired-workflow"}"#,
+        )
+        .unwrap();
         let old = load(&data, "old").unwrap();
         assert_eq!(old.status, TaskStatus::Planned);
         assert!(old.steps.is_empty());
+        assert!(serde_json::to_value(old)
+            .unwrap()
+            .get("workflow_id")
+            .is_none());
         assert_eq!(list(&data).len(), 2);
     }
 

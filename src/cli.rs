@@ -84,10 +84,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let code = crate::client::send::entry(&args).await;
         std::process::exit(code);
     }
-    if raw.first().map(String::as_str) == Some("audit") {
-        let code = crate::audit_cli::entry(&raw[1..]).await;
-        std::process::exit(code);
-    }
     if raw.first().map(String::as_str) == Some("cron") {
         let code = crate::cron_cli::entry(&raw[1..]).await;
         std::process::exit(code);
@@ -211,7 +207,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, String> {
-    let Some(command @ ("send" | "fix" | "aide" | "task" | "cron" | "audit")) =
+    let Some(command @ ("send" | "fix" | "aide" | "task" | "cron")) =
         raw.first().map(String::as_str)
     else {
         return Ok(raw);
@@ -247,7 +243,6 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
         }
     }
     // jobs/log and task/cron list/show/status read local records, not a Hub connection.
-    // audit 的 run/dry/show/status 都走 hub，读官方数据目录。
     if explicit_host
         || (command != "send"
             && command != "fix"
@@ -430,13 +425,10 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi send [选项] TEXT 派发任务，默认等待执行完成
   rumi fix  [选项] TEXT 修复卡（等价于 send --type fix）
   rumi aide [选项] TEXT AIDE 卡（等价于 send --type aide）
-  rumi audit            审核并校准任务；会话里也可以 /audit
 
 命令
   rumi task             查看、控制任务；--help 查看参数
   rumi cron             查看、管理定时任务；--help 查看参数
-  rumi audit run|dry|show|status
-                        审核任务日志并校准、沉淀机制；会话里也可以 /audit；--help 查看参数
   rumi jobs [ID]        最近派发 / 查看一条记录，rumi log 为别名
   rumi agent pull       从 git 拉取 agent 规则
   rumi agent publish NAME
@@ -1202,6 +1194,14 @@ mod tests {
             .unwrap()
             .contains("fiction-stderr"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removed_commands_fail_before_loading_hub_preferences() {
+        for command in ["audit", "workflow"] {
+            let result = parse_args_from([command.to_string(), "--help".into()].into_iter());
+            assert!(matches!(result, Err(message) if message == format!("未知参数 {command}")));
+        }
     }
 
     #[test]

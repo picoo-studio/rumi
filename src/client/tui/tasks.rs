@@ -9,12 +9,10 @@ use tokio::sync::mpsc;
 
 use crate::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, Todo, RUMI};
 
-use super::workflow_ui;
 use super::{paint, Bubble, Kind, UiState, View};
 
 #[derive(Default)]
 pub(super) struct State {
-    pub(super) workflow: workflow_ui::WorkflowView,
     pub(super) cron: super::cron::State,
     records: Vec<Task>,
     /// Cron 预约行（只读，不混进 records）。
@@ -49,7 +47,6 @@ pub(super) struct State {
     answers: HashMap<(String, String), AnswerDraft>,
     optimistic_deleted: HashMap<String, u64>,
     fix_draft: Option<FixDraft>,
-    audit_draft: Option<AuditDraft>,
     last_answer: Option<crate::protocol::TaskAnswer>,
     withdrawing: bool,
     answer_focus: Option<(String, String, usize)>,
@@ -72,11 +69,6 @@ struct FixDraft {
     card: crate::client::send::FixCard,
 }
 
-#[derive(Clone)]
-struct AuditDraft {
-    dry: bool,
-    task_id: String,
-}
 #[derive(Default, Clone)]
 struct AnswerDraft {
     choice: Option<String>,
@@ -777,83 +769,6 @@ pub(super) fn fix(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: 
     ui.toast = "已生成 /fix 草稿，输入 /fix confirm 提交".into();
 }
 
-pub(super) fn audit(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
-    let raw = arg.trim();
-    if raw == "cancel" {
-        ui.tasks.audit_draft = None;
-        ui.toast = "已取消 /audit 草稿".into();
-        return;
-    }
-    if raw == "confirm" {
-        let Some(draft) = ui.tasks.audit_draft.clone() else {
-            ui.toast = "没有待确认的 /audit 草稿".into();
-            return;
-        };
-        let msg = ClientMsg::AuditRun {
-            dry: draft.dry,
-            task_id: draft.task_id,
-            from: None,
-        };
-        let result = net
-            .ok_or("没有发出去，请检查连接")
-            .and_then(|tx| tx.try_send(msg).map_err(|_| "没有发出去，请检查连接"));
-        match result {
-            Ok(()) => {
-                ui.tasks.audit_draft = None;
-                ui.toast = "已提交 /audit 审核请求".into();
-            }
-            Err(message) => {
-                ui.toast = message.into();
-                ui.input = "/audit confirm".into();
-                ui.cursor = ui.input.chars().count();
-            }
-        }
-        return;
-    }
-    let dry = raw == "dry" || raw.starts_with("dry ");
-    let task_id = if raw == "dry" {
-        String::new()
-    } else if let Some(rest) = raw.strip_prefix("dry ") {
-        rest.trim().to_string()
-    } else {
-        raw.to_string()
-    };
-    ui.tasks.audit_draft = Some(AuditDraft { dry, task_id });
-    push_audit_preview(ui);
-}
-
-fn push_audit_preview(ui: &mut UiState) {
-    let Some(draft) = ui.tasks.audit_draft.as_ref() else {
-        return;
-    };
-    let mode = if draft.dry {
-        "预演，只出报告"
-    } else {
-        "正式执行：校准已证实的僵死运行和空转，必要时沉淀机制卡"
-    };
-    let scope = if draft.task_id.is_empty() {
-        "范围：按游标增量审核全部有变动或未完成的任务".to_string()
-    } else {
-        format!("范围：只审核任务 {}", draft.task_id)
-    };
-    ui.bubbles.push(Bubble {
-        job_id: None,
-        scope: Scope::Room,
-        peer: None,
-        kind: Kind::Sys,
-        from: RUMI.into(),
-        text: format!(
-            "【/audit 草稿预览｜未提交】\n{scope}\n方式：{mode}\n不改目标与验收，不自动启动或恢复已取消的任务。\n\n确认：/audit confirm\n取消：/audit cancel"
-        ),
-        status: String::new(),
-        phase: Phase::Done,
-        ts: crate::protocol::now_ms(),
-    });
-    ui.follow = true;
-    ui.scroll = 0;
-    ui.toast = "已生成 /audit 草稿，输入 /audit confirm 提交".into();
-}
-
 pub(super) fn toggle(ui: &mut UiState) {
     set_page(
         ui,
@@ -962,10 +877,6 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
     if ui.tasks.page == Page::Tasks {
         ui.transcript_size = (0, 0);
         ui.selectable_lines.clear();
-        if !ui.tasks.workflow.records.is_empty() || ui.tasks.workflow.detail.is_some() {
-            workflow_ui::draw(frame, ui, areas[2]);
-            return None;
-        }
         ui.tasks.refresh_bookings(crate::protocol::now_ms() as i64);
         let records: Vec<_> = ui
             .tasks
@@ -3230,9 +3141,6 @@ pub(super) fn click_modified(
     if ui.tasks.page == Page::Cron {
         return super::cron::click(ui, x, y) || ui.tasks.page_area.contains((x, y).into());
     }
-    if ui.tasks.page == Page::Tasks && workflow_ui::click(ui, x, y) {
-        return true;
-    }
     let action = ui
         .tasks
         .hits
@@ -3311,21 +3219,6 @@ pub(super) fn wheel(ui: &mut UiState, x: u16, y: u16, kind: MouseEventKind) -> b
         return true;
     }
     if !ui.tasks.page_area.contains((x, y).into()) {
-        return true;
-    }
-    if !ui.tasks.workflow.records.is_empty() || ui.tasks.workflow.detail.is_some() {
-        match kind {
-            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                workflow_ui::scroll(
-                    &mut ui.tasks.workflow,
-                    x,
-                    y,
-                    kind == MouseEventKind::ScrollUp,
-                    3,
-                );
-            }
-            _ => {}
-        }
         return true;
     }
     let device_bar = ui.tasks.device_bar.contains((x, y).into());

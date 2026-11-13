@@ -366,8 +366,12 @@ async fn completion(
         }))
         .await
         .map_err(|error| match error {
-            crate::workflow::ModelError::HttpStatus(status) => format!("本地意图 HTTP {status}"),
-            crate::workflow::ModelError::ResponseTooLarge => "本地意图响应超过 8 KiB".into(),
+            crate::agent::local_model::ModelError::HttpStatus(status) => {
+                format!("本地意图 HTTP {status}")
+            }
+            crate::agent::local_model::ModelError::ResponseTooLarge => {
+                "本地意图响应超过 8 KiB".into()
+            }
             other => format!("本地意图请求失败：{other:?}"),
         })
 }
