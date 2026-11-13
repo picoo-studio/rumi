@@ -4637,7 +4637,9 @@ else if (msg.method === "test.callback") {
 }
 "#,
             ).replace("let buf = Buffer.alloc(0);", "let buf = Buffer.alloc(0);\nlet pending;"));
-            let engine = Engine::spawn(&bin, false, None, 0, None).await.unwrap();
+            let engine = Engine::spawn(&bin, false, None, 0, None, None)
+                .await
+                .unwrap();
             let result = tokio::time::timeout(Duration::from_secs(5), async {
                 for hook in ["sessionStart", "userPromptSubmitted", "preToolUse", "postToolUse", "sessionEnd", "errorOccurred"] {
                     let result = engine.rpc.call("test.callback", json!({
