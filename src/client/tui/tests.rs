@@ -85,6 +85,7 @@ pub(in crate::client) fn job(text: &str) -> JobReq {
         asker: "ada".into(),
         to: None,
         text: text.into(),
+        mcp_config: None,
         images: Vec::new(),
         transcript: Vec::new(),
         edit: false,

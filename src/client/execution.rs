@@ -18,6 +18,7 @@ pub(super) struct JobReq {
     pub(super) asker: String,
     pub(super) to: Option<String>,
     pub(super) text: String,
+    pub(super) mcp_config: Option<String>,
     pub(super) images: Vec<Image>,
     pub(super) transcript: Vec<crate::protocol::Line>,
     pub(super) edit: bool,
@@ -41,6 +42,7 @@ impl JobReq {
             asker,
             to,
             text,
+            mcp_config,
             images,
             mut transcript,
             edit,
@@ -74,6 +76,7 @@ impl JobReq {
             asker,
             to,
             text,
+            mcp_config,
             images,
             transcript,
             edit,
@@ -143,13 +146,14 @@ pub(super) async fn run_plain(
             &job.asker,
             &job.text,
         );
-        let opts = packed(
+        let mut opts = packed(
             bin,
             cwd,
             prompt,
             "chat",
             turn_rec_with_relay(&job, relay.clone()),
         );
+        opts.mcp_config = job.mcp_config.clone();
         finish(
             &net,
             &job,
@@ -207,6 +211,7 @@ pub(super) async fn run_plain(
     }
     let mut opts = packed(bin, cwd, with_log(prompt, &job), "plain", rec);
     opts.allow_tools = allow_tools;
+    opts.mcp_config = job.mcp_config.clone();
     if let Some(logged) = prompt_log {
         opts.prompt_log = Some(with_log(logged, &job));
     }
@@ -326,6 +331,7 @@ pub(super) async fn bot_turn(
         rec,
     );
     opts.allow_tools = !chat && !job.foreground && job.edit;
+    opts.mcp_config = job.mcp_config.clone();
     finish(
         net,
         job,
@@ -495,6 +501,7 @@ pub(super) fn packed(
         images: Vec::new(),
         kind,
         allow_tools: !matches!(kind, "steer" | "compact" | "chat"),
+        mcp_config: None,
         rec,
     }
 }

@@ -1939,6 +1939,7 @@ impl Inner {
         let asker = job.asker.clone();
         let to = job.to.clone();
         let mut text = job.text.clone();
+        let mcp_config = self.mcp_configs.get(&asker).cloned();
         if let Some(hint) = super::link_mcp::executor_hint_sentence(&self.data, &text) {
             text.push_str("\n\n");
             text.push_str(&hint);
@@ -2036,6 +2037,7 @@ impl Inner {
                 asker,
                 to,
                 text,
+                mcp_config,
                 images,
                 transcript,
                 edit,

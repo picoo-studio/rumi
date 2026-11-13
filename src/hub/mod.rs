@@ -57,6 +57,8 @@ pub(super) struct Inner {
     compacting: HashMap<String, CompactPending>,
     reviews: HashMap<String, ReviewEvent>,
     jobs: HashMap<String, Job>,
+    /// Per-login Copilot MCP config. Never included in chat, task, or progress records.
+    mcp_configs: HashMap<String, String>,
     scheduling: bool,
     task_subscribers: HashSet<String>,
     cron_subscribers: HashSet<String>,
@@ -101,6 +103,44 @@ impl Hub {
     }
 }
 
+fn mcp_configs_path(data: &Path) -> PathBuf {
+    data.join("mcp-configs.json")
+}
+
+fn load_mcp_configs(data: &Path) -> HashMap<String, String> {
+    let Ok(bytes) = std::fs::read(mcp_configs_path(data)) else {
+        return HashMap::new();
+    };
+    let Ok(values) = serde_json::from_slice::<HashMap<String, String>>(&bytes) else {
+        return HashMap::new();
+    };
+    values
+        .into_iter()
+        .filter(|(name, config)| crate::protocol::valid_name(name) && config.len() <= 1024 * 1024)
+        .collect()
+}
+
+pub(super) fn save_mcp_configs(
+    data: &Path,
+    configs: &HashMap<String, String>,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(configs).map_err(|e| format!("序列化 MCP 配置失败: {e}"))?;
+    std::fs::create_dir_all(data).map_err(|e| format!("创建 MCP 配置目录失败: {e}"))?;
+    let path = mcp_configs_path(data);
+    let tmp = data.join("mcp-configs.json.tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("写入 MCP 配置失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("设置 MCP 配置权限失败: {e}"))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("保存 MCP 配置失败: {e}")
+    })
+}
+
 pub async fn start_hub(
     host: &str,
     port: u16,
@@ -114,6 +154,7 @@ pub async fn start_hub(
     let editors = load_editors(&data);
     let mounts = load_mounts(&data);
     let jobs = scheduler::load_queue(&data)?;
+    let mcp_configs = load_mcp_configs(&data);
     let seq = jobs
         .values()
         .map(|job| job.seq)
@@ -140,6 +181,7 @@ pub async fn start_hub(
         compacting: HashMap::new(),
         reviews,
         jobs,
+        mcp_configs,
         scheduling: false,
         task_subscribers: HashSet::new(),
         cron_subscribers: HashSet::new(),
@@ -156,6 +198,7 @@ pub async fn start_hub(
         crate::jobs::task::reconcile(&state.data)?;
         state.reconcile_running_task_liveness(None, now_ms());
     }
+
     tokio::spawn(cron::run_ticks(Arc::downgrade(&inner)));
     let (shutdown, mut flag) = watch::channel(false);
     let hub = inner.clone();

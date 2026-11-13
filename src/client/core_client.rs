@@ -190,4 +190,86 @@ mod tests {
 
         hub.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn login_identity_syncs_mcp_config_to_another_device() {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, "secret".into(), data.clone())
+            .await
+            .unwrap();
+        let config = r#"{"mcpServers":{"fictional":{"url":"https://example.invalid"}}}"#;
+
+        let mut first = Client::connect("127.0.0.1", hub.addr.port()).await.unwrap();
+        first
+            .join(Join {
+                name: "alice".into(),
+                token: "secret".into(),
+                agent: true,
+                editor: true,
+                silent: false,
+                device: "first".into(),
+                client_kind: rumi_core::protocol::ClientKind::Desktop,
+                session: String::new(),
+            })
+            .await
+            .unwrap();
+        until(&mut first, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        first
+            .send(ClientMsg::McpConfig {
+                config: Some(config.into()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            until(&mut first, |m| matches!(m, ServerMsg::McpConfig { .. })).await,
+            ServerMsg::McpConfig { config: Some(value) } if value == config
+        ));
+
+        let mut second = Client::connect("127.0.0.1", hub.addr.port()).await.unwrap();
+        second
+            .join(Join {
+                name: "alice".into(),
+                token: "secret".into(),
+                agent: true,
+                editor: false,
+                silent: false,
+                device: "second".into(),
+                client_kind: rumi_core::protocol::ClientKind::Desktop,
+                session: String::new(),
+            })
+            .await
+            .unwrap();
+        until(&mut second, |m| matches!(m, ServerMsg::Ok { .. })).await;
+        second
+            .send(ClientMsg::McpConfig { config: None })
+            .await
+            .unwrap();
+        assert!(matches!(
+            until(&mut second, |m| matches!(m, ServerMsg::McpConfig { .. })).await,
+            ServerMsg::McpConfig { config: Some(value) } if value == config
+        ));
+        assert!(data.join("mcp-configs.json").is_file());
+
+        first
+            .send(ClientMsg::Task {
+                text: "uses initiator MCP".into(),
+                runner: "alice".into(),
+                to: None,
+                priority: 0,
+                resources: Vec::new(),
+                depends_on: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            until(&mut first, |m| matches!(m, ServerMsg::Job { .. })).await,
+            ServerMsg::Job {
+                mcp_config: Some(value),
+                ..
+            } if value == config
+        ));
+
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }

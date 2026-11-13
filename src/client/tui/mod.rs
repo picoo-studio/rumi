@@ -439,7 +439,14 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             }
             Note::Clipboard(content) => apply_paste(&mut ui, content),
             Note::Srv(msg) => {
-                if let ServerMsg::Compact { id, prompt } = msg {
+                if let ServerMsg::McpConfig {
+                    config: Some(config),
+                } = &msg
+                {
+                    if let Err(error) = crate::client::device::save_mcp_config(&opts.data, config) {
+                        ui.toast = error;
+                    }
+                } else if let ServerMsg::Compact { id, prompt } = msg {
                     if let Some(net) = net_tx.clone() {
                         let bin = bin.clone();
                         let cwd = cwd.clone();

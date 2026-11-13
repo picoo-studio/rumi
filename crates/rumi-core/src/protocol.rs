@@ -263,6 +263,12 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         session: String,
     },
+    /// Sync the login user's Copilot MCP configuration with the hub.
+    /// The config is never written to chat or task logs.
+    McpConfig {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<String>,
+    },
     /// Start a job without a chat line. `from` is the asker label, not a peer.
     Assign {
         text: String,
@@ -576,6 +582,11 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         backends: Vec<Backend>,
     },
+    /// Configuration returned only to the client that requested its own login identity.
+    McpConfig {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<String>,
+    },
     Err {
         message: String,
     },
@@ -611,6 +622,10 @@ pub enum ServerMsg {
         asker: String,
         to: Option<String>,
         text: String,
+        /// MCP configuration belonging to the task initiator, not the runner.
+        /// It is transport-only and never persisted in task or chat records.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_config: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<Image>,
         transcript: Vec<Line>,

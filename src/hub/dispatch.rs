@@ -247,6 +247,10 @@ impl Inner {
 
     pub(super) fn on_client(&mut self, name: &str, msg: ClientMsg) -> String {
         match msg {
+            ClientMsg::McpConfig { config } => {
+                self.sync_mcp_config(name, config);
+                return name.into();
+            }
             ClientMsg::RunnerDrain { id } => {
                 if id.is_empty() || id.len() > 128 {
                     self.send_to(name, &ServerMsg::Err { message: "排空请求 id 无效".into() });
@@ -308,6 +312,7 @@ impl Inner {
                 return self.mount(name, agent, true, cwd.clone(), context.clone());
             }
         }
+
         if self.is_extra(name) {
             match &msg {
                 ClientMsg::Rename { .. }
@@ -649,6 +654,7 @@ impl Inner {
             }
             ClientMsg::Ask { .. } => unreachable!("image requests are normalized by on_client"),
             ClientMsg::Join { .. } => {}
+            ClientMsg::McpConfig { .. } => {}
             ClientMsg::Assign {
                 text,
                 runner,
@@ -977,6 +983,44 @@ impl Inner {
             }
         }
         name.to_string()
+    }
+
+    fn sync_mcp_config(&mut self, name: &str, config: Option<String>) {
+        let person = self.person_of(name);
+        if let Some(config) = config {
+            let valid = config.len() <= 1024 * 1024
+                && serde_json::from_str::<serde_json::Value>(&config)
+                    .ok()
+                    .and_then(|value| value.as_object().cloned())
+                    .is_some_and(|object| {
+                        object
+                            .get("mcpServers")
+                            .or_else(|| object.get("servers"))
+                            .is_some_and(serde_json::Value::is_object)
+                    });
+            if !valid {
+                self.send_to(
+                    name,
+                    &ServerMsg::Err {
+                        message: "MCP 配置无效，未保存".into(),
+                    },
+                );
+                return;
+            }
+            self.mcp_configs.insert(person.clone(), config);
+            if let Err(error) = super::save_mcp_configs(&self.data, &self.mcp_configs) {
+                crate::log_err(&self.data, &format!("MCP 配置保存失败: {error}"));
+                self.send_to(
+                    name,
+                    &ServerMsg::Err {
+                        message: "MCP 配置保存失败".into(),
+                    },
+                );
+                return;
+            }
+        }
+        let config = self.mcp_configs.get(&person).cloned();
+        self.send_to(name, &ServerMsg::McpConfig { config });
     }
 
     pub(super) fn start_rumi(
