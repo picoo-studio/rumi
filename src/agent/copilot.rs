@@ -298,6 +298,17 @@ pub fn server_args(full: bool) -> Vec<String> {
     args
 }
 
+fn server_args_with_mcp(full: bool, mcp_path: Option<&Path>) -> Vec<String> {
+    let mut args = server_args(full);
+    if let Some(path) = mcp_path {
+        args.extend([
+            "--additional-mcp-config".into(),
+            format!("@{}", path.display()),
+        ]);
+    }
+    args
+}
+
 pub fn prompt_for(
     agent: &str,
     scope: Scope,
@@ -1741,8 +1752,12 @@ impl Engine {
         cwd: Option<&Path>,
         mcp_config: Option<&str>,
     ) -> Result<Arc<Engine>, String> {
+        let mcp_path = match mcp_config {
+            Some(config) => Some(write_spawn_mcp_config(config)?),
+            None => crate::client::device::managed_mcp_config_path(),
+        };
         let mut cmd = Command::new(bin);
-        cmd.args(server_args(full))
+        cmd.args(server_args_with_mcp(full, mcp_path.as_deref()))
             .env("TOOL_SEARCH", "true")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1750,13 +1765,6 @@ impl Engine {
             .kill_on_drop(true);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
-        }
-        let mcp_path = match mcp_config {
-            Some(config) => Some(write_spawn_mcp_config(config)?),
-            None => crate::client::device::managed_mcp_config_path(),
-        };
-        if let Some(path) = mcp_path {
-            cmd.env("COPILOT_MCP_CONFIG", path);
         }
         // SSH 等拿不到钥匙串的会话里，copilot 读不到登录态。没设令牌变量时，
         // 用数据目录里的 copilot.token（权限 600，只读不写日志）补上。
@@ -3878,6 +3886,18 @@ custom-context
                 a == "-p" || a == "--session-id" || a == "--resume" || a == "--prompt"
             }));
         }
+    }
+
+    #[test]
+    fn server_args_include_mcp_config_as_additional_file() {
+        let path = Path::new("/tmp/rumi-mcp-test.json");
+        let args = server_args_with_mcp(false, Some(path));
+        let index = args
+            .iter()
+            .position(|arg| arg == "--additional-mcp-config")
+            .expect("MCP config option");
+        assert_eq!(args.get(index + 1).map(String::as_str), Some("@/tmp/rumi-mcp-test.json"));
+        assert!(!args.iter().any(|arg| arg == "COPILOT_MCP_CONFIG"));
     }
 
     #[test]
