@@ -247,7 +247,6 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
         || (command != "send"
             && command != "fix"
             && command != "aide"
-            && command != "audit"
             && matches!(action, None | Some("list" | "show")))
     {
         return Ok(raw);
@@ -455,7 +454,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --token-file FILE     serve/runner 从文件读取口令，不在进程参数中暴露口令
   --data DIR            数据目录，默认 ~/.rumi，也可用 RUMI_DATA
                         客户端未传 --host 时读取其 prefer-hub.json；
-                        含 send、task/cron 联网动作，以及 audit 的 run/dry/show/status；jobs/log 与 cron/task 的 list/show/status 等本地读取不连 hub。
+                        含 send、fix、aide、task/cron 联网动作；jobs/log 与 cron/task 的 list/show/status 等本地读取不连 hub。
                         未配置 host 时默认 127.0.0.1，serve 不读取偏好
 
 客户端选项
@@ -1254,7 +1253,7 @@ mod tests {
             r#"{"host":"pool.example.invalid","port":18787,"token":"fictional-token"}"#,
         )
         .unwrap();
-        for command in ["send", "fix", "aide", "task", "cron", "audit"] {
+        for command in ["send", "fix", "aide", "task", "cron"] {
             let args = preferred_subcommand_args(&dir, &[command, "run", "fictional-id"]).unwrap();
             assert_eq!(
                 &args[args.len() - 6..],
@@ -1325,7 +1324,6 @@ mod tests {
             vec!["task", "answer", "fictional-id", "--text", "--help"],
             vec!["task", "pause", "fictional-id", "--json"],
             vec!["cron", "update", "fictional-id", "--json", "--host"],
-            vec!["audit", "run", "--task", "--help"],
         ] {
             let args = preferred_subcommand_args(&dir, &flags).unwrap();
             assert_eq!(&args[args.len() - 2..], ["--token", "fictional-token"]);
@@ -1342,8 +1340,6 @@ mod tests {
             vec!["task", "list"],
             vec!["task", "--json", "show", "fictional-id"],
             vec!["cron", "show", "fictional-id"],
-            vec!["audit", "status"],
-            vec!["audit", "show", "fictional-id"],
             vec!["jobs"],
             vec!["log", "fictional-id"],
             vec!["serve"],
@@ -1355,7 +1351,6 @@ mod tests {
         assert!(preferred_subcommand_args(&dir, &["aide", "fictional request"]).is_err());
         assert!(preferred_subcommand_args(&dir, &["task", "pause", "fictional-id"]).is_err());
         assert!(preferred_subcommand_args(&dir, &["cron", "pause", "fictional-id"]).is_err());
-        assert!(preferred_subcommand_args(&dir, &["audit", "run"]).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
