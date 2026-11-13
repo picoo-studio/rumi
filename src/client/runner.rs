@@ -356,6 +356,17 @@ pub(crate) async fn connection(
             _ => "hub 未确认登录".into(),
         });
     };
+    let snapshot = super::device::local_update_snapshot(cwd);
+    write_msg(
+        &mut write,
+        &ClientMsg::DeviceStatus {
+            sha: snapshot.sha,
+            update_state: snapshot.update_state,
+            update_error: snapshot.update_error,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     let mounts: HashMap<_, _> = backends::load(&opts.data)
         .into_iter()
         .filter(|(agent, mount)| agent.as_str() != RUMI && mount.owner == name)
@@ -402,6 +413,9 @@ pub(crate) async fn connection(
     let (net, mut outgoing) = mpsc::channel(64);
     let mut running = Running::new();
     let mut pulses = copilot::subscribe_voices();
+    let mut update_tick = tokio::time::interval(Duration::from_secs(30));
+    update_tick.tick().await;
+    let mut seen_target_sha = String::new();
     let result = 'connection: loop {
         let incoming = read_msg::<ServerMsg>(&mut read);
         tokio::pin!(incoming);
@@ -434,6 +448,55 @@ pub(crate) async fn connection(
                             }
                         }
                     }
+                }
+                _ = update_tick.tick() => {
+                    let cwd_for_remote = cwd.to_path_buf();
+                    let target_sha = tokio::task::spawn_blocking(move || {
+                        super::device::origin_main_sha(&cwd_for_remote)
+                    }).await.map_err(|e| e.to_string())?;
+                    let target_sha = match target_sha {
+                        Ok(sha) => sha,
+                        Err(error) => {
+                            let local = super::device::local_update_snapshot(cwd);
+                            let _ = net.send(ClientMsg::DeviceStatus {
+                                sha: local.sha,
+                                update_state: "failed".into(),
+                                update_error: error,
+                            }).await;
+                            continue 'connection;
+                        }
+                    };
+                    if target_sha.is_empty() || target_sha == seen_target_sha {
+                        continue 'connection;
+                    }
+                    seen_target_sha = target_sha.clone();
+                    let local = super::device::local_update_snapshot(cwd);
+                    if local.sha == target_sha {
+                        continue 'connection;
+                    }
+                    if !running.jobs.is_empty() {
+                        let _ = net.send(ClientMsg::DeviceStatus {
+                            sha: local.sha,
+                            update_state: "waiting".into(),
+                            update_error: "有运行中的任务，稍后更新".into(),
+                        }).await;
+                        continue 'connection;
+                    }
+                    let _ = net.send(ClientMsg::DeviceStatus {
+                        sha: local.sha.clone(),
+                        update_state: "updating".into(),
+                        update_error: String::new(),
+                    }).await;
+                    let cwd_for_update = cwd.to_path_buf();
+                    let target_for_update = target_sha.clone();
+                    let updated = tokio::task::spawn_blocking(move || {
+                        super::device::apply_origin_update(&cwd_for_update, &target_for_update)
+                    }).await.map_err(|e| e.to_string())?;
+                    let _ = net.send(ClientMsg::DeviceStatus {
+                        sha: updated.sha,
+                        update_state: updated.update_state,
+                        update_error: updated.update_error,
+                    }).await;
                 }
                 msg = &mut incoming => {
                     let msg = match msg {

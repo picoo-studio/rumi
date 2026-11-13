@@ -33,6 +33,10 @@ pub enum TaskStatus {
     Cancelled,
 }
 
+pub fn audit_submission(submission_id: &str) -> bool {
+    submission_id.starts_with(AUDIT_SUBMISSION)
+}
+
 impl TaskStatus {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -151,6 +155,44 @@ pub fn priority_from_code(code: i32) -> Option<i32> {
     }
 }
 
+fn aide_session_ids_from_text(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for token in text.split_whitespace().map(|token| {
+        token.trim_matches(|ch: char| matches!(ch, ')' | ']' | '}' | '，' | '。' | '"' | '\''))
+    }) {
+        if !token.starts_with("https://aide.maxiot.com/") {
+            continue;
+        }
+        let Some((_, query)) = token.split_once('?') else {
+            continue;
+        };
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if key == "sessionId" && !value.is_empty() && !ids.iter().any(|id| id == value) {
+                ids.push(value.to_string());
+            }
+        }
+    }
+    ids
+}
+
+fn bind_aide_session_ids(rec: &mut TaskRecord) {
+    for session_id in aide_session_ids_from_text(&rec.goal) {
+        if rec
+            .aide_sessions
+            .iter()
+            .any(|session| session.session_id == session_id)
+        {
+            continue;
+        }
+        rec.aide_sessions.push(crate::evidence::AideSession {
+            session_id,
+            conclusion: String::new(),
+            document_paths: Vec::new(),
+        });
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
@@ -166,6 +208,7 @@ pub enum SourceKind {
     Chat,
     Send,
     Slash,
+    Audit,
     Agent,
     Api,
     /// 定时任务到点建的任务（submission_id 以 `cron:` 开头）。
@@ -174,6 +217,7 @@ pub enum SourceKind {
 
 /// 定时任务派发的 submission_id 前缀：`cron:<cron_id>:<run_id>`。
 pub const CRON_SUBMISSION: &str = "cron:";
+pub const AUDIT_SUBMISSION: &str = "audit:";
 
 /// 从 submission_id 取定时任务 id。
 pub fn cron_of(submission_id: &str) -> Option<&str> {
@@ -187,6 +231,7 @@ impl SourceKind {
             Self::Chat => "chat",
             Self::Send => "send",
             Self::Slash => "slash",
+            Self::Audit => "audit",
             Self::Agent => "agent",
             Self::Api => "api",
             Self::Cron => "cron",
@@ -264,6 +309,12 @@ pub struct TaskRecord {
     pub no_go: Vec<String>,
     pub acceptance: Vec<String>,
     pub acceptance_result: Vec<AcceptanceResult>,
+    /// Commit sha reported by executor output (RUMI_COMMIT marker).
+    pub commit_sha: String,
+    /// Files reported with commit sha.
+    pub commit_files: Vec<String>,
+    /// Commit message/title reported with the commit marker.
+    pub commit_message: String,
     /// A missing/malformed verification report gets one repair per execution chain.
     pub verification_repair_attempted: bool,
     pub refs: Vec<String>,
@@ -299,6 +350,53 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+struct CommitReceipt {
+    sha: String,
+    files: Vec<String>,
+    message: String,
+}
+
+pub(crate) const FIX_CARD_MISSING_COMMIT_RECEIPT_ERROR: &str =
+    "修复卡缺少提交 sha/文件清单回写，不能标记完成";
+pub(crate) const FIX_CARD_MISSING_TASK_ID_IN_COMMIT_MESSAGE_ERROR: &str =
+    "修复卡提交信息需包含任务卡号，不能标记完成";
+
+fn parse_commit_receipt(result: &str) -> Option<CommitReceipt> {
+    let marker = result
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("RUMI_COMMIT "))?;
+    let receipt: CommitReceipt = serde_json::from_str(marker).ok()?;
+    let sha = receipt.sha.trim();
+    if !(7..=40).contains(&sha.len()) || !sha.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    let files: Vec<String> = receipt
+        .files
+        .iter()
+        .map(|file| file.trim().to_string())
+        .filter(|file| !file.is_empty())
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    Some(CommitReceipt {
+        sha: sha.to_string(),
+        files,
+        message: receipt.message.trim().to_string(),
+    })
+}
+
+pub(crate) fn apply_commit_receipt_from_result(rec: &mut TaskRecord, result: &str) {
+    if let Some(receipt) = parse_commit_receipt(result) {
+        rec.commit_sha = receipt.sha;
+        rec.commit_files = receipt.files;
+        rec.commit_message = receipt.message;
+    }
 }
 
 pub fn confirmation_step(rec: &TaskRecord) -> u32 {
@@ -812,7 +910,8 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
         .filter(|check| !check.trim().is_empty())
         .map(|check| check.trim())
         .collect();
-    if checks.is_empty() {
+    let is_fix_card = rec.goal.contains("【修复卡】");
+    if checks.is_empty() && !is_fix_card {
         return None;
     }
     for check in &checks {
@@ -829,6 +928,11 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
         if result.result != "pass" || result.evidence.trim().is_empty() {
             return Some("验收依据未通过或缺少证据，不能标记完成");
         }
+        if acceptance_requires_aide_reference(check)
+            && !crate::evidence::aide::has_reference(&result.evidence, &rec.aide_sessions)
+        {
+            return Some("AIDE 结论验收缺少引用证据，不能标记完成");
+        }
     }
     if rec
         .acceptance_result
@@ -837,7 +941,20 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
     {
         return Some("验收回报包含未约定依据，不能标记完成");
     }
+    if is_fix_card {
+        if rec.commit_sha.is_empty() || rec.commit_files.is_empty() {
+            return Some(FIX_CARD_MISSING_COMMIT_RECEIPT_ERROR);
+        }
+        if rec.commit_message.trim().is_empty() || !rec.commit_message.contains(&rec.id) {
+            return Some(FIX_CARD_MISSING_TASK_ID_IN_COMMIT_MESSAGE_ERROR);
+        }
+    }
     None
+}
+
+fn acceptance_requires_aide_reference(check: &str) -> bool {
+    check.contains("结论")
+        && (check.contains("引用") || check.contains("原文") || check.contains("片段"))
 }
 
 fn append_step_note(rec: &mut TaskRecord, note: &str) -> Option<u32> {
@@ -873,6 +990,20 @@ fn append_progress_event(rec: &mut TaskRecord, job_id: &str, text: &str, ts: u64
         ..TaskStep::default()
     });
     Some(n)
+}
+
+fn is_elapsed_seconds_tick(token: &str) -> bool {
+    token
+        .strip_suffix('s')
+        .is_some_and(|seconds| !seconds.is_empty() && seconds.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_aide_wait_tick(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some((prefix, token)) = trimmed.rsplit_once(' ') else {
+        return false;
+    };
+    prefix.trim_end() == "AIDE 内建等待" && is_elapsed_seconds_tick(token)
 }
 
 fn update_step_checks(rec: &mut TaskRecord, now: u64) {
@@ -962,7 +1093,10 @@ pub fn on_progress(data: &Path, job_id: &str, text: &str) {
         return;
     };
     let text = crate::agent::job_loop::progress_text(text);
-    if text.is_empty() {
+    if super::step_summary::progress_text(&text).is_empty() {
+        return;
+    }
+    if is_aide_wait_tick(&text) {
         return;
     }
     let now = crate::protocol::now_ms();
@@ -1151,6 +1285,9 @@ fn source_of(ev: &JobEvent) -> SourceKind {
     if cron_of(ev.submission_id).is_some() {
         return SourceKind::Cron;
     }
+    if audit_submission(ev.submission_id) {
+        return SourceKind::Audit;
+    }
     match ev.kind {
         "task" | "managed_task" => SourceKind::Slash,
         "review" => SourceKind::Agent,
@@ -1222,6 +1359,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         created_ms: ev.ts,
         ..TaskRecord::default()
     });
+    bind_aide_session_ids(&mut rec);
     if !rec.jobs.iter().any(|j| j == ev.id) {
         rec.jobs.push(ev.id.to_string());
         link(data, ev.id, &id);
@@ -1309,6 +1447,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     if !ev.result.is_empty() && !confirmation_review && !pause_receipt {
         rec.result = ev.result.to_string();
+        apply_commit_receipt_from_result(&mut rec, ev.result);
     }
     if !confirmation_review {
         let status = super::control::effective(ev.phase, ev.result, Some(&rec));
@@ -1364,6 +1503,7 @@ pub fn merge_requirement(
         "\n\n新增要求（来源 {} 第 {} 轮）：\n{}",
         update.source, update.round, update.text
     ));
+    bind_aide_session_ids(&mut rec);
     if !update.acceptance.trim().is_empty() && !rec.acceptance.contains(&update.acceptance) {
         rec.acceptance.push(update.acceptance.clone());
     }
@@ -1470,6 +1610,34 @@ fn step_status(s: TodoStatus) -> StepStatus {
     }
 }
 
+fn settle_previous_running_steps(steps: &mut [TaskStep], now: u64) {
+    let Some(keep_n) = steps
+        .iter()
+        .filter(|step| step.status == StepStatus::Running)
+        .map(|step| step.n)
+        .max()
+    else {
+        return;
+    };
+    let keep_started = steps
+        .iter()
+        .find(|step| step.n == keep_n)
+        .map_or(0, |step| step.started_ms);
+    let close_ts = if keep_started > 0 { keep_started } else { now };
+    for step in steps {
+        if step.status != StepStatus::Running || step.n == keep_n {
+            continue;
+        }
+        step.status = StepStatus::Done;
+        if step.started_ms == 0 {
+            step.started_ms = close_ts;
+        }
+        if step.ended_ms == 0 {
+            step.ended_ms = close_ts.max(step.started_ms);
+        }
+    }
+}
+
 /// `rumi_plan` 快照 → steps/cursor（单向）。按序号 n（缺省按位置）对齐旧步骤：
 /// 保留起止时间；已 done 的步骤若新 plan 标 pending 或缺失，保留 done（除非 redo）。
 /// 返回 (steps, cursor, 被保留的序号)。
@@ -1562,6 +1730,7 @@ pub fn steps_from_plan(
             }
         }
     }
+    settle_previous_running_steps(&mut steps, now);
     super::step_summary::normalize_steps(&mut steps);
     steps.sort_by_key(|s| s.n);
     let cursor = steps
@@ -1649,6 +1818,7 @@ pub fn on_plan_update(
             if rec.requirement_updates.is_empty() {
                 rec.goal = meta.goal.trim().to_string();
             }
+            bind_aide_session_ids(&mut rec);
         }
         if !meta.scope.trim().is_empty() {
             rec.scope_note = meta.scope.trim().to_string();
@@ -1792,8 +1962,26 @@ fn kind_str(k: TaskKind) -> &'static str {
 pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::protocol::Task> {
     use crate::protocol::{Scope, Task};
     use std::collections::{HashMap, HashSet};
-    let recs: HashMap<String, TaskRecord> =
+    let mut recs: HashMap<String, TaskRecord> =
         all(data).into_iter().map(|r| (r.id.clone(), r)).collect();
+    if super::cache::with(data, |_| ()).is_some() {
+        for id in rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<HashSet<_>>()
+        {
+            let refreshed = super::cache::fresh_record(data, id)
+                .unwrap_or_else(|| load_disk(data, id));
+            match refreshed {
+                Some(record) => {
+                    recs.insert(id.to_string(), record);
+                }
+                None => {
+                    recs.remove(id);
+                }
+            }
+        }
+    }
     let cleared: HashSet<_> = rows
         .iter()
         .filter(|row| row.phase == "cleared")
@@ -1898,6 +2086,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
                 task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
             }
             task.priority = rec.priority;
+            task.created_ms = rec.created_ms;
             task.resources = rec.resources.clone();
             task.depends_on = rec.depends_on.clone();
             task.status = super::control::effective(&task.status, &task.result, Some(rec));
@@ -1956,6 +2145,7 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             title,
             status: row.phase.clone(),
             result: crate::agent::prompt::clip_ends(&row.result, 2000),
+            created_ms: row.created_ms,
             updated_ms: row.updated_ms,
             priority: 0,
             resources: Vec::new(),
@@ -1990,6 +2180,8 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
 pub const ORPHAN_NOTE: &str = "hub 重启后已暂停，可续跑";
 /// 客户端/执行者断线时任务落 paused 的说明。
 pub const DISCONNECT_NOTE: &str = "客户端断线，已暂停，可续跑";
+/// 执行端进程已不在（重启/断线/租约超时）时任务落 paused 的说明。
+pub const EXECUTION_LOST_NOTE: &str = "执行端重启/断线，进程已不在";
 
 /// hub 内存里已没有的排队/执行任务（hub 重启或失联）显示为 paused，可续跑，不再算失败。
 /// 返回是否改了。
@@ -2009,15 +2201,22 @@ pub fn pause_orphan(task: &mut crate::protocol::Task, alive: bool) -> bool {
 
 /// 把记录落成 paused（有记录才写）。
 pub fn mark_paused(data: &Path, id: &str) {
+    mark_paused_with_reason(data, id, ORPHAN_NOTE);
+}
+
+/// 把运行中的记录落成 paused（有记录才写），并记录给定原因。
+pub fn mark_paused_with_reason(data: &Path, id: &str, reason: &str) -> bool {
     if let Some(mut rec) = load(data, id) {
         if matches!(rec.status, TaskStatus::Queued | TaskStatus::Running) {
             rec.status = TaskStatus::Paused;
-            rec.result = ORPHAN_NOTE.into();
+            rec.result = reason.into();
             if save(data, &rec).is_ok() {
-                append_log(data, id, "paused", None, "", ORPHAN_NOTE);
+                append_log(data, id, "paused", None, "", reason);
+                return true;
             }
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -2404,6 +2603,30 @@ mod tests {
     }
 
     #[test]
+    fn on_job_binds_aide_session_id_from_goal_url_without_duplicates_across_rounds() {
+        let data = tmp("aide-bind-session");
+        let mut first = ev("aide-root", "", "inflight", "task");
+        first.text = "AIDE 任务\nhttps://aide.maxiot.com/?tenantCode=TNT&code=WKS_1&sessionId=SES_1";
+        let rec = on_job(&data, &first).unwrap();
+        assert_eq!(
+            rec.aide_sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["SES_1"]
+        );
+        assert!(rec.aide_sessions[0].conclusion.is_empty());
+        assert!(rec.aide_sessions[0].document_paths.is_empty());
+
+        let mut second = ev("aide-round-2", "aide-root", "inflight", "task");
+        second.text = "AIDE 续跑\nhttps://aide.maxiot.com/?tenantCode=TNT&code=WKS_1&sessionId=SES_1";
+        let next = on_job(&data, &second).unwrap();
+        assert_eq!(next.aide_sessions.len(), 1);
+        assert_eq!(next.aide_sessions[0].session_id, "SES_1");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn record_round_trips_and_old_fields_default() {
         let data = tmp("rt");
         let rec = TaskRecord {
@@ -2619,6 +2842,52 @@ mod tests {
             next.verification_repair_attempted,
             "自动续派不得重置补格式次数"
         );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn aide_conclusion_acceptance_requires_reference_evidence() {
+        let mut rec = TaskRecord {
+            acceptance: vec!["结论须附 AIDE 原文或文档片段引用".into()],
+            acceptance_result: vec![AcceptanceResult {
+                text: "结论须附 AIDE 原文或文档片段引用".into(),
+                result: "pass".into(),
+                evidence: "通过".into(),
+                ..Default::default()
+            }],
+            aide_sessions: vec![crate::evidence::AideSession {
+                session_id: "fictional-session".into(),
+                conclusion: "fictional readback line".into(),
+                document_paths: vec!["design/fictional.md".into()],
+            }],
+            ..Default::default()
+        };
+        assert!(completion_error(&rec)
+            .unwrap()
+            .contains("AIDE 结论验收缺少引用证据"));
+        rec.acceptance_result[0].evidence = "引用 session fictional-session".into();
+        assert_eq!(completion_error(&rec), None);
+    }
+
+    #[test]
+    fn task_view_preserves_creation_time_across_continuations() {
+        let data = tmp("view-creation-time");
+        let mut record = on_job(&data, &ev("origin", "", "inflight", "managed_task")).unwrap();
+        record.created_ms = 5;
+        save(&data, &record).unwrap();
+        let mut origin = row("origin", "managed_task", "inflight", "room");
+        origin.created_ms = 10;
+        let mut continuation = row("next", "managed_task", "inflight", "room");
+        continuation.parent = origin.id.clone();
+        continuation.created_ms = 20;
+        continuation.updated_ms = 30;
+        let rows = [origin, continuation];
+        let snapshot = view(&data, &rows, "alice");
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].created_ms, 5);
+        assert_eq!(snapshot[0].updated_ms, 30);
+        let legacy = super::super::task_list(&rows, "alice");
+        assert_eq!(legacy[0].created_ms, 10);
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -3616,6 +3885,39 @@ mod tests {
     }
 
     #[test]
+    fn view_refreshes_stale_cached_record_before_projecting_deleted_state() {
+        let data = tmp("stale-cache-delete");
+        super::super::cache::enable(&data);
+        super::super::persist_meta(
+            &data, "t-stale", "bob", "max", "done", "目标", "", 10, "", 1, "task", "room", "",
+        );
+        let mut rec = TaskRecord {
+            id: "t-stale".into(),
+            ..Default::default()
+        };
+        save(&data, &rec).unwrap();
+        let load_view = || {
+            let rows = super::super::query(
+                &data,
+                &super::super::JobQuery {
+                    id: None,
+                    limit: usize::MAX,
+                },
+            );
+            view(&data, &rows, "bob")
+                .into_iter()
+                .map(|task| task.id)
+                .collect::<Vec<_>>()
+        };
+        assert!(load_view().contains(&"t-stale".to_string()));
+        rec.deleted = true;
+        let bytes = serde_json::to_vec_pretty(&rec).unwrap();
+        std::fs::write(dir(&data).join("t-stale.json"), bytes).unwrap();
+        assert!(!load_view().contains(&"t-stale".to_string()));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
     fn view_lists_empty_kind_inflight_and_overlays_steps() {
         let data = tmp("view");
         let rows = vec![
@@ -3809,6 +4111,42 @@ mod tests {
     }
 
     #[test]
+    fn commit_receipt_marker_updates_sha_and_file_list() {
+        let data = tmp("commit-receipt");
+        on_job(&data, &ev("commit-receipt", "", "queued", "task")).unwrap();
+        let result = "已完成\nRUMI_COMMIT {\"sha\":\"12e20ca73e9087eda08ea9beca1785ba84135558\",\"files\":[\"src/a.rs\",\"src/b.rs\"]}";
+        let mut event = ev("commit-receipt", "", "done", "task");
+        event.result = result;
+        let rec = on_job(&data, &event).unwrap();
+        assert_eq!(rec.commit_sha, "12e20ca73e9087eda08ea9beca1785ba84135558");
+        assert_eq!(rec.commit_files, vec!["src/a.rs", "src/b.rs"]);
+
+        let mut event = ev("commit-receipt", "", "done", "task");
+        event.result = "RUMI_COMMIT {\"sha\":\"bad\",\"files\":[]}";
+        let rec = on_job(&data, &event).unwrap();
+        assert_eq!(rec.commit_sha, "12e20ca73e9087eda08ea9beca1785ba84135558");
+        assert_eq!(rec.commit_files, vec!["src/a.rs", "src/b.rs"]);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn fix_card_completion_requires_commit_message_with_task_id() {
+        let mut rec = TaskRecord {
+            id: "task-1".into(),
+            goal: "【修复卡】".into(),
+            commit_sha: "12e20ca".into(),
+            commit_files: vec!["src/a.rs".into()],
+            ..Default::default()
+        };
+        rec.commit_message = "fix: summary".into();
+        assert!(completion_error(&rec)
+            .unwrap()
+            .contains("提交信息需包含任务卡号"));
+        rec.commit_message = "task-1 fix: summary".into();
+        assert_eq!(completion_error(&rec), None);
+    }
+
+    #[test]
     fn plan_meta_writes_record_and_done_steps_do_not_regress() {
         use crate::protocol::PlanMeta;
         let data = tmp("meta");
@@ -3879,6 +4217,52 @@ mod tests {
     }
 
     #[test]
+    fn plan_update_closes_previous_running_step_with_ended_ms() {
+        let data = tmp("close-previous-running");
+        on_job(&data, &ev("close-previous-running", "", "inflight", "task")).unwrap();
+        let step = |n: u32, status: TodoStatus| Todo {
+            id: format!("s{n}"),
+            n: Some(n),
+            title: format!("步{n}"),
+            status,
+            ..Default::default()
+        };
+        on_plan(
+            &data,
+            "close-previous-running",
+            "runner-fiction",
+            &[
+                step(1, TodoStatus::InProgress),
+                step(2, TodoStatus::Pending),
+            ],
+        )
+        .unwrap();
+        let rec = on_plan(
+            &data,
+            "close-previous-running",
+            "runner-fiction",
+            &[
+                step(1, TodoStatus::InProgress),
+                step(2, TodoStatus::InProgress),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            rec.steps
+                .iter()
+                .filter(|step| step.status == StepStatus::Running)
+                .count(),
+            1
+        );
+        let step1 = rec.steps.iter().find(|step| step.n == 1).unwrap();
+        let step2 = rec.steps.iter().find(|step| step.n == 2).unwrap();
+        assert_eq!(step1.status, StepStatus::Done);
+        assert!(step1.ended_ms > 0);
+        assert_eq!(step1.ended_ms, step2.started_ms);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn progress_without_plan_persists_events_and_refreshes_updated_ms() {
         let data = tmp("progress-events");
         on_job(&data, &ev("p-1", "", "inflight", "task")).unwrap();
@@ -3890,6 +4274,17 @@ mod tests {
         assert_eq!(rec.events[0].title, "当前：读取文件 src/main.rs");
         assert_eq!(rec.events[0].status, StepStatus::Running);
         assert_eq!(rec.events[0].job_id, "p-1");
+    }
+
+    #[test]
+    fn aide_wait_tick_progress_does_not_persist_step_or_event() {
+        let data = tmp("aide-wait-tick");
+        on_job(&data, &ev("w-1", "", "inflight", "task")).unwrap();
+        on_progress(&data, "w-1", "AIDE 内建等待 1s");
+        on_progress(&data, "w-1", "AIDE 内建等待 2s");
+        let rec = load(&data, "w-1").unwrap();
+        assert!(rec.events.is_empty());
+        assert!(rec.steps.is_empty());
     }
 
     #[test]

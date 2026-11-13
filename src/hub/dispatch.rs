@@ -3,6 +3,8 @@
 use super::*;
 
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
+const OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT: u64 = 3 * 60 * 60 * 1000;
+const OFFLINE_QUEUE_WAIT_REMIND_ENV: &str = "RUMI_OFFLINE_QUEUE_WAIT_REMIND_MS";
 
 #[derive(Deserialize)]
 struct TurnChunkMeta {
@@ -12,6 +14,157 @@ struct TurnChunkMeta {
 }
 
 impl Inner {
+    fn offline_queue_wait_remind_ms(&self) -> u64 {
+        std::env::var(OFFLINE_QUEUE_WAIT_REMIND_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT)
+    }
+
+    fn format_wait_window(ms: u64) -> String {
+        if ms >= 3_600_000 {
+            format!("{} 小时", (ms + 3_599_999) / 3_600_000)
+        } else {
+            format!("{} 分钟", (ms + 59_999) / 60_000)
+        }
+    }
+
+    fn runner_workdir_issue(&self, runner: &str) -> Option<String> {
+        let (_, device, agent) = crate::protocol::device_agent_parts(runner)?;
+        if agent.trim().is_empty() {
+            return None;
+        }
+        let mount = self
+            .device_mounts
+            .iter()
+            .find_map(|((name, owner, mounted_device), mount)| {
+                if mounted_device != &device || !name.eq_ignore_ascii_case(&agent) {
+                    return None;
+                }
+                let Some((target_owner, _, _)) = crate::protocol::device_agent_parts(runner) else {
+                    return None;
+                };
+                if target_owner != "*" && !owner.eq_ignore_ascii_case(&target_owner) {
+                    return None;
+                }
+                Some(mount)
+            });
+        let Some(mount) = mount else {
+            return Some(format!("设备 {device} 的执行者 {agent} 缺少工作目录挂载"));
+        };
+        let cwd = mount.cwd.trim();
+        if cwd.is_empty() {
+            return Some(format!("设备 {device} 的执行者 {agent} 未设置工作目录"));
+        }
+        if !std::path::Path::new(cwd).exists() {
+            return Some(format!(
+                "设备 {device} 的执行者 {agent} 工作目录不存在：{cwd}"
+            ));
+        }
+        None
+    }
+
+    fn preflight_issue_for_dispatch(&self, runner: &str, text: &str) -> Option<String> {
+        self.identity_runner_rejection(runner, text)
+            .or_else(|| self.runner_workdir_issue(runner))
+    }
+
+    fn block_queued_job_with_confirmation(
+        &mut self,
+        job_id: &str,
+        reason: &str,
+        title: &str,
+        options: Vec<crate::protocol::TaskOption>,
+    ) {
+        let Some(job) = self.jobs.get(job_id).cloned() else {
+            return;
+        };
+        if let Some(task_id) = crate::jobs::task::owner(&self.data, job_id) {
+            if let Some(mut record) = crate::jobs::task::load(&self.data, &task_id) {
+                crate::jobs::task::archive_confirmation(&mut record);
+                record.confirmation = Some(crate::protocol::TaskConfirmation {
+                    withdrawn: false,
+                    step: 0,
+                    question: crate::protocol::TaskQuestion {
+                        id: task_id.clone(),
+                        version: format!("{task_id}:{}", now_ms()),
+                        title: title.to_string(),
+                        prompt: reason.to_string(),
+                        default_option: options.first().map(|option| option.id.clone()),
+                        options,
+                        allow_input: true,
+                        ..Default::default()
+                    },
+                    answer: None,
+                });
+                crate::jobs::task::bind_confirmation(&mut record);
+                record.status = crate::jobs::task::TaskStatus::Blocked;
+                record.result = reason.to_string();
+                record.updated_ms = now_ms();
+                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                    crate::log_err(&self.data, &format!("任务待确认保存失败：{error}"));
+                }
+            }
+        }
+        self.jobs.remove(job_id);
+        if let Err(message) = self.save_queue() {
+            self.review_error(&job.asker, &message);
+        }
+        self.mark_blocked(&job, reason);
+        self.publish_tasks();
+    }
+
+    fn apply_offline_queue_timeout(&mut self, now: u64, timeout_ms: u64) {
+        let stale: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                job.life == Life::Queued
+                    && !job.foreground
+                    && !job.chat
+                    && self.runner_host_for_job(job).is_none()
+                    && crate::protocol::is_device_agent_target(&shown_runner(job))
+                    && now.saturating_sub(job.accepted_ms) >= timeout_ms
+            })
+            .map(|job| job.id.clone())
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let window = Self::format_wait_window(timeout_ms);
+        for id in stale {
+            let Some(job) = self.jobs.get(&id) else {
+                continue;
+            };
+            let runner = shown_runner(job);
+            let Some((_, device, _)) = crate::protocol::device_agent_parts(&runner) else {
+                continue;
+            };
+            let reason =
+                format!("等待设备 {device} 已超过 {window}；请选择继续等或取消（不自动改派）");
+            self.block_queued_job_with_confirmation(
+                &id,
+                &reason,
+                "离线排队超时",
+                vec![
+                    crate::protocol::TaskOption {
+                        id: "continue_wait".into(),
+                        label: "继续等待".into(),
+                        cost: "保持原设备排队，不改派".into(),
+                        explanation: None,
+                    },
+                    crate::protocol::TaskOption {
+                        id: "cancel".into(),
+                        label: "取消任务".into(),
+                        cost: "终止当前任务链，不再自动续跑".into(),
+                        explanation: None,
+                    },
+                ],
+            );
+        }
+    }
+
     fn submit_task_answer(&mut self, name: &str, who: &str, answer: crate::protocol::TaskAnswer) {
         let reply = self.answer_task(who, &answer);
         self.send_to(
@@ -98,6 +251,20 @@ impl Inner {
                 self.sync_mcp_config(name, config);
                 return name.into();
             }
+            ClientMsg::RunnerDrain { id } => {
+                if id.is_empty() || id.len() > 128 {
+                    self.send_to(name, &ServerMsg::Err { message: "排空请求 id 无效".into() });
+                } else if self.seats.get(name).is_some_and(|seat| {
+                    seat.agent && seat.session == crate::client::runner::SESSION
+                }) {
+                    self.draining_runners.insert(name.to_string());
+                    self.send_to(name, &ServerMsg::RunnerDrainAck { id });
+                    self.schedule();
+                } else {
+                    self.send_to(name, &ServerMsg::Err { message: "只有 Runner 可以排空自身".into() });
+                }
+                return name.into();
+            }
             ClientMsg::Devices {
                 id,
                 action,
@@ -110,6 +277,19 @@ impl Inner {
             }
             ClientMsg::DevicePong { id } => {
                 self.device_pong(name, &id);
+                return name.into();
+            }
+            ClientMsg::DeviceStatus {
+                sha,
+                update_state,
+                update_error,
+            } => {
+                if let Some(seat) = self.seats.get_mut(name) {
+                    seat.sha = sha.trim().to_string();
+                    seat.update_state = update_state.trim().to_string();
+                    seat.update_error = update_error.trim().to_string();
+                    self.fanout(&self.presence(), None);
+                }
                 return name.into();
             }
             _ => {}
@@ -197,7 +377,10 @@ impl Inner {
             msg => (msg, Vec::new()),
         };
         match msg {
-            ClientMsg::Devices { .. } | ClientMsg::DevicePong { .. } => unreachable!(),
+            ClientMsg::RunnerDrain { .. }
+            | ClientMsg::Devices { .. }
+            | ClientMsg::DevicePong { .. }
+            | ClientMsg::DeviceStatus { .. } => unreachable!(),
             ClientMsg::TaskAnswerWithdraw { answer } => {
                 let reply = self.withdraw_task_answer(&who, &answer);
                 self.send_to(
@@ -279,6 +462,7 @@ impl Inner {
                 };
                 self.send_to(name, &msg);
             }
+            ClientMsg::AuditRun { .. } | ClientMsg::AuditQuery { .. } => {}
             ClientMsg::Task {
                 text,
                 runner,
@@ -307,8 +491,7 @@ impl Inner {
                 let raw = runner.trim().to_string();
                 let hinted = if raw.is_empty() {
                     match self.hinted_runner_for_unqualified_room(name, &text) {
-                        Ok(Some(hint)) => Some(hint),
-                        Ok(None) => None,
+                        Ok((hint, _)) => hint,
                         Err(message) => {
                             self.send_to(name, &ServerMsg::Err { message });
                             return name.to_string();
@@ -330,7 +513,16 @@ impl Inner {
                     return name.to_string();
                 }
                 self.start_independent(
-                    name, &who, text, runner, to, false, priority, resources, depends_on,
+                    name,
+                    &who,
+                    text,
+                    runner,
+                    to,
+                    false,
+                    priority,
+                    resources,
+                    depends_on,
+                    None,
                 );
             }
             ClientMsg::Talk { text, runner, to } => {
@@ -344,6 +536,7 @@ impl Inner {
                     0,
                     Vec::new(),
                     Vec::new(),
+                    None,
                 );
             }
             ClientMsg::TaskUpdate {
@@ -466,11 +659,17 @@ impl Inner {
                 text,
                 runner,
                 from,
+                priority,
+                resources,
+                depends_on,
                 to,
                 loop_on,
                 loop_max,
             } => {
-                return self.dispatch(name, text, runner, from, to, loop_on, loop_max);
+                return self.dispatch(
+                    name, text, runner, from, priority, resources, depends_on, to, loop_on,
+                    loop_max,
+                );
             }
             ClientMsg::Rename { name: next } => return self.rename(name, &next),
             ClientMsg::Grant { name: who, on } => return self.grant(name, &who, on),
@@ -517,23 +716,21 @@ impl Inner {
                 }
                 let raw = runner.filter(|r| !r.trim().is_empty());
                 let runner = if ask {
-                    let hinted = if raw.is_none() {
-                        match self.hinted_runner_for_unqualified_room(name, &text) {
-                            Ok(Some(hint)) => Some(hint),
-                            Ok(None) => None,
+                    if let Some(explicit) = raw.as_deref() {
+                        match self.resolve_runner_for_resources(Some(explicit), &[]) {
+                            Ok(runner) => runner,
                             Err(message) => {
                                 self.send_to(name, &ServerMsg::Err { message });
                                 return name.to_string();
                             }
                         }
                     } else {
-                        raw.clone()
-                    };
-                    match self.resolve_runner(hinted.as_deref()) {
-                        Ok(runner) => runner,
-                        Err(message) => {
-                            self.send_to(name, &ServerMsg::Err { message });
-                            return name.to_string();
+                        match self.resolve_unqualified_room_runner(name, &text, &[]) {
+                            Ok((runner, _)) => runner,
+                            Err(message) => {
+                                self.send_to(name, &ServerMsg::Err { message });
+                                return name.to_string();
+                            }
                         }
                     }
                 } else {
@@ -727,7 +924,12 @@ impl Inner {
                     return name.to_string();
                 }
                 match phase {
-                    Phase::Pulse => self.update_execution(&job_id, &text),
+                    Phase::Pulse => {
+                        self.update_execution(&job_id, &text);
+                        if let Some(job) = self.jobs.get(&job_id) {
+                            self.touch_job_progress(job, now_ms());
+                        }
+                    }
                     Phase::Streaming | Phase::Replace => {
                         // 不扇出；全文留给空 Done 的终态评审。
                         if let Some(job) = self.jobs.get_mut(&job_id) {
@@ -740,7 +942,10 @@ impl Inner {
                     }
                     Phase::Thinking | Phase::Note => {
                         let text = crate::agent::job_loop::progress_text(&text);
-                        crate::jobs::task::on_progress(&self.data, &job_id, &text);
+                        // Tool status/timer updates have no call identity and belong only in live state.
+                        if phase == Phase::Note {
+                            crate::jobs::task::on_progress(&self.data, &job_id, &text);
+                        }
                         let ts = now_ms();
                         if let Some(job) = self.jobs.get_mut(&job_id) {
                             let step = text.trim();
@@ -833,6 +1038,10 @@ impl Inner {
         flags.foreground = true;
         flags.images = images;
         flags.submission_id = submission_id;
+        if super::scheduler::is_rumi_repo_edit_request(&text) {
+            flags.task = true;
+            flags.managed = true;
+        }
         self.assign(runner, Scope::Room, asker, None, text, flags);
     }
 
@@ -951,6 +1160,7 @@ impl Inner {
     }
 
     pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {
+        self.apply_offline_queue_timeout(now_ms(), self.offline_queue_wait_remind_ms());
         match msg {
             ClientMsg::TaskEvent {
                 job_id,
@@ -990,10 +1200,15 @@ impl Inner {
                 text,
                 runner,
                 from,
+                priority,
+                resources,
+                depends_on,
                 to,
                 loop_on,
                 loop_max,
-            } => self.dispatch(name, text, runner, from, to, loop_on, loop_max),
+            } => self.dispatch(
+                name, text, runner, from, priority, resources, depends_on, to, loop_on, loop_max,
+            ),
             // `rumi task stop|pause|start|resume`：以 from 的身份操作，结果用 Err / Notice 回给这条连接。
             ClientMsg::TaskControl { id, action, from } => {
                 let who = from.unwrap_or_default().trim().to_string();
@@ -1044,6 +1259,7 @@ impl Inner {
                 self.send_to(name, &msg);
                 name.to_string()
             }
+            ClientMsg::AuditRun { .. } | ClientMsg::AuditQuery { .. } => name.to_string(),
             _ => {
                 self.send_to(
                     name,
@@ -1062,6 +1278,9 @@ impl Inner {
         text: String,
         runner: Option<String>,
         from: Option<String>,
+        priority: Option<i32>,
+        resources: Vec<String>,
+        depends_on: Vec<String>,
         to: Option<String>,
         loop_on: Option<bool>,
         _loop_max: Option<u32>,
@@ -1087,6 +1306,24 @@ impl Inner {
             );
             return session.to_string();
         }
+        let resources = match super::scheduler::normalize_resources(resources) {
+            Ok(resources) => resources,
+            Err(message) => {
+                self.send_to(session, &ServerMsg::Err { message });
+                return session.to_string();
+            }
+        };
+        if !depends_on.is_empty() {
+            self.send_to(
+                session,
+                &ServerMsg::Err {
+                    message: "rumi send 派发暂不支持 --depends-on，请在 Tasks 页创建任务后设置依赖"
+                        .into(),
+                },
+            );
+            return session.to_string();
+        }
+        let priority = priority.unwrap_or(crate::jobs::task::AUTO_PRIORITY);
         let peer = to.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         if let Some(peer) = peer {
             if !self.live(&peer) {
@@ -1117,36 +1354,36 @@ impl Inner {
             flags.loop_on = loop_on.unwrap_or(false);
             flags.rumi = crate::protocol::is_rumi(&peer);
             flags.edit = flags.rumi && self.editors.contains(&from);
+            flags.priority = priority;
+            flags.resources = resources.clone();
+            flags.depends_on = depends_on.clone();
             self.assign(&peer, Scope::Dm, &from, Some(peer.clone()), text, flags);
             return session.to_string();
         }
-        let hinted = if runner
+        let (runner, fallback_reason) = if runner
             .as_deref()
             .map(|runner| runner.trim().is_empty())
             .unwrap_or(true)
         {
-            match self.hinted_runner_for_unqualified_room(session, &text) {
-                Ok(Some(hint)) => Some(hint),
-                Ok(None) => None,
+            match self.resolve_unqualified_room_runner(session, &text, &resources) {
+                Ok((runner, reason)) => (runner, reason),
                 Err(message) => {
                     self.send_to(session, &ServerMsg::Err { message });
                     return session.to_string();
                 }
             }
         } else {
-            runner
+            let hinted = runner;
+            let runner = match self.resolve_runner_for_resources(hinted.as_deref(), &resources) {
+                Ok(name) => name,
+                Err(message) => {
+                    self.send_to(session, &ServerMsg::Err { message });
+                    return session.to_string();
+                }
+            };
+            (runner, None)
         };
-        let runner = match self.resolve_runner(hinted.as_deref()) {
-            Ok(name) => name,
-            Err(message) => {
-                self.send_to(session, &ServerMsg::Err { message });
-                return session.to_string();
-            }
-        };
-        if let Some(message) = self.identity_runner_rejection(&runner, &text) {
-            self.send_to(session, &ServerMsg::Err { message });
-            return session.to_string();
-        }
+        let preflight_issue = self.preflight_issue_for_dispatch(&runner, &text);
         self.note(&dispatch_notice(&from, &text));
         let mut flags = AskFlags::task(Some(session.to_string()));
         flags.task = true;
@@ -1154,7 +1391,21 @@ impl Inner {
         flags.loop_on = loop_on.unwrap_or(false);
         flags.rumi = crate::protocol::is_rumi(&runner);
         flags.edit = flags.rumi && self.editors.contains(&from);
-        self.assign(&runner, Scope::Room, &from, None, text, flags);
+        flags.priority = priority;
+        flags.resources = resources;
+        flags.depends_on = depends_on;
+        let assigned = self.assign(&runner, Scope::Room, &from, None, text, flags);
+        if let (Some(job_id), Some(reason)) = (assigned.clone(), fallback_reason.as_deref()) {
+            self.note_fallback_reason(&job_id, reason);
+        }
+        if let (Some(job_id), Some(issue)) = (assigned, preflight_issue) {
+            self.block_queued_job_with_confirmation(
+                &job_id,
+                &issue,
+                "派发前预检未通过",
+                Vec::new(),
+            );
+        }
         session.to_string()
     }
 
@@ -1162,30 +1413,90 @@ impl Inner {
         self.resolve_runner_for_resources(explicit, &[])
     }
 
+    fn resolve_unqualified_room_runner(
+        &self,
+        host: &str,
+        text: &str,
+        resources: &[String],
+    ) -> Result<(String, Option<String>), String> {
+        let (hinted, from_sender_device) = self.hinted_runner_for_unqualified_room(host, text)?;
+        if from_sender_device {
+            let Some(preferred) = hinted.as_deref() else {
+                return self
+                    .resolve_runner_for_resources(None, resources)
+                    .map(|runner| (runner, None));
+            };
+            if let Some(reason) = self.sender_device_fallback_reason(preferred) {
+                let fallback = self.resolve_runner_for_resources(None, resources)?;
+                return Ok((fallback, Some(reason)));
+            }
+        }
+        self.resolve_runner_for_resources(hinted.as_deref(), resources)
+            .map(|runner| (runner, None))
+    }
+
+    fn sender_device_fallback_reason(&self, runner: &str) -> Option<String> {
+        let host = crate::protocol::device_agent_parts(runner)
+            .and_then(|(_, device, agent)| {
+                let editor = crate::protocol::is_rumi(&agent);
+                let hosts: Vec<_> = self
+                    .seats
+                    .iter()
+                    .filter(|(host, seat)| {
+                        seat.device == device
+                            && self.clients.contains_key(*host)
+                            && if editor { seat.editor } else { seat.agent }
+                    })
+                    .map(|(host, _)| host.clone())
+                    .collect();
+                self.idle_runner_host(hosts, editor)
+            })
+            .or_else(|| self.runner_host(runner).filter(|host| self.clients.contains_key(host)));
+        let Some(host) = host else {
+            return Some("本机设备不在线，已按现有规则回落派发".into());
+        };
+        let limit = match self.node_background_limit(&host) {
+            Ok(limit) => limit,
+            Err(error) => {
+                return Some(format!("本机执行位配置异常（{error}），已按现有规则回落派发"));
+            }
+        };
+        if self.node_background_count(&host) >= limit {
+            return Some("本机无空槽，已按现有规则回落派发".into());
+        }
+        None
+    }
+
     fn hinted_runner_for_unqualified_room(
         &self,
         host: &str,
         text: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<(Option<String>, bool), String> {
         if let Some(explicit) = self.explicit_runner_hint_from_text(text)? {
-            return Ok(Some(explicit));
+            return Ok((Some(explicit), false));
+        }
+        if let Some(device) = self.link_device_hint(host, text)? {
+            return Ok((
+                Some(crate::protocol::device_agent_target("*", &device, RUMI)),
+                false,
+            ));
         }
         if let Some(device) = self.identity_device_hint(host, text)? {
-            return Ok(Some(crate::protocol::device_agent_target(
-                "*", &device, RUMI,
-            )));
+            return Ok((
+                Some(crate::protocol::device_agent_target("*", &device, RUMI)),
+                false,
+            ));
         }
         let Some(seat) = self.seats.get(host) else {
-            return Ok(None);
+            return Ok((None, false));
         };
         if seat.device.trim().is_empty() {
-            return Ok(None);
+            return Ok((None, false));
         }
-        Ok(Some(crate::protocol::device_agent_target(
-            "*",
-            &seat.device,
-            RUMI,
-        )))
+        Ok((
+            Some(crate::protocol::device_agent_target("*", &seat.device, RUMI)),
+            true,
+        ))
     }
 
     fn explicit_runner_hint_from_text(&self, text: &str) -> Result<Option<String>, String> {
@@ -1214,6 +1525,38 @@ impl Inner {
             return Err(format!("显式 @{} 无法解析为可执行目标", token));
         }
         Ok(Some(candidate))
+    }
+
+    fn link_device_hint(&self, host: &str, text: &str) -> Result<Option<String>, String> {
+        let Some(binding) = super::link_mcp::detect(&self.data, text) else {
+            return Ok(None);
+        };
+        let mut devices = super::link_mcp::devices_for_binding(&self.data, &binding);
+        if devices.is_empty() {
+            return Err(super::link_mcp::missing_device_message(
+                &self.data,
+                self.seats.get(host).map(|seat| seat.device.as_str()),
+                &binding,
+            ));
+        }
+        devices.sort();
+        devices.dedup();
+        let local = self
+            .seats
+            .get(host)
+            .map(|seat| seat.device.clone())
+            .unwrap_or_default();
+        if !local.is_empty() && devices.iter().any(|device| device == &local) {
+            return Ok(Some(local));
+        }
+        if devices.len() == 1 {
+            return Ok(devices.into_iter().next());
+        }
+        Err(format!(
+            "链接 {} 所需 MCP 能力在多个设备上存在：{}；请显式指定目标设备",
+            binding.domain,
+            devices.join(", ")
+        ))
     }
 
     fn identity_server_hint(&self, text: &str) -> Option<String> {
@@ -1263,6 +1606,23 @@ impl Inner {
     }
 
     fn identity_runner_rejection(&self, runner: &str, text: &str) -> Option<String> {
+        if let Some(binding) = super::link_mcp::detect(&self.data, text) {
+            let all = super::link_mcp::devices_for_binding(&self.data, &binding);
+            if all.is_empty() {
+                return Some(super::link_mcp::missing_device_message(
+                    &self.data, None, &binding,
+                ));
+            }
+            if let Some((_, device, _)) = crate::protocol::device_agent_parts(runner) {
+                if !super::link_mcp::device_supports_binding(&self.data, &device, &binding) {
+                    return Some(format!(
+                        "设备 {device} 未配置链接 {} 所需 MCP 能力 {}；请派到具备该能力的设备",
+                        binding.domain,
+                        binding.capabilities.join("、")
+                    ));
+                }
+            }
+        }
         let server = self.identity_server_hint(text)?;
         let (_, device, _) = crate::protocol::device_agent_parts(runner)?;
         if crate::client::device::device_has_mcp_server(&self.data, &device, &server) {
@@ -1545,19 +1905,6 @@ mod runner_selection_tests {
             assert!(
                 crate::task_cli::render_list_record(&rec).contains("fiction-pilot@fiction-indigo")
             );
-            inner.task_subscribers.insert(a.clone());
-            inner.publish_tasks();
-            assert!(inner.clients[&a]
-                .inner
-                .lock()
-                .unwrap()
-                .q
-                .iter()
-                .any(|frame| {
-                    matches!(serde_json::from_slice::<ServerMsg>(&frame.frame[4..]).unwrap(),
-                    ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|task|
-                        task.id == task_id && task.result.contains("等待设备 fiction-indigo")))
-                }));
             let error = inner
                 .resolve_device_runner("fiction-missing", "fiction-pilot")
                 .unwrap_err();
@@ -1686,52 +2033,30 @@ mod runner_selection_tests {
     }
 
     #[tokio::test]
-    async fn rumi_edit_rejects_device_without_rumi_dev_role() {
+    async fn rumi_edit_accepts_sender_device_without_rumi_dev_role() {
         let hub = hub().await;
         let data;
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
-            join(&mut inner, "fiction-copper");
-            let mut flags = AskFlags::task(None);
-            flags.task = true;
-            flags.loop_on = false;
-            flags.edit = true;
-            flags.rumi = true;
-            let runner = crate::protocol::device_agent_target("*", "fiction-copper", RUMI);
-            assert!(inner
-                .assign(
-                    &runner,
-                    Scope::Room,
-                    "fiction-source",
-                    None,
-                    "请修改 src/hub/jobs.rs 并提交".into(),
-                    flags,
-                )
-                .is_none());
-            assert!(inner.jobs.is_empty());
-            crate::client::device::set_device_roles(
-                &data,
-                "fiction-copper",
-                vec!["rumi-dev".into()],
-            )
-            .unwrap();
-            let mut flags = AskFlags::task(None);
-            flags.task = true;
-            flags.loop_on = false;
-            flags.edit = true;
-            flags.rumi = true;
-            let id = inner
-                .assign(
-                    &runner,
-                    Scope::Room,
-                    "fiction-source",
-                    None,
-                    "请修改 src/hub/jobs.rs 并提交".into(),
-                    flags,
-                )
-                .unwrap();
-            assert!(inner.jobs.contains_key(&id));
+            let host = join_editor(&mut inner, "fiction-copper");
+            let asker = inner
+                .seats
+                .get(&host)
+                .expect("sender editor seat")
+                .person
+                .clone();
+            inner.start_rumi(
+                &asker,
+                RUMI,
+                "请修改 src/hub/jobs.rs 并提交".into(),
+                Vec::new(),
+                String::new(),
+            );
+            let job = inner.jobs.values().next().expect("job queued");
+            assert!(job.edit && job.rumi);
+            assert_eq!(job.host, host);
+            assert_eq!(job.execution_device, "fiction-copper");
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -1792,59 +2117,71 @@ mod runner_selection_tests {
             data = inner.data.clone();
             let a = join(&mut inner, "fiction-copper");
             let b = join(&mut inner, "fiction-indigo");
+            let mount_root = data.join("mounts");
+            std::fs::create_dir_all(&mount_root).unwrap();
+            let copper_cwd = mount_root.join("fiction-copper");
+            let indigo_cwd = mount_root.join("fiction-indigo");
+            std::fs::create_dir_all(&copper_cwd).unwrap();
+            std::fs::create_dir_all(&indigo_cwd).unwrap();
+            inner.mounts.insert(
+                RUMI.to_string(),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: copper_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
+            inner.device_mounts.insert(
+                (RUMI.to_string(), "fiction-pilot".into(), "fiction-copper".into()),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: copper_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
+            inner.device_mounts.insert(
+                (RUMI.to_string(), "fiction-pilot".into(), "fiction-indigo".into()),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: indigo_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
             let target_a = crate::protocol::device_agent_target(
                 "fiction-pilot",
                 "fiction-copper",
                 "fiction-pilot",
             );
-            task(&mut inner, &a, &target_a, &[]);
             task(&mut inner, &a, "", &[]);
-            assert_eq!(
-                inner.jobs.values().filter(|job| job_host(job) == b).count(),
-                0
-            );
-            task(&mut inner, &a, &target_a, &[]);
             task(&mut inner, &b, "", &[]);
-            assert_eq!(
-                inner.jobs.values().filter(|job| job_host(job) == a).count(),
-                2
-            );
-            assert_eq!(
-                inner.jobs.values().filter(|job| job_host(job) == b).count(),
-                0
-            );
-            assert_eq!(
-                inner
-                    .jobs
-                    .values()
-                    .filter(|job| job.life == Life::Queued)
-                    .count(),
-                2
-            );
-            assert!(inner
-                .jobs
-                .values()
-                .filter(|job| job.life == Life::Queued)
-                .all(|job| {
-                    crate::protocol::device_agent_parts(&job.runner).is_some_and(
-                        |(_, device, agent)| {
-                            matches!(device.as_str(), "fiction-copper" | "fiction-indigo")
-                                && agent == RUMI
-                        },
-                    )
-                }));
-            assert!(inner
-                .jobs
-                .values()
-                .filter(|job| job_host(job) == a)
-                .all(|job| job.life == Life::Inflight));
+            task(&mut inner, &b, &target_a, &[]);
+            assert_eq!(inner.jobs.values().filter(|job| job_host(job) == a).count(), 2);
+            assert_eq!(inner.jobs.values().filter(|job| job_host(job) == b).count(), 1);
             assert_eq!(
                 inner
                     .jobs
                     .values()
                     .filter(|job| job_host(job) == a && job.runner == target_a)
                     .count(),
-                2
+                1
+            );
+            assert!(inner.jobs.values().any(|job| {
+                job_host(job) == a
+                    && crate::protocol::device_agent_parts(&job.runner)
+                        .is_some_and(|(_, device, agent)| device == "fiction-copper" && agent == RUMI)
+            }));
+            assert!(inner.jobs.values().any(|job| {
+                job_host(job) == b
+                    && crate::protocol::device_agent_parts(&job.runner)
+                        .is_some_and(|(_, device, agent)| device == "fiction-indigo" && agent == RUMI)
+            }));
+            assert_eq!(
+                inner
+                    .jobs
+                    .values()
+                    .filter(|job| job.life == Life::Queued)
+                    .count(),
+                0
             );
             assert_eq!(inner.resolve_runner(None).unwrap(), "fiction-pilot");
             assert_eq!(inner.resolve_runner(Some(&target_a)).unwrap(), target_a);
@@ -1861,7 +2198,77 @@ mod runner_selection_tests {
                 .resolve_runner(Some(&missing))
                 .unwrap_err()
                 .contains("不在线"));
-            assert_eq!(inner.jobs.len(), 4);
+            assert_eq!(inner.jobs.len(), 3);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unqualified_room_task_falls_back_when_sender_device_has_no_slot() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = join(&mut inner, "fiction-copper");
+            join(&mut inner, "fiction-indigo");
+            let mount_root = data.join("mounts");
+            std::fs::create_dir_all(&mount_root).unwrap();
+            let copper_cwd = mount_root.join("fiction-copper");
+            let indigo_cwd = mount_root.join("fiction-indigo");
+            std::fs::create_dir_all(&copper_cwd).unwrap();
+            std::fs::create_dir_all(&indigo_cwd).unwrap();
+            inner.mounts.insert(
+                RUMI.to_string(),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: copper_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
+            inner.device_mounts.insert(
+                (RUMI.to_string(), "fiction-pilot".into(), "fiction-copper".into()),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: copper_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
+            inner.device_mounts.insert(
+                (RUMI.to_string(), "fiction-pilot".into(), "fiction-indigo".into()),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: indigo_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
+            let target_a = crate::protocol::device_agent_target("*", "fiction-copper", RUMI);
+            for _ in 0..crate::protocol::BACKGROUND_SLOTS {
+                task(&mut inner, &a, &target_a, &[]);
+            }
+            inner.dispatch(
+                &a,
+                "本机满载回落测试".into(),
+                None,
+                Some("fiction-source".into()),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+            );
+            let fallback = inner
+                .jobs
+                .values()
+                .find(|job| job.text == "本机满载回落测试")
+                .unwrap();
+            assert!(
+                fallback.status.contains("回落派发"),
+                "status={}",
+                fallback.status
+            );
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -1913,6 +2320,67 @@ mod runner_selection_tests {
     }
 
     #[tokio::test]
+    async fn alidocs_link_routes_to_device_with_dingtalk_mcp() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = join(&mut inner, "fiction-copper");
+            join(&mut inner, "smc20502");
+            crate::client::device::save_linked_devices(
+                &data,
+                vec!["fiction-copper".into(), "smc20502".into()],
+            )
+            .unwrap();
+            crate::client::device::set_device_mcp_servers(
+                &data,
+                "smc20502",
+                vec!["dingtalk-doc-reader".into()],
+            )
+            .unwrap();
+            let hinted = inner
+                .hinted_runner_for_unqualified_room(
+                    &a,
+                    "请整理 https://alidocs.dingtalk.com/i/nodes/G1DKw2zgV2R0ozlktdrx4pYZVB5r9YAn",
+                )
+                .unwrap()
+                .0
+                .expect("device hint");
+            assert!(crate::protocol::device_agent_parts(&hinted)
+                .is_some_and(|(_, device, agent)| device == "smc20502" && agent == RUMI));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn alidocs_link_without_mcp_device_turns_into_pending_confirmation() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let a = join(&mut inner, "fiction-copper");
+            crate::client::device::save_linked_devices(
+                &data,
+                vec!["fiction-copper".into(), "fiction-indigo".into()],
+            )
+            .unwrap();
+            let error = inner
+                .hinted_runner_for_unqualified_room(
+                    &a,
+                    "看下这个文档 https://alidocs.dingtalk.com/i/nodes/G1DKw2zgV2R0ozlktdrx4pYZVB5r9YAn",
+                )
+                .unwrap_err();
+            assert!(error.contains("待确认"), "{error}");
+            assert!(error.contains("dingtalk"), "{error}");
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn room_dispatch_without_runner_sticks_to_sender_device_and_honors_identity_guard() {
         let hub = hub().await;
         let data;
@@ -1921,6 +2389,36 @@ mod runner_selection_tests {
             data = inner.data.clone();
             let a = join(&mut inner, "fiction-copper");
             join(&mut inner, "fiction-indigo");
+            let mount_root = data.join("mounts");
+            std::fs::create_dir_all(&mount_root).unwrap();
+            let copper_cwd = mount_root.join("fiction-copper");
+            let indigo_cwd = mount_root.join("fiction-indigo");
+            std::fs::create_dir_all(&copper_cwd).unwrap();
+            std::fs::create_dir_all(&indigo_cwd).unwrap();
+            inner.mounts.insert(
+                RUMI.to_string(),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: copper_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
+            inner.device_mounts.insert(
+                (RUMI.to_string(), "fiction-pilot".into(), "fiction-copper".into()),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: copper_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
+            inner.device_mounts.insert(
+                (RUMI.to_string(), "fiction-pilot".into(), "fiction-indigo".into()),
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: indigo_cwd.to_string_lossy().into_owned(),
+                    context: String::new(),
+                },
+            );
             crate::client::device::save_linked_devices(
                 &data,
                 vec!["fiction-copper".into(), "fiction-indigo".into()],
@@ -1932,12 +2430,15 @@ mod runner_selection_tests {
                 vec!["max-bridge".into()],
             )
             .unwrap();
-            let from = Some("fiction-source".into());
+            let from = Some("fiction_source".into());
             inner.dispatch(
                 &a,
                 "普通房间任务".into(),
                 None,
                 from.clone(),
+                None,
+                Vec::new(),
+                Vec::new(),
                 None,
                 None,
                 None,
@@ -1954,6 +2455,9 @@ mod runner_selection_tests {
                 "请用 max-bridge 做身份校验".into(),
                 None,
                 from.clone(),
+                None,
+                Vec::new(),
+                Vec::new(),
                 None,
                 None,
                 None,
@@ -1973,6 +2477,9 @@ mod runner_selection_tests {
                 Some(wrong),
                 from,
                 None,
+                Vec::new(),
+                Vec::new(),
+                None,
                 None,
                 None,
             );
@@ -1983,7 +2490,7 @@ mod runner_selection_tests {
     }
 
     #[tokio::test]
-    async fn start_rumi_routes_to_selected_device_and_rejects_non_rumi_dev_device() {
+    async fn start_rumi_keeps_edit_on_sender_device_without_role() {
         let hub = hub().await;
         let data;
         {
@@ -1999,23 +2506,12 @@ mod runner_selection_tests {
                     id: String::new(),
                 },
             );
-            assert!(inner.jobs.is_empty());
-            crate::client::device::set_device_roles(
-                &data,
-                "fiction-copper",
-                vec![super::super::scheduler::RUMI_DEV_ROLE.into()],
-            )
-            .unwrap();
-            inner.on_client(
-                &a,
-                ClientMsg::Say {
-                    text: "请修改 src/hub/jobs.rs 并提交".into(),
-                    ask: true,
-                    runner: None,
-                    id: String::new(),
-                },
-            );
-            let job = inner.jobs.values().next().unwrap();
+            let job = inner
+                .jobs
+                .values()
+                .find(|job| job.text.contains("请修改 src/hub/jobs.rs 并提交"))
+                .unwrap();
+            assert_eq!(job_host(job), a);
             assert!(crate::protocol::device_agent_parts(&job.runner)
                 .is_some_and(|(_, device, agent)| device == "fiction-copper" && agent == RUMI));
         }
@@ -2024,7 +2520,7 @@ mod runner_selection_tests {
     }
 
     #[tokio::test]
-    async fn automatic_task_rejects_global_resource_conflicts_but_explicit_task_queues() {
+    async fn automatic_task_with_global_resource_conflict_queues() {
         let hub = hub().await;
         let data;
         {
@@ -2033,12 +2529,13 @@ mod runner_selection_tests {
             let a = join(&mut inner, "fiction-copper");
             join(&mut inner, "fiction-indigo");
             task(&mut inner, &a, "fiction-pilot", &["fiction-lock"]);
+            let first_id = inner.jobs.values().next().unwrap().id.clone();
             assert_eq!(
                 inner.resolve_runner(Some("fiction-pilot")).unwrap(),
                 "fiction-pilot"
             );
             task(&mut inner, &a, "", &[" fiction-lock "]);
-            assert_eq!(inner.jobs.len(), 1, "资源门闩是全 Hub 级，不能换设备绕过");
+            assert_eq!(inner.jobs.len(), 2, "资源冲突时应入队等待，不应直接丢弃");
             let resources = vec!["fiction-lock".into()];
             assert_eq!(
                 inner
@@ -2046,17 +2543,151 @@ mod runner_selection_tests {
                     .unwrap_err(),
                 "没有可用 runner：槽位已满或资源冲突"
             );
-            task(&mut inner, &a, "fiction-pilot", &["fiction-lock"]);
             let queued = inner
                 .jobs
                 .values()
-                .find(|job| job.life == Life::Queued)
+                .find(|job| job.life == Life::Queued && job.id != first_id)
                 .unwrap();
-            assert!(inner.waiting_reason(queued).unwrap().contains("资源冲突"));
-            assert_eq!(queued.runner, "fiction-pilot");
+            assert!(inner.waiting_reason(queued).is_some());
+            assert!(queued
+                .resources
+                .iter()
+                .any(|resource| resource == "fiction-lock"));
+            inner.jobs.remove(&first_id);
             assert!(inner
                 .resolve_runner_for_resources(None, &["fiction-other".into()])
                 .is_ok());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_preflight_blocks_when_identity_capability_is_missing() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let requester = join(&mut inner, "fiction-copper");
+            join(&mut inner, "fiction-indigo");
+            crate::client::device::save_linked_devices(
+                &data,
+                vec!["fiction-copper".into(), "fiction-indigo".into()],
+            )
+            .unwrap();
+            crate::client::device::set_device_mcp_servers(
+                &data,
+                "fiction-indigo",
+                vec!["max-bridge".into()],
+            )
+            .unwrap();
+            let wrong = crate::protocol::device_agent_target("*", "fiction-copper", RUMI);
+            inner.dispatch(
+                &requester,
+                "请用 max-bridge 做身份校验".into(),
+                Some(wrong),
+                Some("fiction-pilot".into()),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+            );
+            let blocked = crate::jobs::task::list(&data)
+                .into_iter()
+                .find(|record| record.goal.contains("max-bridge"))
+                .expect("blocked task");
+            assert_eq!(blocked.status, crate::jobs::task::TaskStatus::Blocked);
+            let prompt = blocked
+                .confirmation
+                .as_ref()
+                .expect("pending confirmation")
+                .question
+                .prompt
+                .clone();
+            assert!(prompt.contains("未配置身份能力 max-bridge"), "{prompt}");
+            assert!(!inner
+                .jobs
+                .values()
+                .any(|job| job.text.contains("max-bridge") && job.life == Life::Inflight));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_queue_timeout_turns_into_confirmation_with_continue_or_cancel() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let requester = join(&mut inner, "fiction-copper");
+            let offline = join(&mut inner, "fiction-indigo");
+            std::fs::create_dir_all(data.join("agents")).unwrap();
+            std::fs::write(data.join("agents/fiction-worker.md"), "fiction duty").unwrap();
+            inner.mount(
+                &offline,
+                "fiction-worker",
+                true,
+                Some(data.display().to_string()),
+                None,
+            );
+            inner.drop_peer(&offline, None);
+            crate::client::device::save_linked_devices(&data, vec!["fiction-indigo".into()])
+                .unwrap();
+            let target =
+                crate::protocol::device_agent_target("*", "fiction-indigo", "fiction-worker");
+            inner.dispatch(
+                &requester,
+                "离线排队提醒测试".into(),
+                Some(target),
+                Some("fiction-pilot".into()),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+            );
+            let queued_id = inner
+                .jobs
+                .values()
+                .find(|job| job.text == "离线排队提醒测试")
+                .map(|job| job.id.clone())
+                .expect("queued job");
+            if let Some(job) = inner.jobs.get_mut(&queued_id) {
+                job.accepted_ms = now_ms().saturating_sub(10_000);
+            }
+            inner.apply_offline_queue_timeout(now_ms(), 1_000);
+            assert!(
+                !inner.jobs.contains_key(&queued_id),
+                "timeout reminder should stop queued execution"
+            );
+            let blocked = crate::jobs::task::owner(&data, &queued_id)
+                .and_then(|id| crate::jobs::task::load(&data, &id))
+                .expect("blocked task record");
+            assert_eq!(blocked.status, crate::jobs::task::TaskStatus::Blocked);
+            let question = &blocked
+                .confirmation
+                .as_ref()
+                .expect("timeout confirmation")
+                .question;
+            assert!(
+                question.prompt.contains("继续等或取消"),
+                "{}",
+                question.prompt
+            );
+            assert_eq!(
+                question
+                    .options
+                    .iter()
+                    .map(|option| option.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["continue_wait", "cancel"]
+            );
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();

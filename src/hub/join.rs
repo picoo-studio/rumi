@@ -99,6 +99,9 @@ impl Inner {
                 person: name.to_string(),
                 device: device.to_string(),
                 kind,
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
                 agent,
                 editor: editor && !claimed,
                 gen,
@@ -138,6 +141,9 @@ impl Inner {
                 person: name.to_string(),
                 device: device.to_string(),
                 kind,
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
                 agent,
                 editor: editor && !claimed,
                 gen,
@@ -185,6 +191,9 @@ impl Inner {
                 person: name.to_string(),
                 device: device.to_string(),
                 kind,
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
                 agent,
                 editor: editor && !claimed,
                 gen,
@@ -227,6 +236,14 @@ impl Inner {
         shadowed: bool,
     ) -> Result<(String, u64), String> {
         let gen = self.seats.get(key).map(|s| s.gen).unwrap_or(0);
+        if let Some(device) = self
+            .seats
+            .get(key)
+            .filter(|seat| seat.agent)
+            .map(|seat| seat.device.clone())
+        {
+            self.reconcile_running_task_liveness(Some(&device), now_ms());
+        }
         self.deliver_ok(tx, key, person);
         self.fanout(&self.presence(), None);
         self.publish_tasks();
@@ -332,6 +349,7 @@ impl Inner {
     }
 
     pub(super) fn drop_peer(&mut self, name: &str, why: Option<&str>) {
+        self.draining_runners.remove(name);
         self.compacting.retain(|_, pending| pending.owner != name);
         let runner_pair = self.has_runner_pair(name);
         if runner_pair {

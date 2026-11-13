@@ -6,6 +6,11 @@ The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (
 
 HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow the permissions allowlist below.
 
+桌面顶部标签栏右侧显示 `Rumi v<包版本>.<7 位提交 ID>`，例如 `Rumi v0.1.1.1962564`。
+版本取自 `Cargo.toml`，提交 ID 在构建时从 Git HEAD 固定写入，不随运行目录变化。
+源码构建需要 Git 和有效的仓库提交；切换提交后重新构建会更新标识。
+`rumi --version` 继续输出原有格式，运行中的 Hub/TUI 不会自动重启。
+
 ## 桌面公网更新
 
 桌面、Hub 和 runner 启动后在后台检查版本（8 秒超时），不等待网络、不自动安装。
@@ -139,8 +144,9 @@ Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可
   命令行同样支持 `rumi task update ID --priority 20 --resource project-x`，
   `rumi task list/show` 可读取持久化的优先级和资源。
 - Tasks 列表按「待确认·卡住 → 待开始 → 运行中 → 暂停 → 已结束」展示；
-  `blocked` 任务优先置顶等待用户确认，组内沿用原排序；待执行任务仍按 Hub 的
-  优先级排队顺序展示，其余任务保持原相对顺序。仅改变展示，不改变调度。
+  `blocked` 任务优先置顶等待用户确认，组内沿用原排序；运行中任务按优先级从高到低、
+  同优先级按创建时间从早到晚展示，同时间按任务 ID 稳定排序，不随进度更新重排。
+  待执行任务仍按 Hub 的优先级排队顺序展示，其余任务保持原相对顺序。仅改变展示，不改变调度。
 - `/chat [@agent] 内容` 走独立只读模型通道，执行长任务时也能讨论；
   不调用工具、不自动修改、恢复或验收任务。要影响原执行，须明确指定任务并操作，普通追问不再中断后台。
 - `@rumi-bot` 使用独立前台槽，只回答与路由；执行需求转入共享三槽后台池。
@@ -176,6 +182,8 @@ Hub 受理提交时同步将用户原话写入 `log/chat` 并回推各客户端�
 `@`、`rumi send`、HTTP（含闭环）共用这条进度通道。面对面请求不再生成
 `从 X 收到：开始处理：…`；`从 X 收到：…` 仅保留给 HTTP、send、agent 交接等外部来源通知。
 工具阶段用 `Prog::Thinking` 更新当前动作，模型通过 `Prog::Note` 更新当前阶段或卡点；
+`Thinking`（含任意工具的耗时更新）只覆盖实时状态，不追加任务步骤或步骤摘要；
+`Note` 保留阶段说明，独立工具调用的完成／失败仍由结构化工具事件分别记录，不按工具名合并。
 后续工具事件覆盖当前状态。过程覆盖同一处理区，不追加会话，不做定时心跳。
 读取/修改显示安全文件名，检索显示安全关键词，命令只显示已识别的程序/子命令，
 其他工具显示工具名；不回显完整命令、绝对路径、描述、输出或隐藏推理。
@@ -372,6 +380,15 @@ Every call goes through `PermissionPolicy` (`src/agent/perm.rs`): the data direc
 cargo build --release
 ./target/release/rumi serve --host 0.0.0.0 --port 8787 --token secret
 ```
+
+已安装 `rumi` 时，可后台启动 Hub，关闭终端后仍运行：
+
+```sh
+nohup rumi serve --host 127.0.0.1 --port 8787 > "$HOME/rumi-hub.log" 2>&1 &
+```
+
+查看日志：`tail -f ~/rumi-hub.log`。停止 Hub：`kill <启动时显示的进程号>`。
+其他设备需要连接时，将 `127.0.0.1` 改为 `0.0.0.0`；原有 `--token`、`--data` 参数需照带。
 
 On the Mac that should run Copilot and apply edits, join with `--edit` (the default):
 

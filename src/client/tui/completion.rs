@@ -42,6 +42,8 @@ pub(super) enum Slot {
 pub(super) const CMDS: &[(&str, &str, bool)] = &[
     ("name", "起名或改名", true),
     ("agent", "列出、挂载或卸载 agent", true),
+    ("fix", "一句话生成修复卡草稿", true),
+    ("audit", "审核并校准任务，可先预览再执行", true),
     ("stop", "停掉当前任务", false),
     ("clear", "清空当前会话", false),
     ("compact", "压缩当前会话上下文", false),
@@ -156,14 +158,54 @@ pub(super) fn naming_arg(input: &str) -> bool {
 }
 
 pub(super) fn agent_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
+    let slash_scoped = typed.contains('/');
     let mut names = vec![RUMI.to_string()];
-    names.extend(extra_agents(ui));
+    let mut qualified_devices: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<String>,
+    > = std::collections::BTreeMap::new();
+    for name in extra_agents(ui) {
+        if slash_scoped {
+            names.push(name);
+            continue;
+        }
+        if let Some((_, device, agent)) = crate::protocol::device_agent_parts(&name) {
+            let alias = agent.trim();
+            if alias.is_empty() || alias == ui.name || crate::protocol::is_rumi(alias) {
+                continue;
+            }
+            if !device.trim().is_empty() {
+                qualified_devices
+                    .entry(alias.to_string())
+                    .or_default()
+                    .insert(device.trim().to_string());
+            }
+            names.push(alias.to_string());
+        } else {
+            names.push(name);
+        }
+    }
+    names.sort();
+    names.dedup();
     names
         .into_iter()
         .filter(|name| name.starts_with(typed))
         .map(|name| Hit {
             show: format!("@{name}"),
-            hint: String::new(),
+            hint: if slash_scoped {
+                String::new()
+            } else {
+                qualified_devices
+                    .get(&name)
+                    .filter(|devices| !devices.is_empty())
+                    .map(|devices| {
+                        format!(
+                            "设备: {}",
+                            devices.iter().cloned().collect::<Vec<_>>().join("、")
+                        )
+                    })
+                    .unwrap_or_default()
+            },
             replace: format!("@{name} "),
             start,
             end,
@@ -382,13 +424,13 @@ mod boundary_tests {
     #[test]
     fn device_tools_at_list_and_enter_preserve_the_exact_device_target() {
         let mut ui = sample();
-        let a = crate::protocol::device_agent_target("alice", "desk-a", "alice");
-        let b = crate::protocol::device_agent_target("alice", "desk-b", "alice");
+        let a = crate::protocol::device_agent_target("test-owner", "desk-a", "test-agent");
+        let b = crate::protocol::device_agent_target("test-owner", "desk-b", "test-agent");
         ui.backends = [a.clone(), b.clone()]
             .into_iter()
             .map(|name| Backend {
                 name,
-                owner: "alice".into(),
+                owner: "test-owner".into(),
                 state: "online".into(),
                 cwd: String::new(),
                 context: String::new(),
@@ -396,6 +438,15 @@ mod boundary_tests {
             .collect();
         ui.input = "@".into();
         ui.cursor = 1;
+        let merged: Vec<_> = hits(&ui).into_iter().collect();
+        assert!(merged.iter().any(|h| h.replace == "@test-agent "));
+        assert!(merged
+            .iter()
+            .any(|h| h.replace == "@test-agent " && h.hint == "设备: desk-a、desk-b"));
+        assert!(!merged.iter().any(|h| h.replace == format!("@{a} ")));
+        assert!(!merged.iter().any(|h| h.replace == format!("@{b} ")));
+        ui.input = "@test-owner/".into();
+        ui.cursor = ui.input.chars().count();
         let candidates: Vec<_> = hits(&ui).into_iter().map(|h| h.replace).collect();
         assert!(candidates.contains(&format!("@{a} ")));
         assert!(candidates.contains(&format!("@{b} ")));

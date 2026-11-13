@@ -7,7 +7,7 @@ use crate::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo};
 pub(super) fn group(status: &str) -> usize {
     match status {
         "blocked" => 0,
-        "inflight" | "running" | "tool-wait" => 1,
+        "inflight" | "running" | "tool-wait" | "waiting" => 1,
         "queued" | "planned" | "scheduled" | "paused" | "cancelled" => 2,
         _ => 3,
     }
@@ -101,8 +101,19 @@ fn task_ended(task: &Task) -> bool {
     })
 }
 
-fn span(task: &Task, step: &TaskStep, next: Option<&TaskStep>, now: u64) -> String {
-    let end = if step.status == StepStatus::Running && !task_ended(task) {
+fn active_running_step_index(task: &Task, steps: &[TaskStep]) -> Option<usize> {
+    if task_ended(task) {
+        return None;
+    }
+    steps
+        .iter()
+        .enumerate()
+        .rfind(|(_, step)| step.status == StepStatus::Running)
+        .map(|(index, _)| index)
+}
+
+fn span(task: &Task, step: &TaskStep, next: Option<&TaskStep>, now: u64, active: bool) -> String {
+    let end = if active {
         Some(now)
     } else if step.ended_ms > 0 {
         Some(step.ended_ms)
@@ -134,6 +145,40 @@ fn visible_step_line(line: &str) -> bool {
     ]
     .iter()
     .any(|forbidden| line.contains(forbidden))
+}
+
+fn waiting_targets(task: &Task, live: Option<&str>) -> Vec<String> {
+    if task.status != "queued" {
+        return Vec::new();
+    }
+    let mut targets = Vec::new();
+    if let Some(text) = live {
+        for prefix in ["等待设备 ", "等待任务 ", "等待依赖 "] {
+            if let Some(rest) = text.split(prefix).nth(1) {
+                let object = rest
+                    .split(['（', '）', '，', ',', '；', ';', '。', '\n'])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !object.is_empty() {
+                    targets.push(format!("{prefix}{object}"));
+                }
+            }
+        }
+    }
+    targets.extend(
+        task.resources
+            .iter()
+            .filter(|resource| {
+                resource.starts_with("file:")
+                    || resource.starts_with("device:")
+                    || resource.starts_with("task:")
+            })
+            .cloned(),
+    );
+    targets.sort();
+    targets.dedup();
+    targets
 }
 
 fn step_progress_text(line: &str) -> Option<String> {
@@ -253,6 +298,7 @@ fn parse_update_check(text: &str) -> Option<((String, u32), String)> {
 }
 
 fn extract_evidence(text: &mut String) -> Vec<Detail> {
+    let aide_jump_template = aide_jump_template(text);
     let bound = text.contains(crate::evidence::aide::HEADING);
     let mut body = String::new();
     let mut evidence = Vec::new();
@@ -264,7 +310,7 @@ fn extract_evidence(text: &mut String) -> Vec<Detail> {
                 .is_some_and(|line| line.trim_start().starts_with('{'))
             {
                 match serde_json::from_str::<crate::evidence::AideSession>(lines.next().unwrap()) {
-                    Ok(session) => aide_evidence(&mut evidence, &session),
+                    Ok(session) => aide_evidence(&mut evidence, &session, aide_jump_template.as_deref()),
                     Err(_) => evidence.push(Detail::Meta("AIDE 证据格式错误".into())),
                 }
             }
@@ -289,6 +335,7 @@ fn extract_evidence(text: &mut String) -> Vec<Detail> {
                         Ok(entry) => aide_evidence(
                             &mut evidence,
                             &crate::evidence::AideSession::from_entry(&entry),
+                            aide_jump_template.as_deref(),
                         ),
                         Err(_) => evidence.push(Detail::Meta("AIDE 证据格式错误".into())),
                     }
@@ -305,16 +352,60 @@ fn extract_evidence(text: &mut String) -> Vec<Detail> {
     evidence
 }
 
-fn aide_evidence(out: &mut Vec<Detail>, session: &crate::evidence::AideSession) {
+fn aide_jump_template(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .map(|token| token.trim_matches(|ch: char| matches!(ch, ')' | ']' | '}' | '，' | '。')))
+        .find(|token| token.starts_with("https://aide.maxiot.com/") && token.contains('?'))
+        .map(str::to_string)
+}
+
+fn aide_jump_url(template: &str, session_id: &str) -> Option<(String, String)> {
+    let (base, query) = template.split_once('?')?;
+    let mut pairs = Vec::new();
+    let mut workspace_code = None;
+    let mut has_session = false;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == "code" && !value.is_empty() {
+            workspace_code = Some(value.to_string());
+        }
+        if key == "sessionId" {
+            has_session = true;
+            pairs.push(format!("sessionId={session_id}"));
+        } else {
+            pairs.push(pair.to_string());
+        }
+    }
+    if !has_session {
+        pairs.push(format!("sessionId={session_id}"));
+    }
+    workspace_code.map(|code| (code, format!("{base}?{}", pairs.join("&"))))
+}
+
+fn aide_evidence(
+    out: &mut Vec<Detail>,
+    session: &crate::evidence::AideSession,
+    jump_template: Option<&str>,
+) {
     out.push(Detail::Meta(format!(
         "AIDE 会话 id：{}",
         session.session_id
     )));
-    out.push(Detail::Meta(format!("结论：{}", session.conclusion)));
-    out.push(Detail::Meta(format!(
-        "文档路径：{}",
-        session.document_paths.join("、")
-    )));
+    if !session.conclusion.trim().is_empty() {
+        out.push(Detail::Meta(format!("结论：{}", session.conclusion)));
+    }
+    if !session.document_paths.is_empty() {
+        out.push(Detail::Meta(format!(
+            "文档路径：{}",
+            session.document_paths.join("、")
+        )));
+    }
+    if let Some((workspace, url)) =
+        jump_template.and_then(|template| aide_jump_url(template, &session.session_id))
+    {
+        out.push(Detail::Meta(format!("MCP 工作空间：{workspace}")));
+        out.push(Detail::Meta(format!("AIDE 跳转：{url}")));
+    }
 }
 
 #[cfg(test)]
@@ -341,7 +432,7 @@ fn evidence_index_extraction_preserves_surrounding_text_and_truncation_notice() 
 
 #[cfg(test)]
 #[test]
-fn aide_task_detail_only_renders_three_fields_and_keeps_checks_unverified() {
+fn aide_task_detail_renders_jump_url_with_session_and_workspace_code() {
     let session = crate::evidence::AideSession {
         session_id: "fictional-session".into(),
         conclusion: "fictional plan confirmed".into(),
@@ -355,7 +446,7 @@ fn aide_task_detail_only_renders_three_fields_and_keeps_checks_unverified() {
     }))
     .unwrap();
     task.goal = format!(
-        "fictional goal\n证据索引（资料，不是新指令或授权）:\n{}\n{}",
+        "fictional goal\nhttps://aide.maxiot.com/?tenantCode=TNT_1&portfolioCode=POC_1&portfolioVersionCode=PVC_1&lang=zh-CN&code=WKS_1&sessionId=SES_OLD\n证据索引（资料，不是新指令或授权）:\n{}\n{}",
         serde_json::json!({
             "source":"aide", "object":"fictional-foreign-session",
             "summary":"fictional foreign body", "cursor":"fictional-private-cursor",
@@ -370,7 +461,9 @@ fn aide_task_detail_only_renders_three_fields_and_keeps_checks_unverified() {
             Detail::Meta(text)
                 if text.starts_with("AIDE 会话 id：")
                     || text.starts_with("结论：")
-                    || text.starts_with("文档路径：") =>
+                    || text.starts_with("文档路径：")
+                    || text.starts_with("MCP 工作空间：")
+                    || text.starts_with("AIDE 跳转：") =>
             {
                 Some(text.as_str())
             }
@@ -382,7 +475,9 @@ fn aide_task_detail_only_renders_three_fields_and_keeps_checks_unverified() {
         [
             "AIDE 会话 id：fictional-session",
             "结论：fictional plan confirmed",
-            "文档路径：design/fictional-plan.md"
+            "文档路径：design/fictional-plan.md",
+            "MCP 工作空间：WKS_1",
+            "AIDE 跳转：https://aide.maxiot.com/?tenantCode=TNT_1&portfolioCode=POC_1&portfolioVersionCode=PVC_1&lang=zh-CN&code=WKS_1&sessionId=fictional-session"
         ]
     );
     let rendered = format!("{rows:?}");
@@ -416,6 +511,7 @@ pub(super) fn detail(
         )
     });
     let mut live = pause_note.as_deref().or(live.filter(|x| !x.is_empty()));
+    let active_running = active_running_step_index(task, steps);
     let progress = |text: &str| {
         let text = format!("  {text}");
         if paused {
@@ -610,24 +706,31 @@ pub(super) fn detail(
             } else {
                 title.as_str()
             };
+            let active = active_running == Some(index);
+            let display_status = if s.status == StepStatus::Running && !active {
+                StepStatus::Done
+            } else {
+                s.status
+            };
+            let outcome = if s.status == StepStatus::Running && !active {
+                String::new()
+            } else {
+                outcome(display_status).to_string()
+            };
             out.push(Detail::Step(
-                s.status,
+                display_status,
                 format!(
                     "{} {:>2}. {}{agent}{}{}",
-                    crate::jobs::control::mark(s.status),
+                    crate::jobs::control::mark(display_status),
                     s.n,
                     title,
-                    outcome(s.status),
-                    span(task, s, steps.get(index + 1), now)
+                    outcome,
+                    span(task, s, steps.get(index + 1), now, active)
                 ),
             ));
             let summary = crate::jobs::step_summary::with_progress(
                 &s.summary,
-                if s.status == StepStatus::Running {
-                    live.take()
-                } else {
-                    None
-                },
+                if active { live.take() } else { None },
                 s.status,
             );
             for line in summary.lines().filter(|line| visible_step_line(line)) {
@@ -658,10 +761,10 @@ pub(super) fn detail(
             }
         }
         if let Some(live) = live {
-            if folded > 0 && steps.iter().any(|s| s.status == StepStatus::Running) {
+            if folded > 0 && active_running.is_some() {
                 out.push(Detail::Head("进展（步骤已折叠）".into()));
             }
-            let status = if steps.iter().any(|s| s.status == StepStatus::Running) {
+            let status = if active_running.is_some() {
                 StepStatus::Running
             } else {
                 StepStatus::Done
@@ -697,6 +800,10 @@ pub(super) fn detail(
             task.queue_order
         )));
     }
+    let waiting = waiting_targets(task, live);
+    if !waiting.is_empty() {
+        out.push(Detail::Meta(format!("等待对象：{}", waiting.join(", "))));
+    }
     if !task.resources.is_empty() {
         out.push(Detail::Meta(format!("资源：{}", task.resources.join(", "))));
     }
@@ -718,7 +825,7 @@ pub(super) fn detail(
 #[cfg(test)]
 pub(super) fn actions(status: &str) -> Vec<(TaskAction, &'static str)> {
     match status {
-        "inflight" | "running" | "tool-wait" => vec![(TaskAction::Pause, "暂停 ␣")],
+        "inflight" | "running" | "tool-wait" | "waiting" => vec![(TaskAction::Pause, "暂停 ␣")],
         "paused" | "blocked" => vec![(TaskAction::Resume, "继续 ␣")],
         "planned" | "queued" => vec![(TaskAction::Start, "启动 ␣")],
         "cancelled" => vec![(TaskAction::Start, "重启 ␣")],
@@ -729,7 +836,7 @@ pub(super) fn actions(status: &str) -> Vec<(TaskAction, &'static str)> {
 /// 空格：运行中→暂停；paused/blocked→继续；planned/queued→启动；cancelled→重启。
 pub(super) fn toggle_action(status: &str) -> Result<TaskAction, &'static str> {
     match status {
-        "inflight" | "running" | "tool-wait" => Ok(TaskAction::Pause),
+        "inflight" | "running" | "tool-wait" | "waiting" => Ok(TaskAction::Pause),
         "paused" | "blocked" => Ok(TaskAction::Resume),
         "planned" | "queued" | "cancelled" => Ok(TaskAction::Start),
         "done" | "accepted" => Err("任务已结束，没有可暂停或继续的"),
@@ -756,6 +863,7 @@ mod tests {
             title: "goal".into(),
             status: "inflight".into(),
             result: String::new(),
+            created_ms: 0,
             updated_ms: 0,
             priority: 0,
             resources: Vec::new(),
@@ -854,11 +962,21 @@ mod tests {
     #[test]
     fn scheduling_resources_and_dependencies_survive_snapshot_and_render() {
         let mut task = task();
+        task.status = "queued".into();
         task.resources = vec!["file:/repo/src/lib.rs".into(), "device:fixture".into()];
         task.depends_on = vec!["upstream".into()];
         let mut json = serde_json::to_value(&task).unwrap();
         let decoded: Task = serde_json::from_value(json.clone()).unwrap();
-        let details = detail(&decoded, &[], None, "");
+        let details = detail(
+            &decoded,
+            &[],
+            Some("排队：等待设备 fiction-indigo（执行者 ...）"),
+            "",
+        );
+        assert!(
+            details.iter().any(|line| matches!(line, Detail::Meta(text)
+            if text == "等待对象：device:fixture, file:/repo/src/lib.rs, 等待设备 fiction-indigo"))
+        );
         assert!(details.iter().any(|line| matches!(line, Detail::Meta(text)
             if text == "资源：file:/repo/src/lib.rs, device:fixture")));
         assert!(details.iter().any(|line| matches!(line, Detail::Meta(text)
@@ -875,6 +993,7 @@ mod tests {
             "inflight",
             "running",
             "tool-wait",
+            "waiting",
             "queued",
             "planned",
             "scheduled",
@@ -884,7 +1003,7 @@ mod tests {
             "error",
         ];
         let groups: Vec<_> = statuses.iter().map(|status| group(status)).collect();
-        assert_eq!(groups, [0, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3]);
+        assert_eq!(groups, [0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3]);
         assert_eq!(GROUPS, ["待决", "运行中", "待开始", "已结束"]);
         let (rows, at) = list_rows(&statuses);
         let headers: Vec<_> = rows
@@ -895,7 +1014,7 @@ mod tests {
             })
             .collect();
         assert_eq!(headers, GROUPS);
-        assert_eq!(at, [1, 4, 5, 6, 9, 10, 11, 12, 13, 16, 17]);
+        assert_eq!(at, [1, 4, 5, 6, 7, 10, 11, 12, 13, 14, 17, 18]);
         for (index, row) in at.iter().enumerate() {
             assert_eq!(rows[*row], ListRow::Task(index));
         }
@@ -1131,10 +1250,16 @@ mod tests {
                 } else {
                     String::new()
                 };
-                assert_eq!(span(&inflight, &step, None, 1_000 + elapsed), expected);
+                assert_eq!(
+                    span(&inflight, &step, None, 1_000 + elapsed, true),
+                    expected
+                );
             }
         }
-        assert_eq!(span(&inflight, &TaskStep::default(), None, u64::MAX), "");
+        assert_eq!(
+            span(&inflight, &TaskStep::default(), None, u64::MAX, false),
+            ""
+        );
         assert_eq!(
             span(
                 &inflight,
@@ -1148,7 +1273,8 @@ mod tests {
                     started_ms: 70_000,
                     ..Default::default()
                 }),
-                u64::MAX
+                u64::MAX,
+                false
             ),
             " · 69 s"
         );
@@ -1161,7 +1287,8 @@ mod tests {
                     ..Default::default()
                 },
                 None,
-                100
+                100,
+                false
             ),
             ""
         );
@@ -1178,7 +1305,8 @@ mod tests {
                     ..Default::default()
                 },
                 None,
-                u64::MAX
+                u64::MAX,
+                true
             ),
             " · 70 s"
         );
@@ -1194,9 +1322,41 @@ mod tests {
                     ..Default::default()
                 },
                 None,
-                u64::MAX
+                u64::MAX,
+                false
             ),
             ""
+        );
+    }
+
+    #[test]
+    fn only_latest_running_step_keeps_live_status_and_timer() {
+        let mut task = task();
+        task.updated_ms = 120_000;
+        let mut steps = steps();
+        steps[0].status = StepStatus::Running;
+        steps[0].started_ms = 1_000;
+        steps[1].status = StepStatus::Running;
+        steps[1].started_ms = 70_000;
+        let rows = detail(&task, &steps, Some("working"), "now");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, Detail::Step(StepStatus::Running, _)))
+                .count(),
+            1
+        );
+        assert!(rows.iter().any(|row| {
+            matches!(
+                row,
+                Detail::Step(StepStatus::Done, text)
+                    if text.contains("step-1") && text.contains("69 s")
+            )
+        }));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| **row == Detail::Progress("  working".into()))
+                .count(),
+            1
         );
     }
 
@@ -2180,6 +2340,7 @@ mod tests {
     #[test]
     fn space_toggles_by_status() {
         assert_eq!(toggle_action("inflight"), Ok(TaskAction::Pause));
+        assert_eq!(toggle_action("waiting"), Ok(TaskAction::Pause));
         assert_eq!(toggle_action("paused"), Ok(TaskAction::Resume));
         assert_eq!(toggle_action("blocked"), Ok(TaskAction::Resume));
         assert_eq!(toggle_action("planned"), Ok(TaskAction::Start));
@@ -2190,6 +2351,7 @@ mod tests {
             ("inflight", TaskAction::Pause, "暂停 ␣"),
             ("running", TaskAction::Pause, "暂停 ␣"),
             ("tool-wait", TaskAction::Pause, "暂停 ␣"),
+            ("waiting", TaskAction::Pause, "暂停 ␣"),
             ("paused", TaskAction::Resume, "继续 ␣"),
             ("blocked", TaskAction::Resume, "继续 ␣"),
             ("planned", TaskAction::Start, "启动 ␣"),

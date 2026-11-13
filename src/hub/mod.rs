@@ -41,6 +41,7 @@ pub(super) struct Inner {
     seats: HashMap<String, Seat>,
     seat_gen: u64,
     device_probes: HashMap<String, devices::Probe>,
+    draining_runners: HashSet<String>,
     agents: HashSet<String>,
     /// Mounted agent name -> owner and optional place. Not a peer. Kept across disconnect.
     mounts: HashMap<String, crate::agent::backends::Mount>,
@@ -167,6 +168,7 @@ pub async fn start_hub(
         seats: HashMap::new(),
         seat_gen: 0,
         device_probes: HashMap::new(),
+        draining_runners: HashSet::new(),
         agents: HashSet::new(),
         mounts,
         device_mounts: HashMap::new(),
@@ -191,8 +193,10 @@ pub async fn start_hub(
     }));
     {
         let mut state = inner.lock().await;
+        crate::jobs::enable_cache(&state.data);
         state.settle_answered_confirmations();
         crate::jobs::task::reconcile(&state.data)?;
+        state.reconcile_running_task_liveness(None, now_ms());
     }
 
     tokio::spawn(cron::run_ticks(Arc::downgrade(&inner)));
@@ -215,6 +219,11 @@ pub async fn start_hub(
             }
         }
     });
+    // 先开始接登录，再在阻塞线程做一次暂停任务投影，避免占满当前线程导致登录超时。
+    let data = inner.lock().await.data.clone();
+    tokio::task::spawn_blocking(move || jobs::project_paused_task_jobs(&data))
+        .await
+        .map_err(std::io::Error::other)?;
     Ok(Hub {
         addr,
         #[cfg(test)]
@@ -261,6 +270,32 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                         let (who, gen) = seat.clone().unwrap_or_default();
                         if gen != 0 && !h.seats.get(&who).is_some_and(|seat| seat.gen == gen) {
                             break;
+                        }
+                        if matches!(&m, ClientMsg::AuditQuery { .. }) {
+                            let msg = match h.audit_query(m) {
+                                Ok(text) => ServerMsg::Sys { text, ts: now_ms() },
+                                Err(message) => ServerMsg::Err { message },
+                            };
+                            h.send_to(&who, &msg);
+                            h.deliver_reviews();
+                            continue;
+                        }
+                        if matches!(&m, ClientMsg::AuditRun { .. }) {
+                            match h.begin_audit(&who, m) {
+                                Ok(req) => {
+                                    drop(h);
+                                    let hub = hub.clone();
+                                    tokio::spawn(async move {
+                                        audit::finish(hub, req).await;
+                                    });
+                                    continue;
+                                }
+                                Err(message) => {
+                                    h.send_to(&who, &ServerMsg::Err { message });
+                                    h.deliver_reviews();
+                                    continue;
+                                }
+                            }
                         }
                         if let Some(request) = h.agent_route_request(&who, &m) {
                             drop(h);
@@ -335,6 +370,7 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
     out.close();
 }
 
+mod audit;
 mod clear;
 mod cron;
 mod devices;
@@ -342,6 +378,7 @@ mod dispatch;
 mod history;
 mod jobs;
 mod join;
+mod link_mcp;
 mod mount;
 mod outbox;
 mod presence;

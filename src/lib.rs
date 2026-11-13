@@ -1,4 +1,6 @@
 mod agent;
+pub(crate) mod audit;
+mod audit_cli;
 mod cli;
 mod client;
 mod cron_cli;
@@ -6,11 +8,13 @@ mod device_cli;
 pub mod evidence;
 mod evidence_cli;
 mod hub;
+mod hub_tunnel;
 mod jobs;
 mod jobs_cli;
 pub(crate) mod offline;
 mod protocol;
 mod release;
+mod service_cli;
 mod task_cli;
 #[cfg(test)]
 mod test_util;
@@ -21,6 +25,13 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 static DATA: OnceLock<PathBuf> = OnceLock::new();
+
+pub(crate) const BUILD_TITLE: &str = concat!(
+    "Rumi v",
+    env!("CARGO_PKG_VERSION"),
+    ".",
+    env!("RUMI_BUILD_COMMIT")
+);
 
 pub(crate) fn set_data(dir: PathBuf) {
     let _ = DATA.set(dir);

@@ -65,6 +65,56 @@ pub(crate) fn section_from(body: &str, name: &str) -> Result<String, String> {
     Ok(format!("{text}\n"))
 }
 
+pub(crate) fn declares_aide_capability(duty: &str) -> bool {
+    let mut in_capability_section = false;
+    for line in duty.lines() {
+        let trimmed = line.trim();
+        if let Some(name) = trimmed.strip_prefix("## ") {
+            let heading = name.trim().to_ascii_lowercase();
+            in_capability_section = matches!(
+                heading.as_str(),
+                "能力" | "能力声明" | "capability" | "capabilities"
+            );
+            continue;
+        }
+        if !in_capability_section || trimmed.is_empty() {
+            continue;
+        }
+        let item = trimmed
+            .trim_start_matches(|ch: char| {
+                ch == '-' || ch == '*' || ch == '+' || ch.is_whitespace()
+            })
+            .trim();
+        if item.eq_ignore_ascii_case("aide") {
+            return true;
+        }
+        if let Some((key, value)) = item.split_once(':') {
+            let key = key.trim().to_ascii_lowercase();
+            let value = value.trim();
+            if key == "aide" && capability_truthy(value) {
+                return true;
+            }
+            if matches!(
+                key.as_str(),
+                "capability" | "capabilities" | "tool" | "tools"
+            ) && value
+                .split([',', ' ', '、'])
+                .any(|token| token.eq_ignore_ascii_case("aide"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn capability_truthy(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on" | "enabled"
+    )
+}
+
 pub(crate) fn read_agent() -> Result<String, String> {
     match crate::data_dir() {
         Some(dir) => read_agent_from(dir),
@@ -155,6 +205,8 @@ const EXECUTION_CONTRACT_FALLBACK: &str = "\
 
 const TOOL_EFFICIENCY_FALLBACK: &str = "\
 以减少模型往返为首要执行优化，不降低原验收标准或越过权限。一次工具调用尽量完成一个可验证阶段，而不是一个点击；独立读取并行，已确定的连续操作合成短脚本，只有需要新决策、授权或失败时才回到模型。\n\
+进行 Chrome 浏览器检查时，优先复用已打开 tab；仅在确实无法复用时才新建 tab，避免无必要新增标签页。\n\
+仅当目标是设备连通时使用 `rumi_devices`；\n\
 已有成功采集方式直接复用，只核对入口和版本；不要重新探索已确认不可用的执行环境。找不到复用入口时只做一次定向查找，仍无结果就建立可复用的最小工具，不循环翻日志。\n\
 脚本必须传播业务错误：捕获异常不能只打印后成功退出，JSON 的 error、断言失败或等待超时必须返回非零退出码；每阶段输出脱敏的关键结果和断言，不输出整页、整段历史或完整事件。等待使用有界条件轮询，不用多轮模型调用充当计时器。\n\
 原验收与清理通过后立即交付，不重复发送完成通知或重复整套验收；必要的刷新检查合并一次。发现基线变化时保留证据并明确未闭环，不通过放宽断言或恢复未知数据把它算成功。\n";
@@ -725,6 +777,21 @@ mod tests {
             voice_lead("coder", "修代码"),
             "你的名字是 coder。用这个身份回话，默认使用简体中文。界面已显示发送者，回复正文不要加名字前缀或署名。\n职责：\n修代码\n"
         );
+    }
+
+    #[test]
+    fn aide_capability_requires_a_declaration_section() {
+        let declared = "## 角色\n执行任务\n## 能力\n- AIDE\n";
+        assert!(declares_aide_capability(declared));
+        let declared = "## 能力声明\naide: true\n";
+        assert!(declares_aide_capability(declared));
+        let declared = "## capabilities\n- tools: shell,aide,git\n";
+        assert!(declares_aide_capability(declared));
+
+        let plain_text = "我会用 AIDE 做事，但没有声明段";
+        assert!(!declares_aide_capability(plain_text));
+        let disabled = "## 能力\naide: false\n";
+        assert!(!declares_aide_capability(disabled));
     }
 
     #[test]

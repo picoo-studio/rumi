@@ -149,6 +149,9 @@ impl Inner {
                 device: s.device.clone(),
                 kind: s.kind,
                 roles: linked.roles.get(&s.device).cloned().unwrap_or_default(),
+                sha: s.sha.clone(),
+                update_state: s.update_state.clone(),
+                update_error: s.update_error.clone(),
             })
             .collect();
         list.sort_by(|a, b| (&a.name, &a.device).cmp(&(&b.name, &b.device)));

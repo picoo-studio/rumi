@@ -95,7 +95,9 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 },
             );
         }
-        ServerMsg::DevicePing { .. } | ServerMsg::DeviceReply { .. } => {}
+        ServerMsg::DevicePing { .. }
+        | ServerMsg::DeviceReply { .. }
+        | ServerMsg::RunnerDrainAck { .. } => {}
         ServerMsg::TaskAnswerWithdrawReceipt {
             answer,
             accepted,

@@ -1,5 +1,6 @@
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use std::process::Command;
@@ -26,8 +27,25 @@ struct Args {
     allow_tools: bool,
     accept_dm: bool,
     edit: bool,
+    auto_spawn_hub: bool,
     data: Option<String>,
     help: bool,
+}
+
+static AUTO_SPAWN_HUB: AtomicBool = AtomicBool::new(true);
+
+fn set_auto_spawn_hub(enabled: bool) {
+    AUTO_SPAWN_HUB.store(enabled, Ordering::Relaxed);
+}
+
+fn auto_spawn_hub_enabled(data: &Path) -> bool {
+    if !AUTO_SPAWN_HUB.load(Ordering::Relaxed) {
+        return false;
+    }
+    match crate::client::device::load_preferred_hub(data) {
+        Ok(hub) => hub.host.is_none(),
+        Err(_) => true,
+    }
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -54,6 +72,22 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let code = crate::client::send::entry(&raw[1..]).await;
         std::process::exit(code);
     }
+    if raw.first().map(String::as_str) == Some("fix") {
+        let mut args = vec!["--type".to_string(), "fix".to_string()];
+        args.extend_from_slice(&raw[1..]);
+        let code = crate::client::send::entry(&args).await;
+        std::process::exit(code);
+    }
+    if raw.first().map(String::as_str) == Some("aide") {
+        let mut args = vec!["--type".to_string(), "aide".to_string()];
+        args.extend_from_slice(&raw[1..]);
+        let code = crate::client::send::entry(&args).await;
+        std::process::exit(code);
+    }
+    if raw.first().map(String::as_str) == Some("audit") {
+        let code = crate::audit_cli::entry(&raw[1..]).await;
+        std::process::exit(code);
+    }
     if raw.first().map(String::as_str) == Some("cron") {
         let code = crate::cron_cli::entry(&raw[1..]).await;
         std::process::exit(code);
@@ -64,6 +98,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if raw.first().map(String::as_str) == Some("device") {
         let code = crate::device_cli::entry(&raw[1..]);
+        std::process::exit(code);
+    }
+    if raw.first().map(String::as_str) == Some("service") {
+        let code = crate::service_cli::entry(&raw[1..]);
         std::process::exit(code);
     }
     if matches!(raw.first().map(String::as_str), Some("jobs" | "log")) {
@@ -127,6 +165,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err("名字 1-24，不能有空格或 /".into());
         }
     }
+    set_auto_spawn_hub(args.auto_spawn_hub);
     let opts = ClientOpts {
         host: args.host,
         port: args.port,
@@ -172,7 +211,9 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, String> {
-    let Some(command @ ("send" | "task" | "cron")) = raw.first().map(String::as_str) else {
+    let Some(command @ ("send" | "fix" | "aide" | "task" | "cron" | "audit")) =
+        raw.first().map(String::as_str)
+    else {
         return Ok(raw);
     };
     let mut data = None;
@@ -205,8 +246,15 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
             }
         }
     }
-    // jobs/log and task/cron list/show read local records, not a Hub connection.
-    if explicit_host || (command != "send" && matches!(action, None | Some("list" | "show"))) {
+    // jobs/log and task/cron list/show/status read local records, not a Hub connection.
+    // audit 的 run/dry/show/status 都走 hub，读官方数据目录。
+    if explicit_host
+        || (command != "send"
+            && command != "fix"
+            && command != "aide"
+            && command != "audit"
+            && matches!(action, None | Some("list" | "show")))
+    {
         return Ok(raw);
     }
     let hub = crate::client::device::load_preferred_hub(&data_dir(data))?;
@@ -241,6 +289,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         allow_tools: true,
         accept_dm: true,
         edit: true,
+        auto_spawn_hub: true,
         data: None,
         help: false,
     };
@@ -287,8 +336,8 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         return Err("serve 和 runner 不能同时使用".into());
     }
     if let Some(path) = &args.token_file {
-        if !args.serve || explicit_token {
-            return Err("--token-file 仅用于 serve，且不能与 --token 同用".into());
+        if (!args.serve && !args.runner) || explicit_token {
+            return Err("--token-file 仅用于 serve/runner，且不能与 --token 同用".into());
         }
         if !args.help {
             args.token =
@@ -305,6 +354,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         let hub = crate::client::device::load_preferred_hub(&data_dir(args.data.as_deref()))?;
         if let Some(host) = hub.host {
             args.host = host;
+            args.auto_spawn_hub = false;
         }
         if !explicit_port {
             if let Some(port) = hub.port {
@@ -316,6 +366,8 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                 args.token = token;
             }
         }
+    } else if explicit_host {
+        args.auto_spawn_hub = false;
     }
     Ok(args)
 }
@@ -376,17 +428,27 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi [选项]           进入房间
   rumi serve [选项]     前台运行 hub
   rumi send [选项] TEXT 派发任务，默认等待执行完成
+  rumi fix  [选项] TEXT 修复卡（等价于 send --type fix）
+  rumi aide [选项] TEXT AIDE 卡（等价于 send --type aide）
+  rumi audit            审核并校准任务；会话里也可以 /audit
 
 命令
   rumi task             查看、控制任务；--help 查看参数
   rumi cron             查看、管理定时任务；--help 查看参数
+  rumi audit run|dry|show|status
+                        审核任务日志并校准、沉淀机制；会话里也可以 /audit；--help 查看参数
   rumi jobs [ID]        最近派发 / 查看一条记录，rumi log 为别名
   rumi agent pull       从 git 拉取 agent 规则
   rumi agent publish NAME
                         发布指定 agent 规则
   rumi device sync      从 Tailscale 同步设备到 rumi 配置
   rumi device list      查看设备配置与 roles
-  rumi device role ...  设置设备 roles（如 rumi-dev）
+  rumi device connection-status --device TARGET [--data DIR]
+                        验证已配置 Hub 的认证及目标设备回执
+  rumi device tunnel-connect --device TARGET --local-port PORT --remote-port PORT [--data DIR]
+  rumi device tunnel-status [--data DIR]
+  rumi device role ...  设置设备通用职能标签
+  rumi service ...      安装/卸载/查看本机 launchd 守护（hub/runner）
   rumi evidence         管理证据（get/put/list/expire）；--help 查看参数
   rumi upgrade check    检查公网桌面版本
   rumi upgrade install [--target PATH]
@@ -398,10 +460,10 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --host HOST           hub 地址；显式指定时跳过 prefer-hub.json
   --port PORT           hub 端口，覆盖偏好配置，缺省 8787
   --token TOKEN         共享口令，覆盖偏好配置
-  --token-file FILE     serve 从文件读取口令，不在进程参数中暴露口令
+  --token-file FILE     serve/runner 从文件读取口令，不在进程参数中暴露口令
   --data DIR            数据目录，默认 ~/.rumi，也可用 RUMI_DATA
                         客户端未传 --host 时读取其 prefer-hub.json；
-                        含 send、task/cron 联网动作；jobs/log 等本地读取不连 hub。
+                        含 send、task/cron 联网动作，以及 audit 的 run/dry/show/status；jobs/log 与 cron/task 的 list/show/status 等本地读取不连 hub。
                         未配置 host 时默认 127.0.0.1，serve 不读取偏好
 
 客户端选项
@@ -469,6 +531,16 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --timeout SECS       等待超时，默认 600 秒
   --loop / --no-loop   开启 / 关闭闭环，默认开启，不限制轮数
                         --loop-max 已废弃，请移除此参数
+  --type fix|aide      使用内置卡模板
+                        fix 必填 --phenomenon/--rule/--targeted-test/--file
+                        aide 必填 --goal/--target/--output
+  --phenomenon TEXT    修复卡现象（仅 --type fix）
+  --rule TEXT          修复卡规则（仅 --type fix）
+  --targeted-test TEXT 修复卡定向测试（仅 --type fix）
+  --file PATH          预计改动文件（可重复；仅 --type fix）
+  --goal TEXT          AIDE 卡目标（仅 --type aide）
+  --target TEXT        AIDE 项目/需求（仅 --type aide）
+  --output TEXT        AIDE 产出形式（仅 --type aide）
 
   连接与数据选项同上。进度写入 stdout；闭环等待验收、交接或卡住。
   房间仅留「从 SOURCE 收到：…」通知，过长截断；完整任务写入 Job，
@@ -494,8 +566,8 @@ HTTP 派发
   同一句不会记两次。同机可开多个客户端，互不踢出。
   rumi device sync 读取 tailscale status --json，将设备名写入
   {{data}}/linked-devices.json（默认 ~/.rumi），保留已配置 roles。
-  rumi device role set --device NAME --roles rumi-dev
-  可为设备写入职能，供路由策略使用；可用 --data DIR 指定目录。"
+  rumi device role set --device NAME --roles ROLE[,ROLE...]
+  可为设备写入通用标签，供展示使用；可用 --data DIR 指定目录。"
     );
 }
 
@@ -525,6 +597,9 @@ pub async fn ensure_hub(host: &str, port: u16, token: &str, data: &Path) -> Resu
     }
     if !is_loopback(host) {
         return Err("hub 不在".into());
+    }
+    if !auto_spawn_hub_enabled(data) {
+        return Err("hub 不在（已配置 hub，断线仅重连）".into());
     }
     let launch = HubLaunch {
         host: host.into(),
@@ -693,6 +768,37 @@ pub(crate) fn take_hub_note() -> Option<String> {
     HUB_NOTE.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// 只把近期仍在推进的任务视为 running，避免崩溃残留永久阻塞 hub 重启。
+const ACTIVE_JOB_WINDOW_MS: u64 = 6 * 60 * 60 * 1000;
+
+fn job_is_running(phase: &str, updated_ms: u64, now_ms: u64) -> bool {
+    matches!(
+        phase,
+        "queued" | "inflight" | "thinking" | "streaming" | "pulse" | "note"
+    ) && now_ms.saturating_sub(updated_ms) < ACTIVE_JOB_WINDOW_MS
+}
+
+fn active_running_jobs(data: &Path) -> usize {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    crate::jobs::query(
+        data,
+        &crate::jobs::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    )
+    .iter()
+    .filter(|record| job_is_running(&record.phase, record.updated_ms, now_ms))
+    .count()
+}
+
+fn hub_reload_deferred_reason(active: usize) -> Option<String> {
+    (active > 0).then(|| format!("有 {active} 个 running 任务，hub 延后重启"))
+}
+
 fn note_stale_hub(data: &Path) {
     // 没有 hub.json 的老 hub，或 exe 不是这次的二进制，不动。
     let Some(meta) = read_hub_meta(data) else {
@@ -762,6 +868,9 @@ async fn reload_hub_ex(
     };
     if launch.port != port {
         return Err("hub.json 端口与当前连接不符，未重启".into());
+    }
+    if let Some(reason) = hub_reload_deferred_reason(active_running_jobs(data)) {
+        return Err(reason);
     }
     stop_hub(meta.pid, host, port).await;
     if can_connect(host, port).await {
@@ -977,7 +1086,7 @@ mod tests {
         )
         .err()
         .unwrap()
-        .contains("仅用于 serve"));
+        .contains("仅用于 serve/runner"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1145,7 +1254,7 @@ mod tests {
             r#"{"host":"pool.example.invalid","port":18787,"token":"fictional-token"}"#,
         )
         .unwrap();
-        for command in ["send", "task", "cron"] {
+        for command in ["send", "fix", "aide", "task", "cron", "audit"] {
             let args = preferred_subcommand_args(&dir, &[command, "run", "fictional-id"]).unwrap();
             assert_eq!(
                 &args[args.len() - 6..],
@@ -1216,6 +1325,7 @@ mod tests {
             vec!["task", "answer", "fictional-id", "--text", "--help"],
             vec!["task", "pause", "fictional-id", "--json"],
             vec!["cron", "update", "fictional-id", "--json", "--host"],
+            vec!["audit", "run", "--task", "--help"],
         ] {
             let args = preferred_subcommand_args(&dir, &flags).unwrap();
             assert_eq!(&args[args.len() - 2..], ["--token", "fictional-token"]);
@@ -1232,6 +1342,8 @@ mod tests {
             vec!["task", "list"],
             vec!["task", "--json", "show", "fictional-id"],
             vec!["cron", "show", "fictional-id"],
+            vec!["audit", "status"],
+            vec!["audit", "show", "fictional-id"],
             vec!["jobs"],
             vec!["log", "fictional-id"],
             vec!["serve"],
@@ -1240,8 +1352,10 @@ mod tests {
             assert_eq!(args.len(), flags.len() + 2);
         }
         assert!(preferred_subcommand_args(&dir, &["send", "fictional request"]).is_err());
+        assert!(preferred_subcommand_args(&dir, &["aide", "fictional request"]).is_err());
         assert!(preferred_subcommand_args(&dir, &["task", "pause", "fictional-id"]).is_err());
         assert!(preferred_subcommand_args(&dir, &["cron", "pause", "fictional-id"]).is_err());
+        assert!(preferred_subcommand_args(&dir, &["audit", "run"]).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1555,6 +1669,7 @@ mod tests {
                 }
                 let before = std::fs::read(hub_meta_path(&dir)).ok();
                 for _ in 0..2 {
+                    set_auto_spawn_hub(true);
                     timeout(
                         Duration::from_secs(1),
                         ensure_hub("127.0.0.1", port, "secret", &dir),
@@ -1582,6 +1697,27 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn configured_loopback_hub_disconnect_only_reconnects_without_spawning_local_hub() {
+        let dir = scratch();
+        std::fs::write(
+            dir.join("prefer-hub.json"),
+            r#"{"host":"127.0.0.1","port":18787}"#,
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        set_auto_spawn_hub(true);
+        let err = ensure_hub("127.0.0.1", port, "secret", &dir)
+            .await
+            .unwrap_err();
+        assert!(err.contains("断线仅重连"));
+        assert!(!hub_meta_path(&dir).exists());
+        assert!(take_hub_note().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn hub_is_old_only_for_same_exe_and_different_build() {
         let exe = "/tmp/rumi";
@@ -1593,6 +1729,25 @@ mod tests {
         assert!(!hub_is_old("", &old, exe, &new));
         assert!(!hub_is_old(exe, &old, "", &new));
         assert!(!hub_is_old(exe, &old, exe, ""));
+    }
+
+    #[test]
+    fn running_jobs_defer_hub_reload_until_idle() {
+        assert_eq!(hub_reload_deferred_reason(0), None);
+        assert_eq!(
+            hub_reload_deferred_reason(2).as_deref(),
+            Some("有 2 个 running 任务，hub 延后重启")
+        );
+        let now = ACTIVE_JOB_WINDOW_MS * 8;
+        assert!(job_is_running("inflight", now - 1000, now));
+        assert!(job_is_running("queued", now, now));
+        assert!(!job_is_running("done", now, now));
+        assert!(!job_is_running("blocked", now, now));
+        assert!(!job_is_running(
+            "streaming",
+            now - ACTIVE_JOB_WINDOW_MS,
+            now
+        ));
     }
 
     #[test]

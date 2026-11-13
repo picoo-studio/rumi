@@ -11,6 +11,7 @@ mod pending_tests;
 const DISCONNECTED: &str = "断线取消";
 const CONTINUE_BACKOFF_BASE_MS: u64 = 1_500;
 const CONTINUE_BACKOFF_MAX_MS: u64 = 15_000;
+const RUNNER_HEARTBEAT_LEASE_MS: u64 = 180_000;
 use super::*;
 
 struct TaskJobView {
@@ -48,6 +49,13 @@ impl TaskPublication {
                 task.status = "inflight".into();
             }
             if let Some(job) = self.jobs.get(&task.job_id) {
+                if job
+                    .waiting
+                    .as_ref()
+                    .is_some_and(|reason| reason.starts_with("排队：等待 AIDE 会话"))
+                {
+                    task.status = "waiting".into();
+                }
                 task.execution_device = job.device.clone();
                 task.priority = job.priority;
                 task.resources = job.resources.clone();
@@ -69,6 +77,12 @@ impl TaskPublication {
 }
 
 type PendingPublication = Arc<StdMutex<Option<TaskPublication>>>;
+
+fn queued_waiting_from_status(status: &str) -> Option<String> {
+    let marker = "（排队中：";
+    let (_, rest) = status.split_once(marker)?;
+    Some(rest.trim_end_matches('）').to_string())
+}
 
 fn queue_task_publication(snapshot: TaskPublication) {
     static PENDING: std::sync::OnceLock<StdMutex<HashMap<usize, PendingPublication>>> =
@@ -118,6 +132,11 @@ fn disconnect_pause_note(job: &Job, ts: u64) -> String {
     )
 }
 
+fn task_owner(data: &Path, job: &Job) -> Option<String> {
+    crate::jobs::task::owner(data, &job.id)
+        .or_else(|| (job.task || job.managed).then(|| job.id.clone()))
+}
+
 fn looks_like_code_delivery(full: &str) -> bool {
     let text = crate::agent::job_loop::public_text(full);
     let lower = text.to_lowercase();
@@ -146,10 +165,165 @@ fn looks_like_code_delivery(full: &str) -> bool {
     })
 }
 
+fn fix_card_auto_finalize_prompt(task_id: &str, error: &str) -> String {
+    format!(
+        "该任务尚未满足“提交并推 main 才算完成”：{error}。\n\
+按机制自动收尾，不要直接 done：\n\
+1) 在 worktree 里仅提交本卡改动文件（不得夹带主目录他人未提交改动）。\n\
+2) 提交信息必须含任务卡号 {task_id} 与一句验收结论。\n\
+3) 执行 fetch + rebase origin/main；非快进冲突时继续重试 fetch+rebase，禁止 force push。\n\
+4) 执行本卡定向测试与 cargo build。\n\
+5) 推送 git push origin HEAD:main。\n\
+6) 在结果回写提交 sha 与文件清单，并追加：RUMI_COMMIT {{\"sha\":\"<commit>\",\"message\":\"<subject>\",\"files\":[\"<path>\"]}}。\n\
+如任一步骤失败：输出明确失败原因并用 blocked 收口（不判 done，不空转续跑）。"
+    )
+}
+
 impl Inner {
-    pub(super) fn project_paused_task_jobs_on_startup(&self) {
-        let rows = crate::jobs::query(
+    fn task_inflight_alive(&self, task_id: &str, device: Option<&str>) -> bool {
+        self.jobs.values().any(|job| {
+            if job.life != Life::Inflight || job.foreground || job.chat {
+                return false;
+            }
+            if task_owner(&self.data, job).as_deref() != Some(task_id) {
+                return false;
+            }
+            let Some(want_device) = device else {
+                return true;
+            };
+            let actual = if job.execution_device.trim().is_empty() {
+                self.seats
+                    .get(&job.host)
+                    .map(|seat| seat.device.as_str())
+                    .unwrap_or_default()
+            } else {
+                job.execution_device.as_str()
+            };
+            actual == want_device
+        })
+    }
+
+    fn hold_task_queue(&mut self, task_id: &str) -> bool {
+        let mut changed = false;
+        for job in self.jobs.values_mut() {
+            if job.life != Life::Queued
+                || job.foreground
+                || job.chat
+                || job.held
+                || task_owner(&self.data, job).as_deref() != Some(task_id)
+            {
+                continue;
+            }
+            job.held = true;
+            changed = true;
+        }
+        changed
+    }
+
+    fn latest_row_ts(&self, job_id: &str) -> Option<u64> {
+        crate::jobs::query(
             &self.data,
+            &crate::jobs::JobQuery {
+                id: Some(job_id.to_string()),
+                limit: 1,
+            },
+        )
+        .into_iter()
+        .next()
+        .map(|row| row.updated_ms)
+    }
+
+    pub(super) fn reconcile_running_task_liveness(
+        &mut self,
+        device: Option<&str>,
+        now: u64,
+    ) -> bool {
+        let stale_inflight: Vec<String> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                if job.life != Life::Inflight
+                    || job.foreground
+                    || job.chat
+                    || !(job.task || job.managed)
+                {
+                    return false;
+                }
+                if let Some(want) = device {
+                    let actual = if job.execution_device.trim().is_empty() {
+                        self.seats
+                            .get(&job.host)
+                            .map(|seat| seat.device.as_str())
+                            .unwrap_or_default()
+                    } else {
+                        job.execution_device.as_str()
+                    };
+                    if actual != want {
+                        return false;
+                    }
+                }
+                let last = self.latest_row_ts(&job.id).unwrap_or(job.accepted_ms);
+                now.saturating_sub(last) > RUNNER_HEARTBEAT_LEASE_MS
+            })
+            .map(|job| job.id.clone())
+            .collect();
+
+        let mut changed = false;
+        let mut queue_changed = false;
+        for job_id in stale_inflight {
+            let Some(job) = self.jobs.remove(&job_id) else {
+                continue;
+            };
+            if let Some(task_id) = task_owner(&self.data, &job) {
+                queue_changed |= self.hold_task_queue(&task_id);
+                let _ = crate::jobs::task::mark_paused_with_reason(
+                    &self.data,
+                    &task_id,
+                    crate::jobs::task::EXECUTION_LOST_NOTE,
+                );
+            }
+            self.archive(&job, "paused", crate::jobs::task::EXECUTION_LOST_NOTE);
+            changed = true;
+        }
+
+        let records = crate::jobs::task::matching(&self.data, |record| {
+            !record.deleted && record.status == crate::jobs::task::TaskStatus::Running
+        });
+        for record in records {
+            if let Some(want) = device {
+                if record.execution_device.trim() != want {
+                    continue;
+                }
+            }
+            if self.task_inflight_alive(&record.id, device) {
+                continue;
+            }
+            if crate::jobs::task::mark_paused_with_reason(
+                &self.data,
+                &record.id,
+                crate::jobs::task::EXECUTION_LOST_NOTE,
+            ) {
+                queue_changed |= self.hold_task_queue(&record.id);
+                changed = true;
+            }
+        }
+        if queue_changed {
+            if let Err(error) = self.save_queue() {
+                crate::log_err(
+                    &self.data,
+                    &format!("孤儿任务暂停后队列持久化失败：{error}"),
+                );
+            }
+        }
+        changed
+    }
+
+}
+
+/// 只在 hub 启动后做一次。不可放进每次 settle/cron：会全量拉取 job 档案并在任务视图里走根节点，单线程运行时被占满后新登录全部超时。
+pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
+        let rows = crate::jobs::query(
+            data,
             &crate::jobs::JobQuery {
                 id: None,
                 limit: usize::MAX,
@@ -158,7 +332,7 @@ impl Inner {
         if rows.is_empty() {
             return;
         }
-        let records = crate::jobs::task::matching(&self.data, |record| {
+        let records = crate::jobs::task::matching(data, |record| {
             !record.deleted && record.status == crate::jobs::task::TaskStatus::Paused
         });
         if records.is_empty() {
@@ -175,7 +349,7 @@ impl Inner {
             }
             let tasks = views
                 .entry(person.to_string())
-                .or_insert_with(|| crate::jobs::task::view(&self.data, &rows, person));
+                .or_insert_with(|| crate::jobs::task::view(data, &rows, person));
             let Some(task) = tasks.iter().find(|task| task.id == record.id) else {
                 continue;
             };
@@ -194,7 +368,7 @@ impl Inner {
                 record.result.clone()
             };
             crate::jobs::persist_meta(
-                &self.data,
+                data,
                 &row.id,
                 &row.from,
                 &row.runner,
@@ -209,8 +383,9 @@ impl Inner {
                 &row.submission_id,
             );
         }
-    }
+}
 
+impl Inner {
     fn is_progress_job(&self, job: &Job) -> bool {
         job.review_of.is_empty()
             && job.images.is_empty()
@@ -336,6 +511,20 @@ impl Inner {
                 self.send_to(w, msg);
             }
         }
+    }
+
+    pub(super) fn note_fallback_reason(&mut self, job_id: &str, reason: &str) {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return;
+        }
+        let status = self
+            .jobs
+            .get(job_id)
+            .map(|job| format!("{}；{reason}", shown_runner(job)))
+            .unwrap_or_else(|| reason.to_string());
+        crate::jobs::task::on_progress(&self.data, job_id, reason);
+        self.update_status(job_id, status);
     }
 
     /// 追加到 log/jobs。不改房间、不改 log/chat、不改 hist.json。
@@ -507,7 +696,11 @@ impl Inner {
 
     pub(super) fn send_tasks(&self, name: &str) {
         if let Some(snapshot) = self.task_publication(name) {
-            deliver(&snapshot.out, &snapshot.message());
+            if tokio::runtime::Handle::try_current().is_ok() {
+                queue_task_publication(snapshot);
+            } else {
+                deliver(&snapshot.out, &snapshot.message());
+            }
         }
     }
 
@@ -531,10 +724,14 @@ impl Inner {
                         device: job.execution_device.clone(),
                         priority: job.priority,
                         resources: job.resources.clone(),
-                        waiting: (job.life == Life::Queued).then(|| {
-                            self.waiting_reason(job)
+                        waiting: (job.life == Life::Queued).then(|| match queued_waiting_from_status(
+                            &job.status,
+                        ) {
+                            Some(reason) => format!("排队：{reason}"),
+                            None => self
+                                .waiting_reason(job)
                                 .map(|reason| format!("排队：{reason}"))
-                                .unwrap_or_else(|| "等待调度派发".into())
+                                .unwrap_or_else(|| "等待调度派发".into()),
                         }),
                         queue_order: self.queue_order(id),
                     },
@@ -600,6 +797,7 @@ impl Inner {
         priority: i32,
         resources: Vec<String>,
         depends_on: Vec<String>,
+        fallback_reason: Option<String>,
     ) {
         let text = text.trim().to_string();
         let runner = runner.trim();
@@ -693,7 +891,11 @@ impl Inner {
         ) {
             return;
         }
-        self.assign(runner, scope, who, to, text, flags);
+        if let Some(job_id) = self.assign(runner, scope, who, to, text, flags) {
+            if let Some(reason) = fallback_reason.as_deref() {
+                self.note_fallback_reason(&job_id, reason);
+            }
+        }
     }
 
     pub(super) fn answer_task(
@@ -1539,27 +1741,6 @@ impl Inner {
         } else {
             runner.trim()
         };
-        let role_guard_text = flags.goal.as_deref().unwrap_or(&text);
-        if flags.edit
-            && flags.rumi
-            && super::scheduler::is_rumi_repo_edit_request(role_guard_text)
-            && crate::protocol::device_agent_parts(runner).is_some_and(|(_, device, _)| {
-                !crate::client::device::device_has_role(
-                    &self.data,
-                    &device,
-                    super::scheduler::RUMI_DEV_ROLE,
-                )
-            })
-        {
-            self.review_error(
-                asker,
-                &format!(
-                    "设备不具备 {} 职能，拒收 rumi 仓库修改任务",
-                    super::scheduler::RUMI_DEV_ROLE
-                ),
-            );
-            return None;
-        }
         let host = match self.runner_host(runner) {
             Some(host) => host,
             None if crate::protocol::device_agent_parts(runner)
@@ -1622,6 +1803,7 @@ impl Inner {
                 resources: flags.resources,
                 depends_on: flags.depends_on,
                 held: false,
+                aide_wait: flags.aide_wait,
             },
         );
         if let Err(message) = self.save_queue() {
@@ -1758,6 +1940,10 @@ impl Inner {
         let to = job.to.clone();
         let mut text = job.text.clone();
         let mcp_config = self.mcp_configs.get(&asker).cloned();
+        if let Some(hint) = super::link_mcp::executor_hint_sentence(&self.data, &text) {
+            text.push_str("\n\n");
+            text.push_str(&hint);
+        }
         let images = job.images.clone();
         let edit = job.edit;
         let rumi = job.rumi;
@@ -2275,6 +2461,55 @@ impl Inner {
             return verdict;
         }
         let record = self.task_record_for_gate(job);
+        let mut completion_probe = record.clone();
+        if let Some(probe) = completion_probe.as_mut() {
+            if probe.goal != job.goal {
+                probe.goal = job.goal.clone();
+            }
+            crate::jobs::task::apply_commit_receipt_from_result(probe, full);
+        }
+        if job.edit
+            && job.rumi
+            && !job.chat
+            && super::scheduler::is_rumi_repo_edit_request(&job.goal)
+            && job.review_of.is_empty()
+            && job.goal.contains("【修复卡】")
+        {
+            let task_id = crate::jobs::task::owner(&self.data, &job.id).unwrap_or_else(|| {
+                completion_probe
+                    .as_ref()
+                    .map(|probe| probe.id.clone())
+                    .unwrap_or_else(|| job.id.clone())
+            });
+            let (commit_sha, commit_files, commit_message) = completion_probe
+                .as_ref()
+                .map(|probe| {
+                    (
+                        probe.commit_sha.trim().to_string(),
+                        probe.commit_files.clone(),
+                        probe.commit_message.trim().to_string(),
+                    )
+                })
+                .unwrap_or_default();
+            if commit_sha.is_empty() || commit_files.is_empty() {
+                return crate::agent::job_loop::Verdict::Continue {
+                    task: fix_card_auto_finalize_prompt(
+                        &task_id,
+                        crate::jobs::task::FIX_CARD_MISSING_COMMIT_RECEIPT_ERROR,
+                    ),
+                    checkpoint: crate::agent::job_loop::Checkpoint::default(),
+                };
+            }
+            if commit_message.is_empty() || !commit_message.contains(&task_id) {
+                return crate::agent::job_loop::Verdict::Continue {
+                    task: fix_card_auto_finalize_prompt(
+                        &task_id,
+                        crate::jobs::task::FIX_CARD_MISSING_TASK_ID_IN_COMMIT_MESSAGE_ERROR,
+                    ),
+                    checkpoint: crate::agent::job_loop::Checkpoint::default(),
+                };
+            }
+        }
         let implementation = record
             .as_ref()
             .is_some_and(|rec| rec.kind == crate::jobs::task::TaskKind::Planned)
@@ -2602,6 +2837,17 @@ impl Inner {
                 goal = record.goal;
             }
         }
+        let aide_wait = match crate::agent::job_loop::aide_wait_request(full) {
+            Ok(Some((request, marker))) => {
+                Some(crate::agent::aide_poll::HubWait::new(request, marker))
+            }
+            Ok(None) => None,
+            Err(message) => {
+                self.review_error(&source.asker, &format!("AIDE 等待参数无效：{message}"));
+                self.ack_review(source);
+                return;
+            }
+        };
         self.archive(
             source,
             if job.foreground && !job.parent.is_empty() {
@@ -2636,6 +2882,7 @@ impl Inner {
         flags.priority = job.priority;
         flags.resources = job.resources.clone();
         flags.depends_on = job.depends_on.clone();
+        flags.aide_wait = aide_wait;
         let technical_backoff = technical_reason.is_some();
         if let Some(id) = owner {
             let has_active_chain = self.jobs.values().any(|active| {
@@ -3027,6 +3274,230 @@ mod progress_query_tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn task_publication_uses_cache_without_per_task_disk_reads() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            crate::jobs::enable_cache(&data);
+            inner.clients.insert("fiction-owner".into(), Outbox::new());
+            inner.task_subscribers.insert("fiction-owner".into());
+            for index in 0..220 {
+                let id = format!("fiction-cache-{index}");
+                let ts = now_ms().saturating_add(index as u64);
+                let rec = crate::jobs::task::TaskRecord {
+                    id: id.clone(),
+                    title: format!("虚构任务 {index}"),
+                    goal: format!("虚构目标 {index}"),
+                    source: crate::jobs::task::TaskSource {
+                        kind: crate::jobs::task::SourceKind::Chat,
+                        from: "fiction-owner".into(),
+                        ..Default::default()
+                    },
+                    status: crate::jobs::task::TaskStatus::Queued,
+                    runner: "fiction-worker".into(),
+                    scope: "room".into(),
+                    created_ms: ts,
+                    updated_ms: ts,
+                    ..Default::default()
+                };
+                crate::jobs::task::save(&data, &rec).unwrap();
+                crate::jobs::persist_meta(
+                    &data,
+                    &id,
+                    "fiction-owner",
+                    "fiction-worker",
+                    "queued",
+                    &rec.goal,
+                    "",
+                    ts,
+                    "",
+                    0,
+                    "managed_task",
+                    "room",
+                    "",
+                );
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        let baseline = crate::jobs::disk_reads(&data);
+        {
+            let inner = hub.inner.lock().await;
+            for _ in 0..8 {
+                inner.publish_tasks();
+            }
+            inner.send_tasks("fiction-owner");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+        assert_eq!(crate::jobs::disk_reads(&data), baseline);
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[cfg(test)]
+    mod fix_card_completion_gate_tests {
+        use super::*;
+
+        async fn hub() -> Hub {
+            start_hub(
+                "127.0.0.1",
+                0,
+                String::new(),
+                std::env::temp_dir().join(format!("rumi-fix-card-gate-{}", nid())),
+            )
+            .await
+            .unwrap()
+        }
+
+        fn fix_card_goal() -> String {
+            "【修复卡】\n标题：修复示例\n现象：示例现象\n规则：修复 src/hub/jobs.rs\n定向测试：cargo test fix_card".into()
+        }
+
+        fn assign_fix_card(inner: &mut Inner, runner: &str, edit: bool, rumi: bool) -> String {
+            let mut target_runner = runner.to_string();
+            if rumi {
+                let device = "fiction-device";
+                inner
+                    .join(
+                        &Outbox::new(),
+                        ClientMsg::Join {
+                            name: "fiction-owner".into(),
+                            token: String::new(),
+                            agent: true,
+                            editor: true,
+                            silent: false,
+                            device: device.into(),
+                            client_kind: ClientKind::Desktop,
+                            session: "fix-card-gate".into(),
+                        },
+                    )
+                    .unwrap();
+                target_runner = crate::protocol::device_agent_target("fiction-owner", device, RUMI);
+            } else {
+                inner.clients.insert(runner.into(), Outbox::new());
+            }
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.managed = true;
+            flags.edit = edit;
+            flags.rumi = rumi;
+            flags.goal = Some(fix_card_goal());
+            inner
+                .assign(
+                    &target_runner,
+                    Scope::Room,
+                    "fiction-owner",
+                    None,
+                    "请修复 src/hub/jobs.rs".into(),
+                    flags,
+                )
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn rumi_fix_card_done_without_commit_receipt_turns_into_continue() {
+            let hub = hub().await;
+            let data;
+            {
+                let mut inner = hub.inner.lock().await;
+                data = inner.data.clone();
+                let root = assign_fix_card(&mut inner, RUMI, true, true);
+                let host = inner.jobs[&root].host.clone();
+                inner.finish_inflight(
+                    &host,
+                    &root,
+                    Phase::Done,
+                    "结论：修复完成并验收通过。\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}".into(),
+                );
+                let record = crate::jobs::task::load(&data, &root).unwrap();
+                let followup_text = inner
+                    .jobs
+                    .values()
+                    .find(|job| job.parent == root)
+                    .map(|job| job.text.clone())
+                    .or_else(|| record.pending.first().map(|pending| pending.text.clone()))
+                    .expect("should schedule auto finalize continuation");
+                assert!(followup_text.contains("按机制自动收尾"), "{followup_text}");
+                let rows = crate::jobs::query(
+                    &data,
+                    &crate::jobs::JobQuery {
+                        id: Some(root),
+                        limit: 1,
+                    },
+                );
+                assert_eq!(rows[0].phase, "continue");
+            }
+            hub.shutdown().await;
+            std::fs::remove_dir_all(data).unwrap();
+        }
+
+        #[tokio::test]
+        async fn rumi_fix_card_done_with_commit_message_missing_task_id_turns_into_continue() {
+            let hub = hub().await;
+            let data;
+            {
+                let mut inner = hub.inner.lock().await;
+                data = inner.data.clone();
+                let root = assign_fix_card(&mut inner, RUMI, true, true);
+                let host = inner.jobs[&root].host.clone();
+                let full = "结论：修复完成并验收通过。\nRUMI_COMMIT {\"sha\":\"12e20ca73e9087eda08ea9beca1785ba84135558\",\"message\":\"fix: 验收通过\",\"files\":[\"src/hub/jobs.rs\"]}\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}";
+                inner.finish_inflight(&host, &root, Phase::Done, full.into());
+                let record = crate::jobs::task::load(&data, &root).unwrap();
+                let followup_text = inner
+                    .jobs
+                    .values()
+                    .find(|job| job.parent == root)
+                    .map(|job| job.text.clone())
+                    .or_else(|| record.pending.first().map(|pending| pending.text.clone()))
+                    .expect("should enforce card-id commit message");
+                assert!(followup_text.contains("提交信息必须含任务卡号"));
+                let rows = crate::jobs::query(
+                    &data,
+                    &crate::jobs::JobQuery {
+                        id: Some(root),
+                        limit: 1,
+                    },
+                );
+                assert_eq!(rows[0].phase, "continue");
+            }
+            hub.shutdown().await;
+            std::fs::remove_dir_all(data).unwrap();
+        }
+
+        #[tokio::test]
+        async fn non_rumi_repo_edit_tasks_are_not_forced_into_auto_finalize() {
+            let hub = hub().await;
+            let data;
+            {
+                let mut inner = hub.inner.lock().await;
+                data = inner.data.clone();
+                let root = assign_fix_card(&mut inner, "fiction-worker", false, false);
+                inner.finish_inflight(
+                    "fiction-worker",
+                    &root,
+                    Phase::Done,
+                    "完成\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}".into(),
+                );
+                assert!(!inner
+                    .jobs
+                    .values()
+                    .any(|job| job.text.contains("按机制自动收尾")));
+                let rows = crate::jobs::query(
+                    &data,
+                    &crate::jobs::JobQuery {
+                        id: Some(root),
+                        limit: 1,
+                    },
+                );
+                assert_ne!(rows[0].phase, "continue");
+            }
+            hub.shutdown().await;
+            std::fs::remove_dir_all(data).unwrap();
+        }
     }
 
     fn task(inner: &mut Inner) -> String {

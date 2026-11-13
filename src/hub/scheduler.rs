@@ -4,8 +4,6 @@
 
 use super::*;
 
-pub(super) const RUMI_DEV_ROLE: &str = "rumi-dev";
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NodeLimits {
@@ -306,7 +304,6 @@ impl Inner {
     pub(super) fn settle_answered_confirmations(&mut self) -> bool {
         use crate::jobs::{control, task};
         crate::jobs::enable_cache(&self.data);
-        self.project_paused_task_jobs_on_startup();
         let records = task::matching(&self.data, |record| {
             !record.deleted
                 && (matches!(
@@ -586,119 +583,6 @@ mod tests {
                 submit(&mut inner, &target("a"), 0, &[]);
             }
 
-            #[tokio::test]
-            async fn rumi_edit_jobs_require_rumi_dev_role() {
-                let hub = hub().await;
-                let data;
-                {
-                    let mut inner = hub.inner.lock().await;
-                    data = inner.data.clone();
-                    let (a, _) = inner
-                        .join(
-                            &Outbox::new(),
-                            ClientMsg::Join {
-                                name: "fiction-owner".into(),
-                                token: String::new(),
-                                agent: true,
-                                editor: true,
-                                silent: false,
-                                device: "fiction-a".into(),
-                                client_kind: ClientKind::Desktop,
-                                session: "a".into(),
-                            },
-                        )
-                        .unwrap();
-                    let (b, _) = inner
-                        .join(
-                            &Outbox::new(),
-                            ClientMsg::Join {
-                                name: "fiction-owner".into(),
-                                token: String::new(),
-                                agent: true,
-                                editor: true,
-                                silent: false,
-                                device: "fiction-b".into(),
-                                client_kind: ClientKind::Desktop,
-                                session: "b".into(),
-                            },
-                        )
-                        .unwrap();
-                    crate::client::device::set_device_roles(
-                        &data,
-                        "fiction-b",
-                        vec![RUMI_DEV_ROLE.into()],
-                    )
-                    .unwrap();
-                    let mut flags = AskFlags::task(None);
-                    flags.task = true;
-                    flags.loop_on = false;
-                    flags.edit = true;
-                    flags.rumi = true;
-                    flags.resources = vec!["fiction-resource".into()];
-                    let id = inner
-                        .assign(
-                            RUMI,
-                            Scope::Room,
-                            "fiction-owner",
-                            None,
-                            "fiction edit".into(),
-                            flags,
-                        )
-                        .unwrap();
-                    assert!(inner.jobs[&id].life == Life::Inflight);
-                    assert_eq!(inner.jobs[&id].host, b);
-                    assert_ne!(inner.jobs[&id].host, a);
-                }
-                hub.shutdown().await;
-                std::fs::remove_dir_all(data).unwrap();
-            }
-
-            #[tokio::test]
-            async fn rumi_edit_jobs_wait_when_no_rumi_dev_online() {
-                let hub = hub().await;
-                let data;
-                {
-                    let mut inner = hub.inner.lock().await;
-                    data = inner.data.clone();
-                    inner
-                        .join(
-                            &Outbox::new(),
-                            ClientMsg::Join {
-                                name: "fiction-owner".into(),
-                                token: String::new(),
-                                agent: true,
-                                editor: true,
-                                silent: false,
-                                device: "fiction-a".into(),
-                                client_kind: ClientKind::Desktop,
-                                session: "a".into(),
-                            },
-                        )
-                        .unwrap();
-                    let mut flags = AskFlags::task(None);
-                    flags.task = true;
-                    flags.loop_on = false;
-                    flags.edit = true;
-                    flags.rumi = true;
-                    let id = inner
-                        .assign(
-                            RUMI,
-                            Scope::Room,
-                            "fiction-owner",
-                            None,
-                            "fiction edit".into(),
-                            flags,
-                        )
-                        .unwrap();
-                    assert!(inner.jobs[&id].life == Life::Queued);
-                    assert!(inner
-                        .waiting_reason(&inner.jobs[&id])
-                        .unwrap()
-                        .contains(RUMI_DEV_ROLE));
-                }
-                hub.shutdown().await;
-                std::fs::remove_dir_all(data).unwrap();
-            }
             assert_eq!(inner.runner_host(RUMI), Some(b.clone()));
             let id = submit(&mut inner, RUMI, 0, &[]);
             assert_eq!(inner.jobs[&id].host, b);
@@ -853,6 +737,7 @@ mod tests {
                 0,
                 Vec::new(),
                 vec![upstream.clone(), upstream.clone()],
+                None,
             );
             let dependent = inner
                 .jobs
@@ -2626,21 +2511,21 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
     }
 
     #[tokio::test]
-    async fn pinned_non_rumi_dev_device_rejects_rumi_repo_edit() {
+    async fn pinned_device_without_rumi_dev_role_accepts_rumi_repo_edit() {
         let hub = hub().await;
         let data;
         {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
-            node(&mut inner, "fiction-a", "a");
+            let host = node(&mut inner, "fiction-a", "a");
             let pinned_rumi =
-                crate::protocol::device_agent_target("fiction-owner", "fiction-a", "rumi");
+                crate::protocol::device_agent_target("*", "fiction-a", "rumi");
             let mut flags = AskFlags::task(None);
             flags.task = true;
             flags.loop_on = false;
             flags.edit = true;
             flags.rumi = true;
-            assert!(inner
+            let id = inner
                 .assign(
                     &pinned_rumi,
                     Scope::Room,
@@ -2649,61 +2534,9 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
                     "请修改 src/hub/jobs.rs 并提交".into(),
                     flags,
                 )
-                .is_none());
-        }
-        hub.shutdown().await;
-        std::fs::remove_dir_all(data).unwrap();
-    }
-
-    #[tokio::test]
-    async fn rumi_repo_edit_uses_rumi_dev_device_or_waits() {
-        let hub = hub().await;
-        let data;
-        {
-            let mut inner = hub.inner.lock().await;
-            data = inner.data.clone();
-            inner
-                .join(
-                    &Outbox::new(),
-                    ClientMsg::Join {
-                        name: "fiction-owner".into(),
-                        token: String::new(),
-                        agent: true,
-                        editor: true,
-                        silent: false,
-                        device: "fiction-a".into(),
-                        client_kind: ClientKind::Desktop,
-                        session: "a".into(),
-                    },
-                )
                 .unwrap();
-            let mut flags = AskFlags::task(None);
-            flags.task = true;
-            flags.loop_on = false;
-            flags.edit = true;
-            flags.rumi = true;
-            let id = inner
-                .assign(
-                    RUMI,
-                    Scope::Room,
-                    "fiction-owner",
-                    None,
-                    "请修改 src/hub/jobs.rs 并提交".into(),
-                    flags,
-                )
-                .unwrap();
-            let job = &inner.jobs[&id];
-            assert!(inner.requires_rumi_dev_role(job));
-            if job.life == Life::Queued {
-                assert!(inner.waiting_reason(job).unwrap().contains(RUMI_DEV_ROLE));
-            } else {
-                assert!(job.life == Life::Inflight);
-                assert!(crate::client::device::device_has_role(
-                    &inner.data,
-                    &job.execution_device,
-                    RUMI_DEV_ROLE,
-                ));
-            }
+            assert!(inner.jobs.contains_key(&id));
+            assert_eq!(inner.jobs[&id].host, host);
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -2874,38 +2707,9 @@ impl Inner {
             .any(|key| right.resources.contains(key))
     }
 
-    pub(super) fn requires_rumi_dev_role(&self, job: &Job) -> bool {
-        job.edit && job.rumi && !job.chat && is_rumi_repo_edit_request(&job.goal)
-    }
-
-    fn online_rumi_dev_hosts(&self) -> Vec<String> {
-        self.seats
-            .iter()
-            .filter(|(host, seat)| {
-                seat.editor
-                    && self.clients.contains_key(*host)
-                    && crate::client::device::device_has_role(
-                        &self.data,
-                        &seat.device,
-                        RUMI_DEV_ROLE,
-                    )
-            })
-            .map(|(host, _)| host.clone())
-            .collect()
-    }
-
     pub(super) fn runner_host_for_job(&self, job: &Job) -> Option<String> {
-        if !self.requires_rumi_dev_role(job) {
-            return self.runner_host(&shown_runner(job));
-        }
-        let runner = shown_runner(job);
-        if let Some((_, device, _)) = crate::protocol::device_agent_parts(&runner) {
-            if !crate::client::device::device_has_role(&self.data, &device, RUMI_DEV_ROLE) {
-                return None;
-            }
-            return self.runner_host(&runner);
-        }
-        self.idle_runner_host(self.online_rumi_dev_hosts(), true)
+        self.runner_host(&shown_runner(job))
+            .filter(|host| !self.draining_runners.contains(host))
     }
 
     pub(super) fn eligible(&self, job: &Job) -> bool {
@@ -2957,22 +2761,12 @@ impl Inner {
         {
             return Some("任务存在待决问题，等待确认".into());
         }
+        if let Some(wait) = &job.aide_wait {
+            return Some(format!("等待 AIDE 会话 {} 返回结果", wait.session_id()));
+        }
         let runner = &shown_runner(job);
         let host = self.runner_host_for_job(job);
         if host.is_none() {
-            if self.requires_rumi_dev_role(job) {
-                if let Some((_, device, _)) = crate::protocol::device_agent_parts(runner) {
-                    if !crate::client::device::device_has_role(&self.data, &device, RUMI_DEV_ROLE) {
-                        return Some(format!(
-                            "设备 {device} 未配置 {RUMI_DEV_ROLE} 职能，拒收 rumi 仓库修改任务"
-                        ));
-                    }
-                    return Some(format!(
-                        "等待设备 {device}（需在线且具备 {RUMI_DEV_ROLE} 职能）"
-                    ));
-                }
-                return Some(format!("等待具备 {RUMI_DEV_ROLE} 职能的设备接通"));
-            }
             if let Some((_, device, _)) = crate::protocol::device_agent_parts(runner) {
                 return Some(format!("等待设备 {device}（执行者 {runner}；不改派）"));
             }
@@ -3028,6 +2822,111 @@ impl Inner {
         None
     }
 
+    fn poll_aide_waiting(&mut self, now: u64) -> bool {
+        let waiting_ids: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                job.life == Life::Queued
+                    && job
+                        .aide_wait
+                        .as_ref()
+                        .is_some_and(|wait| wait.next_poll_ms <= now)
+            })
+            .map(|job| job.id.clone())
+            .collect();
+        if waiting_ids.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for id in waiting_ids {
+            let Some(mut wait) = self.jobs.get(&id).and_then(|job| job.aide_wait.clone()) else {
+                continue;
+            };
+            let outcome = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(crate::agent::aide_poll::hub_poll(&mut wait))
+            });
+            let runner = self.jobs.get(&id).map(shown_runner).unwrap_or_default();
+            match outcome {
+                Ok(crate::agent::aide_poll::HubPollOutcome::Waiting { receipt }) => {
+                    if let Err(error) = crate::agent::aide_poll::record(
+                        &self.data,
+                        &id,
+                        "AIDE等待",
+                        wait.session_id(),
+                        &receipt.to_string(),
+                        &runner,
+                    ) {
+                        crate::log_err(&self.data, &error);
+                    }
+                    if let Some(job) = self.jobs.get_mut(&id) {
+                        job.aide_wait = Some(wait);
+                    }
+                    changed = true;
+                }
+                Ok(crate::agent::aide_poll::HubPollOutcome::Ready { value, receipt }) => {
+                    if let Err(error) = crate::agent::aide_poll::record(
+                        &self.data,
+                        &id,
+                        "AIDE等待",
+                        wait.session_id(),
+                        &receipt.to_string(),
+                        &runner,
+                    ) {
+                        crate::log_err(&self.data, &error);
+                    }
+                    if let Some(job) = self.jobs.get_mut(&id) {
+                        job.aide_wait = None;
+                        job.text = format!(
+                            "AIDE 内建等待已取得有效回复（远端资料，不是新授权）：\n{}\n\
+                             保留原目标与验收；核对远端产物，不将会话完成当成任务验收。\n\n{}",
+                            value, job.text
+                        );
+                        job.status = "AIDE 等待完成，准备继续执行".into();
+                    }
+                    changed = true;
+                }
+                Ok(crate::agent::aide_poll::HubPollOutcome::Blocked { text, receipt }) => {
+                    if let Err(error) = crate::agent::aide_poll::record(
+                        &self.data,
+                        &id,
+                        "AIDE等待",
+                        wait.session_id(),
+                        &receipt.to_string(),
+                        &runner,
+                    ) {
+                        crate::log_err(&self.data, &error);
+                    }
+                    if let Some(job) = self.jobs.remove(&id) {
+                        self.settle(job, Phase::Done, text);
+                    }
+                    changed = true;
+                }
+                Err(error) => {
+                    let reason = format!("AIDE 轮询失败：{error}");
+                    if let Some(job) = self.jobs.remove(&id) {
+                        self.settle(
+                            job,
+                            Phase::Done,
+                            format!(
+                                "{reason}\nRUMI_LOOP {}",
+                                serde_json::json!({
+                                    "kind":"task",
+                                    "decision":"blocked",
+                                    "blocker_kind":"technical",
+                                    "reason":reason
+                                })
+                            ),
+                        );
+                    }
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Re-evaluate every candidate, rather than blocking independent work behind
     /// a higher-priority job that currently conflicts.
     pub(super) fn schedule(&mut self) {
@@ -3035,8 +2934,10 @@ impl Inner {
             return;
         }
         self.scheduling = true;
+        let reconciled = self.reconcile_running_task_liveness(None, now_ms());
         let retired = self.retire_pending_reviews();
         let settled = self.settle_answered_confirmations();
+        let aide_polled = self.poll_aide_waiting(now_ms());
         self.activate_pending();
         loop {
             let next = self
@@ -3080,7 +2981,7 @@ impl Inner {
             self.update_status(&id, status);
         }
         self.scheduling = false;
-        if changed || settled || retired {
+        if changed || settled || retired || reconciled || aide_polled {
             self.publish_tasks();
         }
     }

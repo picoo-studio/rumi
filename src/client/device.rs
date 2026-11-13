@@ -29,6 +29,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::protocol::ClientKind;
 use serde::{Deserialize, Serialize};
@@ -108,6 +109,147 @@ pub fn stable_device(data: &Path) -> String {
     let _ = std::fs::create_dir_all(data);
     let _ = std::fs::write(path, &label);
     label
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UpdateSnapshot {
+    pub sha: String,
+    pub update_state: String,
+    pub update_error: String,
+}
+
+pub(crate) fn local_update_snapshot(cwd: &Path) -> UpdateSnapshot {
+    let mut snapshot = UpdateSnapshot {
+        update_state: "idle".into(),
+        ..UpdateSnapshot::default()
+    };
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .arg("rev-parse")
+        .arg("--short=12")
+        .arg("HEAD")
+        .output();
+    let Ok(head) = head else {
+        snapshot.update_state = "unknown".into();
+        snapshot.update_error = "git 不可用".into();
+        return snapshot;
+    };
+    if !head.status.success() {
+        snapshot.update_state = "unknown".into();
+        snapshot.update_error = "非 git 仓库".into();
+        return snapshot;
+    }
+    snapshot.sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    if snapshot.sha.is_empty() {
+        snapshot.update_state = "unknown".into();
+        snapshot.update_error = "无法读取当前提交".into();
+    }
+    snapshot
+}
+
+fn run_capture(cwd: &Path, bin: &str, args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new(bin)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("{bin} 执行失败：{e}"))
+}
+
+fn stderr_tail(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stderr
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("命令失败");
+    line.trim().to_string()
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(12).collect()
+}
+
+pub(crate) fn origin_main_sha(cwd: &Path) -> Result<String, String> {
+    let output = run_capture(cwd, "git", &["fetch", "origin", "main"])?;
+    if !output.status.success() {
+        return Err(format!("git fetch 失败：{}", stderr_tail(&output)));
+    }
+    let output = run_capture(cwd, "git", &["rev-parse", "FETCH_HEAD"])?;
+    if !output.status.success() {
+        return Err(format!("读取 FETCH_HEAD 失败：{}", stderr_tail(&output)));
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if sha.is_empty() {
+        return Err("FETCH_HEAD 为空".into());
+    }
+    Ok(short_sha(&sha))
+}
+
+pub(crate) fn apply_origin_update(cwd: &Path, target_sha: &str) -> UpdateSnapshot {
+    let mut snapshot = local_update_snapshot(cwd);
+    if target_sha.is_empty() {
+        snapshot.update_state = "failed".into();
+        snapshot.update_error = "缺少目标 sha".into();
+        return snapshot;
+    }
+    if snapshot.sha == target_sha {
+        snapshot.update_state = "idle".into();
+        snapshot.update_error.clear();
+        return snapshot;
+    }
+
+    let dirty = run_capture(cwd, "git", &["status", "--porcelain"]);
+    let Ok(dirty) = dirty else {
+        snapshot.update_state = "failed".into();
+        snapshot.update_error = "git status 失败".into();
+        return snapshot;
+    };
+    if !dirty.status.success() {
+        snapshot.update_state = "failed".into();
+        snapshot.update_error = format!("git status 失败：{}", stderr_tail(&dirty));
+        return snapshot;
+    }
+    if !String::from_utf8_lossy(&dirty.stdout).trim().is_empty() {
+        snapshot.update_state = "failed".into();
+        snapshot.update_error = "工作区不干净，跳过更新".into();
+        return snapshot;
+    }
+
+    let pull = run_capture(cwd, "git", &["pull", "--ff-only", "origin", "main"]);
+    let Ok(pull) = pull else {
+        snapshot.update_state = "failed".into();
+        snapshot.update_error = "git pull 失败".into();
+        return snapshot;
+    };
+    if !pull.status.success() {
+        snapshot.update_state = "failed".into();
+        snapshot.update_error = format!("git pull 失败：{}", stderr_tail(&pull));
+        return snapshot;
+    }
+
+    let build = run_capture(cwd, "cargo", &["build", "--release"]);
+    let Ok(build) = build else {
+        snapshot.update_state = "failed".into();
+        snapshot.update_error = "cargo build --release 失败".into();
+        return snapshot;
+    };
+    if !build.status.success() {
+        snapshot.update_state = "failed".into();
+        snapshot.update_error = format!("cargo build --release 失败：{}", stderr_tail(&build));
+        return snapshot;
+    }
+
+    let mut updated = local_update_snapshot(cwd);
+    if updated.sha != target_sha {
+        updated.update_state = "failed".into();
+        updated.update_error =
+            format!("更新后 sha 不匹配：期望 {target_sha}，实际 {}", updated.sha);
+        return updated;
+    }
+    updated.update_state = "updated".into();
+    updated.update_error.clear();
+    updated
 }
 
 fn hostname_label() -> String {
@@ -624,6 +766,7 @@ fn normalize_mcp_servers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
 
     #[test]
     fn preferred_hub_rejects_invalid_fields_without_echoing_secrets() {
@@ -816,5 +959,80 @@ mod tests {
         assert!(!raw.contains("headers"));
         assert!(!raw.contains("token"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn git_ok(cwd: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn update_skips_dirty_worktree_and_reports_failure_on_new_sha() {
+        let base = crate::test_util::scratch();
+        let origin = base.join("origin.git");
+        let seed = base.join("seed");
+        let work = base.join("work");
+        let other = base.join("other");
+
+        git_ok(&base, &["init", "--bare", origin.to_str().unwrap()]);
+        git_ok(&base, &["init", seed.to_str().unwrap()]);
+        git_ok(&seed, &["config", "user.name", "rumi-test"]);
+        git_ok(&seed, &["config", "user.email", "rumi@test.invalid"]);
+        git_ok(&seed, &["checkout", "-b", "main"]);
+        std::fs::write(seed.join("readme.txt"), "v1\n").unwrap();
+        git_ok(&seed, &["add", "."]);
+        git_ok(&seed, &["commit", "-m", "init"]);
+        git_ok(
+            &seed,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git_ok(&seed, &["push", "-u", "origin", "main"]);
+
+        git_ok(
+            &base,
+            &[
+                "clone",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        git_ok(
+            &base,
+            &[
+                "clone",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+        git_ok(&other, &["config", "user.name", "rumi-test"]);
+        git_ok(&other, &["config", "user.email", "rumi@test.invalid"]);
+        std::fs::write(other.join("readme.txt"), "v2\n").unwrap();
+        git_ok(&other, &["add", "."]);
+        git_ok(&other, &["commit", "-m", "advance"]);
+        git_ok(&other, &["push", "origin", "main"]);
+
+        let before = local_update_snapshot(&work).sha;
+        std::fs::write(work.join("dirty.txt"), "local-dirty\n").unwrap();
+        let target = origin_main_sha(&work).unwrap();
+        let updated = apply_origin_update(&work, &target);
+        assert_eq!(updated.update_state, "failed");
+        assert!(updated.update_error.contains("工作区不干净"), "{updated:?}");
+        assert_eq!(local_update_snapshot(&work).sha, before);
+        let _ = std::fs::remove_dir_all(base);
     }
 }

@@ -61,8 +61,13 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
     }
     let data = crate::cli::data_dir(opts.data.as_deref());
     let log = data.join("log");
-    if json.is_some() && !matches!(words.first().map(String::as_str), Some("update")) {
-        return fail("--json 只用于 update");
+    if json.is_some()
+        && !matches!(
+            words.first().map(String::as_str),
+            Some("update") | Some("create")
+        )
+    {
+        return fail("--json 只用于 create 或 update");
     }
     match words
         .iter()
@@ -72,6 +77,42 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
     {
         [] | ["list"] => list(&log),
         ["show", id] => show(&log, id),
+        ["create"] => {
+            let Some(path) = json else {
+                return fail("create 缺少 --json 文件路径");
+            };
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) => return fail(format!("读取定义失败：{e}")),
+            };
+            let parsed: CronDef = match serde_json::from_str(&text) {
+                Ok(def) => def,
+                Err(e) => return fail(format!("定义 JSON 格式不对：{e}")),
+            };
+            let from = opts
+                .from
+                .clone()
+                .or_else(|| {
+                    let name = parsed.created_by.from.clone();
+                    (!name.trim().is_empty()).then_some(name)
+                })
+                .filter(|name| !name.trim().is_empty());
+            let Some(from) = from else {
+                return fail("缺少 --from（以谁的名义创建）");
+            };
+            let def = match serde_json::to_string(&parsed) {
+                Ok(json) => json,
+                Err(e) => return fail(e),
+            };
+            request(
+                &opts,
+                ClientMsg::CronSave {
+                    def,
+                    from: Some(from),
+                },
+            )
+            .await
+        }
         ["update", id] => {
             let Some(path) = json else {
                 return fail("update 缺少 --json 文件路径");
@@ -380,6 +421,7 @@ fn print_help() {
     println!(
         "rumi cron [list]\n\
          rumi cron show <id>\n\
+         rumi cron create --json <文件> [--from 名字] [--data DIR] [--host H --port P --token T]\n\
          rumi cron update <id> --json <文件> [--from 名字] [--data DIR] [--host H --port P --token T]\n\
          rumi cron run|dry|pause|resume|delete|approve <id> [--from 名字] [--host H --port P --token T]\n\
          \n\
@@ -387,6 +429,7 @@ fn print_help() {
          rumi cron clean plan | archive [日期] | verify <日期> | remove <日期>\n\
          \n\
          run 立即运行一次；dry 试跑（只出清单与分析，不动数据）；approve 放行待确认的首次运行。\n\
+         create 用完整定义新建（与 builtin 一样走 CronSave）；id 可省略由 hub 生成。\n\
          update 仅更新已有 id；从 --data 的定义合并 JSON 后交 hub 校验所有者并保存，不直接改文件。\n\
          可更新 name/schedule/tz/machine/runner/card/on_miss/on_overlap/on_fail/enabled/dry_run/confirm_first。\n\
          对象局部合并，数组整体替换（[] 清空）；省略项不变；运行史、创建信息不可修改。\n\
@@ -440,6 +483,58 @@ mod tests {
         assert_eq!(updated.card.goal, "经 CLI 更新");
         assert_eq!(updated.created_by.from, old.created_by.from);
         assert_eq!(updated.fail_streak, old.fail_streak);
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_entry_saves_new_def_through_hub() {
+        let data = std::env::temp_dir().join(format!("rumi-cron-create-{}", crate::protocol::nid()));
+        let hub = crate::hub::start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let path = data.join("fiction-create.json");
+        let def = CronDef {
+            id: "c-fiction-create".into(),
+            name: "虚构新建".into(),
+            machine: "fiction-host".into(),
+            runner: "rumi-bot".into(),
+            confirm_first: true,
+            card: CardTemplate {
+                title: "虚构新建".into(),
+                goal: "fiction goal".into(),
+                kind: "ops".into(),
+                acceptance: vec!["列出待开始".into()],
+                steps: vec![CardStep {
+                    n: 1,
+                    title: "盘点".into(),
+                    dry: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        std::fs::write(&path, serde_json::to_vec_pretty(&def).unwrap()).unwrap();
+        let code = entry(&[
+            "create".into(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            hub.addr.port().to_string(),
+            "--data".into(),
+            data.to_string_lossy().into_owned(),
+            "--from".into(),
+            "fictional-owner".into(),
+            "--json".into(),
+            path.to_string_lossy().into_owned(),
+        ])
+        .await;
+        assert_eq!(code, 0);
+        let saved = cron::load(&data.join("log"), "c-fiction-create").unwrap();
+        assert_eq!(saved.name, "虚构新建");
+        assert_eq!(saved.created_by.from, "fictional-owner");
+        assert!(saved.confirm_first);
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
     }

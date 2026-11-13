@@ -207,6 +207,7 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
                 title: crate::agent::prompt::clip_head(&origin.task, 600),
                 status: row.phase.clone(),
                 result: crate::agent::prompt::clip_ends(&row.result, 2000),
+                created_ms: origin.created_ms,
                 updated_ms: row.updated_ms,
                 priority: 0,
                 resources: Vec::new(),

@@ -13,6 +13,94 @@ struct Conn {
 }
 
 #[tokio::test]
+async fn reply_quotes_survive_receipt_history_and_model_prompt() {
+    for scope in [Scope::Room, Scope::Dm] {
+        for (sent, expected) in [
+            ("↩ bob：旧问题\n继续验收", "↩ bob：旧问题\n继续验收"),
+            (
+                "↩ bob: old question\nnew answer",
+                "↩ bob: old question\nnew answer",
+            ),
+            ("普通消息\n第二行", "普通消息\n第二行"),
+            ("↩ bob：旧版重试", "旧版重试"),
+        ] {
+            let data = scratch();
+            let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+                .await
+                .unwrap();
+            {
+                let mut inner = hub.inner.lock().await;
+                for name in ["sender-fiction", "runner-fiction"] {
+                    inner.clients.insert(name.into(), Outbox::new());
+                }
+                let msg = if scope == Scope::Room {
+                    ClientMsg::Say {
+                        text: sent.into(),
+                        ask: true,
+                        runner: Some("runner-fiction".into()),
+                        id: "reply-fiction".into(),
+                    }
+                } else {
+                    ClientMsg::Dm {
+                        to: "runner-fiction".into(),
+                        text: sent.into(),
+                        ask: true,
+                        id: "reply-fiction".into(),
+                    }
+                };
+                inner.on_client("sender-fiction", msg);
+                assert_eq!(inner.jobs.values().next().unwrap().text, expected);
+                let frames = queued_frames(&inner, "sender-fiction");
+                assert!(
+                    frames.iter().any(|msg| {
+                        matches!(msg, ServerMsg::Msg { id, text, .. }
+                        if id == "reply-fiction" && text == expected)
+                    }),
+                    "receipt lost reply: {scope:?} {sent}"
+                );
+                let frames = queued_frames(&inner, "runner-fiction");
+                let (text, transcript) = frames
+                    .iter()
+                    .find_map(|msg| match msg {
+                        ServerMsg::Job {
+                            text, transcript, ..
+                        } => Some((text, transcript)),
+                        _ => None,
+                    })
+                    .expect("reply was not dispatched");
+                assert!(text.starts_with(expected), "dispatched input lost reply");
+                let prompt = crate::agent::copilot::prompt_for(
+                    "## ROOM_TOOLS\nfiction\n## CONTEXT\nfiction\n",
+                    scope,
+                    "sender-fiction",
+                    text,
+                    transcript,
+                    true,
+                    false,
+                )
+                .unwrap();
+                assert!(prompt.contains(expected), "model input lost reply");
+                let (room, dm, _, _) = load_disk(&data);
+                let history = if scope == Scope::Room {
+                    &room
+                } else {
+                    &dm[&pair("sender-fiction", "runner-fiction")]
+                };
+                assert!(
+                    history.iter().any(|msg| {
+                        matches!(msg, Hist::Msg { id, text, .. }
+                        if id == "reply-fiction" && text == expected)
+                    }),
+                    "persisted history lost reply"
+                );
+            }
+            hub.shutdown().await;
+            std::fs::remove_dir_all(data).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn runner_turn_chunks_are_ordered_and_replayed_without_duplication() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
@@ -2583,6 +2671,9 @@ async fn dispatch_resumes_only_explicitly_identified_pending_tasks_with_the_loop
                 .into(),
                 runner: Some("coder".into()),
                 from: Some("alice".into()),
+                priority: None,
+                resources: Vec::new(),
+                depends_on: Vec::new(),
                 to: None,
                 loop_on: Some(loop_on),
                 loop_max: None,
@@ -3334,6 +3425,9 @@ async fn loop_continuations_keep_long_goal_and_only_the_latest_checkpoint() {
             text: goal.clone(),
             runner: Some("coder".into()),
             from: Some("alice".into()),
+            priority: None,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
             to: None,
             loop_on: Some(true),
             loop_max: Some(4),
@@ -3421,6 +3515,9 @@ async fn loop_continues_hands_off_and_stops_at_the_cap() {
             text: "修登录".into(),
             runner: Some("coder".into()),
             from: Some("Grok Bot".into()),
+            priority: None,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
             to: None,
             loop_on: Some(true),
             loop_max: Some(2),
@@ -3791,6 +3888,9 @@ async fn rumi_mount_and_dispatch_use_the_current_description() {
             text: "hello".into(),
             runner: Some(RUMI.into()),
             from: Some("external".into()),
+            priority: None,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
             to: None,
             loop_on: None,
             loop_max: None,
@@ -3822,6 +3922,9 @@ async fn bot_aliases_share_the_workspace_and_publish_one_answer() {
                         text: "查日志".into(),
                         runner: Some(alias.into()),
                         from: Some("external".into()),
+                        priority: None,
+                        resources: Vec::new(),
+                        depends_on: Vec::new(),
                         to: None,
                         loop_on: None,
                         loop_max: None,
@@ -3966,6 +4069,37 @@ async fn rumi_edit_runs_on_editor_if_granted() {
     }
     let late = timeout(Duration::from_millis(200), bob.recv()).await;
     assert!(late.is_err() || !matches!(late.unwrap(), ServerMsg::Job { .. }));
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn rumi_fix_feedback_auto_enters_managed_task_flow() {
+    let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+        .await
+        .unwrap();
+    let mut owner = Conn::edit(hub.addr, "owner").await;
+    let _ = until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let mut asker = Conn::join(hub.addr, "bob").await;
+    let _ = until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
+
+    asker
+        .send(&ClientMsg::Say {
+            text: "这个处理，没有自动进入fix流程，我觉得意图识别需要改进一下 这个你看看".into(),
+            ask: true,
+            runner: Some(RUMI.into()),
+            id: String::new(),
+        })
+        .await;
+    let job = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await;
+    assert!(matches!(
+        job,
+        ServerMsg::Job {
+            rumi: true,
+            task: true,
+            foreground: true,
+            ..
+        }
+    ));
     hub.shutdown().await;
 }
 
@@ -4257,6 +4391,9 @@ async fn same_person_two_devices_and_stable_reconnect() {
             text: "keep the name".into(),
             runner: Some("ada".into()),
             from: Some("Grok Bot".into()),
+            priority: None,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
             to: None,
             loop_on: None,
             loop_max: None,
@@ -4293,6 +4430,9 @@ async fn assign_uses_editor_grants_only_for_rumi_in_room_and_dm() {
                             text: "fictional authorization request".into(),
                             runner: (!dm).then(|| runner.into()),
                             from: Some(source.into()),
+                            priority: None,
+                            resources: Vec::new(),
+                            depends_on: Vec::new(),
                             to: dm.then(|| runner.into()),
                             loop_on: Some(false),
                             loop_max: None,
@@ -4353,6 +4493,9 @@ async fn assign_posts_sys_and_job_not_a_chat_line() {
             text: long.clone(),
             runner: Some("mac".into()),
             from: Some("Grok Bot".into()),
+            priority: None,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
             to: None,
             loop_on: None,
             loop_max: None,
@@ -4398,6 +4541,9 @@ async fn assign_unknown_runner_errors_without_a_notice() {
             text: "没人".into(),
             runner: Some("ghost".into()),
             from: Some("Grok Bot".into()),
+            priority: None,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
             to: None,
             loop_on: None,
             loop_max: None,
@@ -4444,6 +4590,9 @@ async fn assign_lands_in_the_job_archive() {
             text: "修一下登录".into(),
             runner: Some("mac".into()),
             from: Some("Grok Bot".into()),
+            priority: None,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
             to: None,
             loop_on: None,
             loop_max: None,
@@ -4641,6 +4790,132 @@ async fn streaming_is_not_relayed_done_keeps_answer() {
     .await;
     assert!(matches!(done, ServerMsg::Prog { text, .. } if text == "pong"));
     hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_status_ticks_only_replace_live_progress_and_keep_independent_results() {
+    use crate::protocol::{StepStatus, Todo, TodoStatus};
+
+    for planned in [false, true] {
+        let data = scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        {
+            let mut inner = hub.inner.lock().await;
+            for name in ["owner", "worker"] {
+                inner.clients.insert(name.into(), Outbox::new());
+            }
+            let mut flags = AskFlags::task(None);
+            flags.managed = true;
+            flags.loop_on = false;
+            let job_id = inner
+                .assign(
+                    "worker",
+                    Scope::Room,
+                    "owner",
+                    None,
+                    "核对工具进度".into(),
+                    flags,
+                )
+                .unwrap();
+            if planned {
+                crate::jobs::task::on_plan(
+                    &data,
+                    &job_id,
+                    "worker",
+                    &[Todo {
+                        id: "check".into(),
+                        title: "核对工具".into(),
+                        status: TodoStatus::InProgress,
+                        ..Default::default()
+                    }],
+                )
+                .unwrap();
+            }
+            for result in ["过", "失败", "过"] {
+                for text in [
+                    "调用 rumi_tailscale",
+                    "rumi_tailscale 1s",
+                    "rumi_tailscale 2s",
+                    "other_tool 3s",
+                ] {
+                    inner.on_client(
+                        "worker",
+                        ClientMsg::Prog {
+                            job_id: job_id.clone(),
+                            scope: Scope::Room,
+                            asker: "owner".into(),
+                            to: None,
+                            phase: Phase::Thinking,
+                            text: text.into(),
+                        },
+                    );
+                    assert_eq!(inner.jobs[&job_id].status, text);
+                    let rec = crate::jobs::task::load(&data, &job_id).unwrap();
+                    assert!(rec.events.iter().all(|event| event.ended_ms > 0));
+                    assert!(rec.steps.iter().all(|step| !step.summary.contains("1s")
+                        && !step.summary.contains("2s")
+                        && !step.summary.contains("3s")));
+                }
+                inner.on_client(
+                    "worker",
+                    ClientMsg::TaskEvent {
+                        job_id: job_id.clone(),
+                        action: "调用".into(),
+                        target: "rumi_tailscale".into(),
+                        result: result.into(),
+                    },
+                );
+            }
+            let rec = crate::jobs::task::load(&data, &job_id).unwrap();
+            assert_eq!(rec.events.len(), 3);
+            assert_eq!(
+                rec.events
+                    .iter()
+                    .map(|event| event.status)
+                    .collect::<Vec<_>>(),
+                [StepStatus::Done, StepStatus::Failed, StepStatus::Done]
+            );
+            assert!(rec
+                .events
+                .iter()
+                .all(|event| event.title == "调用 rumi_tailscale"));
+            inner.on_client(
+                "worker",
+                ClientMsg::Prog {
+                    job_id: job_id.clone(),
+                    scope: Scope::Room,
+                    asker: "owner".into(),
+                    to: None,
+                    phase: Phase::Note,
+                    text: "当前：工具核对完成".into(),
+                },
+            );
+            let rec = crate::jobs::task::load(&data, &job_id).unwrap();
+            assert_eq!(rec.events.len(), 4);
+            assert_eq!(rec.events[3].title, "当前：工具核对完成");
+            if planned {
+                assert_eq!(rec.steps.len(), 1);
+                assert!(rec.steps[0].summary.contains("工具核对完成"));
+            } else {
+                let rows = crate::jobs::query(
+                    &data,
+                    &crate::jobs::JobQuery {
+                        id: None,
+                        limit: usize::MAX,
+                    },
+                );
+                let task = crate::jobs::task::view(&data, &rows, "owner")
+                    .into_iter()
+                    .find(|task| task.id == job_id)
+                    .unwrap();
+                assert_eq!(task.steps, rec.events);
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -6413,6 +6688,9 @@ async fn named_backends_report_ready_and_skip_away_owners() {
             text: "看一下".into(),
             runner: None,
             from: Some("Grok Bot".into()),
+            priority: None,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
             to: None,
             loop_on: None,
             loop_max: None,
@@ -6433,6 +6711,9 @@ async fn named_backends_report_ready_and_skip_away_owners() {
             text: "指定终点".into(),
             runner: Some("coder".into()),
             from: Some("Grok Bot".into()),
+            priority: None,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
             to: None,
             loop_on: None,
             loop_max: None,
@@ -6468,6 +6749,9 @@ async fn named_backends_report_ready_and_skip_away_owners() {
             text: "看一下".into(),
             runner: Some("coder".into()),
             from: Some("Grok Bot".into()),
+            priority: None,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
             to: None,
             loop_on: None,
             loop_max: None,
@@ -6480,6 +6764,9 @@ async fn named_backends_report_ready_and_skip_away_owners() {
             text: "看一下".into(),
             runner: None,
             from: Some("Grok Bot".into()),
+            priority: None,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
             to: None,
             loop_on: None,
             loop_max: None,

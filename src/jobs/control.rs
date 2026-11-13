@@ -4,6 +4,7 @@
 //! - stop：任务记 cancelled，不自动续跑，可显式 start 重启。
 //! - start：planned / 未派发的 queued / paused / blocked / cancelled 启动；保留进度。
 //! - resume：从 cursor（第一个未完成步骤）接着跑，不重做已完成步骤。
+//! - delete：planned 可直接删除；其他仅限已结束、已暂停或阻塞且没有存活 job 的任务。
 //!
 //! hub 只负责派发和取消；这里是纯判定 + 记录落盘，便于单测。
 
@@ -384,6 +385,7 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
                         | "cleared"
                         | "paused"
                         | "blocked"
+                        | "planned"
                 )
             {
                 Err("先暂停或结束任务再删除")
@@ -594,6 +596,21 @@ pub fn record(
 mod tests {
     use super::*;
     use crate::protocol::TaskStep;
+
+    #[test]
+    fn planned_delete_requires_no_live_job() {
+        assert!(check(TaskAction::Delete, "planned", false).is_ok());
+        assert_eq!(
+            check(TaskAction::Delete, "planned", true),
+            Err("先暂停或结束任务再删除")
+        );
+        for status in ["queued", "inflight", "running", "scheduled"] {
+            assert!(
+                check(TaskAction::Delete, status, false).is_err(),
+                "{status}"
+            );
+        }
+    }
 
     fn confirmation_fixture(data: &Path) -> crate::protocol::TaskAnswer {
         let mut rec = five(3);

@@ -4,13 +4,13 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs};
 use ratatui::Frame;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use tokio::sync::mpsc;
 
 use crate::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, Todo, RUMI};
 
 use super::workflow_ui;
-use super::{paint, Kind, UiState, View};
+use super::{paint, Bubble, Kind, UiState, View};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -47,6 +47,9 @@ pub(super) struct State {
     pane_mode: PaneMode,
     hits: Vec<(Rect, Action)>,
     answers: HashMap<(String, String), AnswerDraft>,
+    optimistic_deleted: HashMap<String, u64>,
+    fix_draft: Option<FixDraft>,
+    audit_draft: Option<AuditDraft>,
     last_answer: Option<crate::protocol::TaskAnswer>,
     withdrawing: bool,
     answer_focus: Option<(String, String, usize)>,
@@ -62,6 +65,18 @@ struct MergeForm {
     text: String,
     cursor: usize,
 }
+
+#[derive(Clone)]
+struct FixDraft {
+    title: String,
+    card: crate::client::send::FixCard,
+}
+
+#[derive(Clone)]
+struct AuditDraft {
+    dry: bool,
+    task_id: String,
+}
 #[derive(Default, Clone)]
 struct AnswerDraft {
     choice: Option<String>,
@@ -74,6 +89,7 @@ struct AnswerDraft {
 }
 
 const ANSWER_WAIT_MS: u64 = 15_000;
+const OPTIMISTIC_DELETE_HOLD_MS: u64 = 12_000;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
@@ -227,6 +243,14 @@ impl State {
     }
 
     pub fn sync(&mut self, records: Vec<Task>) {
+        let now = crate::protocol::now_ms();
+        let incoming_ids: HashSet<&str> = records.iter().map(|task| task.id.as_str()).collect();
+        self.optimistic_deleted
+            .retain(|id, until| *until > now && incoming_ids.contains(id.as_str()));
+        let records: Vec<Task> = records
+            .into_iter()
+            .filter(|task| !self.optimistic_deleted.contains_key(&task.id))
+            .collect();
         for task in &records {
             if let Some(confirmation) = &task.confirmation {
                 let key = (task.id.clone(), confirmation.question.id.clone());
@@ -288,8 +312,7 @@ impl State {
         self.records = records;
         self.marked
             .retain(|id| self.records.iter().any(|task| &task.id == id));
-        // 卡住待决置顶；组内按 hub 排队顺序，其余保持原顺序。
-        self.records.sort_by_key(Self::task_order);
+        self.records.sort_by(Self::task_order);
         if self
             .selected
             .as_ref()
@@ -326,19 +349,26 @@ impl State {
     /// 列表要画的：真实任务 + 预约行，按分组稳定排序。
     fn shown(&self) -> Vec<Task> {
         let mut all: Vec<Task> = self.records.iter().chain(&self.bookings).cloned().collect();
-        all.sort_by_key(Self::task_order);
+        all.sort_by(Self::task_order);
         all
     }
 
-    fn task_order(task: &Task) -> (usize, u64) {
-        (
-            super::task_view::group(super::task_view::list_status(task)),
-            if task.queue_order == 0 {
-                u64::MAX
+    fn task_order(a: &Task, b: &Task) -> std::cmp::Ordering {
+        let group = |task: &Task| super::task_view::group(super::task_view::list_status(task));
+        group(a).cmp(&group(b)).then_with(|| {
+            if group(a) == super::task_view::group("running") {
+                b.priority
+                    .cmp(&a.priority)
+                    .then_with(|| a.created_ms.cmp(&b.created_ms))
+                    .then_with(|| a.id.cmp(&b.id))
             } else {
-                task.queue_order
-            },
-        )
+                let queue = |task: &Task| match task.queue_order {
+                    0 => u64::MAX,
+                    order => order,
+                };
+                queue(a).cmp(&queue(b))
+            }
+        })
     }
 
     pub(super) fn selected_id(&self) -> Option<&str> {
@@ -675,6 +705,155 @@ pub(super) fn horizontal_pane_key(ui: &mut UiState, right: bool) {
     };
 }
 
+pub(super) fn fix(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
+    let raw = arg.trim();
+    if raw.is_empty() {
+        ui.toast =
+            "用法 /fix 一句话问题描述（生成草稿）；/fix confirm 提交；/fix cancel 取消".into();
+        return;
+    }
+    if raw == "cancel" {
+        ui.tasks.fix_draft = None;
+        ui.toast = "已取消 /fix 草稿".into();
+        return;
+    }
+    if raw == "confirm" {
+        let Some(draft) = ui.tasks.fix_draft.clone() else {
+            ui.toast = "没有待确认的 /fix 草稿".into();
+            return;
+        };
+        let text = crate::client::send::format_fix_card(&draft.title, &draft.card);
+        let resources = draft
+            .card
+            .files
+            .iter()
+            .map(|file| format!("file:{file}"))
+            .collect();
+        let msg = ClientMsg::Task {
+            text,
+            runner: RUMI.into(),
+            to: None,
+            priority: crate::jobs::task::PriorityTier::P1.scheduler_value(),
+            resources,
+            depends_on: Vec::new(),
+        };
+        let result = net
+            .ok_or("没有发出去，请检查连接")
+            .and_then(|tx| tx.try_send(msg).map_err(|_| "没有发出去，请检查连接"));
+        match result {
+            Ok(()) => {
+                ui.tasks.fix_draft = None;
+                ui.toast = "已提交 /fix 修复卡任务请求".into();
+            }
+            Err(message) => {
+                ui.toast = message.into();
+                ui.input = "/fix confirm".into();
+                ui.cursor = ui.input.chars().count();
+            }
+        }
+        return;
+    }
+    let draft = FixDraft {
+        title: raw.to_string(),
+        card: crate::client::send::infer_fix_card_from_brief(raw),
+    };
+    let preview = crate::client::send::format_fix_card(&draft.title, &draft.card);
+    ui.tasks.fix_draft = Some(draft);
+    ui.bubbles.push(Bubble {
+        job_id: None,
+        scope: Scope::Room,
+        peer: None,
+        kind: Kind::Sys,
+        from: RUMI.into(),
+        text: format!(
+            "【/fix 草稿预览｜未提交】\n{preview}\n\n确认：/fix confirm\n取消：/fix cancel"
+        ),
+        status: String::new(),
+        phase: Phase::Done,
+        ts: crate::protocol::now_ms(),
+    });
+    ui.follow = true;
+    ui.scroll = 0;
+    ui.toast = "已生成 /fix 草稿，输入 /fix confirm 提交".into();
+}
+
+pub(super) fn audit(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
+    let raw = arg.trim();
+    if raw == "cancel" {
+        ui.tasks.audit_draft = None;
+        ui.toast = "已取消 /audit 草稿".into();
+        return;
+    }
+    if raw == "confirm" {
+        let Some(draft) = ui.tasks.audit_draft.clone() else {
+            ui.toast = "没有待确认的 /audit 草稿".into();
+            return;
+        };
+        let msg = ClientMsg::AuditRun {
+            dry: draft.dry,
+            task_id: draft.task_id,
+            from: None,
+        };
+        let result = net
+            .ok_or("没有发出去，请检查连接")
+            .and_then(|tx| tx.try_send(msg).map_err(|_| "没有发出去，请检查连接"));
+        match result {
+            Ok(()) => {
+                ui.tasks.audit_draft = None;
+                ui.toast = "已提交 /audit 审核请求".into();
+            }
+            Err(message) => {
+                ui.toast = message.into();
+                ui.input = "/audit confirm".into();
+                ui.cursor = ui.input.chars().count();
+            }
+        }
+        return;
+    }
+    let dry = raw == "dry" || raw.starts_with("dry ");
+    let task_id = if raw == "dry" {
+        String::new()
+    } else if let Some(rest) = raw.strip_prefix("dry ") {
+        rest.trim().to_string()
+    } else {
+        raw.to_string()
+    };
+    ui.tasks.audit_draft = Some(AuditDraft { dry, task_id });
+    push_audit_preview(ui);
+}
+
+fn push_audit_preview(ui: &mut UiState) {
+    let Some(draft) = ui.tasks.audit_draft.as_ref() else {
+        return;
+    };
+    let mode = if draft.dry {
+        "预演，只出报告"
+    } else {
+        "正式执行：校准已证实的僵死运行和空转，必要时沉淀机制卡"
+    };
+    let scope = if draft.task_id.is_empty() {
+        "范围：按游标增量审核全部有变动或未完成的任务".to_string()
+    } else {
+        format!("范围：只审核任务 {}", draft.task_id)
+    };
+    ui.bubbles.push(Bubble {
+        job_id: None,
+        scope: Scope::Room,
+        peer: None,
+        kind: Kind::Sys,
+        from: RUMI.into(),
+        text: format!(
+            "【/audit 草稿预览｜未提交】\n{scope}\n方式：{mode}\n不改目标与验收，不自动启动或恢复已取消的任务。\n\n确认：/audit confirm\n取消：/audit cancel"
+        ),
+        status: String::new(),
+        phase: Phase::Done,
+        ts: crate::protocol::now_ms(),
+    });
+    ui.follow = true;
+    ui.scroll = 0;
+    ui.toast = "已生成 /audit 草稿，输入 /audit confirm 提交".into();
+}
+
 pub(super) fn toggle(ui: &mut UiState) {
     set_page(
         ui,
@@ -763,6 +942,18 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
             .highlight_style(tab_style(ui, true)),
         header,
     );
+    let tabs_width = widths.iter().sum::<u16>() + 2;
+    let version_area = Rect {
+        x: header.x + tabs_width.min(header.width),
+        width: header.width.saturating_sub(tabs_width),
+        ..header
+    };
+    frame.render_widget(
+        Paragraph::new(crate::BUILD_TITLE)
+            .alignment(ratatui::layout::Alignment::Right)
+            .style(Style::default().fg(ui.palette.dim)),
+        version_area,
+    );
     ui.tasks.page_area = areas[2];
     if ui.tasks.page == Page::Cron {
         super::cron::draw(frame, ui, areas[2]);
@@ -847,10 +1038,33 @@ fn device_roles(ui: &UiState, device: &str) -> Vec<String> {
 
 fn device_label_with_roles(ui: &UiState, device: &str) -> String {
     let roles = device_roles(ui, device);
-    if roles.is_empty() {
+    let base = if roles.is_empty() {
         device.to_string()
     } else {
         format!("{device}[{}]", roles.join(","))
+    };
+    let status = ui
+        .devices
+        .iter()
+        .find(|seat| seat.device == device)
+        .map(|seat| {
+            let mut parts = Vec::new();
+            if !seat.sha.is_empty() {
+                parts.push(format!("sha {}", seat.sha));
+            }
+            if !seat.update_state.is_empty() && seat.update_state != "idle" {
+                parts.push(seat.update_state.clone());
+            }
+            if !seat.update_error.is_empty() {
+                parts.push(format!("失败 {}", seat.update_error));
+            }
+            parts
+        })
+        .unwrap_or_default();
+    if status.is_empty() {
+        base
+    } else {
+        format!("{base}·{}", status.join("·"))
     }
 }
 
@@ -914,14 +1128,21 @@ fn task_execution_label(ui: &UiState, task: &Task) -> Option<String> {
         return None;
     }
     let (owner, device) = task_execution_name_device(ui, task)?;
-    Some(format!("{owner}+{device}"))
+    Some(format!("{owner}({device})"))
+}
+
+fn task_runner_agent(task: &Task) -> String {
+    crate::protocol::device_agent_parts(&task.runner)
+        .map(|(_, _, agent)| agent.trim().to_string())
+        .filter(|agent| !agent.is_empty())
+        .unwrap_or_else(|| task.runner.clone())
 }
 
 fn matches_target(ui: &UiState, task: &Task) -> bool {
     ui.tasks
         .agent
         .as_ref()
-        .is_none_or(|agent| &task.runner == agent)
+        .is_none_or(|agent| task.runner == *agent || task_runner_agent(task) == *agent)
         && ui.tasks.device.as_deref().is_none_or(|device| {
             task.execution_device == device
                 || task.execution_device.is_empty()
@@ -1431,7 +1652,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     if inner.is_empty() {
         return;
     }
-    ui.tasks.agents = records.iter().map(|task| task.runner.clone()).collect();
+    ui.tasks.agents = records.iter().map(task_runner_agent).collect();
     ui.tasks.agents.sort();
     ui.tasks.agents.dedup();
     ui.tasks.devices = ui
@@ -1459,12 +1680,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     {
         set_device_filter(ui, None);
     }
-    if ui
-        .tasks
-        .agent
-        .as_ref()
-        .is_some_and(|agent| !ui.tasks.agents.contains(agent))
-    {
+    if ui.tasks.agent.as_ref().is_some_and(|agent| {
+        !ui.tasks.agents.contains(agent) && !records.iter().any(|task| task.runner == *agent)
+    }) {
         ui.tasks.set_agent(None);
     }
     let records: Vec<_> = records
@@ -1628,13 +1846,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 } else {
                     String::new()
                 },
-                task_execution_name_device(ui, task)
-                    .filter(|_| show_task_execution_label(ui, task))
-                    .map(|(name, device)| {
-                        let shown = device_label_with_roles(ui, &device);
-                        format!("{name}+{shown} · ")
-                    })
-                    .unwrap_or_default(),
+                "",
             );
             let context = crate::jobs::context::label(task.context_bytes);
             let width = list_area.width.saturating_sub(2) as usize;
@@ -1860,6 +2072,31 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             .collect();
         let step_last: std::collections::HashSet<usize> =
             step_rows.last().copied().into_iter().collect();
+        let active_step_row = detail
+            .iter()
+            .rposition(|row| matches!(row, super::task_view::Detail::Step(StepStatus::Running, _)))
+            .map(|running| {
+                let mut active = running;
+                for (index, row) in detail.iter().enumerate().skip(running + 1) {
+                    match row {
+                        super::task_view::Detail::Step(..) => break,
+                        super::task_view::Detail::Progress(_) => active = index,
+                        super::task_view::Detail::Meta(text)
+                            if text.starts_with("  ")
+                                && crate::jobs::step_summary::is_action(text) =>
+                        {
+                            active = index;
+                        }
+                        super::task_view::Detail::Meta(_)
+                        | super::task_view::Detail::Body(_)
+                        | super::task_view::Detail::Choice(..)
+                        | super::task_view::Detail::AnswerInput
+                        | super::task_view::Detail::AnswerSubmit => {}
+                        _ => break,
+                    }
+                }
+                active
+            });
         let number_width = detail
             .iter()
             .filter_map(|row| match row {
@@ -2028,6 +2265,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     )
                 }
             };
+            if active_step_row == Some(index) {
+                style = style.fg(ui.palette.accent);
+            }
             match line {
                 Detail::Head(_) => {
                     in_steps = false;
@@ -2808,6 +3048,10 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
         ui.toast = "还没连上，没删".into();
         return;
     }
+    ui.tasks.optimistic_deleted.insert(
+        id.clone(),
+        crate::protocol::now_ms().saturating_add(OPTIMISTIC_DELETE_HOLD_MS),
+    );
     let shown = ui.tasks.shown();
     let records: Vec<_> = shown
         .iter()
@@ -3239,8 +3483,8 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
         } else {
             task_device_option(arg)?
         };
-        let (arg, priority, resources, depends_on) = if chat {
-            (arg, None, Vec::new(), Vec::new())
+        let (arg, options) = if chat {
+            (arg, SubmissionOpts::default())
         } else {
             submission_options(arg)?
         };
@@ -3265,6 +3509,11 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
         if runner.is_empty() || text.is_empty() {
             return Err("用法 /task [@agent] 内容 或 /chat [@agent] 内容");
         }
+        let text = if let Some(card) = &options.fix {
+            crate::client::send::format_fix_card(&text, card)
+        } else {
+            text
+        };
         let runner = if let Some(device) = device {
             if to.is_some() || runner.contains('/') {
                 return Err("--device 仅用于房间任务，不能与设备限定的 @agent 同用");
@@ -3280,9 +3529,9 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
                 text,
                 runner,
                 to,
-                priority: priority.unwrap_or(crate::jobs::task::AUTO_PRIORITY),
-                resources,
-                depends_on,
+                priority: options.priority.unwrap_or(crate::jobs::task::AUTO_PRIORITY),
+                resources: options.resources,
+                depends_on: options.depends_on,
             }
         };
         net.ok_or("没有发出去，请检查连接")?
@@ -3403,12 +3652,21 @@ fn task_command(arg: &str) -> Result<Option<ClientMsg>, &'static str> {
     }
 }
 
-fn submission_options(
-    mut arg: &str,
-) -> Result<(&str, Option<i32>, Vec<String>, Vec<String>), &'static str> {
-    let mut priority = None;
-    let mut resources = Vec::new();
-    let mut depends_on = Vec::new();
+#[derive(Default)]
+struct SubmissionOpts {
+    priority: Option<i32>,
+    resources: Vec<String>,
+    depends_on: Vec<String>,
+    fix: Option<crate::client::send::FixCard>,
+}
+
+fn submission_options(mut arg: &str) -> Result<(&str, SubmissionOpts), &'static str> {
+    let mut options = SubmissionOpts::default();
+    let mut task_type = None::<String>;
+    let mut phenomenon = None::<String>;
+    let mut rule = None::<String>;
+    let mut targeted_test = None::<String>;
+    let mut files = Vec::<String>::new();
     arg = arg.trim_start();
     while arg.starts_with("--") {
         let (flag, rest) = arg
@@ -3421,22 +3679,68 @@ fn submission_options(
                 let code = value
                     .parse()
                     .map_err(|_| "优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
-                priority = Some(
+                options.priority = Some(
                     crate::jobs::task::priority_from_code(code)
                         .ok_or("优先级仅支持 P0/P1/P2（输入 0/1/2）")?,
                 );
             }
-            "--resource" if !value.is_empty() => resources.push(value.into()),
-            "--depends-on" if !value.is_empty() => depends_on.push(value.into()),
+            "--resource" if !value.is_empty() => options.resources.push(value.into()),
+            "--depends-on" if !value.is_empty() => options.depends_on.push(value.into()),
+            "--type" if !value.is_empty() => task_type = Some(value.to_string()),
+            "--phenomenon" if !value.is_empty() => phenomenon = Some(value.to_string()),
+            "--rule" if !value.is_empty() => rule = Some(value.to_string()),
+            "--targeted-test" if !value.is_empty() => targeted_test = Some(value.to_string()),
+            "--file" if !value.is_empty() => files.push(value.to_string()),
             _ => {
                 return Err(
-                    "任务选项仅支持 --priority 数值、--resource 资源、--depends-on 完整任务id",
+                    "任务选项仅支持 --priority、--resource、--depends-on、--type fix、--phenomenon、--rule、--targeted-test、--file",
                 )
             }
         }
         arg = rest.trim_start();
     }
-    Ok((arg, priority, resources, depends_on))
+    if let Some(task_type) = task_type {
+        if task_type != "fix" {
+            return Err("--type 仅支持 fix");
+        }
+        let Some(phenomenon) = phenomenon
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        else {
+            return Err("修复卡缺少 --phenomenon");
+        };
+        let Some(rule) = rule
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        else {
+            return Err("修复卡缺少 --rule");
+        };
+        let Some(targeted_test) = targeted_test
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        else {
+            return Err("修复卡缺少 --targeted-test");
+        };
+        let files: Vec<String> = files
+            .into_iter()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .collect();
+        if files.is_empty() {
+            return Err("修复卡缺少 --file（至少一个预计改动文件）");
+        }
+        for file in &files {
+            options.resources.push(format!("file:{file}"));
+        }
+        options.fix = Some(crate::client::send::FixCard {
+            phenomenon,
+            rule,
+            targeted_test,
+            files,
+        });
+        options.priority = Some(crate::jobs::task::PriorityTier::P1.scheduler_value());
+    }
+    Ok((arg, options))
 }
 
 #[cfg(test)]
@@ -3824,7 +4128,7 @@ mod tests {
         ui.tasks.sync(vec![record.clone()]);
         assert_eq!(
             task_execution_label(&ui, &record).as_deref(),
-            Some("fiction-agent+fiction indigo")
+            Some("fiction-agent(fiction indigo)")
         );
         ui.tasks.device = Some("fiction indigo".into());
         assert!(matches_target(&ui, &record));
@@ -3857,7 +4161,7 @@ mod tests {
             .unwrap();
         let rendered = text(&terminal);
         assert!(
-            rendered.contains("fiction-agent+fiction indigo"),
+            rendered.contains("fiction-agent(fiction indigo)"),
             "{rendered}"
         );
         assert!(rendered.contains("等待设备 fiction indigo"), "{rendered}");
@@ -3904,6 +4208,26 @@ mod tests {
         assert!(rx.try_recv().is_err());
         send(&mut ui, Some(&tx), "--depends-on", false);
         assert!(rx.try_recv().is_err());
+        send(
+            &mut ui,
+            Some(&tx),
+            "--type fix --rule invariant --targeted-test cargo_test --file src/a.rs @worker fix title",
+            false,
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(ui.toast.contains("--phenomenon"));
+        send(
+            &mut ui,
+            Some(&tx),
+            "--type fix --phenomenon 点击无响应 --rule invariant --targeted-test cargo_test --file src/a.rs @worker fix title",
+            false,
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::Task {
+                resources, text, ..
+            } if resources.contains(&"file:src/a.rs".to_string()) && text.contains("【修复卡】")
+        ));
         send(
             &mut ui,
             Some(&tx),
@@ -4502,6 +4826,95 @@ mod tests {
     }
 
     #[test]
+    fn running_tasks_sort_stably_by_priority_then_creation_across_refreshes() {
+        let mut ui = super::super::tests::sample();
+        let mut records: Vec<_> = [
+            ("low", "inflight", i32::MIN, 1),
+            ("newer", "running", 1, 30),
+            ("tie-b", "tool-wait", 1, 20),
+            ("tie-a", "waiting", 1, 20),
+            ("older", "inflight", 1, 10),
+            ("high", "running", i32::MAX, 100),
+        ]
+        .into_iter()
+        .map(|(id, status, priority, created_ms)| {
+            let mut record = task(id, status);
+            record.priority = priority;
+            record.created_ms = created_ms;
+            record
+        })
+        .collect();
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.selected = Some("tie-b".into());
+        let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+        for refresh in 0..6 {
+            records.rotate_left(1);
+            records.reverse();
+            for (index, record) in records.iter_mut().enumerate() {
+                record.updated_ms = (refresh * 100 + index) as u64;
+                record.queue_order = (index + 1) as u64;
+                record.status = ["inflight", "running", "tool-wait", "waiting"][index % 4].into();
+            }
+            ui.tasks.sync(records.clone());
+            terminal
+                .draw(|frame| super::super::frame::draw(frame, &mut ui))
+                .unwrap();
+            let expected = ["high", "older", "tie-a", "tie-b", "newer", "low"];
+            assert_eq!(
+                ui.tasks
+                    .records
+                    .iter()
+                    .map(|task| task.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                ui.tasks
+                    .shown()
+                    .iter()
+                    .map(|task| task.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(ui.tasks.selected_id(), Some("tie-b"));
+            let rendered = area_text(&terminal, ui.tasks.list);
+            for pair in expected.windows(2) {
+                assert!(
+                    rendered.find(&format!("goal-{}", pair[0])).unwrap()
+                        < rendered.find(&format!("goal-{}", pair[1])).unwrap(),
+                    "{rendered}"
+                );
+            }
+            assert!(!ui.want_restart && !ui.want_reload);
+        }
+    }
+
+    #[test]
+    fn running_tasks_from_older_hub_have_deterministic_order() {
+        let mut state = State::default();
+        let mut records: Vec<_> = ["b", "a"]
+            .into_iter()
+            .map(|id| {
+                let mut value = serde_json::to_value(task(id, "inflight")).unwrap();
+                value.as_object_mut().unwrap().remove("created_ms");
+                serde_json::from_value::<Task>(value).unwrap()
+            })
+            .collect();
+        for _ in 0..2 {
+            records.reverse();
+            state.sync(records.clone());
+            assert_eq!(
+                state
+                    .shown()
+                    .iter()
+                    .map(|task| task.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["a", "b"]
+            );
+        }
+    }
+
+    #[test]
     fn running_tasks_show_same_priority_badge_as_pending_tasks() {
         for status in ["inflight", "running", "tool-wait"] {
             for (priority, badge) in [(12, "P0"), (1, "P1"), (0, "P2")] {
@@ -4557,7 +4970,7 @@ mod tests {
         let mut resumed = records;
         resumed[1].status = "inflight".into();
         state.sync(resumed.clone());
-        let expected = [4, 0, 1, 5, 2, 3]
+        let expected = [4, 1, 0, 5, 2, 3]
             .map(|index| resumed[index].clone())
             .to_vec();
         assert_eq!(state.shown(), expected);
@@ -4577,6 +4990,7 @@ mod tests {
             title: format!("goal-{id}"),
             status: status.into(),
             result: String::new(),
+            created_ms: 1,
             updated_ms: 1,
             priority: 0,
             resources: Vec::new(),
@@ -4600,6 +5014,13 @@ mod tests {
 
     fn text(terminal: &Terminal<TestBackend>) -> String {
         super::super::tests::frame_text(terminal)
+    }
+
+    fn area_text(terminal: &Terminal<TestBackend>, area: Rect) -> String {
+        let buffer = terminal.backend().buffer();
+        (area.y..area.bottom())
+            .flat_map(|y| (area.x..area.right()).map(move |x| buffer[(x, y)].symbol()))
+            .collect()
     }
 
     #[test]
@@ -6096,7 +6517,10 @@ mod tests {
         first.from = ui.name.clone();
         let mut run = task("run", "inflight");
         run.from = ui.name.clone();
-        ui.tasks.sync(vec![first, task("second", "queued"), run]);
+        let mut planned = task("planned", "planned");
+        planned.from = ui.name.clone();
+        ui.tasks
+            .sync(vec![first, task("second", "queued"), run, planned]);
         set_page(&mut ui, Page::Tasks);
         let mut hist = super::super::input::InputHist::default();
         let d = || Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
@@ -6133,6 +6557,14 @@ mod tests {
             Ok(ClientMsg::TaskControl { id, action: TaskAction::Delete, .. }) if id == "run"
         ));
         assert!(!ui.tasks.records.iter().any(|t| t.id == "run"));
+        ui.tasks.selected = Some("planned".into());
+        let _ = super::super::handle_key(&mut ui, d(), &mut hist, Some(&tx), &mut None);
+        let _ = super::super::handle_key(&mut ui, d(), &mut hist, Some(&tx), &mut None);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientMsg::TaskControl { id, action: TaskAction::Delete, .. }) if id == "planned"
+        ));
+        assert!(!ui.tasks.records.iter().any(|t| t.id == "planned"));
     }
 
     #[test]
@@ -6241,6 +6673,35 @@ mod tests {
                 assert_eq!(ui.tasks.agent.as_deref(), Some("worker"));
             }
         }
+    }
+
+    #[test]
+    fn task_delete_hides_stale_snapshots_until_hub_catches_up_or_hold_expires() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync(vec![task("first", "paused"), task("second", "queued")]);
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.selected = Some("first".into());
+        let (tx, mut rx) = mpsc::channel(1);
+        delete_key(&mut ui, Some(&tx));
+        delete_key(&mut ui, Some(&tx));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::TaskControl { id, action: TaskAction::Delete, .. } if id == "first"
+        ));
+        assert!(!ui.tasks.records.iter().any(|task| task.id == "first"));
+
+        // Hub 快照短暂滞后仍包含已删除任务：本地保持隐藏，避免“删了又回来”闪烁。
+        ui.tasks.sync(vec![task("first", "paused"), task("second", "queued")]);
+        assert!(!ui.tasks.records.iter().any(|task| task.id == "first"));
+
+        // Hub 不再返回该任务后，乐观删除标记应被清理。
+        ui.tasks.sync(vec![task("second", "queued")]);
+        assert!(!ui.tasks.optimistic_deleted.contains_key("first"));
+
+        // 若 hub 长时间仍返回该任务（如删除被拒绝），超时后允许回显，避免永久隐藏。
+        ui.tasks.optimistic_deleted.insert("first".into(), 0);
+        ui.tasks.sync(vec![task("first", "paused"), task("second", "queued")]);
+        assert!(ui.tasks.records.iter().any(|task| task.id == "first"));
     }
 
     #[test]
@@ -8241,6 +8702,9 @@ mod tests {
                 device: device.into(),
                 kind: ClientKind::Desktop,
                 roles: Vec::new(),
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
             })
             .collect();
         let mut records = Vec::new();
@@ -8296,6 +8760,9 @@ mod tests {
                 device: "mist-island".into(),
                 kind: ClientKind::Desktop,
                 roles: vec!["rumi-dev".into()],
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
             }];
             let mut t = task("role", "queued");
             t.runner =
@@ -8310,6 +8777,7 @@ mod tests {
             let rendered = text(&terminal);
             assert!(rendered.contains("mist-island[rumi-dev]"), "{rendered}");
         }
+
         let bar = ui.tasks.device_bar;
         assert!(wheel(&mut ui, bar.x, bar.y, MouseEventKind::ScrollUp));
         assert!(ui.tasks.device.is_none());
@@ -8343,6 +8811,9 @@ mod tests {
             device: "mist-island".into(),
             kind: ClientKind::Desktop,
             roles: Vec::new(),
+            sha: String::new(),
+            update_state: String::new(),
+            update_error: String::new(),
         }];
         let mut t = task("single", "queued");
         t.runner = crate::protocol::device_agent_target("test-owner", "mist-island", "test-agent");
@@ -8407,6 +8878,19 @@ mod tests {
     }
 
     #[test]
+    fn executor_filter_merges_device_target_to_agent_alias_and_keeps_exact_target_compatibility() {
+        let mut ui = super::super::tests::sample();
+        let target = crate::protocol::device_agent_target("test-owner", "mist-island", "helper");
+        let mut t = task("aliased", "queued");
+        t.runner = target.clone();
+        ui.tasks.sync(vec![t.clone()]);
+        ui.tasks.set_agent(Some("helper".into()));
+        assert!(matches_target(&ui, &t));
+        ui.tasks.set_agent(Some(target));
+        assert!(matches_target(&ui, &t));
+    }
+
+    #[test]
     fn executor_agent_appends_machine_when_multi_device() {
         let mut ui = super::super::tests::sample();
         let mut t = task("t1", "inflight");
@@ -8418,12 +8902,18 @@ mod tests {
                 device: "mist-island".into(),
                 kind: ClientKind::Desktop,
                 roles: Vec::new(),
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
             },
             Device {
                 name: "other".into(),
                 device: "kite-garden".into(),
                 kind: ClientKind::Desktop,
                 roles: Vec::new(),
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
             },
         ];
         ui.tasks.sync(vec![t]);
@@ -8433,7 +8923,14 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("helper+mist-island"), "{rendered}");
+        assert!(
+            rendered.contains("执行者：helper(mist-island)"),
+            "{rendered}"
+        );
+        assert!(
+            !area_text(&terminal, ui.tasks.list).contains("helper(mist-island)"),
+            "{rendered}"
+        );
         assert!(!rendered.contains("agent:"), "{rendered}");
     }
 
@@ -8456,6 +8953,9 @@ mod tests {
             device: "kite-garden".into(),
             kind: ClientKind::Desktop,
             roles: Vec::new(),
+            sha: String::new(),
+            update_state: String::new(),
+            update_error: String::new(),
         }];
         ui.tasks.sync(vec![t]);
         set_page(&mut ui, Page::Tasks);
@@ -8464,8 +8964,15 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("alice+mist-island"), "{rendered}");
-        assert!(!rendered.contains("alice+kite-garden"), "{rendered}");
+        assert!(
+            rendered.contains("执行者：alice(mist-island)"),
+            "{rendered}"
+        );
+        assert!(
+            !area_text(&terminal, ui.tasks.list).contains("alice(mist-island)"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("alice(kite-garden)"), "{rendered}");
         assert!(!rendered.contains("agent:"), "{rendered}");
     }
 
@@ -8483,6 +8990,9 @@ mod tests {
                         device: device.into(),
                         kind: ClientKind::Desktop,
                         roles: Vec::new(),
+                        sha: String::new(),
+                        update_state: String::new(),
+                        update_error: String::new(),
                     })
                     .collect();
                 let mut record = task("device", status);
@@ -8495,31 +9005,18 @@ mod tests {
                     .draw(|frame| super::super::frame::draw(frame, &mut ui))
                     .unwrap();
                 let rendered = text(&terminal);
-                let executor = format!("fiction-owner+mist-island");
+                let executor = format!("fiction-owner(mist-island)");
                 if multi {
-                    let list = ui.tasks.list;
-                    let list_text = terminal
-                        .backend()
-                        .buffer()
-                        .content
-                        .chunks(140)
-                        .skip(list.y as usize)
-                        .take(list.height as usize)
-                        .map(|row| {
-                            row.iter()
-                                .skip(list.x as usize)
-                                .take(list.width as usize)
-                                .map(|cell| cell.symbol())
-                                .collect::<String>()
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    assert!(list_text.contains("fiction-owner+mist-island"), "{status}: {rendered}");
+                    let list_text = area_text(&terminal, ui.tasks.list);
+                    assert!(
+                        !list_text.contains("fiction-owner(mist-island)"),
+                        "{status}: {rendered}"
+                    );
                     assert!(
                         rendered.contains(&format!("执行者：{executor}")),
                         "{status}: {rendered}"
                     );
-                    assert!(!rendered.contains("fiction-owner+kite-garden"));
+                    assert!(!rendered.contains("fiction-owner(kite-garden)"));
                 } else {
                     assert!(!rendered.contains(&executor), "{status}: {rendered}");
                     assert!(!rendered.contains("执行者："), "{status}: {rendered}");
@@ -8528,6 +9025,40 @@ mod tests {
                 assert!(task_execution_label(&ui, &record).is_none());
             }
         }
+    }
+
+    #[test]
+    fn executor_hidden_in_task_rows_while_detail_keeps_executor() {
+        let mut ui = super::super::tests::sample();
+        ui.linked_device_count = 2;
+        ui.devices = vec![Device {
+            name: "fiction-owner".into(),
+            device: "mist-island".into(),
+            kind: ClientKind::Desktop,
+            roles: Vec::new(),
+            sha: String::new(),
+            update_state: String::new(),
+            update_error: String::new(),
+        }];
+        let mut record = task("device", "inflight");
+        record.runner = "helper".into();
+        record.execution_device = "mist-island".into();
+        ui.tasks.sync(vec![record]);
+        let mut terminal = Terminal::new(TestBackend::new(140, 28)).unwrap();
+        set_page(&mut ui, Page::Tasks);
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = text(&terminal);
+        let list_text = area_text(&terminal, ui.tasks.list);
+        assert!(
+            !list_text.contains("fiction-owner(mist-island)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("执行者：fiction-owner(mist-island)"),
+            "{rendered}"
+        );
     }
 
     fn five_step(status: &str) -> Task {
@@ -8722,7 +9253,7 @@ mod tests {
         assert!(!rendered.contains("[继续 ␣]"));
         assert!(!rendered.contains("[终止"));
         assert!(!rendered.contains("qq"));
-        // 步骤行配色：✓ dim，● 正文，○ mist，✗ err。
+        // 步骤行配色：✓ dim，● 当前进行中用主题色，○ mist，✗ err。
         let buf = terminal.backend().buffer().clone();
         let fg_of = |needle: &str| {
             for y in 0..buf.area.height {
@@ -8743,6 +9274,41 @@ mod tests {
         assert_eq!(fg_of("✓  1."), ui.palette.dim);
         assert_eq!(fg_of("○  5."), ui.palette.mist);
         assert_eq!(fg_of("✗  4."), ui.palette.err);
+        assert_eq!(fg_of("●  3."), ui.palette.accent);
+    }
+
+    #[test]
+    fn running_progress_line_uses_accent_and_step_line_stays_default() {
+        let mut ui = super::super::tests::sample();
+        let mut record = five_step("inflight");
+        if let Some(step) = record.steps.iter_mut().find(|step| step.n == 3) {
+            step.status = StepStatus::Running;
+            step.summary = "child-progress-line".into();
+        }
+        ui.tasks.sync(vec![record]);
+        set_page(&mut ui, Page::Tasks);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let fg_of = |needle: &str| {
+            for y in 0..buf.area.height {
+                let row: String = (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect();
+                if row.contains(needle) {
+                    let x = (0..buf.area.width)
+                        .find(|x| {
+                            buf[(*x, y)].symbol() == needle.chars().next().unwrap().to_string()
+                        })
+                        .unwrap();
+                    return buf[(x, y)].fg;
+                }
+            }
+            panic!("找不到 {needle}");
+        };
+        assert_eq!(fg_of("child-progress-line"), ui.palette.accent);
         assert_eq!(fg_of("●  3."), ratatui::style::Color::Reset);
     }
 
@@ -8776,6 +9342,48 @@ mod tests {
         assert!(rendered.contains("␣ 继续"), "{rendered}");
         assert!(!rendered.contains("[终止"));
         assert!(rendered.contains("暂停"), "{rendered}");
+    }
+
+    #[test]
+    fn waiting_task_stays_in_running_group_and_keeps_pause_control() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks.sync(vec![
+            task("done", "done"),
+            task("failed", "failed"),
+            task("waiting", "waiting"),
+        ]);
+        let order: Vec<_> = ui
+            .tasks
+            .records
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect();
+        assert_eq!(order, ["waiting", "done", "failed"]);
+        let records = ui.tasks.records.iter().collect::<Vec<_>>();
+        assert_eq!(
+            ui.tasks.list_rows(&records),
+            [
+                ListRow::Header("运行中"),
+                ListRow::Task(0),
+                ListRow::Blank,
+                ListRow::Header("已结束"),
+                ListRow::Task(1),
+                ListRow::Task(2),
+            ]
+        );
+        set_page(&mut ui, Page::Tasks);
+        ui.tasks.selected = Some("waiting".into());
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| super::super::frame::draw(frame, &mut ui))
+            .unwrap();
+        let rendered = text(&terminal);
+        assert!(rendered.contains("␣ 暂停"), "{rendered}");
+        assert_eq!(ui.tasks.records[0].status, "waiting");
+        for status in ["done", "accepted", "failed", "error"] {
+            assert_eq!(super::super::task_view::group(status), 3);
+            assert!(super::super::task_view::toggle_action(status).is_err());
+        }
     }
 
     #[test]
@@ -9024,6 +9632,7 @@ mod boundary_tests {
             title: "goal-copy-target".into(),
             status: "inflight".into(),
             result: String::new(),
+            created_ms: 1,
             updated_ms: 1,
             priority: 0,
             resources: Vec::new(),

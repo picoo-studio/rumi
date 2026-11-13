@@ -22,7 +22,7 @@ struct Receipt {
     outcome: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     session_id: String,
@@ -87,6 +87,41 @@ fn outcome(value: &Value) -> Outcome {
 pub(crate) enum WaitResult {
     Ready(Value),
     Blocked(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct HubWait {
+    pub(crate) request: Request,
+    pub(crate) marker: Value,
+    pub(crate) started_ms: u64,
+    pub(crate) polls: u64,
+    pub(crate) since: u64,
+    pub(crate) next_poll_ms: u64,
+}
+
+pub(crate) enum HubPollOutcome {
+    Waiting { receipt: Value },
+    Ready { value: Value, receipt: Value },
+    Blocked { text: String, receipt: Value },
+}
+
+impl HubWait {
+    pub(crate) fn new(request: Request, marker: Value) -> Self {
+        let now = crate::protocol::now_ms();
+        let since = request.since;
+        Self {
+            request,
+            marker,
+            started_ms: now,
+            polls: 0,
+            since,
+            next_poll_ms: now,
+        }
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        &self.request.session_id
+    }
 }
 
 struct Bridge {
@@ -294,6 +329,120 @@ pub(crate) async fn wait(
     }
     let bridge = Bridge::configured(&request.server)?;
     wait_with_bridge(request, marker, tx, bridge).await
+}
+
+pub(crate) async fn hub_poll(wait: &mut HubWait) -> Result<HubPollOutcome, String> {
+    let policy = crate::agent::perm::load(crate::data_dir());
+    use crate::agent::perm::PermissionPolicy;
+    if !policy.allow(&format!("{}-get_aide_session", wait.request.server)) {
+        let receipt = Receipt {
+            session_id: wait.request.session_id.clone(),
+            elapsed_ms: crate::protocol::now_ms().saturating_sub(wait.started_ms),
+            timeout_ms: wait.request.timeout_ms,
+            polls: wait.polls,
+            last_seq: wait.since,
+            outcome: "failed".into(),
+        };
+        return Ok(HubPollOutcome::Blocked {
+            text: blocked(
+                &wait.marker,
+                &wait.request,
+                &receipt,
+                "AIDE get_aide_session 未获授权",
+                None,
+            )?,
+            receipt: serde_json::to_value(receipt).map_err(|error| error.to_string())?,
+        });
+    }
+    let mut bridge = Bridge::configured(&wait.request.server)?;
+    bridge.initialize().await?;
+    let now = Instant::now();
+    let elapsed_ms = crate::protocol::now_ms().saturating_sub(wait.started_ms);
+    if elapsed_ms >= wait.request.timeout_ms {
+        let receipt = Receipt {
+            session_id: wait.request.session_id.clone(),
+            elapsed_ms,
+            timeout_ms: wait.request.timeout_ms,
+            polls: wait.polls,
+            last_seq: wait.since,
+            outcome: "timeout".into(),
+        };
+        return Ok(HubPollOutcome::Blocked {
+            text: blocked(
+                &wait.marker,
+                &wait.request,
+                &receipt,
+                &format!(
+                    "AIDE 等待超过配置上限 {}ms，仍无已确认有效回复；未重发或停止远端会话",
+                    wait.request.timeout_ms
+                ),
+                None,
+            )?,
+            receipt: serde_json::to_value(receipt).map_err(|error| error.to_string())?,
+        });
+    }
+    let value = bridge.read(&wait.request, wait.since).await?;
+    wait.polls = wait.polls.saturating_add(1);
+    if let Some(cursor) = value.get("last_seq") {
+        wait.since = cursor
+            .as_u64()
+            .filter(|cursor| *cursor >= wait.since)
+            .ok_or("AIDE 游标无效或倒退")?;
+    }
+    let elapsed_ms = crate::protocol::now_ms().saturating_sub(wait.started_ms);
+    let state = outcome(&value);
+    let outcome = match state {
+        Outcome::Ready => "ready",
+        Outcome::Question => "question",
+        Outcome::Failed => "failed",
+        Outcome::Waiting => "waiting",
+    }
+    .to_string();
+    let receipt = Receipt {
+        session_id: wait.request.session_id.clone(),
+        elapsed_ms,
+        timeout_ms: wait.request.timeout_ms,
+        polls: wait.polls,
+        last_seq: wait.since,
+        outcome,
+    };
+    let receipt_value = serde_json::to_value(&receipt).map_err(|error| error.to_string())?;
+    match state {
+        Outcome::Ready => Ok(HubPollOutcome::Ready {
+            value,
+            receipt: receipt_value,
+        }),
+        Outcome::Question => Ok(HubPollOutcome::Blocked {
+            text: blocked(
+                &wait.marker,
+                &wait.request,
+                &receipt,
+                "AIDE 提问已转为待确认，未代答",
+                Some(&value["pending_question"]),
+            )?,
+            receipt: receipt_value,
+        }),
+        Outcome::Failed => Ok(HubPollOutcome::Blocked {
+            text: blocked(
+                &wait.marker,
+                &wait.request,
+                &receipt,
+                "AIDE 会话错误或已停止，未完成；未重发或停止远端会话",
+                None,
+            )?,
+            receipt: receipt_value,
+        }),
+        Outcome::Waiting => {
+            let elapsed = now.elapsed().as_millis() as u64;
+            let index =
+                (wait.polls.saturating_sub(1) as usize).min(wait.request.intervals_ms.len() - 1);
+            wait.next_poll_ms = crate::protocol::now_ms()
+                .saturating_add(wait.request.intervals_ms[index].saturating_sub(elapsed));
+            Ok(HubPollOutcome::Waiting {
+                receipt: receipt_value,
+            })
+        }
+    }
 }
 
 async fn wait_with_bridge(

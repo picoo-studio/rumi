@@ -6,6 +6,31 @@ use ratatui::style::Color;
 use unicode_width::UnicodeWidthStr;
 
 #[test]
+fn build_version_title_renders_on_every_page_without_moving_tabs() {
+    let commit = env!("RUMI_BUILD_COMMIT");
+    assert_eq!(commit.len(), 7);
+    assert!(commit.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let expected = format!("Rumi v{}.{}", env!("CARGO_PKG_VERSION"), commit);
+    for page in [tasks::Page::Current, tasks::Page::Tasks, tasks::Page::Cron] {
+        for width in [24, 80, 120] {
+            let mut ui = sample();
+            tasks::set_page(&mut ui, page);
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(width, 20)).unwrap();
+            terminal.draw(|frame| frame::draw(frame, &mut ui)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let header: String = (0..width)
+                .map(|x| buffer[(x, 0)].symbol())
+                .collect();
+            assert!(header.starts_with(" Current   Tasks   Cron "), "{header}");
+            if width >= 80 {
+                assert!(header.ends_with(&expected), "{header}");
+            }
+        }
+    }
+    println!("{expected}");
+}
+
+#[test]
 fn legacy_iteration_blocked_list_space_sends_resume() {
     for total in [None, Some(4)] {
         let progress = crate::protocol::TaskIteration {

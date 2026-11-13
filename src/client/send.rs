@@ -43,7 +43,30 @@ struct SendOpts {
     timeout: Duration,
     /// 默认开。失败或没做完会再派，直到验收、交接或卡住。
     loop_on: bool,
+    priority: Option<i32>,
+    resources: Vec<String>,
     text: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FixCard {
+    pub(crate) phenomenon: String,
+    pub(crate) rule: String,
+    pub(crate) targeted_test: String,
+    pub(crate) files: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AideCard {
+    pub(crate) goal: String,
+    pub(crate) target: String,
+    pub(crate) output: String,
+}
+
+#[derive(Debug, Clone)]
+enum Card {
+    Fix(FixCard),
+    Aide(AideCard),
 }
 
 #[derive(Debug)]
@@ -79,6 +102,14 @@ where
     let mut no_wait = false;
     let mut timeout = Duration::from_secs(600);
     let mut loop_on = true;
+    let mut task_type = String::new();
+    let mut phenomenon = None;
+    let mut rule = None;
+    let mut targeted_test = None;
+    let mut goal = None;
+    let mut target = None;
+    let mut output = None;
+    let mut files: Vec<String> = Vec::new();
     let mut help = false;
     let mut text = Vec::new();
 
@@ -109,6 +140,14 @@ where
             "--no-wait" => no_wait = true,
             "--loop" => loop_on = true,
             "--no-loop" => loop_on = false,
+            "--type" => task_type = next_flag(&mut it, "--type")?,
+            "--phenomenon" => phenomenon = Some(next_flag(&mut it, "--phenomenon")?),
+            "--rule" => rule = Some(next_flag(&mut it, "--rule")?),
+            "--targeted-test" => targeted_test = Some(next_flag(&mut it, "--targeted-test")?),
+            "--goal" => goal = Some(next_flag(&mut it, "--goal")?),
+            "--target" => target = Some(next_flag(&mut it, "--target")?),
+            "--output" => output = Some(next_flag(&mut it, "--output")?),
+            "--file" => files.push(next_flag(&mut it, "--file")?),
             "--loop-max" => {
                 return Err(
                     "--loop-max 已废弃：闭环不再限制轮数，请移除此参数；关闭闭环请用 --no-loop"
@@ -132,6 +171,60 @@ where
     if text.is_empty() {
         return Err("缺少任务文本".into());
     }
+    let card = if task_type.trim().is_empty() {
+        None
+    } else {
+        match task_type.trim() {
+            "fix" => {
+                let phenomenon = phenomenon
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .ok_or("修复卡缺少 --phenomenon")?;
+                let rule = rule
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .ok_or("修复卡缺少 --rule")?;
+                let targeted_test = targeted_test
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .ok_or("修复卡缺少 --targeted-test")?;
+                let files: Vec<String> = files
+                    .into_iter()
+                    .map(|file| file.trim().to_string())
+                    .filter(|file| !file.is_empty())
+                    .collect();
+                if files.is_empty() {
+                    return Err("修复卡缺少 --file（至少一个预计改动文件）".into());
+                }
+                Some(Card::Fix(FixCard {
+                    phenomenon,
+                    rule,
+                    targeted_test,
+                    files,
+                }))
+            }
+            "aide" => {
+                let goal = goal
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .ok_or("AIDE 卡缺少 --goal")?;
+                let target = target
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .ok_or("AIDE 卡缺少 --target")?;
+                let output = output
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .ok_or("AIDE 卡缺少 --output")?;
+                Some(Card::Aide(AideCard {
+                    goal,
+                    target,
+                    output,
+                }))
+            }
+            _ => return Err("--type 仅支持 fix 或 aide".into()),
+        }
+    };
     let from = from.trim().to_string();
     if !valid_source(&from) {
         return Err("--from 来源须为 1-24 字符，不能含 / 或控制字符".into());
@@ -144,6 +237,24 @@ where
             return Err("--dm 座位名须为 1-24 字符，不能含空白、/ 或使用 rumi 别名".into());
         }
     }
+    let mut resources = Vec::new();
+    let mut priority = None;
+    let text = if let Some(card) = card {
+        match card {
+            Card::Fix(fix) => {
+                priority = Some(crate::jobs::task::PriorityTier::P1.scheduler_value());
+                resources = fix
+                    .files
+                    .iter()
+                    .map(|file| format!("file:{file}"))
+                    .collect();
+                format_fix_card(&text, &fix)
+            }
+            Card::Aide(aide) => format_aide_card(&text, &aide),
+        }
+    } else {
+        text
+    };
     Ok(Parsed::Send(SendOpts {
         from,
         runner,
@@ -156,8 +267,150 @@ where
         no_wait,
         timeout,
         loop_on,
+        priority,
+        resources,
         text,
     }))
+}
+
+pub(crate) fn format_fix_card(title: &str, fix: &FixCard) -> String {
+    let files = fix
+        .files
+        .iter()
+        .map(|file| format!("- {file}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "【修复卡】\n标题：{title}\n现象：{phenomenon}\n规则：{rule}\n定向测试：{targeted_test}\n预计改动文件：\n{files}\n\n执行约束：\n- 必须在 worktree 提交，仅提交本卡文件。\n- 提交前必须 fetch + rebase 最新 origin/main；非快进冲突需重试 fetch + rebase，禁止 force push。\n- 必须执行并汇报：定向测试 + cargo build；全量测试只记录，不作为本卡验收阻断。\n- 不得触碰主目录未提交改动。\n- 推送使用 git push origin HEAD:main。\n\n收尾回写：\n- 提交信息必须包含任务卡号与一句验收结论。\n- 推送后在结果里回写提交 sha 与文件清单，并追加一行：RUMI_COMMIT {{\"sha\":\"<commit>\",\"message\":\"<subject>\",\"files\":[\"<path>\"]}}。\n- rumi_plan 计划需沿用本卡字段（现象/规则/定向测试）。",
+        phenomenon = fix.phenomenon,
+        rule = fix.rule,
+        targeted_test = fix.targeted_test
+    )
+}
+
+pub(crate) fn format_aide_card(title: &str, aide: &AideCard) -> String {
+    format!(
+        "【AIDE卡】\n标题：{title}\n目标：{goal}\nAIDE 项目/需求：{target}\n产出形式：{output}\n规则：每任务新开 AIDE 会话、等待与读回规则。\n\n验收：\n- 核对表记录会话 id、结论、文档路径。\n- 结论须附 AIDE 原文或文档片段引用，无引用不判通过。",
+        goal = aide.goal,
+        target = aide.target,
+        output = aide.output
+    )
+}
+
+const FIX_PENDING_PREFIX: &str = "待确认：";
+const AIDE_PENDING_PREFIX: &str = "待确认：";
+
+pub(crate) fn infer_fix_card_from_brief(brief: &str) -> FixCard {
+    let title = brief.trim();
+    let normalized = if title.is_empty() {
+        "未提供问题描述"
+    } else {
+        title
+    };
+    let files = infer_fix_files(normalized);
+    let targeted_test = if files
+        .iter()
+        .any(|file| file.starts_with(FIX_PENDING_PREFIX))
+    {
+        "待确认：补充覆盖本改动的最小定向测试命令（例如 cargo test --locked <name>）".to_string()
+    } else {
+        "待确认：补充覆盖本改动的最小定向测试命令".to_string()
+    };
+    FixCard {
+        phenomenon: normalized.to_string(),
+        rule: "修复后保持既有行为一致，并补充最小回归验证。".to_string(),
+        targeted_test,
+        files,
+    }
+}
+
+pub(crate) fn infer_aide_card_from_brief(brief: &str) -> AideCard {
+    let title = brief.trim();
+    let normalized = if title.is_empty() {
+        "未提供需求描述"
+    } else {
+        title
+    };
+    let target = infer_aide_target(normalized);
+    let output = infer_aide_output(normalized);
+    AideCard {
+        goal: normalized.to_string(),
+        target,
+        output,
+    }
+}
+
+fn infer_aide_target(brief: &str) -> String {
+    for token in brief.split(|ch: char| ch.is_whitespace() || ch == '，' || ch == '。') {
+        let candidate = token
+            .trim_matches(|ch: char| matches!(ch, ',' | '"' | '\'' | '`' | '(' | ')' | '[' | ']'))
+            .trim();
+        if looks_like_source_path(candidate) {
+            return candidate.to_string();
+        }
+    }
+    format!("{AIDE_PENDING_PREFIX}补充 AIDE 项目/需求目标")
+}
+
+fn infer_aide_output(brief: &str) -> String {
+    let lower = brief.to_lowercase();
+    if lower.contains("结论") || lower.contains("decision") {
+        return "结论 + 证据引用".into();
+    }
+    if lower.contains("清单") || lower.contains("checklist") || lower.contains("list") {
+        return "核对清单 + 证据引用".into();
+    }
+    if lower.contains("报告") || lower.contains("report") {
+        return "分析报告 + 证据引用".into();
+    }
+    if lower.contains("修复") || lower.contains("fix") {
+        return "修复建议 + 证据引用".into();
+    }
+    format!("{AIDE_PENDING_PREFIX}补充期望产出形式")
+}
+
+fn infer_fix_files(brief: &str) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for token in brief.split(|ch: char| ch.is_whitespace() || ch == '，' || ch == '。') {
+        let candidate = token
+            .trim_matches(|ch: char| matches!(ch, ',' | '"' | '\'' | '`' | '(' | ')' | '[' | ']'))
+            .trim();
+        if looks_like_source_path(candidate) {
+            files.push(candidate.to_string());
+        }
+    }
+    if files.is_empty() {
+        let lower = brief.to_lowercase();
+        let mut push = |keyword: &str, path: &str| {
+            if lower.contains(keyword) {
+                files.push(path.to_string());
+            }
+        };
+        push("/fix", "src/client/tui/mod.rs");
+        push("tui", "src/client/tui/mod.rs");
+        push("task", "src/client/tui/tasks.rs");
+        push("send", "src/client/send.rs");
+        push("cli", "src/cli.rs");
+    }
+    files.sort();
+    files.dedup();
+    if files.is_empty() {
+        files.push("待确认：预计改动文件".to_string());
+    }
+    files
+}
+
+fn looks_like_source_path(candidate: &str) -> bool {
+    if candidate.is_empty() || candidate.starts_with('-') {
+        return false;
+    }
+    let has_slash = candidate.contains('/');
+    let has_ext = candidate.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && (1..=8).contains(&ext.len())
+    });
+    has_slash && has_ext
 }
 
 fn next_flag<I, S>(it: &mut I, flag: &str) -> Result<String, String>
@@ -348,13 +601,16 @@ async fn execute(opts: SendOpts) -> i32 {
         }
     };
     if let Err(e) = client
-        .assign_with(
+        .assign_task_with(
             &text,
             &opts.from,
             Some(runner.clone()),
             opts.dm.clone(),
             Some(opts.loop_on),
             None,
+            opts.priority,
+            opts.resources.clone(),
+            Vec::new(),
         )
         .await
     {
@@ -675,6 +931,118 @@ mod tests {
                 .unwrap_err()
                 .contains("--loop-max 已废弃"));
         }
+
+        assert!(parse_send_args(args(&[
+            "--type",
+            "fix",
+            "--rule",
+            "不能回退",
+            "--targeted-test",
+            "cargo test fix_card",
+            "--file",
+            "src/lib.rs",
+            "修复问题",
+        ]))
+        .unwrap_err()
+        .contains("--phenomenon"));
+        assert!(parse_send_args(args(&[
+            "--type",
+            "fix",
+            "--phenomenon",
+            "点击后无响应",
+            "--rule",
+            "不能回退",
+            "--targeted-test",
+            "cargo test fix_card",
+            "修复问题",
+        ]))
+        .unwrap_err()
+        .contains("--file"));
+        assert!(parse_send_args(args(&[
+            "--type",
+            "aide",
+            "--target",
+            "AIDE 项目",
+            "--output",
+            "结论清单",
+            "调研任务",
+        ]))
+        .unwrap_err()
+        .contains("--goal"));
+        assert!(parse_send_args(args(&[
+            "--type",
+            "aide",
+            "--goal",
+            "核对文档",
+            "--output",
+            "结论清单",
+            "调研任务",
+        ]))
+        .unwrap_err()
+        .contains("--target"));
+        assert!(parse_send_args(args(&[
+            "--type",
+            "aide",
+            "--goal",
+            "核对文档",
+            "--target",
+            "AIDE 项目",
+            "调研任务",
+        ]))
+        .unwrap_err()
+        .contains("--output"));
+    }
+
+    #[test]
+    fn parse_aide_type_formats_card_with_session_rule() {
+        let opts = parse(&[
+            "--type",
+            "aide",
+            "--goal",
+            "核对文档并形成结论",
+            "--target",
+            "AIDE 项目 A",
+            "--output",
+            "风险清单 + 决策建议",
+            "AIDE 卡标题",
+        ]);
+        assert!(opts.text.contains("【AIDE卡】"));
+        assert!(opts
+            .text
+            .contains("规则：每任务新开 AIDE 会话、等待与读回规则。"));
+        assert!(opts.text.contains("核对文档并形成结论"));
+        assert!(opts.text.contains("AIDE 项目 A"));
+        assert!(opts.text.contains("风险清单 + 决策建议"));
+    }
+
+    #[test]
+    fn infer_aide_card_from_brief_falls_back_to_pending_fields() {
+        let aide = infer_aide_card_from_brief("帮我在 AIDE 里看一下这个问题");
+        assert_eq!(aide.goal, "帮我在 AIDE 里看一下这个问题");
+        assert!(aide.target.starts_with(AIDE_PENDING_PREFIX));
+        assert!(aide.output.starts_with(AIDE_PENDING_PREFIX));
+
+        let aide = infer_aide_card_from_brief("核对 src/client/tui/mod.rs 并输出结论");
+        assert_eq!(aide.target, "src/client/tui/mod.rs");
+        assert_eq!(aide.output, "结论 + 证据引用");
+    }
+
+    #[test]
+    fn infer_fix_card_picks_paths_from_brief() {
+        let fix = infer_fix_card_from_brief("修一下 src/client/tui/mod.rs 的 /fix 草稿预览");
+        assert_eq!(
+            fix.phenomenon,
+            "修一下 src/client/tui/mod.rs 的 /fix 草稿预览"
+        );
+        assert!(fix.files.iter().any(|f| f == "src/client/tui/mod.rs"));
+    }
+
+    #[test]
+    fn infer_fix_card_falls_back_to_pending_file() {
+        let fix = infer_fix_card_from_brief("修复一下任务创建不正确");
+        assert!(!fix.rule.trim().is_empty());
+        assert!(!fix.targeted_test.trim().is_empty());
+        assert!(!fix.files.is_empty());
     }
 
     #[test]
@@ -864,6 +1232,8 @@ mod tests {
             no_wait: false,
             timeout: Duration::from_secs(5),
             loop_on: true,
+            priority: None,
+            resources: Vec::new(),
             text: text.into(),
         }
     }

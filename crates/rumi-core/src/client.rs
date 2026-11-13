@@ -155,12 +155,42 @@ impl Client {
         loop_on: Option<bool>,
         loop_max: Option<u32>,
     ) -> io::Result<()> {
+        self.assign_task_with(
+            text,
+            from,
+            runner,
+            to,
+            loop_on,
+            loop_max,
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// [`Client::assign_with`] plus scheduling controls for managed tasks.
+    pub async fn assign_task_with(
+        &self,
+        text: impl Into<String>,
+        from: impl Into<String>,
+        runner: Option<String>,
+        to: Option<String>,
+        loop_on: Option<bool>,
+        loop_max: Option<u32>,
+        priority: Option<i32>,
+        resources: Vec<String>,
+        depends_on: Vec<String>,
+    ) -> io::Result<()> {
         let from = from.into();
         let from = if from.is_empty() { None } else { Some(from) };
         self.send(ClientMsg::Assign {
             text: text.into(),
             runner: runner.filter(|r| !r.is_empty()),
             from,
+            priority,
+            resources,
+            depends_on,
             to: to.filter(|t| !t.is_empty()),
             loop_on,
             loop_max,

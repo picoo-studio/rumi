@@ -267,6 +267,15 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
     if !rec.result.is_empty() {
         out.push_str(&format!("结果：{}\n", rec.result.trim()));
     }
+    if !rec.commit_sha.is_empty() {
+        out.push_str(&format!("提交 SHA：{}\n", rec.commit_sha));
+    }
+    if !rec.commit_files.is_empty() {
+        out.push_str(&format!("提交文件：{}\n", rec.commit_files.join(", ")));
+    }
+    if !rec.commit_message.is_empty() {
+        out.push_str(&format!("提交信息：{}\n", rec.commit_message));
+    }
     out.push_str(&format!(
         "来源 {} · {} · jobs {}（rumi jobs show <id>）\n",
         rec.source.kind.as_str(),
@@ -495,7 +504,7 @@ fn print_help() {
          rumi task answer <id> [--choice ID] [--text 文本] [--from 名字] [--question-id Q --version V] [--submission-id ID] [--host H --port P --token T]\n\
          rumi task stop|pause|start|resume|delete <id> [--from 名字] [--host H --port P --token T]\n\
          \n\
-         pause 可续跑；stop 后不自动续跑，可用 start 显式重启并保留进度；resume 从上次未完成的步骤接着做；delete 只删已结束或已暂停的任务。"
+         pause 可续跑；stop 后不自动续跑，可用 start 显式重启并保留进度；resume 从上次未完成的步骤接着做；delete 可直接删除 planned（待开始），或删除已结束、已暂停、阻塞且没有存活 job 的任务。"
     );
 }
 
@@ -558,6 +567,20 @@ mod tests {
         let detail = render_record(&rec);
         assert!(detail.contains("步骤 0/1"));
         assert!(detail.contains("执行命令 cargo test"));
+    }
+
+    #[test]
+    fn render_shows_commit_fields_for_task_show() {
+        let rec = task::TaskRecord {
+            commit_sha: "12e20ca73e9087eda08ea9beca1785ba84135558".into(),
+            commit_files: vec!["src/a.rs".into(), "src/b.rs".into()],
+            commit_message: "1a1c94b3256-8 fix: 验收通过".into(),
+            ..Default::default()
+        };
+        let detail = render_record(&rec);
+        assert!(detail.contains("提交 SHA：12e20ca73e9087eda08ea9beca1785ba84135558"));
+        assert!(detail.contains("提交文件：src/a.rs, src/b.rs"));
+        assert!(detail.contains("提交信息：1a1c94b3256-8 fix: 验收通过"));
     }
 
     fn seed_blocked_task(data: &Path) {
