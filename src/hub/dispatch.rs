@@ -71,8 +71,17 @@ impl Inner {
     }
 
     fn preflight_issue_for_dispatch(&self, runner: &str, text: &str) -> Option<String> {
-        self.identity_runner_rejection(runner, text)
-            .or_else(|| self.runner_workdir_issue(runner))
+        // 代码修改由修复卡承载；只看卡头，避免查询正文提到修复卡时误触发。
+        let needs_repository = ["【修复卡】", "【代码修改卡】"]
+            .iter()
+            .any(|header| text.trim_start().starts_with(header));
+        self.identity_runner_rejection(runner, text).or_else(|| {
+            if needs_repository {
+                self.runner_workdir_issue(runner)
+            } else {
+                None
+            }
+        })
     }
 
     fn block_queued_job_with_confirmation(
@@ -2614,6 +2623,109 @@ mod runner_selection_tests {
                 .jobs
                 .values()
                 .any(|job| job.text.contains("max-bridge") && job.life == Life::Inflight));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_preflight_only_checks_repository_card_workdirs() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let requester = join(&mut inner, "fiction-copper");
+            join(&mut inner, "fiction-indigo");
+            crate::client::device::save_linked_devices(&data, vec!["fiction-indigo".into()])
+                .unwrap();
+            let target =
+                crate::protocol::device_agent_target("*", "fiction-indigo", "fiction-worker");
+            let mount_key = (
+                "fiction-worker".to_string(),
+                "fiction-pilot".to_string(),
+                "fiction-indigo".to_string(),
+            );
+            let missing_dir = data.join("missing-repository");
+            for (case, cwd, expected_issue) in [
+                ("unmounted", None, Some("缺少工作目录挂载")),
+                ("empty", Some(String::new()), Some("未设置工作目录")),
+                (
+                    "missing",
+                    Some(missing_dir.display().to_string()),
+                    Some("工作目录不存在"),
+                ),
+                ("valid", Some(data.display().to_string()), None),
+            ] {
+                inner.device_mounts.remove(&mount_key);
+                if let Some(cwd) = cwd {
+                    inner.device_mounts.insert(
+                        mount_key.clone(),
+                        crate::agent::backends::Mount {
+                            owner: "fiction-pilot".into(),
+                            cwd,
+                            context: String::new(),
+                        },
+                    );
+                }
+                for text in [
+                    "【AIDE卡】\n标题：查询【修复卡】的结果",
+                    "【查询卡】\n标题：查询项目",
+                    "查询项目状态",
+                ] {
+                    assert_eq!(
+                        inner.preflight_issue_for_dispatch(&target, text),
+                        None,
+                        "{case}: {text}"
+                    );
+                }
+                for header in ["【修复卡】", "【代码修改卡】"] {
+                    let text = format!("  {header}\n标题：修改代码，查询【AIDE卡】不改变卡型");
+                    let issue = inner.preflight_issue_for_dispatch(&target, &text);
+                    match expected_issue {
+                        Some(expected) => {
+                            assert!(issue.as_deref().is_some_and(|s| s.contains(expected)));
+                        }
+                        None => assert_eq!(issue, None),
+                    }
+                }
+                for header in ["【AIDE卡】", "【修复卡】"] {
+                    let text = format!("{header}\n标题：{case}");
+                    inner.dispatch(
+                        &requester,
+                        text.clone(),
+                        Some(target.clone()),
+                        Some("fiction-pilot".into()),
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        None,
+                        None,
+                    );
+                    if header == "【修复卡】" && expected_issue.is_some() {
+                        let record = crate::jobs::task::list(&data)
+                            .into_iter()
+                            .find(|record| record.goal == text)
+                            .expect("blocked fix card");
+                        assert_eq!(record.status, crate::jobs::task::TaskStatus::Blocked);
+                        assert!(
+                            record.result.contains(expected_issue.unwrap()),
+                            "{}",
+                            record.result
+                        );
+                        assert!(!inner.jobs.values().any(|job| job.text == text));
+                    } else {
+                        let job = inner
+                            .jobs
+                            .values()
+                            .find(|job| job.text == text)
+                            .expect("card must remain dispatchable");
+                        assert_eq!(job.runner, target);
+                        assert!(matches!(job.life, Life::Queued | Life::Inflight));
+                    }
+                }
+            }
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
