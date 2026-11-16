@@ -230,6 +230,8 @@ pub(super) async fn run_rumi(
     cwd: std::path::PathBuf,
     cancel: watch::Receiver<bool>,
     side: bool,
+    seat_can_edit: bool,
+    seat_tools_enabled: bool,
     log: Arc<Mutex<RunLog>>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
@@ -248,7 +250,20 @@ pub(super) async fn run_rumi(
     let prior = job.prior.clone();
     let rec = turn_rec_with_relay(&job, relay);
     bot_turn(
-        &agent, &job, &net, bin, cwd, cancel, side, &asked, &prior, false, &log, rec,
+        &agent,
+        &job,
+        &net,
+        bin,
+        cwd,
+        cancel,
+        side,
+        seat_can_edit,
+        seat_tools_enabled,
+        &asked,
+        &prior,
+        false,
+        &log,
+        rec,
     )
     .await;
 }
@@ -282,6 +297,8 @@ pub(super) async fn bot_turn(
     cwd: std::path::PathBuf,
     cancel: watch::Receiver<bool>,
     side: bool,
+    seat_can_edit: bool,
+    seat_tools_enabled: bool,
     asked: &str,
     prior: &str,
     stopped: bool,
@@ -310,6 +327,13 @@ pub(super) async fn bot_turn(
             return;
         }
     };
+    let allow_tools = match resolve_rumi_tool_access(job, chat, seat_can_edit, seat_tools_enabled) {
+        Ok(value) => value,
+        Err(error) => {
+            finish(net, job, Err(error)).await;
+            return;
+        }
+    };
     let mut opts = packed(
         bin,
         cwd,
@@ -330,7 +354,7 @@ pub(super) async fn bot_turn(
         },
         rec,
     );
-    opts.allow_tools = !chat && !job.foreground && job.edit;
+    opts.allow_tools = allow_tools;
     opts.mcp_config = job.mcp_config.clone();
     finish(
         net,
@@ -338,6 +362,24 @@ pub(super) async fn bot_turn(
         drive(net, job, opts, cancel, true, side, "", write_log(side, log)).await,
     )
     .await;
+}
+
+fn resolve_rumi_tool_access(
+    job: &JobReq,
+    chat: bool,
+    seat_can_edit: bool,
+    seat_tools_enabled: bool,
+) -> Result<bool, String> {
+    if chat || job.foreground || !job.edit {
+        return Ok(false);
+    }
+    if !seat_can_edit {
+        return Err("任务已授权代码执行，但目标执行席位未授权编辑能力".into());
+    }
+    if !seat_tools_enabled {
+        return Err("任务已授权代码执行，但目标执行席位未开启工具能力".into());
+    }
+    Ok(true)
 }
 
 pub(super) fn light_chat(job: &JobReq, asked: &str) -> bool {
@@ -948,5 +990,43 @@ mod boundary_tests {
         assert!(!prompt.contains(crate::agent::prompt::TOOL_ACCESS_CONTRACT));
         assert!(prompt.contains("普通追问不得暂停、取消、改向"));
         assert!(prompt.contains("后台任务池"));
+    }
+
+    #[test]
+    fn rumi_tool_access_requires_task_grant_and_target_seat_capability() {
+        let mut req = job("修复一个回归问题");
+        req.rumi = true;
+        req.edit = true;
+        assert_eq!(
+            resolve_rumi_tool_access(&req, false, true, true).unwrap(),
+            true
+        );
+        let err = resolve_rumi_tool_access(&req, false, false, true).unwrap_err();
+        assert!(err.contains("未授权编辑能力"), "{err}");
+        let err = resolve_rumi_tool_access(&req, false, true, false).unwrap_err();
+        assert!(err.contains("未开启工具能力"), "{err}");
+    }
+
+    #[test]
+    fn rumi_tool_access_keeps_foreground_read_only() {
+        let mut req = job("前台说明进度");
+        req.rumi = true;
+        req.edit = true;
+        req.foreground = true;
+        assert_eq!(
+            resolve_rumi_tool_access(&req, false, true, true).unwrap(),
+            false
+        );
+    }
+
+    #[test]
+    fn rumi_tool_access_does_not_escalate_ungranted_jobs() {
+        let mut req = job("普通查询");
+        req.rumi = true;
+        req.edit = false;
+        assert_eq!(
+            resolve_rumi_tool_access(&req, false, true, true).unwrap(),
+            false
+        );
     }
 }

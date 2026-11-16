@@ -118,6 +118,8 @@ pub(crate) struct UpdateSnapshot {
     pub update_error: String,
 }
 
+const BUILD_COMMIT: &str = env!("RUMI_BUILD_COMMIT");
+
 fn git_root_from_executable(executable: &Path) -> Option<PathBuf> {
     let mut directory = executable.parent()?;
     loop {
@@ -149,29 +151,11 @@ fn local_update_snapshot_at(cwd: &Path) -> UpdateSnapshot {
         update_state: "idle".into(),
         ..UpdateSnapshot::default()
     };
-    let executable = std::env::current_exe().ok();
-    let repo = resolve_update_repo(executable.as_deref(), cwd);
-    let head = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .arg("rev-parse")
-        .arg("--short=12")
-        .arg("HEAD")
-        .output();
-    let Ok(head) = head else {
-        snapshot.update_state = "unknown".into();
-        snapshot.update_error = "git 不可用".into();
-        return snapshot;
-    };
-    if !head.status.success() {
-        snapshot.update_state = "unknown".into();
-        snapshot.update_error = "非 git 仓库".into();
-        return snapshot;
-    }
-    snapshot.sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    let _ = cwd;
+    snapshot.sha = short_sha(BUILD_COMMIT);
     if snapshot.sha.is_empty() {
         snapshot.update_state = "unknown".into();
-        snapshot.update_error = "无法读取当前提交".into();
+        snapshot.update_error = "无法读取运行版本".into();
     }
     snapshot
 }
@@ -203,6 +187,43 @@ fn short_sha(sha: &str) -> String {
     sha.chars().take(12).collect()
 }
 
+pub(crate) fn runtime_matches_target(runtime_sha: &str, target_sha: &str) -> bool {
+    let runtime = runtime_sha.trim();
+    let target = target_sha.trim();
+    !runtime.is_empty()
+        && !target.is_empty()
+        && (runtime.starts_with(target) || target.starts_with(runtime))
+}
+
+fn source_head_sha(cwd: &Path) -> Result<String, String> {
+    let executable = std::env::current_exe().ok();
+    let repo = resolve_update_repo(executable.as_deref(), cwd);
+    let output = run_capture(&repo, "git", &["rev-parse", "--short=12", "HEAD"])?;
+    if !output.status.success() {
+        return Err(format!("读取源码提交失败：{}", stderr_tail(&output)));
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if sha.is_empty() {
+        return Err("读取源码提交失败：HEAD 为空".into());
+    }
+    Ok(sha)
+}
+
+fn mark_built_pending_activation(snapshot: &mut UpdateSnapshot) {
+    snapshot.update_state = "已构建，待显式启用".into();
+    snapshot.update_error.clear();
+}
+
+fn finalize_post_build_snapshot(mut snapshot: UpdateSnapshot, target_sha: &str) -> UpdateSnapshot {
+    if runtime_matches_target(&snapshot.sha, target_sha) {
+        snapshot.update_state = "updated".into();
+        snapshot.update_error.clear();
+        return snapshot;
+    }
+    mark_built_pending_activation(&mut snapshot);
+    snapshot
+}
+
 pub(crate) fn origin_main_sha(cwd: &Path) -> Result<String, String> {
     let output = run_capture(cwd, "git", &["fetch", "origin", "main"])?;
     if !output.status.success() {
@@ -226,39 +247,66 @@ pub(crate) fn apply_origin_update(cwd: &Path, target_sha: &str) -> UpdateSnapsho
         snapshot.update_error = "缺少目标 sha".into();
         return snapshot;
     }
-    if snapshot.sha == target_sha {
+    if runtime_matches_target(&snapshot.sha, target_sha) {
         snapshot.update_state = "idle".into();
         snapshot.update_error.clear();
         return snapshot;
     }
-
-    let dirty = run_capture(cwd, "git", &["status", "--porcelain"]);
-    let Ok(dirty) = dirty else {
-        snapshot.update_state = "failed".into();
-        snapshot.update_error = "git status 失败".into();
-        return snapshot;
+    let source_before = match source_head_sha(cwd) {
+        Ok(sha) => sha,
+        Err(error) => {
+            snapshot.update_state = "failed".into();
+            snapshot.update_error = error;
+            return snapshot;
+        }
     };
-    if !dirty.status.success() {
-        snapshot.update_state = "failed".into();
-        snapshot.update_error = format!("git status 失败：{}", stderr_tail(&dirty));
-        return snapshot;
-    }
-    if !String::from_utf8_lossy(&dirty.stdout).trim().is_empty() {
-        snapshot.update_state = "failed".into();
-        snapshot.update_error = "工作区不干净，跳过更新".into();
-        return snapshot;
-    }
 
-    let pull = run_capture(cwd, "git", &["pull", "--ff-only", "origin", "main"]);
-    let Ok(pull) = pull else {
-        snapshot.update_state = "failed".into();
-        snapshot.update_error = "git pull 失败".into();
-        return snapshot;
-    };
-    if !pull.status.success() {
-        snapshot.update_state = "failed".into();
-        snapshot.update_error = format!("git pull 失败：{}", stderr_tail(&pull));
-        return snapshot;
+    if !runtime_matches_target(&source_before, target_sha) {
+        let dirty = run_capture(cwd, "git", &["status", "--porcelain"]);
+        let Ok(dirty) = dirty else {
+            snapshot.update_state = "failed".into();
+            snapshot.update_error = "git status 失败".into();
+            return snapshot;
+        };
+        if !dirty.status.success() {
+            snapshot.update_state = "failed".into();
+            snapshot.update_error = format!("git status 失败：{}", stderr_tail(&dirty));
+            return snapshot;
+        }
+        if !String::from_utf8_lossy(&dirty.stdout).trim().is_empty() {
+            snapshot.update_state = "failed".into();
+            snapshot.update_error = "工作区不干净，跳过更新".into();
+            return snapshot;
+        }
+
+        let pull = run_capture(cwd, "git", &["pull", "--ff-only", "origin", "main"]);
+        let Ok(pull) = pull else {
+            snapshot.update_state = "failed".into();
+            snapshot.update_error = "git pull 失败".into();
+            return snapshot;
+        };
+        if !pull.status.success() {
+            snapshot.update_state = "failed".into();
+            snapshot.update_error = format!("git pull 失败：{}", stderr_tail(&pull));
+            return snapshot;
+        }
+
+        let source_after = match source_head_sha(cwd) {
+            Ok(sha) => sha,
+            Err(error) => {
+                snapshot.update_state = "failed".into();
+                snapshot.update_error = error;
+                return snapshot;
+            }
+        };
+        if !runtime_matches_target(&source_after, target_sha) {
+            snapshot.update_state = "failed".into();
+            snapshot.update_error = format!(
+                "更新后源码提交不匹配：期望 {target_sha}，实际 {}",
+                short_sha(&source_after)
+            );
+            return snapshot;
+        }
     }
 
     let build = run_capture(cwd, "cargo", &["build", "--release"]);
@@ -273,16 +321,7 @@ pub(crate) fn apply_origin_update(cwd: &Path, target_sha: &str) -> UpdateSnapsho
         return snapshot;
     }
 
-    let mut updated = local_update_snapshot_at(cwd);
-    if updated.sha != target_sha {
-        updated.update_state = "failed".into();
-        updated.update_error =
-            format!("更新后 sha 不匹配：期望 {target_sha}，实际 {}", updated.sha);
-        return updated;
-    }
-    updated.update_state = "updated".into();
-    updated.update_error.clear();
-    updated
+    finalize_post_build_snapshot(local_update_snapshot_at(cwd), target_sha)
 }
 
 fn hostname_label() -> String {
@@ -1089,5 +1128,48 @@ mod tests {
         assert!(updated.update_error.contains("工作区不干净"), "{updated:?}");
         assert_eq!(local_update_snapshot_at(&work).sha, before);
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn head_advance_does_not_change_runtime_version_snapshot() {
+        let base = crate::test_util::scratch();
+        let repo = base.join("fictional-repository");
+        git_ok(&base, &["init", repo.to_str().unwrap()]);
+        git_ok(&repo, &["config", "user.name", "rumi-test"]);
+        git_ok(&repo, &["config", "user.email", "rumi@test.invalid"]);
+        std::fs::write(repo.join("readme.txt"), "v1\n").unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-m", "init"]);
+        let running = local_update_snapshot_at(&repo).sha;
+        std::fs::write(repo.join("readme.txt"), "v2\n").unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-m", "advance"]);
+        assert_eq!(local_update_snapshot_at(&repo).sha, running);
+        assert_eq!(running, short_sha(BUILD_COMMIT));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn post_build_reports_pending_when_runtime_process_is_old() {
+        let snapshot = UpdateSnapshot {
+            sha: "abc1234".into(),
+            update_state: "idle".into(),
+            update_error: String::new(),
+        };
+        let updated = finalize_post_build_snapshot(snapshot, "def567890abc");
+        assert_eq!(updated.update_state, "已构建，待显式启用");
+        assert!(updated.update_error.is_empty());
+    }
+
+    #[test]
+    fn post_build_reports_updated_when_runtime_matches_target() {
+        let snapshot = UpdateSnapshot {
+            sha: "abc1234".into(),
+            update_state: "idle".into(),
+            update_error: "old".into(),
+        };
+        let updated = finalize_post_build_snapshot(snapshot, "abc123456789");
+        assert_eq!(updated.update_state, "updated");
+        assert!(updated.update_error.is_empty());
     }
 }

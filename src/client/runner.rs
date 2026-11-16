@@ -188,6 +188,7 @@ impl Running {
         bin: &Path,
         cwd: &Path,
         context: Option<String>,
+        seat_can_edit: bool,
         allow_tools: bool,
     ) {
         if self.jobs.contains_key(&job.job_id) {
@@ -299,6 +300,8 @@ impl Running {
                     cwd,
                     rx,
                     side,
+                    seat_can_edit,
+                    allow_tools,
                     Arc::new(Mutex::new(RunLog::default())),
                     Some(relay_tx),
                 )
@@ -471,7 +474,7 @@ pub(crate) async fn connection(
                     }
                     seen_target_sha = target_sha.clone();
                     let local = super::device::local_update_snapshot();
-                    if local.sha == target_sha {
+                    if super::device::runtime_matches_target(&local.sha, &target_sha) {
                         continue 'connection;
                     }
                     if !running.jobs.is_empty() {
@@ -574,6 +577,7 @@ pub(crate) async fn connection(
                                     bin,
                                     &dir,
                                     context,
+                                    opts.edit,
                                     opts.allow_tools,
                                 );
                             }

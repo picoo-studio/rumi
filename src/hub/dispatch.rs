@@ -62,11 +62,6 @@ impl Inner {
         if cwd.is_empty() {
             return Some(format!("设备 {device} 的执行者 {agent} 未设置工作目录"));
         }
-        if !std::path::Path::new(cwd).exists() {
-            return Some(format!(
-                "设备 {device} 的执行者 {agent} 工作目录不存在：{cwd}"
-            ));
-        }
         None
     }
 
@@ -2646,15 +2641,10 @@ mod runner_selection_tests {
                 "fiction-pilot".to_string(),
                 "fiction-indigo".to_string(),
             );
-            let missing_dir = data.join("missing-repository");
             for (case, cwd, expected_issue) in [
                 ("unmounted", None, Some("缺少工作目录挂载")),
                 ("empty", Some(String::new()), Some("未设置工作目录")),
-                (
-                    "missing",
-                    Some(missing_dir.display().to_string()),
-                    Some("工作目录不存在"),
-                ),
+                ("remote-path", Some("/fictional/remote/repo".to_string()), None),
                 ("valid", Some(data.display().to_string()), None),
             ] {
                 inner.device_mounts.remove(&mount_key);

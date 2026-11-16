@@ -118,7 +118,19 @@ pub(super) fn start_job(
     let write = log.clone();
     tokio::spawn(async move {
         if job.rumi {
-            run_rumi(job, net, bin, cwd, cancel_rx, false, write, None).await;
+            run_rumi(
+                job,
+                net,
+                bin,
+                cwd,
+                cancel_rx,
+                false,
+                allow_tools,
+                allow_tools,
+                write,
+                None,
+            )
+            .await;
         } else {
             run_plain(job, net, bin, cwd, allow_tools, cancel_rx, None, None).await;
         }
@@ -147,7 +159,7 @@ pub(super) fn start_side(
     let kept = job.clone();
     let seen = log.clone();
     tokio::spawn(async move {
-        run_rumi(job, net, bin, cwd, cancel_rx, true, seen, None).await;
+        run_rumi(job, net, bin, cwd, cancel_rx, true, true, true, seen, None).await;
         let _ = notes.send(Note::SideIdle(gen));
     });
     Inflight {
