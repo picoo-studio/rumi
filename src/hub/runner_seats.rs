@@ -305,12 +305,14 @@ mod tests {
     #[tokio::test]
     async fn runner_without_tui_mounts_executes_and_reports() {
         let (hub, data, agent) = fixture().await;
-        let opts = options(&hub, &data);
+        let mut opts = options(&hub, &data);
         let bin = backend(&data);
         let (stop, mut stopped) = watch::channel(false);
         let cwd = data.clone();
         let process =
-            tokio::spawn(async move { runner::connection(&opts, &bin, &cwd, &mut stopped).await });
+            tokio::spawn(
+                async move { runner::connection(&mut opts, &bin, &cwd, &mut stopped).await },
+            );
         wait_for(&hub, |inner| {
             inner.registered_mount_host(&agent).flatten().is_some()
         })
@@ -415,12 +417,14 @@ mod tests {
     #[tokio::test]
     async fn runner_disconnect_requeues_persists_and_resumes_same_job() {
         let (hub, data, agent) = fixture().await;
-        let opts = options(&hub, &data);
+        let mut opts = options(&hub, &data);
         let bin = backend(&data);
         let (stop, mut stopped) = watch::channel(false);
         let cwd = data.clone();
         let process =
-            tokio::spawn(async move { runner::connection(&opts, &bin, &cwd, &mut stopped).await });
+            tokio::spawn(
+                async move { runner::connection(&mut opts, &bin, &cwd, &mut stopped).await },
+            );
         wait_for(&hub, |inner| {
             inner.registered_mount_host(&agent).flatten().is_some()
         })
@@ -452,12 +456,14 @@ mod tests {
             .iter()
             .any(|job| job.id == id && job.life == Life::Queued && job.host.is_empty()));
         std::fs::write(data.join("resume"), "").unwrap();
-        let opts = options(&hub, &data);
+        let mut opts = options(&hub, &data);
         let bin = data.join("fiction-backend");
         let (stop, mut stopped) = watch::channel(false);
         let cwd = data.clone();
         let process =
-            tokio::spawn(async move { runner::connection(&opts, &bin, &cwd, &mut stopped).await });
+            tokio::spawn(
+                async move { runner::connection(&mut opts, &bin, &cwd, &mut stopped).await },
+            );
         wait_for(&hub, |inner| !inner.jobs.contains_key(&id)).await;
         assert_eq!(
             std::fs::read_to_string(data.join("sent"))
@@ -482,13 +488,15 @@ mod tests {
     async fn runner_on_second_device_uses_its_local_mount_not_other_tui() {
         let (hub, data, agent) = fixture().await;
         let (_, _, other) = join_tui(&mut *hub.inner.lock().await, "fiction-other-device");
-        let opts = options(&hub, &data);
+        let mut opts = options(&hub, &data);
         let device = crate::client::device::stable_device(&data);
         let bin = backend(&data);
         let (stop, mut stopped) = watch::channel(false);
         let cwd = data.clone();
         let process =
-            tokio::spawn(async move { runner::connection(&opts, &bin, &cwd, &mut stopped).await });
+            tokio::spawn(
+                async move { runner::connection(&mut opts, &bin, &cwd, &mut stopped).await },
+            );
         wait_for(&hub, |inner| {
             inner.registered_mount_host(&agent).flatten().is_some()
         })
@@ -519,6 +527,190 @@ mod tests {
             .unwrap();
         wait_for(&hub, |inner| inner.runner_host(&agent).is_none()).await;
         crate::agent::copilot::drop_voice(&agent);
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_preserves_renamed_identity_and_mounts_on_reconnect() {
+        let (hub, data, agent) = fixture().await;
+        let mut opts = options(&hub, &data);
+        let bin = backend(&data);
+        for reconnect in [false, true] {
+            let cwd = data.clone();
+            let executable = bin.clone();
+            let (stop, mut stopped) = watch::channel(false);
+            let process = tokio::spawn(async move {
+                let result = runner::connection(&mut opts, &executable, &cwd, &mut stopped).await;
+                (result, opts)
+            });
+            wait_for(&hub, |inner| inner.runner_host(&agent).is_some()).await;
+            if !reconnect {
+                let mut inner = hub.inner.lock().await;
+                let host = inner.runner_host(&agent).unwrap();
+                inner.on_client(
+                    &host,
+                    ClientMsg::Rename {
+                        name: "fiction-renamed".into(),
+                    },
+                );
+                drop(inner);
+                wait_for(&hub, |_| {
+                    crate::agent::backends::load(&data)[&agent].owner == "fiction-renamed"
+                })
+                .await;
+            }
+            let id = assign(&hub, &agent, "fiction renamed execution").await;
+            wait_for(&hub, |inner| !inner.jobs.contains_key(&id)).await;
+            stop.send(true).unwrap();
+            let (result, updated) = timeout(Duration::from_secs(8), process)
+                .await
+                .unwrap()
+                .unwrap();
+            result.unwrap();
+            opts = updated;
+            assert_eq!(opts.name.as_deref(), Some("fiction-renamed"));
+            assert_eq!(
+                crate::agent::backends::load(&data)[&agent].owner,
+                "fiction-renamed"
+            );
+            wait_for(&hub, |inner| inner.runner_host(&agent).is_none()).await;
+        }
+        crate::agent::copilot::drop_voice(&agent);
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_name_rename_preserves_devices_jobs_and_subscriptions() {
+        for existing_target in [false, true] {
+            for rename_from_tui in [false, true] {
+                let (hub, data, _) = fixture().await;
+                {
+                    let mut inner = hub.inner.lock().await;
+                    let join = |name: &str, device: &str, session: &str| ClientMsg::Join {
+                        name: name.into(),
+                        token: String::new(),
+                        agent: true,
+                        editor: true,
+                        silent: false,
+                        device: device.into(),
+                        client_kind: ClientKind::Desktop,
+                        session: session.into(),
+                    };
+                    let target_out = Outbox::new();
+                    let target = existing_target.then(|| {
+                        inner
+                            .join(&target_out, join("fiction-owner", "desk-a", SESSION))
+                            .unwrap()
+                            .0
+                    });
+                    let runner_out = Outbox::new();
+                    let (runner, _) = inner
+                        .join(&runner_out, join("fiction-source", "desk-b", SESSION))
+                        .unwrap();
+                    let tui_out = Outbox::new();
+                    let (tui, _) = inner
+                        .join(&tui_out, join("fiction-source", "desk-b", ""))
+                        .unwrap();
+                    inner.task_subscribers.insert(tui.clone());
+                    inner.cron_subscribers.insert(tui.clone());
+                    let mut flags = AskFlags::task(Some(tui.clone()));
+                    flags.loop_on = false;
+                    let id = inner
+                        .assign(
+                            "fiction-source",
+                            Scope::Room,
+                            "fiction-requester",
+                            None,
+                            "fiction rename while running".into(),
+                            flags,
+                        )
+                        .unwrap();
+                    assert_eq!(inner.jobs[&id].host, runner);
+                    let caller = if rename_from_tui { &tui } else { &runner };
+                    let renamed = inner.on_client(
+                        caller,
+                        ClientMsg::Rename {
+                            name: "fiction-owner".into(),
+                        },
+                    );
+                    let renamed_runner =
+                        inner.seat_key("fiction-owner", "desk-b", SESSION).unwrap();
+                    let renamed_tui = inner.seat_key("fiction-owner", "desk-b", "").unwrap();
+                    assert_eq!(
+                        renamed,
+                        if rename_from_tui {
+                            renamed_tui.clone()
+                        } else {
+                            renamed_runner.clone()
+                        }
+                    );
+                    assert_eq!(inner.peers(), ["fiction-owner"]);
+                    assert_eq!(
+                        inner.device_list().len(),
+                        if existing_target { 2 } else { 1 }
+                    );
+                    assert!(inner.keys_of("fiction-source").is_empty());
+                    assert_eq!(inner.jobs[&id].host, renamed_runner);
+                    assert_eq!(inner.jobs[&id].execution_device, "desk-b");
+                    assert_eq!(inner.jobs[&id].runner, "fiction-owner");
+                    assert_eq!(inner.jobs[&id].watch.as_deref(), Some(renamed_tui.as_str()));
+                    assert!(inner.task_subscribers.contains(&renamed_tui));
+                    assert!(inner.cron_subscribers.contains(&renamed_tui));
+                    assert_eq!(inner.execution_host(renamed_tui, false), renamed_runner);
+                    assert!(frames(&runner_out).iter().any(|msg| matches!(msg,
+                        ServerMsg::Name { name } if name == "fiction-owner")));
+                    assert!(frames(&tui_out).iter().any(|msg| matches!(msg,
+                        ServerMsg::Name { name } if name == "fiction-owner")));
+                    assert!(!frames(&target_out).iter().any(|msg| matches!(
+                        msg,
+                        ServerMsg::Cancel { .. } | ServerMsg::Name { .. }
+                    )));
+                    if let Some(target) = target {
+                        assert_eq!(inner.seats[&target].device, "desk-a");
+                        assert!(inner.clients.contains_key(&target));
+                    }
+                }
+                hub.shutdown().await;
+                std::fs::remove_dir_all(data).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn same_name_primary_disconnect_keeps_other_device_mounted_job() {
+        let (hub, data, agent) = fixture().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            let (primary, generation, _) = join_tui(&mut inner, "desk-a");
+            let (other, _, other_out) = join_tui(&mut inner, "desk-b");
+            let mount = inner.mounts[&agent].clone();
+            inner.register_device_mount(&other, &agent, &mount);
+            let mut flags = AskFlags::task(None);
+            flags.loop_on = false;
+            let id = inner
+                .assign(
+                    &agent,
+                    Scope::Room,
+                    "fiction-requester",
+                    None,
+                    "fiction surviving device".into(),
+                    flags,
+                )
+                .unwrap();
+            assert_eq!(inner.jobs[&id].host, other);
+            inner.leave(&primary, generation, None);
+            assert!(inner.jobs[&id].life == Life::Inflight);
+            assert_eq!(inner.jobs[&id].host, other);
+            assert_eq!(inner.runner_host(&agent), Some(other.clone()));
+            assert_eq!(inner.peers(), ["fiction-owner"]);
+            assert!(!frames(&other_out).iter().any(|msg| matches!(msg,
+                ServerMsg::Cancel { job_id } if job_id == &id)));
+            inner.finish_inflight(&other, &id, Phase::Done, "fiction result".into());
+            assert!(!inner.jobs.contains_key(&id));
+        }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
     }

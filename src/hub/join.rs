@@ -72,6 +72,18 @@ impl Inner {
         })
     }
 
+    pub(super) fn current_seat_key(&self, key: &str, gen: u64) -> Option<String> {
+        if gen == 0 {
+            return self.clients.contains_key(key).then(|| key.to_string());
+        }
+        if self.seats.get(key).is_some_and(|seat| seat.gen == gen) {
+            return Some(key.to_string());
+        }
+        self.seats
+            .iter()
+            .find_map(|(key, seat)| (seat.gen == gen).then(|| key.clone()))
+    }
+
     pub(super) fn next_gen(&mut self) -> u64 {
         self.seat_gen = self.seat_gen.wrapping_add(1).max(1);
         self.seat_gen
@@ -342,10 +354,10 @@ impl Inner {
     }
 
     pub(super) fn leave(&mut self, name: &str, gen: u64, why: Option<&str>) {
-        if self.seats.get(name).is_some_and(|s| s.gen != gen) {
+        let Some(key) = self.current_seat_key(name, gen) else {
             return;
-        }
-        self.drop_peer(name, why);
+        };
+        self.drop_peer(&key, why);
     }
 
     pub(super) fn drop_peer(&mut self, name: &str, why: Option<&str>) {
@@ -390,9 +402,9 @@ impl Inner {
             } else {
                 self.cancel_runner(name);
             }
-            if !runner_pair {
+            if !runner_pair && !still_agent {
                 self.drop_owned(name);
-            } else {
+            } else if !still_agent {
                 let owned = self.owned_by(name);
                 for agent in owned {
                     self.ready.remove(&agent);
@@ -432,8 +444,9 @@ impl Inner {
     }
 
     pub(super) fn rename(&mut self, old: &str, new: &str) -> String {
+        let person = self.person_of(old);
         let new = new.trim().to_string();
-        if new == old {
+        if new == person {
             self.send_to(old, &ServerMsg::Name { name: new });
             return old.to_string();
         }
@@ -455,10 +468,10 @@ impl Inner {
             );
             return old.to_string();
         }
-        if self.clients.contains_key(&new) {
-            if self.can_merge_people(old, &new) {
-                return self.merge_people(old, &new);
-            }
+        if self.can_merge_people(&person, &new) {
+            return self.merge_people(old, &person, &new);
+        }
+        if self.live(&new) {
             self.send_to(
                 old,
                 &ServerMsg::Err {
@@ -531,7 +544,7 @@ impl Inner {
     fn can_merge_people(&self, old: &str, new: &str) -> bool {
         let old_keys = self.keys_of(old);
         let new_keys = self.keys_of(new);
-        if old_keys.is_empty() || new_keys.is_empty() {
+        if old_keys.is_empty() || (self.live(new) && new_keys.is_empty()) {
             return false;
         }
         let devices = |keys: &[String]| {
@@ -542,16 +555,11 @@ impl Inner {
         };
         let old_devices = devices(&old_keys);
         let new_devices = devices(&new_keys);
-        old_devices.len() == 1
-            && new_devices.len() == 1
-            && old_devices == new_devices
-            && !old_devices.contains("")
+        !old_devices.contains("") && !new_devices.contains("")
     }
 
-    /// Merge a duplicate live identity into an existing identity on the same
-    /// physical device. Historical names are rewritten before the old seats
-    /// are re-keyed, so jobs and private context keep pointing at one person.
-    fn merge_people(&mut self, old: &str, new: &str) -> String {
+    /// Change the display identity without replacing another device's sockets.
+    fn merge_people(&mut self, caller: &str, old: &str, new: &str) -> String {
         let source_keys = self.keys_of(old);
         let mut caller_key = new.to_string();
         let mut moved = Vec::new();
@@ -563,10 +571,12 @@ impl Inner {
                 continue;
             };
             seat.person = new.to_string();
-            let candidate = if key == old {
-                format!("/{new}/{}/merged-{}", seat.device, seat.gen)
+            let candidate = if !self.clients.contains_key(new) {
+                new.to_string()
+            } else if seat.session.is_empty() {
+                format!("/{new}/{}", seat.device)
             } else {
-                key.replacen(&format!("/{old}/"), &format!("/{new}/"), 1)
+                format!("/{new}/{}/{}", seat.device, seat.session)
             };
             let target =
                 if self.clients.contains_key(&candidate) || self.seats.contains_key(&candidate) {
@@ -574,8 +584,17 @@ impl Inner {
                 } else {
                     candidate
                 };
-            if key == old {
+            if key == caller {
                 caller_key = target.clone();
+            }
+            if self.task_subscribers.remove(&key) {
+                self.task_subscribers.insert(target.clone());
+            }
+            if self.cron_subscribers.remove(&key) {
+                self.cron_subscribers.insert(target.clone());
+            }
+            if self.draining_runners.remove(&key) {
+                self.draining_runners.insert(target.clone());
             }
             self.clients.insert(target.clone(), tx);
             self.seats.insert(target.clone(), seat);
@@ -617,8 +636,8 @@ impl Inner {
             if job.to.as_deref() == Some(old) {
                 job.to = Some(new.to_string());
             }
-            if job.watch.as_deref() == Some(old) {
-                job.watch = Some(new.to_string());
+            if let Some(target) = job.watch.as_ref().and_then(|key| host_map.get(key)) {
+                job.watch = Some(target.clone());
             }
             for value in [&mut job.runner, &mut job.host] {
                 *value = rename_device_target(value, old, new);
@@ -631,21 +650,18 @@ impl Inner {
             event.runner = rename_device_target(&event.runner, old, new);
         }
         for pending in self.compacting.values_mut() {
-            if pending.owner == old {
-                pending.owner = new.to_string();
+            if let Some(target) = host_map.get(&pending.owner) {
+                pending.owner = target.clone();
             }
             pending.key = rename_pair_key(&pending.key, old, new);
-        }
-        if self.task_subscribers.remove(old) {
-            self.task_subscribers.insert(new.to_string());
-        }
-        if self.cron_subscribers.remove(old) {
-            self.cron_subscribers.insert(new.to_string());
         }
         let device_mounts = std::mem::take(&mut self.device_mounts);
         self.device_mounts = device_mounts
             .into_iter()
-            .map(|((agent, person, device), mount)| {
+            .map(|((agent, person, device), mut mount)| {
+                if mount.owner == old {
+                    mount.owner = new.to_string();
+                }
                 (
                     (
                         if agent == old { new.to_string() } else { agent },
@@ -662,7 +678,10 @@ impl Inner {
             .collect();
         self.rekey_dms(old, new);
         crate::agent::backends::save(&self.data, &self.mounts);
-        let _ = self.save_queue();
+        if let Err(error) = self.save_queue() {
+            crate::log_err(&self.data, &format!("改名后的任务队列保存失败：{error}"));
+            self.note(&error);
+        }
         self.route_epoch = self.route_epoch.wrapping_add(1);
 
         for (target, _) in moved {

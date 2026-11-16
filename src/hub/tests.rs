@@ -5112,6 +5112,73 @@ async fn rename_updates_presence() {
 }
 
 #[tokio::test]
+async fn same_name_rename_keeps_other_sockets_live_and_cleans_up_on_disconnect() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut target = Conn::edit_device(hub.addr, "fiction-owner", "desk-a").await;
+    until(&mut target, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let (r, mut w) = TcpStream::connect(hub.addr).await.unwrap().into_split();
+    write_msg(
+        &mut w,
+        &ClientMsg::Join {
+            name: "fiction-source".into(),
+            token: String::new(),
+            agent: true,
+            editor: true,
+            silent: false,
+            device: "desk-b".into(),
+            client_kind: ClientKind::Desktop,
+            session: crate::client::runner::SESSION.into(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut runner = Conn { r, w };
+    until(&mut runner, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut tui = Conn::edit_device(hub.addr, "fiction-source", "desk-b").await;
+    until(&mut tui, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    tui.send(&ClientMsg::Rename {
+        name: "fiction-owner".into(),
+    })
+    .await;
+    for conn in [&mut runner, &mut tui] {
+        assert!(matches!(
+            until(conn, |msg| matches!(msg, ServerMsg::Name { .. })).await,
+            ServerMsg::Name { name } if name == "fiction-owner"
+        ));
+    }
+    runner
+        .send(&ClientMsg::Say {
+            text: "fiction message after rename".into(),
+            ask: false,
+            runner: None,
+            id: String::new(),
+        })
+        .await;
+    let message = until(&mut target, |msg| {
+        matches!(msg, ServerMsg::Msg { text, .. } if text == "fiction message after rename")
+    })
+    .await;
+    assert!(matches!(message, ServerMsg::Msg { from, .. } if from == "fiction-owner"));
+    drop((runner, tui));
+    until(&mut target, |msg| {
+        matches!(msg, ServerMsg::Presence { devices, .. }
+            if devices.len() == 1 && devices[0].device == "desk-a")
+    })
+    .await;
+    {
+        let inner = hub.inner.lock().await;
+        assert_eq!(inner.seats.len(), 1);
+        assert_eq!(inner.peers(), ["fiction-owner"]);
+    }
+    hub.shutdown().await;
+    drop(target);
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
 async fn rename_merges_same_device_identity_without_duplicate_presence() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())

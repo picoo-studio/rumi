@@ -123,7 +123,7 @@ pub(crate) async fn run(mut opts: ClientOpts) -> Result<(), Box<dyn std::error::
     let mut failures = 0u32;
     while !*stopped.borrow() {
         let started = std::time::Instant::now();
-        let result = connection(&opts, &bin, &cwd, &mut stopped).await;
+        let result = connection(&mut opts, &bin, &cwd, &mut stopped).await;
         if *stopped.borrow() {
             break;
         }
@@ -313,12 +313,12 @@ impl Running {
 }
 
 pub(crate) async fn connection(
-    opts: &ClientOpts,
+    opts: &mut ClientOpts,
     bin: &Path,
     cwd: &Path,
     stopped: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let name = login(opts)?;
+    let mut name = login(opts)?;
     let sock = tokio::select! {
         _ = stopped.changed() => return Ok(()),
         result = timeout(Duration::from_secs(10), TcpStream::connect((opts.host.as_str(), opts.port))) =>
@@ -401,7 +401,7 @@ pub(crate) async fn connection(
             .into_iter()
             .map(|(agent, mount)| (agent, (mount.cwd, mount.context))),
     );
-    let local_targets: HashMap<_, _> = local_agents
+    let mut local_targets: HashMap<_, _> = local_agents
         .iter()
         .map(|agent| {
             (
@@ -508,6 +508,33 @@ pub(crate) async fn connection(
                         Err(error) => break 'connection Err(error.to_string()),
                     };
                     match msg {
+                        ServerMsg::Name { name: renamed } => {
+                            if !crate::protocol::valid_name(&renamed)
+                                || crate::protocol::is_rumi(&renamed)
+                            {
+                                break 'connection Err("hub 返回了无效 runner 登录名".into());
+                            }
+                            let old = std::mem::replace(&mut name, renamed);
+                            opts.name = Some(name.clone());
+                            let mut saved = backends::load(&opts.data);
+                            let mut changed = false;
+                            for mount in saved.values_mut() {
+                                if mount.owner == old {
+                                    mount.owner = name.clone();
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                backends::save(&opts.data, &saved);
+                            }
+                            local_targets = local_agents
+                                .iter()
+                                .map(|agent| (
+                                    crate::protocol::device_agent_target(&name, &device, agent),
+                                    agent.clone(),
+                                ))
+                                .collect();
+                        }
                         ServerMsg::McpConfig { config: Some(config) } => {
                             if let Err(error) =
                                 crate::client::device::save_mcp_config(&opts.data, &config)

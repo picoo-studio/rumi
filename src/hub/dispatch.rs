@@ -315,8 +315,7 @@ impl Inner {
 
         if self.is_extra(name) {
             match &msg {
-                ClientMsg::Rename { .. }
-                | ClientMsg::Grant { .. }
+                ClientMsg::Grant { .. }
                 | ClientMsg::Mount { .. }
                 | ClientMsg::Rumi { .. }
                 | ClientMsg::Clear { .. }

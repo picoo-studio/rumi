@@ -268,9 +268,9 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                             continue;
                         }
                         let (who, gen) = seat.clone().unwrap_or_default();
-                        if gen != 0 && !h.seats.get(&who).is_some_and(|seat| seat.gen == gen) {
+                        let Some(who) = h.current_seat_key(&who, gen) else {
                             break;
-                        }
+                        };
                         if let Some(request) = h.agent_route_request(&who, &m) {
                             drop(h);
                             let result = crate::agent::local_intent::route(

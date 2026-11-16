@@ -170,7 +170,11 @@ pub(super) fn agent_hits(ui: &UiState, typed: &str, start: usize, end: usize) ->
         }
         if let Some((_, device, agent)) = crate::protocol::device_agent_parts(&name) {
             let alias = agent.trim();
-            if alias.is_empty() || alias == ui.name || crate::protocol::is_rumi(alias) {
+            if alias.is_empty()
+                || alias == ui.name
+                || ui.peers.iter().any(|peer| peer == alias)
+                || crate::protocol::is_rumi(alias)
+            {
                 continue;
             }
             if !device.trim().is_empty() {
@@ -226,6 +230,7 @@ pub(super) fn peer_hits(
         .filter(|p| p.starts_with(typed) && !(with_at && *p == ui.name))
         .collect();
     names.sort_unstable();
+    names.dedup();
     names
         .into_iter()
         .map(|name| Hit {
@@ -419,6 +424,46 @@ pub(super) fn is_name_cmd(word: &str) -> bool {
 mod boundary_tests {
     use super::*;
     use crate::client::tui::tests::*;
+
+    #[test]
+    fn same_name_peer_and_device_agents_have_one_completion() {
+        let mut ui = sample();
+        ui.peers = vec!["bob".into(), "bob".into()];
+        ui.devices = ["desk-a", "desk-b"]
+            .into_iter()
+            .map(|device| Device {
+                name: "bob".into(),
+                device: device.into(),
+                kind: ClientKind::Desktop,
+                ..Device::default()
+            })
+            .collect();
+        ui.backends = ui
+            .devices
+            .iter()
+            .map(|device| Backend {
+                name: crate::protocol::device_agent_target("bob", &device.device, "bob"),
+                owner: "bob".into(),
+                state: "online".into(),
+                cwd: String::new(),
+                context: String::new(),
+            })
+            .collect();
+        ui.input = "@".into();
+        ui.cursor = 1;
+        let candidates = hits(&ui);
+        let bob: Vec<_> = candidates
+            .iter()
+            .filter(|hit| hit.replace == "@bob ")
+            .collect();
+        assert_eq!(bob.len(), 1);
+        assert!(bob[0].hint.contains("desk-a") && bob[0].hint.contains("desk-b"));
+
+        ui.input = "@bob/".into();
+        ui.cursor = ui.input.chars().count();
+        let targets: Vec<_> = hits(&ui).into_iter().map(|hit| hit.replace).collect();
+        assert_eq!(targets, ["@bob/desk-a/bob ", "@bob/desk-b/bob "]);
+    }
 
     #[test]
     fn device_tools_at_list_and_enter_preserve_the_exact_device_target() {
