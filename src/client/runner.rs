@@ -356,7 +356,7 @@ pub(crate) async fn connection(
             _ => "hub 未确认登录".into(),
         });
     };
-    let snapshot = super::device::local_update_snapshot(cwd);
+    let snapshot = super::device::local_update_snapshot();
     write_msg(
         &mut write,
         &ClientMsg::DeviceStatus {
@@ -457,7 +457,7 @@ pub(crate) async fn connection(
                     let target_sha = match target_sha {
                         Ok(sha) => sha,
                         Err(error) => {
-                            let local = super::device::local_update_snapshot(cwd);
+                            let local = super::device::local_update_snapshot();
                             let _ = net.send(ClientMsg::DeviceStatus {
                                 sha: local.sha,
                                 update_state: "failed".into(),
@@ -470,7 +470,7 @@ pub(crate) async fn connection(
                         continue 'connection;
                     }
                     seen_target_sha = target_sha.clone();
-                    let local = super::device::local_update_snapshot(cwd);
+                    let local = super::device::local_update_snapshot();
                     if local.sha == target_sha {
                         continue 'connection;
                     }

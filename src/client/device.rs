@@ -118,14 +118,42 @@ pub(crate) struct UpdateSnapshot {
     pub update_error: String,
 }
 
-pub(crate) fn local_update_snapshot(cwd: &Path) -> UpdateSnapshot {
+fn git_root_from_executable(executable: &Path) -> Option<PathBuf> {
+    let mut directory = executable.parent()?;
+    loop {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .arg("rev-parse")
+            .arg("--show-toplevel")
+            .output()
+            .ok()?;
+        if output.status.success() {
+            let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !root.is_empty() {
+                return Some(PathBuf::from(root));
+            }
+        }
+        directory = directory.parent()?;
+    }
+}
+
+fn resolve_update_repo(executable: Option<&Path>, cwd: &Path) -> PathBuf {
+    executable
+        .and_then(git_root_from_executable)
+        .unwrap_or_else(|| cwd.to_path_buf())
+}
+
+fn local_update_snapshot_at(cwd: &Path) -> UpdateSnapshot {
     let mut snapshot = UpdateSnapshot {
         update_state: "idle".into(),
         ..UpdateSnapshot::default()
     };
+    let executable = std::env::current_exe().ok();
+    let repo = resolve_update_repo(executable.as_deref(), cwd);
     let head = Command::new("git")
         .arg("-C")
-        .arg(cwd)
+        .arg(repo)
         .arg("rev-parse")
         .arg("--short=12")
         .arg("HEAD")
@@ -146,6 +174,11 @@ pub(crate) fn local_update_snapshot(cwd: &Path) -> UpdateSnapshot {
         snapshot.update_error = "无法读取当前提交".into();
     }
     snapshot
+}
+
+pub(crate) fn local_update_snapshot() -> UpdateSnapshot {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    local_update_snapshot_at(&cwd)
 }
 
 fn run_capture(cwd: &Path, bin: &str, args: &[&str]) -> Result<std::process::Output, String> {
@@ -187,7 +220,7 @@ pub(crate) fn origin_main_sha(cwd: &Path) -> Result<String, String> {
 }
 
 pub(crate) fn apply_origin_update(cwd: &Path, target_sha: &str) -> UpdateSnapshot {
-    let mut snapshot = local_update_snapshot(cwd);
+    let mut snapshot = local_update_snapshot_at(cwd);
     if target_sha.is_empty() {
         snapshot.update_state = "failed".into();
         snapshot.update_error = "缺少目标 sha".into();
@@ -240,7 +273,7 @@ pub(crate) fn apply_origin_update(cwd: &Path, target_sha: &str) -> UpdateSnapsho
         return snapshot;
     }
 
-    let mut updated = local_update_snapshot(cwd);
+    let mut updated = local_update_snapshot_at(cwd);
     if updated.sha != target_sha {
         updated.update_state = "failed".into();
         updated.update_error =
@@ -978,6 +1011,28 @@ mod tests {
     }
 
     #[test]
+    fn update_snapshot_finds_repository_from_executable_outside_cwd() {
+        let base = crate::test_util::scratch();
+        let repository = base.join("fictional-repository");
+        let executable = repository.join("target/bin/fictional-client");
+        let cwd = base.join("fictional-working-directory");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(&executable, "").unwrap();
+        git_ok(&base, &["init", repository.to_str().unwrap()]);
+
+        assert_eq!(
+            resolve_update_repo(Some(&executable), &cwd),
+            repository.canonicalize().unwrap()
+        );
+        assert_eq!(
+            resolve_update_repo(Some(&cwd.join("fictional-client")), &cwd),
+            cwd
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn update_skips_dirty_worktree_and_reports_failure_on_new_sha() {
         let base = crate::test_util::scratch();
         let origin = base.join("origin.git");
@@ -1026,13 +1081,13 @@ mod tests {
         git_ok(&other, &["commit", "-m", "advance"]);
         git_ok(&other, &["push", "origin", "main"]);
 
-        let before = local_update_snapshot(&work).sha;
+        let before = local_update_snapshot_at(&work).sha;
         std::fs::write(work.join("dirty.txt"), "local-dirty\n").unwrap();
         let target = origin_main_sha(&work).unwrap();
         let updated = apply_origin_update(&work, &target);
         assert_eq!(updated.update_state, "failed");
         assert!(updated.update_error.contains("工作区不干净"), "{updated:?}");
-        assert_eq!(local_update_snapshot(&work).sha, before);
+        assert_eq!(local_update_snapshot_at(&work).sha, before);
         let _ = std::fs::remove_dir_all(base);
     }
 }

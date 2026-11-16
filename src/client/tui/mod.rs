@@ -600,7 +600,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     apply_server(&mut ui, msg);
                     if joined {
                         if let Some(net) = &net_tx {
-                            let snapshot = crate::client::device::local_update_snapshot(&cwd);
+                            let snapshot = crate::client::device::local_update_snapshot();
                             let _ = net.try_send(ClientMsg::DeviceStatus {
                                 sha: snapshot.sha,
                                 update_state: snapshot.update_state,
