@@ -841,6 +841,14 @@ pub(crate) fn continuation_task(
     if checkpoint == &Checkpoint::default() {
         let prev = crate::agent::prompt::clip_head(&public_text(previous), 1_200);
         text.push_str(&format!("\n上一轮结果：\n{prev}"));
+    } else if marked_value(previous)
+        .ok()
+        .flatten()
+        .is_some_and(|value| field(&value, "decision") == "done")
+        && has_explicit_conclusion(previous)
+    {
+        let prev = crate::agent::prompt::clip_head(&public_text(previous), 480);
+        text.push_str(&format!("\n上一轮结论：\n{prev}"));
     }
     text
 }
@@ -926,9 +934,14 @@ fn looks_incomplete(text: &str) -> bool {
         "待继续",
         "INCOMPLETE",
     ];
-    let upper = text.to_uppercase();
-    CUES.iter()
-        .any(|cue| text.contains(cue) || upper.contains(&cue.to_uppercase()))
+    text.lines().map(str::trim).any(|line| {
+        if line.is_empty() || is_non_pending_incomplete_line(line) {
+            return false;
+        }
+        let upper = line.to_uppercase();
+        CUES.iter()
+            .any(|cue| line.contains(cue) || upper.contains(&cue.to_uppercase()))
+    })
 }
 
 pub(crate) fn has_explicit_conclusion(text: &str) -> bool {
@@ -940,6 +953,9 @@ pub(crate) fn has_explicit_conclusion(text: &str) -> bool {
 }
 
 fn is_trivial_conclusion(text: &str) -> bool {
+    if is_empty_template_line(text) {
+        return true;
+    }
     let normalized = text
         .trim()
         .chars()
@@ -956,6 +972,56 @@ fn is_trivial_conclusion(text: &str) -> bool {
         normalized.as_str(),
         "完成" | "已完成" | "done" | "ok" | "改好了" | "搞定了" | "搞定" | "已处理"
     )
+}
+
+fn is_non_pending_incomplete_line(line: &str) -> bool {
+    split_empty_template_value(line).is_some_and(|(key, _)| {
+        key.contains("未完成") || key.contains("remaining") || key.contains("incomplete")
+    })
+}
+
+fn is_empty_template_line(line: &str) -> bool {
+    split_empty_template_value(line).is_some_and(|(key, _)| {
+        [
+            "未完成",
+            "待完成",
+            "remaining",
+            "incomplete",
+            "next",
+            "下一步",
+            "nextstep",
+        ]
+        .iter()
+        .any(|cue| key.contains(cue))
+    })
+}
+
+fn split_empty_template_value(line: &str) -> Option<(String, String)> {
+    let line = line.trim();
+    let (key, value) = line
+        .split_once('：')
+        .or_else(|| line.split_once(':'))
+        .or_else(|| line.split_once('='))
+        .or_else(|| line.split_once('＝'))?;
+    let normalized_key = key
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    let normalized_value = value
+        .trim()
+        .trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '。' | '.' | '，' | ',' | '；' | ';' | '、')
+        })
+        .to_lowercase();
+    let empty = matches!(
+        normalized_value.as_str(),
+        "无" | "none" | "n/a" | "na" | "nil" | "暂无" | "0"
+    ) || normalized_value.starts_with("无（")
+        || normalized_value.starts_with("无(")
+        || normalized_value.starts_with("none(");
+    empty.then_some((normalized_key, normalized_value))
 }
 
 fn marked_value(text: &str) -> Result<Option<Value>, String> {
@@ -1588,6 +1654,25 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
             )),
             Verdict::Accept
         );
+    }
+
+    #[test]
+    fn done_with_delivery_receipt_closes_and_hollow_done_stays_blocked() {
+        let explicit = "RUMI_RUNNER_OK\n- `pwd`：`/Users/briefguo/Documents/GitHub/rumi`\n- `git rev-parse --show-toplevel`：`/Users/briefguo/Documents/GitHub/rumi`\n未完成事项：无\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}";
+        assert_eq!(review(&input(explicit, true, 1, 4, false)), Verdict::Accept);
+        let hollow =
+            "未完成事项：无\n下一步：无\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}";
+        assert!(matches!(
+            review(&input(hollow, true, 1, 4, false)),
+            Verdict::Continue { .. }
+        ));
+    }
+
+    #[test]
+    fn incomplete_cue_ignores_none_templates() {
+        assert!(!looks_incomplete("未完成事项：无"));
+        assert!(!looks_incomplete("remaining: none"));
+        assert!(looks_incomplete("未完成事项：补跑一轮"));
     }
 
     #[test]
