@@ -312,9 +312,11 @@ timeout), not merely its presence. Old clients without probe support time out.
 returns a queued job ID, **not task completion**. Attribution uses the local
 connected user's name and never grants workspace edit permission.
 
-The `@` menu includes device-qualified agents, `owner/device/agent`; whitespace
-and separators inside labels are percent-escaped. Existing unqualified names
-keep their routing. Each device lists its own Copilot, named mounts actually
+The `@` menu merges a contact and device agents with the same unqualified name
+into one entry, keeping device details in its hint. Typing `@owner/` still offers
+device-qualified agents, `owner/device/agent`; whitespace and separators inside
+labels are percent-escaped. Existing unqualified names keep their routing.
+Each device lists its own Copilot, named mounts actually
 hosted there, and `rumi-bot` only when that connection has workspace capability.
 Qualified addresses never fall back to another device:
 offline or ambiguous connections fail explicitly. List/ping do not create chat

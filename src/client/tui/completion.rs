@@ -75,7 +75,18 @@ pub(super) fn hits_for(ui: &UiState, slot: &Slot) -> Vec<Hit> {
         } => {
             let mut hits = peer_hits(ui, typed, *start, *end, !bare);
             if !bare {
-                hits.extend(agent_hits(ui, typed, *start, *end));
+                for hit in agent_hits(ui, typed, *start, *end) {
+                    if let Some(peer) = hits.iter_mut().find(|peer| peer.replace == hit.replace) {
+                        if !hit.hint.is_empty() {
+                            if !peer.hint.is_empty() {
+                                peer.hint.push_str(" · ");
+                            }
+                            peer.hint.push_str(&hit.hint);
+                        }
+                    } else {
+                        hits.push(hit);
+                    }
+                }
             }
             hits
         }
@@ -419,6 +430,81 @@ pub(super) fn is_name_cmd(word: &str) -> bool {
 mod boundary_tests {
     use super::*;
     use crate::client::tui::tests::*;
+
+    #[test]
+    fn at_completion_merges_contact_and_device_sources() {
+        for devices in [vec!["desk-a"], vec!["desk-a", "desk-b"]] {
+            let mut ui = sample();
+            ui.peers.push("纪朋元".into());
+            ui.devices.push(Device {
+                name: "纪朋元".into(),
+                device: "desk-a".into(),
+                kind: ClientKind::Desktop,
+                roles: Vec::new(),
+                sha: String::new(),
+                update_state: String::new(),
+                update_error: String::new(),
+            });
+            ui.backends = devices
+                .iter()
+                .map(|device| Backend {
+                    name: crate::protocol::device_agent_target("纪朋元", device, "纪朋元"),
+                    owner: "纪朋元".into(),
+                    state: "online".into(),
+                    cwd: String::new(),
+                    context: String::new(),
+                })
+                .collect();
+            ui.input = "@纪".into();
+            ui.cursor = ui.input.chars().count();
+            let candidates = hits(&ui);
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].show, "@纪朋元");
+            assert!(candidates[0].hint.contains(&presence_hint(&ui, "纪朋元")));
+            for device in devices {
+                assert!(candidates[0].hint.contains(device));
+            }
+            press(&mut ui, tab());
+            assert_eq!(ui.input, "@纪朋元 ");
+            ui.input.push_str("你好");
+            let text = ui.input.clone();
+            assert!(matches!(agent_route(&ui, &text),
+                Some(AgentRoute::Peer(name)) if name == "纪朋元"));
+            let (tx, mut rx) = mpsc::channel(1);
+            handle_cmd(&mut ui, &text, Some(&tx), &mut None);
+            assert!(matches!(rx.try_recv().unwrap(),
+                ClientMsg::Say { runner: Some(name), ask: true, .. } if name == "纪朋元"));
+        }
+    }
+
+    #[test]
+    fn at_completion_keeps_distinct_contacts_and_prefix_filtering() {
+        let mut ui = sample();
+        ui.peers.push("bobby".into());
+        ui.backends = ["bob", "bobby"]
+            .into_iter()
+            .map(|name| Backend {
+                name: crate::protocol::device_agent_target(name, "desk", name),
+                owner: name.into(),
+                state: "online".into(),
+                cwd: String::new(),
+                context: String::new(),
+            })
+            .collect();
+        ui.input = "@b".into();
+        ui.cursor = 2;
+        let names: Vec<_> = hits(&ui).into_iter().map(|hit| hit.show).collect();
+        assert_eq!(names, ["@bob", "@bobby"]);
+        ui.input = "@bobb".into();
+        ui.cursor = 5;
+        press(&mut ui, tab());
+        assert_eq!(ui.input, "@bobby ");
+        ui.input = "@bob".into();
+        ui.cursor = 4;
+        ui.peers.retain(|name| name != "bobby");
+        ui.backends.retain(|backend| backend.owner != "bobby");
+        assert!(hits(&ui).is_empty());
+    }
 
     #[test]
     fn device_tools_at_list_and_enter_preserve_the_exact_device_target() {
