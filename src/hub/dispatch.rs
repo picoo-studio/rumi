@@ -35,6 +35,11 @@ impl Inner {
         if agent.trim().is_empty() {
             return None;
         }
+        // rumi 随工作空间自动挂载：由该设备上的 runner/TUI 在自身仓库目录执行，
+        // 不登记 device_mounts，且目录按设备各自解析，hub 无需（也不能）预检。
+        if crate::protocol::is_rumi(&agent) {
+            return None;
+        }
         let mount = self
             .device_mounts
             .iter()
@@ -2609,6 +2614,59 @@ mod runner_selection_tests {
                 .jobs
                 .values()
                 .any(|job| job.text.contains("max-bridge") && job.life == Life::Inflight));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_device_rumi_task_skips_mount_precheck_but_other_agents_do_not() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let requester = join(&mut inner, "fiction-copper");
+            join(&mut inner, "fiction-indigo");
+            crate::client::device::save_linked_devices(
+                &data,
+                vec!["fiction-copper".into(), "fiction-indigo".into()],
+            )
+            .unwrap();
+            let rumi_target = crate::protocol::device_agent_target("*", "fiction-indigo", RUMI);
+            assert!(!inner
+                .device_mounts
+                .keys()
+                .any(|(agent, _, _)| crate::protocol::is_rumi(agent)));
+            assert_eq!(inner.runner_workdir_issue(&rumi_target), None);
+            inner.dispatch(
+                &requester,
+                "虚构设备上的 rumi 定向任务".into(),
+                Some(rumi_target),
+                Some("fiction-pilot".into()),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+            );
+            assert!(!crate::jobs::task::list(&data).into_iter().any(|record| {
+                record.goal.contains("虚构设备上的 rumi 定向任务")
+                    && (record.status == crate::jobs::task::TaskStatus::Blocked
+                        || record.result.contains("缺少工作目录挂载"))
+            }));
+            assert!(inner
+                .jobs
+                .values()
+                .any(|job| job.text == "虚构设备上的 rumi 定向任务"));
+
+            let worker_target =
+                crate::protocol::device_agent_target("*", "fiction-indigo", "fiction-worker");
+            let issue = inner
+                .runner_workdir_issue(&worker_target)
+                .expect("non-rumi agent without mount must be flagged");
+            assert!(issue.contains("缺少工作目录挂载"), "{issue}");
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
