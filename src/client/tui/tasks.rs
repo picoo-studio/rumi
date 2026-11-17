@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, Todo, RUMI};
 
-use super::{paint, Bubble, Kind, UiState, View};
+use super::{paint, Kind, UiState, View};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -46,7 +46,6 @@ pub(super) struct State {
     hits: Vec<(Rect, Action)>,
     answers: HashMap<(String, String), AnswerDraft>,
     optimistic_deleted: HashMap<String, u64>,
-    fix_draft: Option<FixDraft>,
     last_answer: Option<crate::protocol::TaskAnswer>,
     withdrawing: bool,
     answer_focus: Option<(String, String, usize)>,
@@ -61,12 +60,6 @@ struct MergeForm {
     choice: usize,
     text: String,
     cursor: usize,
-}
-
-#[derive(Clone)]
-struct FixDraft {
-    title: String,
-    card: crate::client::send::FixCard,
 }
 
 #[derive(Default, Clone)]
@@ -700,73 +693,37 @@ pub(super) fn horizontal_pane_key(ui: &mut UiState, right: bool) {
 pub(super) fn fix(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
     let raw = arg.trim();
     if raw.is_empty() {
-        ui.toast =
-            "用法 /fix 一句话问题描述（生成草稿）；/fix confirm 提交；/fix cancel 取消".into();
+        ui.toast = "用法 /fix 一句话问题描述".into();
         return;
     }
-    if raw == "cancel" {
-        ui.tasks.fix_draft = None;
-        ui.toast = "已取消 /fix 草稿".into();
-        return;
-    }
-    if raw == "confirm" {
-        let Some(draft) = ui.tasks.fix_draft.clone() else {
-            ui.toast = "没有待确认的 /fix 草稿".into();
-            return;
-        };
-        let text = crate::client::send::format_fix_card(&draft.title, &draft.card);
-        let resources = draft
-            .card
-            .files
-            .iter()
-            .map(|file| format!("file:{file}"))
-            .collect();
-        let msg = ClientMsg::Task {
-            text,
-            runner: RUMI.into(),
-            to: None,
-            priority: crate::jobs::task::PriorityTier::P1.scheduler_value(),
-            resources,
-            depends_on: Vec::new(),
-        };
-        let result = net
-            .ok_or("没有发出去，请检查连接")
-            .and_then(|tx| tx.try_send(msg).map_err(|_| "没有发出去，请检查连接"));
-        match result {
-            Ok(()) => {
-                ui.tasks.fix_draft = None;
-                ui.toast = "已提交 /fix 修复卡任务请求".into();
-            }
-            Err(message) => {
-                ui.toast = message.into();
-                ui.input = "/fix confirm".into();
-                ui.cursor = ui.input.chars().count();
-            }
-        }
-        return;
-    }
-    let draft = FixDraft {
-        title: raw.to_string(),
-        card: crate::client::send::infer_fix_card_from_brief(raw),
+    let card = crate::client::send::infer_fix_card_from_brief(raw);
+    let text = crate::client::send::format_fix_card(raw, &card);
+    let resources = card
+        .files
+        .iter()
+        .map(|file| format!("file:{file}"))
+        .collect();
+    let msg = ClientMsg::Task {
+        text,
+        runner: RUMI.into(),
+        to: None,
+        priority: crate::jobs::task::PriorityTier::P1.scheduler_value(),
+        resources,
+        depends_on: Vec::new(),
     };
-    let preview = crate::client::send::format_fix_card(&draft.title, &draft.card);
-    ui.tasks.fix_draft = Some(draft);
-    ui.bubbles.push(Bubble {
-        job_id: None,
-        scope: Scope::Room,
-        peer: None,
-        kind: Kind::Sys,
-        from: RUMI.into(),
-        text: format!(
-            "【/fix 草稿预览｜未提交】\n{preview}\n\n确认：/fix confirm\n取消：/fix cancel"
-        ),
-        status: String::new(),
-        phase: Phase::Done,
-        ts: crate::protocol::now_ms(),
-    });
-    ui.follow = true;
-    ui.scroll = 0;
-    ui.toast = "已生成 /fix 草稿，输入 /fix confirm 提交".into();
+    let result = net
+        .ok_or("没有发出去，请检查连接")
+        .and_then(|tx| tx.try_send(msg).map_err(|_| "没有发出去，请检查连接"));
+    match result {
+        Ok(()) => {
+            ui.toast = format!("修复卡已创建：任务 id 待回执 + {raw}");
+        }
+        Err(message) => {
+            ui.toast = message.into();
+            ui.input = format!("/fix {raw}");
+            ui.cursor = ui.input.chars().count();
+        }
+    }
 }
 
 pub(super) fn toggle(ui: &mut UiState) {

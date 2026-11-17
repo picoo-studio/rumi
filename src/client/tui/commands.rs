@@ -76,7 +76,7 @@ pub(super) fn handle_cmd(
                 ui.toast = if ui.name.is_empty() {
                     "/name 起名，Tab 补本机名".into()
                 } else {
-                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /task 提交任务  /fix 一句话生成修复卡草稿并确认提交  /reload 重启 hub 和 TUI  /stop 停下  /clear 清空  /compact 压缩上下文".into()
+                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /task 提交任务  /fix 一句话直接创建修复卡  /reload 重启 hub 和 TUI  /stop 停下  /clear 清空  /compact 压缩上下文".into()
                 };
             }
             _ => {
@@ -460,24 +460,13 @@ mod boundary_tests {
     }
 
     #[test]
-    fn fix_command_previews_and_confirms_task_to_rumi() {
+    fn fix_command_submits_task_directly_to_rumi() {
         let (tx, mut rx) = mpsc::channel(2);
         let mut ui = sample();
         let mut inflight = None;
         assert!(!handle_cmd(
             &mut ui,
             "/fix TUI 没有 /fix 一句话派修复卡",
-            Some(&tx),
-            &mut inflight
-        ));
-        assert!(rx.try_recv().is_err());
-        assert!(ui
-            .bubbles
-            .last()
-            .is_some_and(|bubble| bubble.text.contains("【/fix 草稿预览｜未提交】")));
-        assert!(!handle_cmd(
-            &mut ui,
-            "/fix confirm",
             Some(&tx),
             &mut inflight
         ));
@@ -500,7 +489,11 @@ mod boundary_tests {
             priority,
             crate::jobs::task::PriorityTier::P1.scheduler_value()
         );
-        assert_eq!(ui.toast, "已提交 /fix 修复卡任务请求");
+        assert!(ui.bubbles.iter().all(|bubble| !bubble.text.contains("/fix 草稿预览")));
+        assert_eq!(
+            ui.toast,
+            "修复卡已创建：任务 id 待回执 + TUI 没有 /fix 一句话派修复卡"
+        );
     }
 
     #[test]
