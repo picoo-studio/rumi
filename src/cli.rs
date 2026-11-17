@@ -633,7 +633,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
                         --loop-max 已废弃，请移除此参数
   --type fix|aide      使用内置卡模板
                         fix 必填 --phenomenon/--rule/--targeted-test/--file
-                        aide 必填 --goal/--target/--output
+                        aide 需 --goal/--target/--output；若 TEXT 含 AIDE 链接且带 sessionId 可省略
   --phenomenon TEXT    修复卡现象（仅 --type fix）
   --rule TEXT          修复卡规则（仅 --type fix）
   --targeted-test TEXT 修复卡定向测试（仅 --type fix）

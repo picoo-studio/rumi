@@ -204,18 +204,26 @@ where
                 }))
             }
             "aide" => {
+                let inferred_session = aide_session_link(&text);
                 let goal = goal
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty())
-                    .ok_or("AIDE 卡缺少 --goal")?;
+                    .or_else(|| {
+                        inferred_session.as_ref().map(|(session_id, link)| {
+                            format!("基于 AIDE 会话 {session_id} 继续任务\n{link}")
+                        })
+                    })
+                    .ok_or("AIDE 卡缺少 --goal（或在 TEXT 中提供含 sessionId 的 AIDE 会话链接）")?;
                 let target = target
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty())
-                    .ok_or("AIDE 卡缺少 --target")?;
+                    .or_else(|| inferred_session.as_ref().map(|(_, link)| link.clone()))
+                    .ok_or("AIDE 卡缺少 --target（或在 TEXT 中提供含 sessionId 的 AIDE 会话链接）")?;
                 let output = output
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty())
-                    .ok_or("AIDE 卡缺少 --output")?;
+                    .or_else(|| inferred_session.as_ref().map(|_| "结论 + 证据引用".to_string()))
+                    .ok_or("AIDE 卡缺少 --output（或在 TEXT 中提供含 sessionId 的 AIDE 会话链接）")?;
                 Some(Card::Aide(AideCard {
                     goal,
                     target,
@@ -367,6 +375,26 @@ fn infer_aide_output(brief: &str) -> String {
         return "修复建议 + 证据引用".into();
     }
     format!("{AIDE_PENDING_PREFIX}补充期望产出形式")
+}
+
+fn aide_session_link(text: &str) -> Option<(String, String)> {
+    text.split_whitespace().find_map(|token| {
+        let link =
+            token.trim_matches(|ch: char| matches!(ch, ')' | ']' | '}' | '，' | '。' | '"' | '\''));
+        let Some((base, query)) = link.split_once('?') else {
+            return None;
+        };
+        if !base.starts_with("https://aide.maxiot.com/") {
+            return None;
+        }
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if key == "sessionId" && !value.is_empty() {
+                return Some((value.to_string(), link.to_string()));
+            }
+        }
+        None
+    })
 }
 
 fn infer_fix_files(brief: &str) -> Vec<String> {
@@ -1013,6 +1041,32 @@ mod tests {
         assert!(opts.text.contains("核对文档并形成结论"));
         assert!(opts.text.contains("AIDE 项目 A"));
         assert!(opts.text.contains("风险清单 + 决策建议"));
+    }
+
+    #[test]
+    fn parse_aide_type_accepts_session_link_without_goal_target_output() {
+        let opts = parse(&[
+            "--type",
+            "aide",
+            "AIDE 会话链接 https://aide.maxiot.com/?tenantCode=TNT&code=WKS_1&sessionId=SES_1",
+        ]);
+        assert!(opts.text.contains("【AIDE卡】"));
+        assert!(opts.text.contains("基于 AIDE 会话 SES_1 继续任务"));
+        assert!(opts
+            .text
+            .contains("https://aide.maxiot.com/?tenantCode=TNT&code=WKS_1&sessionId=SES_1"));
+        assert!(opts.text.contains("结论 + 证据引用"));
+    }
+
+    #[test]
+    fn aide_session_link_extracts_session_id() {
+        let session = aide_session_link(
+            "请看 https://aide.maxiot.com/?tenantCode=TNT&code=WKS_1&sessionId=SES_2。",
+        )
+        .unwrap();
+        assert_eq!(session.0, "SES_2");
+        assert!(session.1.contains("sessionId=SES_2"));
+        assert!(aide_session_link("https://aide.maxiot.com/?tenantCode=TNT").is_none());
     }
 
     #[test]
