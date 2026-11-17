@@ -1645,6 +1645,12 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         PaneMode::ListOnly => (content, Rect::default()),
         PaneMode::DetailOnly => (Rect::default(), content),
     };
+    let detail_column = Rect {
+        y: detail_column.y + detail_column.height.min(1),
+        width: detail_column.width.saturating_sub(2),
+        height: detail_column.height.saturating_sub(1),
+        ..detail_column
+    };
     let rows = ui.tasks.list_rows(&records);
     if !list_column.is_empty() {
         let list_area = Rect {
@@ -6886,7 +6892,7 @@ mod tests {
                 .unwrap();
             let list = ui.tasks.list;
             assert_eq!(list.y, ui.tasks.agent_bar.bottom() + 1);
-            assert_eq!(ui.tasks.detail.y + 1, list.y);
+            assert_eq!(ui.tasks.detail.y, list.y);
             assert_eq!(list.bottom() + 1, ui.tasks.page_area.bottom());
             for x in list.x..list.right() {
                 assert_eq!(terminal.backend().buffer()[(x, list.y - 1)].symbol(), " ");
@@ -7585,6 +7591,60 @@ mod tests {
     }
 
     #[test]
+    fn task_detail_leaves_top_and_right_padding_in_both_pane_modes() {
+        for mode in [PaneMode::Split, PaneMode::DetailOnly] {
+            for (width, height) in [(1, 1), (2, 2), (4, 3), (45, 12), (120, 26)] {
+                let mut ui = super::super::tests::sample();
+                let mut record = task("padding", "queued");
+                record.acceptance = (0..40).map(|i| format!("detail-{i:03}")).collect();
+                let records = vec![record];
+                ui.tasks.sync(records.clone());
+                ui.tasks.pane_mode = mode;
+                let area = Rect::new(2, 1, width, height);
+                let mut terminal = Terminal::new(TestBackend::new(width + 4, height + 2)).unwrap();
+                terminal
+                    .draw(|frame| draw_tasks(frame, &mut ui, area, &records))
+                    .unwrap();
+                let top = if mode == PaneMode::Split {
+                    ui.tasks.agent_bar.bottom()
+                } else {
+                    area.y
+                };
+                let detail = ui.tasks.detail;
+                if detail.is_empty() {
+                    assert_eq!(ui.transcript_size, (0, 0));
+                    continue;
+                }
+                assert_eq!(detail.y, top + 1);
+                assert_eq!(detail.right() + 2, area.right());
+                for x in detail.x..area.right() {
+                    assert_eq!(terminal.backend().buffer()[(x, top)].symbol(), " ");
+                }
+                for y in top..area.bottom() {
+                    for x in detail.right()..area.right() {
+                        assert_eq!(terminal.backend().buffer()[(x, y)].symbol(), " ");
+                    }
+                }
+                assert_eq!(ui.transcript_origin, (detail.x, detail.y));
+                assert_eq!(ui.transcript_size.0 + 1, detail.width);
+                assert!(ui.tasks.hits.iter().all(|(rect, action)| {
+                    matches!(action, Action::Filter(_) | Action::Select(_))
+                        || rect.right() <= detail.right()
+                }));
+                if width >= 45 {
+                    assert!(area_text(&terminal, detail).contains("goal-padding"));
+                    ui.tasks.detail_scroll = usize::MAX;
+                    terminal
+                        .draw(|frame| draw_tasks(frame, &mut ui, area, &records))
+                        .unwrap();
+                    assert_eq!(ui.tasks.detail_scroll, ui.tasks.detail_max);
+                    assert!(area_text(&terminal, detail).contains("detail-039"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn task_columns_have_independent_scrollbars_and_clamp_at_both_ends() {
         let mut ui = super::super::tests::sample();
         let mut records: Vec<_> = (0..80).map(|id| task(&id.to_string(), "queued")).collect();
@@ -7601,8 +7661,8 @@ mod tests {
         let list = ui.tasks.list;
         let detail = ui.tasks.detail;
         assert!(list.right() < detail.x);
-        assert_eq!(list.y, detail.y + 1);
-        assert_eq!(list.height + 2, detail.height);
+        assert_eq!(list.y, detail.y);
+        assert_eq!(list.height + 1, detail.height);
         let detail_body = Rect {
             y: detail.y + 1,
             height: detail.height - 2,
