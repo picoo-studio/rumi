@@ -3894,14 +3894,18 @@ custom-context
 
     #[test]
     fn server_args_include_mcp_config_as_additional_file() {
-        let path = Path::new("/tmp/rumi-mcp-test.json");
-        let args = server_args_with_mcp(false, Some(path));
-        let index = args
-            .iter()
-            .position(|arg| arg == "--additional-mcp-config")
-            .expect("MCP config option");
-        assert_eq!(args.get(index + 1).map(String::as_str), Some("@/tmp/rumi-mcp-test.json"));
-        assert!(!args.iter().any(|arg| arg == "COPILOT_MCP_CONFIG"));
+        for full in [false, true] {
+            let base = server_args(full);
+            assert_eq!(server_args_with_mcp(full, None), base);
+            for file in ["/tmp/rumi-mcp-test.json", "/tmp/rumi mcp-test.json"] {
+                let args = server_args_with_mcp(full, Some(Path::new(file)));
+                assert_eq!(&args[..base.len()], base.as_slice());
+                assert_eq!(
+                    &args[base.len()..],
+                    &["--additional-mcp-config".to_string(), format!("@{file}")],
+                );
+            }
+        }
     }
 
     #[test]

@@ -585,6 +585,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --service KIND       输出 launchd / systemd 用户级配置，不安装、不启动
                         运行路径动态解析；连接沿用设备的权威 Hub 配置
   runner 只连接已有 Hub；与同设备 TUI 共用一个执行端，断线任务回池。
+  断线后进程内指数退避重连，同一 data 目录只运行一个实例；launchd 仅负责开机拉起。
 
 房间：聊天与会话
   Enter                发送；房间消息未写 @ 时交给 rumi-bot
