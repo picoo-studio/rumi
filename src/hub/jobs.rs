@@ -182,7 +182,7 @@ fn fix_card_auto_finalize_prompt(task_id: &str, error: &str) -> String {
 impl Inner {
     fn task_inflight_alive(&self, task_id: &str, device: Option<&str>) -> bool {
         self.jobs.values().any(|job| {
-            if job.life != Life::Inflight || job.foreground || job.chat {
+            if !matches!(job.life, Life::Inflight | Life::Queued) || job.foreground || job.chat {
                 return false;
             }
             if task_owner(&self.data, job).as_deref() != Some(task_id) {
@@ -233,6 +233,11 @@ impl Inner {
         .map(|row| row.updated_ms)
     }
 
+    fn latest_liveness_ts(&self, job: &Job) -> u64 {
+        let progress = self.latest_row_ts(&job.id).unwrap_or(0);
+        progress.max(job.heartbeat_ms).max(job.accepted_ms)
+    }
+
     pub(super) fn reconcile_running_task_liveness(
         &mut self,
         device: Option<&str>,
@@ -262,7 +267,7 @@ impl Inner {
                         return false;
                     }
                 }
-                let last = self.latest_row_ts(&job.id).unwrap_or(job.accepted_ms);
+                let last = self.latest_liveness_ts(job);
                 now.saturating_sub(last) > RUNNER_HEARTBEAT_LEASE_MS
             })
             .map(|job| job.id.clone())
@@ -1965,6 +1970,7 @@ impl Inner {
                 managed: flags.managed,
                 submission_id: flags.submission_id,
                 accepted_ms: now_ms(),
+                heartbeat_ms: 0,
                 foreground: flags.foreground,
                 priority: flags.priority,
                 resources: flags.resources,

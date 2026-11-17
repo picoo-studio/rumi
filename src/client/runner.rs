@@ -20,6 +20,7 @@ use crate::wire::{read_msg, skippable_frame, write_msg};
 
 pub(crate) const SESSION: &str = "headless-runner";
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
+const JOB_HEARTBEAT_ACTION: &str = "job_heartbeat";
 const TURN_CHUNK_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -418,6 +419,8 @@ pub(crate) async fn connection(
     let mut pulses = copilot::subscribe_voices();
     let mut update_tick = tokio::time::interval(Duration::from_secs(30));
     update_tick.tick().await;
+    let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(30));
+    heartbeat_tick.tick().await;
     let mut seen_target_sha = String::new();
     let result = 'connection: loop {
         let incoming = read_msg::<ServerMsg>(&mut read);
@@ -500,6 +503,19 @@ pub(crate) async fn connection(
                         update_state: updated.update_state,
                         update_error: updated.update_error,
                     }).await;
+                }
+                _ = heartbeat_tick.tick() => {
+                    let jobs: Vec<String> = running.jobs.keys().cloned().collect();
+                    for job_id in jobs {
+                        if let Err(error) = write_msg(&mut write, &ClientMsg::TaskEvent {
+                            job_id,
+                            action: JOB_HEARTBEAT_ACTION.into(),
+                            target: String::new(),
+                            result: String::new(),
+                        }).await {
+                            break 'connection Err(error.to_string());
+                        }
+                    }
                 }
                 msg = &mut incoming => {
                     let msg = match msg {

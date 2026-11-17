@@ -107,6 +107,8 @@ pub(super) struct Job {
     #[serde(default)]
     pub(super) accepted_ms: u64,
     #[serde(default)]
+    pub(super) heartbeat_ms: u64,
+    #[serde(default)]
     pub(super) foreground: bool,
     #[serde(default)]
     pub(super) priority: i32,

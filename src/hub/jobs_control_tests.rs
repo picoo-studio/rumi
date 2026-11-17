@@ -69,6 +69,50 @@ fn view(data: &std::path::Path, person: &str) -> Vec<crate::protocol::Task> {
     )
 }
 
+fn synthetic_managed_job(id: &str, life: Life, accepted_ms: u64) -> Job {
+    Job {
+        id: id.into(),
+        scope: Scope::Room,
+        asker: "fiction-owner".into(),
+        runner: "fiction-worker".into(),
+        host: "fiction-worker".into(),
+        execution_device: String::new(),
+        to: None,
+        text: "fiction goal".into(),
+        sent_text: String::new(),
+        goal: "fiction goal".into(),
+        images: Vec::new(),
+        answer: String::new(),
+        status: "排队中".into(),
+        execution: crate::protocol::ExecutionState::Running,
+        life,
+        seq: 1,
+        edit: false,
+        rumi: false,
+        watch: None,
+        relay_path: Vec::new(),
+        loop_on: false,
+        loop_max: 0,
+        loop_total: None,
+        parent: String::new(),
+        iter: 1,
+        task: true,
+        review_of: String::new(),
+        chat: false,
+        isolated_stop: false,
+        managed: true,
+        submission_id: String::new(),
+        accepted_ms,
+        heartbeat_ms: 0,
+        foreground: false,
+        priority: 0,
+        resources: Vec::new(),
+        depends_on: Vec::new(),
+        held: false,
+        aide_wait: None,
+    }
+}
+
 #[tokio::test]
 async fn terminal_job_projection_and_restart_reconcile_stale_running_snapshots() {
     use task::TaskStatus;
@@ -304,6 +348,106 @@ async fn liveness_reconcile_keeps_live_inflight_task_unchanged() {
         inner.reconcile_running_task_liveness(None, now_ms());
         let after = task::load(&data, &task_id).unwrap();
         assert_eq!(after.status, task::TaskStatus::Running);
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn liveness_reconcile_keeps_inflight_task_with_heartbeat_and_no_progress_rows() {
+    let data = crate::test_util::scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    {
+        let mut inner = hub.inner.lock().await;
+        let id = "fiction-heartbeat-no-progress";
+        let accepted_ms = now_ms().saturating_sub(RUNNER_HEARTBEAT_LEASE_MS + 10_000);
+        snapshot(&data, id, task::TaskStatus::Running, "room");
+        inner
+            .jobs
+            .insert(id.into(), synthetic_managed_job(id, Life::Inflight, accepted_ms));
+        inner.on_client(
+            "fiction-worker",
+            ClientMsg::TaskEvent {
+                job_id: id.into(),
+                action: "job_heartbeat".into(),
+                target: String::new(),
+                result: String::new(),
+            },
+        );
+        let heartbeat = inner.jobs[id].heartbeat_ms;
+        assert!(heartbeat > accepted_ms);
+        inner.reconcile_running_task_liveness(
+            None,
+            heartbeat.saturating_add(RUNNER_HEARTBEAT_LEASE_MS - 1),
+        );
+        assert!(inner.jobs.contains_key(id));
+        assert_eq!(task::load(&data, id).unwrap().status, task::TaskStatus::Running);
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn liveness_reconcile_pauses_task_when_heartbeat_and_progress_both_stale() {
+    let data = crate::test_util::scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    {
+        let mut inner = hub.inner.lock().await;
+        let id = "fiction-heartbeat-stale";
+        let accepted_ms = now_ms().saturating_sub(RUNNER_HEARTBEAT_LEASE_MS + 10_000);
+        snapshot(&data, id, task::TaskStatus::Running, "room");
+        inner
+            .jobs
+            .insert(id.into(), synthetic_managed_job(id, Life::Inflight, accepted_ms));
+        inner.reconcile_running_task_liveness(
+            None,
+            accepted_ms.saturating_add(RUNNER_HEARTBEAT_LEASE_MS + 1),
+        );
+        assert!(!inner.jobs.contains_key(id));
+        let saved = task::load(&data, id).unwrap();
+        assert_eq!(saved.status, task::TaskStatus::Paused);
+        assert!(saved.result.contains(task::EXECUTION_LOST_NOTE));
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn liveness_reconcile_keeps_runner_queued_task_with_heartbeat() {
+    let data = crate::test_util::scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    {
+        let mut inner = hub.inner.lock().await;
+        let id = "fiction-runner-queued-heartbeat";
+        let accepted_ms = now_ms().saturating_sub(RUNNER_HEARTBEAT_LEASE_MS + 10_000);
+        snapshot(&data, id, task::TaskStatus::Running, "room");
+        inner
+            .jobs
+            .insert(id.into(), synthetic_managed_job(id, Life::Queued, accepted_ms));
+        inner.on_client(
+            "fiction-worker",
+            ClientMsg::TaskEvent {
+                job_id: id.into(),
+                action: "job_heartbeat".into(),
+                target: String::new(),
+                result: String::new(),
+            },
+        );
+        let heartbeat = inner.jobs[id].heartbeat_ms;
+        assert!(heartbeat > accepted_ms);
+        inner.reconcile_running_task_liveness(
+            None,
+            heartbeat.saturating_add(RUNNER_HEARTBEAT_LEASE_MS - 1),
+        );
+        assert!(inner.jobs.contains_key(id));
+        assert!(inner.jobs[id].life == Life::Queued);
+        assert_eq!(task::load(&data, id).unwrap().status, task::TaskStatus::Running);
     }
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();

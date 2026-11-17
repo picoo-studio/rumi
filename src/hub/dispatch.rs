@@ -3,6 +3,7 @@
 use super::*;
 
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
+const RUNNER_HEARTBEAT_ACTION: &str = "job_heartbeat";
 const OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT: u64 = 3 * 60 * 60 * 1000;
 const OFFLINE_QUEUE_WAIT_REMIND_ENV: &str = "RUMI_OFFLINE_QUEUE_WAIT_REMIND_MS";
 
@@ -200,7 +201,13 @@ impl Inner {
         let Some(job) = self.jobs.get(job_id) else {
             return name.to_string();
         };
-        if job_host(job) != name || job.life != Life::Inflight {
+        if job_host(job) != name || !matches!(job.life, Life::Inflight | Life::Queued) {
+            return name.to_string();
+        }
+        if action == RUNNER_HEARTBEAT_ACTION {
+            if let Some(job) = self.jobs.get_mut(job_id) {
+                job.heartbeat_ms = now_ms();
+            }
             return name.to_string();
         }
         if action == TURN_CHUNK_ACTION {
