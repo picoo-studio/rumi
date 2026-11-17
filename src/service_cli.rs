@@ -445,6 +445,11 @@ fn plist_xml(
         .map(|arg| format!("<string>{}</string>", xml(arg)))
         .collect::<Vec<_>>()
         .join("\n");
+    let keepalive = if label == RUNNER_LABEL {
+        ""
+    } else {
+        "<key>KeepAlive</key><true/>\n"
+    };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
         <plist version=\"1.0\"><dict>\n\
@@ -456,7 +461,7 @@ fn plist_xml(
         <key>StandardOutPath</key><string>{}</string>\n\
         <key>StandardErrorPath</key><string>{}</string>\n\
         <key>RunAtLoad</key><true/>\n\
-        <key>KeepAlive</key><true/>\n\
+        {keepalive}\
         </dict></plist>\n",
         xml(label),
         arguments,
@@ -596,5 +601,21 @@ PID\tStatus\tLabel\n\
         assert_eq!(parse_launchctl_pid(text, "org.rumi.hub"), Some(123));
         assert_eq!(parse_launchctl_pid(text, "org.rumi.runner"), None);
         assert_eq!(parse_launchctl_pid(text, "org.rumi.none"), None);
+    }
+
+    #[test]
+    fn runner_service_only_starts_at_login_without_changing_hub_keepalive() {
+        for label in [RUNNER_LABEL, HUB_LABEL] {
+            let plist = plist_xml(
+                label,
+                &["/fiction/rumi".into()],
+                Path::new("/fiction/work"),
+                Path::new("/fiction/home"),
+                Path::new("/fiction/stdout"),
+                Path::new("/fiction/stderr"),
+            );
+            assert!(plist.contains("<key>RunAtLoad</key><true/>"));
+            assert_eq!(plist.contains("<key>KeepAlive</key>"), label == HUB_LABEL);
+        }
     }
 }

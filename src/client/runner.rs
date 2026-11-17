@@ -16,12 +16,34 @@ use super::run_log::RunLog;
 use super::ClientOpts;
 use crate::agent::{backends, copilot};
 use crate::protocol::{ClientKind, ClientMsg, Scope, ServerMsg, RUMI};
-use crate::wire::{read_msg, skippable_frame, write_msg};
+use crate::wire::{read_msg, skippable_frame};
 
 pub(crate) const SESSION: &str = "headless-runner";
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
 const JOB_HEARTBEAT_ACTION: &str = "job_heartbeat";
 const TURN_CHUNK_BYTES: usize = 8192;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn write_msg(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    msg: &ClientMsg,
+) -> io::Result<()> {
+    timeout(CONNECT_TIMEOUT, crate::wire::write_msg(write, msg))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub 写入超时"))?
+}
+
+fn instance_lock(data: &Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(data)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data.join("runner.lock"))?;
+    lock.try_lock()
+        .map_err(|e| format!("已有 runner，或无法取得 runner.lock：{e}"))?;
+    Ok(lock)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TurnChunkDisk {
@@ -104,14 +126,7 @@ pub(crate) fn login(opts: &ClientOpts) -> Result<String, String> {
 pub(crate) async fn run(mut opts: ClientOpts) -> Result<(), Box<dyn std::error::Error>> {
     let name = login(&opts)?;
     opts.name = Some(name);
-    std::fs::create_dir_all(&opts.data)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(opts.data.join("runner.lock"))?;
-    lock.try_lock()
-        .map_err(|e| format!("已有 runner，或无法取得 runner.lock：{e}"))?;
+    let lock = instance_lock(&opts.data)?;
     crate::agent::tools::devices::configure(&opts.host, opts.port, &opts.token);
     let bin = copilot::which_bin();
     let cwd = copilot::cwd();
@@ -121,29 +136,42 @@ pub(crate) async fn run(mut opts: ClientOpts) -> Result<(), Box<dyn std::error::
         let _ = stop.send(true);
         result
     });
+    reconnect(&mut opts, &bin, &cwd, &mut stopped).await;
+    signals.await??;
+    drop(lock);
+    Ok(())
+}
+
+fn reconnect_delay(failures: u32) -> Duration {
+    Duration::from_millis(200u64 << failures.saturating_sub(1).min(5))
+}
+
+pub(super) async fn reconnect(
+    opts: &mut ClientOpts,
+    bin: &Path,
+    cwd: &Path,
+    stopped: &mut watch::Receiver<bool>,
+) {
     let mut failures = 0u32;
     while !*stopped.borrow() {
-        let started = std::time::Instant::now();
-        let result = connection(&mut opts, &bin, &cwd, &mut stopped).await;
+        let mut connected_at = None;
+        let result = connection_once(opts, bin, cwd, stopped, &mut connected_at).await;
         if *stopped.borrow() {
             break;
         }
         let error = result.err().unwrap_or_else(|| "连接已结束".into());
         crate::log_err(&opts.data, &format!("runner: {error}"));
         eprintln!("rumi runner: {error}");
-        if started.elapsed() >= Duration::from_secs(8) {
+        if connected_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(8)) {
             failures = 0;
         }
         failures = failures.saturating_add(1);
-        let wait = Duration::from_millis(200u64 << failures.saturating_sub(1).min(5));
+        let wait = reconnect_delay(failures);
         tokio::select! {
             _ = stopped.changed() => {},
             _ = tokio::time::sleep(wait) => {},
         }
     }
-    signals.await??;
-    drop(lock);
-    Ok(())
 }
 
 async fn wait_stop() -> io::Result<()> {
@@ -322,10 +350,20 @@ pub(crate) async fn connection(
     cwd: &Path,
     stopped: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
+    connection_once(opts, bin, cwd, stopped, &mut None).await
+}
+
+async fn connection_once(
+    opts: &mut ClientOpts,
+    bin: &Path,
+    cwd: &Path,
+    stopped: &mut watch::Receiver<bool>,
+    connected_at: &mut Option<std::time::Instant>,
+) -> Result<(), String> {
     let mut name = login(opts)?;
     let sock = tokio::select! {
         _ = stopped.changed() => return Ok(()),
-        result = timeout(Duration::from_secs(10), TcpStream::connect((opts.host.as_str(), opts.port))) =>
+        result = timeout(CONNECT_TIMEOUT, TcpStream::connect((opts.host.as_str(), opts.port))) =>
             result.map_err(|_| "连接 hub 超时".to_string())?.map_err(|e| e.to_string())?,
     };
     sock.set_nodelay(true).map_err(|e| e.to_string())?;
@@ -350,16 +388,18 @@ pub(crate) async fn connection(
     write_msg(&mut write, &ClientMsg::McpConfig { config })
         .await
         .map_err(|e| e.to_string())?;
-    let hello = timeout(Duration::from_secs(10), read_msg::<ServerMsg>(&mut read))
-        .await
-        .map_err(|_| "hub 登录超时".to_string())?
-        .map_err(|e| e.to_string())?;
+    let hello = tokio::select! {
+        _ = stopped.changed() => return Ok(()),
+        result = timeout(CONNECT_TIMEOUT, read_msg::<ServerMsg>(&mut read)) =>
+            result.map_err(|_| "hub 登录超时".to_string())?.map_err(|e| e.to_string())?,
+    };
     let ServerMsg::Ok { backends: rows, .. } = hello else {
         return Err(match hello {
             ServerMsg::Err { message } => message,
             _ => "hub 未确认登录".into(),
         });
     };
+    *connected_at = Some(std::time::Instant::now());
     let snapshot = super::device::local_update_snapshot();
     write_msg(
         &mut write,
@@ -422,6 +462,10 @@ pub(crate) async fn connection(
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(30));
     heartbeat_tick.tick().await;
     let mut seen_target_sha = String::new();
+    let mut updates = JoinSet::new();
+    let mut probe = None;
+    let probe_deadline = tokio::time::sleep(CONNECT_TIMEOUT);
+    tokio::pin!(probe_deadline);
     let result = 'connection: loop {
         let incoming = read_msg::<ServerMsg>(&mut read);
         tokio::pin!(incoming);
@@ -429,6 +473,8 @@ pub(crate) async fn connection(
             tokio::select! {
                 biased;
                 _ = stopped.changed() => break 'connection Ok(()),
+                _ = &mut probe_deadline, if probe.is_some() =>
+                    break 'connection Err("hub 保活超时".into()),
                 msg = outgoing.recv() => {
                     if let Some(msg) = msg {
                         if let Err(error) = write_msg(&mut write, &msg).await {
@@ -455,56 +501,38 @@ pub(crate) async fn connection(
                         }
                     }
                 }
-                _ = update_tick.tick() => {
-                    let cwd_for_remote = cwd.to_path_buf();
-                    let target_sha = tokio::task::spawn_blocking(move || {
-                        super::device::origin_main_sha(&cwd_for_remote)
-                    }).await.map_err(|e| e.to_string())?;
-                    let target_sha = match target_sha {
-                        Ok(sha) => sha,
-                        Err(error) => {
-                            let local = super::device::local_update_snapshot();
-                            let _ = net.send(ClientMsg::DeviceStatus {
-                                sha: local.sha,
-                                update_state: "failed".into(),
-                                update_error: error,
-                            }).await;
-                            continue 'connection;
+                _ = update_tick.tick(), if updates.is_empty() => {
+                    let cwd = cwd.to_path_buf();
+                    let net = net.clone();
+                    let seen = seen_target_sha.clone();
+                    let busy = !running.jobs.is_empty();
+                    updates.spawn(async move { update_status(cwd, net, seen, busy).await });
+                }
+                done = updates.join_next(), if !updates.is_empty() => {
+                    match done {
+                        Some(Ok(Ok(sha))) => seen_target_sha = sha,
+                        Some(Ok(Err(error))) => {
+                            crate::log_err(&opts.data, &format!("runner 更新检查失败：{error}"));
                         }
-                    };
-                    if target_sha.is_empty() || target_sha == seen_target_sha {
-                        continue 'connection;
+                        Some(Err(error)) => {
+                            crate::log_err(&opts.data, &format!("runner 更新检查退出：{error}"));
+                        }
+                        None => {},
                     }
-                    seen_target_sha = target_sha.clone();
-                    let local = super::device::local_update_snapshot();
-                    if super::device::runtime_matches_target(&local.sha, &target_sha) {
-                        continue 'connection;
-                    }
-                    if !running.jobs.is_empty() {
-                        let _ = net.send(ClientMsg::DeviceStatus {
-                            sha: local.sha,
-                            update_state: "waiting".into(),
-                            update_error: "有运行中的任务，稍后更新".into(),
-                        }).await;
-                        continue 'connection;
-                    }
-                    let _ = net.send(ClientMsg::DeviceStatus {
-                        sha: local.sha.clone(),
-                        update_state: "updating".into(),
-                        update_error: String::new(),
-                    }).await;
-                    let cwd_for_update = cwd.to_path_buf();
-                    let target_for_update = target_sha.clone();
-                    let updated = tokio::task::spawn_blocking(move || {
-                        super::device::apply_origin_update(&cwd_for_update, &target_for_update)
-                    }).await.map_err(|e| e.to_string())?;
-                    let _ = net.send(ClientMsg::DeviceStatus {
-                        sha: updated.sha,
-                        update_state: updated.update_state,
-                        update_error: updated.update_error,
-                    }).await;
                 }
                 _ = heartbeat_tick.tick() => {
+                    let id = crate::protocol::nid();
+                    if let Err(error) = write_msg(&mut write, &ClientMsg::Devices {
+                        id: id.clone(),
+                        action: crate::protocol::DeviceAction::List,
+                        target: String::new(),
+                        text: String::new(),
+                        from: String::new(),
+                    }).await {
+                        break 'connection Err(error.to_string());
+                    }
+                    probe = Some(id);
+                    probe_deadline.as_mut().reset(tokio::time::Instant::now() + CONNECT_TIMEOUT);
                     let jobs: Vec<String> = running.jobs.keys().cloned().collect();
                     for job_id in jobs {
                         if let Err(error) = write_msg(&mut write, &ClientMsg::TaskEvent {
@@ -527,6 +555,16 @@ pub(crate) async fn connection(
                         Err(error) => break 'connection Err(error.to_string()),
                     };
                     match msg {
+                        ServerMsg::DeviceReply { id, result, error }
+                            if probe.as_deref() == Some(id.as_str()) => {
+                            if let Some(error) = error {
+                                break 'connection Err(format!("hub 保活失败：{error}"));
+                            }
+                            if result.is_none() {
+                                break 'connection Err("hub 保活响应缺少结果".into());
+                            }
+                            probe = None;
+                        }
                         ServerMsg::Name { name: renamed } => {
                             if !crate::protocol::valid_name(&renamed)
                                 || crate::protocol::is_rumi(&renamed)
@@ -659,6 +697,70 @@ pub(crate) async fn connection(
     result
 }
 
+async fn update_status(
+    cwd: PathBuf,
+    net: mpsc::Sender<ClientMsg>,
+    seen: String,
+    busy: bool,
+) -> Result<String, String> {
+    let cwd_for_remote = cwd.clone();
+    let target =
+        tokio::task::spawn_blocking(move || super::device::origin_main_sha(&cwd_for_remote))
+            .await
+            .map_err(|e| e.to_string())?;
+    let local = super::device::local_update_snapshot();
+    let target = match target {
+        Ok(sha) => sha,
+        Err(error) => {
+            net.send(ClientMsg::DeviceStatus {
+                sha: local.sha,
+                update_state: "failed".into(),
+                update_error: error.clone(),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            return Err(error);
+        }
+    };
+    if target.is_empty() || target == seen {
+        return Ok(seen);
+    }
+    if super::device::runtime_matches_target(&local.sha, &target) {
+        return Ok(target);
+    }
+    if busy {
+        net.send(ClientMsg::DeviceStatus {
+            sha: local.sha,
+            update_state: "waiting".into(),
+            update_error: "有运行中的任务，稍后更新".into(),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        return Ok(seen);
+    }
+    net.send(ClientMsg::DeviceStatus {
+        sha: local.sha,
+        update_state: "updating".into(),
+        update_error: String::new(),
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let target_for_update = target.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        super::device::apply_origin_update(&cwd, &target_for_update)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    net.send(ClientMsg::DeviceStatus {
+        sha: updated.sha,
+        update_state: updated.update_state,
+        update_error: updated.update_error,
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
 pub(crate) fn service(kind: &str, opts: &ClientOpts) -> Result<String, Box<dyn std::error::Error>> {
     let name = login(opts)?;
     let exe = std::env::current_exe()?;
@@ -700,7 +802,7 @@ pub(crate) fn service(kind: &str, opts: &ClientOpts) -> Result<String, Box<dyn s
                 <key>WorkingDirectory</key><string>{}</string>\n\
                 <key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string>\
                 <key>PATH</key><string>{}</string></dict>\n\
-                <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n</dict></plist>\n",
+                <key>RunAtLoad</key><true/>\n</dict></plist>\n",
                 xml(&cwd.display().to_string()),
                 xml(&PathBuf::from(home).display().to_string()),
                 xml(&std::env::var("PATH")?)
@@ -752,6 +854,8 @@ mod tests {
         };
         let launchd = service("launchd", &opts).unwrap();
         let systemd = service("systemd", &opts).unwrap();
+        assert!(launchd.contains("<key>RunAtLoad</key><true/>"));
+        assert!(!launchd.contains("KeepAlive"));
         assert!(launchd.contains(&std::env::current_exe().unwrap().display().to_string()));
         assert!(launchd.contains("fiction &amp; space % $path"));
         assert!(systemd.contains("fiction & space %% $$path"));
@@ -761,6 +865,296 @@ mod tests {
             assert!(!config.contains(&opts.host));
         }
         assert!(service("fiction-unsupported", &opts).is_err());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    fn options(data: &Path, port: u16) -> ClientOpts {
+        ClientOpts {
+            host: std::net::Ipv4Addr::LOCALHOST.to_string(),
+            port,
+            token: String::new(),
+            name: Some("fiction-runner-owner".into()),
+            data: data.to_path_buf(),
+            edit: true,
+            accept_dm: true,
+            allow_tools: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_same_data_duplicate_start_is_rejected_and_lock_releases() {
+        let data = crate::test_util::scratch();
+        let first = instance_lock(&data).unwrap();
+        let error = run(options(&data, 0)).await.unwrap_err().to_string();
+        assert!(error.contains("已有 runner"), "{error}");
+        drop(first);
+        let next = instance_lock(&data).unwrap();
+        assert!(instance_lock(&data).is_err());
+        drop(next);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn runner_reconnect_backoff_is_exponential_and_capped() {
+        assert_eq!(
+            (1..=8).map(reconnect_delay).collect::<Vec<_>>(),
+            [200, 400, 800, 1600, 3200, 6400, 6400, 6400].map(Duration::from_millis)
+        );
+        assert_eq!(reconnect_delay(u32::MAX), Duration::from_millis(6400));
+    }
+
+    async fn accept_join(listener: &tokio::net::TcpListener) -> TcpStream {
+        let (mut socket, _) = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("runner did not reconnect")
+            .unwrap();
+        let msg = read_msg::<ClientMsg>(&mut socket).await.unwrap();
+        assert!(matches!(msg, ClientMsg::Join {
+            name, device, session, editor: true, ..
+        } if name == "fiction-runner-owner"
+            && device == "fiction-runner-device" && session == SESSION));
+        assert!(matches!(
+            read_msg::<ClientMsg>(&mut socket).await.unwrap(),
+            ClientMsg::McpConfig { .. }
+        ));
+        socket
+    }
+
+    fn hello() -> ServerMsg {
+        ServerMsg::Ok {
+            name: "fiction-runner-owner".into(),
+            active_jobs: None,
+            peers: Vec::new(),
+            agents: Vec::new(),
+            room: Vec::new(),
+            dm: Vec::new(),
+            owned: Vec::new(),
+            devices: Vec::new(),
+            backends: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_reconnects_after_refusal_early_eof_and_login_timeout() {
+        use tokio::io::AsyncWriteExt;
+
+        let data = crate::test_util::scratch();
+        std::fs::write(data.join("device"), "fiction-runner-device").unwrap();
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let mut opts = options(&data, addr.port());
+        let (stop, mut stopped) = watch::channel(false);
+        let cwd = data.clone();
+        let process = tokio::spawn(async move {
+            reconnect(&mut opts, Path::new("/fiction/unused"), &cwd, &mut stopped).await;
+        });
+        timeout(Duration::from_secs(2), async {
+            while !data.join("error.log").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial connection refusal was not logged");
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let mut first = accept_join(&listener).await;
+        first.write_all(&[1, 0]).await.unwrap();
+        drop(first);
+        let stalled = accept_join(&listener).await;
+        let (mut recovered, _) =
+            timeout(CONNECT_TIMEOUT + Duration::from_secs(3), listener.accept())
+                .await
+                .expect("login timeout did not trigger reconnect")
+                .unwrap();
+        let join = read_msg::<ClientMsg>(&mut recovered).await.unwrap();
+        assert!(matches!(join, ClientMsg::Join { name, device, session, .. }
+            if name == "fiction-runner-owner" && device == "fiction-runner-device" && session == SESSION));
+        read_msg::<ClientMsg>(&mut recovered).await.unwrap();
+        crate::wire::write_msg(&mut recovered, &hello())
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_msg::<ClientMsg>(&mut recovered).await.unwrap(),
+            ClientMsg::DeviceStatus { .. }
+        ));
+        crate::wire::write_msg(
+            &mut recovered,
+            &ServerMsg::DevicePing {
+                id: "fiction-recovered".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let pong = timeout(
+            Duration::from_secs(2),
+            read_msg::<ClientMsg>(&mut recovered),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(pong, ClientMsg::DevicePong { id } if id == "fiction-recovered"));
+        stop.send(true).unwrap();
+        timeout(Duration::from_secs(2), process)
+            .await
+            .unwrap()
+            .unwrap();
+        let log = std::fs::read_to_string(data.join("error.log")).unwrap();
+        assert!(log.contains("early eof"), "{log}");
+        assert!(log.contains("hub 登录超时"), "{log}");
+        drop(stalled);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn runner_update_fetch_does_not_block_transport_or_discard_partial_frame() {
+        use tokio::io::AsyncWriteExt;
+
+        let data = crate::test_util::scratch();
+        std::fs::write(data.join("device"), "fiction-runner-device").unwrap();
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let http = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let remote = format!("http://{}/fiction.git", http.local_addr().unwrap());
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["remote", "add", "origin", &remote],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(&data)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let mut opts = options(&data, listener.local_addr().unwrap().port());
+        let (stop, mut stopped) = watch::channel(false);
+        let cwd = data.clone();
+        let process = tokio::spawn(async move {
+            connection(&mut opts, Path::new("/fiction/unused"), &cwd, &mut stopped).await
+        });
+        let mut socket = accept_join(&listener).await;
+        crate::wire::write_msg(&mut socket, &hello()).await.unwrap();
+        assert!(matches!(
+            read_msg::<ClientMsg>(&mut socket).await.unwrap(),
+            ClientMsg::DeviceStatus { .. }
+        ));
+        let frame = crate::wire::frame_of(&ServerMsg::DevicePing {
+            id: "fiction-fragmented".into(),
+        })
+        .unwrap();
+        socket.write_all(&frame[..2]).await.unwrap();
+        let (mut fetch, _) = timeout(Duration::from_secs(35), http.accept())
+            .await
+            .expect("runner did not start update fetch")
+            .unwrap();
+        socket.write_all(&frame[2..]).await.unwrap();
+        let pong = timeout(Duration::from_secs(2), async {
+            loop {
+                match read_msg::<ClientMsg>(&mut socket).await.unwrap() {
+                    ClientMsg::Devices { id, .. } => {
+                        crate::wire::write_msg(
+                            &mut socket,
+                            &ServerMsg::DeviceReply {
+                                id,
+                                result: Some(serde_json::json!({})),
+                                error: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    msg => break msg,
+                }
+            }
+        })
+        .await
+        .expect("git fetch blocked runner transport");
+        assert!(matches!(pong, ClientMsg::DevicePong { id } if id == "fiction-fragmented"));
+        fetch
+            .write_all(
+                b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        drop(fetch);
+        let status = timeout(Duration::from_secs(3), read_msg::<ClientMsg>(&mut socket))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(status, ClientMsg::DeviceStatus { update_state, .. }
+            if update_state == "failed")
+        );
+        stop.send(true).unwrap();
+        timeout(Duration::from_secs(2), process)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn runner_unresponsive_hub_probe_times_out_and_reconnects() {
+        let data = crate::test_util::scratch();
+        std::fs::write(data.join("device"), "fiction-runner-device").unwrap();
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mut opts = options(&data, listener.local_addr().unwrap().port());
+        let (stop, mut stopped) = watch::channel(false);
+        let cwd = data.clone();
+        let process = tokio::spawn(async move {
+            reconnect(&mut opts, Path::new("/fiction/unused"), &cwd, &mut stopped).await;
+        });
+        let mut stalled = accept_join(&listener).await;
+        crate::wire::write_msg(&mut stalled, &hello())
+            .await
+            .unwrap();
+        read_msg::<ClientMsg>(&mut stalled).await.unwrap();
+        timeout(Duration::from_secs(35), async {
+            loop {
+                if matches!(
+                    read_msg::<ClientMsg>(&mut stalled).await.unwrap(),
+                    ClientMsg::Devices { .. }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("runner did not probe idle hub");
+        let (mut recovered, _) =
+            timeout(CONNECT_TIMEOUT + Duration::from_secs(3), listener.accept())
+                .await
+                .expect("unresponsive hub did not trigger reconnect")
+                .unwrap();
+        assert!(
+            matches!(read_msg::<ClientMsg>(&mut recovered).await.unwrap(),
+            ClientMsg::Join { name, device, session, .. }
+                if name == "fiction-runner-owner" && device == "fiction-runner-device" && session == SESSION)
+        );
+        read_msg::<ClientMsg>(&mut recovered).await.unwrap();
+        crate::wire::write_msg(&mut recovered, &hello())
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_msg::<ClientMsg>(&mut recovered).await.unwrap(),
+            ClientMsg::DeviceStatus { .. }
+        ));
+        stop.send(true).unwrap();
+        timeout(Duration::from_secs(2), process)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(std::fs::read_to_string(data.join("error.log"))
+            .unwrap()
+            .contains("hub 保活超时"));
         std::fs::remove_dir_all(data).unwrap();
     }
 }
