@@ -3,6 +3,7 @@
 //! 派发连接不进 peers，不写进入/离开。任务全文进 Job，通知过长会截断。
 
 use std::io::{self, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rumi_core::client::Client;
@@ -32,6 +33,7 @@ pub(crate) fn exit_code(end: WaitEnd) -> i32 {
 #[derive(Debug)]
 struct SendOpts {
     from: String,
+    from_explicit: bool,
     runner: Option<String>,
     device: Option<String>,
     dm: Option<String>,
@@ -92,6 +94,7 @@ where
     S: AsRef<str>,
 {
     let mut from = DEFAULT_SOURCE.to_string();
+    let mut from_explicit = false;
     let mut runner = None;
     let mut device = None;
     let mut dm = None;
@@ -118,7 +121,10 @@ where
         let a = a.as_ref();
         match a {
             "-h" | "--help" => help = true,
-            "--from" => from = next_flag(&mut it, "--from")?,
+            "--from" => {
+                from = next_flag(&mut it, "--from")?;
+                from_explicit = true;
+            }
             // Runner targets (including rumi aliases) are resolved by the hub, not seat validation.
             "--to" => runner = Some(next_flag(&mut it, "--to")?),
             "--device" => {
@@ -265,6 +271,7 @@ where
     };
     Ok(Parsed::Send(SendOpts {
         from,
+        from_explicit,
         runner,
         device,
         dm,
@@ -628,10 +635,11 @@ async fn execute(opts: SendOpts) -> i32 {
             Err(e) => return fail(e),
         }
     };
+    let from = reuse_from_for_aide_session(&data, &runner, &text, &opts.from, opts.from_explicit);
     if let Err(e) = client
         .assign_task_with(
             &text,
-            &opts.from,
+            &from,
             Some(runner.clone()),
             opts.dm.clone(),
             Some(opts.loop_on),
@@ -645,8 +653,8 @@ async fn execute(opts: SendOpts) -> i32 {
         return fail(e);
     }
     let mut watch = Watch {
-        from: opts.from.clone(),
-        prefix: received_prefix(&opts.from),
+        from: from.clone(),
+        prefix: received_prefix(&from),
         runner,
         dm: opts.dm,
         job_id: None,
@@ -658,6 +666,7 @@ async fn execute(opts: SendOpts) -> i32 {
         if opts.no_wait && watch.acked {
             return exit_code(WaitEnd::Done);
         }
+
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return timed_out();
@@ -682,6 +691,43 @@ async fn execute(opts: SendOpts) -> i32 {
             Step::Reject(message) => return fail(message),
         }
     }
+}
+
+fn reuse_from_for_aide_session(
+    data: &Path,
+    runner: &str,
+    text: &str,
+    from: &str,
+    from_explicit: bool,
+) -> String {
+    use crate::jobs::task::TaskStatus;
+    if from_explicit || from != DEFAULT_SOURCE {
+        return from.to_string();
+    }
+    let Some((session_id, _)) = aide_session_link(text) else {
+        return from.to_string();
+    };
+    let mut records: Vec<_> = crate::jobs::task::list(data)
+        .into_iter()
+        .filter(|record| {
+            !record.deleted
+                && record.runner == runner
+                && matches!(
+                    record.status,
+                    TaskStatus::Queued | TaskStatus::Running | TaskStatus::Paused
+                )
+                && record
+                    .aide_sessions
+                    .iter()
+                    .any(|session| session.session_id == session_id)
+        })
+        .collect();
+    records.sort_by_key(|record| record.updated_ms);
+    records
+        .pop()
+        .map(|record| record.source.from)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| from.to_string())
 }
 
 async fn hello(client: &mut Client) -> Result<Vec<String>, String> {
@@ -1070,6 +1116,41 @@ mod tests {
     }
 
     #[test]
+    fn reuse_from_for_aide_session_prefers_existing_task_source() {
+        let data = crate::test_util::scratch();
+        let event = crate::jobs::task::JobEvent {
+            id: "fictional-root",
+            from: "永杰",
+            runner: "fictional-runner",
+            phase: "inflight",
+            kind: "task",
+            scope: "room",
+            text: "AIDE 卡\nhttps://aide.maxiot.com/?tenantCode=TNT&code=WKS_1&sessionId=SES_BIND",
+            ..Default::default()
+        };
+        let mut record = crate::jobs::task::on_job(&data, &event).unwrap();
+        record.status = crate::jobs::task::TaskStatus::Running;
+        crate::jobs::task::save(&data, &record).unwrap();
+        let from = reuse_from_for_aide_session(
+            &data,
+            "fictional-runner",
+            "继续处理 https://aide.maxiot.com/?tenantCode=TNT&code=WKS_1&sessionId=SES_BIND",
+            DEFAULT_SOURCE,
+            false,
+        );
+        assert_eq!(from, "永杰");
+        let kept = reuse_from_for_aide_session(
+            &data,
+            "fictional-runner",
+            "继续处理 https://aide.maxiot.com/?tenantCode=TNT&code=WKS_1&sessionId=SES_BIND",
+            "手工来源",
+            true,
+        );
+        assert_eq!(kept, "手工来源");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn infer_aide_card_from_brief_falls_back_to_pending_fields() {
         let aide = infer_aide_card_from_brief("帮我在 AIDE 里看一下这个问题");
         assert_eq!(aide.goal, "帮我在 AIDE 里看一下这个问题");
@@ -1276,6 +1357,7 @@ mod tests {
     fn opts(port: u16, data: &Path, text: &str) -> SendOpts {
         SendOpts {
             from: "Grok Bot".into(),
+            from_explicit: false,
             runner: None,
             device: None,
             dm: None,
