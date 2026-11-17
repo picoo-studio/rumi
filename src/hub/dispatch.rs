@@ -660,8 +660,12 @@ impl Inner {
                 } else {
                     Some(raw)
                 };
-                let runner = match self.resolve_runner_for_resources(hinted.as_deref(), &resources)
-                {
+                let runner = match self.resolve_runner_for_sender(
+                    name,
+                    &text,
+                    hinted.as_deref(),
+                    &resources,
+                ) {
                     Ok(runner) => runner,
                     Err(message) => {
                         self.send_to(name, &ServerMsg::Err { message });
@@ -875,9 +879,10 @@ impl Inner {
                     return name.to_string();
                 }
                 let raw = runner.filter(|r| !r.trim().is_empty());
+                let unqualified = raw.as_deref().is_none_or(|runner| !runner.contains('/'));
                 let runner = if ask {
                     if let Some(explicit) = raw.as_deref() {
-                        match self.resolve_runner_for_resources(Some(explicit), &[]) {
+                        match self.resolve_runner_for_sender(name, &text, Some(explicit), &[]) {
                             Ok(runner) => runner,
                             Err(message) => {
                                 self.send_to(name, &ServerMsg::Err { message });
@@ -927,7 +932,11 @@ impl Inner {
                     return name.to_string();
                 }
                 let rumi_edit = ask && crate::protocol::is_rumi(&runner);
-                if ask && !rumi_edit && self.runner_host(&runner).is_none() {
+                if ask
+                    && !rumi_edit
+                    && self.runner_host(&runner).is_none()
+                    && !(unqualified && crate::protocol::is_device_agent_target(&runner))
+                {
                     self.send_to(
                         name,
                         &ServerMsg::Err {
@@ -1633,7 +1642,7 @@ impl Inner {
         host: &str,
         text: &str,
     ) -> Result<(Option<String>, bool), String> {
-        if let Some(explicit) = self.explicit_runner_hint_from_text(text)? {
+        if let Some(explicit) = self.explicit_runner_hint_from_text(host, text)? {
             return Ok((Some(explicit), false));
         }
         if let Some(device) = self.link_device_hint(host, text)? {
@@ -1660,7 +1669,11 @@ impl Inner {
         ))
     }
 
-    fn explicit_runner_hint_from_text(&self, text: &str) -> Result<Option<String>, String> {
+    fn explicit_runner_hint_from_text(
+        &self,
+        host: &str,
+        text: &str,
+    ) -> Result<Option<String>, String> {
         let Some(address) = text.trim_start().strip_prefix('@') else {
             return Ok(None);
         };
@@ -1682,10 +1695,8 @@ impl Inner {
         } else {
             token.to_string()
         };
-        if self.resolve_runner(Some(candidate.as_str())).is_err() {
-            return Err(format!("显式 @{} 无法解析为可执行目标", token));
-        }
-        Ok(Some(candidate))
+        self.resolve_runner_for_sender(host, text, Some(&candidate), &[])
+            .map(Some)
     }
 
     fn link_device_hint(&self, host: &str, text: &str) -> Result<Option<String>, String> {
@@ -1799,7 +1810,7 @@ impl Inner {
         explicit: Option<&str>,
         resources: &[String],
     ) -> Result<String, String> {
-        if let Some(mounted) = self.resolve_explicit_mount_runner(explicit)? {
+        if let Some(mounted) = self.resolve_explicit_mount_runner(explicit, None)? {
             return Ok(mounted);
         }
         if let Some((owner, device, agent)) = explicit.and_then(crate::protocol::device_agent_parts)
@@ -1865,9 +1876,35 @@ impl Inner {
         )
     }
 
+    fn resolve_runner_for_sender(
+        &self,
+        host: &str,
+        text: &str,
+        explicit: Option<&str>,
+        resources: &[String],
+    ) -> Result<String, String> {
+        let explicit = explicit.map(str::trim);
+        if explicit.is_some_and(|name| {
+            !name.contains('/') && !crate::protocol::is_rumi(name) && self.mounts.contains_key(name)
+        }) {
+            let identity = match self.link_device_hint(host, text)? {
+                Some(device) => Some(device),
+                None => self.identity_device_hint(host, text)?,
+            };
+            let preferred = identity
+                .as_deref()
+                .or_else(|| self.seats.get(host).map(|seat| seat.device.as_str()));
+            if let Some(mounted) = self.resolve_explicit_mount_runner(explicit, preferred)? {
+                return Ok(mounted);
+            }
+        }
+        self.resolve_runner_for_resources(explicit, resources)
+    }
+
     fn resolve_explicit_mount_runner(
         &self,
         explicit: Option<&str>,
+        preferred_device: Option<&str>,
     ) -> Result<Option<String>, String> {
         let Some(name) = explicit
             .map(str::trim)
@@ -1886,12 +1923,36 @@ impl Inner {
             .collect();
         devices.sort();
         devices.dedup();
+        if let Some(device) = preferred_device.filter(|device| devices.iter().any(|d| d == device))
+        {
+            return self.resolve_device_runner(device, name).map(Some);
+        }
+        let backends = self.device_backends();
+        let online: Vec<_> = devices
+            .iter()
+            .filter(|device| {
+                backends.iter().any(|backend| {
+                    crate::protocol::device_agent_parts(&backend.name)
+                        .is_some_and(|(_, candidate, agent)| candidate == **device && agent == name)
+                })
+            })
+            .collect();
+        if let [device] = online.as_slice() {
+            return self.resolve_device_runner(device, name).map(Some);
+        }
         match devices.as_slice() {
             [] => Ok(None),
             [device] => self.resolve_device_runner(device, name).map(Some),
             _ => Err(format!(
-                "执行者 {name} 挂载在多个设备：{}；请显式指定 */设备/{name}",
-                devices.join(", ")
+                "执行者 {name} 挂载在多个设备；请显式指定：{}",
+                devices
+                    .iter()
+                    .map(|device| format!(
+                        "@{}",
+                        crate::protocol::device_agent_target("*", device, name)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )),
         }
     }
@@ -2188,6 +2249,231 @@ mod runner_selection_tests {
             let job = inner.jobs.values().next().expect("job queued");
             assert_eq!(job.runner, expected);
             assert_eq!(job_host(job), mounted);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    fn mount_mention_worker(inner: &mut Inner, host: &str) {
+        std::fs::create_dir_all(inner.data.join("agents")).unwrap();
+        std::fs::write(inner.data.join("agents/fiction-worker.md"), "fiction duty").unwrap();
+        let mount = crate::agent::backends::Mount {
+            owner: inner.person_of(host),
+            cwd: String::new(),
+            context: String::new(),
+        };
+        inner.mounts.insert("fiction-worker".into(), mount.clone());
+        inner.register_device_mount(host, "fiction-worker", &mount);
+    }
+
+    #[tokio::test]
+    async fn mounted_mention_prefers_sender_device() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let sender = join(&mut inner, "fiction-copper");
+            let remote = join(&mut inner, "fiction-indigo");
+            mount_mention_worker(&mut inner, &sender);
+            mount_mention_worker(&mut inner, &remote);
+            let expected =
+                crate::protocol::device_agent_target("*", "fiction-copper", "fiction-worker");
+            for runner in [None, Some("fiction-worker".into())] {
+                inner.on_client(
+                    &sender,
+                    ClientMsg::Say {
+                        text: format!("@fiction-worker inspect {}", nid()),
+                        ask: true,
+                        runner,
+                        id: String::new(),
+                    },
+                );
+            }
+            task_text(&mut inner, &sender, "fiction-worker", "inspect task", &[]);
+            assert_eq!(inner.jobs.len(), 3);
+            assert!(inner.jobs.values().all(|job| job.runner == expected));
+            assert!(inner.jobs.values().all(|job| job_host(job) == sender));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mounted_mention_uses_only_online_mount_without_local_mount() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let sender = join(&mut inner, "fiction-copper");
+            let offline = join(&mut inner, "fiction-indigo");
+            let online = join(&mut inner, "fiction-silver");
+            mount_mention_worker(&mut inner, &offline);
+            mount_mention_worker(&mut inner, &online);
+            inner.drop_peer(&offline, None);
+            let expected =
+                crate::protocol::device_agent_target("*", "fiction-silver", "fiction-worker");
+            for runner in [None, Some("fiction-worker".into())] {
+                inner.on_client(
+                    &sender,
+                    ClientMsg::Say {
+                        text: format!("@fiction-worker inspect {}", nid()),
+                        ask: true,
+                        runner,
+                        id: String::new(),
+                    },
+                );
+            }
+            task_text(&mut inner, &sender, "fiction-worker", "inspect task", &[]);
+            assert_eq!(inner.jobs.len(), 3);
+            assert!(inner.jobs.values().all(|job| job.runner == expected));
+            assert!(inner.jobs.values().all(|job| job_host(job) == online));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mounted_mention_ambiguity_lists_completable_candidates() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let sender = join(&mut inner, "fiction-copper");
+            for device in ["fiction-indigo", "fiction-silver"] {
+                let host = join(&mut inner, device);
+                mount_mention_worker(&mut inner, &host);
+            }
+            for runner in [None, Some("fiction-worker".into())] {
+                inner.on_client(
+                    &sender,
+                    ClientMsg::Say {
+                        text: "@fiction-worker inspect".into(),
+                        ask: true,
+                        runner,
+                        id: String::new(),
+                    },
+                );
+            }
+            assert!(inner.jobs.is_empty());
+            let outbox = inner.clients[&sender].inner.lock().unwrap();
+            let errors: Vec<_> = outbox
+                .q
+                .iter()
+                .filter_map(|frame| {
+                    match serde_json::from_slice::<ServerMsg>(&frame.frame[4..]).unwrap() {
+                        ServerMsg::Err { message } => Some(message),
+                        _ => None,
+                    }
+                })
+                .collect();
+            assert_eq!(errors.len(), 2);
+            for error in errors {
+                assert!(
+                    error.contains("@*/fiction-indigo/fiction-worker"),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("@*/fiction-silver/fiction-worker"),
+                    "{error}"
+                );
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mounted_mention_explicit_device_overrides_sender() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let sender = join(&mut inner, "fiction-copper");
+            let remote = join(&mut inner, "fiction-indigo");
+            mount_mention_worker(&mut inner, &sender);
+            mount_mention_worker(&mut inner, &remote);
+            let expected =
+                crate::protocol::device_agent_target("*", "fiction-indigo", "fiction-worker");
+            for runner in [None, Some(expected.clone())] {
+                inner.on_client(
+                    &sender,
+                    ClientMsg::Say {
+                        text: format!("@{expected} inspect {}", nid()),
+                        ask: true,
+                        runner,
+                        id: String::new(),
+                    },
+                );
+            }
+            task_text(&mut inner, &sender, &expected, "inspect task", &[]);
+            assert_eq!(inner.jobs.len(), 3);
+            assert!(inner.jobs.values().all(|job| job.runner == expected));
+            assert!(inner.jobs.values().all(|job| job_host(job) == remote));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mounted_mention_identity_waits_for_offline_holder() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let sender = join(&mut inner, "fiction-copper");
+            let holder = join(&mut inner, "fiction-indigo");
+            mount_mention_worker(&mut inner, &sender);
+            mount_mention_worker(&mut inner, &holder);
+            crate::client::device::set_device_mcp_servers(
+                &data,
+                "fiction-indigo",
+                vec!["fiction-login".into()],
+            )
+            .unwrap();
+            inner.drop_peer(&holder, None);
+            let expected =
+                crate::protocol::device_agent_target("*", "fiction-indigo", "fiction-worker");
+            for runner in [None, Some("fiction-worker".into())] {
+                inner.on_client(
+                    &sender,
+                    ClientMsg::Say {
+                        text: format!("@fiction-worker inspect fiction-login {}", nid()),
+                        ask: true,
+                        runner,
+                        id: String::new(),
+                    },
+                );
+            }
+            task_text(
+                &mut inner,
+                &sender,
+                "fiction-worker",
+                "inspect fiction-login task",
+                &[],
+            );
+            assert_eq!(inner.jobs.len(), 3);
+            let now = now_ms();
+            for job in inner.jobs.values_mut() {
+                job.accepted_ms = now.saturating_sub(OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT + 1);
+                job.offline_since_ms = Some(job.accepted_ms);
+            }
+            inner.apply_offline_queue_timeout(now, 1_000);
+            assert!(inner
+                .jobs
+                .values()
+                .all(|job| job.runner == expected && job.life == Life::Queued));
+            for job in inner.jobs.values() {
+                assert!(inner.waiting_reason(job).unwrap().contains("不改派"));
+            }
+            let wrong =
+                crate::protocol::device_agent_target("*", "fiction-copper", "fiction-worker");
+            task_text(&mut inner, &sender, &wrong, "inspect fiction-login", &[]);
+            assert_eq!(inner.jobs.len(), 3);
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
