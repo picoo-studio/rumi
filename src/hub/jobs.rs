@@ -891,11 +891,178 @@ impl Inner {
         ) {
             return;
         }
+        let merge_runner = if runner.contains('/') {
+            runner
+        } else if flags.rumi || crate::protocol::is_rumi(runner) {
+            RUMI
+        } else {
+            runner
+        };
+        if !chat
+            && self.merge_similar_task(
+                name,
+                merge_runner,
+                scope,
+                who,
+                to.as_deref(),
+                &text,
+                &flags.submission_id,
+            )
+        {
+            return;
+        }
         if let Some(job_id) = self.assign(runner, scope, who, to, text, flags) {
             if let Some(reason) = fallback_reason.as_deref() {
                 self.note_fallback_reason(&job_id, reason);
             }
         }
+    }
+
+    fn merge_similar_task(
+        &mut self,
+        session: &str,
+        runner: &str,
+        scope: Scope,
+        asker: &str,
+        to: Option<&str>,
+        text: &str,
+        submission_id: &str,
+    ) -> bool {
+        use crate::jobs::task::{self, RequirementUpdate, TaskStatus};
+
+        let scope_name = if scope == Scope::Room { "room" } else { "dm" };
+        let mut candidates: Vec<_> = task::list(&self.data)
+            .into_iter()
+            .filter(|record| {
+                !record.deleted
+                    && record.source.from == asker
+                    && record.scope == scope_name
+                    && record.runner == runner
+                    && matches!(
+                        record.status,
+                        TaskStatus::Queued | TaskStatus::Running | TaskStatus::Paused
+                    )
+                    && (task::similar_request(&record.original_request, text)
+                        || record
+                            .requirement_updates
+                            .iter()
+                            .any(|update| task::similar_request(&update.text, text)))
+            })
+            .collect();
+        if candidates.len() != 1 {
+            return false;
+        }
+
+        let record = candidates.pop().unwrap();
+        let previous = record.clone();
+        let update = RequirementUpdate {
+            source: submission_id.to_string(),
+            round: record.requirement_updates.len().saturating_add(1) as u32,
+            text: text.to_string(),
+            acceptance: String::new(),
+        };
+        let merged = match task::merge_requirement(&self.data, &record.id, update) {
+            Ok(record) => record,
+            Err(message) => {
+                self.send_to(session, &ServerMsg::Err { message });
+                return true;
+            }
+        };
+
+        let mut related: Vec<_> = self
+            .jobs
+            .values()
+            .filter(|job| {
+                !job.foreground
+                    && !job.chat
+                    && job.review_of.is_empty()
+                    && task::owner(&self.data, &job.id).as_deref() == Some(&record.id)
+            })
+            .cloned()
+            .collect();
+        related.sort_by_key(|job| job.seq);
+
+        if let Some(job) = related.iter().rev().find(|job| job.life == Life::Queued) {
+            let id = job.id.clone();
+            let old_text = job.text.clone();
+            let old_goal = job.goal.clone();
+            let queued = self.jobs.get_mut(&id).unwrap();
+            queued.text = merged.goal.clone();
+            queued.goal = merged.goal.clone();
+            if let Err(message) = self.save_queue() {
+                let queued = self.jobs.get_mut(&id).unwrap();
+                queued.text = old_text;
+                queued.goal = old_goal;
+                if let Err(error) = task::save(&self.data, &previous) {
+                    crate::log_err(&self.data, &format!("归并回滚失败：{error}"));
+                }
+                self.send_to(session, &ServerMsg::Err { message });
+                return true;
+            }
+            self.remember_job(&id, "queued", "");
+        } else {
+            let mut flags = AskFlags::task(None);
+            if let Some(job) = related.iter().rev().find(|job| job.life == Life::Inflight) {
+                flags.parent = job.id.clone();
+                flags.iter = job.iter.saturating_add(1);
+                flags.loop_on = job.loop_on;
+                flags.loop_max = job.loop_max;
+                flags.loop_total = job.loop_total;
+                flags.watch = job.watch.clone();
+                flags.relay_path = job.relay_path.clone();
+                flags.edit = job.edit;
+                flags.rumi = job.rumi;
+            } else {
+                flags.parent = record.id.clone();
+            }
+            flags.task = true;
+            flags.managed = true;
+            flags.goal = Some(merged.goal.clone());
+            flags.priority = record.priority;
+            flags.resources = record.resources.clone();
+            flags.depends_on = record.depends_on.clone();
+            flags.submission_id = submission_id.to_string();
+            let followup = format!(
+                "同一任务新增要求：\n{text}\n\n完整任务目标：\n{}",
+                merged.goal
+            );
+            if self
+                .assign(
+                    runner,
+                    scope,
+                    asker,
+                    to.map(str::to_string),
+                    followup,
+                    flags,
+                )
+                .is_none()
+            {
+                if let Err(error) = task::save(&self.data, &previous) {
+                    crate::log_err(&self.data, &format!("归并回滚失败：{error}"));
+                }
+                return true;
+            }
+        }
+
+        let notice = format!("已并入 {}", record.id);
+        let ts = now_ms();
+        if scope == Scope::Room {
+            self.note(&notice);
+        } else if let Some(peer) = to {
+            self.push_dm(
+                asker,
+                peer,
+                Hist::Sys {
+                    text: notice.clone(),
+                    ts,
+                },
+            );
+            let message = ServerMsg::Sys { text: notice, ts };
+            self.send_person(asker, &message);
+            self.send_person(peer, &message);
+        }
+        self.publish_tasks();
+        true
     }
 
     pub(super) fn answer_task(
@@ -3524,6 +3691,166 @@ mod progress_query_tests {
         record.title = "merge-fiction-1".into();
         crate::jobs::task::save(&inner.data, &record).unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn similar_tasks_auto_merge_into_non_terminal_task() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            inner.clients.insert("fiction-owner".into(), Outbox::new());
+            inner
+                .clients
+                .insert("fiction-executor".into(), Outbox::new());
+            inner.start_independent(
+                "fiction-owner",
+                "fiction-owner",
+                "Current 页面三个点下方要空一行".into(),
+                "fiction-executor".into(),
+                None,
+                false,
+                crate::jobs::task::AUTO_PRIORITY,
+                vec![],
+                vec![],
+                None,
+            );
+            assert_eq!(crate::jobs::task::list(&data).len(), 1);
+            let first = crate::jobs::task::list(&data).pop().unwrap();
+            inner.start_independent(
+                "fiction-owner",
+                "fiction-owner",
+                "三个点上下都应该要一行".into(),
+                "fiction-executor".into(),
+                None,
+                false,
+                crate::jobs::task::AUTO_PRIORITY,
+                vec![],
+                vec![],
+                None,
+            );
+            let records = crate::jobs::task::list(&data);
+            assert_eq!(records.len(), 1);
+            let merged = &records[0];
+            assert_eq!(merged.id, first.id);
+            assert_eq!(merged.requirement_updates.len(), 1);
+            assert_eq!(merged.requirement_updates[0].text, "三个点上下都应该要一行");
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_merge_skips_different_asker_executor_or_terminal_task() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            inner.clients.insert("fiction-owner".into(), Outbox::new());
+            inner.clients.insert("fiction-peer".into(), Outbox::new());
+            inner
+                .clients
+                .insert("fiction-executor".into(), Outbox::new());
+            inner
+                .clients
+                .insert("fiction-other-executor".into(), Outbox::new());
+
+            inner.start_independent(
+                "fiction-owner",
+                "fiction-owner",
+                "Current 页面三个点下方要空一行".into(),
+                "fiction-executor".into(),
+                None,
+                false,
+                crate::jobs::task::AUTO_PRIORITY,
+                vec![],
+                vec![],
+                None,
+            );
+            assert_eq!(crate::jobs::task::list(&data).len(), 1);
+            inner.start_independent(
+                "fiction-peer",
+                "fiction-peer",
+                "三个点上下都应该要一行".into(),
+                "fiction-executor".into(),
+                None,
+                false,
+                crate::jobs::task::AUTO_PRIORITY,
+                vec![],
+                vec![],
+                None,
+            );
+            assert_eq!(crate::jobs::task::list(&data).len(), 2);
+
+            inner.start_independent(
+                "fiction-owner",
+                "fiction-owner",
+                "Current 页面三个点下方要空一行".into(),
+                "fiction-executor".into(),
+                None,
+                false,
+                crate::jobs::task::AUTO_PRIORITY,
+                vec![],
+                vec![],
+                None,
+            );
+            let before_executor_split = crate::jobs::task::list(&data).len();
+            inner.start_independent(
+                "fiction-owner",
+                "fiction-owner",
+                "三个点上下都应该要一行".into(),
+                "fiction-other-executor".into(),
+                None,
+                false,
+                crate::jobs::task::AUTO_PRIORITY,
+                vec![],
+                vec![],
+                None,
+            );
+            assert_eq!(
+                crate::jobs::task::list(&data).len(),
+                before_executor_split + 1
+            );
+
+            inner.start_independent(
+                "fiction-owner",
+                "fiction-owner",
+                "修复登录接口超时并补充重试".into(),
+                "fiction-executor".into(),
+                None,
+                false,
+                crate::jobs::task::AUTO_PRIORITY,
+                vec![],
+                vec![],
+                None,
+            );
+            let mut terminal_target = crate::jobs::task::list(&data)
+                .into_iter()
+                .find(|record| {
+                    record.source.from == "fiction-owner" && record.runner == "fiction-executor"
+                })
+                .unwrap();
+            terminal_target.status = crate::jobs::task::TaskStatus::Done;
+            crate::jobs::task::save(&data, &terminal_target).unwrap();
+            let before_terminal = crate::jobs::task::list(&data).len();
+            inner.start_independent(
+                "fiction-owner",
+                "fiction-owner",
+                "修复登录接口超时".into(),
+                "fiction-executor".into(),
+                None,
+                false,
+                crate::jobs::task::AUTO_PRIORITY,
+                vec![],
+                vec![],
+                None,
+            );
+            assert_eq!(crate::jobs::task::list(&data).len(), before_terminal + 1);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]
