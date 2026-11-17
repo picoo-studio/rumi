@@ -118,6 +118,15 @@ pub(crate) struct UpdateSnapshot {
     pub update_error: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RuntimeProcessInfo {
+    pub role: String,
+    pub pid: u32,
+    pub started_at: String,
+    pub build_commit: String,
+    pub official_runner: bool,
+}
+
 const BUILD_COMMIT: &str = env!("RUMI_BUILD_COMMIT");
 
 fn git_root_from_executable(executable: &Path) -> Option<PathBuf> {
@@ -209,6 +218,172 @@ fn source_head_sha(cwd: &Path) -> Result<String, String> {
     Ok(sha)
 }
 
+pub(crate) fn resolved_update_repo(cwd: &Path) -> PathBuf {
+    let executable = std::env::current_exe().ok();
+    resolve_update_repo(executable.as_deref(), cwd)
+}
+
+pub(crate) fn run_origin_update(cwd: &Path) -> Result<(UpdateSnapshot, String, PathBuf), String> {
+    let repo = resolved_update_repo(cwd);
+    let target_sha = origin_main_sha(&repo)?;
+    let snapshot = apply_origin_update(&repo, &target_sha);
+    if snapshot.update_state == "failed" {
+        return Err(snapshot.update_error);
+    }
+    Ok((snapshot, target_sha, repo))
+}
+
+pub(crate) fn current_source_head(cwd: &Path) -> Result<String, String> {
+    source_head_sha(cwd)
+}
+
+pub(crate) fn release_binary_path(repo: &Path) -> PathBuf {
+    let exe = if cfg!(windows) { "rumi.exe" } else { "rumi" };
+    repo.join("target").join("release").join(exe)
+}
+
+pub(crate) fn release_binary_mtime_ms(repo: &Path) -> Result<u128, String> {
+    let path = release_binary_path(repo);
+    let meta = std::fs::metadata(&path)
+        .map_err(|error| format!("读取 {} 失败：{error}", path.display()))?;
+    let modified = meta
+        .modified()
+        .map_err(|error| format!("读取 {} mtime 失败：{error}", path.display()))?;
+    modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .map_err(|error| format!("读取 {} mtime 失败：{error}", path.display()))
+}
+
+pub(crate) fn collect_runtime_processes(default_data: &Path) -> Vec<RuntimeProcessInfo> {
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,lstart=,command="])
+        .output();
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid_text) = parts.next() else {
+            continue;
+        };
+        let Ok(pid) = pid_text.parse::<u32>() else {
+            continue;
+        };
+        let started_tokens: Vec<&str> = parts.by_ref().take(5).collect();
+        if started_tokens.len() != 5 {
+            continue;
+        }
+        let command_text = parts.collect::<Vec<_>>().join(" ");
+        if command_text.is_empty() {
+            continue;
+        }
+        let role = if command_has_subcommand(&command_text, "serve") {
+            "hub"
+        } else if command_has_subcommand(&command_text, "runner") {
+            "runner"
+        } else {
+            continue;
+        };
+        let official_runner =
+            role == "runner" && runner_targets_official_hub(&command_text, default_data);
+        rows.push(RuntimeProcessInfo {
+            role: role.to_string(),
+            pid,
+            started_at: started_tokens.join(" "),
+            build_commit: process_build_commit(&command_text),
+            official_runner,
+        });
+    }
+    rows
+}
+
+fn process_build_commit(command: &str) -> String {
+    let Some(exe) = command.split_whitespace().next() else {
+        return "unknown".into();
+    };
+    let output = Command::new(exe).arg("--version").output();
+    let Ok(output) = output else {
+        return "unknown".into();
+    };
+    if !output.status.success() {
+        return "unknown".into();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    extract_build_commit(&text).unwrap_or_else(|| "unknown".into())
+}
+
+fn extract_build_commit(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        if let Some((_, tail)) = token.rsplit_once('.') {
+            if is_hex_commit(tail) {
+                return Some(short_sha(tail));
+            }
+        }
+        if is_hex_commit(token) {
+            return Some(short_sha(token));
+        }
+    }
+    None
+}
+
+fn is_hex_commit(text: &str) -> bool {
+    let trimmed = text.trim_matches(|c: char| !c.is_ascii_hexdigit());
+    !trimmed.is_empty()
+        && trimmed.len() >= 7
+        && trimmed.chars().all(|c| c.is_ascii_hexdigit())
+        && trimmed == text
+}
+
+fn command_has_subcommand(command: &str, subcommand: &str) -> bool {
+    command
+        .split_whitespace()
+        .skip(1)
+        .any(|token| token == subcommand)
+}
+
+fn runner_targets_official_hub(command: &str, default_data: &Path) -> bool {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let host = option_arg(&tokens, "--host").or_else(|| {
+        let data_dir = option_arg(&tokens, "--data")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_data.to_path_buf());
+        load_preferred_hub(&data_dir).ok().and_then(|hub| hub.host)
+    });
+    host.as_deref().is_some_and(|host| !is_loopback_host(host))
+}
+
+fn option_arg(tokens: &[&str], flag: &str) -> Option<String> {
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let token = tokens[index];
+        if token == flag {
+            if let Some(value) = tokens.get(index + 1) {
+                return Some((*value).to_string());
+            }
+            return None;
+        }
+        if let Some(value) = token.strip_prefix(&(flag.to_string() + "=")) {
+            return Some(value.to_string());
+        }
+        index += 1;
+    }
+    None
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let normalized = host
+        .trim()
+        .trim_matches(&['[', ']'][..])
+        .to_ascii_lowercase();
+    matches!(normalized.as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
 fn mark_built_pending_activation(snapshot: &mut UpdateSnapshot) {
     snapshot.update_state = "已构建，待显式启用".into();
     snapshot.update_error.clear();
@@ -279,7 +454,7 @@ pub(crate) fn apply_origin_update(cwd: &Path, target_sha: &str) -> UpdateSnapsho
             return snapshot;
         }
 
-        let pull = run_capture(cwd, "git", &["pull", "--ff-only", "origin", "main"]);
+        let pull = run_capture(cwd, "git", &["pull", "--ff-only", "origin/main"]);
         let Ok(pull) = pull else {
             snapshot.update_state = "failed".into();
             snapshot.update_error = "git pull 失败".into();
@@ -1171,5 +1346,33 @@ mod tests {
         let updated = finalize_post_build_snapshot(snapshot, "abc123456789");
         assert_eq!(updated.update_state, "updated");
         assert!(updated.update_error.is_empty());
+    }
+
+    #[test]
+    fn extract_build_commit_reads_version_suffix() {
+        assert_eq!(
+            extract_build_commit("rumi 0.1.1.abcdef012345"),
+            Some("abcdef012345".into())
+        );
+        assert_eq!(extract_build_commit("rumi 0.1.1"), None);
+    }
+
+    #[test]
+    fn runner_official_hub_requires_non_loopback_host() {
+        let data = crate::test_util::scratch();
+        std::fs::write(
+            data.join("prefer-hub.json"),
+            r#"{"host":"pool.example.invalid"}"#,
+        )
+        .unwrap();
+        assert!(runner_targets_official_hub(
+            "rumi runner --name owner",
+            &data
+        ));
+        assert!(!runner_targets_official_hub(
+            "rumi runner --name owner --host 127.0.0.1",
+            &data
+        ));
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

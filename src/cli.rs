@@ -52,8 +52,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let raw = client_args_with_preferred_hub(raw)?;
     if raw.len() == 1 && matches!(raw.first().map(String::as_str), Some("--version" | "-V")) {
-        println!("rumi {}", env!("CARGO_PKG_VERSION"));
+        println!("{}", version_text());
         return Ok(());
+    }
+    if raw.first().map(String::as_str) == Some("update") {
+        return update_entry(&raw[1..]).map_err(Into::into);
     }
     if raw.first().map(String::as_str) == Some("upgrade") {
         return crate::release::entry(&raw[1..])
@@ -182,6 +185,110 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let restart = tui::run_client(opts).await?;
     if restart {
         restart_self()?;
+    }
+    Ok(())
+}
+
+fn version_text() -> String {
+    format!(
+        "rumi {}.{}",
+        env!("CARGO_PKG_VERSION"),
+        env!("RUMI_BUILD_COMMIT")
+    )
+}
+
+#[derive(Default)]
+struct UpdateArgs {
+    restart_runner: bool,
+    help: bool,
+}
+
+fn parse_update_args(args: &[String]) -> Result<UpdateArgs, String> {
+    let mut parsed = UpdateArgs::default();
+    for arg in args {
+        match arg.as_str() {
+            "--restart-runner" => parsed.restart_runner = true,
+            "-h" | "--help" => parsed.help = true,
+            other if other.starts_with('-') => {
+                return Err(format!("update 不支持参数 {other}"));
+            }
+            other => return Err(format!("update 不支持位置参数 {other}")),
+        }
+    }
+    Ok(parsed)
+}
+
+fn print_update_help() {
+    println!(
+        "用法: rumi update [--restart-runner]\n\
+         \n\
+         在本机 rumi 仓库执行：git pull --ff-only origin/main + cargo build --release。\n\
+         默认只构建，不重启任何进程；--restart-runner 仅重启连官方 hub 的 runner。"
+    );
+}
+
+fn update_entry(args: &[String]) -> Result<(), String> {
+    let parsed = parse_update_args(args)?;
+    if parsed.help {
+        print_update_help();
+        return Ok(());
+    }
+    let cwd = std::env::current_dir().map_err(|error| format!("读取当前目录失败：{error}"))?;
+    let (_, _, repo) = crate::client::device::run_origin_update(&cwd)?;
+    let source_head = crate::client::device::current_source_head(&repo)?;
+    let release_mtime = crate::client::device::release_binary_mtime_ms(&repo)?;
+    let default_data = data_dir(None);
+    let mut processes = crate::client::device::collect_runtime_processes(&default_data);
+    let mut restarted = Vec::new();
+    if parsed.restart_runner {
+        for process in &processes {
+            if process.role == "runner"
+                && process.official_runner
+                && signal_pid(process.pid, SIGTERM)
+            {
+                restarted.push(process.pid);
+            }
+        }
+        processes = crate::client::device::collect_runtime_processes(&default_data);
+    }
+
+    println!("源码 HEAD: {source_head}");
+    println!("release 二进制 mtime(ms): {release_mtime}");
+    if processes.is_empty() {
+        println!("运行进程: 无");
+    } else {
+        println!("运行进程:");
+        for process in &processes {
+            let official = if process.role == "runner" && process.official_runner {
+                " (official)"
+            } else {
+                ""
+            };
+            println!(
+                "  {} pid={} started={} commit={}{}",
+                process.role, process.pid, process.started_at, process.build_commit, official
+            );
+        }
+    }
+    if parsed.restart_runner {
+        if restarted.is_empty() {
+            println!("runner 重启: 未发现连官方 hub 的 runner");
+        } else {
+            println!(
+                "runner 重启: 已发送 SIGTERM 到 {}",
+                restarted
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+    }
+    if processes.iter().any(|process| {
+        process.build_commit != "unknown"
+            && !crate::client::device::runtime_matches_target(&process.build_commit, &source_head)
+    }) {
+        println!("已构建，待重启");
     }
     Ok(())
 }
@@ -444,6 +551,8 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi upgrade check    检查公网桌面版本
   rumi upgrade install [--target PATH]
                         校验后原子安装；不重启，不调用 /update
+  rumi update [--restart-runner]
+                        拉取 origin/main 并 build；默认不重启进程
   rumi --version        显示版本
   rumi open URI         将终端词条链接交回来源窗口，不直接提交 hub
 
@@ -1201,6 +1310,22 @@ mod tests {
             let result = parse_args_from([command.to_string(), "--help".into()].into_iter());
             assert!(matches!(result, Err(message) if message == format!("未知参数 {command}")));
         }
+    }
+
+    #[test]
+    fn update_parser_accepts_restart_runner_and_rejects_unknown_flags() {
+        let parsed = parse_update_args(&["--restart-runner".to_string()]).unwrap();
+        assert!(parsed.restart_runner);
+        assert!(!parsed.help);
+        assert!(parse_update_args(&["--bad-flag".to_string()]).is_err());
+        assert!(parse_update_args(&["unexpected".to_string()]).is_err());
+    }
+
+    #[test]
+    fn version_text_contains_build_commit() {
+        let text = version_text();
+        assert!(text.contains(env!("CARGO_PKG_VERSION")));
+        assert!(text.contains(env!("RUMI_BUILD_COMMIT")));
     }
 
     #[test]
