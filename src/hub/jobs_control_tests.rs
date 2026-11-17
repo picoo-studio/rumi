@@ -103,6 +103,7 @@ fn synthetic_managed_job(id: &str, life: Life, accepted_ms: u64) -> Job {
         managed: true,
         submission_id: String::new(),
         accepted_ms,
+        offline_since_ms: None,
         heartbeat_ms: 0,
         foreground: false,
         priority: 0,

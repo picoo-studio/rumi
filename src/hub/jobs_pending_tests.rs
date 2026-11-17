@@ -1575,6 +1575,7 @@ fn queued_background_job(id: &str, parent: &str, submission_id: &str, seq: u64) 
         managed: true,
         submission_id: submission_id.into(),
         accepted_ms: 0,
+        offline_since_ms: None,
         heartbeat_ms: 0,
         foreground: false,
         priority: 0,

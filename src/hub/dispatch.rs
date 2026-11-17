@@ -6,6 +6,8 @@ const TURN_CHUNK_ACTION: &str = "turn_chunk";
 const RUNNER_HEARTBEAT_ACTION: &str = "job_heartbeat";
 const OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT: u64 = 3 * 60 * 60 * 1000;
 const OFFLINE_QUEUE_WAIT_REMIND_ENV: &str = "RUMI_OFFLINE_QUEUE_WAIT_REMIND_MS";
+const OFFLINE_QUEUE_REROUTE_MS_DEFAULT: u64 = 60_000;
+const OFFLINE_QUEUE_REROUTE_ENV: &str = "RUMI_OFFLINE_QUEUE_REROUTE_MS";
 
 #[derive(Deserialize)]
 struct TurnChunkMeta {
@@ -15,6 +17,14 @@ struct TurnChunkMeta {
 }
 
 impl Inner {
+    pub(super) fn offline_queue_reroute_ms(&self) -> u64 {
+        std::env::var(OFFLINE_QUEUE_REROUTE_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(OFFLINE_QUEUE_REROUTE_MS_DEFAULT)
+    }
+
     fn offline_queue_wait_remind_ms(&self) -> u64 {
         std::env::var(OFFLINE_QUEUE_WAIT_REMIND_ENV)
             .ok()
@@ -66,13 +76,40 @@ impl Inner {
         None
     }
 
-    fn preflight_issue_for_dispatch(&self, runner: &str, text: &str) -> Option<String> {
-        // 代码修改由修复卡承载；只看卡头，避免查询正文提到修复卡时误触发。
-        let needs_repository = ["【修复卡】", "【代码修改卡】"]
+    fn is_repository_card(text: &str) -> bool {
+        ["【修复卡】", "【代码修改卡】"]
             .iter()
-            .any(|header| text.trim_start().starts_with(header));
+            .any(|header| text.trim_start().starts_with(header))
+    }
+
+    fn identity_pin_reason(&self, job: &Job) -> Option<&'static str> {
+        for text in [&job.goal, &job.text] {
+            if text
+                .split(|c: char| c.is_whitespace() || "，。！？、,.!?:：;；".contains(c))
+                .any(|token| token.strip_prefix('@').is_some_and(|target| {
+                    valid_name(target) || crate::protocol::is_device_agent_target(target)
+                }))
+            {
+                return Some("显式 @ 指定执行者，不改派");
+            }
+            if self.identity_server_hint(text).is_some()
+                || super::link_mcp::detect(&self.data, text).is_some()
+            {
+                return Some("需要原设备的身份/登录态，不改派");
+            }
+        }
+        None
+    }
+
+    pub(super) fn offline_queue_pin_reason(&self, job: &Job) -> Option<&'static str> {
+        self.identity_pin_reason(job).or_else(|| {
+            (!Self::is_repository_card(&job.goal)).then_some("未声明为仅需仓库的卡，不改派")
+        })
+    }
+
+    fn preflight_issue_for_dispatch(&self, runner: &str, text: &str) -> Option<String> {
         self.identity_runner_rejection(runner, text).or_else(|| {
-            if needs_repository {
+            if Self::is_repository_card(text) {
                 self.runner_workdir_issue(runner)
             } else {
                 None
@@ -125,29 +162,65 @@ impl Inner {
         self.publish_tasks();
     }
 
-    fn apply_offline_queue_timeout(&mut self, now: u64, timeout_ms: u64) {
+    pub(super) fn apply_offline_queue_timeout(&mut self, now: u64, reroute_ms: u64) {
+        let clocks: Vec<_> = self
+            .jobs
+            .values()
+            .map(|job| {
+                let offline = job.life == Life::Queued
+                    && !job.foreground
+                    && !job.chat
+                    && !job.held
+                    && job.aide_wait.is_none()
+                    && crate::protocol::is_device_agent_target(&shown_runner(job))
+                    && self.runner_host(&shown_runner(job)).is_none();
+                (
+                    job.id.clone(),
+                    offline.then_some(job.offline_since_ms.unwrap_or(now)),
+                )
+            })
+            .filter(|(id, since)| self.jobs[id].offline_since_ms != *since)
+            .collect();
+        if !clocks.is_empty() {
+            let originals: Vec<_> = clocks.iter().map(|(id, _)| self.jobs[id].clone()).collect();
+            for (id, since) in clocks {
+                self.jobs.get_mut(&id).unwrap().offline_since_ms = since;
+            }
+            if let Err(message) = self.save_queue() {
+                for job in originals {
+                    self.jobs.insert(job.id.clone(), job);
+                }
+                crate::log_err(&self.data, &message);
+                return;
+            }
+        }
         let stale: Vec<_> = self
             .jobs
             .values()
-            .filter(|job| {
-                job.life == Life::Queued
-                    && !job.foreground
-                    && !job.chat
-                    && self.runner_host_for_job(job).is_none()
-                    && crate::protocol::is_device_agent_target(&shown_runner(job))
-                    && now.saturating_sub(job.accepted_ms) >= timeout_ms
-            })
+            .filter(|job| job.offline_since_ms.is_some())
             .map(|job| job.id.clone())
             .collect();
         if stale.is_empty() {
             return;
         }
-        let window = Self::format_wait_window(timeout_ms);
         for id in stale {
-            let Some(job) = self.jobs.get(&id) else {
+            let Some(job) = self.jobs.get(&id).cloned() else {
                 continue;
             };
-            let runner = shown_runner(job);
+            if self.offline_queue_pin_reason(&job).is_none() {
+                if now.saturating_sub(job.offline_since_ms.unwrap()) >= reroute_ms {
+                    self.reroute_offline_repository_job(&job, reroute_ms);
+                }
+                continue;
+            }
+            // 身份及显式指派保持原队列，不把等待变成人工确认。
+            if self.identity_pin_reason(&job).is_some()
+                || now.saturating_sub(job.accepted_ms) < self.offline_queue_wait_remind_ms()
+            {
+                continue;
+            }
+            let window = Self::format_wait_window(self.offline_queue_wait_remind_ms());
+            let runner = shown_runner(&job);
             let Some((_, device, _)) = crate::protocol::device_agent_parts(&runner) else {
                 continue;
             };
@@ -173,6 +246,79 @@ impl Inner {
                 ],
             );
         }
+    }
+
+    fn reroute_offline_repository_job(&mut self, job: &Job, timeout_ms: u64) {
+        let Some((_, original_device, agent)) = crate::protocol::device_agent_parts(&job.runner)
+        else {
+            return;
+        };
+        // 同名挂载是现有路由的逻辑仓库绑定；路径由各设备自行解析。
+        // rumi 随工作空间自动挂载，不要求额外的角色标签或 device_mounts 条目。
+        let mut candidates: Vec<_> = self
+            .device_backends()
+            .into_iter()
+            .filter_map(|row| {
+                let (owner, device, name) = crate::protocol::device_agent_parts(&row.name)?;
+                if device == original_device
+                    || !(name == agent
+                        || crate::protocol::is_rumi(&name) && crate::protocol::is_rumi(&agent))
+                {
+                    return None;
+                }
+                if !job.rumi
+                    && (!self
+                        .device_mounts
+                        .keys()
+                        .any(|(name, _, device)| name == &agent && device == &original_device)
+                        || !self.device_mounts.contains_key(&(name, owner, device)))
+                {
+                    return None;
+                }
+                let host = self.runner_host(&row.name)?;
+                if self.draining_runners.contains(&host)
+                    || self
+                        .preflight_issue_for_dispatch(&row.name, &job.goal)
+                        .is_some()
+                    || self
+                        .preflight_issue_for_dispatch(&row.name, &job.text)
+                        .is_some()
+                {
+                    return None;
+                }
+                Some((row.name, host))
+            })
+            .collect();
+        let Some(host) = self.idle_runner_host(
+            candidates.iter().map(|(_, host)| host.clone()).collect(),
+            job.rumi,
+        ) else {
+            return;
+        };
+        candidates.sort();
+        let Some((runner, _)) = candidates
+            .into_iter()
+            .find(|(_, candidate)| *candidate == host)
+        else {
+            return;
+        };
+        let reason = format!(
+            "原设备 {original_device} 离线超过 {}，仓库卡自动改派到 {runner}（同仓库挂载，预检通过）",
+            Self::format_wait_window(timeout_ms)
+        );
+        let current = self.jobs.get_mut(&job.id).unwrap();
+        current.runner = runner;
+        current.host.clear();
+        current.execution_device.clear();
+        current.offline_since_ms = None;
+        if let Err(message) = self.save_queue() {
+            self.jobs.insert(job.id.clone(), job.clone());
+            self.review_error(&job.asker, &message);
+            return;
+        }
+        self.remember_job(&job.id, "queued", &reason);
+        self.record_guard(job, &reason);
+        self.note_fallback_reason(&job.id, &reason);
     }
 
     fn submit_task_answer(&mut self, name: &str, who: &str, answer: crate::protocol::TaskAnswer) {
@@ -1174,7 +1320,6 @@ impl Inner {
     }
 
     pub(super) fn on_dispatch(&mut self, name: &str, msg: ClientMsg) -> String {
-        self.apply_offline_queue_timeout(now_ms(), self.offline_queue_wait_remind_ms());
         match msg {
             ClientMsg::TaskEvent {
                 job_id,
@@ -1464,7 +1609,10 @@ impl Inner {
                     .collect();
                 self.idle_runner_host(hosts, editor)
             })
-            .or_else(|| self.runner_host(runner).filter(|host| self.clients.contains_key(host)));
+            .or_else(|| {
+                self.runner_host(runner)
+                    .filter(|host| self.clients.contains_key(host))
+            });
         let Some(host) = host else {
             return Some("本机设备不在线，已按现有规则回落派发".into());
         };
@@ -2782,6 +2930,271 @@ mod runner_selection_tests {
     }
 
     #[tokio::test]
+    async fn offline_queue_repository_reroutes_only_after_threshold_and_preflight() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let original = join(&mut inner, "fiction-indigo");
+            let replacement = join(&mut inner, "fiction-copper");
+            std::fs::create_dir_all(data.join("agents")).unwrap();
+            std::fs::write(data.join("agents/fiction-worker.md"), "fiction duty").unwrap();
+            inner.mount(
+                &original,
+                "fiction-worker",
+                true,
+                Some("/fiction/remote/repository".into()),
+                None,
+            );
+            inner.register_device_mount(
+                &replacement,
+                "fiction-worker",
+                &crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: "/different/device/repository".into(),
+                    context: String::new(),
+                },
+            );
+            inner.drop_peer(&original, None);
+            let target =
+                crate::protocol::device_agent_target("*", "fiction-indigo", "fiction-worker");
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.managed = true;
+            flags.loop_on = false;
+            let id = inner
+                .assign(
+                    &target,
+                    Scope::Room,
+                    "fiction-pilot",
+                    None,
+                    "【修复卡】\n标题：修改虚构仓库代码\n规则：文案中的 @ 符号不是指派".into(),
+                    flags,
+                )
+                .unwrap();
+            let since = inner.jobs[&id].offline_since_ms.unwrap();
+            assert!(inner
+                .waiting_reason(&inner.jobs[&id])
+                .unwrap()
+                .contains("在线同仓设备"));
+            inner.apply_offline_queue_timeout(since + 999, 1_000);
+            assert_eq!(inner.jobs[&id].runner, target);
+            assert_eq!(
+                super::super::scheduler::load_queue(&data).unwrap()[&id].offline_since_ms,
+                Some(since)
+            );
+
+            let mount_key = (
+                "fiction-worker".into(),
+                "fiction-pilot".into(),
+                "fiction-copper".into(),
+            );
+            inner.device_mounts.get_mut(&mount_key).unwrap().cwd.clear();
+            inner.apply_offline_queue_timeout(since + 1_000, 1_000);
+            assert_eq!(
+                inner.jobs[&id].runner, target,
+                "invalid workdir must not be used"
+            );
+            inner.device_mounts.remove(&mount_key);
+            inner.apply_offline_queue_timeout(since + 1_000, 1_000);
+            assert_eq!(
+                inner.jobs[&id].runner, target,
+                "unregistered endpoints must not be used"
+            );
+            inner.device_mounts.insert(
+                mount_key,
+                crate::agent::backends::Mount {
+                    owner: "fiction-pilot".into(),
+                    cwd: "/different/device/repository".into(),
+                    context: String::new(),
+                },
+            );
+            inner.apply_offline_queue_timeout(since + 1_000, 1_000);
+            let job = &inner.jobs[&id];
+            assert_eq!(
+                job.runner,
+                crate::protocol::device_agent_target(
+                    "fiction-pilot",
+                    "fiction-copper",
+                    "fiction-worker"
+                )
+            );
+            assert_eq!(job.offline_since_ms, None);
+            assert_eq!(
+                inner.preflight_issue_for_dispatch(&job.runner, &job.goal),
+                None
+            );
+            let record = crate::jobs::task::owner(&data, &id).unwrap();
+            assert!(crate::jobs::task::read_log(&data, &record)
+                .iter()
+                .any(|line| {
+                    line["event"] == "guard"
+                        && line["note"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("自动改派"))
+                }));
+            assert_eq!(
+                super::super::scheduler::load_queue(&data).unwrap()[&id].runner,
+                job.runner
+            );
+            inner.schedule();
+            assert!(inner.jobs[&id].life == Life::Inflight);
+            assert_eq!(inner.jobs[&id].host, replacement);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_queue_rumi_repository_uses_online_workspace_without_role_pin() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let original = join_editor(&mut inner, "fiction-indigo");
+            let replacement = join_editor(&mut inner, "fiction-copper");
+            crate::client::device::save_linked_devices(&data, vec!["fiction-indigo".into()])
+                .unwrap();
+            inner.drop_peer(&original, None);
+            let target = crate::protocol::device_agent_target("*", "fiction-indigo", RUMI);
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.loop_on = false;
+            let id = inner
+                .assign(
+                    &target,
+                    Scope::Room,
+                    "fiction-pilot",
+                    None,
+                    "【代码修改卡】\n标题：修改 rumi 的调度".into(),
+                    flags,
+                )
+                .unwrap();
+            inner.jobs.get_mut(&id).unwrap().offline_since_ms =
+                Some(now_ms().saturating_sub(inner.offline_queue_reroute_ms() + 1));
+            inner.schedule();
+            let job = &inner.jobs[&id];
+            assert!(job.life == Life::Inflight);
+            assert!(job.rumi);
+            assert_eq!(job.host, replacement);
+            assert_eq!(job.execution_device, "fiction-copper");
+            assert_eq!(
+                inner.preflight_issue_for_dispatch(&job.runner, &job.goal),
+                None
+            );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_queue_identity_and_explicit_mentions_keep_waiting_without_reassignment() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let original = join_editor(&mut inner, "fiction-indigo");
+            join_editor(&mut inner, "fiction-copper");
+            for device in ["fiction-indigo", "fiction-copper"] {
+                crate::client::device::set_device_mcp_servers(
+                    &data,
+                    device,
+                    vec!["fiction-login".into()],
+                )
+                .unwrap();
+            }
+            inner.drop_peer(&original, None);
+            let target = crate::protocol::device_agent_target("*", "fiction-indigo", RUMI);
+            for text in [
+                "【修复卡】\n规则：用 fiction-login 登录态",
+                "@fiction-worker 【修复卡】\n标题：明确指定",
+                "【修复卡】\n执行者：@fiction-worker",
+            ] {
+                let mut flags = AskFlags::task(None);
+                flags.task = true;
+                flags.managed = true;
+                flags.loop_on = false;
+                let id = inner
+                    .assign(
+                        &target,
+                        Scope::Room,
+                        "fiction-pilot",
+                        None,
+                        text.into(),
+                        flags,
+                    )
+                    .unwrap();
+                let now = now_ms();
+                let job = inner.jobs.get_mut(&id).unwrap();
+                job.accepted_ms = now.saturating_sub(OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT + 1);
+                job.offline_since_ms = Some(job.accepted_ms);
+                inner.apply_offline_queue_timeout(now, 1_000);
+                let job = &inner.jobs[&id];
+                assert_eq!(job.runner, target);
+                assert!(job.life == Life::Queued);
+                let reason = inner.waiting_reason(job).unwrap();
+                assert!(
+                    reason.contains("身份/登录态") || reason.contains("显式 @"),
+                    "{reason}"
+                );
+                let record = crate::jobs::task::owner(&data, &id)
+                    .and_then(|id| crate::jobs::task::load(&data, &id))
+                    .unwrap();
+                assert!(record.confirmation.is_none());
+            }
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_queue_clock_resets_when_original_device_reconnects() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let original = join_editor(&mut inner, "fiction-indigo");
+            join_editor(&mut inner, "fiction-copper");
+            crate::client::device::save_linked_devices(&data, vec!["fiction-indigo".into()])
+                .unwrap();
+            inner.drop_peer(&original, None);
+            let target = crate::protocol::device_agent_target("*", "fiction-indigo", RUMI);
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.loop_on = false;
+            flags.depends_on = vec!["fiction-dependency".into()];
+            let id = inner
+                .assign(
+                    &target,
+                    Scope::Room,
+                    "fiction-pilot",
+                    None,
+                    "【修复卡】\n标题：修改虚构仓库".into(),
+                    flags,
+                )
+                .unwrap();
+            inner.jobs.get_mut(&id).unwrap().offline_since_ms = Some(1);
+            let original = join_editor(&mut inner, "fiction-indigo");
+            assert_eq!(inner.jobs[&id].offline_since_ms, None);
+            inner.drop_peer(&original, None);
+            inner.schedule();
+            let since = inner.jobs[&id].offline_since_ms.unwrap();
+            inner.apply_offline_queue_timeout(since + 999, 1_000);
+            assert_eq!(inner.jobs[&id].runner, target);
+            inner.apply_offline_queue_timeout(since + 1_000, 1_000);
+            assert_ne!(inner.jobs[&id].runner, target);
+            assert_eq!(inner.jobs[&id].depends_on, ["fiction-dependency"]);
+            assert!(inner.jobs[&id].life == Life::Queued);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn offline_queue_timeout_turns_into_confirmation_with_continue_or_cancel() {
         let hub = hub().await;
         let data;
@@ -2823,7 +3236,7 @@ mod runner_selection_tests {
                 .map(|job| job.id.clone())
                 .expect("queued job");
             if let Some(job) = inner.jobs.get_mut(&queued_id) {
-                job.accepted_ms = now_ms().saturating_sub(10_000);
+                job.accepted_ms = now_ms().saturating_sub(OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT + 1);
             }
             inner.apply_offline_queue_timeout(now_ms(), 1_000);
             assert!(

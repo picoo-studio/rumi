@@ -2768,7 +2768,16 @@ impl Inner {
         let host = self.runner_host_for_job(job);
         if host.is_none() {
             if let Some((_, device, _)) = crate::protocol::device_agent_parts(runner) {
-                return Some(format!("等待设备 {device}（执行者 {runner}；不改派）"));
+                let reason = self
+                    .offline_queue_pin_reason(job)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "仓库卡：连续离线满 {}ms 后尝试改派在线同仓设备；无合格挂载则继续等待",
+                            self.offline_queue_reroute_ms()
+                        )
+                    });
+                return Some(format!("等待设备 {device}（执行者 {runner}；{reason}）"));
             }
             let owner = self
                 .mounts
@@ -2939,6 +2948,7 @@ impl Inner {
         let settled = self.settle_answered_confirmations();
         let aide_polled = self.poll_aide_waiting(now_ms());
         self.activate_pending();
+        self.apply_offline_queue_timeout(now_ms(), self.offline_queue_reroute_ms());
         loop {
             let next = self
                 .jobs

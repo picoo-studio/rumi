@@ -1970,6 +1970,7 @@ impl Inner {
                 managed: flags.managed,
                 submission_id: flags.submission_id,
                 accepted_ms: now_ms(),
+                offline_since_ms: None,
                 heartbeat_ms: 0,
                 foreground: flags.foreground,
                 priority: flags.priority,

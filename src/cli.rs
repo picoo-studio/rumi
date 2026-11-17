@@ -626,7 +626,8 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --from SOURCE        通知来源，默认 Grok Bot；仅写通知，不进入房间
   --to RUNNER          指定执行 agent；省略时选唯一在线 agent，否则列出
   --device NAME        指定执行设备（设备表/Tailscale 名）；默认 agent 为 rumi-bot
-                        设备离线则排队等待，不改派；可与 --to 组合，不可与 --dm 同用
+                        仓库卡离线超阈值改派在线同仓挂载；身份/显式 @ 卡等待原设备
+                        可与 --to 组合，不可与 --dm 同用
   --dm PEER            改发私信，忽略 --to
   --no-wait            派发后立即退出
   --timeout SECS       等待超时，默认 600 秒
@@ -668,7 +669,10 @@ HTTP 派发
   rumi device sync 读取 tailscale status --json，将设备名写入
   {{data}}/linked-devices.json（默认 ~/.rumi），保留已配置 roles。
   rumi device role set --device NAME --roles ROLE[,ROLE...]
-  可为设备写入通用标签，供展示使用；可用 --data DIR 指定目录。"
+  可为设备写入通用标签，供展示使用；可用 --data DIR 指定目录。
+  RUMI_OFFLINE_QUEUE_REROUTE_MS 设置仓库卡连续离线改派阈值（毫秒，默认 60000）。
+  同仓库沿用同名 agent 的设备挂载；rumi 随工作空间自动挂载，不要求设备角色标签。
+  未声明仓库或身份约束的卡保留离线排队提醒，不自动改派。"
     );
 }
 
