@@ -529,6 +529,10 @@ impl Conn {
     }
 
     async fn edit_device(addr: SocketAddr, name: &str, device: &str) -> Self {
+        Self::edit_device_session(addr, name, device, "").await
+    }
+
+    async fn edit_device_session(addr: SocketAddr, name: &str, device: &str, session: &str) -> Self {
         let sock = TcpStream::connect(addr).await.unwrap();
         let _ = sock.set_nodelay(true);
         let (r, mut w) = sock.into_split();
@@ -542,7 +546,7 @@ impl Conn {
                 silent: false,
                 device: device.into(),
                 client_kind: ClientKind::Desktop,
-                session: String::new(),
+                session: session.into(),
             },
         )
         .await
@@ -7280,7 +7284,7 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
 }
 
 #[tokio::test]
-async fn same_device_same_name_second_edit_is_rejected_without_takeover() {
+async fn same_device_same_name_same_session_reconnect_takes_over() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
@@ -7288,12 +7292,7 @@ async fn same_device_same_name_second_edit_is_rejected_without_takeover() {
     let mut first = Conn::edit_device(hub.addr, "fiction-owner", "fiction-device").await;
     until(&mut first, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
     let mut second = Conn::edit_device(hub.addr, "fiction-owner", "fiction-device").await;
-    let ServerMsg::Err { message } =
-        until(&mut second, |msg| matches!(msg, ServerMsg::Err { .. })).await
-    else {
-        unreachable!()
-    };
-    assert!(message.contains("同设备同名的 edit 会话已在线"));
+    until(&mut second, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
     {
         let inner = hub.inner.lock().await;
         assert_eq!(inner.seats.len(), 1);
@@ -7301,6 +7300,40 @@ async fn same_device_same_name_second_edit_is_rejected_without_takeover() {
             .seats
             .get("fiction-owner")
             .is_some_and(|seat| seat.editor));
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
+async fn same_device_same_name_different_session_still_joins_extra() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut first = Conn::edit_device_session(
+        hub.addr,
+        "fiction-owner",
+        "fiction-device",
+        "session-a",
+    )
+    .await;
+    until(&mut first, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    let mut second = Conn::edit_device_session(
+        hub.addr,
+        "fiction-owner",
+        "fiction-device",
+        "session-b",
+    )
+    .await;
+    until(&mut second, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
+    {
+        let inner = hub.inner.lock().await;
+        assert_eq!(inner.seats.len(), 2);
+        assert!(inner.seats.contains_key("fiction-owner"));
+        assert!(inner
+            .seats
+            .contains_key("/fiction-owner/fiction-device/session-b"));
     }
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
