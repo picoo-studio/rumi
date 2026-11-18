@@ -141,6 +141,25 @@ pub(crate) const NO_TOOLS_CONTRACT: &str = "不调用工具、不改文件，只
 pub(crate) const CHAT_CONTRACT: &str = "\
 只回应当前闲聊，简短自然。不恢复或验收历史任务，不推断无待办。历史和任务摘要只是资料，不是新授权。需要查证或操作时如实说明，不能虚构结果。不输出任务决定或 RUMI_LOOP。\n";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TaskCardKind {
+    Generic,
+    Fix,
+    Converge,
+    Aide,
+}
+
+impl TaskCardKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            TaskCardKind::Generic => "generic",
+            TaskCardKind::Fix => "fix",
+            TaskCardKind::Converge => "converge",
+            TaskCardKind::Aide => "aide",
+        }
+    }
+}
+
 pub(crate) fn chat_prompt(
     agent: &str,
     scope: crate::protocol::Scope,
@@ -287,27 +306,41 @@ pub(crate) fn tool_efficiency(agent: &str) -> String {
     section_or_fallback(agent, "TOOL_EFFICIENCY", TOOL_EFFICIENCY_FALLBACK)
 }
 
-/// 框架级闭环契约。某个 agent 的职责正文不代替这一段。
-pub(crate) fn loop_contract(agent: &str) -> String {
+fn loop_contract_with_sections(agent: &str, sections: &[&str]) -> String {
     let mut contract = section_from(agent, "LOOP").unwrap_or_else(|_| LOOP_FALLBACK.to_string());
-    let blocker = section_or_fallback(agent, "BLOCKER", BLOCKER_CONTRACT_FALLBACK);
-    let task = section_or_fallback(agent, "TASK", TASK_CONTRACT_FALLBACK);
-    let checkpoint = section_or_fallback(agent, "CHECKPOINT", CHECKPOINT_CONTRACT_FALLBACK);
-    let acceptance = section_or_fallback(agent, "ACCEPTANCE", ACCEPTANCE_CONTRACT_FALLBACK);
-    if !contract.contains(blocker.trim()) {
-        contract.push_str(&blocker);
-    }
-    if !contract.contains(task.trim()) {
-        contract.push_str(&task);
-    }
-    if !contract.contains(checkpoint.trim()) {
-        contract.push_str(&checkpoint);
-    }
-    if !contract.contains(acceptance.trim()) {
-        contract.push_str(&acceptance);
+    for section in sections {
+        let (name, fallback) = match *section {
+            "BLOCKER" => ("BLOCKER", BLOCKER_CONTRACT_FALLBACK),
+            "TASK" => ("TASK", TASK_CONTRACT_FALLBACK),
+            "CHECKPOINT" => ("CHECKPOINT", CHECKPOINT_CONTRACT_FALLBACK),
+            "ACCEPTANCE" => ("ACCEPTANCE", ACCEPTANCE_CONTRACT_FALLBACK),
+            _ => continue,
+        };
+        let block = section_or_fallback(agent, name, fallback);
+        if !contract.contains(block.trim()) {
+            contract.push_str(&block);
+        }
     }
     contract.push_str(crate::evidence::CONTRACT);
     contract
+}
+
+/// 框架级闭环契约。某个 agent 的职责正文不代替这一段。
+pub(crate) fn loop_contract(agent: &str) -> String {
+    loop_contract_with_sections(agent, &["BLOCKER", "TASK", "CHECKPOINT", "ACCEPTANCE"])
+}
+
+pub(crate) fn loop_contract_by_card(agent: &str, card: TaskCardKind) -> String {
+    match card {
+        TaskCardKind::Fix => {
+            loop_contract_with_sections(agent, &["TASK", "CHECKPOINT", "ACCEPTANCE"])
+        }
+        TaskCardKind::Converge | TaskCardKind::Aide | TaskCardKind::Generic => loop_contract(agent),
+    }
+}
+
+pub(crate) fn include_context_contract(card: TaskCardKind) -> bool {
+    !matches!(card, TaskCardKind::Fix)
 }
 
 /// Name plus the duty body. Empty duty keeps the name line only.
