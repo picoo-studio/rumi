@@ -733,24 +733,14 @@ impl Inner {
                     }
                 };
                 let raw = runner.trim().to_string();
-                let hinted = if raw.is_empty() {
-                    match self.hinted_runner_for_unqualified_room(name, &text) {
-                        Ok((hint, _)) => hint,
-                        Err(message) => {
-                            self.send_to(name, &ServerMsg::Err { message });
-                            return name.to_string();
-                        }
-                    }
+                let resolved = if raw.is_empty() {
+                    self.resolve_unqualified_room_runner(name, &text, &resources)
                 } else {
-                    Some(raw)
+                    self.resolve_runner_for_sender(name, &text, Some(&raw), &resources)
+                        .map(|runner| (runner, None))
                 };
-                let runner = match self.resolve_runner_for_sender(
-                    name,
-                    &text,
-                    hinted.as_deref(),
-                    &resources,
-                ) {
-                    Ok(runner) => runner,
+                let (runner, fallback_reason) = match resolved {
+                    Ok(resolved) => resolved,
                     Err(message) => {
                         self.send_to(name, &ServerMsg::Err { message });
                         return name.to_string();
@@ -770,7 +760,7 @@ impl Inner {
                     priority,
                     resources,
                     depends_on,
-                    None,
+                    fallback_reason,
                 );
             }
             ClientMsg::Talk { text, runner, to } => {
@@ -964,10 +954,10 @@ impl Inner {
                 }
                 let raw = runner.filter(|r| !r.trim().is_empty());
                 let unqualified = raw.as_deref().is_none_or(|runner| !runner.contains('/'));
-                let runner = if ask {
+                let (runner, fallback_reason) = if ask {
                     if let Some(explicit) = raw.as_deref() {
                         match self.resolve_runner_for_sender(name, &text, Some(explicit), &[]) {
-                            Ok(runner) => runner,
+                            Ok(runner) => (runner, None),
                             Err(message) => {
                                 self.send_to(name, &ServerMsg::Err { message });
                                 return name.to_string();
@@ -975,7 +965,7 @@ impl Inner {
                         }
                     } else {
                         match self.resolve_unqualified_room_runner(name, &text, &[]) {
-                            Ok((runner, _)) => runner,
+                            Ok(resolved) => resolved,
                             Err(message) => {
                                 self.send_to(name, &ServerMsg::Err { message });
                                 return name.to_string();
@@ -983,7 +973,7 @@ impl Inner {
                         }
                     }
                 } else {
-                    raw.unwrap_or_default()
+                    (raw.unwrap_or_default(), None)
                 };
                 if ask {
                     if let Some(message) = self.identity_runner_rejection(&runner, &text) {
@@ -1068,13 +1058,18 @@ impl Inner {
                 {
                     return name.to_string();
                 }
-                if rumi_edit {
-                    self.start_rumi(&who, &runner, text, images, id);
+                let assigned = if rumi_edit {
+                    self.start_rumi(&who, &runner, text, images, id)
                 } else if ask {
                     let mut flags = AskFlags::task(None);
                     flags.images = images;
                     flags.submission_id = id;
-                    self.assign(&runner, Scope::Room, &who, None, text, flags);
+                    self.assign(&runner, Scope::Room, &who, None, text, flags)
+                } else {
+                    None
+                };
+                if let (Some(job_id), Some(reason)) = (assigned, fallback_reason.as_deref()) {
+                    self.note_fallback_reason(&job_id, reason);
                 }
             }
             ClientMsg::Dm { to, text, ask, id } => {
@@ -1285,7 +1280,7 @@ impl Inner {
         text: String,
         images: Vec<Image>,
         submission_id: String,
-    ) {
+    ) -> Option<String> {
         let may_edit = self.editors.contains(asker);
         let mut flags = AskFlags::task(None);
         flags.edit = may_edit;
@@ -1297,7 +1292,7 @@ impl Inner {
             flags.task = true;
             flags.managed = true;
         }
-        self.assign(runner, Scope::Room, asker, None, text, flags);
+        self.assign(runner, Scope::Room, asker, None, text, flags)
     }
 
     pub(super) fn retry_job(
@@ -1680,7 +1675,8 @@ impl Inner {
                     .map(|runner| (runner, None));
             };
             if let Some(reason) = self.sender_device_fallback_reason(preferred) {
-                let fallback = self.resolve_runner_for_resources(None, resources)?;
+                // Global resource locks are enforced after enqueueing, not during fallback routing.
+                let fallback = self.resolve_runner_for_resources(None, &[])?;
                 return Ok((fallback, Some(reason)));
             }
         }
@@ -2134,11 +2130,15 @@ mod runner_selection_tests {
     }
 
     fn join_with_editor(inner: &mut Inner, device: &str, editor: bool) -> String {
+        join_named(inner, "fiction-pilot", device, editor)
+    }
+
+    fn join_named(inner: &mut Inner, name: &str, device: &str, editor: bool) -> String {
         inner
             .join(
                 &Outbox::new(),
                 ClientMsg::Join {
-                    name: "fiction-pilot".into(),
+                    name: name.into(),
                     token: String::new(),
                     agent: true,
                     editor,
@@ -2678,6 +2678,182 @@ mod runner_selection_tests {
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn different_editors_claim_device_tasks_and_current_routes_locally() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let copper = join_named(&mut inner, "fiction-copper", "desk-copper", true);
+            let indigo = join_named(&mut inner, "fiction-indigo", "desk-indigo", true);
+            for (host, device) in [(&copper, "desk-copper"), (&indigo, "desk-indigo")] {
+                assert!(inner.seats[host].editor);
+                let target = crate::protocol::device_agent_target("*", device, RUMI);
+                task(&mut inner, host, &target, &[]);
+                inner.on_client(
+                    host,
+                    ClientMsg::Say {
+                        text: format!("fiction current from {device}"),
+                        ask: true,
+                        runner: None,
+                        id: String::new(),
+                    },
+                );
+                let jobs: Vec<_> = inner
+                    .jobs
+                    .values()
+                    .filter(|job| job_host(job) == *host)
+                    .collect();
+                assert_eq!(jobs.len(), 2);
+                for job in &jobs {
+                    assert!(
+                        job.life == Life::Inflight && job.edit,
+                        "text={} edit={} inflight={} status={}",
+                        job.text,
+                        job.edit,
+                        job.life == Life::Inflight,
+                        job.status
+                    );
+                }
+                assert!(jobs.iter().all(|job| {
+                    crate::protocol::device_agent_parts(&job.runner)
+                        .is_some_and(|(_, routed, agent)| routed == device && agent == RUMI)
+                }));
+                let out = inner.clients[host].inner.lock().unwrap();
+                assert_eq!(
+                    out.q
+                        .iter()
+                        .filter(|item| matches!(
+                            serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap(),
+                            ServerMsg::Job { .. }
+                        ))
+                        .count(),
+                    2
+                );
+                drop(out);
+                let current = jobs
+                    .iter()
+                    .find(|job| job.text.starts_with("fiction current"))
+                    .unwrap()
+                    .id
+                    .clone();
+                inner.finish_inflight(host, &current, Phase::Done, "fiction result".into());
+            }
+            mount_mention_worker(&mut inner, &indigo);
+            inner.on_client(
+                &copper,
+                ClientMsg::Say {
+                    text: "@fiction-worker fictional directed task".into(),
+                    ask: true,
+                    runner: None,
+                    id: String::new(),
+                },
+            );
+            let directed = inner
+                .jobs
+                .values()
+                .find(|job| job.text.contains("directed task"))
+                .unwrap();
+            assert_eq!(job_host(directed), indigo);
+            assert!(directed.life == Life::Inflight);
+            assert!(
+                crate::protocol::device_agent_parts(&directed.runner).is_some_and(
+                    |(_, device, agent)| device == "desk-indigo" && agent == "fiction-worker"
+                )
+            );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn current_fallback_records_reason_and_runs_on_available_device() {
+        for offline in [false, true] {
+            for entry in ["say", "task", "dispatch"] {
+                let hub = hub().await;
+                let data;
+                {
+                    let mut inner = hub.inner.lock().await;
+                    data = inner.data.clone();
+                    let sender = join_named(&mut inner, "fiction-copper", "desk-copper", true);
+                    let remote = join_named(&mut inner, "fiction-indigo", "desk-indigo", true);
+                    if offline {
+                        let seat = inner.seats.get_mut(&sender).unwrap();
+                        seat.editor = false;
+                        seat.agent = false;
+                        inner.agents.remove("fiction-copper");
+                    } else {
+                        let target = crate::protocol::device_agent_target("*", "desk-copper", RUMI);
+                        for _ in 0..crate::protocol::BACKGROUND_SLOTS {
+                            task(&mut inner, &sender, &target, &[]);
+                        }
+                    }
+                    let text = format!("fiction fallback {entry} offline={offline}");
+                    match entry {
+                        "say" => {
+                            inner.on_client(
+                                &sender,
+                                ClientMsg::Say {
+                                    text: text.clone(),
+                                    ask: true,
+                                    runner: None,
+                                    id: String::new(),
+                                },
+                            );
+                        }
+                        "task" => task_text(&mut inner, &sender, "", &text, &[]),
+                        "dispatch" => {
+                            inner.dispatch(
+                                &sender,
+                                text.clone(),
+                                None,
+                                Some("fiction-copper".into()),
+                                None,
+                                Vec::new(),
+                                Vec::new(),
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                    let job = inner
+                        .jobs
+                        .values()
+                        .find(|job| job.text == text)
+                        .unwrap_or_else(|| {
+                            let out = inner.clients[&sender].inner.lock().unwrap();
+                            let errors: Vec<_> = out
+                                .q
+                                .iter()
+                                .filter_map(|item| {
+                                    match serde_json::from_slice::<ServerMsg>(&item.frame[4..])
+                                        .unwrap()
+                                    {
+                                        ServerMsg::Err { message } => Some(message),
+                                        _ => None,
+                                    }
+                                })
+                                .collect();
+                            panic!("missing {text}: {errors:?}");
+                        });
+                    assert_eq!(job_host(job), remote, "{entry} offline={offline}");
+                    assert!(job.life == Life::Inflight);
+                    let reason = if offline {
+                        "本机设备不在线"
+                    } else {
+                        "本机无空槽"
+                    };
+                    assert!(job.status.contains(reason), "{}: {}", text, job.status);
+                }
+                hub.shutdown().await;
+                std::fs::remove_dir_all(data).unwrap();
+            }
+        }
     }
 
     #[tokio::test]
