@@ -2,6 +2,7 @@
 //! 对话在 log/chat，一行一条。copilot 全文在 log/t/<毫秒时间戳>-<id>。
 //! 派发在 log/jobs，一行一条快照。不改 log/chat，不改 hist.json。
 //! 同一 id 复用首次时间戳和文件，index 只追加一次，历史重复行仍可读。
+//! 不归档流式 *_delta；prompt 事件只留哈希、字节数和头尾，全文留在 prompt 节。
 //! 上一轮：读 log/index 尾巴，再打开那一个文件。不扫目录。
 //!
 //! 注入提示的只有 [`prompt_note`]：自动是上一轮一行摘要；用户点了日志才附摘录。
@@ -13,6 +14,8 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+use sha2::{Digest, Sha256};
 
 use crate::protocol::{Hist, Phase, Scope};
 
@@ -109,12 +112,39 @@ impl Rec {
     }
 
     pub fn event(&self, line: &str) {
+        let event = serde_json::from_str::<serde_json::Value>(line).ok();
+        let kind = event
+            .as_ref()
+            .and_then(|v| v.get("type"))
+            .and_then(|t| t.as_str())
+            .unwrap_or_default();
+        if kind.ends_with("_delta") {
+            return;
+        }
         let spilled;
-        let line = if line.len() > SPILL_BYTES {
-            let kind = serde_json::from_str::<serde_json::Value>(line)
-                .ok()
-                .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string))
-                .unwrap_or_default();
+        let line = if matches!(
+            kind,
+            "hook.start"
+                | "user.message"
+                | "system.message"
+                | "model.message"
+                | "messages_snapshot"
+        ) || kind.ends_with(".messages_snapshot")
+        {
+            let head_end = floor_char(line, line.len().min(SPILL_KEEP));
+            let tail_start = floor_char(line, line.len().saturating_sub(SPILL_KEEP)).max(head_end);
+            spilled = serde_json::json!({
+                "type": kind,
+                "rumi_prompt": {
+                    "sha256": format!("{:x}", Sha256::digest(line.as_bytes())),
+                    "bytes": line.len(),
+                    "head": &line[..head_end],
+                    "tail": &line[tail_start..],
+                }
+            })
+            .to_string();
+            spilled.as_str()
+        } else if line.len() > SPILL_BYTES {
             spilled = serde_json::json!({"type": kind, "rumi_spilled": self.spill_text(line)})
                 .to_string();
             spilled.as_str()
@@ -956,6 +986,120 @@ mod tests {
         let saved = std::fs::read_to_string(out.join("job-2-1.txt")).unwrap();
         assert_eq!(saved, line);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_events_drop_deltas_but_keep_final_messages_and_tool_events() {
+        let dir = scratch();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let rec = open_turn_with_relay(&dir, "delta-job", "alice", "task", Some(tx)).unwrap();
+        for kind in [
+            "assistant.tool_call_delta",
+            "assistant.streaming_delta",
+            "assistant.message_delta",
+            "assistant.reasoning_delta",
+            "streaming_delta",
+        ] {
+            rec.event(
+                &serde_json::json!({"type":kind,"data":"x".repeat(SPILL_BYTES + 1)}).to_string(),
+            );
+        }
+        assert_eq!(rec.n.load(Ordering::Relaxed), 0);
+        assert_eq!(rec.spills.load(Ordering::Relaxed), 0);
+        assert!(rx.try_recv().is_err());
+        let kinds = [
+            "assistant.message",
+            "tool.execution_start",
+            "tool.execution_complete",
+            "external_tool.requested",
+            "external_tool.completed",
+            "tool_use",
+            "tool_result",
+        ];
+        let mut expected = String::new();
+        for kind in kinds {
+            let line = serde_json::json!({"type":kind,"data":{"content":"kept"}}).to_string();
+            rec.event(&line);
+            expected.push_str(&line);
+            expected.push('\n');
+        }
+        drop(rec);
+        let path = std::fs::read_dir(dir.join("log/t"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let body = std::fs::read_to_string(path).unwrap();
+        assert_eq!(body.split_once("\n--- events\n").unwrap().1, expected);
+        let mut relayed = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            relayed.push_str(&chunk);
+        }
+        assert_eq!(relayed, format!("\n--- events\n{expected}"));
+        assert!(!dir.join("log/out").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_events_summarize_prompt_copies_without_spilling_or_changing_prompt_section() {
+        let dir = scratch();
+        let rec = open_turn(&dir, "prompt-job", "alice", "task").unwrap();
+        let prompt = format!("HEAD{}TAIL", "中🦀".repeat(SPILL_BYTES / 4));
+        rec.section("prompt bot", &prompt);
+        let mut lines = Vec::new();
+        for kind in [
+            "hook.start",
+            "user.message",
+            "system.message",
+            "model.message",
+            "messages_snapshot",
+            "session.messages_snapshot",
+        ] {
+            for content in [&prompt[..], &prompt[..floor_char(&prompt, 8192)]] {
+                let line = serde_json::json!({"type":kind,"data":{"content":content}}).to_string();
+                rec.event(&line);
+                lines.push(line);
+            }
+        }
+        drop(rec);
+        let path = std::fs::read_dir(dir.join("log/t"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let body = std::fs::read_to_string(path).unwrap();
+        let (before, events) = body.split_once("\n--- events\n").unwrap();
+        assert_eq!(
+            before.split_once("\n--- prompt bot\n").unwrap().1,
+            format!("{prompt}\n")
+        );
+        assert_eq!(body.matches(&prompt).count(), 1);
+        assert!(!dir.join("log/out").exists());
+        let archived: Vec<serde_json::Value> = events
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(archived.len(), lines.len());
+        for (event, line) in archived.iter().zip(lines) {
+            let original: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(event["type"], original["type"]);
+            assert!(event.get("data").is_none());
+            assert!(event.get("rumi_spilled").is_none());
+            let summary = &event["rumi_prompt"];
+            assert_eq!(summary["bytes"], line.len());
+            assert_eq!(
+                summary["sha256"],
+                format!("{:x}", Sha256::digest(line.as_bytes()))
+            );
+            let head = summary["head"].as_str().unwrap();
+            let tail = summary["tail"].as_str().unwrap();
+            assert!(line.starts_with(head) && line.ends_with(tail));
+            assert!(!head.is_empty() && !tail.is_empty());
+            assert!(event.to_string().len() < 8 * 1024);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

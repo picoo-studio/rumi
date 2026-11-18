@@ -4617,6 +4617,9 @@ function onMsg(msg) {
       return;
     }
     emit({jsonrpc:"2.0", id, result:{messageId:"m1"}});
+    emit({jsonrpc:"2.0", method:"session.event", params:{
+      sessionId:sid, event:{type:"user.message", data:{content:msg.params.prompt}}
+    }});
     emit({jsonrpc:"2.0", id:9001, method:"permission.request", params:{}});
   } else if (id !== undefined) {
     emit({jsonrpc:"2.0", id, result:{success:true}});
@@ -4676,10 +4679,12 @@ process.stdin.on("end", () => process.exit(0));
         }
         let (tx, mut rx) = mpsc::channel(8);
         let (_ctx, crx) = watch::channel(false);
+        let dir = crate::test_util::scratch();
+        let prompt = if with_images { "describe" } else { "hi" };
         let opts = Opts {
             bin: path.clone(),
             cwd: std::env::temp_dir(),
-            prompt: if with_images { "describe" } else { "hi" }.into(),
+            prompt: prompt.into(),
             images: if with_images {
                 vec![Image {
                     data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=".into(),
@@ -4692,7 +4697,7 @@ process.stdin.on("end", () => process.exit(0));
             kind: "test",
             allow_tools: true,
             mcp_config: None,
-            rec: None,
+            rec: crate::agent::archive::open_turn(&dir, "mock-turn", "alice", "task"),
         };
         let run = tokio::spawn(async move { run(opts, tx, crx).await });
         let saw = tokio::time::timeout(Duration::from_secs(8), async {
@@ -4709,6 +4714,33 @@ process.stdin.on("end", () => process.exit(0));
         .expect("mock 超时");
         assert!(saw.0);
         assert_eq!(saw.1, "pong");
+        let path = std::fs::read_dir(dir.join("log/t"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let log = std::fs::read_to_string(path).unwrap();
+        assert!(log.contains(&format!("\n--- prompt test\n{prompt}\n")));
+        assert!(!log.contains("\"type\":\"assistant.message_delta\""));
+        let events: Vec<Value> = log
+            .split("\n--- events\n")
+            .skip(1)
+            .flat_map(|section| section.split("\n--- ").next().unwrap().lines())
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(events.iter().any(
+            |event| event["type"] == "assistant.message" && event["data"]["content"] == "pong"
+        ));
+        let user = events
+            .iter()
+            .find(|event| event["type"] == "user.message")
+            .unwrap();
+        assert!(user["rumi_prompt"]["sha256"].is_string());
+        assert!(user.get("data").is_none());
+        assert!(!dir.join("log/out").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

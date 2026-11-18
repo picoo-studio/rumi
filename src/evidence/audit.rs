@@ -283,4 +283,68 @@ mod tests {
         fs::remove_dir_all(&data).unwrap();
         assert!(!audit_jobs(&data, None).unwrap().warnings.is_empty());
     }
+
+    #[test]
+    fn evidence_audit_archive_filter_keeps_tool_counts_and_repeated_reads() {
+        let original = fixture();
+        let filtered = fixture();
+        let rec =
+            crate::agent::archive::open_turn(&filtered, "audit-job", "alice", "task").unwrap();
+        let prompt = "prompt-copy".repeat(crate::agent::archive::SPILL_BYTES / 10 + 1);
+        rec.section("prompt bot", &prompt);
+        let mut events = vec![
+            serde_json::json!({"type":"hook.start","data":{"prompt":prompt}}),
+            serde_json::json!({"type":"assistant.tool_call_delta","data":{"delta":"partial"}}),
+        ];
+        for (kind, id) in [
+            ("tool.execution_start", "call-1"),
+            ("external_tool.requested", "call-1"),
+            ("external_tool.requested", "call-2"),
+            ("tool_use", "call-3"),
+        ] {
+            events.push(if kind == "tool_use" {
+                serde_json::json!({
+                    "type":kind, "id":id, "name":"view", "input":{"path":"/fictional/spec"}
+                })
+            } else {
+                serde_json::json!({
+                    "type":kind, "data":{
+                        "toolCallId":id, "toolName":"view", "arguments":{"path":"/fictional/spec"}
+                    }
+                })
+            });
+        }
+        events.push(serde_json::json!({
+            "type":"tool.execution_complete", "data":{"toolCallId":"call-1","result":"output"}
+        }));
+        events.push(serde_json::json!({"type":"assistant.message","data":{"content":"done"}}));
+        let mut raw = String::new();
+        for event in events {
+            let line = event.to_string();
+            raw.push_str(&line);
+            raw.push('\n');
+            rec.event(&line);
+        }
+        drop(rec);
+        fs::write(original.join("log/t/audit-job"), raw).unwrap();
+        let before = audit_jobs(&original, Some("audit-job")).unwrap();
+        let after = audit_jobs(&filtered, Some("audit-job")).unwrap();
+        assert_eq!(after.files_scanned, before.files_scanned);
+        assert_eq!(after.calls_scanned, before.calls_scanned);
+        assert_eq!(after.calls_scanned, 3);
+        assert_eq!(after.warnings, before.warnings);
+        assert!(after.warnings.is_empty());
+        assert_eq!(after.suspected_bypass.len(), before.suspected_bypass.len());
+        assert_eq!(after.suspected_bypass.len(), 1);
+        let before = &before.suspected_bypass[0];
+        let after = &after.suspected_bypass[0];
+        assert_eq!(after.job, before.job);
+        assert_eq!(after.tool, before.tool);
+        assert_eq!(after.arguments, before.arguments);
+        assert_eq!(after.count, before.count);
+        assert_eq!(after.locations.len(), before.locations.len());
+        assert!(!filtered.join("log/out").exists());
+        fs::remove_dir_all(original).unwrap();
+        fs::remove_dir_all(filtered).unwrap();
+    }
 }
