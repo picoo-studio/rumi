@@ -187,17 +187,17 @@ fn task_topic<'a>(ui: &'a UiState, b: &Bubble) -> Option<&'a str> {
     if b.kind == Kind::Human || !crate::protocol::is_rumi(&b.from) || is_record(b) {
         return None;
     }
+    bubble_task(ui, b).map(|task| task.id.as_str())
+}
+
+fn bubble_task<'a>(ui: &'a UiState, b: &Bubble) -> Option<&'a crate::protocol::Task> {
     let job = b.job_id.as_deref().filter(|job| !job.is_empty())?;
-    ui.tasks
-        .records()
-        .iter()
-        .find(|task| {
-            !task.id.is_empty()
-                && task.scope == b.scope
-                && task.peer == b.peer
-                && (task.id == job || task.job_id == job || task.jobs.iter().any(|id| id == job))
-        })
-        .map(|task| task.id.as_str())
+    ui.tasks.records().iter().find(|task| {
+        !task.id.is_empty()
+            && task.scope == b.scope
+            && task.peer == b.peer
+            && (task.id == job || task.job_id == job || task.jobs.iter().any(|id| id == job))
+    })
 }
 
 fn same_turn(a: &Bubble, b: &Bubble) -> bool {
@@ -382,6 +382,15 @@ fn push_bubble(
         }
         let body = if b.kind == Kind::Human {
             super::attachments::display(&b.text, 0).0
+        } else if b.phase == Phase::Error && b.text == STOPPED {
+            if let Some(task) = bubble_task(ui, b) {
+                let title = crate::agent::copilot::one_line(&task.title);
+                format!("{STOPPED} · {title} [{}]", task.id)
+            } else if let Some(job) = b.job_id.as_deref().filter(|job| !job.is_empty()) {
+                format!("{STOPPED} [{job}]")
+            } else {
+                b.text.clone()
+            }
         } else {
             b.text.clone()
         };
@@ -970,7 +979,7 @@ mod tests {
     };
     use super::super::{apply_hist, apply_server, Bubble, Kind};
     use super::{name_chips, paint_mentions, presence_tail, system_action, CLUSTER};
-    use crate::protocol::{dispatch_notice, hhmm, Hist, Phase, Scope, ServerMsg, RUMI};
+    use crate::protocol::{dispatch_notice, hhmm, Hist, Phase, Scope, ServerMsg, RUMI, STOPPED};
 
     fn presence(text: &str, ts: u64) -> Bubble {
         Bubble {
@@ -2235,6 +2244,107 @@ mod tests {
             "title": id, "status": "done", "result": "", "updated_ms": 1
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn stopped_notice_shows_title_and_root_id_without_changing_terminal_text() {
+        for replay in [false, true] {
+            for job in ["root", "first", "next"] {
+                let mut ui = sample();
+                ui.bubbles.clear();
+                let stopped = Hist::Prog {
+                    job_id: job.into(),
+                    scope: Scope::Room,
+                    asker: "alice".into(),
+                    runner: RUMI.into(),
+                    to: None,
+                    phase: Phase::Error,
+                    text: STOPPED.into(),
+                    ts: 1,
+                };
+                if replay {
+                    apply_hist(&mut ui, stopped);
+                } else {
+                    apply_server(
+                        &mut ui,
+                        ServerMsg::Prog {
+                            job_id: job.into(),
+                            scope: Scope::Room,
+                            asker: "alice".into(),
+                            runner: RUMI.into(),
+                            to: None,
+                            phase: Phase::Error,
+                            text: STOPPED.into(),
+                            ts: 1,
+                        },
+                    );
+                }
+                let mut task = topic_task("root", &["first", "next"]);
+                task.title = "修复虚构灯塔".into();
+                apply_server(
+                    &mut ui,
+                    ServerMsg::Tasks {
+                        tasks: vec![task],
+                        pool: None,
+                    },
+                );
+                let (rows, asks, replies, _) = super::lines(&ui, 120);
+                let rendered: String = rows
+                    .iter()
+                    .flat_map(|row| row.spans.iter())
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                assert!(
+                    rendered.contains("已停止 · 修复虚构灯塔 [root]"),
+                    "{rendered}"
+                );
+                assert!(asks.is_empty());
+                assert!(replies.is_empty());
+                assert_eq!(ui.bubbles[0].text, STOPPED);
+                assert_eq!(ui.bubbles[0].phase, Phase::Error);
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_notice_without_matching_snapshot_keeps_job_id() {
+        for mismatched_scope in [false, true] {
+            let mut ui = sample();
+            ui.bubbles = vec![Bubble {
+                job_id: Some("next".into()),
+                scope: Scope::Room,
+                peer: None,
+                kind: Kind::Copilot,
+                from: RUMI.into(),
+                text: STOPPED.into(),
+                status: String::new(),
+                phase: Phase::Error,
+                ts: 1,
+            }];
+            if mismatched_scope {
+                let mut task = topic_task("private-root", &["next"]);
+                task.scope = Scope::Dm;
+                task.peer = Some("private-peer".into());
+                task.title = "private-title".into();
+                apply_server(
+                    &mut ui,
+                    ServerMsg::Tasks {
+                        tasks: vec![task],
+                        pool: None,
+                    },
+                );
+            }
+            let (rows, asks, replies, _) = super::lines(&ui, 120);
+            let rendered: String = rows
+                .iter()
+                .flat_map(|row| row.spans.iter())
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert!(rendered.contains("已停止 [next]"), "{rendered}");
+            assert!(!rendered.contains("private"));
+            assert!(asks.is_empty());
+            assert!(replies.is_empty());
+        }
     }
 
     fn topic_reply(ui: &mut super::UiState, replay: bool, job: &str, text: &str, ts: u64) {
