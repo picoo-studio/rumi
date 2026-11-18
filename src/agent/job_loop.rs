@@ -294,6 +294,11 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
     match marked(input.text) {
         Err(reason) => recover(&reason),
         Ok(Some(decision)) => {
+            if let Some(tool) = legacy_aide_tool_in_decision(&decision) {
+                return recover(&format!(
+                    "已拒绝 MCP 工具 {tool}；AIDE 已切流到 rumi 原生工具（rumi aide create/send/show/answer/stop）"
+                ));
+            }
             // 跑失败却写 done：不可当验收，走技术恢复（外部环境除外）。
             if input.failed && matches!(decision, Decision::Done) {
                 let error = if reason.is_empty() {
@@ -760,6 +765,16 @@ fn terminal_failure_status(status: &str) -> bool {
         status,
         "blocked" | "error" | "accepted" | "cleared" | "cancelled" | "canceled" | "stopped"
     )
+}
+
+fn legacy_aide_tool_in_decision(decision: &Decision) -> Option<&'static str> {
+    let text = match decision {
+        Decision::Continue { task, .. } | Decision::Handoff { task, .. } => task.as_str(),
+        _ => return None,
+    };
+    text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+        .filter(|token| !token.is_empty())
+        .find_map(crate::agent::perm::legacy_aide_mcp_tool)
 }
 
 fn recover(reason: &str) -> Verdict {
@@ -1551,6 +1566,23 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
                 checkpoint: Checkpoint::default(),
             }
         );
+    }
+
+    #[test]
+    fn continue_or_handoff_using_legacy_aide_mcp_tools_is_rejected() {
+        for text in [
+            r#"RUMI_LOOP {"decision":"continue","task":"改用 max-bridge-get_aide_session 继续拉增量"}"#,
+            r#"RUMI_LOOP {"decision":"handoff","to":"worker","task":"调用 create_aide_session 并发送消息"}"#,
+        ] {
+            let Verdict::Continue { task, .. } = review(&input(text, true, 1, 4, false)) else {
+                panic!("legacy MCP tool usage must reroute: {text}");
+            };
+            assert!(task.contains("已拒绝 MCP 工具"), "{task}");
+            assert!(
+                task.contains("rumi aide create/send/show/answer/stop"),
+                "{task}"
+            );
+        }
     }
 
     #[test]

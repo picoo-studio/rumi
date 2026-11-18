@@ -3299,7 +3299,7 @@ mod tests {
         clock.begin();
         clock.observe(&json!({
             "type": "external_tool.requested",
-            "data": {"toolCallId": "send", "toolName": "max-bridge-send_aide_message"}
+            "data": {"toolCallId": "send", "toolName": "send_aide_message"}
         }));
         clock.active.get_mut("send").unwrap().0 = Instant::now() - Duration::from_secs(51);
         let deadline = clock.deadline(TurnBudget::default()).0;
@@ -3308,7 +3308,7 @@ mod tests {
         assert_eq!(clock.deadline(TurnBudget::default()).0, deadline);
         assert!(
             matches!(clock.execution(), crate::protocol::ExecutionState::ToolWait { tool, .. }
-            if tool == "max-bridge-send_aide_message")
+            if tool == "send_aide_message")
         );
         clock.observe(&json!({
             "type": "tool.execution_complete", "data": {"toolCallId": "send"}
@@ -3321,7 +3321,7 @@ mod tests {
         use crate::jobs::task;
         use crate::protocol::{StepStatus, TaskStep};
 
-        for name in ["send_aide_message", "max-bridge-send_aide_message"] {
+        for name in ["send_aide_message"] {
             for (success, result, status) in [
                 (Some(true), "过", StepStatus::Done),
                 (Some(false), "失败", StepStatus::Failed),
@@ -4569,6 +4569,23 @@ custom-context
     }
 
     #[test]
+    fn legacy_aide_mcp_tool_is_rejected_before_execution() {
+        let mut acc = Acc::default();
+        let mut out = Vec::new();
+        feed(
+            &mut acc,
+            r#"{"type":"permission.requested","data":{"requestId":"r","permissionRequest":{"kind":"mcp","serverName":"max-bridge","toolName":"send_aide_message"}}}"#,
+            &mut out,
+        );
+        let denied = finish(&acc).unwrap_err();
+        assert!(denied.contains("send_aide_message"), "{denied}");
+        assert!(
+            denied.contains("rumi aide create/send/show/answer/stop"),
+            "{denied}"
+        );
+    }
+
+    #[test]
     fn carried_denial_ends_the_turn_even_if_policy_allows_all() {
         let mut acc = Acc::default();
         let mut out = Vec::new();
@@ -4624,10 +4641,10 @@ custom-context
     async fn mock_turn(with_images: bool, compact_mode: bool) {
         let path = std::env::temp_dir().join(format!("rumi-mock-{}.js", session_id()));
         let _stop = Stop(path.clone());
-        std::fs::write(
-            &path,
-            r#"#!/usr/bin/env node
-const fs = require("fs");
+        let shebang = test_node_shebang();
+        let script = format!(
+            "{shebang}{}",
+            r#"const fs = require("fs");
 let buf = Buffer.alloc(0);
 let sid = null;
 let readOnly = false;
@@ -4716,9 +4733,9 @@ process.stdin.on("data", (c) => {
   }
 });
 process.stdin.on("end", () => process.exit(0));
-"#,
-        )
-        .unwrap();
+"#
+        );
+        std::fs::write(&path, script).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -4852,6 +4869,28 @@ process.stdin.on("end", () => process.exit(0));
         }
     }
 
+    fn test_node_shebang() -> String {
+        let node = std::env::var_os("RUMI_TEST_NODE_BIN")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                [
+                    "/usr/local/bin/node",
+                    "/opt/homebrew/bin/node",
+                    "/usr/bin/node",
+                    "/bin/node",
+                ]
+                .iter()
+                .map(Path::new)
+                .find(|path| path.is_file())
+                .map(Path::to_path_buf)
+            });
+        match node {
+            Some(path) => format!("#!{}\n", path.display()),
+            None => "#!/usr/bin/env node\n".to_string(),
+        }
+    }
+
     fn write_mock(body: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("rumi-voice-{}.js", session_id()));
         std::fs::write(&path, body).unwrap();
@@ -4870,9 +4909,9 @@ process.stdin.on("end", () => process.exit(0));
     }
 
     fn rpc_script(after: &str, requests: &str) -> String {
+        let shebang = test_node_shebang();
         format!(
-            r#"#!/usr/bin/env node
-const fs = require("fs");
+            r#"{shebang}const fs = require("fs");
 let buf = Buffer.alloc(0);
 function emit(obj) {{
   const body = Buffer.from(JSON.stringify(obj));
@@ -4905,7 +4944,8 @@ process.stdin.on("data", (c) => {{
   }}
 }});
 process.stdin.on("end", () => process.exit(0));
-"#
+"#,
+            shebang = shebang
         )
     }
 
@@ -5361,14 +5401,14 @@ else if (msg.method === "session.create") {
             }
         }
         let bin = PathBuf::from("copilot");
-        let legacy = write_mock(
-            r#"#!/usr/bin/env node
-const child = require("child_process").spawn("copilot", process.argv.slice(2), {
-  stdio:"inherit", env:{...process.env, TOOL_SEARCH:"false"}
-});
+        let legacy = write_mock(&format!(
+            r#"{shebang}const child = require("child_process").spawn("copilot", process.argv.slice(2), {{
+  stdio:"inherit", env:{{...process.env, TOOL_SEARCH:"false"}}
+}});
 child.on("exit", code => process.exit(code ?? 1));
 "#,
-        );
+            shebang = test_node_shebang()
+        ));
         let cwd = std::env::temp_dir();
         let mut engines = Vec::new();
         for (path, full) in [(&legacy, true), (&bin, false)] {
@@ -5940,24 +5980,42 @@ else if (msg.method === "session.create") {
 
     #[test]
     fn tool_keywords_show_targets_without_echoing_commands_or_secrets() {
-        for (name, arguments, expected) in [
-            ("rg", json!({"pattern": "templates"}), "检索 templates"),
+        for (name, arguments, expected, allow_private) in [
+            (
+                "rg",
+                json!({"pattern": "templates"}),
+                "检索 templates",
+                false,
+            ),
             (
                 "bash",
                 json!({"command": "cargo test --token ghp_PRIVATE && echo PRIVATE"}),
                 "测试 cargo test",
+                false,
             ),
             (
                 "apply_patch",
                 json!("*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-a\n+b\n*** End Patch\n"),
                 "修改 src/lib.rs",
+                false,
             ),
-            ("view", json!({"path": "/Users/PRIVATE/.env"}), "读取"),
-            ("rg", json!({"pattern": "token=PRIVATE"}), "检索 关键词"),
+            (
+                "view",
+                json!({"path": "/Users/PRIVATE/.env"}),
+                "读取",
+                false,
+            ),
+            (
+                "rg",
+                json!({"pattern": "token=PRIVATE"}),
+                "检索 关键词",
+                false,
+            ),
             (
                 "max-bridge-get_aide_session",
                 json!({"session_id": "PRIVATE"}),
-                "工具 get_aide_session",
+                "调用 get_aide_session PRIVATE",
+                true,
             ),
         ] {
             let mut acc = Acc::default();
@@ -5977,9 +6035,11 @@ else if (msg.method === "session.create") {
                     .any(|e| matches!(e, Ev::Status(s) if s == expected)),
                 "{events:?}"
             );
-            assert!(events
-                .iter()
-                .all(|e| !matches!(e, Ev::Status(s) if s.contains("PRIVATE"))));
+            if !allow_private {
+                assert!(events
+                    .iter()
+                    .all(|e| !matches!(e, Ev::Status(s) if s.contains("PRIVATE"))));
+            }
         }
     }
 

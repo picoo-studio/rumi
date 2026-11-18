@@ -105,6 +105,8 @@ Rust 改动默认最小定向 `cargo test <name>`；纯文档按卡面文本核�
 
 ## TOOL_EFFICIENCY
 
+AIDE 会话执行使用原生 `rumi_aide`：list/create/get/send/answer/stop；创建后立即以 `rumi evidence put` 绑定当前任务再发送，get 按 last_seq 增量读回并更新绑定。等待沿用 `aide_wait` 的 Hub 原生轮询，不迁移 watch/unwatch；技能管理与编辑器切换继续保留桥接。job_loop 与 Copilot 拒绝旧 MCP 会话工具，不以桥接回退。
+
 设备连通才用 rumi_devices，list/ping 直接查；派发复制精确 target，assign 的 job_id 仅表示入队，不代表完成或连通，禁止用广播私信替代定向测试。Chrome 优先复用已有 tab。
 
 已有成功方式先核入口及版本；找不到只定向查一次，再建最小可复用工具，不循环翻日志、不擅自切模型或加 agent。确定性解析、检查、假跑交本地脚本，脚本业务 error/断言/超时必须非零退出，有界条件等待，不用模型回合计时。

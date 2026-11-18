@@ -8,6 +8,7 @@
 //! 没有这份文件时与批准路径一样全部放行。名单里没有的工具不进 `session.create`，也不执行。
 //! GitHub、Teambition、DingTalk 以后在 [`builtin`] 里再 `register` 一个工具。
 
+pub(crate) mod aide;
 pub(crate) mod devices;
 mod echo;
 pub(crate) mod plan;
@@ -72,6 +73,7 @@ impl Registry {
 pub fn builtin() -> Registry {
     let mut reg = Registry::new();
     reg.register(echo::Echo);
+    reg.register(aide::Aide);
     reg.register(devices::Devices);
     reg.register(plan::Plan);
     reg.register(tailscale::Tailscale);

@@ -26,6 +26,16 @@ const MAX_BYTES: u64 = 64 * 1024;
 const MAX_RULES: usize = 64;
 const MAX_RULE_CHARS: usize = 128;
 const MAX_STARS: usize = 8;
+const LEGACY_AIDE_MCP_TOOLS: [&str; 8] = [
+    "list_aide_sessions",
+    "get_aide_session",
+    "create_aide_session",
+    "send_aide_message",
+    "answer_aide_question",
+    "stop_aide_session",
+    "watch_aide_session",
+    "unwatch_aide_session",
+];
 
 /// 某次工具调用是否放行。自定义工具可以只问名字；copilot 批准路径用 [`reply`]。
 pub trait PermissionPolicy {
@@ -149,12 +159,36 @@ pub fn reply(policy: &Policy, request: &Value) -> Reply {
 }
 
 fn hard_denial(request: &Value) -> Option<String> {
+    if let Some(message) = legacy_aide_mcp_denial(request) {
+        return Some(message);
+    }
     for command in shell_commands(request) {
         if let Some(message) = shell_denial(&command, 0) {
             return Some(message);
         }
     }
     None
+}
+
+pub(crate) fn legacy_aide_mcp_tool(name: &str) -> Option<&'static str> {
+    let normalized = normalize(name).replace("__", "-").replace('/', "-");
+    LEGACY_AIDE_MCP_TOOLS
+        .iter()
+        .copied()
+        .find(|tool| normalized == *tool || normalized.ends_with(&format!("-{tool}")))
+}
+
+fn legacy_aide_mcp_denial(request: &Value) -> Option<String> {
+    let legacy = request_objects(request).iter().find_map(|entry| {
+        let map = entry.as_object()?;
+        ["toolName", "tool", "mcpToolName"]
+            .iter()
+            .filter_map(|key| field(map, key))
+            .find_map(legacy_aide_mcp_tool)
+    })?;
+    Some(format!(
+        "已拒绝 MCP 工具 {legacy}：AIDE 已切流到 rumi 原生工具（rumi aide create/send/show/answer/stop）"
+    ))
 }
 
 fn shell_denial(command: &str, depth: usize) -> Option<String> {
@@ -916,6 +950,60 @@ mod tests {
         assert!(glob_match("mcp/*", "mcp/github/search"));
         assert!(!glob_match("mcp/*", "mcp"));
         assert!(glob_match("*search*", "search_repositories"));
+    }
+
+    #[test]
+    fn aide_guard_rejects_all_legacy_names_but_preserves_skill_and_editor_tools() {
+        for tool in LEGACY_AIDE_MCP_TOOLS {
+            for name in [
+                tool.to_string(),
+                format!("max-bridge-{tool}"),
+                format!("max-bridge/{tool}"),
+                format!("mcp__max-bridge__{tool}"),
+            ] {
+                let denied = reply(
+                    &default_policy(),
+                    &json!({"kind":"mcp","serverName":"max-bridge","toolName":name}),
+                );
+                assert!(denied.denial.is_some(), "{name}");
+            }
+        }
+        for name in [
+            "rumi_aide",
+            "list_skills",
+            "upload_skill",
+            "switch_iteration_editor",
+        ] {
+            let allowed = reply(
+                &default_policy(),
+                &json!({"kind":"mcp","serverName":"max-bridge","toolName":name}),
+            );
+            assert!(allowed.denial.is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn hard_guard_rejects_legacy_aide_mcp_tools() {
+        let denied = reply(
+            &default_policy(),
+            &json!({
+                "type":"permission.requested",
+                "data":{
+                    "permissionRequest":{
+                        "kind":"mcp",
+                        "serverName":"max-bridge",
+                        "toolName":"send_aide_message"
+                    }
+                }
+            }),
+        );
+        let message = denied.denial.expect("legacy aide MCP tool must be denied");
+        assert!(message.contains("send_aide_message"), "{message}");
+        assert!(
+            message.contains("rumi aide create/send/show/answer/stop"),
+            "{message}"
+        );
+        assert_eq!(denied.result["kind"], "reject");
     }
 
     #[test]

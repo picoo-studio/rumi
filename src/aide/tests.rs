@@ -103,46 +103,52 @@ struct WsGateway {
 
 impl WsGateway {
     async fn new() -> Self {
+        Self::with_connections(1).await
+    }
+
+    async fn with_connections(count: usize) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (tx, frames) = mpsc::channel(10);
         let task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = stream;
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 256];
-            while request.windows(4).all(|window| window != b"\r\n\r\n") {
-                let read = stream.read(&mut chunk).await.unwrap();
-                if read == 0 {
-                    return;
+            for _ in 0..count {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = stream;
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 256];
+                while request.windows(4).all(|window| window != b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    if read == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
                 }
-                request.extend_from_slice(&chunk[..read]);
-            }
-            let text = std::str::from_utf8(&request).unwrap();
-            let key = text
-                .lines()
-                .find_map(|line| {
-                    line.split_once(':').and_then(|(name, value)| {
-                        (name.eq_ignore_ascii_case("Sec-WebSocket-Key")).then(|| value.trim())
+                let text = std::str::from_utf8(&request).unwrap();
+                let key = text
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':').and_then(|(name, value)| {
+                            (name.eq_ignore_ascii_case("Sec-WebSocket-Key")).then(|| value.trim())
+                        })
                     })
-                })
-                .unwrap();
-            let mut input = key.to_string();
-            input.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-            let accept = base64_encode(
-                ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, input.as_bytes())
-                    .as_ref(),
-            );
-            let response = format!(
-                "HTTP/1.1 101 Switching Protocols\r\n\
+                    .unwrap();
+                let mut input = key.to_string();
+                input.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                let accept = base64_encode(
+                    ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, input.as_bytes())
+                        .as_ref(),
+                );
+                let response = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\n\
 Upgrade: websocket\r\n\
 Connection: Upgrade\r\n\
 Sec-WebSocket-Accept: {accept}\r\n\r\n"
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
-            if let Some(frame) = read_text_frame(&mut stream).await {
-                let value: Value = serde_json::from_slice(&frame).unwrap();
-                tx.send(value).await.unwrap();
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                if let Some(frame) = read_text_frame(&mut stream).await {
+                    let value: Value = serde_json::from_slice(&frame).unwrap();
+                    tx.send(value).await.unwrap();
+                }
             }
         });
         Self { url, task, frames }
@@ -436,6 +442,164 @@ async fn aide_read_session_paginates_and_keeps_capped_history_pending() {
         assert_eq!(result["last_seq"], 3);
         assert_eq!(result["events"].as_array().unwrap().len(), 2);
     }
+}
+
+#[tokio::test]
+async fn aide_native_card_mocks_registered_create_send_read_answer_stop_without_mcp() {
+    let fixture = Fixture::new();
+    let mut ws = WsGateway::with_connections(3).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut requests) = mpsc::channel(10);
+    let magic_link = ws.url.clone();
+    let router = Router::new().route(
+        "/v3/max/orca/public/session/:method",
+        post(move |uri: OriginalUri| {
+            let tx = tx.clone();
+            let magic_link = magic_link.clone();
+            async move {
+                let path = uri.0.path().to_string();
+                tx.send(path.clone()).await.unwrap();
+                let data = if path.ends_with("/createSession") {
+                    json!({"sessionId":"fictional-session","magicLink":magic_link})
+                } else if path.ends_with("/listWorkspaceSessions") {
+                    json!({"sessions":[{"sessionId":"fictional-session","status":"IDLE"}],"total":1})
+                } else {
+                    assert!(path.ends_with("/getChatMessageHistory"));
+                    json!({"messages":[{"seq":1,"content":{"type":"chat:msg","payload":[
+                        {"event":{"type":"state","state":"IDLE","timestamp":42}},
+                        {"event":{"type":"ai_message","message":"fictional result","timestamp":42}}
+                    ]}}],"total":1})
+                };
+                axum::Json(json!({"code":1,"data":data}))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let home = fixture.0.join("home");
+    crate::agent::aide_poll::tests::write_config(&home.join(".rumi"), &url);
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "aide::tests::aide_native_card_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("HOME", &home)
+            .env("RUMI_TEST_AIDE_NATIVE_CARD", "1")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("native card mock timed out")
+    .unwrap();
+    server.abort();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut paths = Vec::new();
+    while let Ok(path) = requests.try_recv() {
+        paths.push(path.rsplit('/').next().unwrap().to_string());
+    }
+    assert_eq!(
+        paths,
+        [
+            "listWorkspaceSessions",
+            "createSession",
+            "listWorkspaceSessions",
+            "getChatMessageHistory"
+        ]
+    );
+    for frame in [
+        json!({"type":"chat:prompt","payload":{"text":"fictional prompt"}}),
+        json!({"type":"chat:answer","payload":{"text":"fictional answer"}}),
+        json!({"type":"chat:interrupt","payload":{}}),
+    ] {
+        assert_eq!(ws.frame().await, frame);
+    }
+}
+
+#[test]
+#[ignore = "isolated child of the native AIDE card mock"]
+fn aide_native_card_child() {
+    assert_eq!(std::env::var("RUMI_TEST_AIDE_NATIVE_CARD").unwrap(), "1");
+    let mut calls = Vec::new();
+    let mut call = |arguments: Value| {
+        let request = json!({"toolName":"rumi_aide","arguments":arguments});
+        calls.push(request.clone());
+        let response = crate::agent::tools::tool_call_result(&request);
+        assert_eq!(response["result"]["resultType"], "success", "{response}");
+        serde_json::from_str::<Value>(response["result"]["textResultForLlm"].as_str().unwrap())
+            .unwrap()
+    };
+    assert_eq!(
+        call(json!({"action":"list","page":1,"size":10}))["total"],
+        1
+    );
+    let created = call(json!({"action":"create","title":"fictional native card"}));
+    assert_eq!(created["session_id"], "fictional-session");
+    let data = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rumi");
+    let record = crate::jobs::task::TaskRecord {
+        id: "fictional-native-card".into(),
+        goal: "【AIDE卡】fictional native card".into(),
+        ..Default::default()
+    };
+    crate::jobs::task::save(&data, &record).unwrap();
+    let store = crate::evidence::Store::new(&data);
+    let mut entry: crate::evidence::Entry = serde_json::from_value(json!({
+        "key":"aide:fictional-session@mock",
+        "source":"aide","object":"fictional-session","version":"mock",
+        "fetched_at":1,"summary":"fictional session created",
+        "task":record.id,"document_paths":[]
+    }))
+    .unwrap();
+    store.put(entry.clone()).unwrap();
+    assert_eq!(
+        crate::jobs::task::load(&data, &record.id)
+            .unwrap()
+            .aide_sessions[0]
+            .session_id,
+        "fictional-session"
+    );
+    let link = created["magic_link"].as_str().unwrap();
+    assert_eq!(
+        call(json!({"action":"send","magic_link":link,"text":"fictional prompt"}))["sent"],
+        true
+    );
+    let read = call(json!({"action":"get","session_id":created["session_id"],"since":0}));
+    assert_eq!(read["last_ai_message"], "fictional result");
+    assert_eq!(read["last_seq"], 42);
+    entry.cursor = Some("42".into());
+    entry.summary = "fictional result".into();
+    entry.fetched_at = 2;
+    store.put(entry).unwrap();
+    assert_eq!(
+        call(json!({"action":"answer","magic_link":link,"text":"fictional answer"}))["answered"],
+        true
+    );
+    assert_eq!(
+        call(json!({"action":"stop","magic_link":link}))["stopped"],
+        true
+    );
+    assert_eq!(calls.len(), 6);
+    assert!(calls
+        .iter()
+        .all(|request| request["toolName"] == "rumi_aide"));
+    assert!(!serde_json::to_string(&calls)
+        .unwrap()
+        .contains("max-bridge"));
+    let rejected = crate::agent::tools::tool_call_result(&json!({
+        "toolName":"rumi_aide","arguments":{"action":"list","page":0,"size":10}
+    }));
+    assert_eq!(rejected["result"]["resultType"], "failure");
+    assert!(rejected["result"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("AIDE request"));
 }
 
 #[tokio::test]
