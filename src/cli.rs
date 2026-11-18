@@ -199,7 +199,7 @@ fn version_text() -> String {
 
 #[derive(Default)]
 struct UpdateArgs {
-    restart_runner: bool,
+    restart_runner_flag: bool,
     help: bool,
 }
 
@@ -207,7 +207,7 @@ fn parse_update_args(args: &[String]) -> Result<UpdateArgs, String> {
     let mut parsed = UpdateArgs::default();
     for arg in args {
         match arg.as_str() {
-            "--restart-runner" => parsed.restart_runner = true,
+            "--restart-runner" => parsed.restart_runner_flag = true,
             "-h" | "--help" => parsed.help = true,
             other if other.starts_with('-') => {
                 return Err(format!("update 不支持参数 {other}"));
@@ -220,11 +220,233 @@ fn parse_update_args(args: &[String]) -> Result<UpdateArgs, String> {
 
 fn print_update_help() {
     println!(
-        "用法: rumi update [--restart-runner]\n\
+        "用法: rumi update\n\
          \n\
          在本机 rumi 仓库执行：git pull --ff-only origin/main + cargo build --release。\n\
-         默认只构建，不重启任何进程；--restart-runner 仅重启连官方 hub 的 runner。"
+         默认会在检测到旧版本机 runner 时优雅重启并复用原参数。\n\
+         兼容参数：--restart-runner（已默认启用，仅提示）。"
     );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunnerRestartPlan {
+    pid: u32,
+    data: PathBuf,
+    args: Vec<String>,
+    reason: String,
+}
+
+fn split_command_tokens(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in command.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if quote != Some('\'') => escaped = true,
+            '"' | '\'' if quote.is_none() => quote = Some(ch),
+            ch if Some(ch) == quote => quote = None,
+            ch if ch.is_whitespace() && quote.is_none() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn command_option(tokens: &[String], flag: &str) -> Option<String> {
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == flag {
+            if let Some(value) = tokens.get(index + 1) {
+                return Some(value.clone());
+            }
+            return None;
+        }
+        if let Some(value) = token.strip_prefix(&(flag.to_string() + "=")) {
+            return Some(value.to_string());
+        }
+        index += 1;
+    }
+    None
+}
+
+fn runner_restart_data_dir(tokens: &[String]) -> PathBuf {
+    command_option(tokens, "--data")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir(None))
+}
+
+fn process_runner_restart_plan(
+    process: &crate::client::device::RuntimeProcessInfo,
+    release_binary: &Path,
+    target_sha: &str,
+) -> Option<RunnerRestartPlan> {
+    if process.role != "runner" {
+        return None;
+    }
+    let tokens = split_command_tokens(&process.command);
+    if tokens.len() < 2 || !tokens.iter().skip(1).any(|token| token == "runner") {
+        return None;
+    }
+    let commit_outdated = process.build_commit != "unknown"
+        && !crate::client::device::runtime_matches_target(&process.build_commit, target_sha);
+    let binary_outdated = tokens.first().is_some_and(|token| {
+        if !token.contains('/') {
+            return false;
+        }
+        let running = Path::new(token)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(token));
+        let release = release_binary
+            .canonicalize()
+            .unwrap_or_else(|_| release_binary.to_path_buf());
+        running != release
+    });
+    if !commit_outdated && !binary_outdated {
+        return None;
+    }
+    Some(RunnerRestartPlan {
+        pid: process.pid,
+        data: runner_restart_data_dir(&tokens),
+        args: tokens.into_iter().skip(1).collect(),
+        reason: if commit_outdated {
+            format!("运行提交 {} != {}", process.build_commit, target_sha)
+        } else {
+            format!("运行二进制非 {}", release_binary.display())
+        },
+    })
+}
+
+fn wait_runner_lock_free(data: &Path, limit: Duration) -> bool {
+    let lock_path = data.join("runner.lock");
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path);
+        if let Ok(lock) = opened {
+            if lock.try_lock().is_ok() {
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_runner_lock_taken(data: &Path, limit: Duration) -> bool {
+    let lock_path = data.join("runner.lock");
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path);
+        if let Ok(lock) = opened {
+            if lock.try_lock().is_err() {
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn spawn_runner(exe: &Path, args: &[String], data: &Path) -> Result<u32, String> {
+    std::fs::create_dir_all(data)
+        .map_err(|error| format!("创建 runner 数据目录失败（{}）：{error}", data.display()))?;
+    let stderr = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data.join("runner.stderr.log"))
+        .map_err(|error| format!("打开 runner stderr 日志失败：{error}"))?;
+    let stdout = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data.join("runner.stdout.log"))
+        .map_err(|error| format!("打开 runner stdout 日志失败：{error}"))?;
+    let mut command = Command::new(exe);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                extern "C" {
+                    fn setsid() -> i32;
+                }
+                if setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let child = command
+        .spawn()
+        .map_err(|error| format!("重启 runner 失败：{error}"))?;
+    Ok(child.id())
+}
+
+fn restart_outdated_runners(
+    processes: &[crate::client::device::RuntimeProcessInfo],
+    release_binary: &Path,
+    source_head: &str,
+) -> Result<Vec<String>, String> {
+    let plans: Vec<RunnerRestartPlan> = processes
+        .iter()
+        .filter_map(|process| process_runner_restart_plan(process, release_binary, source_head))
+        .collect();
+    let mut events = Vec::new();
+    for plan in plans {
+        if !signal_pid(plan.pid, SIGTERM) {
+            return Err(format!("发送 SIGTERM 失败，pid={}", plan.pid));
+        }
+        if !wait_runner_lock_free(&plan.data, Duration::from_secs(6)) {
+            return Err(format!(
+                "runner 未在时限内释放 lock（pid={}，data={}）",
+                plan.pid,
+                plan.data.display()
+            ));
+        }
+        let child_pid = spawn_runner(release_binary, &plan.args, &plan.data)?;
+        if wait_runner_lock_taken(&plan.data, Duration::from_secs(2)) {
+            events.push(format!(
+                "pid={} -> pid={}（{}）",
+                plan.pid, child_pid, plan.reason
+            ));
+            continue;
+        }
+        return Err(format!(
+            "新 runner 未成功接管 lock（旧 pid={}，新 pid={}）",
+            plan.pid, child_pid
+        ));
+    }
+    Ok(events)
 }
 
 fn update_entry(args: &[String]) -> Result<(), String> {
@@ -237,19 +459,12 @@ fn update_entry(args: &[String]) -> Result<(), String> {
     let (_, _, repo) = crate::client::device::run_origin_update(&cwd)?;
     let source_head = crate::client::device::current_source_head(&repo)?;
     let release_mtime = crate::client::device::release_binary_mtime_ms(&repo)?;
+    let release_binary = crate::client::device::release_binary_path(&repo);
     let default_data = data_dir(None);
-    let mut processes = crate::client::device::collect_runtime_processes(&default_data);
-    let mut restarted = Vec::new();
-    if parsed.restart_runner {
-        for process in &processes {
-            if process.role == "runner"
-                && process.official_runner
-                && signal_pid(process.pid, SIGTERM)
-            {
-                restarted.push(process.pid);
-            }
-        }
-        processes = crate::client::device::collect_runtime_processes(&default_data);
+    let processes = crate::client::device::collect_runtime_processes(&default_data);
+    let restarted = restart_outdated_runners(&processes, &release_binary, &source_head)?;
+    if parsed.restart_runner_flag {
+        println!("提示：--restart-runner 已默认启用，无需显式传参。");
     }
 
     println!("源码 HEAD: {source_head}");
@@ -270,18 +485,12 @@ fn update_entry(args: &[String]) -> Result<(), String> {
             );
         }
     }
-    if parsed.restart_runner {
-        if restarted.is_empty() {
-            println!("runner 重启: 未发现连官方 hub 的 runner");
-        } else {
-            println!(
-                "runner 重启: 已发送 SIGTERM 到 {}",
-                restarted
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
+    if restarted.is_empty() {
+        println!("runner 重启: 无需重启（无运行中 runner 或已是新版本）");
+    } else {
+        println!("runner 重启:");
+        for item in &restarted {
+            println!("  {item}");
         }
     }
     if processes.iter().any(|process| {
@@ -551,8 +760,8 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi upgrade check    检查公网桌面版本
   rumi upgrade install [--target PATH]
                         校验后原子安装；不重启，不调用 /update
-  rumi update [--restart-runner]
-                        拉取 origin/main 并 build；默认不重启进程
+  rumi update
+                        拉取 origin/main 并 build；默认仅在检测到旧 runner 时重启
   rumi --version        显示版本
   rumi open URI         将终端词条链接交回来源窗口，不直接提交 hub
 
@@ -1318,12 +1527,85 @@ mod tests {
     }
 
     #[test]
-    fn update_parser_accepts_restart_runner_and_rejects_unknown_flags() {
+    fn update_parser_keeps_restart_runner_flag_for_compat() {
         let parsed = parse_update_args(&["--restart-runner".to_string()]).unwrap();
-        assert!(parsed.restart_runner);
+        assert!(parsed.restart_runner_flag);
         assert!(!parsed.help);
         assert!(parse_update_args(&["--bad-flag".to_string()]).is_err());
         assert!(parse_update_args(&["unexpected".to_string()]).is_err());
+    }
+
+    #[test]
+    fn runner_restart_plan_restarts_runner_when_commit_is_old() {
+        let process = crate::client::device::RuntimeProcessInfo {
+            role: "runner".into(),
+            pid: 42,
+            started_at: "Mon Jan 01 00:00:00 2026".into(),
+            build_commit: "olddeadbeef".into(),
+            official_runner: false,
+            command: "fiction-old-bin runner --name fiction-owner --host hub.example.invalid --data /tmp/fiction-runner".into(),
+        };
+        let release_binary = Path::new("/tmp/fiction-new-bin");
+        let plan = process_runner_restart_plan(&process, release_binary, "newcafebabe").unwrap();
+        assert_eq!(plan.pid, 42);
+        assert_eq!(plan.data, PathBuf::from("/tmp/fiction-runner"));
+        assert_eq!(
+            plan.args,
+            vec![
+                "runner".to_string(),
+                "--name".to_string(),
+                "fiction-owner".to_string(),
+                "--host".to_string(),
+                "hub.example.invalid".to_string(),
+                "--data".to_string(),
+                "/tmp/fiction-runner".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn runner_restart_plan_skips_runner_when_commit_matches_and_binary_matches() {
+        let process = crate::client::device::RuntimeProcessInfo {
+            role: "runner".into(),
+            pid: 7,
+            started_at: "Mon Jan 01 00:00:00 2026".into(),
+            build_commit: "abc1234".into(),
+            official_runner: false,
+            command: "/tmp/fiction-new-bin runner --name fiction-owner".into(),
+        };
+        let release_binary = Path::new("/tmp/fiction-new-bin");
+        assert!(process_runner_restart_plan(&process, release_binary, "abc1234ff").is_none());
+    }
+
+    #[test]
+    fn runner_restart_plan_ignores_non_runner_process() {
+        let process = crate::client::device::RuntimeProcessInfo {
+            role: "hub".into(),
+            pid: 9,
+            started_at: "Mon Jan 01 00:00:00 2026".into(),
+            build_commit: "olddeadbeef".into(),
+            official_runner: false,
+            command: "fiction-old-bin serve --port 8787".into(),
+        };
+        let release_binary = Path::new("/tmp/fiction-new-bin");
+        assert!(process_runner_restart_plan(&process, release_binary, "newcafebabe").is_none());
+    }
+
+    #[test]
+    fn split_command_tokens_handles_quoted_values() {
+        let tokens =
+            split_command_tokens("rumi runner --name 'fiction owner' --data \"/tmp/fiction dir\"");
+        assert_eq!(
+            tokens,
+            vec![
+                "rumi",
+                "runner",
+                "--name",
+                "fiction owner",
+                "--data",
+                "/tmp/fiction dir"
+            ]
+        );
     }
 
     #[test]

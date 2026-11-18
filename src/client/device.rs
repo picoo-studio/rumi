@@ -125,6 +125,7 @@ pub(crate) struct RuntimeProcessInfo {
     pub started_at: String,
     pub build_commit: String,
     pub official_runner: bool,
+    pub command: String,
 }
 
 const BUILD_COMMIT: &str = env!("RUMI_BUILD_COMMIT");
@@ -298,6 +299,7 @@ pub(crate) fn collect_runtime_processes(default_data: &Path) -> Vec<RuntimeProce
             started_at: started_tokens.join(" "),
             build_commit: process_build_commit(&command_text),
             official_runner,
+            command: command_text,
         });
     }
     rows
