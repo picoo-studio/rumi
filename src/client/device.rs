@@ -206,9 +206,7 @@ pub(crate) fn runtime_matches_target(runtime_sha: &str, target_sha: &str) -> boo
 }
 
 fn source_head_sha(cwd: &Path) -> Result<String, String> {
-    let executable = std::env::current_exe().ok();
-    let repo = resolve_update_repo(executable.as_deref(), cwd);
-    let output = run_capture(&repo, "git", &["rev-parse", "--short=12", "HEAD"])?;
+    let output = run_capture(cwd, "git", &["rev-parse", "--short=12", "HEAD"])?;
     if !output.status.success() {
         return Err(format!("读取源码提交失败：{}", stderr_tail(&output)));
     }
@@ -234,37 +232,17 @@ pub(crate) fn run_origin_update(cwd: &Path) -> Result<(UpdateSnapshot, String, P
     Ok((snapshot, target_sha, repo))
 }
 
-pub(crate) fn current_source_head(cwd: &Path) -> Result<String, String> {
-    source_head_sha(cwd)
-}
-
-pub(crate) fn release_binary_path(repo: &Path) -> PathBuf {
-    let exe = if cfg!(windows) { "rumi.exe" } else { "rumi" };
-    repo.join("target").join("release").join(exe)
-}
-
-pub(crate) fn release_binary_mtime_ms(repo: &Path) -> Result<u128, String> {
-    let path = release_binary_path(repo);
-    let meta = std::fs::metadata(&path)
-        .map_err(|error| format!("读取 {} 失败：{error}", path.display()))?;
-    let modified = meta
-        .modified()
-        .map_err(|error| format!("读取 {} mtime 失败：{error}", path.display()))?;
-    modified
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .map_err(|error| format!("读取 {} mtime 失败：{error}", path.display()))
-}
-
-pub(crate) fn collect_runtime_processes(default_data: &Path) -> Vec<RuntimeProcessInfo> {
+pub(crate) fn collect_runtime_processes(
+    default_data: &Path,
+) -> Result<Vec<RuntimeProcessInfo>, String> {
+    let registered = crate::device_state::processes(default_data)?;
     let output = Command::new("ps")
         .args(["-axo", "pid=,lstart=,command="])
+        .env("LC_ALL", "C")
         .output();
-    let Ok(output) = output else {
-        return Vec::new();
-    };
+    let output = output.map_err(|error| format!("读取运行进程失败：{error}"))?;
     if !output.status.success() {
-        return Vec::new();
+        return Err(format!("读取运行进程失败：{}", output.status));
     }
     let mut rows = Vec::new();
     let text = String::from_utf8_lossy(&output.stdout);
@@ -284,10 +262,28 @@ pub(crate) fn collect_runtime_processes(default_data: &Path) -> Vec<RuntimeProce
         if command_text.is_empty() {
             continue;
         }
-        let role = if command_has_subcommand(&command_text, "serve") {
+        let started_at = started_tokens.join(" ");
+        let record = registered
+            .iter()
+            .find(|process| process.pid == pid && process.started_at == started_at);
+        let is_rumi = command_text
+            .split_whitespace()
+            .next()
+            .and_then(|exe| Path::new(exe).file_stem())
+            .is_some_and(|stem| stem == "rumi");
+        if record.is_none() && !is_rumi {
+            continue;
+        }
+        let role = if let Some(record) = record {
+            record.role.as_str()
+        } else if command_has_subcommand(&command_text, "serve") {
             "hub"
         } else if command_has_subcommand(&command_text, "runner") {
             "runner"
+        } else if command_text.split_whitespace().nth(1).is_none_or(|arg| {
+            arg.starts_with('-') && !matches!(arg, "--version" | "-V" | "--help" | "-h")
+        }) {
+            "tui"
         } else {
             continue;
         };
@@ -296,31 +292,18 @@ pub(crate) fn collect_runtime_processes(default_data: &Path) -> Vec<RuntimeProce
         rows.push(RuntimeProcessInfo {
             role: role.to_string(),
             pid,
-            started_at: started_tokens.join(" "),
-            build_commit: process_build_commit(&command_text),
+            started_at,
+            build_commit: record
+                .map(|process| process.sha.clone())
+                .unwrap_or_else(|| "unknown".into()),
             official_runner,
             command: command_text,
         });
     }
-    rows
+    Ok(rows)
 }
 
-fn process_build_commit(command: &str) -> String {
-    let Some(exe) = command.split_whitespace().next() else {
-        return "unknown".into();
-    };
-    let output = Command::new(exe).arg("--version").output();
-    let Ok(output) = output else {
-        return "unknown".into();
-    };
-    if !output.status.success() {
-        return "unknown".into();
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    extract_build_commit(&text).unwrap_or_else(|| "unknown".into())
-}
-
-fn extract_build_commit(text: &str) -> Option<String> {
+pub(crate) fn extract_build_commit(text: &str) -> Option<String> {
     for token in text.split_whitespace() {
         if let Some((_, tail)) = token.rsplit_once('.') {
             if is_hex_commit(tail) {
@@ -424,11 +407,6 @@ pub(crate) fn apply_origin_update(cwd: &Path, target_sha: &str) -> UpdateSnapsho
         snapshot.update_error = "缺少目标 sha".into();
         return snapshot;
     }
-    if runtime_matches_target(&snapshot.sha, target_sha) {
-        snapshot.update_state = "idle".into();
-        snapshot.update_error.clear();
-        return snapshot;
-    }
     let source_before = match source_head_sha(cwd) {
         Ok(sha) => sha,
         Err(error) => {
@@ -438,25 +416,25 @@ pub(crate) fn apply_origin_update(cwd: &Path, target_sha: &str) -> UpdateSnapsho
         }
     };
 
-    if !runtime_matches_target(&source_before, target_sha) {
-        let dirty = run_capture(cwd, "git", &["status", "--porcelain"]);
-        let Ok(dirty) = dirty else {
-            snapshot.update_state = "failed".into();
-            snapshot.update_error = "git status 失败".into();
-            return snapshot;
-        };
-        if !dirty.status.success() {
-            snapshot.update_state = "failed".into();
-            snapshot.update_error = format!("git status 失败：{}", stderr_tail(&dirty));
-            return snapshot;
-        }
-        if !String::from_utf8_lossy(&dirty.stdout).trim().is_empty() {
-            snapshot.update_state = "failed".into();
-            snapshot.update_error = "工作区不干净，跳过更新".into();
-            return snapshot;
-        }
+    let dirty = run_capture(cwd, "git", &["status", "--porcelain"]);
+    let Ok(dirty) = dirty else {
+        snapshot.update_state = "failed".into();
+        snapshot.update_error = "git status 失败".into();
+        return snapshot;
+    };
+    if !dirty.status.success() {
+        snapshot.update_state = "failed".into();
+        snapshot.update_error = format!("git status 失败：{}", stderr_tail(&dirty));
+        return snapshot;
+    }
+    if !String::from_utf8_lossy(&dirty.stdout).trim().is_empty() {
+        snapshot.update_state = "failed".into();
+        snapshot.update_error = "工作区不干净，跳过更新".into();
+        return snapshot;
+    }
 
-        let pull = run_capture(cwd, "git", &["pull", "--ff-only", "origin/main"]);
+    if !runtime_matches_target(&source_before, target_sha) {
+        let pull = run_capture(cwd, "git", &["merge", "--ff-only", target_sha]);
         let Ok(pull) = pull else {
             snapshot.update_state = "failed".into();
             snapshot.update_error = "git pull 失败".into();
@@ -1299,6 +1277,10 @@ mod tests {
 
         let before = local_update_snapshot_at(&work).sha;
         std::fs::write(work.join("dirty.txt"), "local-dirty\n").unwrap();
+        let current = source_head_sha(&work).unwrap();
+        let same_head = apply_origin_update(&work, &current);
+        assert_eq!(same_head.update_state, "failed");
+        assert!(same_head.update_error.contains("工作区不干净"));
         let target = origin_main_sha(&work).unwrap();
         let updated = apply_origin_update(&work, &target);
         assert_eq!(updated.update_state, "failed");

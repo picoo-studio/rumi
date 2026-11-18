@@ -298,7 +298,9 @@ pub(super) fn presence_hint(ui: &UiState, name: &str) -> String {
                 format!("{label} [{}]", d.roles.join(","))
             };
             let mut status = Vec::new();
-            if !d.sha.is_empty() {
+            if let Some(deployment) = &d.deployment {
+                status.push(deployment.summary());
+            } else if !d.sha.is_empty() {
                 status.push(format!("sha {}", d.sha));
             }
             if !d.update_state.is_empty() && d.update_state != "idle" {
@@ -354,6 +356,7 @@ mod boundary_tests {
                 sha: String::new(),
                 update_state: String::new(),
                 update_error: String::new(),
+                deployment: None,
             },
             Device {
                 name: "ada".into(),
@@ -363,6 +366,7 @@ mod boundary_tests {
                 sha: String::new(),
                 update_state: String::new(),
                 update_error: String::new(),
+                deployment: None,
             },
         ];
         ui.peers = vec!["ada".into()];
@@ -376,6 +380,31 @@ mod boundary_tests {
     }
 
     #[test]
+    fn deployment_presence_shows_lag_dirty_and_restart_instead_of_legacy_sha() {
+        let mut ui = sample();
+        let mut state = crate::protocol::DeploymentState::default();
+        state.repository.behind = Some(2);
+        state.repository.dirty = Some(true);
+        state.release.sha = Some("abcdef1".into());
+        state.processes.push(crate::protocol::ProcessState {
+            role: "tui".into(),
+            sha: "1234567".into(),
+            ..Default::default()
+        });
+        ui.devices = vec![Device {
+            name: "ada".into(),
+            device: "desk".into(),
+            sha: "legacy-sha".into(),
+            deployment: Some(state),
+            ..Default::default()
+        }];
+        assert_eq!(
+            presence_hint(&ui, "ada"),
+            "未知 · desk · 落后 2 · 脏 · 需重启 tui"
+        );
+    }
+
+    #[test]
     fn presence_hint_shows_sha_and_update_failure() {
         let mut ui = sample();
         ui.devices = vec![Device {
@@ -386,6 +415,7 @@ mod boundary_tests {
             sha: "abc123def456".into(),
             update_state: "failed".into(),
             update_error: "工作区不干净".into(),
+            deployment: None,
         }];
         assert_eq!(
             presence_hint(&ui, "ada"),

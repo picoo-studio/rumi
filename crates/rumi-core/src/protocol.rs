@@ -126,6 +126,180 @@ pub enum ClientKind {
     Unknown,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepositoryState {
+    pub path: String,
+    pub head: Option<String>,
+    pub dirty: Option<bool>,
+    pub origin_main: Option<String>,
+    pub behind: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BinaryState {
+    pub path: String,
+    pub version: Option<String>,
+    pub sha: Option<String>,
+    pub mtime_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProcessState {
+    pub role: String,
+    pub pid: u32,
+    pub version: String,
+    pub sha: String,
+    pub started_at: String,
+    pub started_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeploymentState {
+    pub observed_at_ms: u64,
+    pub repository: RepositoryState,
+    pub release: BinaryState,
+    pub processes: Vec<ProcessState>,
+    pub errors: Vec<String>,
+}
+
+impl DeploymentState {
+    pub fn needs_restart(&self, process: &ProcessState) -> Option<bool> {
+        let target = self.release.sha.as_deref().filter(|sha| !sha.is_empty())?;
+        if process.sha.is_empty() || process.sha == "unknown" {
+            return None;
+        }
+        let same = process.sha.starts_with(target) || target.starts_with(&process.sha);
+        Some(
+            !same
+                || self.release.mtime_ms.is_some_and(|mtime| {
+                    process.started_at_ms > 0 && mtime > process.started_at_ms
+                }),
+        )
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        match self.repository.behind {
+            Some(n) if n > 0 => parts.push(format!("落后 {n}")),
+            None => parts.push("落后未知".into()),
+            _ => {}
+        }
+        match self.repository.dirty {
+            Some(true) => parts.push("脏".into()),
+            None => parts.push("工作区未知".into()),
+            _ => {}
+        }
+        if let (Some(head), Some(binary)) = (&self.repository.head, &self.release.sha) {
+            if !head.starts_with(binary) && !binary.starts_with(head) {
+                parts.push("待构建".into());
+            }
+        }
+        let mut restart: Vec<_> = self
+            .processes
+            .iter()
+            .filter(|process| self.needs_restart(process) == Some(true))
+            .map(|process| process.role.as_str())
+            .collect();
+        restart.sort_unstable();
+        restart.dedup();
+        if !restart.is_empty() {
+            parts.push(format!("需重启 {}", restart.join("/")));
+        }
+        if !self.errors.is_empty()
+            || self.release.sha.is_none()
+            || self
+                .processes
+                .iter()
+                .any(|process| self.needs_restart(process).is_none())
+        {
+            parts.push("状态未知".into());
+        }
+        if parts.is_empty() {
+            "已同步".into()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
+#[cfg(test)]
+mod deployment_tests {
+    use super::*;
+
+    #[test]
+    fn deployment_backward_compat_and_unknown_are_not_healthy() {
+        let msg: ClientMsg =
+            serde_json::from_str(r#"{"t":"device_status","sha":"abcdef1","update_state":"idle"}"#)
+                .unwrap();
+        assert!(matches!(
+            msg,
+            ClientMsg::DeviceStatus {
+                deployment: None,
+                ..
+            }
+        ));
+        let device: Device = serde_json::from_str(r#"{"name":"old"}"#).unwrap();
+        assert!(device.deployment.is_none());
+        let unknown = DeploymentState::default();
+        assert_eq!(unknown.needs_restart(&ProcessState::default()), None);
+        assert_eq!(unknown.summary(), "落后未知 · 工作区未知 · 状态未知");
+    }
+
+    #[test]
+    fn deployment_restart_compares_running_sha_and_rebuild_time() {
+        let mut state = DeploymentState {
+            release: BinaryState {
+                sha: Some("abcdef12345".into()),
+                mtime_ms: Some(50),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut process = ProcessState {
+            role: "tui".into(),
+            sha: "abcdef1".into(),
+            started_at_ms: 100,
+            ..Default::default()
+        };
+        assert_eq!(state.needs_restart(&process), Some(false));
+        state.release.mtime_ms = Some(101);
+        assert_eq!(state.needs_restart(&process), Some(true));
+        state.release.mtime_ms = Some(50);
+        process.sha = "1234567".into();
+        assert_eq!(state.needs_restart(&process), Some(true));
+        process.sha = "unknown".into();
+        assert_eq!(state.needs_restart(&process), None);
+    }
+
+    #[test]
+    fn deployment_source_not_built_is_not_reported_as_synchronized() {
+        let state = DeploymentState {
+            repository: RepositoryState {
+                head: Some("abcdef1".into()),
+                dirty: Some(false),
+                behind: Some(0),
+                ..Default::default()
+            },
+            release: BinaryState {
+                sha: Some("1234567".into()),
+                ..Default::default()
+            },
+            processes: vec![ProcessState {
+                role: "runner".into(),
+                sha: "1234567".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(state.summary(), "待构建");
+        assert_eq!(state.needs_restart(&state.processes[0]), Some(false));
+    }
+}
+
 /// One live client in presence. `device` is a stable label such as `MacBook` or `Pixel`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct Device {
@@ -142,6 +316,8 @@ pub struct Device {
     pub update_state: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub update_error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<DeploymentState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +349,8 @@ pub enum ClientMsg {
         update_state: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         update_error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deployment: Option<DeploymentState>,
     },
     Tasks,
     TaskAnswer {

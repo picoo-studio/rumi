@@ -75,6 +75,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deployment_directory_and_presence_share_latest_online_snapshot() {
+        let (hub, dir) = hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            let (runner, _) = join(&mut inner, "desk", true, "runner");
+            let (tui, _) = join(&mut inner, "desk", false, "tui");
+            let (requester, out) = join(&mut inner, "control", false, "");
+            let state = crate::protocol::DeploymentState {
+                observed_at_ms: 20,
+                repository: crate::protocol::RepositoryState {
+                    head: Some("abcdef1".into()),
+                    dirty: Some(true),
+                    behind: Some(3),
+                    ..Default::default()
+                },
+                release: crate::protocol::BinaryState {
+                    sha: Some("abcdef1".into()),
+                    ..Default::default()
+                },
+                processes: vec![crate::protocol::ProcessState {
+                    role: "runner".into(),
+                    pid: 123,
+                    sha: "1234567".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let mut latest = state.clone();
+            latest.processes[0].sha = "unknown".into();
+            inner.on_client(&runner, crate::device_state::status_message(latest));
+            let mut older = state.clone();
+            older.observed_at_ms = 10;
+            older.repository.behind = Some(0);
+            inner.on_client(&tui, crate::device_state::status_message(older));
+            let presence = inner.device_list();
+            assert_eq!(
+                presence.iter().filter(|row| row.device == "desk").count(),
+                1
+            );
+            assert_eq!(
+                presence
+                    .iter()
+                    .find(|row| row.device == "desk")
+                    .unwrap()
+                    .deployment,
+                Some(state.clone())
+            );
+            inner.devices_request(
+                &requester,
+                "status".into(),
+                DeviceAction::List,
+                String::new(),
+                String::new(),
+                String::new(),
+            );
+            let listed = reply(&out, "status").unwrap();
+            let row = listed["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["device"] == "desk")
+                .unwrap();
+            assert_eq!(row["deployment"], serde_json::to_value(&state).unwrap());
+            assert_eq!(row["summary"], "落后 3 · 脏 · 需重启 runner");
+            inner.on_client(
+                &runner,
+                ClientMsg::DeviceStatus {
+                    sha: "abcdef1".into(),
+                    update_state: "waiting".into(),
+                    update_error: String::new(),
+                    deployment: None,
+                },
+            );
+            assert_eq!(inner.deployment_for_device("desk"), Some(state));
+            inner.clients.remove(&runner);
+            assert_eq!(
+                inner.deployment_for_device("desk").unwrap().observed_at_ms,
+                10
+            );
+            inner.clients.remove(&tui);
+            assert!(inner.deployment_for_device("desk").is_none());
+            inner.local_device = Some(("hub-only".into(), Default::default()));
+            assert!(inner
+                .device_list()
+                .iter()
+                .any(|row| row.device == "hub-only" && row.deployment.is_some()));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn device_tools_isolate_same_name_agents_and_require_target_receipt() {
         let (hub, dir) = hub().await;
         {
@@ -644,23 +736,28 @@ impl Inner {
         }
         if action == DeviceAction::List {
             let endpoints = self.device_endpoints();
-            let linked = crate::client::device::load_linked_devices(&self.data);
             let mut devices: Vec<_> = self
-                .seats
-                .iter()
-                .filter(|(host, _)| self.clients.contains_key(*host))
-                .map(|(host, seat)| {
+                .device_list()
+                .into_iter()
+                .map(|seat| {
                     let agents: Vec<_> = endpoints
                         .iter()
-                        .filter(|e| &e.host == host)
+                        .filter(|e| {
+                            self.seats
+                                .get(&e.host)
+                                .is_some_and(|s| s.person == seat.name && s.device == seat.device)
+                        })
                         .map(|e| json!({"name":e.agent,"target":e.target}))
                         .collect();
-                    json!({"owner":seat.person,"device":seat.device,"kind":seat.kind,
-                        "roles": linked.roles.get(&seat.device).cloned().unwrap_or_default(),
+                    json!({"owner":seat.name,"device":seat.device,"kind":seat.kind,
+                        "roles": seat.roles,
                         "sha": seat.sha.clone(),
                         "update_state": seat.update_state.clone(),
                         "update_error": seat.update_error.clone(),
-                        "target":device_agent_target(&seat.person,&seat.device,""),
+                        "deployment":seat.deployment,
+                        "summary":seat.deployment.as_ref().map(|state| state.summary())
+                            .unwrap_or_else(|| "状态未上报".into()),
+                        "target":device_agent_target(&seat.name,&seat.device,""),
                         "online":true,"agents":agents})
                 })
                 .collect();

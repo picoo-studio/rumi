@@ -127,6 +127,7 @@ pub(crate) async fn run(mut opts: ClientOpts) -> Result<(), Box<dyn std::error::
     let name = login(&opts)?;
     opts.name = Some(name);
     let lock = instance_lock(&opts.data)?;
+    let _runtime = crate::device_state::Registration::new(&opts.data, "runner")?;
     crate::agent::tools::devices::configure(&opts.host, opts.port, &opts.token);
     let bin = copilot::which_bin();
     let cwd = copilot::cwd();
@@ -407,6 +408,9 @@ async fn connection_once(
             sha: snapshot.sha,
             update_state: snapshot.update_state,
             update_error: snapshot.update_error,
+            deployment: Some(
+                crate::device_state::collect_async(opts.data.clone(), cwd.to_path_buf()).await?,
+            ),
         },
     )
     .await
@@ -455,6 +459,7 @@ async fn connection_once(
         })
         .collect();
     let (net, mut outgoing) = mpsc::channel(64);
+    let _reporter = crate::device_state::report(opts.data.clone(), cwd.to_path_buf(), net.clone());
     let mut running = Running::new();
     let mut pulses = copilot::subscribe_voices();
     let mut update_tick = tokio::time::interval(Duration::from_secs(30));
@@ -716,6 +721,7 @@ async fn update_status(
                 sha: local.sha,
                 update_state: "failed".into(),
                 update_error: error.clone(),
+                deployment: None,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -733,6 +739,7 @@ async fn update_status(
             sha: local.sha,
             update_state: "waiting".into(),
             update_error: "有运行中的任务，稍后更新".into(),
+            deployment: None,
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -742,6 +749,7 @@ async fn update_status(
         sha: local.sha,
         update_state: "updating".into(),
         update_error: String::new(),
+        deployment: None,
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -755,6 +763,7 @@ async fn update_status(
         sha: updated.sha,
         update_state: updated.update_state,
         update_error: updated.update_error,
+        deployment: None,
     })
     .await
     .map_err(|e| e.to_string())?;

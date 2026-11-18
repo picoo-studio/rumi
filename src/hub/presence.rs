@@ -152,11 +152,63 @@ impl Inner {
                 sha: s.sha.clone(),
                 update_state: s.update_state.clone(),
                 update_error: s.update_error.clone(),
+                deployment: self.deployment_for_device(&s.device),
             })
             .collect();
+        if let Some((device, state)) = &self.local_device {
+            if !list.iter().any(|row| row.device == *device) {
+                list.push(Device {
+                    name: "hub".into(),
+                    device: device.clone(),
+                    kind: ClientKind::Desktop,
+                    deployment: Some(state.clone()),
+                    ..Default::default()
+                });
+            }
+        }
         list.sort_by(|a, b| (&a.name, &a.device).cmp(&(&b.name, &b.device)));
         list.dedup_by(|a, b| a.name == b.name && a.device == b.device);
         list
+    }
+
+    pub(super) fn deployment_for_device(
+        &self,
+        device: &str,
+    ) -> Option<crate::protocol::DeploymentState> {
+        let reports: Vec<_> = self
+            .seats
+            .iter()
+            .filter(|(key, seat)| seat.device == device && self.clients.contains_key(*key))
+            .filter_map(|(_, seat)| seat.deployment.as_ref())
+            .chain(
+                self.local_device
+                    .as_ref()
+                    .filter(|(label, _)| label == device)
+                    .map(|(_, state)| state),
+            )
+            .collect();
+        let mut state = (*reports.iter().max_by_key(|state| state.observed_at_ms)?).clone();
+        // The newest OS inventory defines liveness; another data directory may know
+        // a running process's self-reported version that this reporter cannot read.
+        for process in &mut state.processes {
+            if process.sha.is_empty() || process.sha == "unknown" {
+                if let Some(known) =
+                    reports
+                        .iter()
+                        .flat_map(|report| &report.processes)
+                        .find(|known| {
+                            known.pid == process.pid
+                                && known.started_at == process.started_at
+                                && known.role == process.role
+                                && !known.sha.is_empty()
+                                && known.sha != "unknown"
+                        })
+                {
+                    *process = known.clone();
+                }
+            }
+        }
+        Some(state)
     }
 
     pub(super) fn agents(&self) -> Vec<String> {

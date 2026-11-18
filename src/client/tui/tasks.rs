@@ -917,7 +917,9 @@ fn device_label_with_roles(ui: &UiState, device: &str) -> String {
         .find(|seat| seat.device == device)
         .map(|seat| {
             let mut parts = Vec::new();
-            if !seat.sha.is_empty() {
+            if let Some(deployment) = &seat.deployment {
+                parts.push(deployment.summary());
+            } else if !seat.sha.is_empty() {
                 parts.push(format!("sha {}", seat.sha));
             }
             if !seat.update_state.is_empty() && seat.update_state != "idle" {
@@ -8603,6 +8605,29 @@ mod tests {
     }
 
     #[test]
+    fn deployment_task_device_row_shows_shared_status() {
+        let mut ui = super::super::tests::sample();
+        let mut state = crate::protocol::DeploymentState::default();
+        state.repository.behind = Some(4);
+        state.repository.dirty = Some(true);
+        state.release.sha = Some("abcdef1".into());
+        state.processes.push(crate::protocol::ProcessState {
+            role: "hub".into(),
+            sha: "1234567".into(),
+            ..Default::default()
+        });
+        ui.devices.push(Device {
+            device: "desk".into(),
+            deployment: Some(state),
+            ..Default::default()
+        });
+        assert_eq!(
+            device_label_with_roles(&ui, "desk"),
+            "desk·落后 4 · 脏 · 需重启 hub"
+        );
+    }
+
+    #[test]
     fn device_filters_combine_with_executor_pending_and_navigation() {
         let mut ui = super::super::tests::sample();
         ui.devices = ["mist-island", "kite-garden"]
@@ -8615,6 +8640,7 @@ mod tests {
                 sha: String::new(),
                 update_state: String::new(),
                 update_error: String::new(),
+                deployment: None,
             })
             .collect();
         let mut records = Vec::new();
@@ -8673,6 +8699,7 @@ mod tests {
                 sha: String::new(),
                 update_state: String::new(),
                 update_error: String::new(),
+                deployment: None,
             }];
             let mut t = task("role", "queued");
             t.runner =
@@ -8724,6 +8751,7 @@ mod tests {
             sha: String::new(),
             update_state: String::new(),
             update_error: String::new(),
+            deployment: None,
         }];
         let mut t = task("single", "queued");
         t.runner = crate::protocol::device_agent_target("test-owner", "mist-island", "test-agent");
@@ -8815,6 +8843,7 @@ mod tests {
                 sha: String::new(),
                 update_state: String::new(),
                 update_error: String::new(),
+                deployment: None,
             },
             Device {
                 name: "other".into(),
@@ -8824,6 +8853,7 @@ mod tests {
                 sha: String::new(),
                 update_state: String::new(),
                 update_error: String::new(),
+                deployment: None,
             },
         ];
         ui.tasks.sync(vec![t]);
@@ -8866,6 +8896,7 @@ mod tests {
             sha: String::new(),
             update_state: String::new(),
             update_error: String::new(),
+            deployment: None,
         }];
         ui.tasks.sync(vec![t]);
         set_page(&mut ui, Page::Tasks);
@@ -8903,6 +8934,7 @@ mod tests {
                         sha: String::new(),
                         update_state: String::new(),
                         update_error: String::new(),
+                        deployment: None,
                     })
                     .collect();
                 let mut record = task("device", status);
@@ -8949,6 +8981,7 @@ mod tests {
             sha: String::new(),
             update_state: String::new(),
             update_error: String::new(),
+            deployment: None,
         }];
         let mut record = task("device", "inflight");
         record.runner = "helper".into();

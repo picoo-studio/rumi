@@ -445,11 +445,15 @@ impl Inner {
                 sha,
                 update_state,
                 update_error,
+                deployment,
             } => {
                 if let Some(seat) = self.seats.get_mut(name) {
                     seat.sha = sha.trim().to_string();
                     seat.update_state = update_state.trim().to_string();
                     seat.update_error = update_error.trim().to_string();
+                    if let Some(deployment) = deployment {
+                        seat.deployment = Some(deployment);
+                    }
                     self.fanout(&self.presence(), None);
                 }
                 return name.into();

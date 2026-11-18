@@ -84,7 +84,10 @@ impl Tool for Devices {
                 .map_err(|error| format!("隧道参数无效：{error}"))?;
             let data = crate::data_dir().ok_or("当前进程没有数据目录")?;
             return if opts.action == "tunnel_status" {
-                if !opts.target.is_empty() || opts.local_port.is_some() || opts.remote_port.is_some() {
+                if !opts.target.is_empty()
+                    || opts.local_port.is_some()
+                    || opts.remote_port.is_some()
+                {
                     return Err("tunnel_status 不接受其他参数".into());
                 }
                 crate::hub_tunnel::status(data)
@@ -134,6 +137,37 @@ pub(crate) fn connection_status(data: &std::path::Path, target: &str) -> Result<
     if target.trim().is_empty() {
         return Err("连接状态需要从设备列表取得精确 target".into());
     }
+    let result = request_from_data(
+        data,
+        Args {
+            action: DeviceAction::Ping,
+            target: target.into(),
+            text: String::new(),
+        },
+    )?;
+    Ok(json!({"hub_authenticated":true,"device":result}))
+}
+
+pub(crate) fn device_status(data: &std::path::Path, target: &str) -> Result<Value, String> {
+    let mut result = request_from_data(
+        data,
+        Args {
+            action: DeviceAction::List,
+            target: String::new(),
+            text: String::new(),
+        },
+    )?;
+    if !target.is_empty() {
+        let rows = result["devices"].as_array_mut().ok_or("Hub 设备响应无效")?;
+        rows.retain(|row| row["device"] == target || row["target"] == target);
+        if rows.len() != 1 {
+            return Err("设备不存在或不唯一；请使用设备列表中的精确 target".into());
+        }
+    }
+    Ok(result)
+}
+
+fn request_from_data(data: &std::path::Path, args: Args) -> Result<Value, String> {
     let hub = crate::client::device::load_preferred_hub(data)?;
     let host = hub.host.ok_or("未配置 Hub 地址，不能验证目标 Hub")?;
     let connection = Connection {
@@ -142,20 +176,10 @@ pub(crate) fn connection_status(data: &std::path::Path, target: &str) -> Result<
         token: hub.token.unwrap_or_default(),
         owner: Mutex::new(String::new()),
     };
-    let target = target.to_owned();
-    let result = std::thread::spawn(move || {
-        request(
-            &connection,
-            Args {
-                action: DeviceAction::Ping,
-                target,
-                text: String::new(),
-            },
-        )
-    })
-    .join()
-    .map_err(|_| "连接状态检查线程异常退出".to_string())??;
-    Ok(json!({"hub_authenticated":true,"device":result}))
+    let result = std::thread::spawn(move || request(&connection, args))
+        .join()
+        .map_err(|_| "连接状态检查线程异常退出".to_string())??;
+    Ok(result)
 }
 
 fn request(connection: &Connection, args: Args) -> Result<Value, String> {
@@ -255,6 +279,76 @@ mod tests {
             .result_type,
             "failure"
         );
+    }
+
+    #[tokio::test]
+    async fn deployment_cli_status_reads_hub_without_receipt_or_credentials_in_output() {
+        let dir = crate::test_util::scratch();
+        let hub = crate::hub::start_hub("127.0.0.1", 0, "fixture-secret".into(), dir.clone())
+            .await
+            .unwrap();
+        let mut agent = Client::connect("127.0.0.1", hub.addr.port()).await.unwrap();
+        agent
+            .join(Join {
+                name: "fixture".into(),
+                token: "fixture-secret".into(),
+                agent: true,
+                device: "desk".into(),
+                ..Join::chat("fixture", "fixture-secret")
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            agent.recv().await.unwrap().unwrap(),
+            ServerMsg::Ok { .. }
+        ));
+        let mut state = crate::protocol::DeploymentState::default();
+        state.repository.head = Some("abcdef1".into());
+        state.repository.dirty = Some(true);
+        state.repository.behind = Some(2);
+        agent
+            .send(crate::device_state::status_message(state.clone()))
+            .await
+            .unwrap();
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(2), agent.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if matches!(msg, ServerMsg::Presence { ref devices, .. }
+                if devices.iter().any(|device| device.deployment == Some(state.clone())))
+            {
+                break;
+            }
+        }
+        std::fs::write(
+            dir.join("prefer-hub.json"),
+            json!({"host":"127.0.0.1","port":hub.addr.port(),"token":"fixture-secret"}).to_string(),
+        )
+        .unwrap();
+        let status_dir = dir.clone();
+        let result =
+            tokio::task::spawn_blocking(move || device_status(&status_dir, "fixture/desk"))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(result["devices"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            result["devices"][0]["deployment"],
+            serde_json::to_value(state).unwrap()
+        );
+        assert!(!result.to_string().contains("fixture-secret"));
+        let status_dir = dir.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || device_status(&status_dir, "missing"))
+                .await
+                .unwrap()
+                .unwrap_err()
+                .contains("不存在或不唯一")
+        );
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

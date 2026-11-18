@@ -1064,6 +1064,7 @@ mod tests {
                 sha: String::new(),
                 update_state: String::new(),
                 update_error: String::new(),
+                deployment: None,
             },
             Device {
                 name: "bob".into(),
@@ -1073,6 +1074,7 @@ mod tests {
                 sha: String::new(),
                 update_state: String::new(),
                 update_error: String::new(),
+                deployment: None,
             },
         ];
         ui.task_pool = Some(TaskPool {

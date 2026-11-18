@@ -90,6 +90,9 @@ use terminal::*;
 use update::*;
 
 pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
+    let _runtime =
+        crate::device_state::Registration::new(&opts.data, "tui").map_err(io::Error::other)?;
+    let mut _device_reporter = None;
     crate::agent::tools::devices::configure(&opts.host, opts.port, &opts.token);
     let mut term = RawTerm::enter()?;
     let (tx, mut rx) = mpsc::unbounded_channel::<Note>();
@@ -382,6 +385,11 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         up_at = Some(Instant::now());
                         recon_gen.fetch_add(1, Ordering::SeqCst);
                         let (sx, sr) = mpsc::channel(64);
+                        _device_reporter = Some(crate::device_state::report(
+                            opts.data.clone(),
+                            cwd.clone(),
+                            sx.clone(),
+                        ));
                         net_tx = Some(sx);
                         let notes = tx.clone();
                         tokio::spawn(net_loop(read, write, sr, notes));
@@ -605,6 +613,14 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 sha: snapshot.sha,
                                 update_state: snapshot.update_state,
                                 update_error: snapshot.update_error,
+                                deployment: Some(
+                                    crate::device_state::collect_async(
+                                        opts.data.clone(),
+                                        cwd.clone(),
+                                    )
+                                    .await
+                                    .map_err(io::Error::other)?,
+                                ),
                             });
                             if net.try_send(ClientMsg::Tasks).is_err() {
                                 ui.toast = "任务列表请求没发出去".into();

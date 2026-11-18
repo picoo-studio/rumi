@@ -41,6 +41,7 @@ pub(super) struct Inner {
     seats: HashMap<String, Seat>,
     seat_gen: u64,
     device_probes: HashMap<String, devices::Probe>,
+    local_device: Option<(String, crate::protocol::DeploymentState)>,
     draining_runners: HashSet<String>,
     agents: HashSet<String>,
     /// Mounted agent name -> owner and optional place. Not a peer. Kept across disconnect.
@@ -168,6 +169,7 @@ pub async fn start_hub(
         seats: HashMap::new(),
         seat_gen: 0,
         device_probes: HashMap::new(),
+        local_device: None,
         draining_runners: HashSet::new(),
         agents: HashSet::new(),
         mounts,
@@ -200,6 +202,39 @@ pub async fn start_hub(
     }
 
     tokio::spawn(cron::run_ticks(Arc::downgrade(&inner)));
+    if crate::device_state::processes(&inner.lock().await.data)
+        .map_err(std::io::Error::other)?
+        .iter()
+        .any(|process| process.pid == std::process::id() && process.role == "hub")
+    {
+        let data = inner.lock().await.data.clone();
+        let cwd = std::env::current_dir()?;
+        let device = crate::client::device::stable_device(&data);
+        let state = crate::device_state::collect_async(data.clone(), cwd.clone())
+            .await
+            .map_err(std::io::Error::other)?;
+        inner.lock().await.local_device = Some((device.clone(), state));
+        let weak = Arc::downgrade(&inner);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let Some(hub) = weak.upgrade() else {
+                    break;
+                };
+                match crate::device_state::collect_async(data.clone(), cwd.clone()).await {
+                    Ok(state) => {
+                        let mut hub = hub.lock().await;
+                        hub.local_device = Some((device.clone(), state));
+                        let presence = hub.presence();
+                        hub.fanout(&presence, None);
+                    }
+                    Err(error) => {
+                        crate::log_err(&data, &error);
+                    }
+                }
+            }
+        });
+    }
     let (shutdown, mut flag) = watch::channel(false);
     let hub = inner.clone();
     let task = tokio::spawn(async move {

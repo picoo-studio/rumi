@@ -823,3 +823,32 @@ The installable APK is built by the **Android APK** GitHub Actions workflow. Aft
 The same name can be online more than once. `Join` takes an optional `device` label (`MacBook`, `Pixel`) and `client_kind` (`desktop`, `phone`, or omitted for unknown). Presence shows those as 桌面, 手机, or 未知. The desktop client sends `desktop` and stores the label in the data directory (`device`, next to the chat log). `Join::chat` in `rumi-core` is a phone; set `device` to something stable.
 
 A reconnect with the same name and the same label replaces the old socket. The room does not get a second "进入", and dispatch still targets that name. A different label is a second live client. An empty label cannot be matched, so another join of that name is still rejected with 名字已被占用. The label is a display hint, not a login: deleting the file or changing it looks like a new device, and it does not prove who is connecting. `rumi send` ignores the fields and stays out of presence. Jobs still run on the seat that joined with `agent` (the desktop that holds the name, or another agent device of that person).
+
+### Deployment status
+
+`rumi device status [--device DEVICE_OR_EXACT_TARGET] [--data DIR]` reads the
+configured Hub's device directory as JSON. It never starts a Hub or changes the
+preferred connection. Each device has one `deployment` snapshot and a `summary`
+shared with the TUI device rows (`落后 N`, `脏`, `需重启 hub/runner/tui`).
+`待构建` distinguishes source newer than the release binary from a process
+that only needs restarting.
+Hub, runner and TUI refresh snapshots every 30 seconds; the newest online
+snapshot for a device is used by both directory replies and presence.
+
+Snapshots include the repository path, full HEAD, dirty flag, local
+`refs/remotes/origin/main` SHA and behind count, release path/version/SHA/mtime,
+and each live process's PID, compiled-in version/SHA and start time. The behind
+count is relative to the **last fetched** tracking ref, not a remote network
+probe. Cargo metadata resolves the configured target directory. Processes
+self-register under the data directory's `runtime/`; exited/reused PIDs are
+excluded using the OS process start identity. Commands and credentials are not
+included in snapshots. Missing refs, binaries or version reports remain
+unknown, not zero/clean/current. Older processes that do not self-report cannot
+have their running SHA inferred from a replaced executable.
+
+`rumi update` uses the same collector and restart predicate after fetching,
+fast-forwarding and building the release binary. A changed SHA or a release
+mtime newer than process registration marks a known process for restart.
+Only known outdated runners are restarted, retaining their arguments;
+Hub and TUI are **never automatically restarted**. Building or finishing a task
+does not prove that running processes have adopted that build.

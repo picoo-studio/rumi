@@ -123,6 +123,7 @@ mod tests {
             .send(ClientMsg::DeviceStatus {
                 sha: "fiction-stale".into(),
                 update_state: String::new(),
+                deployment: None,
                 update_error: String::new(),
             })
             .await

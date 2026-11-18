@@ -127,6 +127,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         crate::release::spawn_check(data.clone(), |text| eprintln!("{text}"));
     }
     if args.serve {
+        let _runtime = crate::device_state::Registration::new(&data, "hub")?;
         let hub = start_hub(&args.host, args.port, args.token.clone(), data.clone()).await?;
         let http_port = args.http_port;
         hub.spawn_http(http_port, args.token, args.http_allow_ips.clone());
@@ -226,8 +227,9 @@ fn print_update_help() {
     println!(
         "用法: rumi update\n\
          \n\
-         在本机 rumi 仓库执行：git pull --ff-only origin/main + cargo build --release。\n\
-         默认会在检测到旧版本机 runner 时优雅重启并复用原参数。\n\
+         在本机 rumi 仓库执行：fetch origin main、快进合并、cargo build --release。\n\
+         与 device status 共用快照判定；默认仅优雅重启已确认过期的本机 runner。\n\
+         hub/TUI 只提示需重启；未上报的运行版本显示 unknown，不从磁盘二进制猜测。\n\
          兼容参数：--restart-runner（已默认启用，仅提示）。"
     );
 }
@@ -235,6 +237,7 @@ fn print_update_help() {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunnerRestartPlan {
     pid: u32,
+    started_at: String,
     data: PathBuf,
     args: Vec<String>,
     reason: String,
@@ -296,7 +299,7 @@ fn runner_restart_data_dir(tokens: &[String]) -> PathBuf {
 fn process_runner_restart_plan(
     process: &crate::client::device::RuntimeProcessInfo,
     release_binary: &Path,
-    target_sha: &str,
+    deployment: &crate::protocol::DeploymentState,
 ) -> Option<RunnerRestartPlan> {
     if process.role != "runner" {
         return None;
@@ -305,32 +308,22 @@ fn process_runner_restart_plan(
     if tokens.len() < 2 || !tokens.iter().skip(1).any(|token| token == "runner") {
         return None;
     }
-    let commit_outdated = process.build_commit != "unknown"
-        && !crate::client::device::runtime_matches_target(&process.build_commit, target_sha);
-    let binary_outdated = tokens.first().is_some_and(|token| {
-        if !token.contains('/') {
-            return false;
-        }
-        let running = Path::new(token)
-            .canonicalize()
-            .unwrap_or_else(|_| PathBuf::from(token));
-        let release = release_binary
-            .canonicalize()
-            .unwrap_or_else(|_| release_binary.to_path_buf());
-        running != release
-    });
-    if !commit_outdated && !binary_outdated {
+    let running = deployment.processes.iter().find(|row| {
+        row.pid == process.pid && row.role == "runner" && row.started_at == process.started_at
+    })?;
+    if deployment.needs_restart(running) != Some(true) {
         return None;
     }
     Some(RunnerRestartPlan {
         pid: process.pid,
+        started_at: process.started_at.clone(),
         data: runner_restart_data_dir(&tokens),
         args: tokens.into_iter().skip(1).collect(),
-        reason: if commit_outdated {
-            format!("运行提交 {} != {}", process.build_commit, target_sha)
-        } else {
-            format!("运行二进制非 {}", release_binary.display())
-        },
+        reason: format!(
+            "{} · release={}",
+            deployment.summary(),
+            release_binary.display()
+        ),
     })
 }
 
@@ -419,14 +412,17 @@ fn spawn_runner(exe: &Path, args: &[String], data: &Path) -> Result<u32, String>
 fn restart_outdated_runners(
     processes: &[crate::client::device::RuntimeProcessInfo],
     release_binary: &Path,
-    source_head: &str,
+    deployment: &crate::protocol::DeploymentState,
 ) -> Result<Vec<String>, String> {
     let plans: Vec<RunnerRestartPlan> = processes
         .iter()
-        .filter_map(|process| process_runner_restart_plan(process, release_binary, source_head))
+        .filter_map(|process| process_runner_restart_plan(process, release_binary, deployment))
         .collect();
     let mut events = Vec::new();
     for plan in plans {
+        if crate::device_state::process_start(plan.pid)? != plan.started_at {
+            return Err(format!("runner PID 已替换，未发送重启信号：{}", plan.pid));
+        }
         if !signal_pid(plan.pid, SIGTERM) {
             return Err(format!("发送 SIGTERM 失败，pid={}", plan.pid));
         }
@@ -461,48 +457,52 @@ fn update_entry(args: &[String]) -> Result<(), String> {
     }
     let cwd = std::env::current_dir().map_err(|error| format!("读取当前目录失败：{error}"))?;
     let (_, _, repo) = crate::client::device::run_origin_update(&cwd)?;
-    let source_head = crate::client::device::current_source_head(&repo)?;
-    let release_mtime = crate::client::device::release_binary_mtime_ms(&repo)?;
-    let release_binary = crate::client::device::release_binary_path(&repo);
     let default_data = data_dir(None);
-    let processes = crate::client::device::collect_runtime_processes(&default_data);
-    let restarted = restart_outdated_runners(&processes, &release_binary, &source_head)?;
+    let deployment = crate::device_state::collect_at(&default_data, &repo);
+    if !deployment.errors.is_empty() {
+        return Err(format!(
+            "更新状态采集不完整：{}",
+            deployment.errors.join("；")
+        ));
+    }
+    let source_head = deployment
+        .repository
+        .head
+        .as_deref()
+        .ok_or("缺少源码 HEAD")?;
+    let release_sha = deployment
+        .release
+        .sha
+        .as_deref()
+        .ok_or("缺少 release sha")?;
+    if !crate::client::device::runtime_matches_target(release_sha, source_head) {
+        return Err("release 与源码 HEAD 不一致，未重启任何进程".into());
+    }
+    let release_binary = Path::new(&deployment.release.path);
+    let processes = crate::client::device::collect_runtime_processes(&default_data)?;
+    let restarted = restart_outdated_runners(&processes, release_binary, &deployment)?;
+    let deployment = if restarted.is_empty() {
+        deployment
+    } else {
+        crate::device_state::collect_at(&default_data, &repo)
+    };
     if parsed.restart_runner_flag {
         println!("提示：--restart-runner 已默认启用，无需显式传参。");
     }
 
-    println!("源码 HEAD: {source_head}");
-    println!("release 二进制 mtime(ms): {release_mtime}");
-    if processes.is_empty() {
-        println!("运行进程: 无");
-    } else {
-        println!("运行进程:");
-        for process in &processes {
-            let official = if process.role == "runner" && process.official_runner {
-                " (official)"
-            } else {
-                ""
-            };
-            println!(
-                "  {} pid={} started={} commit={}{}",
-                process.role, process.pid, process.started_at, process.build_commit, official
-            );
-        }
-    }
+    println!(
+        "{}",
+        serde_json::to_string(&deployment).map_err(|error| error.to_string())?
+    );
     if restarted.is_empty() {
-        println!("runner 重启: 无需重启（无运行中 runner 或已是新版本）");
+        println!("runner 重启: 未自动重启（已同步或版本未知，详见快照）");
     } else {
         println!("runner 重启:");
         for item in &restarted {
             println!("  {item}");
         }
     }
-    if processes.iter().any(|process| {
-        process.build_commit != "unknown"
-            && !crate::client::device::runtime_matches_target(&process.build_commit, &source_head)
-    }) {
-        println!("已构建，待重启");
-    }
+    println!("{}；hub/TUI 仅提示，不自动重启", deployment.summary());
     Ok(())
 }
 
@@ -755,6 +755,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
                         发布指定 agent 规则
   rumi device sync      从 Tailscale 同步设备到 rumi 配置
   rumi device list      查看设备配置与 roles
+  rumi device status    查看 Hub 汇总的源码、release 与进程状态
   rumi device connection-status --device TARGET [--data DIR]
                         验证已配置 Hub 的认证及目标设备回执
   rumi device tunnel-connect --device TARGET --local-port PORT --remote-port PORT [--data DIR]
@@ -1551,7 +1552,8 @@ mod tests {
             command: "fiction-old-bin runner --name fiction-owner --host hub.example.invalid --data /tmp/fiction-runner".into(),
         };
         let release_binary = Path::new("/tmp/fiction-new-bin");
-        let plan = process_runner_restart_plan(&process, release_binary, "newcafebabe").unwrap();
+        let state = restart_test_state(&process, "newcafebabe");
+        let plan = process_runner_restart_plan(&process, release_binary, &state).unwrap();
         assert_eq!(plan.pid, 42);
         assert_eq!(plan.data, PathBuf::from("/tmp/fiction-runner"));
         assert_eq!(
@@ -1579,7 +1581,8 @@ mod tests {
             command: "/tmp/fiction-new-bin runner --name fiction-owner".into(),
         };
         let release_binary = Path::new("/tmp/fiction-new-bin");
-        assert!(process_runner_restart_plan(&process, release_binary, "abc1234ff").is_none());
+        let state = restart_test_state(&process, "abc1234ff");
+        assert!(process_runner_restart_plan(&process, release_binary, &state).is_none());
     }
 
     #[test]
@@ -1593,7 +1596,56 @@ mod tests {
             command: "fiction-old-bin serve --port 8787".into(),
         };
         let release_binary = Path::new("/tmp/fiction-new-bin");
-        assert!(process_runner_restart_plan(&process, release_binary, "newcafebabe").is_none());
+        let state = restart_test_state(&process, "newcafebabe");
+        assert!(process_runner_restart_plan(&process, release_binary, &state).is_none());
+    }
+
+    fn restart_test_state(
+        process: &crate::client::device::RuntimeProcessInfo,
+        target: &str,
+    ) -> crate::protocol::DeploymentState {
+        crate::protocol::DeploymentState {
+            release: crate::protocol::BinaryState {
+                sha: Some(target.into()),
+                ..Default::default()
+            },
+            processes: vec![crate::protocol::ProcessState {
+                pid: process.pid,
+                role: process.role.clone(),
+                sha: process.build_commit.clone(),
+                started_at: process.started_at.clone(),
+                started_at_ms: 100,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn runner_restart_plan_uses_shared_snapshot_for_rebuilt_and_unknown_versions() {
+        let mut process = crate::client::device::RuntimeProcessInfo {
+            role: "runner".into(),
+            pid: 7,
+            started_at: "fixture-start".into(),
+            build_commit: "abc1234".into(),
+            official_runner: false,
+            command: "/fixture/rumi runner --name fixture".into(),
+        };
+        let mut state = restart_test_state(&process, "abc1234");
+        state.release.mtime_ms = Some(101);
+        assert!(
+            process_runner_restart_plan(&process, Path::new("/fixture/rumi"), &state).is_some()
+        );
+        process.build_commit = "unknown".into();
+        state.processes[0].sha = "unknown".into();
+        assert!(
+            process_runner_restart_plan(&process, Path::new("/fixture/rumi"), &state).is_none()
+        );
+        state.processes[0].sha = "abc1234".into();
+        state.processes[0].started_at = "replacement".into();
+        assert!(
+            process_runner_restart_plan(&process, Path::new("/fixture/rumi"), &state).is_none()
+        );
     }
 
     #[test]

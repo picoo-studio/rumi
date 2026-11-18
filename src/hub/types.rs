@@ -144,6 +144,7 @@ pub(super) struct Seat {
     pub(super) sha: String,
     pub(super) update_state: String,
     pub(super) update_error: String,
+    pub(super) deployment: Option<crate::protocol::DeploymentState>,
     pub(super) agent: bool,
     pub(super) editor: bool,
     pub(super) gen: u64,
