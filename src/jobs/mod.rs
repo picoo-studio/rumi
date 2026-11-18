@@ -103,6 +103,10 @@ pub(crate) fn phase_name(phase: Phase) -> &'static str {
     }
 }
 
+pub(crate) fn is_live_phase(phase: &str) -> bool {
+    matches!(phase, "queued" | "inflight" | "running" | "scheduled")
+}
+
 /// 最近的在前。目录不存在就返回空，不创建。
 pub fn query(data: &Path, q: &JobQuery) -> Vec<JobRecord> {
     let mut rows = load_all(data);

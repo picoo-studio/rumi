@@ -150,11 +150,30 @@ pub fn check_answer(
             })
         };
     }
-    if rec.status != TaskStatus::Blocked || !rec.pending.is_empty() {
+    if rec.status != TaskStatus::Blocked {
         return Err("任务不处于待决状态".into());
     }
     validate_answer_payload(confirmation, answer)?;
     Ok(false)
+}
+
+fn reconcile_blocked_pending(rec: &mut TaskRecord, rows: &[super::JobRecord]) -> Option<String> {
+    if rec.pending.is_empty() || pending_confirmation(rec).is_none() {
+        return None;
+    }
+    let mut blocker = None;
+    rec.pending.retain(|pending| {
+        let Some(row) = rows.iter().find(|row| row.id == pending.parent) else {
+            return false;
+        };
+        let alive = super::is_live_phase(&row.phase)
+            && !matches!(row.result.as_str(), crate::protocol::STOPPED | "断线取消");
+        if alive && blocker.is_none() {
+            blocker = Some(row.id.clone());
+        }
+        alive
+    });
+    blocker
 }
 
 fn open_confirmation<'a>(
@@ -207,9 +226,23 @@ pub fn answer(
     answer: &crate::protocol::TaskAnswer,
     continuation: task::PendingContinuation,
 ) -> Result<bool, crate::protocol::TaskAnswerError> {
+    use crate::protocol::{TaskAnswerError, TaskAnswerRejection};
     let mut rec = task::load(data, &answer.task_id).ok_or("任务不存在")?;
     if check_answer(&rec, who, answer)? {
         return Ok(false);
+    }
+    let rows = super::query(
+        data,
+        &super::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    );
+    if let Some(job_id) = reconcile_blocked_pending(&mut rec, &rows) {
+        return Err(TaskAnswerError {
+            kind: TaskAnswerRejection::Rejected,
+            message: format!("原任务仍在执行或排队，不能回答（job_id={job_id}）"),
+        });
     }
     rec.confirmation.as_mut().unwrap().answer = Some(answer.clone());
     task::archive_confirmation(&mut rec);
@@ -275,6 +308,19 @@ pub fn fulfill_confirmation(
         };
     }
     validate_answer_payload(confirmation, answer)?;
+    let rows = super::query(
+        data,
+        &super::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    );
+    if let Some(job_id) = reconcile_blocked_pending(&mut rec, &rows) {
+        return Err(TaskAnswerError {
+            kind: TaskAnswerRejection::Rejected,
+            message: format!("原任务仍在执行或排队，不能回答（job_id={job_id}）"),
+        });
+    }
     rec.confirmation.as_mut().unwrap().answer = Some(answer.clone());
     task::archive_confirmation(&mut rec);
     let rows = super::query(
@@ -796,7 +842,10 @@ mod tests {
     fn requester_identity_accepts_rumi_alias_and_rejects_unrelated_name() {
         assert!(same_requester_identity(crate::protocol::RUMI, "rumi"));
         assert!(same_requester_identity(crate::protocol::RUMI, "copilot"));
-        assert!(!same_requester_identity(crate::protocol::RUMI, "someone-else"));
+        assert!(!same_requester_identity(
+            crate::protocol::RUMI,
+            "someone-else"
+        ));
     }
 
     #[test]
@@ -811,6 +860,92 @@ mod tests {
         assert_eq!(task::load(&data, "t1").unwrap(), before);
         std::fs::remove_dir(tmp).unwrap();
         assert_eq!(answer(&data, "alice", &reply, Default::default()), Ok(true));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn stale_pending_in_blocked_task_does_not_block_answer() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-confirm-stale-pending-{}", crate::protocol::nid()));
+        let reply = confirmation_fixture(&data);
+        let mut rec = task::load(&data, "t1").unwrap();
+        rec.pending.push(task::PendingContinuation {
+            parent: "stale-job".into(),
+            submission_id: "old".into(),
+            ..Default::default()
+        });
+        task::save(&data, &rec).unwrap();
+        crate::agent::archive::append_job_context(
+            &data,
+            1,
+            "stale-job",
+            "alice",
+            "coder",
+            "blocked",
+            "old task",
+            "old blocked",
+            "",
+            1,
+            "task",
+            "room",
+        );
+        assert_eq!(
+            answer(
+                &data,
+                "alice",
+                &reply,
+                task::PendingContinuation {
+                    parent: "next-job".into(),
+                    submission_id: "new".into(),
+                    ..Default::default()
+                }
+            ),
+            Ok(true)
+        );
+        let after = task::load(&data, "t1").unwrap();
+        assert!(after
+            .pending
+            .iter()
+            .all(|pending| pending.parent != "stale-job"));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn live_pending_in_blocked_task_rejects_answer_with_job_id() {
+        use crate::protocol::TaskAnswerRejection;
+        let data =
+            std::env::temp_dir().join(format!("rumi-confirm-live-pending-{}", crate::protocol::nid()));
+        let reply = confirmation_fixture(&data);
+        let mut rec = task::load(&data, "t1").unwrap();
+        rec.pending.push(task::PendingContinuation {
+            parent: "live-job".into(),
+            submission_id: "old".into(),
+            ..Default::default()
+        });
+        task::save(&data, &rec).unwrap();
+        crate::agent::archive::append_job_context(
+            &data,
+            1,
+            "live-job",
+            "alice",
+            "coder",
+            "inflight",
+            "still running",
+            "",
+            "",
+            1,
+            "task",
+            "room",
+        );
+        let error = answer(&data, "alice", &reply, Default::default()).unwrap_err();
+        assert_eq!(error.kind, TaskAnswerRejection::Rejected);
+        assert!(error.message.contains("job_id=live-job"), "{}", error.message);
+        assert!(task::load(&data, "t1")
+            .unwrap()
+            .confirmation
+            .as_ref()
+            .and_then(|confirmation| confirmation.answer.as_ref())
+            .is_none());
         std::fs::remove_dir_all(data).unwrap();
     }
 
