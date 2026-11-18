@@ -502,6 +502,7 @@ curl -sS -H 'Authorization: Bearer secret' \
 ## Jobs
 
 `rumi jobs` lists recent dispatches from the data directory (`~/.rumi`, or `--data` / `RUMI_DATA`). `rumi jobs ID` shows one job. `rumi log` is the same command.
+`rumi stats` reports fix-card quality metrics from `log/jobs` + `log/task`: first-pass rate, average rounds, average per-card token usage, and empty-loop counts. Add `--week` for weekly buckets.
 
 The hub appends a snapshot to `log/jobs` when a job is queued, starts, finishes, or is cleared. `log/chat` and `hist.json` are left as they are. `hist.json` only keeps the latest room and DM lines and does not store the task text on the job, so the index is the record you query. A finished job that predates the index still shows up when `hist.json` has its progress entry.
 
@@ -510,6 +511,7 @@ rumi jobs
 rumi jobs --limit 5
 rumi jobs 19a3c-1
 rumi jobs --data ~/.rumi
+rumi stats --week
 ```
 
 Each row is the id, from, runner, kind, phase (`queued`, `inflight`, `done`, `error`, `cleared`, and for the loop `continue`, `handoff`, `accepted`, `blocked`), a short snippet of the task, and created/updated timestamps. The id may be a unique prefix. `rumi jobs ID` also prints the stored task and result, plus the parent id and iteration when the job is part of a chain.

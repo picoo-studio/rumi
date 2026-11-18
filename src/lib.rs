@@ -12,6 +12,7 @@ mod jobs_cli;
 mod protocol;
 mod release;
 mod service_cli;
+mod stats_cli;
 mod task_cli;
 #[cfg(test)]
 mod test_util;

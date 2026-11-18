@@ -107,6 +107,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let code = crate::jobs_cli::entry(&raw[1..]);
         std::process::exit(code);
     }
+    if raw.first().map(String::as_str) == Some("stats") {
+        let code = crate::stats_cli::entry(&raw[1..]);
+        std::process::exit(code);
+    }
     if raw.first().map(String::as_str) == Some("agent") {
         let code = agent_entry(&raw[1..]);
         std::process::exit(code);
@@ -745,6 +749,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi task             查看、控制任务；--help 查看参数
   rumi cron             查看、管理定时任务；--help 查看参数
   rumi jobs [ID]        最近派发 / 查看一条记录，rumi log 为别名
+  rumi stats            修复卡指标（一次通过率、轮数、token、空转）；--help 查看参数
   rumi agent pull       从 git 拉取 agent 规则
   rumi agent publish NAME
                         发布指定 agent 规则
@@ -772,7 +777,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --token-file FILE     serve/runner 从文件读取口令，不在进程参数中暴露口令
   --data DIR            数据目录，默认 ~/.rumi，也可用 RUMI_DATA
                         客户端未传 --host 时读取其 prefer-hub.json；
-                        含 send、fix、aide、task/cron 联网动作；jobs/log 与 cron/task 的 list/show/status 等本地读取不连 hub。
+                        含 send、fix、aide、task/cron 联网动作；jobs/log/stats 与 cron/task 的 list/show/status 等本地读取不连 hub。
                         未配置 host 时默认 127.0.0.1，serve 不读取偏好
 
 客户端选项
