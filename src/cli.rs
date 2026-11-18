@@ -111,6 +111,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let code = crate::stats_cli::entry(&raw[1..]);
         std::process::exit(code);
     }
+    if raw.first().map(String::as_str) == Some("prefs") {
+        let code = crate::prefs_cli::entry(&raw[1..]);
+        std::process::exit(code);
+    }
     if raw.first().map(String::as_str) == Some("agent") {
         let code = agent_entry(&raw[1..]);
         std::process::exit(code);
@@ -750,6 +754,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi cron             查看、管理定时任务；--help 查看参数
   rumi jobs [ID]        最近派发 / 查看一条记录，rumi log 为别名
   rumi stats            修复卡指标（一次通过率、轮数、token、空转）；--help 查看参数
+  rumi prefs ...        偏好档案（list/add/forget/import）
   rumi agent pull       从 git 拉取 agent 规则
   rumi agent publish NAME
                         发布指定 agent 规则

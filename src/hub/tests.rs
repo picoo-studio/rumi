@@ -532,7 +532,12 @@ impl Conn {
         Self::edit_device_session(addr, name, device, "").await
     }
 
-    async fn edit_device_session(addr: SocketAddr, name: &str, device: &str, session: &str) -> Self {
+    async fn edit_device_session(
+        addr: SocketAddr,
+        name: &str,
+        device: &str,
+        session: &str,
+    ) -> Self {
         let sock = TcpStream::connect(addr).await.unwrap();
         let _ = sock.set_nodelay(true);
         let (r, mut w) = sock.into_split();
@@ -5161,9 +5166,10 @@ async fn same_name_rename_keeps_other_sockets_live_and_cleans_up_on_disconnect()
             id: String::new(),
         })
         .await;
-    let message = until(&mut target, |msg| {
-        matches!(msg, ServerMsg::Msg { text, .. } if text == "fiction message after rename")
-    })
+    let message = until(
+        &mut target,
+        |msg| matches!(msg, ServerMsg::Msg { text, .. } if text == "fiction message after rename"),
+    )
     .await;
     assert!(matches!(message, ServerMsg::Msg { from, .. } if from == "fiction-owner"));
     drop((runner, tui));
@@ -7311,21 +7317,11 @@ async fn same_device_same_name_different_session_still_joins_extra() {
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
         .unwrap();
-    let mut first = Conn::edit_device_session(
-        hub.addr,
-        "fiction-owner",
-        "fiction-device",
-        "session-a",
-    )
-    .await;
+    let mut first =
+        Conn::edit_device_session(hub.addr, "fiction-owner", "fiction-device", "session-a").await;
     until(&mut first, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
-    let mut second = Conn::edit_device_session(
-        hub.addr,
-        "fiction-owner",
-        "fiction-device",
-        "session-b",
-    )
-    .await;
+    let mut second =
+        Conn::edit_device_session(hub.addr, "fiction-owner", "fiction-device", "session-b").await;
     until(&mut second, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
     {
         let inner = hub.inner.lock().await;
@@ -7492,4 +7488,58 @@ async fn cron_save_publishes_list_and_control_is_owner_only() {
         |msg| matches!(msg, ServerMsg::Crons { crons } if crons.is_empty()),
     )
     .await;
+}
+
+#[tokio::test]
+async fn long_term_directive_creates_pref_candidate_and_confirm_activates_it() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    {
+        let mut inner = hub.inner.lock().await;
+        inner.clients.insert("fiction-user".into(), Outbox::new());
+        crate::prefs::add_active(&data, "fiction-user", "以后都先给结论", None, None).unwrap();
+        inner.on_client(
+            "fiction-user",
+            ClientMsg::Say {
+                text: "以后都不要自动重启，改成只提示".into(),
+                ask: false,
+                runner: None,
+                id: "pref-line-fiction".into(),
+            },
+        );
+        let mut records = crate::jobs::task::list(&data);
+        let pref_task = records
+            .iter_mut()
+            .find(|record| record.id.starts_with("pref-"))
+            .cloned()
+            .expect("missing pref confirmation task");
+        let question = pref_task.confirmation.as_ref().unwrap().question.clone();
+        assert_eq!(pref_task.status, crate::jobs::task::TaskStatus::Blocked);
+        let answer = crate::protocol::TaskAnswer {
+            task_id: pref_task.id.clone(),
+            question_id: question.id.clone(),
+            version: question.version.clone(),
+            submission_id: "pref-confirm-fiction".into(),
+            choice: Some("confirm".into()),
+            text: String::new(),
+        };
+        inner.answer_task("fiction-user", &answer).unwrap();
+        let entries = crate::prefs::load_person(&data, "fiction-user").unwrap();
+        let latest = entries.last().unwrap();
+        assert_eq!(latest.status, crate::prefs::PrefStatus::Active);
+        assert!(latest.content.contains("不要自动重启"));
+        assert!(
+            entries
+                .iter()
+                .filter(|entry| entry.status == crate::prefs::PrefStatus::Active)
+                .count()
+                == 1
+        );
+        let task = crate::jobs::task::load(&data, &pref_task.id).unwrap();
+        assert_eq!(task.status, crate::jobs::task::TaskStatus::Done);
+    }
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
 }

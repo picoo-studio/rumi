@@ -1300,7 +1300,45 @@ impl Inner {
         answer: &crate::protocol::TaskAnswer,
     ) -> Result<(), crate::protocol::TaskAnswerError> {
         use crate::jobs::{control, task};
-        let record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
+        let mut record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
+        if let Some(binding) = crate::prefs::candidate_binding(&record) {
+            if binding.person != who {
+                return Err("只能由偏好提出人确认".into());
+            }
+            if control::check_answer(&record, who, answer)? {
+                self.publish_tasks();
+                return Ok(());
+            }
+            record.confirmation.as_mut().unwrap().answer = Some(answer.clone());
+            task::archive_confirmation(&mut record);
+            match answer.choice.as_deref() {
+                Some("confirm") => {
+                    crate::prefs::activate_candidate(&self.data, who, &binding.entry_id)
+                        .map_err(crate::protocol::TaskAnswerError::from)?;
+                    record.status = task::TaskStatus::Done;
+                    record.result = "偏好已生效；旧生效偏好已标为已取代（历史保留）。".into();
+                }
+                Some("ignore") => {
+                    record.status = task::TaskStatus::Done;
+                    record.result = "偏好候选已忽略，未生效。".into();
+                }
+                _ => return Err("回答须选择有效选项或填写允许的文本（最多16000字节）".into()),
+            }
+            record.updated_ms = now_ms();
+            task::save(&self.data, &record).map_err(|error| {
+                crate::protocol::TaskAnswerError::from(format!("偏好确认保存失败：{error}"))
+            })?;
+            task::append_log(
+                &self.data,
+                &record.id,
+                "confirmation:answer",
+                None,
+                "",
+                &answer.submission_id,
+            );
+            self.publish_tasks();
+            return Ok(());
+        }
         if control::check_answer(&record, who, answer)? {
             self.schedule();
             self.publish_tasks();
