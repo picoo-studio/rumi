@@ -115,4 +115,88 @@ mod tests {
         assert!(!data.join("hist.json").exists());
         std::fs::remove_dir_all(data).unwrap();
     }
+
+    #[test]
+    fn progress_snapshots_skip_only_identical_previous_rows() {
+        let data = crate::test_util::scratch();
+        let put = |id, runner, phase, result, ts| {
+            persist(&data, id, "alice", runner, phase, "task", result, ts);
+        };
+        put("job", "worker", "inflight", "", 1);
+        put("other", "worker", "inflight", "", 1);
+        for _ in 0..10 {
+            put("job", "worker", "inflight", "", 1);
+        }
+        assert_eq!(archive::read_job_lines(&data).len(), 2);
+        put("job", "worker-2", "inflight", "", 1);
+        put("job", "worker-2", "inflight", "progress", 1);
+        // A newer timestamp changes updated_ms and must not be discarded.
+        put("job", "worker-2", "inflight", "progress", 2);
+        put("job", "worker-2", "queued", "", 2);
+        put("job", "worker-2", "inflight", "progress", 2);
+        put("job", "worker-2", "done", "answer", 3);
+        put("job", "worker-2", "done", "answer", 3);
+        let rows = archive::read_job_lines(&data);
+        assert_eq!(rows.len(), 9);
+        assert_eq!(rows[8].phase, "done");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn progress_snapshots_preserve_legacy_projection_and_history() {
+        let old = crate::test_util::scratch();
+        let data = crate::test_util::scratch();
+        let first = "1\tjob\talice\tworker\tqueued\ttask\t\tparent\t2\ttask\troom\tsubmit\n";
+        let progress = "2\tjob\talice\tworker\tinflight\ttask\t\tparent\t2\ttask\troom\tsubmit\n";
+        for dir in [&old, &data] {
+            std::fs::create_dir_all(dir.join("log")).unwrap();
+            std::fs::write(dir.join("log/jobs"), format!("{first}{progress}{progress}")).unwrap();
+        }
+        let original = std::fs::read(data.join("log/jobs")).unwrap();
+        crate::jobs::enable_cache(&data);
+        let put = |phase, result, ts| {
+            persist_meta(
+                &data, "job", "alice", "worker", phase, "task", result, ts, "parent", 2, "task",
+                "room", "submit",
+            );
+        };
+        put("inflight", "", 2);
+        assert_eq!(std::fs::read(data.join("log/jobs")).unwrap(), original);
+        put("inflight", "changed", 3);
+        put("inflight", "changed", 3);
+        put("done", "answer", 4);
+        let mut legacy = std::fs::OpenOptions::new()
+            .append(true)
+            .open(old.join("log/jobs"))
+            .unwrap();
+        use std::io::Write;
+        for (phase, result, ts) in [
+            ("inflight", "", 2),
+            ("inflight", "changed", 3),
+            ("inflight", "changed", 3),
+            ("done", "answer", 4),
+        ] {
+            writeln!(
+                legacy,
+                "{ts}\tjob\talice\tworker\t{phase}\ttask\t{result}\tparent\t2\ttask\troom\tsubmit"
+            )
+            .unwrap();
+        }
+        let query = crate::jobs::JobQuery {
+            id: Some("job".into()),
+            limit: 1,
+        };
+        let expected = crate::jobs::query(&old, &query);
+        assert_eq!(crate::jobs::query(&data, &query), expected);
+        let disk = crate::test_util::scratch();
+        std::fs::create_dir_all(disk.join("log")).unwrap();
+        std::fs::copy(data.join("log/jobs"), disk.join("log/jobs")).unwrap();
+        assert_eq!(crate::jobs::query(&disk, &query), expected);
+        let bytes = std::fs::read(data.join("log/jobs")).unwrap();
+        assert!(bytes.starts_with(&original));
+        assert_eq!(archive::read_job_lines(&data).len(), 5);
+        for dir in [old, data, disk] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 }

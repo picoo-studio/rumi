@@ -298,7 +298,8 @@ fn read_turn(dir: &Path, ts: u64, id: &str) -> Option<String> {
 /// 任务原文最多留这么多字。再长的结果仍在 log/t 和当时的 hist 里。
 pub(crate) const JOB_TEXT_CHARS: usize = 4000;
 
-/// 追加一条派发快照到 `log/jobs`。失败就丢这一行。不创建、不改写 `log/chat` 和 `hist.json`。
+/// 追加一条派发快照到 `log/jobs`。相同 inflight 快照不重复追加（含时间戳，保持折叠结果）。
+/// 失败就丢这一行。不创建、不改写 `log/chat` 和 `hist.json`。
 /// `parent` 空且 `iter` 为 0 时仍是原来的 7 列。有上游或迭代时在行尾再加两列。
 #[cfg(test)]
 pub(crate) fn append_job(
@@ -398,12 +399,45 @@ pub(crate) fn append_job_submission(
         escape_into(&mut line, submission_id);
     }
     line.push('\n');
-    let _g = jobs_mu().lock().unwrap();
-    let _ = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(root.join("jobs"))
-        .and_then(|mut f| f.write_all(line.as_bytes()).and_then(|_| f.flush()));
+    let mut stores = jobs_mu().lock().unwrap();
+    let path = root.join("jobs");
+    let mut write = || -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)?;
+        file.lock()?;
+        let metadata = file.metadata()?;
+        let version = (metadata.len(), metadata.modified().ok());
+        if stores
+            .get(&path)
+            .is_none_or(|store| store.version != version)
+        {
+            let mut latest = HashMap::new();
+            for raw in BufReader::new(&file).split(b'\n') {
+                let raw = raw?;
+                if let Some(row) =
+                    parse_job_line(String::from_utf8_lossy(&raw).trim_end_matches('\r'))
+                {
+                    latest.insert(row.id.clone(), row);
+                }
+            }
+            stores.insert(path.clone(), JobSnapshots { version, latest });
+        }
+        let store = stores.get_mut(&path).unwrap();
+        let row = parse_job_line(line.trim_end_matches('\n')).unwrap();
+        if phase == "inflight" && store.latest.get(id) == Some(&row) {
+            return Ok(());
+        }
+        file.write_all(line.as_bytes())?;
+        file.flush()?;
+        let metadata = file.metadata()?;
+        store.version = (metadata.len(), metadata.modified().ok());
+        store.latest.insert(id.into(), row);
+        Ok(())
+    };
+    let _ = write();
 }
 
 /// 读 `log/jobs`。缺文件或坏行跳过，不改别的文件。
@@ -434,9 +468,14 @@ pub(crate) struct JobLine {
     pub scope: String,
 }
 
-fn jobs_mu() -> &'static Mutex<()> {
-    static M: OnceLock<Mutex<()>> = OnceLock::new();
-    M.get_or_init(|| Mutex::new(()))
+struct JobSnapshots {
+    version: (u64, Option<std::time::SystemTime>),
+    latest: HashMap<String, JobLine>,
+}
+
+fn jobs_mu() -> &'static Mutex<HashMap<PathBuf, JobSnapshots>> {
+    static M: OnceLock<Mutex<HashMap<PathBuf, JobSnapshots>>> = OnceLock::new();
+    M.get_or_init(Mutex::default)
 }
 
 fn parse_job_line(raw: &str) -> Option<JobLine> {
@@ -738,6 +777,75 @@ mod tests {
     use super::*;
     use crate::protocol::{now_ms, Hist, Phase, Scope};
     use crate::test_util::scratch;
+
+    #[test]
+    fn progress_snapshots_reload_cold_and_externally_changed_history() {
+        let dir = scratch();
+        let put = || append_job(&dir, 1, "job", "ada", "mac", "inflight", "task", "", "", 0);
+        put();
+        let path = dir.join("log/jobs");
+        let original = std::fs::read(&path).unwrap();
+        jobs_mu().lock().unwrap().remove(&path);
+        put();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"\xff\n2\tjob\tada\tmac\tdone\ttask\tanswer\n")
+            .unwrap();
+        file.flush().unwrap();
+        let history = std::fs::read(&path).unwrap();
+        put();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(&history));
+        assert!(bytes.ends_with(&original));
+        assert_eq!(read_job_lines(&dir).len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn progress_snapshots_deduplicate_across_processes() {
+        const CHILD_DIR: &str = "RUMI_JOB_SNAPSHOT_TEST_CHILD_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            append_job(
+                Path::new(&dir),
+                1,
+                "job",
+                "ada",
+                "mac",
+                "inflight",
+                "task",
+                "",
+                "",
+                0,
+            );
+            return;
+        }
+        let dir = scratch();
+        let children: Vec<_> = (0..4)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "agent::archive::tests::progress_snapshots_deduplicate_across_processes",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD_DIR, &dir)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for child in children {
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert_eq!(read_job_lines(&dir).len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn turn_is_append_and_tail_skips_current() {
