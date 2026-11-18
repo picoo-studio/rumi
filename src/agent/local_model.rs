@@ -12,6 +12,13 @@ pub(crate) enum ModelError {
     InvalidConfiguration(String),
     Unavailable(String),
     TimedOut,
+    GatewayTimedOut {
+        phase: &'static str,
+        connect_ms: Option<u128>,
+        first_byte_ms: Option<u128>,
+        total_ms: u128,
+        host: String,
+    },
     HttpStatus(u16),
     InvalidResponse,
     ResponseTooLarge,
@@ -157,7 +164,9 @@ pub(crate) async fn chat_completion(
     config: &ChatConfig,
     messages: Value,
 ) -> Result<String, ModelError> {
+    const GATEWAY_TIMEOUT: Duration = Duration::from_secs(3);
     let url = reqwest::Url::parse(&config.url).map_err(|_| ModelError::InvalidResponse)?;
+    let host = url.host_str().unwrap_or("<unknown>").to_string();
     let loopback = url.host_str().is_some_and(|host| {
         host == "localhost"
             || host
@@ -197,32 +206,51 @@ pub(crate) async fn chat_completion(
         return Err(ModelError::InvalidResponse);
     }
     let client = Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(3))
         .build()
         .map_err(|_| ModelError::InvalidResponse)?;
-    let mut response = client
-        .post(url)
-        .bearer_auth(key.trim())
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|error| {
-            if error.is_timeout() {
-                ModelError::TimedOut
-            } else {
-                ModelError::InvalidResponse
-            }
-        })?;
+    let started = tokio::time::Instant::now();
+    let mut response = tokio::time::timeout(
+        GATEWAY_TIMEOUT,
+        client.post(url).bearer_auth(key.trim()).json(&payload).send(),
+    )
+    .await
+    .map_err(|_| ModelError::GatewayTimedOut {
+        phase: "connect",
+        connect_ms: None,
+        first_byte_ms: None,
+        total_ms: started.elapsed().as_millis(),
+        host: host.clone(),
+    })?
+    .map_err(|_| ModelError::InvalidResponse)?;
+    let connect_ms = started.elapsed().as_millis();
     if !response.status().is_success() {
         return Err(ModelError::HttpStatus(response.status().as_u16()));
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| ModelError::InvalidResponse)?
+    let mut first_byte_ms = None;
+    while let Some(chunk) = tokio::time::timeout(
+        GATEWAY_TIMEOUT.saturating_sub(started.elapsed()),
+        response.chunk(),
+    )
+    .await
+    .map_err(|_| ModelError::GatewayTimedOut {
+        phase: if first_byte_ms.is_none() {
+            "first_byte"
+        } else {
+            "body"
+        },
+        connect_ms: Some(connect_ms),
+        first_byte_ms,
+        total_ms: started.elapsed().as_millis(),
+        host: host.clone(),
+    })?
+    .map_err(|_| ModelError::InvalidResponse)?
     {
+        if first_byte_ms.is_none() {
+            first_byte_ms = Some(started.elapsed().as_millis());
+        }
         if chunk.len() > (16 * 1024usize).saturating_sub(body.len()) {
             return Err(ModelError::ResponseTooLarge);
         }
