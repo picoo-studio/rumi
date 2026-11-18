@@ -489,7 +489,8 @@ mod tests {
 
     #[tokio::test]
     async fn create_entry_saves_new_def_through_hub() {
-        let data = std::env::temp_dir().join(format!("rumi-cron-create-{}", crate::protocol::nid()));
+        let data =
+            std::env::temp_dir().join(format!("rumi-cron-create-{}", crate::protocol::nid()));
         let hub = crate::hub::start_hub("127.0.0.1", 0, String::new(), data.clone())
             .await
             .unwrap();

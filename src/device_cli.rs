@@ -159,12 +159,7 @@ pub(crate) fn entry(args: &[String]) -> i32 {
             {
                 Err("tunnel-connect 需要 --device、--local-port 和 --remote-port".into())
             } else {
-                crate::hub_tunnel::connect(
-                    &dir,
-                    &device,
-                    local_port.unwrap(),
-                    remote_port.unwrap(),
-                )
+                crate::hub_tunnel::connect(&dir, &device, local_port.unwrap(), remote_port.unwrap())
             };
             match result {
                 Ok(value) => {

@@ -532,7 +532,12 @@ impl Conn {
         Self::edit_device_session(addr, name, device, "").await
     }
 
-    async fn edit_device_session(addr: SocketAddr, name: &str, device: &str, session: &str) -> Self {
+    async fn edit_device_session(
+        addr: SocketAddr,
+        name: &str,
+        device: &str,
+        session: &str,
+    ) -> Self {
         let sock = TcpStream::connect(addr).await.unwrap();
         let _ = sock.set_nodelay(true);
         let (r, mut w) = sock.into_split();
@@ -5161,9 +5166,10 @@ async fn same_name_rename_keeps_other_sockets_live_and_cleans_up_on_disconnect()
             id: String::new(),
         })
         .await;
-    let message = until(&mut target, |msg| {
-        matches!(msg, ServerMsg::Msg { text, .. } if text == "fiction message after rename")
-    })
+    let message = until(
+        &mut target,
+        |msg| matches!(msg, ServerMsg::Msg { text, .. } if text == "fiction message after rename"),
+    )
     .await;
     assert!(matches!(message, ServerMsg::Msg { from, .. } if from == "fiction-owner"));
     drop((runner, tui));
@@ -7311,21 +7317,11 @@ async fn same_device_same_name_different_session_still_joins_extra() {
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
         .unwrap();
-    let mut first = Conn::edit_device_session(
-        hub.addr,
-        "fiction-owner",
-        "fiction-device",
-        "session-a",
-    )
-    .await;
+    let mut first =
+        Conn::edit_device_session(hub.addr, "fiction-owner", "fiction-device", "session-a").await;
     until(&mut first, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
-    let mut second = Conn::edit_device_session(
-        hub.addr,
-        "fiction-owner",
-        "fiction-device",
-        "session-b",
-    )
-    .await;
+    let mut second =
+        Conn::edit_device_session(hub.addr, "fiction-owner", "fiction-device", "session-b").await;
     until(&mut second, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
     {
         let inner = hub.inner.lock().await;

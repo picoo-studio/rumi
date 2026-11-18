@@ -489,7 +489,10 @@ mod boundary_tests {
             priority,
             crate::jobs::task::PriorityTier::P1.scheduler_value()
         );
-        assert!(ui.bubbles.iter().all(|bubble| !bubble.text.contains("/fix 草稿预览")));
+        assert!(ui
+            .bubbles
+            .iter()
+            .all(|bubble| !bubble.text.contains("/fix 草稿预览")));
         assert_eq!(
             ui.toast,
             "修复卡已创建：任务 id 待回执 + TUI 没有 /fix 一句话派修复卡"

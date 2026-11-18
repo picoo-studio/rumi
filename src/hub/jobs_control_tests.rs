@@ -365,9 +365,10 @@ async fn liveness_reconcile_keeps_inflight_task_with_heartbeat_and_no_progress_r
         let id = "fiction-heartbeat-no-progress";
         let accepted_ms = now_ms().saturating_sub(RUNNER_HEARTBEAT_LEASE_MS + 10_000);
         snapshot(&data, id, task::TaskStatus::Running, "room");
-        inner
-            .jobs
-            .insert(id.into(), synthetic_managed_job(id, Life::Inflight, accepted_ms));
+        inner.jobs.insert(
+            id.into(),
+            synthetic_managed_job(id, Life::Inflight, accepted_ms),
+        );
         inner.on_client(
             "fiction-worker",
             ClientMsg::TaskEvent {
@@ -384,7 +385,10 @@ async fn liveness_reconcile_keeps_inflight_task_with_heartbeat_and_no_progress_r
             heartbeat.saturating_add(RUNNER_HEARTBEAT_LEASE_MS - 1),
         );
         assert!(inner.jobs.contains_key(id));
-        assert_eq!(task::load(&data, id).unwrap().status, task::TaskStatus::Running);
+        assert_eq!(
+            task::load(&data, id).unwrap().status,
+            task::TaskStatus::Running
+        );
     }
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
@@ -401,9 +405,10 @@ async fn liveness_reconcile_pauses_task_when_heartbeat_and_progress_both_stale()
         let id = "fiction-heartbeat-stale";
         let accepted_ms = now_ms().saturating_sub(RUNNER_HEARTBEAT_LEASE_MS + 10_000);
         snapshot(&data, id, task::TaskStatus::Running, "room");
-        inner
-            .jobs
-            .insert(id.into(), synthetic_managed_job(id, Life::Inflight, accepted_ms));
+        inner.jobs.insert(
+            id.into(),
+            synthetic_managed_job(id, Life::Inflight, accepted_ms),
+        );
         inner.reconcile_running_task_liveness(
             None,
             accepted_ms.saturating_add(RUNNER_HEARTBEAT_LEASE_MS + 1),
@@ -428,9 +433,10 @@ async fn liveness_reconcile_keeps_runner_queued_task_with_heartbeat() {
         let id = "fiction-runner-queued-heartbeat";
         let accepted_ms = now_ms().saturating_sub(RUNNER_HEARTBEAT_LEASE_MS + 10_000);
         snapshot(&data, id, task::TaskStatus::Running, "room");
-        inner
-            .jobs
-            .insert(id.into(), synthetic_managed_job(id, Life::Queued, accepted_ms));
+        inner.jobs.insert(
+            id.into(),
+            synthetic_managed_job(id, Life::Queued, accepted_ms),
+        );
         inner.on_client(
             "fiction-worker",
             ClientMsg::TaskEvent {
@@ -448,7 +454,10 @@ async fn liveness_reconcile_keeps_runner_queued_task_with_heartbeat() {
         );
         assert!(inner.jobs.contains_key(id));
         assert!(inner.jobs[id].life == Life::Queued);
-        assert_eq!(task::load(&data, id).unwrap().status, task::TaskStatus::Running);
+        assert_eq!(
+            task::load(&data, id).unwrap().status,
+            task::TaskStatus::Running
+        );
     }
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
