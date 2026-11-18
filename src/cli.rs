@@ -1177,13 +1177,9 @@ async fn reload_hub_ex(
     }
     let launch = match meta.launch.clone() {
         Some(launch) => launch,
-        None if force_exe => HubLaunch {
-            host: host.into(),
-            port,
-            http_port: 0,
-            http_allow_ips: Vec::new(),
-            token_file: None,
-        },
+        None if force_exe => {
+            return Err("拒绝重启：hub 缺少官方启动配置，避免触碰非官方本地 hub".into())
+        }
         None => return Err("hub 缺少启动配置，先用新版重启 hub 一次".into()),
     };
     if launch.port != port {
@@ -2262,6 +2258,10 @@ mod tests {
             .await
             .unwrap_err()
             .contains("缺少启动配置"));
+        assert!(reload_hub_force("127.0.0.1", 8787, "", &dir)
+            .await
+            .unwrap_err()
+            .contains("避免触碰非官方本地 hub"));
         meta.launch = Some(HubLaunch {
             host: "0.0.0.0".into(),
             port: 8788,

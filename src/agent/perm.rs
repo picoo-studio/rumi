@@ -110,6 +110,9 @@ pub struct Reply {
 
 /// 看一次权限请求（RPC params，或 `permission.requested` 事件）该不该放行。
 pub fn reply(policy: &Policy, request: &Value) -> Reply {
+    if let Some(message) = hard_denial(request) {
+        return Reply::deny(&message);
+    }
     match policy {
         Policy::AllowAll => Reply::allow(),
         Policy::Broken { message } => {
@@ -131,6 +134,194 @@ pub fn reply(policy: &Policy, request: &Value) -> Reply {
             Reply::deny(&not_listed(seen.label.as_deref().unwrap_or("工具调用")))
         }
     }
+}
+
+fn hard_denial(request: &Value) -> Option<String> {
+    for command in shell_commands(request) {
+        if launches_rumi_tui(&command) {
+            return Some("已拒绝 shell：任务执行者不得拉起 TUI（rumi 交互界面）".into());
+        }
+        if touches_local_hub_restart(&command) {
+            return Some("已拒绝 shell：任务执行中禁止本地 hub 重启类命令，避免触碰非官方配置".into());
+        }
+    }
+    None
+}
+
+fn shell_commands(value: &Value) -> Vec<String> {
+    let mut commands = Vec::new();
+    for obj in request_objects(value) {
+        let Some(map) = obj.as_object() else {
+            continue;
+        };
+        if !is_shell_request(map) {
+            continue;
+        }
+        if let Some(command) = command_from_map(map) {
+            commands.push(command.to_string());
+        }
+    }
+    commands
+}
+
+fn is_shell_request(map: &serde_json::Map<String, Value>) -> bool {
+    let kind = field(map, "kind");
+    let tool = field(map, "toolName")
+        .or_else(|| field(map, "tool"))
+        .or_else(|| field(map, "mcpToolName"));
+    [kind, tool]
+        .into_iter()
+        .flatten()
+        .map(normalize)
+        .any(|value| matches!(value.as_str(), "shell" | "bash" | "powershell" | "exec" | "run"))
+}
+
+fn command_from_map<'a>(map: &'a serde_json::Map<String, Value>) -> Option<&'a str> {
+    field(map, "fullCommandText")
+        .or_else(|| field(map, "command"))
+        .or_else(|| {
+            map.get("arguments")
+                .and_then(Value::as_object)
+                .and_then(|arguments| field(arguments, "command"))
+        })
+}
+
+fn launches_rumi_tui(command: &str) -> bool {
+    let segment = effective_shell_segment(command);
+    let tokens = shell_tokens(segment);
+    if tokens.is_empty() || tokens[0] != "rumi" {
+        return false;
+    }
+    if tokens
+        .iter()
+        .any(|token| matches!(token.as_str(), "-h" | "--help" | "-v" | "-V" | "--version"))
+    {
+        return false;
+    }
+    let subcommand = first_rumi_subcommand(&tokens);
+    !matches!(
+        subcommand.as_deref(),
+        Some(
+            "serve"
+                | "runner"
+                | "update"
+                | "upgrade"
+                | "evidence"
+                | "open"
+                | "send"
+                | "fix"
+                | "aide"
+                | "cron"
+                | "task"
+                | "device"
+                | "service"
+                | "jobs"
+                | "log"
+                | "agent"
+                | "help"
+        )
+    )
+}
+
+fn touches_local_hub_restart(command: &str) -> bool {
+    let segment = effective_shell_segment(command);
+    let tokens = shell_tokens(segment);
+    if tokens.is_empty() {
+        return false;
+    }
+    if matches!(tokens[0].as_str(), "kill" | "pkill" | "killall")
+        && tokens.iter().any(|token| token.contains("rumi"))
+    {
+        return true;
+    }
+    if tokens.iter().any(|token| token.contains("org.rumi.hub")) {
+        return true;
+    }
+    if tokens[0] != "rumi" {
+        return false;
+    }
+    if segment.contains("/reload") || segment.contains("/restart") {
+        return true;
+    }
+    let subcommand = first_rumi_subcommand(&tokens);
+    if matches!(subcommand.as_deref(), Some("serve" | "service")) {
+        return true;
+    }
+    subcommand.as_deref() == Some("update")
+        && tokens
+            .iter()
+            .any(|token| token == "--restart-runner" || token == "--restart-hub")
+}
+
+fn first_rumi_subcommand(tokens: &[String]) -> Option<String> {
+    let mut index = 1usize;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == "--" {
+            return tokens.get(index + 1).cloned();
+        }
+        if let Some((flag, _)) = token.split_once('=') {
+            if flag.starts_with('-') {
+                index += 1;
+                continue;
+            }
+        }
+        if token.starts_with('-') {
+            if matches!(
+                token.as_str(),
+                "--host"
+                    | "--port"
+                    | "--http-port"
+                    | "--http-allow-ip"
+                    | "--token"
+                    | "--token-file"
+                    | "--name"
+                    | "--data"
+            ) {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        return Some(token.clone());
+    }
+    None
+}
+
+fn effective_shell_segment(command: &str) -> &str {
+    for segment in command.split("&&") {
+        let trimmed = segment.trim().trim_matches(';').trim();
+        if trimmed.is_empty() || is_shell_prefix(trimmed) {
+            continue;
+        }
+        return trimmed;
+    }
+    command.trim()
+}
+
+fn is_shell_prefix(segment: &str) -> bool {
+    let first = segment.split_whitespace().next().unwrap_or("").trim();
+    match first {
+        "cd" | "pushd" | "popd" | "source" | "." => true,
+        "export" | "unset" | "set" | "alias" | "ulimit" => true,
+        _ if segment.contains('=') && !segment.contains(char::is_whitespace) => true,
+        _ => false,
+    }
+}
+
+fn shell_tokens(segment: &str) -> Vec<String> {
+    segment
+        .split_whitespace()
+        .map(|token| {
+            token
+                .trim_matches(|ch: char| {
+                    matches!(ch, '"' | '\'' | ';' | ',' | '(' | ')' | '[' | ']')
+                })
+                .to_ascii_lowercase()
+        })
+        .filter(|token| !token.is_empty())
+        .collect()
 }
 
 impl Reply {
@@ -547,5 +738,38 @@ mod tests {
         assert!(glob_match("mcp/*", "mcp/github/search"));
         assert!(!glob_match("mcp/*", "mcp"));
         assert!(glob_match("*search*", "search_repositories"));
+    }
+
+    #[test]
+    fn hard_guard_blocks_rumi_tui_start_in_shell_requests() {
+        let denied = reply(
+            &default_policy(),
+            &json!({"kind":"shell","fullCommandText":"rumi --data /tmp/fictional"}),
+        );
+        assert_eq!(
+            denied.denial.as_deref(),
+            Some("已拒绝 shell：任务执行者不得拉起 TUI（rumi 交互界面）")
+        );
+    }
+
+    #[test]
+    fn hard_guard_blocks_local_hub_restart_commands() {
+        let denied = reply(
+            &default_policy(),
+            &json!({"kind":"shell","fullCommandText":"cd /tmp && rumi service install hub --data /tmp/fictional"}),
+        );
+        assert_eq!(
+            denied.denial.as_deref(),
+            Some("已拒绝 shell：任务执行中禁止本地 hub 重启类命令，避免触碰非官方配置")
+        );
+    }
+
+    #[test]
+    fn hard_guard_allows_non_interactive_rumi_subcommands() {
+        let allowed = reply(
+            &default_policy(),
+            &json!({"kind":"shell","fullCommandText":"rumi task list --json"}),
+        );
+        assert!(allowed.denial.is_none(), "{allowed:?}");
     }
 }
