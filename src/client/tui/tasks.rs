@@ -2501,11 +2501,9 @@ fn answer_key(ui: &UiState) -> Option<(String, String)> {
 
 fn focus_answer(ui: &mut UiState, index: usize) {
     let Some(key) = answer_key(ui) else { return };
-    if ui
-        .tasks
-        .selected_task()
-        .is_some_and(|task| task.from != ui.name)
-    {
+    if ui.tasks.selected_task().is_some_and(|task| {
+        !crate::jobs::control::same_requester_identity(&task.from, &ui.name)
+    }) {
         ui.toast = "只能由原任务提出人回答".into();
         return;
     }
@@ -2515,11 +2513,9 @@ fn focus_answer(ui: &mut UiState, index: usize) {
 
 fn choose_answer(ui: &mut UiState, index: usize) {
     let Some(key) = answer_key(ui) else { return };
-    if ui
-        .tasks
-        .selected_task()
-        .is_some_and(|task| task.from != ui.name)
-    {
+    if ui.tasks.selected_task().is_some_and(|task| {
+        !crate::jobs::control::same_requester_identity(&task.from, &ui.name)
+    }) {
         return;
     }
     let choice = ui
@@ -2574,7 +2570,7 @@ fn submit_answer_inner(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, 
     let Some(task) = ui.tasks.selected_task() else {
         return;
     };
-    if task.from != ui.name {
+    if !crate::jobs::control::same_requester_identity(&task.from, &ui.name) {
         ui.toast = "只能由原任务提出人回答".into();
         return;
     }

@@ -421,7 +421,10 @@ async fn answer(data: &Path, opts: &Opts, id: &str) -> i32 {
     if from.is_empty() {
         return fail("缺少 --from（找不到任务发起人）");
     }
-    if owner.as_ref().is_some_and(|owner| owner != &from) {
+    if owner
+        .as_ref()
+        .is_some_and(|owner| !crate::jobs::control::same_requester_identity(owner, &from))
+    {
         return fail("只能由原任务提出人回答");
     }
     let question_id = opts

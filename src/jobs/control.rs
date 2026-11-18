@@ -87,13 +87,43 @@ pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String
 }
 
 /// 返回 true 表示同一提交已接收；纯校验供 Hub 和原子保存入口共用。
+pub fn same_requester_identity(expected: &str, actual: &str) -> bool {
+    let expected = expected.trim();
+    let actual = actual.trim();
+    if expected.is_empty() || actual.is_empty() {
+        return false;
+    }
+    if expected == actual {
+        return true;
+    }
+    if crate::protocol::is_rumi(expected) && crate::protocol::is_rumi(actual) {
+        return true;
+    }
+    match (
+        crate::protocol::device_agent_parts(expected),
+        crate::protocol::device_agent_parts(actual),
+    ) {
+        (Some((owner, device, agent)), Some((other_owner, other_device, other_agent))) => {
+            owner.eq_ignore_ascii_case(&other_owner)
+                && device
+                    .split('.')
+                    .next()
+                    .unwrap_or(&device)
+                    .eq_ignore_ascii_case(other_device.split('.').next().unwrap_or(&other_device))
+                && (agent == other_agent
+                    || crate::protocol::is_rumi(&agent) && crate::protocol::is_rumi(&other_agent))
+        }
+        _ => false,
+    }
+}
+
 pub fn check_answer(
     rec: &TaskRecord,
     who: &str,
     answer: &crate::protocol::TaskAnswer,
 ) -> Result<bool, crate::protocol::TaskAnswerError> {
     use crate::protocol::{TaskAnswerError, TaskAnswerRejection};
-    if rec.id != answer.task_id || rec.source.from != who {
+    if rec.id != answer.task_id || !same_requester_identity(&rec.source.from, who) {
         return Err("只能由原任务提出人回答".into());
     }
     if rec.deleted || rec.status == TaskStatus::Cancelled {
@@ -102,6 +132,7 @@ pub fn check_answer(
             message: "该问题已处理，任务已删除或停止".into(),
         });
     }
+
     let confirmation = open_confirmation(rec, answer)?;
     if confirmation.withdrawn {
         return Err(TaskAnswerError {
@@ -759,6 +790,13 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path).unwrap(), processed);
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn requester_identity_accepts_rumi_alias_and_rejects_unrelated_name() {
+        assert!(same_requester_identity(crate::protocol::RUMI, "rumi"));
+        assert!(same_requester_identity(crate::protocol::RUMI, "copilot"));
+        assert!(!same_requester_identity(crate::protocol::RUMI, "someone-else"));
     }
 
     #[test]
