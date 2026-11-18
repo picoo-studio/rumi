@@ -282,6 +282,11 @@ pub use crate::protocol::AcceptanceResult;
 #[serde(default)]
 pub struct TaskRecord {
     pub id: String,
+    pub parent_task: String,
+    pub project: String,
+    pub repository: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filing: Option<super::filing::Filing>,
     pub title: String,
     pub goal: String,
     pub original_request: String,
@@ -505,6 +510,8 @@ pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
     if let Some(previous) =
         super::cache::fresh_record(data, &rec.id).unwrap_or_else(|| load_disk(data, &rec.id))
     {
+        // A stale hub snapshot must not undo a CLI correction or completed model filing.
+        rec.filing = previous.filing;
         let incoming = std::mem::replace(&mut rec.aide_sessions, previous.aide_sessions);
         for session in incoming {
             if !rec
@@ -517,6 +524,66 @@ pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
         }
     }
     save_snapshot(data, rec)
+}
+
+pub fn file_manually(
+    data: &Path,
+    id: &str,
+    para: super::filing::Para,
+    bucket: &str,
+) -> std::io::Result<()> {
+    if bucket.len() > 200
+        || bucket.chars().any(char::is_control)
+        || (para != super::filing::Para::Inbox && bucket.trim().is_empty())
+    {
+        return Err(std::io::Error::other(
+            "bucket 不合法（最长200字节、不能含控制字符，非 inbox 不可为空）",
+        ));
+    }
+    let _lock = snapshot_lock(data, id)?;
+    let mut rec = load_disk(data, id).ok_or_else(|| std::io::Error::other("任务不存在"))?;
+    rec.filing = Some(super::filing::Filing {
+        para,
+        bucket: bucket.trim().into(),
+        confidence: 100,
+        source: super::filing::Source::Manual,
+        closed_at: rec.filing.as_ref().map_or_else(
+            || {
+                if super::filing::terminal(&rec) {
+                    crate::protocol::now_ms()
+                } else {
+                    0
+                }
+            },
+            |f| f.closed_at,
+        ),
+    });
+    save_snapshot(data, rec)
+}
+
+pub(super) fn apply_model_filing(
+    data: &Path,
+    original: &TaskRecord,
+    filing: super::filing::Filing,
+) -> std::io::Result<()> {
+    let _lock = snapshot_lock(data, &original.id)?;
+    let Some(mut rec) = load_disk(data, &original.id) else {
+        return Ok(());
+    };
+    if !rec.deleted
+        && super::filing::terminal(&rec)
+        && rec.filing == original.filing
+        && rec.title == original.title
+        && rec.result == original.result
+        && rec.repository == original.repository
+        && rec.commit_files == original.commit_files
+        && rec.project == original.project
+        && rec.parent_task == original.parent_task
+    {
+        rec.filing = Some(filing);
+        save_snapshot(data, rec)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn bind_aide(
@@ -535,6 +602,15 @@ pub(crate) fn bind_aide(
 }
 
 fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
+    let previous = super::cache::fresh_record(data, &rec.id)
+        .unwrap_or_else(|| load_disk(data, &rec.id))
+        .and_then(|r| r.filing);
+    let needs_model = super::filing::prepare(data, &mut rec);
+    if rec.filing != previous {
+        if let Some(filing) = &rec.filing {
+            super::filing::append(data, &rec.id, filing)?;
+        }
+    }
     crate::evidence::aide::checkpoint(&mut rec.checkpoint.evidence, &rec.aide_sessions);
     super::step_summary::normalize_steps(&mut rec.steps);
     let bytes = serde_json::to_vec_pretty(&rec).map_err(std::io::Error::other)?;
@@ -543,7 +619,10 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(tmp, dir.join(format!("{}.json", rec.id)))?;
     crate::notify::saved(data, &rec);
-    super::cache::saved(data, rec);
+    super::cache::saved(data, rec.clone());
+    if needs_model {
+        super::filing::schedule(data, rec);
+    }
     Ok(())
 }
 

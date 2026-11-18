@@ -28,6 +28,8 @@ struct Opts {
     version: Option<String>,
     submission_id: Option<String>,
     json: bool,
+    para: Option<crate::jobs::filing::Para>,
+    bucket: Option<String>,
 }
 
 pub(crate) async fn entry(args: &[String]) -> i32 {
@@ -47,6 +49,8 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
         version: None,
         submission_id: None,
         json: false,
+        para: None,
+        bucket: None,
     };
     let mut words = Vec::new();
     let mut it = args.iter();
@@ -68,6 +72,11 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
                 opts.json = true;
                 Ok(())
             }
+            "--para" => val("--para").and_then(|v| {
+                opts.para = Some(crate::jobs::filing::Para::parse(&v)?);
+                Ok(())
+            }),
+            "--bucket" => val("--bucket").map(|v| opts.bucket = Some(v)),
             "--from" => val("--from").map(|v| opts.from = Some(v)),
             "--submission-id" => val("--submission-id").map(|v| opts.submission_id = Some(v)),
             "--limit" => val("--limit").and_then(|v| {
@@ -113,8 +122,17 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        [] | ["list"] => list(&data, opts.limit, opts.json),
+        [] | ["list"] => list(&data, opts.limit, opts.json, opts.para),
         ["show", id] => show(&data, id, opts.json),
+        ["file", id] => {
+            let (Some(para), Some(bucket)) = (opts.para, opts.bucket.as_deref()) else {
+                return fail("file 必须指定 --para 和 --bucket");
+            };
+            match task::file_manually(&data, id, para, bucket) {
+                Ok(()) => show(&data, id, opts.json),
+                Err(error) => fail(error),
+            }
+        }
         ["answer", id] => answer(&data, &opts, id).await,
         ["update", id] => control(&data, &opts, id, None).await,
         [verb, id] => {
@@ -135,10 +153,13 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
     }
 }
 
-fn list(data: &Path, limit: usize, json: bool) -> i32 {
+fn list(data: &Path, limit: usize, json: bool, para: Option<crate::jobs::filing::Para>) -> i32 {
     let mut recs = task::list(data);
     let merged = task::merged_ids(data);
     recs.retain(|record| !merged.contains(&record.id));
+    if let Some(para) = para {
+        recs.retain(|record| record.filing.as_ref().is_some_and(|f| f.para == para));
+    }
     recs.sort_by(|a, b| {
         let queued = |r: &task::TaskRecord| r.status == task::TaskStatus::Queued;
         queued(b).cmp(&queued(a)).then_with(|| {
@@ -226,6 +247,19 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
         rec.resources.join(", "),
         rec.goal.trim()
     );
+    if let Some(filing) = &rec.filing {
+        out.push_str(&format!(
+            "PARA：{} · {} · {}% · {:?} · closed_at={}\n",
+            serde_json::to_value(filing.para)
+                .expect("PARA is serializable")
+                .as_str()
+                .unwrap(),
+            filing.bucket,
+            filing.confidence,
+            filing.source,
+            filing.closed_at
+        ));
+    }
     if !rec.execution_device.is_empty() {
         out.push_str(&format!("执行者：{}\n", execution_label(rec)));
     }
@@ -501,8 +535,9 @@ fn fail(e: impl std::fmt::Display) -> i32 {
 
 fn print_help() {
     println!(
-        "rumi task [list] [--limit N] [--json]\n\
+        "rumi task [list] [--limit N] [--para inbox|project|area|resource|archive] [--json]\n\
          rumi task show <id> [--json]\n\
+         rumi task file <id> --para inbox|project|area|resource|archive --bucket 名称 [--json]\n\
          rumi task update <id> [--priority N] [--resource KEY ... | --clear-resources] [--depends-on ID ... | --clear-depends-on] [--from 名字]\n\
          rumi task answer <id> [--choice ID] [--text 文本] [--from 名字] [--question-id Q --version V] [--submission-id ID] [--host H --port P --token T]\n\
          rumi task stop|pause|start|resume|delete <id> [--from 名字] [--host H --port P --token T]\n\
@@ -517,6 +552,67 @@ mod tests {
 
     fn scratch() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("rumi-task-cli-{}", crate::protocol::nid()))
+    }
+
+    #[tokio::test]
+    async fn para_cli_manual_filing_filter_and_invalid_flags() {
+        let data = scratch();
+        let mut rec = task::TaskRecord {
+            id: "fictional-cli-inbox".into(),
+            status: task::TaskStatus::Done,
+            ..Default::default()
+        };
+        task::save(&data, &rec).unwrap();
+        rec.id = "fictional-cli-project".into();
+        rec.project = "fictional-project".into();
+        task::save(&data, &rec).unwrap();
+        let args = |words: &[&str]| {
+            let mut args: Vec<String> = words.iter().map(|word| (*word).into()).collect();
+            args.extend(["--data".into(), data.to_string_lossy().into()]);
+            args
+        };
+        assert_eq!(
+            entry(&args(&[
+                "list", "--para", "inbox", "--limit", "1", "--json"
+            ]))
+            .await,
+            0
+        );
+        assert_eq!(
+            entry(&args(&[
+                "file",
+                "fictional-cli-inbox",
+                "--para",
+                "area",
+                "--bucket",
+                "fictional-ops",
+                "--json"
+            ]))
+            .await,
+            0
+        );
+        let filed = task::load(&data, "fictional-cli-inbox").unwrap();
+        assert_eq!(record_json(&filed)["filing"]["source"], "manual");
+        assert_eq!(record_json(&filed)["filing"]["bucket"], "fictional-ops");
+        assert!(render_record(&filed).contains("PARA：area"));
+        assert_eq!(entry(&args(&["list", "--para", "unknown"])).await, 1);
+        assert_eq!(
+            entry(&args(&["file", "fictional-cli-inbox", "--para", "area"])).await,
+            1
+        );
+        assert_eq!(
+            entry(&args(&[
+                "file",
+                "fictional-cli-inbox",
+                "--para",
+                "area",
+                "--bucket",
+                ""
+            ]))
+            .await,
+            1
+        );
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     #[test]
