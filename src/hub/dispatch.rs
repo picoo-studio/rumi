@@ -2091,6 +2091,45 @@ mod runner_selection_tests {
     }
 
     #[tokio::test]
+    async fn turn_chunks_reuse_one_file_and_one_index_row() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let runner = join(&mut inner, "fiction-copper");
+            task(&mut inner, &runner, &runner, &[]);
+            let job = inner.jobs.values().next().unwrap().clone();
+            for seq in 1..=64 {
+                let meta = serde_json::json!({
+                    "seq": seq,
+                    "source": "fiction-copper",
+                    "done": seq == 64,
+                });
+                inner
+                    .on_turn_chunk(&job, &meta.to_string(), "chunk\n")
+                    .unwrap();
+            }
+            assert_eq!(std::fs::read_dir(data.join("log/t")).unwrap().count(), 1);
+            let index = std::fs::read_to_string(data.join("log/index")).unwrap();
+            assert_eq!(index.lines().count(), 1, "{index}");
+            assert_eq!(index.split_whitespace().nth(1), Some(job.id.as_str()));
+            let file = std::fs::read_dir(data.join("log/t"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let body = std::fs::read_to_string(file).unwrap();
+            assert_eq!(body.matches("chunk\n").count(), 64);
+            assert_eq!(body.matches("--- source\n").count(), 1);
+            assert_eq!(body.matches("--- relay\ndone\n").count(), 1);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn device_selection_waits_offline_and_only_selected_device_claims() {
         let hub = hub().await;
         let data;
