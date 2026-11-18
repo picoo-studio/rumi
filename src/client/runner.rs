@@ -46,6 +46,10 @@ fn instance_lock(data: &Path) -> Result<std::fs::File, Box<dyn std::error::Error
     Ok(lock)
 }
 
+fn place_error_for_device(error: String, device: &str) -> String {
+    format!("{error}（执行设备：{device}）")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TurnChunkDisk {
     seq: u64,
@@ -515,25 +519,42 @@ async fn connection_once(
     )
     .await
     .map_err(|e| e.to_string())?;
-    let mounts: HashMap<_, _> = backends::load(&opts.data)
+    let mut mounts: HashMap<_, _> = backends::load(&opts.data)
         .into_iter()
         .filter(|(agent, mount)| agent.as_str() != RUMI && mount.owner == name)
         .collect();
-    for (agent, mount) in &mounts {
+    let mut sync_rows = Vec::new();
+    let mut changed = false;
+    for (agent, mount) in mounts.iter_mut() {
         if backends::duty(&opts.data, agent).is_none() {
             return Err(format!("本机缺少 agents/{agent}.md 职责正文"));
         }
-        backends::check_paths(
+        let (cwd, context) = backends::check_paths(
             (!mount.cwd.is_empty()).then_some(mount.cwd.as_str()),
             (!mount.context.is_empty()).then_some(mount.context.as_str()),
         )?;
+        let cwd = cwd.map(|value| crate::client::device::normalize_home_path(&value));
+        if mount.cwd != cwd.clone().unwrap_or_default() {
+            mount.cwd = cwd.clone().unwrap_or_default();
+            changed = true;
+        }
+        if mount.context != context.clone().unwrap_or_default() {
+            mount.context = context.clone().unwrap_or_default();
+            changed = true;
+        }
+        sync_rows.push((agent.clone(), cwd, context));
+    }
+    if changed {
+        backends::save(&opts.data, &mounts);
+    }
+    for (agent, cwd, context) in sync_rows {
         write_msg(
             &mut write,
             &ClientMsg::Mount {
-                name: agent.clone(),
+                name: agent,
                 on: true,
-                cwd: (!mount.cwd.is_empty()).then(|| mount.cwd.clone()),
-                context: (!mount.context.is_empty()).then(|| mount.context.clone()),
+                cwd,
+                context,
             },
         )
         .await
@@ -722,7 +743,8 @@ async fn connection_once(
                                     Some(raw) => match backends::resolve_place_dir(raw) {
                                         Ok(dir) => dir,
                                         Err(error) => {
-                                            finish(&net, &job, Err(error)).await;
+                                            finish(&net, &job, Err(place_error_for_device(error, &device)))
+                                            .await;
                                             continue 'connection;
                                         }
                                     },
@@ -1060,6 +1082,12 @@ mod tests {
         let (path, branch) = task_worktree_path(root, "fiction-task").unwrap();
         assert_eq!(path, Path::new("/tmp/fiction-repo-worktrees/fiction-task"));
         assert_eq!(branch, "task/fiction-task");
+    }
+
+    #[test]
+    fn place_error_for_device_includes_device_label() {
+        let msg = place_error_for_device("工作目录不存在：~/repo".into(), "SMC20502");
+        assert_eq!(msg, "工作目录不存在：~/repo（执行设备：SMC20502）");
     }
 
     async fn accept_join(listener: &tokio::net::TcpListener) -> TcpStream {

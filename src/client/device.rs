@@ -93,6 +93,40 @@ pub fn normalize_device(raw: &str) -> String {
     out
 }
 
+pub(crate) fn normalize_home_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "~" || trimmed.starts_with("~/") {
+        return trimmed.to_string();
+    }
+    let Some(home) = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    else {
+        return trimmed.to_string();
+    };
+    let path = Path::new(trimmed);
+    if let Some(text) = tilde_for_home(path, &home) {
+        return text;
+    }
+    if let (Ok(canon_path), Ok(canon_home)) =
+        (std::fs::canonicalize(path), std::fs::canonicalize(&home))
+    {
+        if let Some(text) = tilde_for_home(&canon_path, &canon_home) {
+            return text;
+        }
+    }
+    trimmed.to_string()
+}
+
+fn tilde_for_home(path: &Path, home: &Path) -> Option<String> {
+    let rest = path.strip_prefix(home).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        "~".into()
+    } else {
+        format!("~/{}", rest.display())
+    })
+}
+
 /// Label remembered for this data directory. See the module docs for the limits.
 pub fn stable_device(data: &Path) -> String {
     let path = data.join("device");
@@ -1058,6 +1092,34 @@ mod tests {
         assert_eq!(normalize_device("a\nb"), "ab");
         assert!(normalize_device("   ").is_empty());
         assert_eq!(normalize_device(&"机".repeat(40)).chars().count(), 32);
+    }
+
+    #[test]
+    fn normalize_home_path_rewrites_home_prefix_to_tilde() {
+        let home = PathBuf::from(std::env::var("HOME").expect("HOME"));
+        let root = home.join(format!(
+            "rumi-home-{}-{}",
+            std::process::id(),
+            crate::protocol::nid()
+        ));
+        let rel = root
+            .strip_prefix(&home)
+            .unwrap()
+            .join("repo")
+            .display()
+            .to_string();
+        let under_home = home.join(&rel);
+        std::fs::create_dir_all(&under_home).unwrap();
+        assert_eq!(
+            normalize_home_path(&under_home.display().to_string()),
+            format!("~/{rel}")
+        );
+        assert_eq!(normalize_home_path("~/already"), "~/already");
+        assert_eq!(
+            normalize_home_path("/tmp/rumi-outside-home"),
+            "/tmp/rumi-outside-home"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -1783,6 +1783,38 @@ fn write_spawn_mcp_config(config: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn missing_workdir_error(path: &Path) -> String {
+    format!(
+        "工作目录不存在：{}。请在执行设备上确认路径；若这是其他设备的绝对路径，请改用 ~/... 重新挂载",
+        crate::short_path(path)
+    )
+}
+
+fn validate_spawn_cwd(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|_| missing_workdir_error(path))?;
+    if !meta.is_dir() {
+        return Err(format!("工作目录不是文件夹：{}", crate::short_path(path)));
+    }
+    Ok(())
+}
+
+fn spawn_error_message(bin: &Path, cwd: Option<&Path>, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        if let Some(dir) = cwd {
+            if let Err(reason) = validate_spawn_cwd(dir) {
+                return reason;
+            }
+        }
+        if !is_executable_file(bin) {
+            return format!(
+                "拉不起 copilot：找不到可执行文件 `{}`。请检查路径是否存在且可执行。",
+                bin.display()
+            );
+        }
+    }
+    format!("拉不起 copilot（{}）: {error}", bin.display())
+}
+
 impl Engine {
     async fn spawn(
         bin: &Path,
@@ -1805,6 +1837,7 @@ impl Engine {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         if let Some(dir) = cwd {
+            validate_spawn_cwd(dir)?;
             cmd.current_dir(dir);
         }
         // SSH 等拿不到钥匙串的会话里，copilot 读不到登录态。没设令牌变量时，
@@ -1816,9 +1849,7 @@ impl Engine {
         {
             cmd.process_group(0);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("拉不起 copilot（{}）: {e}", bin.display()))?;
+        let mut child = cmd.spawn().map_err(|e| spawn_error_message(bin, cwd, &e))?;
         let pid = child.id();
         let stdout = child.stdout.take().ok_or("copilot 没有 stdout")?;
         let stderr = child.stderr.take().ok_or("copilot 没有 stderr")?;
@@ -3234,6 +3265,35 @@ mod tests {
     }
 
     #[test]
+    fn spawn_error_message_reports_missing_working_directory_before_missing_binary() {
+        let root = std::env::temp_dir().join(format!("rumi-spawn-cwd-{}", session_id()));
+        let missing = root.join("missing-repo");
+        let bin = root.join("missing-copilot");
+        let err = spawn_error_message(
+            &bin,
+            Some(&missing),
+            &std::io::Error::from(std::io::ErrorKind::NotFound),
+        );
+        assert!(err.contains("工作目录不存在"), "{err}");
+        assert!(!err.contains("找不到可执行文件"), "{err}");
+    }
+
+    #[test]
+    fn spawn_error_message_reports_missing_binary_when_working_directory_is_valid() {
+        let root = std::env::temp_dir().join(format!("rumi-spawn-bin-{}", session_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let bin = root.join("missing-copilot");
+        let err = spawn_error_message(
+            &bin,
+            Some(&root),
+            &std::io::Error::from(std::io::ErrorKind::NotFound),
+        );
+        assert!(err.contains("找不到可执行文件"), "{err}");
+        assert!(!err.contains("工作目录不存在"), "{err}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn aide_send_status_has_no_timer_and_preserves_execution_deadline() {
         let mut clock = TurnClock::new(Instant::now());
         clock.begin();
@@ -3887,7 +3947,8 @@ custom-context
             id: "fiction-pref".into(),
             content: "按星砂验收".into(),
         }]);
-        let prompt = format!("身份:\nfiction identity\n{block}当前消息（来自 fiction-pilot）:\n继续");
+        let prompt =
+            format!("身份:\nfiction identity\n{block}当前消息（来自 fiction-pilot）:\n继续");
         let breakdown = prompt_token_breakdown(&prompt);
         assert_eq!(
             breakdown.sections["preferences"],
