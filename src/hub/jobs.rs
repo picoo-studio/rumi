@@ -78,6 +78,12 @@ impl TaskPublication {
 
 type PendingPublication = Arc<StdMutex<Option<TaskPublication>>>;
 
+#[derive(Clone)]
+pub(super) struct MainRepoGuard {
+    repo: PathBuf,
+    status: String,
+}
+
 fn queued_waiting_from_status(status: &str) -> Option<String> {
     let marker = "（排队中：";
     let (_, rest) = status.split_once(marker)?;
@@ -189,6 +195,14 @@ fn is_fix_card_closeout(job: &Job) -> bool {
         && super::scheduler::is_rumi_repo_edit_request(&job.goal)
 }
 
+fn is_rumi_repo_edit_job(job: &Job) -> bool {
+    job.edit
+        && job.rumi
+        && !job.chat
+        && job.review_of.is_empty()
+        && super::scheduler::is_rumi_repo_edit_request(&job.goal)
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct FixCardCloseout {
     evidence: Vec<String>,
@@ -212,6 +226,63 @@ impl FixCardCloseout {
 }
 
 impl Inner {
+    fn prepare_main_repo_guard(&self, job: &Job) -> Result<Option<MainRepoGuard>, String> {
+        if !is_rumi_repo_edit_job(job) {
+            return Ok(None);
+        }
+        let Some(repo) = self
+            .mounts
+            .get(&job.runner)
+            .filter(|mount| !mount.cwd.is_empty())
+            .map(|mount| PathBuf::from(&mount.cwd))
+        else {
+            return Ok(None);
+        };
+        let branch = self
+            .fix_card_git(&repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .ok_or("读取主仓分支失败".to_string())?;
+        let branch = String::from_utf8_lossy(&branch).trim().to_string();
+        if branch != "main" {
+            return Err(format!(
+                "主仓目录守卫拒绝执行：{} 当前分支是 {branch}，要求为 main",
+                repo.display()
+            ));
+        }
+        let status = self
+            .fix_card_git(&repo, &["status", "--porcelain", "--untracked-files=all"])
+            .ok_or("读取主仓工作区状态失败".to_string())?;
+        Ok(Some(MainRepoGuard {
+            repo,
+            status: String::from_utf8_lossy(&status).into_owned(),
+        }))
+    }
+
+    fn main_repo_guard_violation(&self, guard: &MainRepoGuard) -> Option<String> {
+        let branch = self.fix_card_git(
+            &guard.repo,
+            &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        )?;
+        let branch = String::from_utf8_lossy(&branch).trim().to_string();
+        if branch != "main" {
+            return Some(format!(
+                "{} 分支由 main 变为 {branch}",
+                guard.repo.display()
+            ));
+        }
+        let status = self.fix_card_git(
+            &guard.repo,
+            &["status", "--porcelain", "--untracked-files=all"],
+        )?;
+        let status = String::from_utf8_lossy(&status).into_owned();
+        if status != guard.status {
+            return Some(format!(
+                "{} 工作区在执行前后发生变化",
+                guard.repo.display()
+            ));
+        }
+        None
+    }
+
     fn fix_card_repo(&self, job: &Job) -> Option<PathBuf> {
         self.mounts
             .get(&job.runner)
@@ -2320,6 +2391,22 @@ impl Inner {
                 return;
             }
         };
+        if let Some(job) = self.jobs.get(id) {
+            match self.prepare_main_repo_guard(job) {
+                Ok(Some(guard)) => {
+                    self.main_repo_guards.insert(id.to_string(), guard);
+                }
+                Ok(None) => {}
+                Err(message) => {
+                    let Some(job) = self.jobs.remove(id) else {
+                        return;
+                    };
+                    self.main_repo_guards.remove(id);
+                    self.settle(job, Phase::Error, message);
+                    return;
+                }
+            }
+        }
         let job = self.jobs.get_mut(id).unwrap();
         job.life = Life::Inflight;
         job.host = host.clone();
@@ -2579,6 +2666,7 @@ impl Inner {
         };
         let runner = job.runner.clone();
         if stop && !job.chat {
+            self.main_repo_guards.remove(job_id);
             self.emit_terminal(&job, phase, text);
             self.ack_review(&job);
             self.promote(&runner);
@@ -2587,7 +2675,8 @@ impl Inner {
         self.settle(job, phase, text);
     }
 
-    pub(super) fn settle(&mut self, mut job: Job, phase: Phase, full: String) {
+    pub(super) fn settle(&mut self, mut job: Job, phase: Phase, mut full: String) {
+        let repo_guard = self.main_repo_guards.remove(&job.id);
         if !job.review_of.is_empty() && self.review_has_pending_gate(&job.review_of) {
             self.archive(&job, "blocked", "原任务待决问题未回答，忽略迟到评审");
             self.ack_review(&job);
@@ -2659,6 +2748,17 @@ impl Inner {
             review: !job.review_of.is_empty(),
             source_status: source_status.as_deref(),
         });
+        let mut verdict = verdict;
+        if phase == Phase::Done {
+            if let Some(guard) = repo_guard.as_ref() {
+                if let Some(reason) = self.main_repo_guard_violation(guard) {
+                    full = format!("{full}\n\n主仓目录守卫失败：{reason}");
+                    verdict = crate::agent::job_loop::Verdict::Blocked {
+                        reason: format!("主仓目录守卫失败：{reason}"),
+                    };
+                }
+            }
+        }
         let runner = job.runner.clone();
         job.task |= crate::agent::job_loop::is_task(&full)
             || matches!(
