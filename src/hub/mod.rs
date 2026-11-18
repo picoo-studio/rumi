@@ -31,6 +31,9 @@ const HISTORY: usize = 80;
 const PROG_KEEP: usize = 4;
 const OUT_SOFT: usize = 48;
 const WRITE_TRIES: u32 = 3;
+/// Remote sessions must not stay silent for ~30s; that matched the old
+/// presence interval and middleboxes closed the socket.
+const SESSION_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) struct Inner {
     token: String,
@@ -145,6 +148,26 @@ pub(super) fn save_mcp_configs(
     })
 }
 
+fn spawn_session_keepalive(inner: &Arc<Mutex<Inner>>) {
+    let weak = Arc::downgrade(inner);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(SESSION_KEEPALIVE);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let Some(hub) = weak.upgrade() else {
+                break;
+            };
+            let mut hub = hub.lock().await;
+            let names: Vec<String> = hub.clients.keys().cloned().collect();
+            for name in names {
+                hub.send_to(&name, &ServerMsg::DevicePing { id: nid() });
+            }
+        }
+    });
+}
+
 pub async fn start_hub(
     host: &str,
     port: u16,
@@ -207,6 +230,7 @@ pub async fn start_hub(
     }
 
     tokio::spawn(cron::run_ticks(Arc::downgrade(&inner)));
+    spawn_session_keepalive(&inner);
     if crate::device_state::processes(&inner.lock().await.data)
         .map_err(std::io::Error::other)?
         .iter()
@@ -275,7 +299,7 @@ pub async fn start_hub(
 }
 
 async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
-    let _ = sock.set_nodelay(true);
+    crate::wire::tune_socket(&sock);
     let (mut read, mut write) = sock.into_split();
     let out = Outbox::new();
     let writer = out.clone();
@@ -401,6 +425,8 @@ mod task_pool;
 mod types;
 mod util;
 
+#[cfg(test)]
+mod keep_alive_tests;
 #[cfg(test)]
 mod tests;
 

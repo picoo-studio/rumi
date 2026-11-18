@@ -87,7 +87,7 @@ pub(super) async fn dial(
     let sock = TcpStream::connect((host, port))
         .await
         .map_err(|e| e.to_string())?;
-    let _ = sock.set_nodelay(true);
+    crate::wire::tune_socket(&sock);
     let (r, mut w) = sock.into_split();
     write_msg(
         &mut w,

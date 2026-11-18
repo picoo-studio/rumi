@@ -18,6 +18,7 @@ pub(super) struct OutItem {
     pub(super) frame: Bytes,
     pub(super) job: Option<String>,
     pub(super) droppable: bool,
+    slot: Option<&'static str>,
 }
 
 impl Outbox {
@@ -34,12 +35,14 @@ impl Outbox {
 
     /// Live Prog coalesces to `PROG_KEEP`. Droppable frames stay under `OUT_SOFT`
     /// by dropping the oldest. Sys/Msg/Ok/Err/Presence/Job/终态 are not droppable
-    /// and are never a reason to drop the peer.
+    /// and are never a reason to drop the peer. Presence and DevicePing keep
+    /// only the latest queued frame (`slot`) and do not consume `PROG_KEEP`.
     pub(super) fn push(
         &self,
         frame: Bytes,
         job: Option<String>,
         droppable: bool,
+        slot: Option<&'static str>,
     ) -> Result<(), String> {
         let mut g = self.inner.lock().unwrap();
         if let Some(why) = &g.dead {
@@ -47,6 +50,9 @@ impl Outbox {
         }
         if g.closed {
             return Err("连接已关".into());
+        }
+        if let Some(slot) = slot {
+            g.q.retain(|item| item.slot != Some(slot));
         }
         if let Some(id) = &job {
             g.q.retain(|item| item.job.as_deref() != Some(id.as_str()));
@@ -64,6 +70,7 @@ impl Outbox {
             frame,
             job,
             droppable,
+            slot,
         });
         while g.q.iter().filter(|item| item.droppable).count() > OUT_SOFT {
             let Some(i) = g.q.iter().position(|item| item.droppable) else {
@@ -143,18 +150,20 @@ pub(super) fn write_transient(e: &std::io::Error) -> bool {
     )
 }
 
-pub(super) fn classify(msg: &ServerMsg) -> (Option<String>, bool) {
+pub(super) fn classify(msg: &ServerMsg) -> (Option<String>, bool, Option<&'static str>) {
     match msg {
         ServerMsg::Prog {
             phase: Phase::Note | Phase::Pulse,
             ..
-        } => (None, true),
+        } => (None, true, None),
         ServerMsg::Prog {
             phase: Phase::Thinking | Phase::Streaming | Phase::Replace,
             job_id,
             ..
-        } => (Some(job_id.clone()), true),
-        _ => (None, false),
+        } => (Some(job_id.clone()), true, None),
+        ServerMsg::Presence { .. } => (None, false, Some("presence")),
+        ServerMsg::DevicePing { .. } => (None, true, Some("ping")),
+        _ => (None, false, None),
     }
 }
 
@@ -202,7 +211,7 @@ fn delivery_frame(msg: &ServerMsg) -> std::io::Result<(Bytes, Option<String>)> {
 fn delivery_notice(out: &Outbox, message: String) -> Option<String> {
     crate::log_err_here(&message);
     match frame_of(&ServerMsg::Err { message }) {
-        Ok(frame) => out.push(frame, None, false).err(),
+        Ok(frame) => out.push(frame, None, false, None).err(),
         Err(error) => Some(format!("发送错误通知失败：{error}")),
     }
 }
@@ -217,8 +226,8 @@ pub(super) fn deliver(out: &Outbox, msg: &ServerMsg) -> Option<String> {
             return Some(error);
         }
     }
-    let (job, droppable) = classify(msg);
-    out.push(frame, job, droppable).err()
+    let (job, droppable, slot) = classify(msg);
+    out.push(frame, job, droppable, slot).err()
 }
 
 pub(super) fn leave_text(data: &Path, name: &str, why: Option<&str>) -> String {
@@ -333,5 +342,54 @@ mod tests {
             if message.contains("发送载荷被拒绝") && message.contains("frame too big")));
         assert!(matches!(&messages[1], ServerMsg::Sys { text, .. } if text == "next"));
         assert!(out.inner.lock().unwrap().dead.is_none());
+    }
+
+    fn presence(peers: &[&str]) -> ServerMsg {
+        ServerMsg::Presence {
+            peers: peers.iter().map(|s| (*s).to_string()).collect(),
+            agents: Vec::new(),
+            devices: Vec::new(),
+            backends: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn later_presence_replaces_queued_presence() {
+        let out = Outbox::new();
+        assert!(deliver(&out, &presence(&["fictional-a"])).is_none());
+        assert!(deliver(&out, &presence(&["fictional-a", "fictional-b"])).is_none());
+        let messages = queued(&out);
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(
+            &messages[0],
+            ServerMsg::Presence { peers, .. }
+                if peers == &["fictional-a".to_string(), "fictional-b".to_string()]
+        ));
+        assert!(out.inner.lock().unwrap().dead.is_none());
+    }
+
+    #[test]
+    fn later_keepalive_ping_replaces_queued_ping() {
+        let out = Outbox::new();
+        assert!(deliver(
+            &out,
+            &ServerMsg::DevicePing {
+                id: "fiction-ping-1".into()
+            }
+        )
+        .is_none());
+        assert!(deliver(
+            &out,
+            &ServerMsg::DevicePing {
+                id: "fiction-ping-2".into()
+            }
+        )
+        .is_none());
+        let messages = queued(&out);
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(
+            &messages[0],
+            ServerMsg::DevicePing { id } if id == "fiction-ping-2"
+        ));
     }
 }

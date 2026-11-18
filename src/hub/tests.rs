@@ -7023,13 +7023,14 @@ fn outbox_drops_old_prog_not_the_peer() {
             bytes::Bytes::from(vec![1u8; 8]),
             Some(format!("j{i}")),
             true,
+            None,
         )
         .unwrap();
     }
-    out.push(bytes::Bytes::from_static(b"durable"), None, false)
+    out.push(bytes::Bytes::from_static(b"durable"), None, false, None)
         .unwrap();
     assert!(out
-        .push(bytes::Bytes::from_static(b"still"), None, false)
+        .push(bytes::Bytes::from_static(b"still"), None, false, None)
         .is_ok());
     let n = out.inner.lock().unwrap().q.len();
     assert!(n <= PROG_KEEP + 2, "queued {n}");
@@ -7038,13 +7039,13 @@ fn outbox_drops_old_prog_not_the_peer() {
 #[test]
 fn outbox_soft_cap_drops_notes_keeps_durable() {
     let out = Outbox::new();
-    out.push(bytes::Bytes::from_static(b"sys"), None, false)
+    out.push(bytes::Bytes::from_static(b"sys"), None, false, None)
         .unwrap();
     for i in 0..200u16 {
-        out.push(bytes::Bytes::from(i.to_le_bytes().to_vec()), None, true)
+        out.push(bytes::Bytes::from(i.to_le_bytes().to_vec()), None, true, None)
             .unwrap();
     }
-    out.push(bytes::Bytes::from_static(b"msg"), None, false)
+    out.push(bytes::Bytes::from_static(b"msg"), None, false, None)
         .unwrap();
     let q = &out.inner.lock().unwrap().q;
     let notes = q.iter().filter(|i| i.droppable).count();

@@ -82,7 +82,7 @@ pub struct Client {
 impl Client {
     pub async fn connect(host: &str, port: u16) -> io::Result<Self> {
         let sock = TcpStream::connect((host, port)).await?;
-        let _ = sock.set_nodelay(true);
+        crate::tcp::tune_socket(&sock);
         let (read, write) = sock.into_split();
         let (tx, out_rx) = mpsc::channel(OUT_CAP);
         let (in_tx, rx) = mpsc::unbounded_channel();
@@ -286,6 +286,17 @@ async fn pump(
                 msg = &mut received => {
                     match msg {
                         Ok(msg) => {
+                            if let ServerMsg::DevicePing { id } = &msg {
+                                if let Err(e) = write_msg(
+                                    &mut write,
+                                    &ClientMsg::DevicePong { id: id.clone() },
+                                )
+                                .await
+                                {
+                                    let _ = incoming.send(Err(e));
+                                    break 'connection;
+                                }
+                            }
                             if incoming.send(Ok(msg)).is_err() {
                                 break 'connection;
                             }

@@ -471,7 +471,7 @@ async fn connection_once(
         result = timeout(CONNECT_TIMEOUT, TcpStream::connect((opts.host.as_str(), opts.port))) =>
             result.map_err(|_| "连接 hub 超时".to_string())?.map_err(|e| e.to_string())?,
     };
-    sock.set_nodelay(true).map_err(|e| e.to_string())?;
+    crate::wire::tune_socket(&sock);
     let (mut read, mut write) = sock.into_split();
     let device = super::device::stable_device(&opts.data);
     write_msg(

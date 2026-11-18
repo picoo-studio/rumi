@@ -37,7 +37,9 @@ impl Inner {
                 continue;
             }
             if let Some(why) = deliver(tx, msg) {
-                dead.push((name.clone(), why));
+                if drop_peer_on_delivery_fail(msg) {
+                    dead.push((name.clone(), why));
+                }
             }
         }
         for (name, why) in dead {
@@ -50,7 +52,9 @@ impl Inner {
             return;
         };
         if let Some(why) = deliver(&tx, msg) {
-            self.drop_peer(name, Some(&why));
+            if drop_peer_on_delivery_fail(msg) {
+                self.drop_peer(name, Some(&why));
+            }
         }
     }
 
@@ -222,4 +226,11 @@ pub(super) fn load_disk(dir: &Path) -> HistoryState {
         trim(log);
     }
     (room, dms, disk.contexts, disk.reviews)
+}
+
+fn drop_peer_on_delivery_fail(msg: &ServerMsg) -> bool {
+    !matches!(
+        msg,
+        ServerMsg::Presence { .. } | ServerMsg::DevicePing { .. }
+    )
 }
