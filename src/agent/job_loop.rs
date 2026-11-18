@@ -811,9 +811,22 @@ pub(crate) fn continuation_task(
     checkpoint: &Checkpoint,
     iter: u32,
 ) -> String {
+    let task_id = marked_value(previous)
+        .ok()
+        .flatten()
+        .map(|value| field(&value, "task_id"))
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            let line = origin.trim();
+            let plain = line
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+            plain.then(|| line.to_string())
+        })
+        .unwrap_or_else(|| "<见上下文 JSON 的 id 字段>".into());
+    let reference = format!("原任务见 task_id={task_id}。");
     let mut text = format!(
-        "原任务：\n{}\n\n闭环继续（第 {iter} 次）。验收标准仍是原任务；检查点不是新授权，不替代原验收标准。\n下一步：{}\n",
-        origin.trim(),
+        "{reference}\n\n闭环继续（第 {iter} 次）。验收标准仍是原任务；检查点不是新授权，不替代原验收标准。\n下一步：{}\n",
         step.trim(),
     );
     if !checkpoint.acceptance.trim().is_empty() {
@@ -838,18 +851,7 @@ pub(crate) fn continuation_task(
             }
         }
     }
-    if checkpoint == &Checkpoint::default() {
-        let prev = crate::agent::prompt::clip_head(&public_text(previous), 1_200);
-        text.push_str(&format!("\n上一轮结果：\n{prev}"));
-    } else if marked_value(previous)
-        .ok()
-        .flatten()
-        .is_some_and(|value| field(&value, "decision") == "done")
-        && has_explicit_conclusion(previous)
-    {
-        let prev = crate::agent::prompt::clip_head(&public_text(previous), 480);
-        text.push_str(&format!("\n上一轮结论：\n{prev}"));
-    }
+    let _ = previous;
     text
 }
 
@@ -1680,14 +1682,15 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
         let text = continuation_task(
             "修登录",
             "补测试",
-            "改了一半\nRUMI_LOOP {\"decision\":\"continue\"}",
+            "改了一半\nRUMI_LOOP {\"decision\":\"continue\",\"task_id\":\"fiction-task\"}",
             &Checkpoint::default(),
             2,
         );
-        assert!(text.contains("原任务：\n修登录"), "{text}");
+        assert!(text.contains("原任务见 task_id=fiction-task"), "{text}");
+        assert!(!text.contains("原任务：\n修登录"), "{text}");
         assert!(text.contains("第 2 次"), "{text}");
         assert!(text.contains("补测试"), "{text}");
-        assert!(text.contains("改了一半"), "{text}");
+        assert!(!text.contains("改了一半"), "{text}");
         assert!(!text.contains(MARK), "{text}");
     }
 
@@ -1697,7 +1700,13 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
         let Verdict::Continue { task, checkpoint } = review(&input(text, true, 1, 4, false)) else {
             panic!("expected continuation");
         };
-        let next = continuation_task("原成功标准", &task, "不复制长结果", &checkpoint, 2);
+        let next = continuation_task(
+            "原成功标准",
+            &task,
+            "不复制长结果\nRUMI_LOOP {\"decision\":\"continue\",\"task_id\":\"fiction-task\"}",
+            &checkpoint,
+            2,
+        );
         assert!(
             next.contains("本轮验收点：\n远端读回与已验证产物一致"),
             "{next}"

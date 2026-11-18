@@ -45,6 +45,46 @@ fn events_hint(rec: &TaskRecord, included: usize) -> Option<String> {
         .then(|| format!("其余事件未注入，可用 rumi task show {} 按需查看。", rec.id))
 }
 
+fn context_goal(rec: &TaskRecord) -> String {
+    if rec.requirement_updates.is_empty() {
+        rec.goal.clone()
+    } else {
+        format!("原任务见 task_id={}", rec.id)
+    }
+}
+
+fn context_requirement_updates(rec: &TaskRecord) -> Vec<serde_json::Value> {
+    let original = rec.original_request.trim();
+    rec.requirement_updates
+        .iter()
+        .map(|update| {
+            let mut text = update.text.trim().to_string();
+            if !original.is_empty() && text.contains(original) {
+                text = text
+                    .rsplit(original)
+                    .next()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+            }
+            if text.contains("新增要求（来源 ") {
+                if let Some((_, body)) = text.rsplit_once("）：\n") {
+                    text = body.trim().to_string();
+                }
+            }
+            if text.is_empty() {
+                text = "（与原任务重复，已省略）".into();
+            }
+            serde_json::json!({
+                "source": update.source,
+                "round": update.round,
+                "text": text,
+                "acceptance": update.acceptance,
+            })
+        })
+        .collect()
+}
+
 pub fn badge(bytes: u64) -> String {
     let (unit, divisor) = if bytes >= BYTES_PER_MB {
         ("MB", BYTES_PER_MB)
@@ -76,10 +116,12 @@ fn measured_bytes_with_event_limit(rec: &TaskRecord, limit: usize) -> u64 {
         }
     }
     let events = recent_events(rec, limit);
+    let goal = context_goal(rec);
+    let updates = context_requirement_updates(rec);
     text_bytes(&serde_json::json!({
-        "goal": rec.goal,
+        "goal": goal,
         "original_request": rec.original_request,
-        "requirement_updates": rec.requirement_updates,
+        "requirement_updates": updates,
         "pending": rec.pending,
         "scope": rec.scope_note,
         "no_go": rec.no_go,
@@ -106,11 +148,13 @@ pub fn task_state(rec: &TaskRecord) -> String {
 
 fn task_state_with_event_limit(rec: &TaskRecord, limit: usize) -> String {
     let events = recent_events(rec, limit);
+    let goal = context_goal(rec);
+    let updates = context_requirement_updates(rec);
     serde_json::json!({
         "id": rec.id,
-        "goal": rec.goal,
+        "goal": goal,
         "original_request": rec.original_request,
-        "requirement_updates": rec.requirement_updates,
+        "requirement_updates": updates,
         "pending": rec.pending,
         "scope": rec.scope_note,
         "no_go": rec.no_go,
@@ -355,5 +399,36 @@ mod tests {
         assert!(!task_state(&updated).contains("context_bytes"));
         assert!(!task_state(&updated).contains("context_base"));
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn context_continuation_keeps_original_once_and_updates_incremental() {
+        let original = "【虚构修复卡】\n标题：fiction-repeat\n规则：只保留一份";
+        let rec = TaskRecord {
+            id: "fiction-orchid".into(),
+            goal: format!(
+                "{original}\n\n新增要求（来源 f-1 第 2 轮）：\n仅补一条增量",
+            ),
+            original_request: original.into(),
+            requirement_updates: vec![crate::jobs::task::RequirementUpdate {
+                source: "f-1".into(),
+                round: 2,
+                text: format!(
+                    "{original}\n\n新增要求（来源 f-1 第 2 轮）：\n仅补一条增量",
+                ),
+                acceptance: String::new(),
+            }],
+            ..Default::default()
+        };
+        let state = task_state(&rec);
+        assert_eq!(state.matches("标题：fiction-repeat").count(), 1, "{state}");
+        let data: serde_json::Value = serde_json::from_str(&state).unwrap();
+        assert_eq!(
+            data["goal"].as_str(),
+            Some("原任务见 task_id=fiction-orchid")
+        );
+        let text = data["requirement_updates"][0]["text"].as_str().unwrap();
+        assert_eq!(text, "仅补一条增量");
+        assert!(!text.contains("标题：fiction-repeat"));
     }
 }
