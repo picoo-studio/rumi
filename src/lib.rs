@@ -14,6 +14,7 @@ mod prefs;
 mod prefs_cli;
 mod protocol;
 mod release;
+mod repo_policy;
 mod service_cli;
 mod stats_cli;
 mod task_cli;

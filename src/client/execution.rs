@@ -334,6 +334,12 @@ pub(super) async fn bot_turn(
             return;
         }
     };
+    if allow_tools && job.rumi && !job.review && crate::repo_policy::is_repository_card(asked) {
+        if let Err(error) = crate::repo_policy::preflight(&cwd) {
+            finish(net, job, Err(error)).await;
+            return;
+        }
+    }
     let mut opts = packed(
         bin,
         cwd,
@@ -473,6 +479,15 @@ pub(super) fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<Strin
     let mut dispatch = crate::agent::prompt::section_from(agent, "DISPATCH").or_else(|_| {
         crate::agent::prompt::section_from(crate::agent::prompt::DEFAULT_AGENT, "DISPATCH")
     })?;
+    if job.edit && !job.foreground && !job.review {
+        for section in ["PLAYBOOK", "INTENT"] {
+            dispatch.push_str(&crate::agent::prompt::section_from(agent, section).or_else(
+                |_| {
+                    crate::agent::prompt::section_from(crate::agent::prompt::DEFAULT_AGENT, section)
+                },
+            )?);
+        }
+    }
     if job.review {
         dispatch.push_str(
             &crate::agent::prompt::section_from(agent, "REVIEW").or_else(|_| {
@@ -765,7 +780,10 @@ mod boundary_tests {
             assert!(prompt.contains("等待用户确认方案"), "{prompt}");
             assert!(!prompt.contains("PRIVATE_RESULT"), "{prompt}");
             assert!(prompt.contains(text), "{prompt}");
-            assert!(prompt.contains(crate::agent::prompt::TASK_CONTRACT));
+            assert!(prompt.contains(
+                &crate::agent::prompt::section_from(crate::agent::prompt::DEFAULT_AGENT, "TASK")
+                    .unwrap()
+            ));
         }
         req.transcript[0].text = r#"{"related_task":"task-a","tasks":[]}"#.into();
         assert!(!light_chat(&req, "hey"));
@@ -943,7 +961,10 @@ mod boundary_tests {
             &req.text,
         )
         .unwrap();
-        assert!(legacy.contains("房间协作由你统筹"), "{legacy}");
+        let default_dispatch =
+            crate::agent::prompt::section_from(crate::agent::prompt::DEFAULT_AGENT, "DISPATCH")
+                .unwrap();
+        assert!(legacy.contains(&default_dispatch), "{legacy}");
         let custom = bot_prompt(
             "## ROOM_TOOLS\nTOOLS\n## CONTEXT\nCONTEXT\n## DISPATCH\n先核验再交接。\n",
             &req,
@@ -951,7 +972,7 @@ mod boundary_tests {
         )
         .unwrap();
         assert!(custom.contains("先核验再交接。"), "{custom}");
-        assert!(!custom.contains("房间协作由你统筹"), "{custom}");
+        assert!(!custom.contains(&default_dispatch), "{custom}");
 
         req.edit = false;
         let prompt = bot_prompt(crate::agent::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
@@ -1028,5 +1049,50 @@ mod boundary_tests {
             resolve_rumi_tool_access(&req, false, true, true).unwrap(),
             false
         );
+    }
+
+    #[tokio::test]
+    async fn repo_policy_execution_preflight_fails_before_backend() {
+        let mut req = job("【修复卡】\n规则：修复 rumi 自身");
+        req.rumi = true;
+        req.edit = true;
+        let prompt = bot_prompt(crate::agent::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
+        assert_eq!(prompt.matches("git push origin HEAD:main").count(), 1);
+        assert!(prompt.contains("不设默认只读阶段"));
+        let repo = crate::test_util::scratch();
+        let (net, mut messages) = mpsc::channel(16);
+        let (_, cancel) = watch::channel(false);
+        bot_turn(
+            crate::agent::prompt::DEFAULT_AGENT,
+            &req,
+            &net,
+            repo.join("backend-must-not-run"),
+            repo.clone(),
+            cancel,
+            true,
+            true,
+            true,
+            &req.text,
+            "",
+            false,
+            &Arc::new(Mutex::new(RunLog::default())),
+            None,
+        )
+        .await;
+        drop(net);
+        let mut failed = false;
+        while let Some(message) = messages.recv().await {
+            if let ClientMsg::Prog { phase, text, .. } = message {
+                if phase == Phase::Error {
+                    assert!(text.contains("仓库校验"), "{text}");
+                    failed = true;
+                }
+            }
+        }
+        assert!(
+            failed,
+            "invalid repository must fail before invoking the backend"
+        );
+        std::fs::remove_dir_all(repo).unwrap();
     }
 }

@@ -296,7 +296,7 @@ pub(crate) fn format_fix_card(title: &str, fix: &FixCard) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "【修复卡】\n标题：{title}\n现象：{phenomenon}\n规则：{rule}\n定向测试：{targeted_test}\n预计改动文件：\n{files}\n\n执行约束：\n- 必须在 worktree 提交，仅提交本卡文件。\n- 提交前必须 fetch + rebase 最新 origin/main；非快进冲突需重试 fetch + rebase，禁止 force push。\n- 必须执行并汇报：定向测试 + cargo build；全量测试只记录，不作为本卡验收阻断。\n- 不得触碰主目录未提交改动。\n- 推送使用 git push origin HEAD:main。\n\n收尾回写：\n- 提交信息必须包含任务卡号与一句验收结论。\n- 推送后在结果里回写提交 sha 与文件清单，并追加一行：RUMI_COMMIT {{\"sha\":\"<commit>\",\"message\":\"<subject>\",\"files\":[\"<path>\"]}}。\n- rumi_plan 计划需沿用本卡字段（现象/规则/定向测试）。",
+        "【修复卡】\n标题：{title}\n现象：{phenomenon}\n规则：{rule}\n定向测试：{targeted_test}\n预计改动文件：\n{files}\n\n执行约束：主目录 main 直接修改，不建 worktree/PR、不重启；仅提交本卡文件，保留他人改动。先 fetch，必要时 rebase origin/main（工作区不干净时不得自动 stash 他人改动）；定向测试 + cargo build 通过后，git push origin HEAD:main，不 force。非快进先核实远端变化再恢复，不盲目重放。\n收尾：中文提交标题含任务卡号与验收结论；回写真实提交及文件清单：RUMI_COMMIT {{\"sha\":\"<commit>\",\"message\":\"<subject>\",\"files\":[\"<path>\"]}}。\nrumi_plan 沿用本卡字段（现象/规则/定向测试）。",
         phenomenon = fix.phenomenon,
         rule = fix.rule,
         targeted_test = fix.targeted_test
@@ -1087,6 +1087,28 @@ mod tests {
         assert!(opts.text.contains("核对文档并形成结论"));
         assert!(opts.text.contains("AIDE 项目 A"));
         assert!(opts.text.contains("风险清单 + 决策建议"));
+    }
+
+    #[test]
+    fn repo_policy_fix_card_uses_main_without_worktree_or_force() {
+        let opts = parse(&[
+            "--type",
+            "fix",
+            "--phenomenon",
+            "现象",
+            "--rule",
+            "修复 src/lib.rs",
+            "--targeted-test",
+            "cargo test repo_policy",
+            "--file",
+            "src/lib.rs",
+            "修复问题",
+        ]);
+        assert!(opts.text.contains("主目录 main 直接修改"));
+        assert!(opts.text.contains("不建 worktree/PR、不重启"));
+        assert!(opts.text.contains("git push origin HEAD:main，不 force"));
+        assert!(!opts.text.contains("必须在 worktree"));
+        assert!(opts.text.contains("不得自动 stash 他人改动"));
     }
 
     #[test]
