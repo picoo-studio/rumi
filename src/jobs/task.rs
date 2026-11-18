@@ -2049,8 +2049,8 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
             .map(|row| row.id.as_str())
             .collect::<HashSet<_>>()
         {
-            let refreshed = super::cache::fresh_record(data, id)
-                .unwrap_or_else(|| load_disk(data, id));
+            let refreshed =
+                super::cache::fresh_record(data, id).unwrap_or_else(|| load_disk(data, id));
             match refreshed {
                 Some(record) => {
                     recs.insert(id.to_string(), record);
@@ -2685,7 +2685,8 @@ mod tests {
     fn on_job_binds_aide_session_id_from_goal_url_without_duplicates_across_rounds() {
         let data = tmp("aide-bind-session");
         let mut first = ev("aide-root", "", "inflight", "task");
-        first.text = "AIDE 任务\nhttps://aide.maxiot.com/?tenantCode=TNT&code=WKS_1&sessionId=SES_1";
+        first.text =
+            "AIDE 任务\nhttps://aide.maxiot.com/?tenantCode=TNT&code=WKS_1&sessionId=SES_1";
         let rec = on_job(&data, &first).unwrap();
         assert_eq!(
             rec.aide_sessions
@@ -2698,7 +2699,8 @@ mod tests {
         assert!(rec.aide_sessions[0].document_paths.is_empty());
 
         let mut second = ev("aide-round-2", "aide-root", "inflight", "task");
-        second.text = "AIDE 续跑\nhttps://aide.maxiot.com/?tenantCode=TNT&code=WKS_1&sessionId=SES_1";
+        second.text =
+            "AIDE 续跑\nhttps://aide.maxiot.com/?tenantCode=TNT&code=WKS_1&sessionId=SES_1";
         let next = on_job(&data, &second).unwrap();
         assert_eq!(next.aide_sessions.len(), 1);
         assert_eq!(next.aide_sessions[0].session_id, "SES_1");

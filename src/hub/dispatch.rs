@@ -84,9 +84,11 @@ impl Inner {
         for text in [&job.goal, &job.text] {
             if text
                 .split(|c: char| c.is_whitespace() || "，。！？、,.!?:：;；".contains(c))
-                .any(|token| token.strip_prefix('@').is_some_and(|target| {
-                    valid_name(target) || crate::protocol::is_device_agent_target(target)
-                }))
+                .any(|token| {
+                    token.strip_prefix('@').is_some_and(|target| {
+                        valid_name(target) || crate::protocol::is_device_agent_target(target)
+                    })
+                })
             {
                 return Some("显式 @ 指定执行者，不改派");
             }
@@ -495,7 +497,12 @@ impl Inner {
             }
             ClientMsg::RunnerDrain { id } => {
                 if id.is_empty() || id.len() > 128 {
-                    self.send_to(name, &ServerMsg::Err { message: "排空请求 id 无效".into() });
+                    self.send_to(
+                        name,
+                        &ServerMsg::Err {
+                            message: "排空请求 id 无效".into(),
+                        },
+                    );
                 } else if self.seats.get(name).is_some_and(|seat| {
                     seat.agent && seat.session == crate::client::runner::SESSION
                 }) {
@@ -503,7 +510,12 @@ impl Inner {
                     self.send_to(name, &ServerMsg::RunnerDrainAck { id });
                     self.schedule();
                 } else {
-                    self.send_to(name, &ServerMsg::Err { message: "只有 Runner 可以排空自身".into() });
+                    self.send_to(
+                        name,
+                        &ServerMsg::Err {
+                            message: "只有 Runner 可以排空自身".into(),
+                        },
+                    );
                 }
                 return name.into();
             }
@@ -1710,7 +1722,9 @@ impl Inner {
         let limit = match self.node_background_limit(&host) {
             Ok(limit) => limit,
             Err(error) => {
-                return Some(format!("本机执行位配置异常（{error}），已按现有规则回落派发"));
+                return Some(format!(
+                    "本机执行位配置异常（{error}），已按现有规则回落派发"
+                ));
             }
         };
         if self.node_background_count(&host) >= limit {
@@ -1746,7 +1760,11 @@ impl Inner {
             return Ok((None, false));
         }
         Ok((
-            Some(crate::protocol::device_agent_target("*", &seat.device, RUMI)),
+            Some(crate::protocol::device_agent_target(
+                "*",
+                &seat.device,
+                RUMI,
+            )),
             true,
         ))
     }
@@ -2880,7 +2898,11 @@ mod runner_selection_tests {
                 },
             );
             inner.device_mounts.insert(
-                (RUMI.to_string(), "fiction-pilot".into(), "fiction-copper".into()),
+                (
+                    RUMI.to_string(),
+                    "fiction-pilot".into(),
+                    "fiction-copper".into(),
+                ),
                 crate::agent::backends::Mount {
                     owner: "fiction-pilot".into(),
                     cwd: copper_cwd.to_string_lossy().into_owned(),
@@ -2888,7 +2910,11 @@ mod runner_selection_tests {
                 },
             );
             inner.device_mounts.insert(
-                (RUMI.to_string(), "fiction-pilot".into(), "fiction-indigo".into()),
+                (
+                    RUMI.to_string(),
+                    "fiction-pilot".into(),
+                    "fiction-indigo".into(),
+                ),
                 crate::agent::backends::Mount {
                     owner: "fiction-pilot".into(),
                     cwd: indigo_cwd.to_string_lossy().into_owned(),
@@ -2903,8 +2929,14 @@ mod runner_selection_tests {
             task(&mut inner, &a, "", &[]);
             task(&mut inner, &b, "", &[]);
             task(&mut inner, &b, &target_a, &[]);
-            assert_eq!(inner.jobs.values().filter(|job| job_host(job) == a).count(), 2);
-            assert_eq!(inner.jobs.values().filter(|job| job_host(job) == b).count(), 1);
+            assert_eq!(
+                inner.jobs.values().filter(|job| job_host(job) == a).count(),
+                2
+            );
+            assert_eq!(
+                inner.jobs.values().filter(|job| job_host(job) == b).count(),
+                1
+            );
             assert_eq!(
                 inner
                     .jobs
@@ -2915,13 +2947,15 @@ mod runner_selection_tests {
             );
             assert!(inner.jobs.values().any(|job| {
                 job_host(job) == a
-                    && crate::protocol::device_agent_parts(&job.runner)
-                        .is_some_and(|(_, device, agent)| device == "fiction-copper" && agent == RUMI)
+                    && crate::protocol::device_agent_parts(&job.runner).is_some_and(
+                        |(_, device, agent)| device == "fiction-copper" && agent == RUMI,
+                    )
             }));
             assert!(inner.jobs.values().any(|job| {
                 job_host(job) == b
-                    && crate::protocol::device_agent_parts(&job.runner)
-                        .is_some_and(|(_, device, agent)| device == "fiction-indigo" && agent == RUMI)
+                    && crate::protocol::device_agent_parts(&job.runner).is_some_and(
+                        |(_, device, agent)| device == "fiction-indigo" && agent == RUMI,
+                    )
             }));
             assert_eq!(
                 inner
@@ -2976,7 +3010,11 @@ mod runner_selection_tests {
                 },
             );
             inner.device_mounts.insert(
-                (RUMI.to_string(), "fiction-pilot".into(), "fiction-copper".into()),
+                (
+                    RUMI.to_string(),
+                    "fiction-pilot".into(),
+                    "fiction-copper".into(),
+                ),
                 crate::agent::backends::Mount {
                     owner: "fiction-pilot".into(),
                     cwd: copper_cwd.to_string_lossy().into_owned(),
@@ -2984,7 +3022,11 @@ mod runner_selection_tests {
                 },
             );
             inner.device_mounts.insert(
-                (RUMI.to_string(), "fiction-pilot".into(), "fiction-indigo".into()),
+                (
+                    RUMI.to_string(),
+                    "fiction-pilot".into(),
+                    "fiction-indigo".into(),
+                ),
                 crate::agent::backends::Mount {
                     owner: "fiction-pilot".into(),
                     cwd: indigo_cwd.to_string_lossy().into_owned(),
@@ -3152,7 +3194,11 @@ mod runner_selection_tests {
                 },
             );
             inner.device_mounts.insert(
-                (RUMI.to_string(), "fiction-pilot".into(), "fiction-copper".into()),
+                (
+                    RUMI.to_string(),
+                    "fiction-pilot".into(),
+                    "fiction-copper".into(),
+                ),
                 crate::agent::backends::Mount {
                     owner: "fiction-pilot".into(),
                     cwd: copper_cwd.to_string_lossy().into_owned(),
@@ -3160,7 +3206,11 @@ mod runner_selection_tests {
                 },
             );
             inner.device_mounts.insert(
-                (RUMI.to_string(), "fiction-pilot".into(), "fiction-indigo".into()),
+                (
+                    RUMI.to_string(),
+                    "fiction-pilot".into(),
+                    "fiction-indigo".into(),
+                ),
                 crate::agent::backends::Mount {
                     owner: "fiction-pilot".into(),
                     cwd: indigo_cwd.to_string_lossy().into_owned(),
@@ -3386,7 +3436,11 @@ mod runner_selection_tests {
             for (case, cwd, expected_issue) in [
                 ("unmounted", None, Some("缺少工作目录挂载")),
                 ("empty", Some(String::new()), Some("未设置工作目录")),
-                ("remote-path", Some("/fictional/remote/repo".to_string()), None),
+                (
+                    "remote-path",
+                    Some("/fictional/remote/repo".to_string()),
+                    None,
+                ),
                 ("valid", Some(data.display().to_string()), None),
             ] {
                 inner.device_mounts.remove(&mount_key);

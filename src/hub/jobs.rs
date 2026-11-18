@@ -258,10 +258,8 @@ impl Inner {
     }
 
     fn main_repo_guard_violation(&self, guard: &MainRepoGuard) -> Option<String> {
-        let branch = self.fix_card_git(
-            &guard.repo,
-            &["symbolic-ref", "--quiet", "--short", "HEAD"],
-        )?;
+        let branch =
+            self.fix_card_git(&guard.repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
         let branch = String::from_utf8_lossy(&branch).trim().to_string();
         if branch != "main" {
             return Some(format!(
@@ -275,10 +273,7 @@ impl Inner {
         )?;
         let status = String::from_utf8_lossy(&status).into_owned();
         if status != guard.status {
-            return Some(format!(
-                "{} 工作区在执行前后发生变化",
-                guard.repo.display()
-            ));
+            return Some(format!("{} 工作区在执行前后发生变化", guard.repo.display()));
         }
         None
     }
@@ -614,72 +609,71 @@ impl Inner {
         }
         changed
     }
-
 }
 
 /// 只在 hub 启动后做一次。不可放进每次 settle/cron：会全量拉取 job 档案并在任务视图里走根节点，单线程运行时被占满后新登录全部超时。
 pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
-        let rows = crate::jobs::query(
+    let rows = crate::jobs::query(
+        data,
+        &crate::jobs::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    );
+    if rows.is_empty() {
+        return;
+    }
+    let records = crate::jobs::task::matching(data, |record| {
+        !record.deleted && record.status == crate::jobs::task::TaskStatus::Paused
+    });
+    if records.is_empty() {
+        return;
+    }
+    let mut views: HashMap<String, Vec<crate::protocol::Task>> = HashMap::new();
+    for record in records {
+        if record.status != crate::jobs::task::TaskStatus::Paused {
+            continue;
+        }
+        let person = record.source.from.trim();
+        if person.is_empty() {
+            continue;
+        }
+        let tasks = views
+            .entry(person.to_string())
+            .or_insert_with(|| crate::jobs::task::view(data, &rows, person));
+        let Some(task) = tasks.iter().find(|task| task.id == record.id) else {
+            continue;
+        };
+        let Some(row) = rows.iter().find(|row| row.id == task.job_id) else {
+            continue;
+        };
+        if !matches!(
+            row.phase.as_str(),
+            "queued" | "inflight" | "running" | "continue" | "handoff"
+        ) {
+            continue;
+        }
+        let result = if record.result.trim().is_empty() {
+            crate::jobs::task::ORPHAN_NOTE.to_string()
+        } else {
+            record.result.clone()
+        };
+        crate::jobs::persist_meta(
             data,
-            &crate::jobs::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
+            &row.id,
+            &row.from,
+            &row.runner,
+            "paused",
+            &row.task,
+            &result,
+            now_ms(),
+            &row.parent,
+            row.iter,
+            &row.kind,
+            &row.scope,
+            &row.submission_id,
         );
-        if rows.is_empty() {
-            return;
-        }
-        let records = crate::jobs::task::matching(data, |record| {
-            !record.deleted && record.status == crate::jobs::task::TaskStatus::Paused
-        });
-        if records.is_empty() {
-            return;
-        }
-        let mut views: HashMap<String, Vec<crate::protocol::Task>> = HashMap::new();
-        for record in records {
-            if record.status != crate::jobs::task::TaskStatus::Paused {
-                continue;
-            }
-            let person = record.source.from.trim();
-            if person.is_empty() {
-                continue;
-            }
-            let tasks = views
-                .entry(person.to_string())
-                .or_insert_with(|| crate::jobs::task::view(data, &rows, person));
-            let Some(task) = tasks.iter().find(|task| task.id == record.id) else {
-                continue;
-            };
-            let Some(row) = rows.iter().find(|row| row.id == task.job_id) else {
-                continue;
-            };
-            if !matches!(
-                row.phase.as_str(),
-                "queued" | "inflight" | "running" | "continue" | "handoff"
-            ) {
-                continue;
-            }
-            let result = if record.result.trim().is_empty() {
-                crate::jobs::task::ORPHAN_NOTE.to_string()
-            } else {
-                record.result.clone()
-            };
-            crate::jobs::persist_meta(
-                data,
-                &row.id,
-                &row.from,
-                &row.runner,
-                "paused",
-                &row.task,
-                &result,
-                now_ms(),
-                &row.parent,
-                row.iter,
-                &row.kind,
-                &row.scope,
-                &row.submission_id,
-            );
-        }
+    }
 }
 
 impl Inner {
@@ -1021,15 +1015,15 @@ impl Inner {
                         device: job.execution_device.clone(),
                         priority: job.priority,
                         resources: job.resources.clone(),
-                        waiting: (job.life == Life::Queued).then(|| match queued_waiting_from_status(
-                            &job.status,
-                        ) {
-                            Some(reason) => format!("排队：{reason}"),
-                            None => self
-                                .waiting_reason(job)
-                                .map(|reason| format!("排队：{reason}"))
-                                .unwrap_or_else(|| "等待调度派发".into()),
-                        }),
+                        waiting: (job.life == Life::Queued).then(
+                            || match queued_waiting_from_status(&job.status) {
+                                Some(reason) => format!("排队：{reason}"),
+                                None => self
+                                    .waiting_reason(job)
+                                    .map(|reason| format!("排队：{reason}"))
+                                    .unwrap_or_else(|| "等待调度派发".into()),
+                            },
+                        ),
                         queue_order: self.queue_order(id),
                     },
                 )

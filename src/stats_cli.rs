@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::jobs::{self, JobQuery};
 use crate::jobs::task::{self, TaskRecord, TaskStatus};
+use crate::jobs::{self, JobQuery};
 
 pub(crate) fn entry(args: &[String]) -> i32 {
     match parse(args) {
@@ -97,7 +97,11 @@ fn collect(data: &Path) -> std::io::Result<Vec<CardMetric>> {
         ids.sort();
         ids.dedup();
         let rounds = ids.iter().filter(|id| known_jobs.contains(*id)).count() as u32;
-        let rounds = if rounds == 0 { ids.len() as u32 } else { rounds };
+        let rounds = if rounds == 0 {
+            ids.len() as u32
+        } else {
+            rounds
+        };
         let tokens = ids
             .iter()
             .map(|id| {
@@ -128,9 +132,13 @@ fn collect(data: &Path) -> std::io::Result<Vec<CardMetric>> {
 }
 
 fn is_fix_card(record: &TaskRecord) -> bool {
-    [record.title.as_str(), record.goal.as_str(), record.original_request.as_str()]
-        .iter()
-        .any(|text| text.contains("【修复卡】"))
+    [
+        record.title.as_str(),
+        record.goal.as_str(),
+        record.original_request.as_str(),
+    ]
+    .iter()
+    .any(|text| text.contains("【修复卡】"))
 }
 
 fn turn_file_map(data: &Path) -> std::io::Result<HashMap<String, PathBuf>> {
@@ -421,8 +429,14 @@ mod tests {
         let rendered = render(&cards, true);
         assert!(rendered.contains("一次通过率  50.00% (1/2)"), "{rendered}");
         assert!(rendered.contains("平均轮数  1.50"), "{rendered}");
-        assert!(rendered.contains("单卡 token（平均）  125.00"), "{rendered}");
-        assert!(rendered.contains("空转轮数（总计/单卡平均）  1 / 0.50"), "{rendered}");
+        assert!(
+            rendered.contains("单卡 token（平均）  125.00"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("空转轮数（总计/单卡平均）  1 / 0.50"),
+            "{rendered}"
+        );
         assert!(rendered.contains("week_start"), "{rendered}");
         std::fs::remove_dir_all(data).unwrap();
     }

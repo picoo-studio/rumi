@@ -224,12 +224,20 @@ where
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty())
                     .or_else(|| inferred_session.as_ref().map(|(_, link)| link.clone()))
-                    .ok_or("AIDE 卡缺少 --target（或在 TEXT 中提供含 sessionId 的 AIDE 会话链接）")?;
+                    .ok_or(
+                        "AIDE 卡缺少 --target（或在 TEXT 中提供含 sessionId 的 AIDE 会话链接）",
+                    )?;
                 let output = output
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty())
-                    .or_else(|| inferred_session.as_ref().map(|_| "结论 + 证据引用".to_string()))
-                    .ok_or("AIDE 卡缺少 --output（或在 TEXT 中提供含 sessionId 的 AIDE 会话链接）")?;
+                    .or_else(|| {
+                        inferred_session
+                            .as_ref()
+                            .map(|_| "结论 + 证据引用".to_string())
+                    })
+                    .ok_or(
+                        "AIDE 卡缺少 --output（或在 TEXT 中提供含 sessionId 的 AIDE 会话链接）",
+                    )?;
                 Some(Card::Aide(AideCard {
                     goal,
                     target,

@@ -18,9 +18,7 @@ fn build_version_title_renders_on_every_page_without_moving_tabs() {
             let mut terminal = ratatui::Terminal::new(TestBackend::new(width, 20)).unwrap();
             terminal.draw(|frame| frame::draw(frame, &mut ui)).unwrap();
             let buffer = terminal.backend().buffer();
-            let header: String = (0..width)
-                .map(|x| buffer[(x, 0)].symbol())
-                .collect();
+            let header: String = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
             assert!(header.starts_with(" Current   Tasks   Cron "), "{header}");
             if width >= 80 {
                 assert!(header.ends_with(&expected), "{header}");

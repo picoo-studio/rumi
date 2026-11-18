@@ -2518,8 +2518,7 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
             let host = node(&mut inner, "fiction-a", "a");
-            let pinned_rumi =
-                crate::protocol::device_agent_target("*", "fiction-a", "rumi");
+            let pinned_rumi = crate::protocol::device_agent_target("*", "fiction-a", "rumi");
             let mut flags = AskFlags::task(None);
             flags.task = true;
             flags.loop_on = false;

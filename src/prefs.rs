@@ -528,8 +528,7 @@ mod tests {
     fn preference_injection_scoped_updates_preserve_other_scopes() {
         let data = temp();
         let scope = vec!["星砂".into(), "Moon".into()];
-        let first =
-            add_active(&data, "fiction-pilot", "旧规则", None, None, &scope).unwrap();
+        let first = add_active(&data, "fiction-pilot", "旧规则", None, None, &scope).unwrap();
         let ui = add_active(
             &data,
             "fiction-pilot",

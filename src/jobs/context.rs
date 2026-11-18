@@ -406,16 +406,12 @@ mod tests {
         let original = "【虚构修复卡】\n标题：fiction-repeat\n规则：只保留一份";
         let rec = TaskRecord {
             id: "fiction-orchid".into(),
-            goal: format!(
-                "{original}\n\n新增要求（来源 f-1 第 2 轮）：\n仅补一条增量",
-            ),
+            goal: format!("{original}\n\n新增要求（来源 f-1 第 2 轮）：\n仅补一条增量",),
             original_request: original.into(),
             requirement_updates: vec![crate::jobs::task::RequirementUpdate {
                 source: "f-1".into(),
                 round: 2,
-                text: format!(
-                    "{original}\n\n新增要求（来源 f-1 第 2 轮）：\n仅补一条增量",
-                ),
+                text: format!("{original}\n\n新增要求（来源 f-1 第 2 轮）：\n仅补一条增量",),
                 acceptance: String::new(),
             }],
             ..Default::default()
