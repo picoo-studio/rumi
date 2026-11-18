@@ -33,12 +33,14 @@ pub(crate) fn entry(args: &[String]) -> i32 {
             content,
             source_session_id,
             source_task_id,
+            applies_to,
         }) => match crate::prefs::add_active(
             &data,
             &person,
             &content,
             source_session_id.as_deref(),
             source_task_id.as_deref(),
+            &applies_to,
         ) {
             Ok(entry) => {
                 println!("已写入偏好：{} {} {}", entry.person, entry.id, entry.status);
@@ -92,6 +94,7 @@ enum Action {
         content: String,
         source_session_id: Option<String>,
         source_task_id: Option<String>,
+        applies_to: Vec<String>,
     },
     Forget {
         data: PathBuf,
@@ -141,6 +144,7 @@ fn parse_add(args: &[String]) -> Result<Action, String> {
     let mut data = None;
     let mut source_session_id = None;
     let mut source_task_id = None;
+    let mut applies_to = Vec::new();
     let mut positional = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -148,13 +152,16 @@ fn parse_add(args: &[String]) -> Result<Action, String> {
             "--data" => data = Some(next(it.next(), "--data")?.to_string()),
             "--session" => source_session_id = Some(next(it.next(), "--session")?.to_string()),
             "--task" => source_task_id = Some(next(it.next(), "--task")?.to_string()),
+            "--when" => applies_to.push(next(it.next(), "--when")?),
             "-h" | "--help" => return Ok(Action::Help),
             other if other.starts_with('-') => return Err(format!("add 不支持参数 {other}")),
             other => positional.push(other.to_string()),
         }
     }
     if positional.len() < 2 {
-        return Err("用法: rumi prefs add PERSON CONTENT [--session ID] [--task ID]".into());
+        return Err(
+            "用法: rumi prefs add PERSON CONTENT [--when TERM] [--session ID] [--task ID]".into(),
+        );
     }
     let person = positional.remove(0);
     let content = positional.join(" ");
@@ -164,6 +171,7 @@ fn parse_add(args: &[String]) -> Result<Action, String> {
         content,
         source_session_id,
         source_task_id,
+        applies_to,
     })
 }
 
@@ -222,10 +230,44 @@ fn print_help() {
     println!(
         "用法:\n\
          rumi prefs list [--person NAME] [--data DIR]\n\
-         rumi prefs add PERSON CONTENT [--session ID] [--task ID] [--data DIR]\n\
+         rumi prefs add PERSON CONTENT [--when TERM]... [--session ID] [--task ID] [--data DIR]\n\
          rumi prefs forget PERSON PREF_ID [--data DIR]\n\
          rumi prefs import PERSON FILE [--data DIR]\n\
          \n\
-         偏好按人落盘到 ~/.rumi/prefs/<person>.jsonl；只存候选/生效/已取代，不存 token 等机密。"
+         偏好按人落盘到 ~/.rumi/prefs/<person>.jsonl；只存候选/生效/已取代，不存 token 等机密。\n\
+         --when 设置适用目标词，任一命中才注入；未设置则只归档、不自动注入。"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preference_injection_cli_accepts_repeatable_conditions() {
+        let args: Vec<_> = [
+            "fiction-pilot",
+            "先验收",
+            "--when",
+            "星砂",
+            "--when",
+            "月影",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let Action::Add {
+            person,
+            content,
+            applies_to,
+            ..
+        } = parse_add(&args).unwrap()
+        else {
+            panic!("expected add");
+        };
+        assert_eq!(person, "fiction-pilot");
+        assert_eq!(content, "先验收");
+        assert_eq!(applies_to, ["星砂", "月影"]);
+        assert!(parse_add(&["fiction-pilot".into(), "先验收".into(), "--when".into()]).is_err());
+    }
 }

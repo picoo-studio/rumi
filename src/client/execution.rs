@@ -593,6 +593,7 @@ pub(super) async fn drive(
         }
     }
     prepare_task_context(&mut opts, job);
+    prepare_preferences(&mut opts, job)?;
     let (ev_tx, mut ev_rx) = mpsc::channel(32);
     let net2 = net.clone();
     let meta = job.clone();
@@ -675,6 +676,32 @@ pub(super) async fn drive(
     res
 }
 
+fn prepare_preferences(opts: &mut Opts, job: &JobReq) -> Result<(), String> {
+    if matches!(opts.kind, "chat" | "steer" | "compact") {
+        return Ok(());
+    }
+    let mut entries = Vec::new();
+    for line in &job.transcript {
+        if line.from == crate::prefs::INJECTION_FROM {
+            entries.extend(
+                serde_json::from_str::<Vec<crate::prefs::InjectedPref>>(&line.text)
+                    .map_err(|error| format!("任务偏好数据损坏：{error}"))?,
+            );
+        }
+    }
+    let (block, usage) = crate::prefs::injection(&entries);
+    if !block.is_empty() {
+        opts.prompt = insert_before_ask(std::mem::take(&mut opts.prompt), &block);
+        if let Some(logged) = opts.prompt_log.take() {
+            opts.prompt_log = Some(insert_before_ask(logged, &block));
+        }
+    }
+    if let Some(rec) = &opts.rec {
+        rec.section("preferences", &usage.to_string());
+    }
+    Ok(())
+}
+
 fn prepare_task_context(opts: &mut Opts, job: &JobReq) {
     let Some(state) = job.context_state.as_deref() else {
         return;
@@ -715,6 +742,75 @@ mod boundary_tests {
     use super::*;
     use crate::client::tui::tests::job;
     use std::time::Duration;
+
+    #[test]
+    fn preference_injection_preserves_full_block_and_records_actual_usage() {
+        let mut req = job("fictional-question");
+        let entries = vec![crate::prefs::InjectedPref {
+            id: "fiction-pref-1".into(),
+            content: "星砂交付规则".repeat(200),
+        }];
+        req.transcript.push(crate::protocol::Line {
+            from: crate::prefs::INJECTION_FROM.into(),
+            text: serde_json::to_string(&entries).unwrap(),
+        });
+        let prompt = bot_prompt(crate::agent::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
+        assert!(!prompt.contains("fiction-pref-1"));
+        let data =
+            std::env::temp_dir().join(format!("rumi-pref-injection-{}", crate::protocol::nid()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rec = crate::agent::archive::open_turn_with_relay(
+            &data,
+            "fiction-turn",
+            "fiction-pilot",
+            "星砂任务",
+            Some(tx),
+        )
+        .unwrap();
+        let mut opts = packed("unused".into(), ".".into(), prompt, "bot", Some(rec));
+        opts.prompt_log = Some("当前消息（来自 fiction-pilot）:\n星砂任务".into());
+        prepare_preferences(&mut opts, &req).unwrap();
+        let (block, usage) = crate::prefs::injection(&entries);
+        assert!(opts.prompt.contains(&block));
+        assert!(opts.prompt_log.as_ref().unwrap().contains(&block));
+        assert!(opts.prompt.find(&block).unwrap() < opts.prompt.rfind("当前消息（来自 ").unwrap());
+        let (identity, turn) = crate::agent::prompt::split_turn(&opts.prompt);
+        assert!(!identity.contains("fiction-pref-1"));
+        assert!(turn.contains("fiction-pref-1"));
+        assert_eq!(usage["ids"], serde_json::json!(["fiction-pref-1"]));
+        assert_eq!(usage["tokens"], block.chars().count().div_ceil(4));
+        let mut audit = String::new();
+        while let Ok(event) = rx.try_recv() {
+            audit.push_str(&event);
+        }
+        assert!(audit.contains(&format!("--- preferences\n{usage}\n")));
+        assert!(!audit.contains(&entries[0].content));
+        drop(opts);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn preference_injection_skips_chat_and_rejects_malformed_payload() {
+        let mut req = job("fictional-question");
+        req.transcript.push(crate::protocol::Line {
+            from: crate::prefs::INJECTION_FROM.into(),
+            text: "broken".into(),
+        });
+        let mut opts = packed("unused".into(), ".".into(), "plain".into(), "chat", None);
+        prepare_preferences(&mut opts, &req).unwrap();
+        assert_eq!(opts.prompt, "plain");
+        opts.kind = "bot";
+        assert!(prepare_preferences(&mut opts, &req)
+            .unwrap_err()
+            .contains("偏好数据损坏"));
+        req.transcript.clear();
+        prepare_preferences(&mut opts, &req).unwrap();
+        assert_eq!(opts.prompt, "plain");
+        let (block, usage) = crate::prefs::injection(&[]);
+        assert!(block.is_empty());
+        assert_eq!(usage["tokens"], 0);
+        assert_eq!(usage["ids"], serde_json::json!([]));
+    }
 
     #[test]
     fn task_context_assembly_preserves_prompt_and_log_without_measurement_report() {

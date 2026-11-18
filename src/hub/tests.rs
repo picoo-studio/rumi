@@ -7499,7 +7499,7 @@ async fn long_term_directive_creates_pref_candidate_and_confirm_activates_it() {
     {
         let mut inner = hub.inner.lock().await;
         inner.clients.insert("fiction-user".into(), Outbox::new());
-        crate::prefs::add_active(&data, "fiction-user", "以后都先给结论", None, None).unwrap();
+        crate::prefs::add_active(&data, "fiction-user", "以后都先给结论", None, None, &[]).unwrap();
         inner.on_client(
             "fiction-user",
             ClientMsg::Say {

@@ -2491,6 +2491,26 @@ impl Inner {
                 .map_err(|error| format!("任务 {id} 证据索引读取失败：{error}"))?;
         }
         let mut transcript = self.transcript(scope, &asker, &runner);
+        if !chat && !foreground && !progress_query {
+            let rows = crate::jobs::query(
+                &self.data,
+                &crate::jobs::JobQuery {
+                    id: None,
+                    limit: usize::MAX,
+                },
+            );
+            let owner = crate::jobs::root(&rows, id)
+                .map(|row| row.from.as_str())
+                .unwrap_or(&asker);
+            let preferences =
+                crate::prefs::select(&self.data, owner, &format!("{}\n{}", job.goal, job.text))
+                    .map_err(|error| format!("任务 {id} 偏好读取失败：{error}"))?;
+            transcript.push(Line {
+                from: crate::prefs::INJECTION_FROM.into(),
+                text: serde_json::to_string(&preferences)
+                    .map_err(|error| format!("任务 {id} 偏好序列化失败：{error}"))?,
+            });
+        }
         if scope == Scope::Room {
             let rows = crate::jobs::query(
                 &self.data,
@@ -4264,6 +4284,84 @@ mod progress_query_tests {
         record.title = "merge-fiction-1".into();
         crate::jobs::task::save(&inner.data, &record).unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn preference_injection_dispatch_uses_owner_goal_not_room_history() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let relevant = crate::prefs::add_active(
+                &data,
+                "fiction-owner",
+                "按星砂验收",
+                None,
+                None,
+                &["星砂".into()],
+            )
+            .unwrap();
+            crate::prefs::add_active(
+                &data,
+                "fiction-owner",
+                "月影展示",
+                None,
+                None,
+                &["月影".into()],
+            )
+            .unwrap();
+            crate::prefs::add_active(
+                &data,
+                "fiction-executor",
+                "执行者私人规则",
+                None,
+                None,
+                &["星砂".into()],
+            )
+            .unwrap();
+            let id = task(&mut inner);
+            inner.clients.insert("fiction-owner".into(), Outbox::new());
+            inner.on_client(
+                "fiction-owner",
+                ClientMsg::Say {
+                    text: "月影界面是另一项工作".into(),
+                    ask: false,
+                    runner: None,
+                    id: "fiction-history".into(),
+                },
+            );
+            let job = inner.jobs.get_mut(&id).unwrap();
+            job.goal = "整理星砂档案".into();
+            job.text = "继续".into();
+            job.asker = "fiction-executor".into();
+            let (_, request) = inner.job_request(&id).unwrap().unwrap();
+            let ServerMsg::Job { transcript, .. } = request else {
+                panic!("expected job")
+            };
+            let payload = transcript
+                .iter()
+                .find(|line| line.from == crate::prefs::INJECTION_FROM)
+                .unwrap();
+            let entries: Vec<crate::prefs::InjectedPref> =
+                serde_json::from_str(&payload.text).unwrap();
+            assert!(transcript
+                .iter()
+                .any(|line| line.text.contains("月影界面是另一项工作")));
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].id, relevant.id);
+            let job = inner.jobs.get_mut(&id).unwrap();
+            job.chat = true;
+            let (_, request) = inner.job_request(&id).unwrap().unwrap();
+            let ServerMsg::Job { transcript, .. } = request else {
+                panic!("expected job")
+            };
+            assert!(!transcript
+                .iter()
+                .any(|line| line.from == crate::prefs::INJECTION_FROM));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]

@@ -31,6 +31,7 @@ pub struct PrefEntry {
     pub source_task_id: String,
     pub supersedes: Vec<String>,
     pub status: PrefStatus,
+    pub applies_to: Vec<String>,
 }
 
 impl Default for PrefEntry {
@@ -44,8 +45,57 @@ impl Default for PrefEntry {
             source_task_id: String::new(),
             supersedes: Vec::new(),
             status: PrefStatus::Candidate,
+            applies_to: Vec::new(),
         }
     }
+}
+
+pub(crate) const INJECTION_FROM: &str = "[rumi preferences]";
+pub(crate) const INJECTION_HEADER: &str = "生效偏好（仅适用当前任务，不扩展授权）:\n";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InjectedPref {
+    pub id: String,
+    pub content: String,
+}
+
+pub(crate) fn select(data: &Path, person: &str, goal: &str) -> Result<Vec<InjectedPref>, String> {
+    let goal = goal.to_lowercase();
+    Ok(load_person(data, person)?
+        .into_iter()
+        .filter(|entry| {
+            entry.person == person
+                && entry.status == PrefStatus::Active
+                && !entry.id.trim().is_empty()
+                && !entry.content.trim().is_empty()
+                && !looks_sensitive(&entry.content)
+                && entry.applies_to.iter().any(|term| {
+                    let term = term.trim().to_lowercase();
+                    !term.is_empty() && goal.contains(&term)
+                })
+        })
+        .map(|entry| InjectedPref {
+            id: entry.id,
+            content: entry.content,
+        })
+        .collect())
+}
+
+pub(crate) fn injection(entries: &[InjectedPref]) -> (String, serde_json::Value) {
+    let block = if entries.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{INJECTION_HEADER}{}\n",
+            serde_json::to_string(entries).expect("preference strings serialize")
+        )
+    };
+    let usage = serde_json::json!({
+        "ids": entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(),
+        "tokens": block.chars().count().div_ceil(4),
+        "token_method": "chars_div_ceil_4",
+    });
+    (block, usage)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,12 +194,14 @@ pub fn add_active(
     content: &str,
     source_session_id: Option<&str>,
     source_task_id: Option<&str>,
+    applies_to: &[String],
 ) -> Result<PrefEntry, String> {
     if looks_sensitive(content) {
         return Err("偏好内容疑似包含机密（token/密钥等），已拒绝写入".into());
     }
     let mut entries = load_person(data, person)?;
-    let superseded = supersede_active(&mut entries);
+    let applies_to = normalized_scope(applies_to);
+    let superseded = supersede_active(&mut entries, &applies_to);
     let mut entry = new_entry(
         person,
         content,
@@ -158,6 +210,7 @@ pub fn add_active(
         PrefStatus::Active,
     );
     entry.supersedes = superseded;
+    entry.applies_to = applies_to;
     entries.push(entry.clone());
     save_person(data, person, &entries)?;
     Ok(entry)
@@ -204,7 +257,8 @@ pub fn activate_candidate(data: &Path, person: &str, entry_id: &str) -> Result<P
     let Some(index) = target else {
         return Err("偏好候选不存在".into());
     };
-    let superseded = supersede_active(&mut entries);
+    let scope = entries[index].applies_to.clone();
+    let superseded = supersede_active(&mut entries, &scope);
     let mut entry = entries[index].clone();
     entry.status = PrefStatus::Active;
     entry.supersedes = superseded;
@@ -308,10 +362,22 @@ fn save_person(data: &Path, person: &str, entries: &[PrefEntry]) -> Result<(), S
     Ok(())
 }
 
-fn supersede_active(entries: &mut [PrefEntry]) -> Vec<String> {
+fn normalized_scope(terms: &[String]) -> Vec<String> {
+    let mut terms: Vec<_> = terms
+        .iter()
+        .map(|term| term.trim().to_lowercase())
+        .filter(|term| !term.is_empty())
+        .collect();
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
+fn supersede_active(entries: &mut [PrefEntry], scope: &[String]) -> Vec<String> {
+    let scope = normalized_scope(scope);
     let mut superseded = Vec::new();
     for entry in entries {
-        if entry.status == PrefStatus::Active {
+        if entry.status == PrefStatus::Active && normalized_scope(&entry.applies_to) == scope {
             entry.status = PrefStatus::Superseded;
             superseded.push(entry.id.clone());
         }
@@ -335,6 +401,7 @@ fn new_entry(
         source_task_id: source_task_id.trim().to_string(),
         supersedes: Vec::new(),
         status,
+        applies_to: Vec::new(),
     }
 }
 
@@ -381,7 +448,7 @@ mod tests {
     fn activate_supersedes_old_active_entries() {
         let data = temp();
         std::fs::create_dir_all(&data).unwrap();
-        let first = add_active(&data, "fiction-user", "以后都用中文", None, None).unwrap();
+        let first = add_active(&data, "fiction-user", "以后都用中文", None, None, &[]).unwrap();
         let candidate = append_candidate(
             &data,
             "fiction-user",
@@ -397,6 +464,121 @@ mod tests {
         assert_eq!(old.status, PrefStatus::Superseded);
         assert_eq!(active.status, PrefStatus::Active);
         assert!(active.supersedes.contains(&first.id));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn preference_injection_selects_only_active_matching_owner_entries() {
+        let data = temp();
+        let scoped = |id: &str, content: &str, status, terms: &[&str]| PrefEntry {
+            id: id.into(),
+            person: "fiction-pilot".into(),
+            content: content.into(),
+            status,
+            applies_to: terms.iter().map(|term| (*term).into()).collect(),
+            ..Default::default()
+        };
+        save_person(
+            &data,
+            "fiction-pilot",
+            &[
+                scoped(
+                    "build",
+                    "先验证再交付",
+                    PrefStatus::Active,
+                    &["星砂", "Astrolabe"],
+                ),
+                scoped("display", "使用柔和色彩", PrefStatus::Active, &["月影界面"]),
+                scoped("candidate", "待确认规则", PrefStatus::Candidate, &["星砂"]),
+                scoped("old", "失效规则", PrefStatus::Superseded, &["星砂"]),
+                scoped("unscoped", "旧档案", PrefStatus::Active, &[]),
+                scoped("empty", "空范围", PrefStatus::Active, &["  "]),
+                scoped(
+                    "sensitive",
+                    "password=fiction",
+                    PrefStatus::Active,
+                    &["星砂"],
+                ),
+                PrefEntry {
+                    person: "fiction-other".into(),
+                    ..scoped("other", "其他人规则", PrefStatus::Active, &["星砂"])
+                },
+            ],
+        )
+        .unwrap();
+        for goal in ["修复星砂引擎", "repair ASTROLABE"] {
+            let selected = select(&data, "fiction-pilot", goal).unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].id, "build");
+        }
+        assert_eq!(
+            select(&data, "fiction-pilot", "调整月影界面").unwrap()[0].id,
+            "display"
+        );
+        assert!(select(&data, "fiction-pilot", "无关任务")
+            .unwrap()
+            .is_empty());
+        assert!(select(&data, "fiction-stranger", "星砂")
+            .unwrap()
+            .is_empty());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn preference_injection_scoped_updates_preserve_other_scopes() {
+        let data = temp();
+        let scope = vec!["星砂".into(), "Moon".into()];
+        let first =
+            add_active(&data, "fiction-pilot", "旧规则", None, None, &scope).unwrap();
+        let ui = add_active(
+            &data,
+            "fiction-pilot",
+            "展示规则",
+            None,
+            None,
+            &["月影".into()],
+        )
+        .unwrap();
+        let new = add_active(
+            &data,
+            "fiction-pilot",
+            "新规则",
+            None,
+            None,
+            &[" moon ".into(), "星砂".into(), "星砂".into()],
+        )
+        .unwrap();
+        assert_eq!(new.supersedes, vec![first.id]);
+        assert_eq!(
+            select(&data, "fiction-pilot", "Moon").unwrap()[0].id,
+            new.id
+        );
+        assert_eq!(select(&data, "fiction-pilot", "月影").unwrap()[0].id, ui.id);
+        let candidate = append_candidate(&data, "fiction-pilot", "以后都简短", None, None)
+            .unwrap()
+            .unwrap();
+        activate_candidate(&data, "fiction-pilot", &candidate.id).unwrap();
+        assert_eq!(
+            select(&data, "fiction-pilot", "Moon").unwrap()[0].id,
+            new.id
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn preference_injection_legacy_archive_and_read_errors_are_explicit() {
+        let data = temp();
+        std::fs::create_dir_all(prefs_dir(&data)).unwrap();
+        std::fs::write(
+            person_path(&data, "fiction-pilot"),
+            r#"{"id":"legacy","content":"旧偏好","status":"active"}"#,
+        )
+        .unwrap();
+        assert!(select(&data, "fiction-pilot", "旧偏好").unwrap().is_empty());
+        std::fs::write(person_path(&data, "fiction-pilot"), "broken").unwrap();
+        assert!(select(&data, "fiction-pilot", "星砂")
+            .unwrap_err()
+            .contains("偏好文件损坏"));
         std::fs::remove_dir_all(data).unwrap();
     }
 }
