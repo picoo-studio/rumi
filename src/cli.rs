@@ -1334,6 +1334,19 @@ mod tests {
     }
 
     #[test]
+    fn version_text_ends_with_short_hex_build_commit() {
+        let text = version_text();
+        let suffix = text
+            .split('.')
+            .next_back()
+            .expect("version text should contain commit suffix")
+            .trim();
+        assert_eq!(suffix, env!("RUMI_BUILD_COMMIT"));
+        assert_eq!(suffix.len(), 7);
+        assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
     fn runner_uses_preferred_hub_and_rejects_conflicting_service_flags() {
         let dir = scratch();
         std::fs::write(
