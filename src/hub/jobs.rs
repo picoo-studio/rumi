@@ -13,6 +13,7 @@ const CONTINUE_BACKOFF_BASE_MS: u64 = 1_500;
 const CONTINUE_BACKOFF_MAX_MS: u64 = 15_000;
 const RUNNER_HEARTBEAT_LEASE_MS: u64 = 180_000;
 use super::*;
+use std::process::Command;
 
 struct TaskJobView {
     runner: String,
@@ -179,6 +180,127 @@ fn fix_card_auto_finalize_prompt(task_id: &str, error: &str) -> String {
     )
 }
 
+fn is_fix_card_auto_finalize_prompt(task: &str) -> bool {
+    task.contains("按机制自动收尾，不要直接 done")
+        && task.contains("RUMI_COMMIT")
+        && task.contains("提交信息必须含任务卡号")
+}
+
+fn compact_fix_card_auto_finalize_prompt(task: &str) -> String {
+    let first = task.lines().next().unwrap_or_default().trim();
+    if first.is_empty() {
+        "按上轮同一收尾模板执行（1~6 步不再重复全文）；若仍无新提交/新测试结果/新改动，请直接 blocked 并写明原因。"
+            .into()
+    } else {
+        format!(
+            "{first}\n收尾模板同上（1~6 步不再重复全文）；若仍无新提交/新测试结果/新改动，请直接 blocked 并写明原因。"
+        )
+    }
+}
+
+fn fix_card_result_markers(text: &str) -> (Vec<String>, bool) {
+    let public = crate::agent::job_loop::public_text(text);
+    let mut tests: Vec<String> = public
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && (line.contains("cargo test")
+                    || line.contains("cargo build")
+                    || line.contains("定向测试")
+                    || line.contains("测试"))
+        })
+        .map(ToString::to_string)
+        .collect();
+    tests.sort();
+    tests.dedup();
+    let changed = looks_like_code_delivery(text);
+    (tests, changed)
+}
+
+fn fix_card_has_new_evidence(
+    previous: &crate::jobs::task::TaskRecord,
+    current: &crate::jobs::task::TaskRecord,
+    previous_result: &str,
+    current_result: &str,
+) -> bool {
+    if previous.commit_sha != current.commit_sha
+        || previous.commit_files != current.commit_files
+        || previous.commit_message != current.commit_message
+    {
+        return true;
+    }
+    let (prev_tests, prev_changed) = fix_card_result_markers(previous_result);
+    let (curr_tests, curr_changed) = fix_card_result_markers(current_result);
+    curr_tests != prev_tests || curr_changed != prev_changed
+}
+
+fn fix_card_log_count(data: &Path, task_id: &str, event: &str) -> u32 {
+    crate::jobs::task::read_log(data, task_id)
+        .into_iter()
+        .rev()
+        .take_while(|row| {
+            row.get("event")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| {
+                    value == event
+                        || value == "continue_fix_card_template_full"
+                        || value == "continue_fix_card_template_compact"
+                })
+        })
+        .filter(|row| {
+            row.get("event")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| value == event)
+        })
+        .count() as u32
+}
+
+fn fix_card_full_template_sent(data: &Path, task_id: &str) -> bool {
+    crate::jobs::task::read_log(data, task_id)
+        .into_iter()
+        .rev()
+        .any(|row| {
+            row.get("event")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|event| event == "continue_fix_card_template_full")
+        })
+}
+
+#[cfg(not(test))]
+fn fix_card_commit_on_origin_main(sha: &str) -> bool {
+    let sha = sha.trim();
+    if sha.len() < 7 || !sha.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(status) = Command::new("git")
+        .arg("merge-base")
+        .arg("--is-ancestor")
+        .arg(sha)
+        .arg("origin/main")
+        .status()
+    else {
+        return false;
+    };
+    status.success()
+}
+
+#[cfg(test)]
+fn fix_card_commit_on_origin_main(sha: &str) -> bool {
+    let sha = sha.trim();
+    if sha.len() < 7 || !sha.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return false;
+    }
+    std::env::var("RUMI_FIX_CARD_MAIN_SHAS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .any(|value| !value.is_empty() && value == sha)
+        })
+        .unwrap_or(false)
+}
+
 impl Inner {
     fn task_inflight_alive(&self, task_id: &str, device: Option<&str>) -> bool {
         self.jobs.values().any(|job| {
@@ -322,72 +444,71 @@ impl Inner {
         }
         changed
     }
-
 }
 
 /// 只在 hub 启动后做一次。不可放进每次 settle/cron：会全量拉取 job 档案并在任务视图里走根节点，单线程运行时被占满后新登录全部超时。
 pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
-        let rows = crate::jobs::query(
+    let rows = crate::jobs::query(
+        data,
+        &crate::jobs::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    );
+    if rows.is_empty() {
+        return;
+    }
+    let records = crate::jobs::task::matching(data, |record| {
+        !record.deleted && record.status == crate::jobs::task::TaskStatus::Paused
+    });
+    if records.is_empty() {
+        return;
+    }
+    let mut views: HashMap<String, Vec<crate::protocol::Task>> = HashMap::new();
+    for record in records {
+        if record.status != crate::jobs::task::TaskStatus::Paused {
+            continue;
+        }
+        let person = record.source.from.trim();
+        if person.is_empty() {
+            continue;
+        }
+        let tasks = views
+            .entry(person.to_string())
+            .or_insert_with(|| crate::jobs::task::view(data, &rows, person));
+        let Some(task) = tasks.iter().find(|task| task.id == record.id) else {
+            continue;
+        };
+        let Some(row) = rows.iter().find(|row| row.id == task.job_id) else {
+            continue;
+        };
+        if !matches!(
+            row.phase.as_str(),
+            "queued" | "inflight" | "running" | "continue" | "handoff"
+        ) {
+            continue;
+        }
+        let result = if record.result.trim().is_empty() {
+            crate::jobs::task::ORPHAN_NOTE.to_string()
+        } else {
+            record.result.clone()
+        };
+        crate::jobs::persist_meta(
             data,
-            &crate::jobs::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
+            &row.id,
+            &row.from,
+            &row.runner,
+            "paused",
+            &row.task,
+            &result,
+            now_ms(),
+            &row.parent,
+            row.iter,
+            &row.kind,
+            &row.scope,
+            &row.submission_id,
         );
-        if rows.is_empty() {
-            return;
-        }
-        let records = crate::jobs::task::matching(data, |record| {
-            !record.deleted && record.status == crate::jobs::task::TaskStatus::Paused
-        });
-        if records.is_empty() {
-            return;
-        }
-        let mut views: HashMap<String, Vec<crate::protocol::Task>> = HashMap::new();
-        for record in records {
-            if record.status != crate::jobs::task::TaskStatus::Paused {
-                continue;
-            }
-            let person = record.source.from.trim();
-            if person.is_empty() {
-                continue;
-            }
-            let tasks = views
-                .entry(person.to_string())
-                .or_insert_with(|| crate::jobs::task::view(data, &rows, person));
-            let Some(task) = tasks.iter().find(|task| task.id == record.id) else {
-                continue;
-            };
-            let Some(row) = rows.iter().find(|row| row.id == task.job_id) else {
-                continue;
-            };
-            if !matches!(
-                row.phase.as_str(),
-                "queued" | "inflight" | "running" | "continue" | "handoff"
-            ) {
-                continue;
-            }
-            let result = if record.result.trim().is_empty() {
-                crate::jobs::task::ORPHAN_NOTE.to_string()
-            } else {
-                record.result.clone()
-            };
-            crate::jobs::persist_meta(
-                data,
-                &row.id,
-                &row.from,
-                &row.runner,
-                "paused",
-                &row.task,
-                &result,
-                now_ms(),
-                &row.parent,
-                row.iter,
-                &row.kind,
-                &row.scope,
-                &row.submission_id,
-            );
-        }
+    }
 }
 
 impl Inner {
@@ -729,15 +850,15 @@ impl Inner {
                         device: job.execution_device.clone(),
                         priority: job.priority,
                         resources: job.resources.clone(),
-                        waiting: (job.life == Life::Queued).then(|| match queued_waiting_from_status(
-                            &job.status,
-                        ) {
-                            Some(reason) => format!("排队：{reason}"),
-                            None => self
-                                .waiting_reason(job)
-                                .map(|reason| format!("排队：{reason}"))
-                                .unwrap_or_else(|| "等待调度派发".into()),
-                        }),
+                        waiting: (job.life == Life::Queued).then(
+                            || match queued_waiting_from_status(&job.status) {
+                                Some(reason) => format!("排队：{reason}"),
+                                None => self
+                                    .waiting_reason(job)
+                                    .map(|reason| format!("排队：{reason}"))
+                                    .unwrap_or_else(|| "等待调度派发".into()),
+                            },
+                        ),
                         queue_order: self.queue_order(id),
                     },
                 )
@@ -2665,6 +2786,12 @@ impl Inner {
                     )
                 })
                 .unwrap_or_default();
+            if !commit_sha.is_empty()
+                && !commit_files.is_empty()
+                && fix_card_commit_on_origin_main(&commit_sha)
+            {
+                return verdict;
+            }
             if commit_sha.is_empty() || commit_files.is_empty() {
                 return crate::agent::job_loop::Verdict::Continue {
                     task: fix_card_auto_finalize_prompt(
@@ -2815,7 +2942,80 @@ impl Inner {
         let mut owner_record = owner
             .as_ref()
             .and_then(|id| crate::jobs::task::load(&self.data, id));
-        let technical_reason = Self::technical_continue_reason(task);
+        let mut continue_task = task.to_string();
+        if let (Some(id), Some(record)) = (owner.as_ref(), owner_record.as_ref()) {
+            if is_fix_card_auto_finalize_prompt(task) {
+                let mut probe = record.clone();
+                crate::jobs::task::apply_commit_receipt_from_result(&mut probe, full);
+                let has_new_evidence =
+                    fix_card_has_new_evidence(record, &probe, &record.result, full);
+                let evidence_event = if has_new_evidence {
+                    "continue_fix_card_new_evidence"
+                } else {
+                    "continue_fix_card_no_new_evidence"
+                };
+                crate::jobs::task::append_log(
+                    &self.data,
+                    id,
+                    evidence_event,
+                    None,
+                    &source.id,
+                    if has_new_evidence {
+                        "检测到本轮出现新证据（提交/测试/改动）"
+                    } else {
+                        "本轮未检测到新证据（提交/测试/改动）"
+                    },
+                );
+                if !has_new_evidence {
+                    let streak =
+                        fix_card_log_count(&self.data, id, "continue_fix_card_no_new_evidence");
+                    if streak >= 2 {
+                        let reason =
+                            "停止自动续跑：连续两轮无新证据（无新提交、无新测试结果、无新改动）"
+                                .to_string();
+                        if let Some(mut blocked) = owner_record.take() {
+                            blocked.status = crate::jobs::task::TaskStatus::Blocked;
+                            blocked.result = reason.clone();
+                            blocked.pending.clear();
+                            blocked.updated_ms = now_ms();
+                            if let Err(error) = crate::jobs::task::save(&self.data, &blocked) {
+                                self.review_error(
+                                    &source.asker,
+                                    &format!("修复卡无新证据阻断保存失败：{error}"),
+                                );
+                                self.ack_review(source);
+                                return;
+                            }
+                        }
+                        self.mark_blocked(source, &reason);
+                        self.queue_review(source, Phase::Blocked, &reason);
+                        self.ack_review(source);
+                        return;
+                    }
+                }
+                if fix_card_full_template_sent(&self.data, id) {
+                    continue_task = compact_fix_card_auto_finalize_prompt(task);
+                    crate::jobs::task::append_log(
+                        &self.data,
+                        id,
+                        "continue_fix_card_template_compact",
+                        None,
+                        &source.id,
+                        "收尾模板已下发过，改为引用同模板短提示",
+                    );
+                } else {
+                    crate::jobs::task::append_log(
+                        &self.data,
+                        id,
+                        "continue_fix_card_template_full",
+                        None,
+                        &source.id,
+                        "首次下发收尾模板全文",
+                    );
+                }
+            }
+        }
+        let technical_reason = Self::technical_continue_reason(&continue_task);
         if let (Some(id), Some(record)) = (owner.as_ref(), owner_record.as_ref()) {
             if record.deleted
                 || record.status == crate::jobs::task::TaskStatus::Cancelled
@@ -3033,7 +3233,7 @@ impl Inner {
         );
         let next = crate::agent::job_loop::continuation_task(
             &goal,
-            task,
+            &continue_task,
             full,
             checkpoint,
             job.iter.saturating_add(1),

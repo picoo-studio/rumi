@@ -310,7 +310,9 @@ fn extract_evidence(text: &mut String) -> Vec<Detail> {
                 .is_some_and(|line| line.trim_start().starts_with('{'))
             {
                 match serde_json::from_str::<crate::evidence::AideSession>(lines.next().unwrap()) {
-                    Ok(session) => aide_evidence(&mut evidence, &session, aide_jump_template.as_deref()),
+                    Ok(session) => {
+                        aide_evidence(&mut evidence, &session, aide_jump_template.as_deref())
+                    }
                     Err(_) => evidence.push(Detail::Meta("AIDE 证据格式错误".into())),
                 }
             }

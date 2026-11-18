@@ -403,11 +403,12 @@ In the TUI, `/reload` restarts the local hub and the current TUI using the
 installed binary, without compiling. It preserves the hub's bind address,
 TCP/HTTP ports, token, and data directory, and the TUI's command-line options.
 Other clients disconnect and reconnect; running jobs are interrupted.
-Remote hubs are not restarted. `/restart` restarts only the current TUI;
-`/update` builds, atomically installs to the resolved PATH/current binary
-location, then restarts the local hub and TUI (as with `/reload`, running jobs
-are interrupted). If hub reload fails, the TUI still restarts and the failure
-is logged. `/reload` is also available in Ctrl-Space completion and `/help`.
+Remote hubs are not restarted. `/restart` restarts only the current TUI.
+`/update` builds and atomically installs to the resolved PATH/current binary
+location, but does not restart hub or TUI. After `/update`, run `/reload`
+to restart local hub+TUI (running jobs are interrupted), or run `/restart`
+to restart only the current TUI. `/reload` is also available in Ctrl-Space
+completion and `/help`.
 
 When a newer local binary connects, automatic hub replacement checks the hub's
 live queued/inflight count, not archived job records. Busy hubs stay running.

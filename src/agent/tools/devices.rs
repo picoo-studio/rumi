@@ -84,7 +84,10 @@ impl Tool for Devices {
                 .map_err(|error| format!("隧道参数无效：{error}"))?;
             let data = crate::data_dir().ok_or("当前进程没有数据目录")?;
             return if opts.action == "tunnel_status" {
-                if !opts.target.is_empty() || opts.local_port.is_some() || opts.remote_port.is_some() {
+                if !opts.target.is_empty()
+                    || opts.local_port.is_some()
+                    || opts.remote_port.is_some()
+                {
                     return Err("tunnel_status 不接受其他参数".into());
                 }
                 crate::hub_tunnel::status(data)

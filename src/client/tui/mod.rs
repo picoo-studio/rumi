@@ -688,34 +688,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     ts: crate::protocol::now_ms(),
                 });
             }
-            Note::Update(result) => match result {
-                Ok(()) => {
-                    match crate::cli::reload_hub_force(
-                        &opts.host,
-                        opts.port,
-                        &opts.token,
-                        &opts.data,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            ui.toast = match crate::cli::take_hub_note() {
-                                Some(note) => {
-                                    format!("编译、安装完成，hub 和 TUI 重启 · {note}")
-                                }
-                                None => "编译、安装完成，hub 和 TUI 重启".into(),
-                            };
-                        }
-                        Err(e) => {
-                            crate::log_err(&opts.data, &format!("/update hub 重启失败: {e}"));
-                            ui.toast = format!("新版本已安装；hub 重启失败: {e}，将重启 TUI");
-                        }
-                    }
-                    ui.want_restart = true;
-                    break;
-                }
-                Err(e) => ui.toast = e,
-            },
+            Note::Update(result) => apply_update_result(&mut ui, result),
             Note::JobIdle(gen) => {
                 let bg_id = backgrounds
                     .iter()
@@ -995,6 +968,17 @@ fn latest_aide_preview_card(ui: &UiState) -> Option<String> {
     })
 }
 
+fn apply_update_result(ui: &mut UiState, result: Result<(), String>) {
+    match result {
+        Ok(()) => {
+            ui.toast =
+                "编译、安装完成；请手动 /reload（重启 hub 和 TUI）或 /restart（仅重启 TUI）以生效"
+                    .into();
+        }
+        Err(e) => ui.toast = e,
+    }
+}
+
 fn drop_latest_aide_preview(ui: &mut UiState) -> bool {
     let marker = format!("{AIDE_PREVIEW_HEADER}\n");
     let Some(index) = ui
@@ -1098,6 +1082,29 @@ mod aide_tests {
                 assert!(ask);
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[cfg(test)]
+    mod update_note_tests {
+        use super::*;
+        use crate::client::tui::tests::sample;
+
+        #[test]
+        fn update_success_does_not_request_restart() {
+            let mut ui = sample();
+            apply_update_result(&mut ui, Ok(()));
+            assert!(!ui.want_restart);
+            assert!(ui.toast.contains("/reload"));
+            assert!(ui.toast.contains("/restart"));
+        }
+
+        #[test]
+        fn update_failure_keeps_error_text_without_restart() {
+            let mut ui = sample();
+            apply_update_result(&mut ui, Err("编译失败".into()));
+            assert!(!ui.want_restart);
+            assert_eq!(ui.toast, "编译失败");
         }
     }
 }

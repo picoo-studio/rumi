@@ -616,10 +616,10 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   /reconnect           手动重连
   /restart             只重启当前 TUI
   /reload              重启本机 hub 和当前 TUI，不编译
-  /update              编译、安装到 PATH/当前落点，再重启本机 hub 和 TUI
+  /update              编译、安装到 PATH/当前落点；不自动重启 hub 或 TUI
 
   注意：重启 hub 会中断执行中的任务，其他客户端会断线重连。
-  /update 的 hub 重启失败时仍会重启 TUI，并提示原因。
+  /update 完成后需手动执行 /reload（hub+TUI）或 /restart（仅 TUI）使新版本生效。
   本机连不上 hub 时自动后台拉起；发现旧版 hub 仅提示，不自动替换或重启。
 
 派发选项（rumi send）
@@ -919,7 +919,7 @@ fn note_stale_hub(data: &Path) {
         return;
     }
     *HUB_NOTE.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some("本机 hub 版本较旧，未自动重启；需要更新时请手动执行 /reload 或 /update".into());
+        Some("本机 hub 版本较旧，未自动重启；请先 /update 再手动 /reload（或直接 /reload）".into());
 }
 
 pub(crate) async fn reload_hub(

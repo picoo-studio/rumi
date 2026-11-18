@@ -62,8 +62,8 @@ pub(crate) fn connect(
     local_port: u16,
     remote_port: u16,
 ) -> Result<Value, String> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
     if local_port == 0 || remote_port == 0 {
         return Err("隧道端口须为 1-65535".into());
@@ -73,9 +73,18 @@ pub(crate) fn connect(
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&dir)
-        .map_err(|error| format!("创建隧道目录 {} 失败（已有隧道时请先检查状态）：{error}", dir.display()))?;
+        .map_err(|error| {
+            format!(
+                "创建隧道目录 {} 失败（已有隧道时请先检查状态）：{error}",
+                dir.display()
+            )
+        })?;
     let (socket, state) = paths(data);
-    let tunnel = Tunnel { destination, local_port, remote_port };
+    let tunnel = Tunnel {
+        destination,
+        local_port,
+        remote_port,
+    };
     let result = (|| {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -85,24 +94,35 @@ pub(crate) fn connect(
             .map_err(|error| format!("创建隧道状态失败：{error}"))?;
         serde_json::to_writer(&mut file, &tunnel)
             .map_err(|error| format!("写隧道状态失败：{error}"))?;
-        file.flush().map_err(|error| format!("写隧道状态失败：{error}"))?;
+        file.flush()
+            .map_err(|error| format!("写隧道状态失败：{error}"))?;
         let forward = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
         let output = Command::new("ssh")
             .args(["-f", "-N", "-M", "-S"])
             .arg(&socket)
             .args([
-                "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=10",
-                "-o", "ExitOnForwardFailure=yes",
-                "-o", "ServerAliveInterval=30",
-                "-o", "ServerAliveCountMax=3",
-                "-L", &forward, &tunnel.destination,
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "ServerAliveInterval=30",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-L",
+                &forward,
+                &tunnel.destination,
             ])
             .stdin(Stdio::null())
             .output()
             .map_err(|error| format!("启动 SSH 隧道失败：{error}"))?;
         if !output.status.success() {
-            return Err(format!("启动 SSH 隧道失败：{}", String::from_utf8_lossy(&output.stderr).trim()));
+            return Err(format!(
+                "启动 SSH 隧道失败：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
         }
         status(data)
     })();
@@ -112,7 +132,12 @@ pub(crate) fn connect(
             match std::fs::remove_file(&state) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("隧道创建失败，清理状态文件失败：{error}；原错误：{}", result.unwrap_err())),
+                Err(error) => {
+                    return Err(format!(
+                        "隧道创建失败，清理状态文件失败：{error}；原错误：{}",
+                        result.unwrap_err()
+                    ))
+                }
             }
             std::fs::remove_dir(&dir)
                 .map_err(|error| format!("隧道创建失败，清理目录失败：{error}"))?;

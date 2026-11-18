@@ -6534,7 +6534,8 @@ mod tests {
     #[test]
     fn task_delete_hides_stale_snapshots_until_hub_catches_up_or_hold_expires() {
         let mut ui = super::super::tests::sample();
-        ui.tasks.sync(vec![task("first", "paused"), task("second", "queued")]);
+        ui.tasks
+            .sync(vec![task("first", "paused"), task("second", "queued")]);
         set_page(&mut ui, Page::Tasks);
         ui.tasks.selected = Some("first".into());
         let (tx, mut rx) = mpsc::channel(1);
@@ -6547,7 +6548,8 @@ mod tests {
         assert!(!ui.tasks.records.iter().any(|task| task.id == "first"));
 
         // Hub 快照短暂滞后仍包含已删除任务：本地保持隐藏，避免“删了又回来”闪烁。
-        ui.tasks.sync(vec![task("first", "paused"), task("second", "queued")]);
+        ui.tasks
+            .sync(vec![task("first", "paused"), task("second", "queued")]);
         assert!(!ui.tasks.records.iter().any(|task| task.id == "first"));
 
         // Hub 不再返回该任务后，乐观删除标记应被清理。
@@ -6556,7 +6558,8 @@ mod tests {
 
         // 若 hub 长时间仍返回该任务（如删除被拒绝），超时后允许回显，避免永久隐藏。
         ui.tasks.optimistic_deleted.insert("first".into(), 0);
-        ui.tasks.sync(vec![task("first", "paused"), task("second", "queued")]);
+        ui.tasks
+            .sync(vec![task("first", "paused"), task("second", "queued")]);
         assert!(ui.tasks.records.iter().any(|task| task.id == "first"));
     }
 
