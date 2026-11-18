@@ -76,7 +76,7 @@ pub(super) fn handle_cmd(
                 ui.toast = if ui.name.is_empty() {
                     "/name 起名，Tab 补本机名".into()
                 } else {
-                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /task 提交任务  /fix 一句话直接创建修复卡  /reload 重启 hub 和 TUI  /stop 停下  /clear 清空  /compact 压缩上下文".into()
+                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /task 提交任务  /fix 一句话直接创建修复卡  /reload 空闲后重载旧版本 hub 和 TUI  /stop 停下  /clear 清空  /compact 压缩上下文".into()
                 };
             }
             _ => {

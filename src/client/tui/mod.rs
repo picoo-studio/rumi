@@ -72,7 +72,6 @@ mod net_apply;
 mod reconnect;
 mod state;
 mod terminal;
-mod update;
 
 pub use super::ClientOpts;
 use agents::*;
@@ -87,9 +86,11 @@ use net_apply::*;
 use reconnect::*;
 use state::*;
 use terminal::*;
-use update::*;
 
 pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
+    let started = std::env::current_exe()
+        .and_then(std::fs::metadata)
+        .and_then(|meta| meta.modified())?;
     let _runtime =
         crate::device_state::Registration::new(&opts.data, "tui").map_err(io::Error::other)?;
     let mut _device_reporter = None;
@@ -208,7 +209,23 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         );
     }
 
+    let mut version_check = tokio::time::interval(Duration::from_secs(3));
+    let mut version_notified = false;
+    let mut reload_pending = None;
+    let mut update_running = false;
     loop {
+        let idle = inflight.is_none()
+            && side.is_none()
+            && backgrounds.is_empty()
+            && queue.is_empty()
+            && voices.is_empty()
+            && !update_running
+            && !ui.busy
+            && ui.input.is_empty();
+        if reload_pending.is_some_and(|at| tokio::time::Instant::now() >= at) && idle {
+            ui.want_restart = true;
+            break;
+        }
         term.draw(&mut ui)?;
         let thinking = ui
             .bubbles
@@ -218,6 +235,16 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         let note = tokio::select! {
             biased;
             note = rx.recv() => note,
+            _ = version_check.tick() => {
+                if !version_notified && crate::update::path_binary()
+                    .is_some_and(|binary| crate::update::newer_binary(&binary, started))
+                {
+                    version_notified = true;
+                    ui.toast = "已有新版本，/reload 生效".into();
+                    reload_pending = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                }
+                continue;
+            }
             request = link_rx.recv(), if link_bridge.is_some() && !link_rx.is_closed() => {
                 request.map(Note::TermOpen)
             }
@@ -256,22 +283,18 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 }
                 if ui.want_reload {
                     ui.want_reload = false;
-                    ui.toast = "重启 hub 和 TUI".into();
-                    term.draw(&mut ui)?;
-                    match crate::cli::reload_hub_force(
+                    match crate::update::reload(
+                        &opts.data,
                         &opts.host,
                         opts.port,
                         &opts.token,
-                        &opts.data,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            if let Some(note) = crate::cli::take_hub_note() {
-                                ui.toast = format!("重启 hub 和 TUI · {note}");
+                        started,
+                    ) {
+                        Ok((summary, reload_tui)) => {
+                            ui.toast = summary;
+                            if reload_tui {
+                                reload_pending = Some(tokio::time::Instant::now());
                             }
-                            ui.want_restart = true;
-                            break;
                         }
                         Err(e) => {
                             crate::log_err(&opts.data, &format!("/reload: {e}"));
@@ -281,8 +304,22 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 }
                 if ui.want_update {
                     ui.want_update = false;
+                    if update_running {
+                        ui.toast = "更新仍在执行".into();
+                        continue;
+                    }
+                    update_running = true;
                     ui.toast = "在编译".into();
-                    spawn_update(tx.clone());
+                    let notes = tx.clone();
+                    let data = opts.data.clone();
+                    tokio::spawn(async move {
+                        let result =
+                            tokio::task::spawn_blocking(move || crate::update::run_at(&data))
+                                .await
+                                .map_err(|e| format!("更新任务失败：{e}"))
+                                .and_then(|result| result);
+                        let _ = notes.send(Note::Update(result));
+                    });
                 }
                 if let Some(name) = ui.drop_voice.take() {
                     if let Some((_, _, cancel)) = voices.remove(&name) {
@@ -704,7 +741,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     ts: crate::protocol::now_ms(),
                 });
             }
-            Note::Update(result) => apply_update_result(&mut ui, result),
+            Note::Update(result) => {
+                update_running = false;
+                apply_update_result(&mut ui, result);
+            }
             Note::JobIdle(gen) => {
                 let bg_id = backgrounds
                     .iter()
@@ -984,13 +1024,9 @@ fn latest_aide_preview_card(ui: &UiState) -> Option<String> {
     })
 }
 
-fn apply_update_result(ui: &mut UiState, result: Result<(), String>) {
+fn apply_update_result(ui: &mut UiState, result: Result<String, String>) {
     match result {
-        Ok(()) => {
-            ui.toast =
-                "编译、安装完成；请手动 /reload（重启 hub 和 TUI）或 /restart（仅重启 TUI）以生效"
-                    .into();
-        }
+        Ok(summary) => ui.toast = summary,
         Err(e) => ui.toast = e,
     }
 }
@@ -1109,10 +1145,10 @@ mod aide_tests {
         #[test]
         fn update_success_does_not_request_restart() {
             let mut ui = sample();
-            apply_update_result(&mut ui, Ok(()));
+            apply_update_result(&mut ui, Ok("HEAD=fiction runner=无需 hub=延后".into()));
             assert!(!ui.want_restart);
-            assert!(ui.toast.contains("/reload"));
-            assert!(ui.toast.contains("/restart"));
+            assert!(ui.toast.contains("HEAD=fiction"));
+            assert!(ui.toast.contains("hub=延后"));
         }
 
         #[test]

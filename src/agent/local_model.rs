@@ -1,4 +1,4 @@
-//! Loopback Ollama transport for the existing intent and agent routing.
+//! Bounded Ollama and OpenAI-compatible chat transports.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -129,6 +129,106 @@ fn transport_error(error: reqwest::Error) -> ModelError {
     } else {
         ModelError::Unavailable(format!("local HTTP request failed: {error}"))
     }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ChatConfig {
+    pub url: String,
+    pub model: String,
+    pub key_file: String,
+}
+
+impl Default for ChatConfig {
+    fn default() -> Self {
+        Self {
+            url: "https://llm-gw.maxiot-inc.com/v1/chat/completions".into(),
+            model: "sh-Qwen3.8-Flash-Next-FP8".into(),
+            key_file: "~/.rumi/llm.key".into(),
+        }
+    }
+}
+
+/// OpenAI-compatible transport. Errors deliberately exclude URLs, bodies and credentials.
+pub(crate) async fn chat_completion(
+    config: &ChatConfig,
+    messages: Value,
+) -> Result<String, ModelError> {
+    let url = reqwest::Url::parse(&config.url).map_err(|_| ModelError::InvalidResponse)?;
+    let loopback = url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || config.model.trim().is_empty()
+    {
+        return Err(ModelError::InvalidResponse);
+    }
+    let key_path = if let Some(path) = config.key_file.strip_prefix("~/") {
+        std::path::PathBuf::from(std::env::var_os("HOME").ok_or(ModelError::InvalidResponse)?)
+            .join(path)
+    } else {
+        std::path::PathBuf::from(&config.key_file)
+    };
+    let key = std::fs::read_to_string(key_path).map_err(|_| ModelError::InvalidResponse)?;
+    if key.trim().is_empty() {
+        return Err(ModelError::InvalidResponse);
+    }
+    let payload = serde_json::json!({
+        "model": config.model,
+        "messages": messages,
+        "stream": false,
+        "temperature": 0,
+        "response_format": {"type": "json_object"}
+    });
+    if serde_json::to_vec(&payload)
+        .map_err(|_| ModelError::InvalidResponse)?
+        .len()
+        > 128 * 1024
+    {
+        return Err(ModelError::InvalidResponse);
+    }
+    let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|_| ModelError::InvalidResponse)?;
+    let mut response = client
+        .post(url)
+        .bearer_auth(key.trim())
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                ModelError::TimedOut
+            } else {
+                ModelError::InvalidResponse
+            }
+        })?;
+    if !response.status().is_success() {
+        return Err(ModelError::HttpStatus(response.status().as_u16()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| ModelError::InvalidResponse)?
+    {
+        if chunk.len() > (16 * 1024usize).saturating_sub(body.len()) {
+            return Err(ModelError::ResponseTooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let response: Value = serde_json::from_slice(&body).map_err(|_| ModelError::InvalidResponse)?;
+    response["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(ModelError::InvalidResponse)
 }
 
 #[cfg(test)]

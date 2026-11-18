@@ -47,8 +47,12 @@ pub(super) const CMDS: &[(&str, &str, bool)] = &[
     ("clear", "清空当前会话", false),
     ("compact", "压缩当前会话上下文", false),
     ("restart", "只重启当前 TUI", false),
-    ("reload", "重启本机 hub 和 TUI，不编译", false),
-    ("update", "编译、安装并重启本机 hub 和 TUI", false),
+    (
+        "reload",
+        "空闲后重载旧版本本机 hub 和当前 TUI，不编译",
+        false,
+    ),
+    ("update", "快进更新、release 构建并安全重载旧版本", false),
     ("help", "查看命令提示", false),
     ("quit", "退出客户端", false),
 ];

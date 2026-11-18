@@ -63,6 +63,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if raw.first().map(String::as_str) == Some("update") {
         return update_entry(&raw[1..]).map_err(Into::into);
     }
+    if raw.first().map(String::as_str) == Some("__reload-hub") {
+        return crate::update::worker(&raw[1..]).await.map_err(Into::into);
+    }
     if raw.first().map(String::as_str) == Some("upgrade") {
         return crate::release::entry(&raw[1..])
             .await
@@ -243,8 +246,8 @@ fn print_update_help() {
         "用法: rumi update\n\
          \n\
          在本机 rumi 仓库执行：fetch origin main、快进合并、cargo build --release。\n\
-         与 device status 共用快照判定；默认仅优雅重启已确认过期的本机 runner。\n\
-         hub/TUI 只提示需重启；未上报的运行版本显示 unknown，不从磁盘二进制猜测。\n\
+         重启过期 runner；旧版本本机 hub 等运行任务完成后重启，queued 不阻塞。\n\
+         永不重启 18787 hub，不代开 TUI；TUI 检测新版后提示并在空闲时自行重载。\n\
          兼容参数：--restart-runner（已默认启用，仅提示）。"
     );
 }
@@ -258,7 +261,7 @@ struct RunnerRestartPlan {
     reason: String,
 }
 
-fn split_command_tokens(command: &str) -> Vec<String> {
+pub(crate) fn split_command_tokens(command: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
@@ -287,7 +290,7 @@ fn split_command_tokens(command: &str) -> Vec<String> {
     tokens
 }
 
-fn command_option(tokens: &[String], flag: &str) -> Option<String> {
+pub(crate) fn command_option(tokens: &[String], flag: &str) -> Option<String> {
     let mut index = 0usize;
     while index < tokens.len() {
         let token = &tokens[index];
@@ -424,7 +427,7 @@ fn spawn_runner(exe: &Path, args: &[String], data: &Path) -> Result<u32, String>
     Ok(child.id())
 }
 
-fn restart_outdated_runners(
+pub(crate) fn restart_outdated_runners(
     processes: &[crate::client::device::RuntimeProcessInfo],
     release_binary: &Path,
     deployment: &crate::protocol::DeploymentState,
@@ -470,59 +473,12 @@ fn update_entry(args: &[String]) -> Result<(), String> {
         print_update_help();
         return Ok(());
     }
-    let cwd = std::env::current_dir().map_err(|error| format!("读取当前目录失败：{error}"))?;
-    let (_, _, repo) = crate::client::device::run_origin_update(&cwd)?;
-    let default_data = data_dir(None);
-    let deployment = crate::device_state::collect_at(&default_data, &repo);
-    if !deployment.errors.is_empty() {
-        return Err(format!(
-            "更新状态采集不完整：{}",
-            deployment.errors.join("；")
-        ));
-    }
-    let source_head = deployment
-        .repository
-        .head
-        .as_deref()
-        .ok_or("缺少源码 HEAD")?;
-    let release_sha = deployment
-        .release
-        .sha
-        .as_deref()
-        .ok_or("缺少 release sha")?;
-    if !crate::client::device::runtime_matches_target(release_sha, source_head) {
-        return Err("release 与源码 HEAD 不一致，未重启任何进程".into());
-    }
-    let release_binary = Path::new(&deployment.release.path);
-    let processes = crate::client::device::collect_runtime_processes(&default_data)?;
-    let restarted = restart_outdated_runners(&processes, release_binary, &deployment)?;
-    let deployment = if restarted.is_empty() {
-        deployment
-    } else {
-        crate::device_state::collect_at(&default_data, &repo)
-    };
-    if parsed.restart_runner_flag {
-        println!("提示：--restart-runner 已默认启用，无需显式传参。");
-    }
-
-    println!(
-        "{}",
-        serde_json::to_string(&deployment).map_err(|error| error.to_string())?
-    );
-    if restarted.is_empty() {
-        println!("runner 重启: 未自动重启（已同步或版本未知，详见快照）");
-    } else {
-        println!("runner 重启:");
-        for item in &restarted {
-            println!("  {item}");
-        }
-    }
-    println!("{}；hub/TUI 仅提示，不自动重启", deployment.summary());
+    println!("{}", crate::update::run()?);
     Ok(())
 }
 
 fn restart_self() -> Result<(), Box<dyn std::error::Error>> {
-    let exe = std::env::current_exe()?;
+    let exe = crate::update::path_binary().ok_or("PATH 中找不到 rumi 二进制")?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
     {
@@ -1043,23 +999,23 @@ fn hub_is_old(recorded_exe: &str, recorded_build: &str, self_exe: &str, self_bui
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct HubMeta {
-    pid: u32,
-    exe: String,
-    build: String,
+pub(crate) struct HubMeta {
+    pub(crate) pid: u32,
+    pub(crate) exe: String,
+    pub(crate) build: String,
     #[serde(default)]
-    launch: Option<HubLaunch>,
+    pub(crate) launch: Option<HubLaunch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct HubLaunch {
-    host: String,
-    port: u16,
-    http_port: u16,
+pub(crate) struct HubLaunch {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) http_port: u16,
     #[serde(default)]
-    http_allow_ips: Vec<String>,
+    pub(crate) http_allow_ips: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    token_file: Option<PathBuf>,
+    pub(crate) token_file: Option<PathBuf>,
 }
 
 fn hub_meta_path(data: &Path) -> PathBuf {
@@ -1077,7 +1033,7 @@ fn write_hub_meta(data: &Path, meta: &HubMeta) -> Result<(), String> {
     })
 }
 
-fn read_hub_meta(data: &Path) -> Option<HubMeta> {
+pub(crate) fn read_hub_meta(data: &Path) -> Option<HubMeta> {
     let bytes = std::fs::read(hub_meta_path(data)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -1115,11 +1071,11 @@ const ACTIVE_JOB_WINDOW_MS: u64 = 6 * 60 * 60 * 1000;
 fn job_is_running(phase: &str, updated_ms: u64, now_ms: u64) -> bool {
     matches!(
         phase,
-        "queued" | "inflight" | "thinking" | "streaming" | "pulse" | "note"
+        "inflight" | "thinking" | "streaming" | "pulse" | "note"
     ) && now_ms.saturating_sub(updated_ms) < ACTIVE_JOB_WINDOW_MS
 }
 
-fn active_running_jobs(data: &Path) -> usize {
+pub(crate) fn active_running_jobs(data: &Path) -> usize {
     let now_ms = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -1164,16 +1120,18 @@ pub(crate) async fn reload_hub(
     token: &str,
     data: &Path,
 ) -> Result<(), String> {
-    reload_hub_ex(host, port, token, data, false).await
+    reload_hub_ex(host, port, token, data, false)
+        .await
+        .map(|_| ())
 }
 
-/// `/update` 用：本机 hub.json 有 pid/launch 时，即使 exe 路径与当前二进制不同也停旧起新。
+/// true 表示已重启；false 表示有运行任务，调用方应继续延后等待。
 pub(crate) async fn reload_hub_force(
     host: &str,
     port: u16,
     token: &str,
     data: &Path,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     reload_hub_ex(host, port, token, data, true).await
 }
 
@@ -1183,7 +1141,10 @@ async fn reload_hub_ex(
     token: &str,
     data: &Path,
     force_exe: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    if port == 18787 || crate::update::protected_data_dir(data) {
+        return Err("18787 本地 hub 受保护，已跳过".into());
+    }
     if !is_loopback(host) {
         return Err("/reload 只支持本机 hub".into());
     }
@@ -1206,8 +1167,8 @@ async fn reload_hub_ex(
     if launch.port != port {
         return Err("hub.json 端口与当前连接不符，未重启".into());
     }
-    if let Some(reason) = hub_reload_deferred_reason(active_running_jobs(data)) {
-        return Err(reason);
+    if hub_reload_deferred_reason(active_running_jobs(data)).is_some() {
+        return Ok(false);
     }
     stop_hub(meta.pid, host, port).await;
     if can_connect(host, port).await {
@@ -1218,7 +1179,7 @@ async fn reload_hub_ex(
         *HUB_NOTE.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(format!("hub 已切换到当前二进制（原: {}）", meta.exe));
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn stop_hub(pid: u32, host: &str, port: u16) {
@@ -1282,7 +1243,7 @@ async fn wait_serve_stop() -> std::io::Result<()> {
     }
 }
 
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
@@ -2234,7 +2195,7 @@ mod tests {
         );
         let now = ACTIVE_JOB_WINDOW_MS * 8;
         assert!(job_is_running("inflight", now - 1000, now));
-        assert!(job_is_running("queued", now, now));
+        assert!(!job_is_running("queued", now, now));
         assert!(!job_is_running("done", now, now));
         assert!(!job_is_running("blocked", now, now));
         assert!(!job_is_running(

@@ -468,7 +468,7 @@ pub(crate) fn apply_origin_update(cwd: &Path, target_sha: &str) -> UpdateSnapsho
     }
 
     if !runtime_matches_target(&source_before, target_sha) {
-        let pull = run_capture(cwd, "git", &["merge", "--ff-only", target_sha]);
+        let pull = run_capture(cwd, "git", &["pull", "--ff-only", "origin", "main"]);
         let Ok(pull) = pull else {
             snapshot.update_state = "failed".into();
             snapshot.update_error = "git pull 失败".into();

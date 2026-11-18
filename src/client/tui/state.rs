@@ -66,7 +66,7 @@ pub(super) enum Note {
     JobIdle(u64),
     SideIdle(u64),
     VoiceIdle(String, u64),
-    Update(Result<(), String>),
+    Update(Result<String, String>),
     ReleaseCheck(String),
 }
 
