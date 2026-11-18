@@ -6,11 +6,14 @@ The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (
 
 HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow the permissions allowlist below.
 
-## 原生 AIDE HTTP 读路径
+## 原生 AIDE HTTP/WS 路径
 
-`rumi::aide::Client` 直接调用 AIDE HTTP API，不依赖 max-bridge MCP。
-提供分页 `list_workspace_sessions`、原始 `get_chat_message_history` 和归并
-`get_aide_session`；不注册新工具、不创建、代答或删除会话。
+`rumi::aide::Client` 直接调用 AIDE HTTP/WebSocket API，不依赖 max-bridge MCP。
+提供分页 `list_workspace_sessions`、原始 `get_chat_message_history`、归并
+`get_aide_session`，以及写路径 `create_session`、`chat:prompt`、`chat:answer`、
+`chat:interrupt`。删除会话不进入默认自动流程。
+历史消息保留原始嵌套 JSON，不在这一层归并事件或推断状态。
+
 `rumi aide sessions [--page N] [--size N]` 输出会话 JSON；
 `rumi aide show SESSION_ID [--since TIMESTAMP]` 输出状态及增量事件 JSON。
 这两个只读命令不连接 Hub，原有 `rumi aide [选项] TEXT` 发卡保持不变。
@@ -32,11 +35,19 @@ Hub/执行器的 `aide_wait` 同样使用本机原生客户端，不再调用 MC
 密钥文件是 JSON，必须含非空字符串 `token` 与 `app_key`（HTTP HMAC-SHA256
 签名密钥），由使用者仅在本机填写，建议权限 `0600`。不要将密钥放进
 `aide.json`、任务正文、聊天、日志或版本库；配置拒绝未声明字段。
-`portfolio` 保留为后续创建会话的配置，本期只读接口不发送该字段。
+`portfolio` 用于 `create_session` 请求，读接口仍不发送该字段。
 
 库调用：`Client::configured()` 加载默认路径、超时 30 秒；也可
 `Config::from_file(path)` 后 `Client::new(config, timeout)` 指定路径和正数超时。
-列表页码从 1 开始、每页 1–100，原始历史每页 1–200；原始接口翻页由调用者控制。
+CLI：
+
+```sh
+rumi aide create --title "fictional session" [--json]
+rumi aide send --magic-link ws://127.0.0.1:12345/aide --text "fictional prompt"
+rumi aide answer --magic-link ws://127.0.0.1:12345/aide --text "fictional answer"
+rumi aide stop --magic-link ws://127.0.0.1:12345/aide
+```
+列表页码从 1 开始、每页 1–100，历史每页 1–200；翻页由调用者控制。
 每次调用只发一次 HTTP 请求，不自动重试；禁用重定向以防凭据转发。
 配置、密钥、超时、网络、HTTP、业务失败及无效响应分别显式返回错误；
 错误不包含上游正文、URL 或凭据。测试仅使用回环 mock 与虚构身份：

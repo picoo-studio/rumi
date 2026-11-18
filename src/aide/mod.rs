@@ -1,12 +1,14 @@
-//! Native, read-only AIDE HTTP API. Credentials never leave the local client.
+//! Native AIDE HTTP/WebSocket client. Credentials never leave the local client.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{HeaderMap, HeaderValue};
-use ring::{hmac, rand::SecureRandom};
+use ring::{digest, hmac, rand::SecureRandom};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 pub(crate) mod cli;
 mod read;
@@ -22,6 +24,7 @@ pub enum Error {
     Http(u16),
     Business,
     Response,
+    WebSocket,
 }
 
 impl std::fmt::Display for Error {
@@ -36,6 +39,7 @@ impl std::fmt::Display for Error {
             Self::Http(status) => write!(f, "AIDE HTTP {status}"),
             Self::Business => f.write_str("AIDE API reported a business error"),
             Self::Response => f.write_str("AIDE response has an invalid shape"),
+            Self::WebSocket => f.write_str("AIDE WebSocket failed"),
         }
     }
 }
@@ -145,6 +149,16 @@ pub struct HistoryPage {
     pub total: u64,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedSession {
+    pub session_id: String,
+    #[serde(alias = "wsMagicLink")]
+    pub magic_link: String,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
 impl Client {
     pub fn configured() -> Result<Self, Error> {
         Self::new(Config::load()?, Duration::from_secs(30))
@@ -223,6 +237,51 @@ impl Client {
         .await
     }
 
+    pub async fn create_session(&self, title: &str) -> Result<CreatedSession, Error> {
+        if title.trim().is_empty() {
+            return Err(Error::InvalidRequest("title must not be empty"));
+        }
+        self.post(
+            "createSession",
+            json!({
+                "request": {
+                    "workspaceCode": self.config.workspace, "portfolioCode": self.config.portfolio, "title": title
+                },
+                "context": {
+                    "workspaceCode": self.config.workspace, "tenantCode": self.config.tenant
+                }
+            }),
+        )
+        .await
+    }
+
+    pub async fn send_prompt(&self, magic_link: &str, text: &str) -> Result<(), Error> {
+        if text.trim().is_empty() {
+            return Err(Error::InvalidRequest("text must not be empty"));
+        }
+        self.send_event(magic_link, "chat:prompt", json!({ "text": text }))
+            .await
+    }
+
+    pub async fn send_answer(&self, magic_link: &str, text: &str) -> Result<(), Error> {
+        if text.trim().is_empty() {
+            return Err(Error::InvalidRequest("text must not be empty"));
+        }
+        self.send_event(magic_link, "chat:answer", json!({ "text": text }))
+            .await
+    }
+
+    pub async fn interrupt(&self, magic_link: &str) -> Result<(), Error> {
+        self.send_event(magic_link, "chat:interrupt", json!({}))
+            .await
+    }
+
+    async fn send_event(&self, magic_link: &str, kind: &str, payload: Value) -> Result<(), Error> {
+        let url = parse_magic_link(magic_link)?;
+        websocket_send_text(&url, &json!({"type": kind, "payload": payload}).to_string()).await?;
+        Ok(())
+    }
+
     async fn post<T: DeserializeOwned>(&self, method: &str, body: Value) -> Result<T, Error> {
         let body = body.to_string();
         let timestamp = SystemTime::now()
@@ -290,6 +349,159 @@ impl Client {
         }
         serde_json::from_value(envelope["data"].clone()).map_err(|_| Error::Response)
     }
+}
+
+fn parse_magic_link(value: &str) -> Result<reqwest::Url, Error> {
+    let url =
+        reqwest::Url::parse(value).map_err(|_| Error::InvalidRequest("invalid magic_link"))?;
+    if url.scheme() != "ws"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::InvalidRequest(
+            "magic_link must be a ws URL without credentials",
+        ));
+    }
+    Ok(url)
+}
+
+async fn websocket_send_text(url: &reqwest::Url, text: &str) -> Result<(), Error> {
+    let host = url.host_str().ok_or(Error::WebSocket)?;
+    let port = url.port_or_known_default().ok_or(Error::WebSocket)?;
+    let mut stream = TcpStream::connect((host, port))
+        .await
+        .map_err(|_| Error::WebSocket)?;
+    let mut key_raw = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut key_raw)
+        .map_err(|_| Error::Signing)?;
+    let key = base64_encode(&key_raw);
+    let mut path = if url.path().is_empty() {
+        "/".to_string()
+    } else {
+        url.path().to_string()
+    };
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let host_header = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let request = format!(
+        "GET {path} HTTP/1.1\r\n\
+Host: {host_header}\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Key: {key}\r\n\
+Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|_| Error::WebSocket)?;
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 256];
+    while response.windows(4).all(|window| window != b"\r\n\r\n") {
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|_| Error::WebSocket)?;
+        if read == 0 {
+            return Err(Error::WebSocket);
+        }
+        response.extend_from_slice(&chunk[..read]);
+        if response.len() > 8192 {
+            return Err(Error::WebSocket);
+        }
+    }
+    let response_text = std::str::from_utf8(&response).map_err(|_| Error::WebSocket)?;
+    if !response_text.starts_with("HTTP/1.1 101") && !response_text.starts_with("HTTP/1.0 101") {
+        return Err(Error::WebSocket);
+    }
+    let accept = response_text
+        .lines()
+        .find_map(|line| {
+            line.split_once(':').and_then(|(name, value)| {
+                if name.trim().eq_ignore_ascii_case("Sec-WebSocket-Accept") {
+                    Some(value.trim())
+                } else {
+                    None
+                }
+            })
+        })
+        .ok_or(Error::WebSocket)?;
+    let mut accept_input = key.clone();
+    accept_input.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let expected = base64_encode(
+        digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, accept_input.as_bytes()).as_ref(),
+    );
+    if accept != expected {
+        return Err(Error::WebSocket);
+    }
+    write_ws_frame(&mut stream, 0x1, text.as_bytes()).await?;
+    write_ws_frame(&mut stream, 0x8, &[]).await?;
+    Ok(())
+}
+
+async fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> Result<(), Error> {
+    let mut frame = Vec::with_capacity(payload.len() + 16);
+    frame.push(0x80 | opcode);
+    if payload.len() <= 125 {
+        frame.push(0x80 | payload.len() as u8);
+    } else if payload.len() <= 65_535 {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    let mut mask = [0u8; 4];
+    ring::rand::SystemRandom::new()
+        .fill(&mut mask)
+        .map_err(|_| Error::Signing)?;
+    frame.extend_from_slice(&mask);
+    for (idx, byte) in payload.iter().enumerate() {
+        frame.push(*byte ^ mask[idx % 4]);
+    }
+    stream.write_all(&frame).await.map_err(|_| Error::WebSocket)
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut index = 0usize;
+    while index + 3 <= bytes.len() {
+        let chunk = ((bytes[index] as u32) << 16)
+            | ((bytes[index + 1] as u32) << 8)
+            | bytes[index + 2] as u32;
+        out.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((chunk >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(chunk & 0x3f) as usize] as char);
+        index += 3;
+    }
+    match bytes.len() - index {
+        1 => {
+            let chunk = (bytes[index] as u32) << 16;
+            out.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let chunk = ((bytes[index] as u32) << 16) | ((bytes[index + 1] as u32) << 8);
+            out.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((chunk >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
 }
 
 fn validate_page(page: u32, size: u32, max: u32) -> Result<(), Error> {

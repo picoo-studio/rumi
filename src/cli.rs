@@ -96,9 +96,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if crate::aide::cli::is_read(&raw[1..]) {
             return crate::aide::cli::entry(&raw[1..]).await;
         }
-        let mut args = vec!["--type".to_string(), "aide".to_string()];
-        args.extend_from_slice(&raw[1..]);
-        let code = crate::client::send::entry(&args).await;
+        let code = crate::aide_cli::entry(&raw[1..]).await;
         std::process::exit(code);
     }
     if raw.first().map(String::as_str) == Some("cron") {
@@ -727,6 +725,10 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi aide [选项] TEXT AIDE 卡（等价于 send --type aide）
   rumi aide sessions   原生 HTTP 列会话（不连接 Hub）
   rumi aide show ID    原生 HTTP 读历史，可加 --since TIMESTAMP
+  rumi aide create ... 原生创建会话并返回 magic-link
+  rumi aide send ...   通过 magic-link 发送 chat:prompt
+  rumi aide answer ... 通过 magic-link 发送 chat:answer
+  rumi aide stop ...   通过 magic-link 发送 chat:interrupt
 
 命令
   rumi task             查看、控制任务；--help 查看参数

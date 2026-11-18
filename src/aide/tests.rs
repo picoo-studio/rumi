@@ -1,5 +1,6 @@
 use super::*;
 use axum::{body::Bytes, extract::OriginalUri, http::StatusCode, routing::post, Router};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 struct Fixture(PathBuf);
@@ -92,6 +93,138 @@ impl Drop for Gateway {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+struct WsGateway {
+    url: String,
+    task: JoinHandle<()>,
+    frames: mpsc::Receiver<Value>,
+}
+
+impl WsGateway {
+    async fn new() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (tx, frames) = mpsc::channel(10);
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = stream;
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 256];
+            while request.windows(4).all(|window| window != b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    return;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let text = std::str::from_utf8(&request).unwrap();
+            let key = text
+                .lines()
+                .find_map(|line| {
+                    line.split_once(':').and_then(|(name, value)| {
+                        (name.eq_ignore_ascii_case("Sec-WebSocket-Key")).then(|| value.trim())
+                    })
+                })
+                .unwrap();
+            let mut input = key.to_string();
+            input.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let accept = base64_encode(
+                ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, input.as_bytes())
+                    .as_ref(),
+            );
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            if let Some(frame) = read_text_frame(&mut stream).await {
+                let value: Value = serde_json::from_slice(&frame).unwrap();
+                tx.send(value).await.unwrap();
+            }
+        });
+        Self { url, task, frames }
+    }
+
+    async fn frame(&mut self) -> Value {
+        tokio::time::timeout(Duration::from_secs(2), self.frames.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+impl Drop for WsGateway {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn read_text_frame(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).await.ok()?;
+    if head[0] & 0x0f != 0x1 {
+        return None;
+    }
+    let masked = head[1] & 0x80 != 0;
+    let mut len = (head[1] & 0x7f) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext).await.ok()?;
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        stream.read_exact(&mut ext).await.ok()?;
+        len = u64::from_be_bytes(ext) as usize;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask).await.ok()?;
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await.ok()?;
+    if masked {
+        for (idx, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[idx % 4];
+        }
+    }
+    Some(payload)
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut index = 0usize;
+    while index + 3 <= bytes.len() {
+        let chunk = ((bytes[index] as u32) << 16)
+            | ((bytes[index + 1] as u32) << 8)
+            | bytes[index + 2] as u32;
+        out.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((chunk >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(chunk & 0x3f) as usize] as char);
+        index += 3;
+    }
+    match bytes.len() - index {
+        1 => {
+            let chunk = (bytes[index] as u32) << 16;
+            out.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let chunk = ((bytes[index] as u32) << 16) | ((bytes[index + 1] as u32) << 8);
+            out.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((chunk >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
 }
 
 #[test]
@@ -306,6 +439,71 @@ async fn aide_read_session_paginates_and_keeps_capped_history_pending() {
 }
 
 #[tokio::test]
+async fn aide_create_session_sends_portfolio_and_parses_magic_link() {
+    let fixture = Fixture::new();
+    let mut gateway = Gateway::new(
+        StatusCode::OK,
+        r#"{"code":1,"data":{"sessionId":"fictional-session","magicLink":"ws://127.0.0.1:1/fictional","status":"CREATED"}}"#,
+        Duration::ZERO,
+    )
+    .await;
+    let created = fixture
+        .client(&gateway.url)
+        .create_session("Fictional Session")
+        .await
+        .unwrap();
+    assert_eq!(created.session_id, "fictional-session");
+    assert_eq!(created.magic_link, "ws://127.0.0.1:1/fictional");
+    assert_eq!(created.extra["status"], "CREATED");
+    let (path, _, body) = gateway.request().await;
+    assert_eq!(path, "/v3/max/orca/public/session/createSession");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({
+            "request": {"workspaceCode":"fictional-workspace","portfolioCode":"fictional-portfolio","title":"Fictional Session"},
+            "context": {"workspaceCode":"fictional-workspace","tenantCode":"fictional-tenant"}
+        })
+    );
+}
+
+#[tokio::test]
+async fn aide_websocket_writes_prompt_answer_and_interrupt() {
+    let fixture = Fixture::new();
+    let mut prompt = WsGateway::new().await;
+    fixture
+        .client("https://aide.invalid")
+        .send_prompt(&prompt.url, "fictional prompt")
+        .await
+        .unwrap();
+    assert_eq!(
+        prompt.frame().await,
+        json!({"type":"chat:prompt","payload":{"text":"fictional prompt"}})
+    );
+
+    let mut answer = WsGateway::new().await;
+    fixture
+        .client("https://aide.invalid")
+        .send_answer(&answer.url, "fictional answer")
+        .await
+        .unwrap();
+    assert_eq!(
+        answer.frame().await,
+        json!({"type":"chat:answer","payload":{"text":"fictional answer"}})
+    );
+
+    let mut stop = WsGateway::new().await;
+    fixture
+        .client("https://aide.invalid")
+        .interrupt(&stop.url)
+        .await
+        .unwrap();
+    assert_eq!(
+        stop.frame().await,
+        json!({"type":"chat:interrupt","payload":{}})
+    );
+}
+
+#[tokio::test]
 async fn aide_string_success_code_and_empty_list() {
     let fixture = Fixture::new();
     let mut gateway = Gateway::new(
@@ -391,6 +589,20 @@ async fn aide_business_http_and_malformed_responses_are_not_successes() {
             .unwrap_err(),
         Error::Response
     );
+    let gateway = Gateway::new(
+        StatusCode::OK,
+        r#"{"code":1,"data":{"sessionId":"fictional-session"}}"#,
+        Duration::ZERO,
+    )
+    .await;
+    assert_eq!(
+        fixture
+            .client(&gateway.url)
+            .create_session("fictional")
+            .await
+            .unwrap_err(),
+        Error::Response
+    );
 }
 
 #[tokio::test]
@@ -410,6 +622,24 @@ async fn aide_invalid_arguments_fail_before_http() {
             Err(Error::InvalidRequest(_))
         ));
     }
+    assert!(matches!(
+        client.create_session(" ").await,
+        Err(Error::InvalidRequest(_))
+    ));
+    for link in [
+        "https://aide.invalid/path",
+        "ws://user@127.0.0.1:1/fictional",
+        "bad",
+    ] {
+        assert!(matches!(
+            client.send_prompt(link, "fictional").await,
+            Err(Error::InvalidRequest(_))
+        ));
+    }
+    assert!(matches!(
+        client.send_answer("ws://127.0.0.1:1/fictional", " ").await,
+        Err(Error::InvalidRequest(_))
+    ));
 }
 
 #[tokio::test]
@@ -425,4 +655,10 @@ async fn aide_connection_failure_does_not_expose_request() {
         .unwrap_err();
     assert_eq!(error, Error::Transport);
     assert!(!format!("{error} {error:?}").contains(&url));
+    let ws_error = fixture
+        .client("https://aide.invalid")
+        .interrupt("ws://127.0.0.1:1/fictional")
+        .await
+        .unwrap_err();
+    assert_eq!(ws_error, Error::WebSocket);
 }
