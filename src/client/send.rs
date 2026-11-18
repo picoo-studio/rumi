@@ -304,7 +304,7 @@ pub(crate) fn format_fix_card(title: &str, fix: &FixCard) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "【修复卡】\n标题：{title}\n现象：{phenomenon}\n规则：{rule}\n定向测试：{targeted_test}\n预计改动文件：\n{files}\n\n执行约束：主目录 main 直接修改，不建 worktree/PR、不重启；仅提交本卡文件，保留他人改动。先 fetch，必要时 rebase origin/main（工作区不干净时不得自动 stash 他人改动）；定向测试 + cargo build 通过后，git push origin HEAD:main，不 force。非快进先核实远端变化再恢复，不盲目重放。\n收尾：中文提交标题含任务卡号与验收结论；回写真实提交及文件清单：RUMI_COMMIT {{\"sha\":\"<commit>\",\"message\":\"<subject>\",\"files\":[\"<path>\"]}}。\nrumi_plan 沿用本卡字段（现象/规则/定向测试）。",
+        "【修复卡】\n标题：{title}\n现象：{phenomenon}\n规则：{rule}\n定向测试：{targeted_test}\n预计改动文件：\n{files}\n\n执行约束：在本卡独立 worktree 修改，主仓目录只 pull/build；仅提交本卡文件，保留他人改动，不重启。先 fetch 并 rebase origin/main（工作区不干净时不得自动 stash 他人改动）；定向测试 + cargo build 通过后，git push origin HEAD:main，不 force；未推送不得标 done。非快进先核实远端变化再恢复，不盲目重放。\n收尾：中文提交标题含任务卡号与验收结论；回写真实提交及文件清单：RUMI_COMMIT {{\"sha\":\"<commit>\",\"message\":\"<subject>\",\"files\":[\"<path>\"]}}。\nrumi_plan 沿用本卡字段（现象/规则/定向测试）。",
         phenomenon = fix.phenomenon,
         rule = fix.rule,
         targeted_test = fix.targeted_test
@@ -1098,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn repo_policy_fix_card_uses_main_without_worktree_or_force() {
+    fn repo_policy_fix_card_uses_independent_worktree_and_no_force_push() {
         let opts = parse(&[
             "--type",
             "fix",
@@ -1112,10 +1112,12 @@ mod tests {
             "src/lib.rs",
             "修复问题",
         ]);
-        assert!(opts.text.contains("主目录 main 直接修改"));
-        assert!(opts.text.contains("不建 worktree/PR、不重启"));
+        assert!(opts.text.contains("在本卡独立 worktree 修改"));
+        assert!(opts.text.contains("主仓目录只 pull/build"));
         assert!(opts.text.contains("git push origin HEAD:main，不 force"));
-        assert!(!opts.text.contains("必须在 worktree"));
+        assert!(opts.text.contains("未推送不得标 done"));
+        assert!(!opts.text.contains("主目录 main 直接修改"));
+        assert!(!opts.text.contains("不建 worktree/PR"));
         assert!(opts.text.contains("不得自动 stash 他人改动"));
     }
 

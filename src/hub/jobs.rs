@@ -175,11 +175,11 @@ fn fix_card_auto_finalize_prompt(task_id: &str, error: &str) -> String {
     format!(
         "该任务尚未满足“提交并推 main 才算完成”：{error}。\n\
 按机制自动收尾，不要直接 done：\n\
-1) 在主目录 main 仅提交本卡改动，不建 worktree/PR、不重启、不夹带他人改动。\n\
+1) 在本卡独立 worktree 修改；主仓目录只 pull/build，不重启，不夹带他人改动，仅提交本卡改动。\n\
 2) 中文提交信息必须含任务卡号 {task_id} 与一句验收结论。\n\
-3) 先 fetch，必要时 rebase origin/main；保留他人脏改动，不自动 stash；非快进先核实再恢复，禁止 force push。\n\
+3) 先 fetch 并 rebase origin/main；保留他人脏改动，不自动 stash；非快进先核实再恢复，禁止 force push。\n\
 4) 执行本卡定向测试与 cargo build。\n\
-5) 推送 git push origin HEAD:main。\n\
+5) 推送 git push origin HEAD:main；未推送不得标 done。\n\
 6) 在结果回写提交 sha 与文件清单，并追加：RUMI_COMMIT {{\"sha\":\"<commit>\",\"message\":\"<subject>\",\"files\":[\"<path>\"]}}。\n\
 如任一步骤失败：输出明确失败原因并用 blocked 收口（不判 done，不空转续跑）。"
     )
@@ -4294,6 +4294,9 @@ mod progress_query_tests {
                     .or_else(|| record.pending.first().map(|pending| pending.text.clone()))
                     .expect("should schedule auto finalize continuation");
                 assert!(followup_text.contains("按机制自动收尾"), "{followup_text}");
+                assert!(followup_text.contains("在本卡独立 worktree 修改"), "{followup_text}");
+                assert!(!followup_text.contains("主目录 main 仅提交本卡改动"), "{followup_text}");
+                assert!(!followup_text.contains("不建 worktree/PR"), "{followup_text}");
                 let rows = crate::jobs::query(
                     &data,
                     &crate::jobs::JobQuery {
