@@ -21,6 +21,7 @@ mod stats_cli;
 mod task_cli;
 #[cfg(test)]
 mod test_util;
+mod update;
 mod wire;
 
 use std::path::{Path, PathBuf};

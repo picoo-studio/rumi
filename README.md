@@ -452,16 +452,16 @@ On the Mac that should run Copilot and apply edits, join with `--edit` (the defa
 rumi --host 127.0.0.1 --port 8787 --token secret --edit
 ```
 
-In the TUI, `/reload` restarts the local hub and the current TUI using the
-installed binary, without compiling. It preserves the hub's bind address,
-TCP/HTTP ports, token, and data directory, and the TUI's command-line options.
-Other clients disconnect and reconnect; running jobs are interrupted.
-Remote hubs are not restarted. `/restart` restarts only the current TUI.
-`/update` builds and atomically installs to the resolved PATH/current binary
-location, but does not restart hub or TUI. After `/update`, run `/reload`
-to restart local hub+TUI (running jobs are interrupted), or run `/restart`
-to restart only the current TUI. `/reload` is also available in Ctrl-Space
-completion and `/help`.
+`rumi update` and TUI `/update` share fast-forward-only pull, release build,
+atomic installation, outdated-runner restart, and deferred local-hub activation.
+`/reload` uses the same activation module without pulling or compiling.
+An outdated local hub restarts only after running jobs finish; queued jobs
+waiting for a device do not block it. Bind address, TCP/HTTP ports, token and
+data directory are preserved. Remote hubs and port 18787 (including its data
+directory) are never restarted. Unchanged binaries do not trigger a restart.
+The CLI never opens a TUI. An existing TUI checks the PATH binary, shows
+`已有新版本，/reload 生效` once, and execs it when local work and input are idle.
+`/restart` restarts only the current TUI, preserving its command-line options.
 
 When a newer local binary connects, automatic hub replacement checks the hub's
 live queued/inflight count, not archived job records. Busy hubs stay running.
@@ -903,6 +903,8 @@ have their running SHA inferred from a replaced executable.
 `rumi update` uses the same collector and restart predicate after fetching,
 fast-forwarding and building the release binary. A changed SHA or a release
 mtime newer than process registration marks a known process for restart.
-Only known outdated runners are restarted, retaining their arguments;
-Hub and TUI are **never automatically restarted**. Building or finishing a task
-does not prove that running processes have adopted that build.
+Known outdated runners are restarted, retaining their arguments; an older
+local hub is queued for idle-time restart by the same module as `/reload`.
+The one-line summary includes HEAD, binary version, and runner/hub activation
+status. Deferred-worker errors are written to `reload.log`; waiting is bounded
+to 24 hours. Building alone does not prove that running processes adopted it.
