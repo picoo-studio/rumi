@@ -50,6 +50,11 @@ fn auto_spawn_hub_enabled(data: &Path) -> bool {
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    if crate::agent::perm::in_task_process() {
+        if let Some(reason) = crate::agent::perm::task_cli_denial(&raw) {
+            return Err(reason.into());
+        }
+    }
     let raw = client_args_with_preferred_hub(raw)?;
     if raw.len() == 1 && matches!(raw.first().map(String::as_str), Some("--version" | "-V")) {
         println!("{}", version_text());
@@ -123,6 +128,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args.help {
         print_help();
         return Ok(());
+    }
+    if !args.serve && !args.runner && crate::agent::perm::in_task_process() {
+        return Err("已拒绝命令：任务执行者不得拉起 TUI（rumi 交互界面）".into());
     }
     let data = data_dir(args.data.as_deref());
     crate::set_data(data.clone());
@@ -922,6 +930,9 @@ pub async fn ensure_hub(host: &str, port: u16, token: &str, data: &Path) -> Resu
     }
     if !is_loopback(host) {
         return Err("hub 不在".into());
+    }
+    if crate::agent::perm::in_task_process() {
+        return Err("拒绝启动本地 hub：任务执行者只能连接已有 hub".into());
     }
     if !auto_spawn_hub_enabled(data) {
         return Err("hub 不在（已配置 hub，断线仅重连）".into());

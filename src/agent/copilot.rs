@@ -1796,6 +1796,7 @@ impl Engine {
         let mut cmd = Command::new(bin);
         cmd.args(server_args_with_mcp(full, mcp_path.as_deref()))
             .env("TOOL_SEARCH", "true")
+            .env(crate::agent::perm::TASK_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

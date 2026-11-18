@@ -4,7 +4,7 @@ use std::process::Command;
 use crate::client::runner;
 use crate::client::ClientOpts;
 
-const HUB_LABEL: &str = "org.rumi.hub";
+pub(crate) const HUB_LABEL: &str = "org.rumi.hub";
 const RUNNER_LABEL: &str = "org.rumi.runner";
 
 #[derive(Copy, Clone)]
