@@ -542,6 +542,7 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     let tmp = dir.join(format!("{}.json.tmp", rec.id));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(tmp, dir.join(format!("{}.json", rec.id)))?;
+    crate::notify::saved(data, &rec);
     super::cache::saved(data, rec);
     Ok(())
 }

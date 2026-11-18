@@ -71,6 +71,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if raw.first().map(String::as_str) == Some("evidence") {
         return crate::evidence_cli::entry(&raw[1..]);
     }
+    if raw.first().map(String::as_str) == Some("notify") {
+        return crate::notify::entry(&raw[1..]).await;
+    }
     if raw.first().map(String::as_str) == Some("open") {
         return crate::client::term_uri::entry(&raw[1..])
             .await
@@ -763,6 +766,8 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi jobs [ID]        最近派发 / 查看一条记录，rumi log 为别名
   rumi stats            修复卡指标（一次通过率、轮数、token、空转）；--help 查看参数
   rumi prefs ...        偏好档案（list/add/forget/import）
+  rumi notify test [--name NAME]
+                        测试本机出站 webhook；status 查看最近投递结果
   rumi agent pull       从 git 拉取 agent 规则
   rumi agent publish NAME
                         发布指定 agent 规则

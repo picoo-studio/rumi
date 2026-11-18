@@ -78,12 +78,14 @@ pub struct Hub {
     inner: Arc<Mutex<Inner>>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
+    _notify: crate::notify::Service,
 }
 
 impl Hub {
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         let _ = self.shutdown.send(true);
         self.task.abort();
+        self._notify.shutdown().await;
     }
 
     /// `--http-port` > 0 时提供派发。无白名单时仅 127.0.0.1；有白名单时按端口监听并做来源 IP 校验。0 不启动。
@@ -152,6 +154,7 @@ pub async fn start_hub(
     crate::agent::prompt::init_agent(&data)?;
     let listener = TcpListener::bind((host, port)).await?;
     let addr = listener.local_addr()?;
+    let notify = crate::notify::start(data.clone())?;
     let (room, dms, contexts, reviews) = load_disk(&data);
     let editors = load_editors(&data);
     let mounts = load_mounts(&data);
@@ -267,6 +270,7 @@ pub async fn start_hub(
         inner: inner.clone(),
         shutdown,
         task,
+        _notify: notify,
     })
 }
 

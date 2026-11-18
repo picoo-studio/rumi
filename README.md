@@ -6,6 +6,44 @@ The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (
 
 HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow the permissions allowlist below.
 
+## 待确认出站通知
+
+Hub 本机数据目录的 `~/.rumi/notify.json` 可配置待确认 webhook（指定
+`--data` / `RUMI_DATA` 时使用对应本机目录）。文件不存在即关闭，不配置默认地址。
+新建未答 confirmation/pending 问题，以及 blocked 中的待决问题都会触发通知；
+已回答、已撤回或没有结构化问题的 blocked 不触发。
+
+```json
+{"hooks":[{"name":"example-hook","url":"http://127.0.0.1:8080/notify","headers":{"Authorization":"Bearer REPLACE_LOCALLY"},"events":["confirmation"]}]}
+```
+
+配置仅留在 Hub 本机，不同步给 runner/客户端。建议文件权限 `0600`。
+headers 只从此文件读取，不写入投递记录、日志、任务正文、房间消息或共享清单；
+CLI 不显示 headers 或 URL，解析/请求错误脱敏，HTTP 响应正文不记录。
+配置每轮后台处理重新读取；删除文件即停止新的投递及重试。禁止 HTTP 重定向，
+避免将凭据转发到其他地址；跨机器部署应使用 HTTPS。
+
+POST JSON 字段为 `event`（`confirmation`）、`task_id`、`title`、`question`、
+`options`（`[{"id":"...","text":"..."}]`）、`question_id`、`version`、`runner`、
+`created_ms`（问题快照时间）和 `hub`（Hub 本机持久设备标识）。
+后台线程独立处理网络和落盘，不等待在 Hub 主循环中；每次请求最多 10 秒，
+仅 2xx 算成功。失败后按 1、2、4、8、16 秒退避，初次投递之外最多重试 5 次。
+
+每个 hook 按 `task_id + question_id + version` 在本机 `notify/outbox/` 原子落盘去重，
+重启不会重发成功或已耗尽重试的版本，尚未到期的重试继续。修改问题版本会新发。
+HTTP 无法保证远端 exactly-once：若进程在 POST 与结果落盘之间中断，记录为
+`uncertain`，为防重发不自动重放；接收端也应按上述三元组幂等处理。
+不要删除 outbox，除非明确需要清除去重历史。修改 hook 名称视为新目标。
+
+```sh
+rumi notify test                    # 向全部 confirmation hooks 发测试通知并等待结果
+rumi notify test --name example-hook
+rumi notify status                  # 最近 20 条投递状态、次数及脱敏结果
+```
+
+测试命令使用独立测试事件，不更改任务；失败以非零退出。CLI 只读本机配置及结果，
+应在 Hub 所在机器运行，不通过房间或远程 Hub 传递 headers。
+
 桌面顶部标签栏右侧显示 `Rumi v<包版本>.<7 位提交 ID>`，例如 `Rumi v0.1.1.1962564`。
 版本取自 `Cargo.toml`，提交 ID 在构建时从 Git HEAD 固定写入，不随运行目录变化。
 源码构建需要 Git 和有效的仓库提交；切换提交后重新构建会更新标识。

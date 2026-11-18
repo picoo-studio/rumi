@@ -10,6 +10,7 @@ mod hub;
 mod hub_tunnel;
 mod jobs;
 mod jobs_cli;
+mod notify;
 mod prefs;
 mod prefs_cli;
 mod protocol;
