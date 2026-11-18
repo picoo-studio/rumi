@@ -834,8 +834,67 @@ pub fn list(data: &Path) -> Vec<TaskRecord> {
 }
 
 /// 启动时修复旧快照；列表投影本身不写盘。
+/// 已验收的断线暂停仅在提交位于 origin/main 后收口。
 pub fn reconcile(data: &Path) -> std::io::Result<()> {
-    for record in list(data) {
+    let repo = crate::client::device::resolved_update_repo(&std::env::current_dir()?);
+    reconcile_in_repo(data, &repo)
+}
+
+fn reconcile_in_repo(data: &Path, repo: &Path) -> std::io::Result<()> {
+    let rows = super::query(
+        data,
+        &super::JobQuery {
+            id: None,
+            limit: usize::MAX,
+        },
+    );
+    for mut record in list(data) {
+        let latest = record
+            .jobs
+            .last()
+            .and_then(|id| rows.iter().find(|row| row.id == *id));
+        if record.status == TaskStatus::Paused
+            && !record.pause_req
+            && completion_error(&record).is_none()
+            && latest.is_some_and(|row| row.phase == "accepted" && row.kind != "review")
+            && (7..=64).contains(&record.commit_sha.len())
+            && record.commit_sha.bytes().all(|ch| ch.is_ascii_hexdigit())
+        {
+            // 巡检只核对交付分支，不要求本机 HEAD 已追上远端。
+            match std::process::Command::new("git")
+                .args([
+                    "merge-base",
+                    "--is-ancestor",
+                    &record.commit_sha,
+                    "refs/remotes/origin/main",
+                ])
+                .current_dir(repo)
+                .output()
+            {
+                Ok(output) if output.status.success() => {
+                    record.status = TaskStatus::Done;
+                    if let Some(row) = latest.filter(|row| !row.result.is_empty()) {
+                        record.result = row.result.clone();
+                    }
+                }
+                Ok(output) if output.status.code() == Some(1) => {}
+                Ok(output) => {
+                    crate::log_err(
+                        data,
+                        &format!(
+                            "暂停任务终态核验未通过 {}：git {}",
+                            record.id, output.status
+                        ),
+                    );
+                }
+                Err(error) => {
+                    crate::log_err(
+                        data,
+                        &format!("暂停任务终态核验未通过 {}：{error}", record.id),
+                    );
+                }
+            }
+        }
         if load(data, &record.id).as_ref() != Some(&record) {
             save(data, &record)?;
         }
@@ -1493,6 +1552,11 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     let pause_receipt = rec.status == TaskStatus::Paused
         && (rec.pause_req || (ev.phase == "error" && ev.result == crate::protocol::STOPPED));
+    // 完成校验必须看到本次终态携带的提交回执，不能先落 paused 再被投影锁住。
+    if !ev.result.is_empty() && !confirmation_review && !pause_receipt {
+        rec.result = ev.result.to_string();
+        apply_commit_receipt_from_result(&mut rec, ev.result);
+    }
     if let Some(status) =
         TaskStatus::from_phase(ev.phase, ev.result).filter(|_| !confirmation_review)
     {
@@ -1523,10 +1587,6 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     }
     if ev.phase == "cleared" {
         rec.pending.clear();
-    }
-    if !ev.result.is_empty() && !confirmation_review && !pause_receipt {
-        rec.result = ev.result.to_string();
-        apply_commit_receipt_from_result(&mut rec, ev.result);
     }
     if !confirmation_review {
         let status = super::control::effective(ev.phase, ev.result, Some(&rec));
@@ -3214,6 +3274,181 @@ mod tests {
                 );
             }
         }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn paused_resume_completion_validates_the_new_commit_receipt() {
+        use crate::protocol::TaskAction;
+        let data = tmp("paused-resume-completion");
+        for phase in ["done", "accepted"] {
+            let id = format!("fiction-{phase}");
+            on_job(&data, &ev(&id, "", "inflight", "task")).unwrap();
+            assert!(mark_paused_with_reason(&data, &id, DISCONNECT_NOTE));
+            super::super::control::record(&data, &id, TaskAction::Resume, "alice", &id).unwrap();
+            let child = format!("{id}-resume");
+            let mut rec = on_job(&data, &ev(&child, &id, "inflight", "task")).unwrap();
+            assert_eq!(rec.status, TaskStatus::Running);
+            rec.goal = "【修复卡】虚构续跑".into();
+            rec.acceptance = vec!["虚构定向测试通过".into()];
+            rec.acceptance_result = vec![AcceptanceResult {
+                text: rec.acceptance[0].clone(),
+                result: "pass".into(),
+                evidence: "fiction test passed".into(),
+                ..Default::default()
+            }];
+            save(&data, &rec).unwrap();
+            // 终态回传前再次断线，仍须用完整回执收口。
+            assert!(mark_paused_with_reason(&data, &id, DISCONNECT_NOTE));
+            let result = format!(
+                "已验收\nRUMI_COMMIT {}",
+                serde_json::json!({
+                    "sha": "12e20ca73e9087eda08ea9beca1785ba84135558",
+                    "message": format!("{id} 修复验收通过"),
+                    "files": ["src/a.rs"]
+                })
+            );
+            let rec = on_job(
+                &data,
+                &JobEvent {
+                    result: &result,
+                    ..ev(&child, &id, phase, "task")
+                },
+            )
+            .unwrap();
+            assert_eq!(rec.status, TaskStatus::Done);
+            assert_eq!(rec.result, result);
+            assert!(!rec.pause_req);
+            assert!(completion_error(&rec).is_none());
+            assert_eq!(load(&data, &id).unwrap().status, TaskStatus::Done);
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    fn paused_accepted_fixture(name: &str) -> (PathBuf, PathBuf, TaskRecord) {
+        let data = tmp(name);
+        let repo = data.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "--initial-branch=main"]);
+        git(&["config", "user.name", "Fiction"]);
+        git(&["config", "user.email", "fiction@example.invalid"]);
+        std::fs::write(repo.join("change.rs"), "before\n").unwrap();
+        git(&["add", "change.rs"]);
+        git(&["commit", "-m", "虚构基线"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        std::fs::write(repo.join("change.rs"), "after\n").unwrap();
+        git(&["add", "change.rs"]);
+        let message = "fiction-paused 修复验收通过";
+        git(&["commit", "-m", message]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        on_job(
+            &data,
+            &JobEvent {
+                from: "alice",
+                text: "【修复卡】虚构修复",
+                ..ev("fiction-paused", "", "inflight", "task")
+            },
+        )
+        .unwrap();
+        super::super::persist_meta(
+            &data,
+            "fiction-paused",
+            "alice",
+            "max",
+            "accepted",
+            "【修复卡】虚构修复",
+            "已验收并交付",
+            20,
+            "",
+            1,
+            "task",
+            "room",
+            "",
+        );
+        let mut rec = load(&data, "fiction-paused").unwrap();
+        rec.status = TaskStatus::Paused;
+        rec.result = DISCONNECT_NOTE.into();
+        rec.commit_sha = sha;
+        rec.commit_message = message.into();
+        rec.commit_files = vec!["change.rs".into()];
+        rec.acceptance = vec!["虚构定向测试通过".into()];
+        rec.acceptance_result = vec![AcceptanceResult {
+            text: rec.acceptance[0].clone(),
+            result: "pass".into(),
+            evidence: "fiction test passed".into(),
+            ..Default::default()
+        }];
+        save(&data, &rec).unwrap();
+        (data, repo, rec)
+    }
+
+    #[test]
+    fn reconcile_recovers_accepted_pushed_paused_tasks_only_after_verification() {
+        let (data, repo, rec) = paused_accepted_fixture("paused-accepted-pushed");
+        let output = std::process::Command::new("git")
+            .args(["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        for blocked in [
+            "manual-pause",
+            "missing-evidence",
+            "failed-check",
+            "pending",
+            "newer-job",
+        ] {
+            let mut blocked_rec = rec.clone();
+            match blocked {
+                "manual-pause" => blocked_rec.pause_req = true,
+                "missing-evidence" => blocked_rec.acceptance_result[0].evidence.clear(),
+                "failed-check" => blocked_rec.acceptance_result[0].result = "fail".into(),
+                "pending" => blocked_rec.pending.push(PendingContinuation::default()),
+                "newer-job" => blocked_rec.jobs.push("fiction-newer".into()),
+                _ => unreachable!(),
+            }
+            save(&data, &blocked_rec).unwrap();
+            reconcile_in_repo(&data, &repo).unwrap();
+            assert_eq!(load(&data, &rec.id).unwrap(), blocked_rec, "{blocked}");
+        }
+        // 交付分支包含提交，但当前检出仍落后，也必须能收口。
+        let output = std::process::Command::new("git")
+            .args(["checkout", "--detach", "HEAD^"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        save(&data, &rec).unwrap();
+        crate::jobs::enable_cache(&data);
+        reconcile_in_repo(&data, &repo).unwrap();
+        let repaired = load(&data, &rec.id).unwrap();
+        assert_eq!(repaired.status, TaskStatus::Done);
+        assert_eq!(repaired.result, "已验收并交付");
+        reconcile_in_repo(&data, &repo).unwrap();
+        assert_eq!(load(&data, &rec.id).unwrap(), repaired);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn reconcile_keeps_accepted_but_unpushed_tasks_paused() {
+        let (data, repo, rec) = paused_accepted_fixture("paused-accepted-unpushed");
+        reconcile_in_repo(&data, &repo).unwrap();
+        assert_eq!(load(&data, &rec.id).unwrap(), rec);
         std::fs::remove_dir_all(data).unwrap();
     }
 
