@@ -241,7 +241,14 @@ impl Inner {
             {
                 continue;
             }
-            if self.runner_host(&pending.runner).is_none() {
+            let waiting_again = record.confirmation.as_ref().is_some_and(|confirmation| {
+                confirmation.question.title == "离线排队超时"
+                    && confirmation.answer.as_ref().is_some_and(|answer| {
+                        answer.submission_id == pending.submission_id
+                            && answer.choice.as_deref() == Some("continue_wait")
+                    })
+            });
+            if self.runner_host(&pending.runner).is_none() && !waiting_again {
                 continue;
             }
             let mut flags = AskFlags::task(pending.watch.clone());

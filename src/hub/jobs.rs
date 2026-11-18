@@ -869,7 +869,10 @@ impl Inner {
         let Some(job) = self.jobs.get(id) else {
             return;
         };
-        self.archive(job, phase, result);
+        let waiting = (phase == "queued" && result.is_empty())
+            .then(|| self.waiting_reason(job))
+            .flatten();
+        self.archive(job, phase, waiting.as_deref().unwrap_or(result));
     }
 
     pub(super) fn touch_job_progress(&self, job: &Job, ts: u64) {
@@ -924,7 +927,15 @@ impl Inner {
             "dm"
         };
         let runner = shown_runner(job);
-        let record = (!self.is_progress_job(job))
+        let isolated_stop = job.isolated_stop
+            && result == STOPPED
+            && crate::jobs::task::owner(&self.data, &job.id).is_some_and(|owner| {
+                self.jobs.values().any(|other| {
+                    other.id != job.id
+                        && crate::jobs::task::owner(&self.data, &other.id).as_ref() == Some(&owner)
+                })
+            });
+        let record = (!self.is_progress_job(job) && !isolated_stop)
             .then(|| {
                 crate::jobs::task::on_job(
                     &self.data,
@@ -1406,6 +1417,23 @@ impl Inner {
             self.publish_tasks();
             return Ok(());
         }
+        if record
+            .confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.question.title == "离线排队超时")
+            && answer.choice.as_deref() == Some("cancel")
+        {
+            let parent = record.confirmation.as_ref().unwrap().question.id.clone();
+            self.cancel_job(who, &parent)
+                .map_err(crate::protocol::TaskAnswerError::from)?;
+            record = task::load(&self.data, &record.id).ok_or("任务不存在")?;
+            record.confirmation.as_mut().unwrap().answer = Some(answer.clone());
+            task::archive_confirmation(&mut record);
+            task::save(&self.data, &record)
+                .map_err(|error| crate::protocol::TaskAnswerError::from(error.to_string()))?;
+            self.publish_tasks();
+            return Ok(());
+        }
         self.retire_pending_reviews();
         let confirmation = record.confirmation.as_ref().unwrap();
         if self.jobs.values().any(|job| {
@@ -1458,10 +1486,11 @@ impl Inner {
             "原验收标准不变：{}\n仅按本次明确回答的范围续接；回答已接收不代表任务完成。",
             record.acceptance.join("；"),
         ));
-        let reroute = rows
-            .iter()
-            .find(|row| row.id == record.id)
-            .is_some_and(|root| source.from != root.from);
+        let reroute = confirmation.question.title != "离线排队超时"
+            && rows
+                .iter()
+                .find(|row| row.id == record.id)
+                .is_some_and(|root| source.from != root.from);
         let runner = if reroute {
             text.push_str(
                 "\n这条任务来自交接链。先重做一次意图识别，再交给最合适的执行者；不要从头重跑。",
@@ -1626,6 +1655,91 @@ impl Inner {
             "",
             &answer.submission_id,
         );
+        self.schedule();
+        self.publish_tasks();
+        Ok(())
+    }
+
+    pub(super) fn cancel_job(&mut self, who: &str, id: &str) -> Result<(), String> {
+        let row = crate::jobs::query(
+            &self.data,
+            &crate::jobs::JobQuery {
+                id: Some(id.into()),
+                limit: 1,
+            },
+        )
+        .into_iter()
+        .next()
+        .ok_or("job 不存在；请指定完整 job id")?;
+        if !crate::jobs::control::same_requester_identity(&row.from, who) {
+            return Err("只能由 job 发起人取消".into());
+        }
+        if row.result == STOPPED {
+            return Ok(());
+        }
+        if !self.jobs.contains_key(id)
+            && !matches!(row.phase.as_str(), "queued" | "blocked" | "paused")
+        {
+            return Err("job 已结束，不能取消".into());
+        }
+        let owner = crate::jobs::task::owner(&self.data, id);
+        let only_job = owner.as_ref().is_some_and(|owner| {
+            !self.jobs.values().any(|job| {
+                job.id != id
+                    && crate::jobs::task::owner(&self.data, &job.id).as_ref() == Some(owner)
+            })
+        });
+        let queued = self
+            .jobs
+            .get(id)
+            .filter(|job| job.life == Life::Queued)
+            .cloned();
+        if queued.is_some() {
+            self.jobs.remove(id);
+            if let Err(error) = self.save_queue() {
+                self.jobs.insert(id.into(), queued.unwrap());
+                return Err(error);
+            }
+        }
+        if only_job {
+            if let Err(error) = crate::jobs::control::record(
+                &self.data,
+                owner.as_deref().unwrap(),
+                crate::protocol::TaskAction::Stop,
+                who,
+                id,
+            ) {
+                if let Some(job) = queued {
+                    self.jobs.insert(id.into(), job);
+                    self.save_queue()?;
+                }
+                return Err(error);
+            }
+        }
+        if let Some(job) = self.jobs.get_mut(id) {
+            job.isolated_stop = true;
+            let host = job_host(job).to_string();
+            self.send_to(&host, &ServerMsg::Cancel { job_id: id.into() });
+        } else if let Some(mut job) = queued {
+            job.isolated_stop = true;
+            self.emit_terminal(&job, Phase::Error, STOPPED.into());
+        } else {
+            crate::jobs::persist_meta(
+                &self.data,
+                id,
+                &row.from,
+                &row.runner,
+                "error",
+                &row.task,
+                STOPPED,
+                now_ms(),
+                &row.parent,
+                row.iter,
+                &row.kind,
+                &row.scope,
+                &row.submission_id,
+            );
+        }
         self.schedule();
         self.publish_tasks();
         Ok(())
@@ -2657,7 +2771,7 @@ impl Inner {
         &mut self,
         host: &str,
         job_id: &str,
-        phase: Phase,
+        mut phase: Phase,
         mut text: String,
     ) {
         let Some(job) = self.jobs.get(job_id) else {
@@ -2665,6 +2779,10 @@ impl Inner {
         };
         if job_host(job) != host || job.life != Life::Inflight {
             return;
+        }
+        if job.isolated_stop {
+            phase = Phase::Error;
+            text = STOPPED.into();
         }
         if phase == Phase::Done && text.is_empty() {
             text = job.answer.clone();

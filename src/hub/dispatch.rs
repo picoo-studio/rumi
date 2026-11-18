@@ -209,6 +209,31 @@ impl Inner {
         let Some(job) = self.jobs.get(job_id).cloned() else {
             return;
         };
+        if title == "离线排队超时" && crate::jobs::task::owner(&self.data, job_id).is_none() {
+            if let Some(record) = crate::jobs::task::on_job(
+                &self.data,
+                &crate::jobs::task::JobEvent {
+                    id: job_id,
+                    from: &job.asker,
+                    runner: &shown_runner(&job),
+                    phase: "queued",
+                    text: &job.text,
+                    kind: "task",
+                    scope: if job.scope == Scope::Room {
+                        "room"
+                    } else {
+                        "dm"
+                    },
+                    ts: now_ms(),
+                    ..Default::default()
+                },
+            ) {
+                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                    crate::log_err(&self.data, &format!("离线任务记录保存失败：{error}"));
+                    return;
+                }
+            }
+        }
         if let Some(task_id) = crate::jobs::task::owner(&self.data, job_id) {
             if let Some(mut record) = crate::jobs::task::load(&self.data, &task_id) {
                 crate::jobs::task::archive_confirmation(&mut record);
@@ -216,13 +241,13 @@ impl Inner {
                     withdrawn: false,
                     step: 0,
                     question: crate::protocol::TaskQuestion {
-                        id: task_id.clone(),
+                        id: job_id.to_string(),
                         version: format!("{task_id}:{}", now_ms()),
                         title: title.to_string(),
                         prompt: reason.to_string(),
                         default_option: options.first().map(|option| option.id.clone()),
                         options,
-                        allow_input: true,
+                        allow_input: title != "离线排队超时",
                         ..Default::default()
                     },
                     answer: None,
@@ -233,6 +258,7 @@ impl Inner {
                 record.updated_ms = now_ms();
                 if let Err(error) = crate::jobs::task::save(&self.data, &record) {
                     crate::log_err(&self.data, &format!("任务待确认保存失败：{error}"));
+                    return;
                 }
             }
         }
@@ -295,9 +321,8 @@ impl Inner {
                 }
                 continue;
             }
-            // 身份及显式指派保持原队列，不把等待变成人工确认。
-            if self.identity_pin_reason(&job).is_some()
-                || now.saturating_sub(job.accepted_ms) < self.offline_queue_wait_remind_ms()
+            if now.saturating_sub(job.offline_since_ms.unwrap())
+                < self.offline_queue_wait_remind_ms()
             {
                 continue;
             }
@@ -799,6 +824,17 @@ impl Inner {
                 if let Err(message) = self.update_task(&who, &id, priority, resources, depends_on) {
                     self.send_to(name, &ServerMsg::Err { message });
                 }
+            }
+            ClientMsg::JobCancel { id, .. } => {
+                let reply = self.cancel_job(&who, &id);
+                let msg = match reply {
+                    Ok(()) => ServerMsg::Sys {
+                        text: format!("job {id} 已停止"),
+                        ts: now_ms(),
+                    },
+                    Err(message) => ServerMsg::Err { message },
+                };
+                self.send_to(name, &msg);
             }
             ClientMsg::TaskControl { id, action, .. } => {
                 if let Err(message) = self.control_task(&who, &id, action) {
@@ -1470,6 +1506,23 @@ impl Inner {
             } => self.dispatch(
                 name, text, runner, from, priority, resources, depends_on, to, loop_on, loop_max,
             ),
+            ClientMsg::JobCancel { id, from } => {
+                let who = from.unwrap_or_default().trim().to_string();
+                let reply = if who.is_empty() {
+                    Err("缺少 --from".into())
+                } else {
+                    self.cancel_job(&who, &id)
+                };
+                let msg = match reply {
+                    Ok(()) => ServerMsg::Sys {
+                        text: format!("job {id} 已停止"),
+                        ts: now_ms(),
+                    },
+                    Err(message) => ServerMsg::Err { message },
+                };
+                self.send_to(name, &msg);
+                name.to_string()
+            }
             // `rumi task stop|pause|start|resume`：以 from 的身份操作，结果用 Err / Notice 回给这条连接。
             ClientMsg::TaskControl { id, action, from } => {
                 let who = from.unwrap_or_default().trim().to_string();
@@ -2605,7 +2658,6 @@ mod runner_selection_tests {
                 job.accepted_ms = now.saturating_sub(OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT + 1);
                 job.offline_since_ms = Some(job.accepted_ms);
             }
-            inner.apply_offline_queue_timeout(now, 1_000);
             assert!(inner
                 .jobs
                 .values()
@@ -2617,6 +2669,19 @@ mod runner_selection_tests {
                 crate::protocol::device_agent_target("*", "fiction-copper", "fiction-worker");
             task_text(&mut inner, &sender, &wrong, "inspect fiction-login", &[]);
             assert_eq!(inner.jobs.len(), 3);
+            inner.apply_offline_queue_timeout(now, 1_000);
+            assert!(inner.jobs.is_empty());
+            let rows = crate::jobs::query(
+                &data,
+                &crate::jobs::JobQuery {
+                    id: None,
+                    limit: 10,
+                },
+            );
+            assert_eq!(rows.len(), 3);
+            assert!(rows
+                .iter()
+                .all(|row| row.phase == "blocked" && row.runner == expected));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -3731,7 +3796,7 @@ mod runner_selection_tests {
     }
 
     #[tokio::test]
-    async fn offline_queue_identity_and_explicit_mentions_keep_waiting_without_reassignment() {
+    async fn offline_queue_identity_and_explicit_mentions_block_without_reassignment() {
         let hub = hub().await;
         let data;
         {
@@ -3772,19 +3837,64 @@ mod runner_selection_tests {
                 let job = inner.jobs.get_mut(&id).unwrap();
                 job.accepted_ms = now.saturating_sub(OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT + 1);
                 job.offline_since_ms = Some(job.accepted_ms);
-                inner.apply_offline_queue_timeout(now, 1_000);
+                let before_timeout = job.accepted_ms + OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT - 1;
+                inner.apply_offline_queue_timeout(before_timeout, 1_000);
+                assert!(inner.jobs[&id].life == Life::Queued);
+                assert_eq!(crate::cli::active_running_jobs(&data), 0);
                 let job = &inner.jobs[&id];
-                assert_eq!(job.runner, target);
-                assert!(job.life == Life::Queued);
                 let reason = inner.waiting_reason(job).unwrap();
                 assert!(
                     reason.contains("身份/登录态") || reason.contains("显式 @"),
                     "{reason}"
                 );
+                let rows = crate::jobs::query(
+                    &data,
+                    &crate::jobs::JobQuery {
+                        id: Some(id.clone()),
+                        limit: 1,
+                    },
+                );
+                assert!(crate::jobs_cli::render_list(&rows).contains("等待设备 fiction-indigo"));
+                inner.apply_offline_queue_timeout(now, 1_000);
+                assert!(!inner.jobs.contains_key(&id));
                 let record = crate::jobs::task::owner(&data, &id)
                     .and_then(|id| crate::jobs::task::load(&data, &id))
                     .unwrap();
-                assert!(record.confirmation.is_none());
+                assert_eq!(record.status, crate::jobs::task::TaskStatus::Blocked);
+                assert_eq!(record.runner, target);
+                assert_eq!(crate::cli::active_running_jobs(&data), 0);
+                let question = &record.confirmation.as_ref().unwrap().question;
+                assert_eq!(question.options[0].id, "continue_wait");
+                assert_eq!(question.options[1].id, "cancel");
+                assert!(record.result.contains("等待设备 fiction-indigo"));
+                let answer = crate::protocol::TaskAnswer {
+                    task_id: record.id.clone(),
+                    question_id: question.id.clone(),
+                    version: question.version.clone(),
+                    submission_id: nid(),
+                    choice: Some(
+                        if text.contains("fiction-login") {
+                            "continue_wait"
+                        } else {
+                            "cancel"
+                        }
+                        .into(),
+                    ),
+                    text: String::new(),
+                };
+                inner.answer_task("fiction-pilot", &answer).unwrap();
+                if answer.choice.as_deref() == Some("continue_wait") {
+                    let resumed = inner.jobs.values().find(|job| job.parent == id).unwrap();
+                    assert_eq!(resumed.runner, target);
+                    assert!(resumed.life == Life::Queued);
+                    assert!(resumed.offline_since_ms.unwrap() >= now);
+                    let resumed_id = resumed.id.clone();
+                    inner.cancel_job("fiction-pilot", &resumed_id).unwrap();
+                }
+                assert_eq!(
+                    crate::jobs::task::load(&data, &record.id).unwrap().status,
+                    crate::jobs::task::TaskStatus::Cancelled
+                );
             }
         }
         hub.shutdown().await;
@@ -3830,6 +3940,153 @@ mod runner_selection_tests {
             assert_ne!(inner.jobs[&id].runner, target);
             assert_eq!(inner.jobs[&id].depends_on, ["fiction-dependency"]);
             assert!(inner.jobs[&id].life == Life::Queued);
+        }
+
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_queue_jobs_cancel_legacy_preserves_original_log_and_other_jobs() {
+        let hub = hub().await;
+        let data;
+        let id;
+        let other;
+        let original_log;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            join_editor(&mut inner, "fiction-copper");
+            crate::client::device::save_linked_devices(&data, vec!["fiction-indigo".into()])
+                .unwrap();
+            let target = crate::protocol::device_agent_target("*", "fiction-indigo", RUMI);
+            id = inner
+                .assign(
+                    &target,
+                    Scope::Room,
+                    "fiction-pilot",
+                    None,
+                    "legacy offline identity @fiction-worker".into(),
+                    AskFlags::task(None),
+                )
+                .unwrap();
+            other = inner
+                .assign(
+                    &target,
+                    Scope::Room,
+                    "fiction-pilot",
+                    None,
+                    "other legacy job".into(),
+                    AskFlags::task(None),
+                )
+                .unwrap();
+            assert!(crate::jobs::task::owner(&data, &id).is_none());
+            assert!(inner.cancel_job("fiction-stranger", &id).is_err());
+            assert_eq!(crate::cli::active_running_jobs(&data), 0);
+            original_log = std::fs::read(data.join("log/jobs")).unwrap();
+        }
+        assert_eq!(
+            crate::jobs_cli::cancel(&[
+                id.clone(),
+                "--data".into(),
+                data.display().to_string(),
+                "--port".into(),
+                hub.addr.port().to_string(),
+            ])
+            .await,
+            0
+        );
+        {
+            let inner = hub.inner.lock().await;
+            assert!(!inner.jobs.contains_key(&id));
+            assert!(inner.jobs.contains_key(&other));
+            assert!(std::fs::read(data.join("log/jobs"))
+                .unwrap()
+                .starts_with(&original_log));
+            let rows = crate::jobs::query(
+                &data,
+                &crate::jobs::JobQuery {
+                    id: Some(id.clone()),
+                    limit: 1,
+                },
+            );
+            assert_eq!(rows[0].result, STOPPED);
+            assert_eq!(rows[0].phase, "error");
+            assert!(rows[0].task.contains("legacy offline identity"));
+            assert!(crate::jobs::task::owner(&data, &id).is_none());
+            assert!(!super::super::scheduler::load_queue(&data)
+                .unwrap()
+                .contains_key(&id));
+        }
+        assert_eq!(
+            crate::jobs_cli::cancel(&[
+                id,
+                "--data".into(),
+                data.display().to_string(),
+                "--port".into(),
+                hub.addr.port().to_string(),
+            ])
+            .await,
+            0
+        );
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_queue_jobs_cancel_one_inflight_preserves_same_task_successor() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let runner = join_editor(&mut inner, "fiction-copper");
+            let target = crate::protocol::device_agent_target("*", "fiction-copper", RUMI);
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.loop_on = false;
+            let id = inner
+                .assign(
+                    &target,
+                    Scope::Room,
+                    "fiction-pilot",
+                    None,
+                    "first fixture".into(),
+                    flags,
+                )
+                .unwrap();
+            assert!(inner.jobs[&id].life == Life::Inflight);
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.loop_on = false;
+            flags.parent = id.clone();
+            flags.depends_on = vec!["fiction-unfinished-dependency".into()];
+            let other = inner
+                .assign(
+                    &target,
+                    Scope::Room,
+                    "fiction-pilot",
+                    None,
+                    "same task successor".into(),
+                    flags,
+                )
+                .unwrap();
+            let owner = crate::jobs::task::owner(&data, &id).unwrap();
+            assert_eq!(
+                crate::jobs::task::owner(&data, &other).as_ref(),
+                Some(&owner)
+            );
+            inner.cancel_job("fiction-pilot", &id).unwrap();
+            assert!(inner.jobs[&id].isolated_stop);
+            inner.finish_inflight(&runner, &id, Phase::Done, "late fixture answer".into());
+            assert!(!inner.jobs.contains_key(&id));
+            assert!(inner.jobs.contains_key(&other));
+            assert_ne!(
+                crate::jobs::task::load(&data, &owner).unwrap().status,
+                crate::jobs::task::TaskStatus::Cancelled
+            );
+            inner.cancel_job("fiction-pilot", &other).unwrap();
+            assert!(!inner.jobs.contains_key(&other));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
@@ -3878,6 +4135,7 @@ mod runner_selection_tests {
                 .expect("queued job");
             if let Some(job) = inner.jobs.get_mut(&queued_id) {
                 job.accepted_ms = now_ms().saturating_sub(OFFLINE_QUEUE_WAIT_REMIND_MS_DEFAULT + 1);
+                job.offline_since_ms = Some(job.accepted_ms);
             }
             inner.apply_offline_queue_timeout(now_ms(), 1_000);
             assert!(

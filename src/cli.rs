@@ -115,7 +115,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(code);
     }
     if matches!(raw.first().map(String::as_str), Some("jobs" | "log")) {
-        let code = crate::jobs_cli::entry(&raw[1..]);
+        let code = if raw.get(1).map(String::as_str) == Some("cancel") {
+            crate::jobs_cli::cancel(&raw[2..]).await
+        } else {
+            crate::jobs_cli::entry(&raw[1..])
+        };
         std::process::exit(code);
     }
     if raw.first().map(String::as_str) == Some("stats") {

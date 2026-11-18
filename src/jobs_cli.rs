@@ -6,6 +6,91 @@ use crate::jobs::{self, Found, JobQuery, JobRecord};
 
 const DEFAULT_LIMIT: usize = 20;
 
+pub(crate) async fn cancel(args: &[String]) -> i32 {
+    match cancel_job(args).await {
+        Ok(id) => {
+            println!("job {id} 已停止");
+            0
+        }
+        Err(message) => {
+            eprintln!("rumi jobs cancel: {message}");
+            1
+        }
+    }
+}
+
+async fn cancel_job(args: &[String]) -> Result<String, String> {
+    use crate::protocol::{ClientMsg, ServerMsg};
+    use rumi_core::client::Client;
+    use std::time::Duration;
+
+    let mut host = "127.0.0.1".to_string();
+    let mut port = 8787;
+    let mut token = String::new();
+    let mut from = None;
+    let mut data = None;
+    let mut id = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--host" => host = next(&mut it, "--host")?,
+            "--port" => {
+                port = next(&mut it, "--port")?.parse().map_err(|_| "端口不对")?;
+            }
+            "--token" => token = next(&mut it, "--token")?,
+            "--from" => from = Some(next(&mut it, "--from")?),
+            "--data" => data = Some(next(&mut it, "--data")?),
+            other if other.starts_with('-') => return Err(format!("未知参数 {other}")),
+            other if id.is_none() => id = Some(other.to_string()),
+            _ => return Err("只能取消一条".into()),
+        }
+    }
+    let id = id.ok_or("缺少 ID")?;
+    let data = crate::cli::data_dir(data.as_deref());
+    let row = match jobs::find(&data, &id) {
+        Found::One(row) => row,
+        Found::None => return Err(format!("没有这条：{id}")),
+        Found::Many(_) => return Err("有多条，写完整 id".into()),
+    };
+    let from = from.unwrap_or(row.from);
+    if from.trim().is_empty() {
+        return Err("缺少 --from（找不到 job 发起人）".into());
+    }
+    // 整个连接与回执共用期限；不启动或替换 hub。
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut client = Client::connect_silent(&host, port, &token)
+            .await
+            .map_err(|error| error.to_string())?;
+        match client.recv().await {
+            Some(Ok(ServerMsg::Ok { .. })) => {}
+            Some(Ok(ServerMsg::Err { message })) => return Err(message),
+            _ => return Err("登录没有回应".into()),
+        }
+        client
+            .send(ClientMsg::JobCancel {
+                id: row.id.clone(),
+                from: Some(from),
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        loop {
+            match client.recv().await {
+                Some(Ok(ServerMsg::Sys { text, .. }))
+                    if text == format!("job {} 已停止", row.id) =>
+                {
+                    return Ok(row.id);
+                }
+                Some(Ok(ServerMsg::Err { message })) => return Err(message),
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return Err(error.to_string()),
+                None => return Err("hub 连接已关闭".into()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "hub 取消请求超时；请先查询 job 状态再重试".to_string())?
+}
+
 pub(crate) fn entry(args: &[String]) -> i32 {
     match parse(args) {
         Ok(Action::Help) => {
@@ -132,6 +217,11 @@ pub(crate) fn render_list(rows: &[JobRecord]) -> String {
         out.push_str(show_field(&row.kind));
         out.push_str("  ");
         out.push_str(show_field(&row.phase));
+        if row.phase == "queued" && row.result.contains("等待设备 ") {
+            out.push_str("（");
+            out.push_str(&row.result);
+            out.push('）');
+        }
         out.push_str("  ");
         out.push_str(&jobs::format_short(row.updated_ms));
         out.push_str("  ");
@@ -191,6 +281,7 @@ rumi jobs — 查出派发过的任务
   rumi jobs                 最近 {DEFAULT_LIMIT} 条
   rumi jobs --limit N       改条数
   rumi jobs ID              看一条。id 可以只写开头，只要能对上唯一一条
+  rumi jobs cancel ID       取消单条 job，保留原记录（支持 --host/--port/--token/--from）
   rumi jobs --data DIR      数据目录，默认 ~/.rumi，也可用 RUMI_DATA
   rumi log                  和 rumi jobs 一样
 

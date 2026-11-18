@@ -475,8 +475,11 @@ Use `rumi send --device NAME [--to AGENT] "task"` to pin execution to a device
 (`rumi-bot` by default). Names resolve against connected devices and the hub's
 `rumi device sync` table, including case-insensitive Tailscale host/DNS names.
 Unknown or ambiguous names fail before dispatch; unknown names list online devices.
-Known offline devices keep their jobs queued: Tasks shows `等待设备 NAME`, without
-falling back to another machine. The recorded execution device appears in Tasks
+Known offline devices keep their jobs queued: Tasks and `rumi jobs` show `等待设备 NAME`,
+without falling back to another machine for identity-bound or explicitly assigned jobs.
+After the offline reminder threshold these jobs become blocked, offering continue
+waiting or cancel. Queued device waits do not delay hub reload.
+The recorded execution device appears in Tasks
 and `rumi task list`. In the TUI use `/task --device NAME [@agent] 内容`
 (double-quote names containing spaces), or select a device filter in Tasks before
 adding a task; an existing `@owner/device/agent` completion also pins the device.
@@ -556,6 +559,9 @@ curl -sS -H 'Authorization: Bearer secret' \
 ## Jobs
 
 `rumi jobs` lists recent dispatches from the data directory (`~/.rumi`, or `--data` / `RUMI_DATA`). `rumi jobs ID` shows one job. `rumi log` is the same command.
+`rumi jobs cancel ID` stops a single job through the running hub, including legacy jobs
+without a task record. It appends a stopped terminal record without deleting logs.
+Connection options are `--host`, `--port`, `--token`, `--from`, and `--data`.
 `rumi stats` reports fix-card quality metrics from `log/jobs` + `log/task`: first-pass rate, average rounds, average per-card token usage, and empty-loop counts. Add `--week` for weekly buckets.
 
 The hub appends a snapshot to `log/jobs` when a job is queued, starts, finishes, or is cleared. `log/chat` and `hist.json` are left as they are. `hist.json` only keeps the latest room and DM lines and does not store the task text on the job, so the index is the record you query. A finished job that predates the index still shows up when `hist.json` has its progress entry.

@@ -383,6 +383,11 @@ pub enum ClientMsg {
         runner: String,
         to: Option<String>,
     },
+    JobCancel {
+        id: String,
+        #[serde(default)]
+        from: Option<String>,
+    },
     TaskControl {
         id: String,
         action: TaskAction,
