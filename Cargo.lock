@@ -1321,6 +1321,7 @@ dependencies = [
  "png 0.17.16",
  "ratatui",
  "reqwest",
+ "ring",
  "rumi-core",
  "semver",
  "serde",

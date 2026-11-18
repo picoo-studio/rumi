@@ -1,4 +1,5 @@
 mod agent;
+pub mod aide;
 mod cli;
 mod client;
 mod cron_cli;

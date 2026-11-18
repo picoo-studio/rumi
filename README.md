@@ -6,6 +6,34 @@ The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (
 
 HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow the permissions allowlist below.
 
+## 原生 AIDE HTTP 客户端（库内）
+
+`rumi::aide::Client` 直接调用 AIDE HTTP API，不依赖 max-bridge MCP。
+本期仅提供分页 `list_workspace_sessions` 与 `get_chat_message_history`；
+不注册新工具、不创建会话，也不改变现有 `aide_poll` 的 MCP 调用。
+历史消息保留原始嵌套 JSON，不在这一层归并事件或推断状态。
+
+本机 `~/.rumi/aide.json`（不随任务或 MCP 配置同步）：
+
+```json
+{"url":"https://api.example.invalid","workspace":"fictional-workspace","tenant":"fictional-tenant","portfolio":"fictional-portfolio","key_file":"aide-key.json"}
+```
+
+`url` 是 API 的 HTTPS origin，无路径、查询、用户信息；仅回环 IP 允许 HTTP。
+相对 `key_file` 以配置文件目录为基准，绝对路径也可；不展开 `~`。
+密钥文件是 JSON，必须含非空字符串 `token` 与 `app_key`（HTTP HMAC-SHA256
+签名密钥），由使用者仅在本机填写，建议权限 `0600`。不要将密钥放进
+`aide.json`、任务正文、聊天、日志或版本库；配置拒绝未声明字段。
+`portfolio` 保留为后续创建会话的配置，本期只读接口不发送该字段。
+
+库调用：`Client::configured()` 加载默认路径、超时 30 秒；也可
+`Config::from_file(path)` 后 `Client::new(config, timeout)` 指定路径和正数超时。
+列表页码从 1 开始、每页 1–100，历史每页 1–200；翻页由调用者控制。
+每次调用只发一次 HTTP 请求，不自动重试；禁用重定向以防凭据转发。
+配置、密钥、超时、网络、HTTP、业务失败及无效响应分别显式返回错误；
+错误不包含上游正文、URL 或凭据。测试仅使用回环 mock 与虚构身份：
+`cargo test --locked aide::tests`，构建：`cargo build`。
+
 ## 待确认出站通知
 
 Hub 本机数据目录的 `~/.rumi/notify.json` 可配置待确认 webhook（指定
