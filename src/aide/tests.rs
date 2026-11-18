@@ -249,6 +249,63 @@ async fn aide_reads_history_without_losing_nested_events() {
 }
 
 #[tokio::test]
+async fn aide_read_session_paginates_and_keeps_capped_history_pending() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    let fixture = Fixture::new();
+    for total in [2, 51] {
+        let pages = Arc::new(AtomicU64::new(0));
+        let calls = pages.clone();
+        let router = Router::new().route(
+            "/v3/max/orca/public/session/:method",
+            post(move |uri: OriginalUri, body: Bytes| {
+                let calls = calls.clone();
+                async move {
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    let data = if uri.0.path().ends_with("/listWorkspaceSessions") {
+                        assert_eq!(request["request"]["sessionIds"], json!(["fictional-session"]));
+                        json!({"sessions":[{"sessionId":"fictional-session","status":"IDLE"}],"total":1})
+                    } else {
+                        assert!(uri.0.path().ends_with("/getChatMessageHistory"));
+                        let page = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        assert_eq!(request["request"]["page"], page);
+                        assert_eq!(request["request"]["size"], 200);
+                        let events = if page == 1 {
+                            json!([
+                                {"event":{"type":"ai_message","message":"fictional result","timestamp":2}},
+                                {"event":{"type":"state","state":"IDLE","timestamp":3}}
+                            ])
+                        } else {
+                            json!([{"event":{"type":"state","state":"RUNNING","timestamp":1}}])
+                        };
+                        json!({"messages":[{"seq":9999,"content":{"type":"chat:msg","payload":events}}],"total":total})
+                    };
+                    axum::Json(json!({"code":1,"data":data}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = fixture.client(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_aide_session("fictional-session", 1),
+        )
+        .await;
+        server.abort();
+        let result = result.unwrap().unwrap();
+        assert_eq!(pages.load(Ordering::SeqCst), total.min(50));
+        assert_eq!(result["history_pending"], total > 50);
+        assert_eq!(result["last_ai_message"], "fictional result");
+        assert_eq!(result["last_seq"], 3);
+        assert_eq!(result["events"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn aide_string_success_code_and_empty_list() {
     let fixture = Fixture::new();
     let mut gateway = Gateway::new(

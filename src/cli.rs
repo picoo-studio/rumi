@@ -93,6 +93,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(code);
     }
     if raw.first().map(String::as_str) == Some("aide") {
+        if crate::aide::cli::is_read(&raw[1..]) {
+            return crate::aide::cli::entry(&raw[1..]).await;
+        }
         let mut args = vec!["--type".to_string(), "aide".to_string()];
         args.extend_from_slice(&raw[1..]);
         let code = crate::client::send::entry(&args).await;
@@ -502,6 +505,9 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, String> {
+    if raw.first().map(String::as_str) == Some("aide") && crate::aide::cli::is_read(&raw[1..]) {
+        return Ok(raw);
+    }
     let Some(command @ ("send" | "fix" | "aide" | "task" | "cron")) =
         raw.first().map(String::as_str)
     else {
@@ -719,6 +725,8 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi send [选项] TEXT 派发任务，默认等待执行完成
   rumi fix  [选项] TEXT 修复卡（等价于 send --type fix）
   rumi aide [选项] TEXT AIDE 卡（等价于 send --type aide）
+  rumi aide sessions   原生 HTTP 列会话（不连接 Hub）
+  rumi aide show ID    原生 HTTP 读历史，可加 --since TIMESTAMP
 
 命令
   rumi task             查看、控制任务；--help 查看参数
@@ -1707,6 +1715,21 @@ mod tests {
         let mut raw: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
         raw.extend(["--data".into(), data.to_string_lossy().into_owned()]);
         client_args_with_preferred_hub(raw)
+    }
+
+    #[test]
+    fn aide_cli_reads_do_not_load_or_inject_preferred_hub() {
+        let data = crate::test_util::scratch();
+        std::fs::write(data.join("prefer-hub.json"), "{").unwrap();
+        for flags in [
+            vec!["aide", "sessions"],
+            vec!["aide", "show", "fictional-session", "--since", "42"],
+        ] {
+            let mut raw = flags.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            raw.extend(["--data".into(), data.to_string_lossy().into_owned()]);
+            assert_eq!(preferred_subcommand_args(&data, &flags).unwrap(), raw);
+        }
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

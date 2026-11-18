@@ -8,6 +8,9 @@ use ring::{hmac, rand::SecureRandom};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 
+pub(crate) mod cli;
+mod read;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Config(&'static str),
@@ -119,7 +122,7 @@ pub struct Client {
     signing_key: hmac::Key,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     pub session_id: String,
@@ -129,7 +132,7 @@ pub struct Session {
     pub extra: serde_json::Map<String, Value>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 pub struct SessionPage {
     pub sessions: Vec<Session>,
     pub total: u64,

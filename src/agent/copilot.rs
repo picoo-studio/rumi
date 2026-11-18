@@ -5086,7 +5086,7 @@ else if (msg.method === "session.create") {
     }
 
     #[tokio::test]
-    async fn aide_poll_copilot_keeps_same_session_until_reply_or_structured_block() {
+    async fn aide_poll_copilot_yields_wait_to_hub_without_occupying_slot() {
         let data = crate::test_util::scratch();
         std::fs::create_dir_all(&data).unwrap();
         for mode in ["ready", "question", "timeout"] {
@@ -5101,13 +5101,9 @@ else if (msg.method === "session.create") {
             };
             let (url, server) =
                 crate::agent::aide_poll::tests::mock_server(vec![reply], false).await;
-            let config = data.join(format!("{mode}.json"));
-            std::fs::write(
-                &config,
-                json!({"mcpServers":{"fictional-bridge":{"url":url}}}).to_string(),
-            )
-            .unwrap();
-            // A subprocess isolates MCP environment overrides from other tests and the user's configuration.
+            let home = data.join(mode);
+            crate::agent::aide_poll::tests::write_config(&home.join(".rumi"), &url);
+            // A subprocess isolates the local native config from the user's HOME.
             let output = tokio::time::timeout(
                 Duration::from_secs(15),
                 Command::new(std::env::current_exe().unwrap())
@@ -5118,7 +5114,7 @@ else if (msg.method === "session.create") {
                         "--nocapture",
                     ])
                     .env("RUMI_TEST_AIDE_MODE", mode)
-                    .env("COPILOT_MCP_CONFIG", &config)
+                    .env("HOME", &home)
                     .env("NO_PROXY", "127.0.0.1")
                     .kill_on_drop(true)
                     .output(),
@@ -5139,7 +5135,7 @@ else if (msg.method === "session.create") {
     }
 
     #[tokio::test]
-    #[ignore = "isolated child of aide_poll_copilot_keeps_same_session_until_reply_or_structured_block"]
+    #[ignore = "isolated child of aide_poll_copilot_yields_wait_to_hub_without_occupying_slot"]
     async fn aide_poll_copilot_child() {
         let mode = std::env::var("RUMI_TEST_AIDE_MODE").expect("requires parent test");
         let bin = write_mock(&rpc_script(
@@ -5181,31 +5177,44 @@ else if (msg.method === "session.create") {
             .unwrap();
         engine.kill();
         std::fs::remove_file(bin).unwrap();
-        if mode == "ready" {
-            assert!(result.contains("fictional final") && !result.contains("waiting\n"));
-        } else {
-            assert!(matches!(
-                crate::agent::job_loop::review(&crate::agent::job_loop::Input {
-                    text: &result,
-                    failed: false,
-                    loop_on: true,
-                    iter: 1,
-                    max: 4,
-                    review: false,
-                    source_status: None
-                }),
-                crate::agent::job_loop::Verdict::Blocked { .. }
-            ));
-            assert_eq!(
-                crate::agent::job_loop::question(&result).unwrap().is_some(),
-                mode == "question"
-            );
-        }
+        let (request, marker) = crate::agent::job_loop::aide_wait_request(&result)
+            .unwrap()
+            .expect("Copilot must yield the explicit wait to Hub");
         let mut occupied = false;
         while let Ok(event) = rx.try_recv() {
             occupied |= matches!(event, Ev::Execution(crate::protocol::ExecutionState::ToolWait { ref tool, .. }) if tool == "AIDE 内建等待");
         }
-        assert!(occupied);
+        assert!(!occupied, "AIDE wait must not occupy the Copilot slot");
+        let mut wait = crate::agent::aide_poll::HubWait::new(request, marker);
+        loop {
+            match crate::agent::aide_poll::hub_poll(&mut wait).await.unwrap() {
+                crate::agent::aide_poll::HubPollOutcome::Ready { value, .. } => {
+                    assert_eq!(mode, "ready");
+                    assert_eq!(value["last_ai_message"], "fictional result");
+                    break;
+                }
+                crate::agent::aide_poll::HubPollOutcome::Blocked { text, receipt } => {
+                    assert_ne!(mode, "ready");
+                    assert_eq!(
+                        crate::agent::job_loop::question(&text).unwrap().is_some(),
+                        mode == "question"
+                    );
+                    assert_eq!(
+                        receipt["outcome"],
+                        if mode == "question" {
+                            "question"
+                        } else {
+                            "timeout"
+                        }
+                    );
+                    break;
+                }
+                crate::agent::aide_poll::HubPollOutcome::Waiting { .. } => {
+                    assert_eq!(mode, "timeout");
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                }
+            }
+        }
     }
 
     /// Explicit opt-in: compares eight real, read-only tasks on the same model.

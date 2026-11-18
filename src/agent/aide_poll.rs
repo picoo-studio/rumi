@@ -26,7 +26,8 @@ struct Receipt {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     session_id: String,
-    server: String,
+    #[serde(default, rename = "server", skip_serializing)]
+    _legacy_server: Option<String>,
     since: u64,
     timeout_ms: u64,
     intervals_ms: Vec<u64>,
@@ -40,8 +41,10 @@ impl Request {
     pub(crate) fn parse(value: Value) -> Result<Self, String> {
         let request: Self = serde_json::from_value(value)
             .map_err(|error| format!("AIDE 内建等待参数不合法：{error}"))?;
+        if request.env.is_some() || request.tenant_code.is_some() {
+            return Err("AIDE 原生读取只使用本机 aide.json，不接受 env/tenant_code 覆盖".into());
+        }
         if !valid_session(&request.session_id)
-            || request.server.trim().is_empty()
             || request.timeout_ms == 0
             || request.intervals_ms.is_empty()
             || request.intervals_ms.contains(&0)
@@ -49,7 +52,7 @@ impl Request {
                 .checked_add(Duration::from_millis(request.timeout_ms))
                 .is_none()
         {
-            return Err("AIDE 内建等待须提供会话、MCP server、正数时限及非空正数退避间隔".into());
+            return Err("AIDE 内建等待须提供会话、正数时限及非空正数退避间隔".into());
         }
         Ok(request)
     }
@@ -124,168 +127,6 @@ impl HubWait {
     }
 }
 
-struct Bridge {
-    client: reqwest::Client,
-    url: String,
-    headers: reqwest::header::HeaderMap,
-    session: Option<String>,
-    id: u64,
-}
-
-impl Bridge {
-    fn configured(server: &str) -> Result<Self, String> {
-        let path = crate::client::device::managed_mcp_config_path()
-            .ok_or("AIDE 等待缺少 MCP 配置路径（~/.rumi/mcp.json 或 COPILOT_MCP_CONFIG）")?;
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| format!("MCP 配置读取失败：{}", error.kind()))?;
-        let config: Value = serde_json::from_str(&text).map_err(|_| "MCP 配置 JSON 不合法")?;
-        let config = config
-            .get("mcpServers")
-            .or_else(|| config.get("servers"))
-            .and_then(|servers| servers.get(server))
-            .ok_or("MCP 配置缺少指定 server")?;
-        let url = config["url"]
-            .as_str()
-            .ok_or("AIDE 内建等待要求 HTTP MCP server")?;
-        let parsed = reqwest::Url::parse(url).map_err(|_| "MCP 地址不合法")?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err("AIDE 内建等待只支持 HTTP(S) MCP server".into());
-        }
-        let mut headers = reqwest::header::HeaderMap::new();
-        if let Some(value) = config.get("headers") {
-            for (name, value) in value.as_object().ok_or("MCP headers 必须为对象")? {
-                headers.insert(
-                    reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                        .map_err(|_| "MCP header 名不合法")?,
-                    value
-                        .as_str()
-                        .ok_or("MCP header 值必须为字符串")?
-                        .parse()
-                        .map_err(|_| "MCP header 值不合法")?,
-                );
-            }
-        }
-        Ok(Self {
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|_| "MCP HTTP client 初始化失败")?,
-            url: url.into(),
-            headers,
-            session: None,
-            id: 0,
-        })
-    }
-
-    async fn rpc(
-        &mut self,
-        method: &str,
-        params: Value,
-        notification: bool,
-    ) -> Result<Value, String> {
-        self.id += 1;
-        let mut body = json!({"jsonrpc":"2.0", "method":method, "params":params});
-        if !notification {
-            body["id"] = json!(self.id);
-        }
-        let mut request = self
-            .client
-            .post(&self.url)
-            .headers(self.headers.clone())
-            .header("accept", "application/json, text/event-stream")
-            .json(&body);
-        if let Some(session) = &self.session {
-            request = request.header("mcp-session-id", session);
-        }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|_| "MCP 请求失败（连接或传输错误）")?;
-        if !response.status().is_success() {
-            return Err(format!("MCP HTTP {}", response.status().as_u16()));
-        }
-        if let Some(session) = response.headers().get("mcp-session-id") {
-            self.session = Some(
-                session
-                    .to_str()
-                    .map_err(|_| "MCP session header 不合法")?
-                    .into(),
-            );
-        }
-        if notification {
-            return Ok(Value::Null);
-        }
-        let mut buffer = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| "MCP 响应读取失败")? {
-            buffer.extend_from_slice(&chunk);
-            let Ok(text) = std::str::from_utf8(&buffer) else {
-                continue;
-            };
-            for text in std::iter::once(text).chain(
-                text.lines()
-                    .filter_map(|line| line.strip_prefix("data:").map(str::trim)),
-            ) {
-                if let Ok(value) = serde_json::from_str::<Value>(text) {
-                    if value["id"] != self.id {
-                        continue;
-                    }
-                    if value.get("error").is_some() || value["result"]["isError"] == true {
-                        return Err("MCP 返回业务错误；未重发写操作".into());
-                    }
-                    return value
-                        .get("result")
-                        .cloned()
-                        .ok_or("MCP 响应缺少 result".into());
-                }
-            }
-        }
-        Err("MCP 响应缺少匹配的 JSON-RPC result".into())
-    }
-
-    async fn initialize(&mut self) -> Result<(), String> {
-        self.rpc(
-            "initialize",
-            json!({
-                "protocolVersion":"2024-11-05", "capabilities":{},
-                "clientInfo":{"name":"rumi", "version":env!("CARGO_PKG_VERSION")}
-            }),
-            false,
-        )
-        .await?;
-        self.rpc("notifications/initialized", json!({}), true)
-            .await?;
-        Ok(())
-    }
-
-    async fn read(&mut self, request: &Request, since: u64) -> Result<Value, String> {
-        let mut args = json!({"session_id":request.session_id, "since":since});
-        for (key, value) in [("env", &request.env), ("tenant_code", &request.tenant_code)] {
-            if let Some(value) = value {
-                args[key] = json!(value);
-            }
-        }
-        let result = self
-            .rpc(
-                "tools/call",
-                json!({"name":"get_aide_session", "arguments":args}),
-                false,
-            )
-            .await?;
-        let text = result["content"]
-            .as_array()
-            .ok_or("MCP 响应缺少 content")?
-            .iter()
-            .filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let value: Value = serde_json::from_str(&text).map_err(|_| "AIDE 响应 JSON 不合法")?;
-        if value.get("error").is_some_and(|error| !error.is_null()) || value["ok"] == false {
-            return Err("AIDE 返回业务错误；未重发写操作".into());
-        }
-        Ok(value)
-    }
-}
-
 fn blocked(
     marker: &Value,
     request: &Request,
@@ -322,66 +163,67 @@ pub(crate) async fn wait(
     marker: &Value,
     tx: &mpsc::Sender<super::copilot::Ev>,
 ) -> Result<WaitResult, String> {
-    let policy = crate::agent::perm::load(crate::data_dir());
-    use crate::agent::perm::PermissionPolicy;
-    if !policy.allow(&format!("{}-get_aide_session", request.server)) {
-        return Err("AIDE get_aide_session 未获授权".into());
-    }
-    let bridge = Bridge::configured(&request.server)?;
+    let bridge = crate::aide::Client::configured().map_err(|error| error.to_string())?;
     wait_with_bridge(request, marker, tx, bridge).await
 }
 
 pub(crate) async fn hub_poll(wait: &mut HubWait) -> Result<HubPollOutcome, String> {
-    let policy = crate::agent::perm::load(crate::data_dir());
-    use crate::agent::perm::PermissionPolicy;
-    if !policy.allow(&format!("{}-get_aide_session", wait.request.server)) {
-        let receipt = Receipt {
-            session_id: wait.request.session_id.clone(),
-            elapsed_ms: crate::protocol::now_ms().saturating_sub(wait.started_ms),
-            timeout_ms: wait.request.timeout_ms,
-            polls: wait.polls,
-            last_seq: wait.since,
-            outcome: "failed".into(),
-        };
-        return Ok(HubPollOutcome::Blocked {
-            text: blocked(
-                &wait.marker,
-                &wait.request,
-                &receipt,
-                "AIDE get_aide_session 未获授权",
-                None,
-            )?,
-            receipt: serde_json::to_value(receipt).map_err(|error| error.to_string())?,
-        });
+    let elapsed = crate::protocol::now_ms().saturating_sub(wait.started_ms);
+    if elapsed >= wait.request.timeout_ms {
+        return hub_timeout(wait, elapsed);
     }
-    let mut bridge = Bridge::configured(&wait.request.server)?;
-    bridge.initialize().await?;
+    let bridge = crate::aide::Client::configured().map_err(|error| error.to_string())?;
+    hub_poll_with_client(wait, &bridge).await
+}
+
+fn hub_timeout(wait: &HubWait, elapsed_ms: u64) -> Result<HubPollOutcome, String> {
+    let receipt = Receipt {
+        session_id: wait.request.session_id.clone(),
+        elapsed_ms,
+        timeout_ms: wait.request.timeout_ms,
+        polls: wait.polls,
+        last_seq: wait.since,
+        outcome: "timeout".into(),
+    };
+    Ok(HubPollOutcome::Blocked {
+        text: blocked(
+            &wait.marker,
+            &wait.request,
+            &receipt,
+            &format!(
+                "AIDE 等待超过配置上限 {}ms，仍无已确认有效回复；未重发或停止远端会话",
+                wait.request.timeout_ms
+            ),
+            None,
+        )?,
+        receipt: serde_json::to_value(receipt).map_err(|error| error.to_string())?,
+    })
+}
+
+async fn hub_poll_with_client(
+    wait: &mut HubWait,
+    bridge: &crate::aide::Client,
+) -> Result<HubPollOutcome, String> {
     let now = Instant::now();
     let elapsed_ms = crate::protocol::now_ms().saturating_sub(wait.started_ms);
     if elapsed_ms >= wait.request.timeout_ms {
-        let receipt = Receipt {
-            session_id: wait.request.session_id.clone(),
-            elapsed_ms,
-            timeout_ms: wait.request.timeout_ms,
-            polls: wait.polls,
-            last_seq: wait.since,
-            outcome: "timeout".into(),
-        };
-        return Ok(HubPollOutcome::Blocked {
-            text: blocked(
-                &wait.marker,
-                &wait.request,
-                &receipt,
-                &format!(
-                    "AIDE 等待超过配置上限 {}ms，仍无已确认有效回复；未重发或停止远端会话",
-                    wait.request.timeout_ms
-                ),
-                None,
-            )?,
-            receipt: serde_json::to_value(receipt).map_err(|error| error.to_string())?,
-        });
+        return hub_timeout(wait, elapsed_ms);
     }
-    let value = bridge.read(&wait.request, wait.since).await?;
+    let remaining = Duration::from_millis(wait.request.timeout_ms - elapsed_ms);
+    let value = match tokio::time::timeout(
+        remaining,
+        bridge.get_aide_session(&wait.request.session_id, wait.since),
+    )
+    .await
+    {
+        Ok(value) => value.map_err(|error| error.to_string())?,
+        Err(_) => {
+            return hub_timeout(
+                wait,
+                crate::protocol::now_ms().saturating_sub(wait.started_ms),
+            );
+        }
+    };
     wait.polls = wait.polls.saturating_add(1);
     if let Some(cursor) = value.get("last_seq") {
         wait.since = cursor
@@ -449,7 +291,7 @@ async fn wait_with_bridge(
     request: &Request,
     marker: &Value,
     tx: &mpsc::Sender<super::copilot::Ev>,
-    mut bridge: Bridge,
+    bridge: crate::aide::Client,
 ) -> Result<WaitResult, String> {
     let started = Instant::now();
     let deadline = started + Duration::from_millis(request.timeout_ms);
@@ -462,14 +304,16 @@ async fn wait_with_bridge(
         outcome: "waiting".into(),
     };
     let polling = async {
-        bridge.initialize().await?;
         let mut since = request.since;
         loop {
             if Instant::now() >= deadline {
                 receipt.elapsed_ms = started.elapsed().as_millis() as u64;
                 return expired(marker, request, &mut receipt, tx).await;
             }
-            let value = bridge.read(request, since).await?;
+            let value = bridge
+                .get_aide_session(&request.session_id, since)
+                .await
+                .map_err(|error| error.to_string())?;
             receipt.polls += 1;
             if let Some(cursor) = value.get("last_seq") {
                 let cursor = cursor
@@ -718,18 +562,37 @@ pub(crate) mod tests {
     async fn bridge(
         replies: Vec<Value>,
         stall: bool,
-    ) -> (Bridge, tokio::task::JoinHandle<Vec<Value>>) {
+    ) -> (crate::aide::Client, tokio::task::JoinHandle<Vec<Value>>) {
         let (url, server) = mock_server(replies, stall).await;
-        (
-            Bridge {
-                client: reqwest::Client::builder().no_proxy().build().unwrap(),
-                url,
-                headers: Default::default(),
-                session: None,
-                id: 0,
-            },
-            server,
+        let data = crate::test_util::scratch();
+        let config = write_config(&data, &url);
+        let client = crate::aide::Client::new(
+            crate::aide::Config::from_file(&config).unwrap(),
+            Duration::from_secs(5),
         )
+        .unwrap();
+        std::fs::remove_dir_all(data).unwrap();
+        (client, server)
+    }
+
+    pub(crate) fn write_config(data: &Path, url: &str) -> std::path::PathBuf {
+        std::fs::create_dir_all(data).unwrap();
+        std::fs::write(
+            data.join("key.json"),
+            r#"{"token":"fictional-token","app_key":"fictional-key"}"#,
+        )
+        .unwrap();
+        let path = data.join("aide.json");
+        std::fs::write(
+            &path,
+            json!({
+                "url":url, "workspace":"fictional", "tenant":"fictional",
+                "portfolio":"fictional", "key_file":"key.json"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        path
     }
 
     pub(crate) async fn mock_server(
@@ -765,30 +628,44 @@ pub(crate) mod tests {
                 };
                 let request: Value =
                     serde_json::from_slice(&bytes[body_start..body_start + size]).unwrap();
-                let method = request["method"].as_str().unwrap();
-                if method == "notifications/initialized" {
-                    stream.write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await.unwrap();
-                    continue;
-                }
-                let result = if method == "initialize" {
-                    json!({"protocolVersion":"2024-11-05", "capabilities":{}})
+                let path = String::from_utf8_lossy(&bytes[..body_start])
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                let reply = &replies[poll.min(replies.len() - 1)];
+                let result = if path.contains("/listWorkspaceSessions ") {
+                    json!({"sessions":[{
+                        "sessionId":"fictional-session", "status":reply["effective_state"]
+                    }], "total":1})
                 } else {
-                    assert_eq!(method, "tools/call");
-                    assert_eq!(request["params"]["name"], "get_aide_session");
-                    requests.push(request["params"]["arguments"].clone());
+                    assert!(path.contains("/getChatMessageHistory "));
+                    assert_eq!(request["request"]["sessionId"], "fictional-session");
+                    requests.push(request["request"].clone());
                     if stall {
                         std::future::pending::<()>().await;
                     }
-                    let reply = &replies[poll.min(replies.len() - 1)];
                     poll += 1;
-                    json!({"content":[{"type":"text", "text":reply.to_string()}]})
+                    let timestamp = reply["last_seq"].as_u64().unwrap_or(poll as u64);
+                    let state = if reply["history_pending"] == true {
+                        "RUNNING"
+                    } else {
+                        reply["effective_state"].as_str().unwrap()
+                    };
+                    let mut events = vec![
+                        json!({"event":{"type":"state", "state":state, "timestamp":timestamp}}),
+                        json!({"event":{"type":"ai_message", "message":reply["last_ai_message"],
+                            "timestamp":timestamp}}),
+                    ];
+                    if !reply["pending_question"].is_null() {
+                        events.push(json!({"event":{"type":"ai_question",
+                            "questions":reply["pending_question"], "timestamp":timestamp}}));
+                    }
+                    json!({"messages":[{"seq":999,"content":{"type":"chat:msg","payload":events}}],"total":1})
                 };
-                let response = json!({"jsonrpc":"2.0", "id":request["id"], "result":result});
-                // SSE is deliberately left open: the client must read the matched RPC, not wait for EOF.
-                let body = format!("data: {response}\n\n");
-                let header = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+                let body = json!({"code":1,"data":result}).to_string();
                 stream
-                    .write_all(format!("{header}{:x}\r\n{body}\r\n", body.len()).as_bytes())
+                    .write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes())
                     .await
                     .unwrap();
                 if poll >= replies.len() && !stall {
@@ -858,9 +735,9 @@ pub(crate) mod tests {
         assert_eq!(
             calls
                 .iter()
-                .map(|call| call["since"].as_u64().unwrap())
+                .map(|call| call["page"].as_u64().unwrap())
                 .collect::<Vec<_>>(),
-            [0, 7, 8, 9]
+            [1, 1, 1, 1]
         );
         let data = crate::test_util::scratch();
         task::on_job(
@@ -969,6 +846,55 @@ pub(crate) mod tests {
         assert!(question.prompt.contains("fictional-option"));
         assert!(question.id.is_empty() && question.version.is_empty());
         assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn aide_poll_hub_native_preserves_cursor_backoff_failure_and_deadline() {
+        for (status, expected) in [
+            ("RUNNING", "waiting"),
+            ("IDLE", "ready"),
+            ("ERROR", "failed"),
+        ] {
+            let (client, server) = bridge(
+                vec![json!({
+                    "effective_state":status, "last_ai_message":"fictional result","last_seq":7
+                })],
+                false,
+            )
+            .await;
+            let mut wait = HubWait::new(request(3000, vec![50]), json!({}));
+            let result = hub_poll_with_client(&mut wait, &client).await.unwrap();
+            let receipt = match result {
+                HubPollOutcome::Waiting { receipt } => {
+                    assert!(wait.next_poll_ms >= wait.started_ms + 50);
+                    receipt
+                }
+                HubPollOutcome::Ready { value, receipt } => {
+                    assert_eq!(value["last_ai_message"], "fictional result");
+                    receipt
+                }
+                HubPollOutcome::Blocked { text, receipt } => {
+                    assert!(text.contains("未完成"));
+                    receipt
+                }
+            };
+            assert_eq!(receipt["outcome"], expected);
+            assert_eq!(wait.since, 7);
+            assert_eq!(wait.polls, 1);
+            assert_eq!(server.await.unwrap().len(), 1);
+        }
+        let (client, server) = bridge(vec![json!({"effective_state":"RUNNING"})], true).await;
+        let mut wait = HubWait::new(request(80, vec![5]), json!({}));
+        let started_ms = wait.started_ms;
+        let started = Instant::now();
+        assert!(
+            matches!(hub_poll_with_client(&mut wait, &client).await.unwrap(),
+            HubPollOutcome::Blocked { receipt, .. } if receipt["outcome"] == "timeout")
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(wait.started_ms, started_ms);
+        server.abort();
+        let _ = server.await;
     }
 
     #[test]

@@ -6,12 +6,20 @@ The wire format and the chat TCP client live in `rumi-core`. The `rumi` binary (
 
 HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow the permissions allowlist below.
 
-## 原生 AIDE HTTP 客户端（库内）
+## 原生 AIDE HTTP 读路径
 
 `rumi::aide::Client` 直接调用 AIDE HTTP API，不依赖 max-bridge MCP。
-本期仅提供分页 `list_workspace_sessions` 与 `get_chat_message_history`；
-不注册新工具、不创建会话，也不改变现有 `aide_poll` 的 MCP 调用。
-历史消息保留原始嵌套 JSON，不在这一层归并事件或推断状态。
+提供分页 `list_workspace_sessions`、原始 `get_chat_message_history` 和归并
+`get_aide_session`；不注册新工具、不创建、代答或删除会话。
+`rumi aide sessions [--page N] [--size N]` 输出会话 JSON；
+`rumi aide show SESSION_ID [--since TIMESTAMP]` 输出状态及增量事件 JSON。
+这两个只读命令不连接 Hub，原有 `rumi aide [选项] TEXT` 发卡保持不变。
+Hub/执行器的 `aide_wait` 同样使用本机原生客户端，不再调用 MCP 或按 server 名授权；
+旧 `server` 字段仅兼容读取，不再使用。环境和租户只取本机配置，不接受请求覆盖。
+轮询仍不占执行槽；提问转待确认、不代答，失败与超时不算完成。
+归并按事件 timestamp 去重/推进游标（不使用 history seq），只在 IDLE、
+历史已追上且有有效 AI 正文时就绪；轮次上限不算完成。
+归并每次最多读取 50 页，未读全标记 history_pending，避免误报完成。
 
 本机 `~/.rumi/aide.json`（不随任务或 MCP 配置同步）：
 
@@ -28,7 +36,7 @@ HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow
 
 库调用：`Client::configured()` 加载默认路径、超时 30 秒；也可
 `Config::from_file(path)` 后 `Client::new(config, timeout)` 指定路径和正数超时。
-列表页码从 1 开始、每页 1–100，历史每页 1–200；翻页由调用者控制。
+列表页码从 1 开始、每页 1–100，原始历史每页 1–200；原始接口翻页由调用者控制。
 每次调用只发一次 HTTP 请求，不自动重试；禁用重定向以防凭据转发。
 配置、密钥、超时、网络、HTTP、业务失败及无效响应分别显式返回错误；
 错误不包含上游正文、URL 或凭据。测试仅使用回环 mock 与虚构身份：
