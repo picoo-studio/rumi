@@ -1128,20 +1128,37 @@ mod tests {
             "## LOOP\ncustom-loop\n",
         ] {
             let contract = loop_contract(agent);
-            assert_eq!(contract.matches(BLOCKER_CONTRACT).count(), 1);
-            assert_eq!(contract.matches(TASK_CONTRACT).count(), 1);
-            assert_eq!(contract.matches(CHECKPOINT_CONTRACT).count(), 1);
-            assert_eq!(contract.matches(ACCEPTANCE_CONTRACT.trim()).count(), 1);
-            assert!(contract.contains("已有授权且范围内的唯一可行下一步直接执行"));
+            for (name, fallback) in [
+                ("BLOCKER", BLOCKER_CONTRACT),
+                ("TASK", TASK_CONTRACT),
+                ("CHECKPOINT", CHECKPOINT_CONTRACT),
+                ("ACCEPTANCE", ACCEPTANCE_CONTRACT),
+            ] {
+                let expected = section_or_fallback(agent, name, fallback);
+                assert_eq!(contract.matches(expected.trim()).count(), 1);
+            }
             assert!(contract.contains("不设置强制人工验收关口"));
-            assert!(contract.contains("未通过、未验证或缺证据时 blocked 并保留结果"));
             assert!(contract.contains("推荐项不是默认授权"));
-            assert!(contract.contains("只有一条可行路径"));
             assert!(contract.contains("不强凑选项"));
             assert!(contract.contains("回复编号，或直接填写其他方案"));
             assert!(contract.contains("不猜编号含义"));
             assert!(contract.contains("未验收不得 done"));
         }
         assert!(loop_contract("## LOOP\ncustom-loop\n").starts_with("custom-loop\n"));
+    }
+
+    #[test]
+    fn default_rules_stay_below_half_of_the_audited_baseline() {
+        assert!(DEFAULT_AGENT.len() < 25_027 / 2);
+        let headings: Vec<_> = DEFAULT_AGENT
+            .lines()
+            .filter_map(|line| line.strip_prefix("## "))
+            .collect();
+        let mut unique = headings.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(headings.len(), unique.len());
+        let contract = loop_contract(DEFAULT_AGENT);
+        assert_eq!(contract.matches("acceptance_result=").count(), 1);
     }
 }

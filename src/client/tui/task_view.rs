@@ -1647,7 +1647,8 @@ mod tests {
                 "{rendered}"
             );
         }
-        assert_eq!(rendered.matches(" · 过").count(), 1, "{rendered}");
+        assert_eq!(rendered.matches(" · pass").count(), 1, "{rendered}");
+        assert!(!rendered.contains(" · 过"), "{rendered}");
         assert!(rendered.contains("保留摘要"), "{rendered}");
     }
 

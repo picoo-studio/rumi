@@ -77,9 +77,7 @@ impl Inner {
     }
 
     fn is_repository_card(text: &str) -> bool {
-        ["【修复卡】", "【代码修改卡】"]
-            .iter()
-            .any(|header| text.trim_start().starts_with(header))
+        crate::repo_policy::is_repository_card(text)
     }
 
     fn identity_pin_reason(&self, job: &Job) -> Option<&'static str> {

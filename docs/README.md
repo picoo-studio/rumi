@@ -8,3 +8,4 @@
 - [定时任务](plan/cron.md)
 - [证据缓存](plan/evidence-cache.md)
 - [Agent 规则同步](plan/agent-duty-git.md)
+- [rumi 规则盘点与代码边界](rumi-rules-audit.md)

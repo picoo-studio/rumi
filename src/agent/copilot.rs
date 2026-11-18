@@ -319,7 +319,10 @@ pub fn prompt_for(
     edit: bool,
 ) -> Result<String, String> {
     let identity = if edit {
-        let mut id = crate::agent::prompt::section_from(agent, "EDIT")?;
+        let mut id = crate::agent::prompt::section_from(agent, "PLAYBOOK").or_else(|_| {
+            crate::agent::prompt::section_from(crate::agent::prompt::DEFAULT_AGENT, "PLAYBOOK")
+        })?;
+        id.push_str(&crate::agent::prompt::section_from(agent, "EDIT")?);
         id.push_str(&crate::agent::intent::brief(agent)?);
         id
     } else if allow_tools {
@@ -1796,6 +1799,7 @@ impl Engine {
         let mut cmd = Command::new(bin);
         cmd.args(server_args_with_mcp(full, mcp_path.as_deref()))
             .env("TOOL_SEARCH", "true")
+            .env(crate::agent::perm::TASK_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -3743,12 +3747,11 @@ custom-context
         assert!(!room.contains("第一句要短"), "{room}");
         assert!(!room.contains("然后再调工具"), "{room}");
         let edit = prompt_for(agent, Scope::Room, "ada", "改输入框", &[], true, true).unwrap();
-        assert!(edit.contains("已经收到回复"));
         assert!(
             edit.contains("开场和工具状态由框架显示，不要重复开场"),
             "{edit}"
         );
-        assert!(edit.contains("触发："), "{edit}");
+        assert!(edit.contains("先明确落点"), "{edit}");
         assert!(!edit.contains("然后再调工具"), "{edit}");
         assert!(edit.contains("src/client/tui/composer.rs"), "{edit}");
         let missed = prompt_for(agent, Scope::Room, "ada", "写一首诗", &[], true, true).unwrap();
@@ -3770,12 +3773,11 @@ custom-context
         for scope in [Scope::Room, Scope::Dm] {
             let prompt = prompt_for(agent, scope, "ada", "继续验收", &[], true, false).unwrap();
             let prompt = crate::agent::prompt::voice_lead("max-aide", "验证预览流程") + &prompt;
-            assert!(prompt.contains(crate::agent::prompt::BLOCKER_CONTRACT));
-            assert!(prompt.contains("已有授权且范围内的唯一可行下一步直接执行"));
+            assert!(prompt.contains(&crate::agent::prompt::section_from(agent, "BLOCKER").unwrap()));
             assert!(prompt.contains("不设置强制人工验收关口"));
-            assert!(prompt.contains("未通过、未验证或缺证据时 blocked 并保留结果"));
-            assert!(prompt.contains("只有确需用户决定时"));
-            assert!(prompt.contains(crate::agent::prompt::EXECUTION_CONTRACT));
+            assert!(prompt.contains("未验收不得 done"));
+            assert!(prompt.contains("不强凑选项"));
+            assert!(prompt.contains(&crate::agent::prompt::execution_contract(agent)));
         }
     }
 

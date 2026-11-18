@@ -2198,6 +2198,16 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 || (in_steps
                     && matches!(line, Detail::Meta(t) if crate::jobs::step_summary::is_action(t)))
             {
+                let result_end = text
+                    .rsplit_once(" · ")
+                    .filter(|(_, tail)| {
+                        tail.strip_suffix('s')
+                            .is_some_and(|seconds| seconds.parse::<u64>().is_ok())
+                    })
+                    .map_or(text.len(), |(prefix, _)| prefix.len());
+                if let Some(prefix) = text[..result_end].strip_suffix(" · 过") {
+                    text = format!("{prefix} · pass{}", &text[result_end..]);
+                }
                 text = crate::jobs::step_summary::elide(&text, width);
             }
             let start = all_lines.len();
@@ -8446,11 +8456,11 @@ mod tests {
                     title: "核对虚构产物".into(),
                     status: StepStatus::Done,
                     summary: format!(
-                        "#1 · 修改文件 src/{filename} · 过\n当前：已确认差异，保留总结。"
+                        "#1 · 修改文件 src/{filename} · 过 · 3s\n当前：已确认差异，保留总结。"
                     ),
                     ..Default::default()
                 }];
-                ui.tasks.sync(vec![record]);
+                ui.tasks.sync(vec![record.clone()]);
                 open_task(&mut ui, "fiction-detail");
                 let mut terminal = Terminal::new(TestBackend::new(100, 35)).unwrap();
                 terminal
@@ -8483,8 +8493,14 @@ mod tests {
                 }
                 assert_eq!(prose, "当前：已确认差异，保留总结。");
                 assert_eq!(actions.len(), 1);
-                assert!(actions[0].contains("… · 过"), "{actions:?}");
+                assert!(actions[0].contains("… · pass · 3s"), "{actions:?}");
                 assert!(!actions[0].contains("fictional_"), "{actions:?}");
+                let rendered = super::super::tests::frame_text(&terminal);
+                assert!(rendered.contains("核对虚构产物  worker · pass"), "{rendered}");
+                assert!(!rendered.contains(" · 过"), "{rendered}");
+                let selected = ui.tasks.selected_task().unwrap();
+                assert_eq!(selected.steps[0].status, record.steps[0].status);
+                assert_eq!(selected.steps[0].summary, record.steps[0].summary);
             }
         }
     }

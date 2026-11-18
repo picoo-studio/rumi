@@ -9,6 +9,18 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 pub const FILE_NAME: &str = "permissions.json";
+pub(crate) const TASK_ENV: &str = "RUMI_TASK_EXECUTION";
+
+pub(crate) fn in_task_process() -> bool {
+    std::env::var_os(TASK_ENV).is_some()
+}
+
+pub(crate) fn task_cli_denial(args: &[String]) -> Option<String> {
+    let tokens: Vec<_> = std::iter::once("rumi".to_string())
+        .chain(args.iter().cloned())
+        .collect();
+    command_denial(&tokens).map(|message| message.replace(" shell", "命令"))
+}
 
 const MAX_BYTES: u64 = 64 * 1024;
 const MAX_RULES: usize = 64;
@@ -138,14 +150,119 @@ pub fn reply(policy: &Policy, request: &Value) -> Reply {
 
 fn hard_denial(request: &Value) -> Option<String> {
     for command in shell_commands(request) {
-        if launches_rumi_tui(&command) {
-            return Some("已拒绝 shell：任务执行者不得拉起 TUI（rumi 交互界面）".into());
-        }
-        if touches_local_hub_restart(&command) {
-            return Some("已拒绝 shell：任务执行中禁止本地 hub 重启类命令，避免触碰非官方配置".into());
+        if let Some(message) = shell_denial(&command, 0) {
+            return Some(message);
         }
     }
     None
+}
+
+fn shell_denial(command: &str, depth: usize) -> Option<String> {
+    if depth > 8 {
+        return Some("已拒绝 shell：嵌套过深，无法核对 TUI/Hub 硬约束".into());
+    }
+    let Some(commands) = shell_tokens(command) else {
+        return Some("已拒绝 shell：引号或转义不完整，无法核对 TUI/Hub 硬约束".into());
+    };
+    for tokens in commands {
+        let tokens = unwrapped_command(&tokens);
+        if let Some(message) = command_denial(tokens) {
+            return Some(message);
+        }
+        if tokens.first().is_some_and(|token| {
+            matches!(command_name(token), "sh" | "bash" | "zsh" | "dash" | "ksh")
+        }) {
+            if let Some(index) = tokens.iter().position(|token| {
+                token.starts_with('-') && !token.starts_with("--") && token[1..].contains('c')
+            }) {
+                if let Some(script) = tokens.get(index + 1) {
+                    if let Some(message) = shell_denial(script, depth + 1) {
+                        return Some(message);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn command_denial(tokens: &[String]) -> Option<String> {
+    if launches_rumi_tui(tokens) {
+        return Some("已拒绝 shell：任务执行者不得拉起 TUI（rumi 交互界面）".into());
+    }
+    if touches_local_hub_restart(tokens) {
+        return Some("已拒绝 shell：任务执行中禁止本地 hub 重启类命令，避免触碰非官方配置".into());
+    }
+    if let Some(command) = tokens.first().map(|token| command_name(token)) {
+        if matches!(command, "pkill" | "killall") {
+            return Some(
+                "已拒绝 shell：批量停止进程无法排除本地 hub，请使用已核对的非 Hub PID".into(),
+            );
+        }
+        if command == "kill" {
+            let targets = match kill_targets(&tokens[1..]) {
+                Ok(targets) => targets,
+                Err(reason) => return Some(format!("已拒绝 shell：{reason}")),
+            };
+            if !targets.is_empty() {
+                let data = crate::cli::data_dir(None);
+                let processes = match crate::client::device::collect_runtime_processes(
+                    crate::data_dir().unwrap_or(&data),
+                ) {
+                    Ok(processes) => processes,
+                    Err(error) => {
+                        return Some(format!("已拒绝 shell：无法核对本地 Hub 进程：{error}"))
+                    }
+                };
+                if processes
+                    .iter()
+                    .any(|process| process.role == "hub" && targets.contains(&process.pid))
+                {
+                    return Some("已拒绝 shell：目标 PID 属于本地 hub，任务执行者不得停止".into());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn kill_targets(args: &[String]) -> Result<Vec<u32>, &'static str> {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("-l" | "-L" | "--help")
+    ) {
+        return Ok(Vec::new());
+    }
+    let mut targets = Vec::new();
+    let mut args = args.iter().peekable();
+    if args
+        .peek()
+        .is_some_and(|arg| matches!(arg.as_str(), "-s" | "-n"))
+    {
+        args.next();
+        args.next().ok_or("kill 缺少信号参数")?;
+    } else if args
+        .peek()
+        .is_some_and(|arg| arg.starts_with('-') && arg.as_str() != "--")
+    {
+        args.next();
+    }
+    if args.peek().is_some_and(|arg| arg.as_str() == "--") {
+        args.next();
+    }
+    for arg in args {
+        let pid = arg
+            .parse::<u32>()
+            .map_err(|_| "kill 目标不是确定的单进程 PID，无法排除本地 hub")?;
+        if pid == 0 {
+            return Err("禁止停止进程组，无法排除本地 hub");
+        }
+        targets.push(pid);
+    }
+    if targets.is_empty() {
+        return Err("kill 缺少可核对的单进程 PID");
+    }
+    Ok(targets)
 }
 
 fn shell_commands(value: &Value) -> Vec<String> {
@@ -173,7 +290,12 @@ fn is_shell_request(map: &serde_json::Map<String, Value>) -> bool {
         .into_iter()
         .flatten()
         .map(normalize)
-        .any(|value| matches!(value.as_str(), "shell" | "bash" | "powershell" | "exec" | "run"))
+        .any(|value| {
+            matches!(
+                value.as_str(),
+                "shell" | "bash" | "powershell" | "exec" | "run"
+            )
+        })
 }
 
 fn command_from_map<'a>(map: &'a serde_json::Map<String, Value>) -> Option<&'a str> {
@@ -186,21 +308,21 @@ fn command_from_map<'a>(map: &'a serde_json::Map<String, Value>) -> Option<&'a s
         })
 }
 
-fn launches_rumi_tui(command: &str) -> bool {
-    let segment = effective_shell_segment(command);
-    let tokens = shell_tokens(segment);
-    if tokens.is_empty() || tokens[0] != "rumi" {
-        return false;
-    }
+fn launches_rumi_tui(tokens: &[String]) -> bool {
     if tokens
-        .iter()
-        .any(|token| matches!(token.as_str(), "-h" | "--help" | "-v" | "-V" | "--version"))
+        .first()
+        .is_none_or(|token| command_name(token) != "rumi")
     {
         return false;
     }
-    let subcommand = first_rumi_subcommand(&tokens);
+    if rumi_help_flag(tokens)
+        || (tokens.len() == 2 && matches!(tokens[1].as_str(), "-V" | "--version"))
+    {
+        return false;
+    }
+    let subcommand = first_rumi_subcommand(tokens).map(|index| tokens[index].as_str());
     !matches!(
-        subcommand.as_deref(),
+        subcommand,
         Some(
             "serve"
                 | "runner"
@@ -218,47 +340,56 @@ fn launches_rumi_tui(command: &str) -> bool {
                 | "jobs"
                 | "log"
                 | "agent"
+                | "stats"
+                | "prefs"
                 | "help"
         )
     )
 }
 
-fn touches_local_hub_restart(command: &str) -> bool {
-    let segment = effective_shell_segment(command);
-    let tokens = shell_tokens(segment);
+fn touches_local_hub_restart(tokens: &[String]) -> bool {
     if tokens.is_empty() {
         return false;
     }
-    if matches!(tokens[0].as_str(), "kill" | "pkill" | "killall")
+    if matches!(command_name(&tokens[0]), "kill" | "pkill" | "killall")
         && tokens.iter().any(|token| token.contains("rumi"))
     {
         return true;
     }
-    if tokens.iter().any(|token| token.contains("org.rumi.hub")) {
+    if tokens
+        .iter()
+        .any(|token| token.contains(crate::service_cli::HUB_LABEL))
+    {
         return true;
     }
-    if tokens[0] != "rumi" {
+    if command_name(&tokens[0]) != "rumi" {
         return false;
     }
-    if segment.contains("/reload") || segment.contains("/restart") {
+    if rumi_help_flag(tokens) {
+        return false;
+    }
+    if tokens
+        .iter()
+        .any(|token| matches!(token.as_str(), "/reload" | "/restart"))
+    {
         return true;
     }
-    let subcommand = first_rumi_subcommand(&tokens);
-    if matches!(subcommand.as_deref(), Some("serve" | "service")) {
-        return true;
+    let Some(index) = first_rumi_subcommand(tokens) else {
+        return false;
+    };
+    match tokens[index].as_str() {
+        "serve" | "update" => true,
+        "service" => tokens.get(index + 1).map(String::as_str) != Some("status"),
+        _ => false,
     }
-    subcommand.as_deref() == Some("update")
-        && tokens
-            .iter()
-            .any(|token| token == "--restart-runner" || token == "--restart-hub")
 }
 
-fn first_rumi_subcommand(tokens: &[String]) -> Option<String> {
+fn first_rumi_subcommand(tokens: &[String]) -> Option<usize> {
     let mut index = 1usize;
     while index < tokens.len() {
         let token = &tokens[index];
         if token == "--" {
-            return tokens.get(index + 1).cloned();
+            return tokens.get(index + 1).map(|_| index + 1);
         }
         if let Some((flag, _)) = token.split_once('=') {
             if flag.starts_with('-') {
@@ -267,61 +398,108 @@ fn first_rumi_subcommand(tokens: &[String]) -> Option<String> {
             }
         }
         if token.starts_with('-') {
-            if matches!(
-                token.as_str(),
-                "--host"
-                    | "--port"
-                    | "--http-port"
-                    | "--http-allow-ip"
-                    | "--token"
-                    | "--token-file"
-                    | "--name"
-                    | "--data"
-            ) {
+            if rumi_option_takes_value(token) {
                 index += 2;
             } else {
                 index += 1;
             }
             continue;
         }
-        return Some(token.clone());
+        return Some(index);
     }
     None
 }
 
-fn effective_shell_segment(command: &str) -> &str {
-    for segment in command.split("&&") {
-        let trimmed = segment.trim().trim_matches(';').trim();
-        if trimmed.is_empty() || is_shell_prefix(trimmed) {
-            continue;
+fn rumi_option_takes_value(token: &str) -> bool {
+    matches!(
+        token,
+        "--host"
+            | "--port"
+            | "--http-port"
+            | "--http-allow-ip"
+            | "--token"
+            | "--token-file"
+            | "--name"
+            | "--data"
+            | "--service"
+    )
+}
+
+fn rumi_help_flag(tokens: &[String]) -> bool {
+    let mut args = tokens.iter().skip(1);
+    while let Some(token) = args.next() {
+        if rumi_option_takes_value(token) {
+            args.next();
+        } else if matches!(token.as_str(), "-h" | "--help") {
+            return true;
         }
-        return trimmed;
     }
-    command.trim()
+    false
 }
 
-fn is_shell_prefix(segment: &str) -> bool {
-    let first = segment.split_whitespace().next().unwrap_or("").trim();
-    match first {
-        "cd" | "pushd" | "popd" | "source" | "." => true,
-        "export" | "unset" | "set" | "alias" | "ulimit" => true,
-        _ if segment.contains('=') && !segment.contains(char::is_whitespace) => true,
-        _ => false,
-    }
+fn command_name(token: &str) -> &str {
+    token.rsplit(['/', '\\']).next().unwrap_or(token)
 }
 
-fn shell_tokens(segment: &str) -> Vec<String> {
-    segment
-        .split_whitespace()
-        .map(|token| {
-            token
-                .trim_matches(|ch: char| {
-                    matches!(ch, '"' | '\'' | ';' | ',' | '(' | ')' | '[' | ']')
-                })
-                .to_ascii_lowercase()
-        })
-        .filter(|token| !token.is_empty())
-        .collect()
+fn unwrapped_command(mut tokens: &[String]) -> &[String] {
+    while let Some(first) = tokens.first() {
+        if first.contains('=') && !first.starts_with('-')
+            || matches!(command_name(first), "env" | "command" | "exec" | "nohup")
+        {
+            tokens = &tokens[1..];
+        } else {
+            break;
+        }
+    }
+    tokens
+}
+
+fn shell_tokens(command: &str) -> Option<Vec<Vec<String>>> {
+    let mut commands = Vec::new();
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut started = false;
+    for ch in command.chars() {
+        if escaped {
+            if ch != '\n' {
+                token.push(ch);
+            }
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            started = true;
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_some() {
+            token.push(ch);
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            started = true;
+        } else if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')') {
+            if started {
+                tokens.push(std::mem::take(&mut token));
+                started = false;
+            }
+            if matches!(ch, '\n' | ';' | '&' | '|' | '(' | ')') && !tokens.is_empty() {
+                commands.push(std::mem::take(&mut tokens));
+            }
+        } else {
+            token.push(ch);
+            started = true;
+        }
+    }
+    if escaped || quote.is_some() {
+        return None;
+    }
+    if started {
+        tokens.push(token);
+    }
+    if !tokens.is_empty() {
+        commands.push(tokens);
+    }
+    Some(commands)
 }
 
 impl Reply {
@@ -771,5 +949,95 @@ mod tests {
             &json!({"kind":"shell","fullCommandText":"rumi task list --json"}),
         );
         assert!(allowed.denial.is_none(), "{allowed:?}");
+    }
+
+    #[test]
+    fn hard_guard_checks_each_shell_command_and_absolute_paths() {
+        for command in [
+            "true && /fiction/bin/rumi",
+            "true; /fiction/bin/rumi serve",
+            "false || rumi update",
+            "printf ok\nrumi --data /fiction/data",
+            "printf ok | rumi",
+            "env FICTION_MODE=1 command /fiction/bin/rumi --data /fiction/data",
+            "/bin/bash --norc -lc 'true && /fiction/bin/rumi'",
+            "/bin/zsh -c 'rumi service install hub'",
+            "/bin/killall rumi",
+            "kill -- -42",
+            "kill 0",
+            "kill \"$FICTION_PID\"",
+        ] {
+            let denied = reply(
+                &default_policy(),
+                &json!({"kind":"shell", "fullCommandText":command}),
+            );
+            assert!(denied.denial.is_some(), "{command}");
+        }
+    }
+
+    #[test]
+    fn hard_guard_preserves_quoted_arguments_and_read_only_commands() {
+        for command in [
+            "printf '%s' 'true; rumi'",
+            "echo 'rumi serve'",
+            "/fiction/bin/rumi task list --json",
+            "env FICTION_MODE=1 /fiction/bin/rumi stats",
+            "rumi update --help",
+            "rumi service status hub",
+            "rumi --data /fiction/data service status",
+            "git status && cargo build --locked",
+        ] {
+            let allowed = reply(
+                &default_policy(),
+                &json!({"kind":"shell", "fullCommandText":command}),
+            );
+            assert!(allowed.denial.is_none(), "{command}: {allowed:?}");
+        }
+    }
+
+    #[test]
+    fn hard_guard_cli_rejects_task_tui_and_lifecycle_commands_before_startup() {
+        for args in [
+            vec![],
+            vec!["--data", "/fiction/data"],
+            vec!["--name", "--help"],
+            vec!["--data", "--version"],
+            vec!["serve", "--port", "0"],
+            vec!["service", "install", "hub"],
+            vec!["update"],
+        ] {
+            let args: Vec<_> = args.into_iter().map(str::to_string).collect();
+            assert!(
+                task_cli_denial(&args).is_some_and(|message| message.starts_with("已拒绝命令：")),
+                "{args:?}"
+            );
+        }
+        for args in [
+            vec!["--version"],
+            vec!["--help"],
+            vec!["task", "list", "--json"],
+        ] {
+            let args: Vec<_> = args.into_iter().map(str::to_string).collect();
+            assert!(task_cli_denial(&args).is_none(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn hard_guard_resolves_only_explicit_single_process_kill_targets() {
+        for (args, expected) in [
+            (vec!["-TERM", "420001"], vec![420001]),
+            (
+                vec!["-s", "TERM", "--", "420001", "420002"],
+                vec![420001, 420002],
+            ),
+            (vec!["-l"], vec![]),
+        ] {
+            let args: Vec<_> = args.into_iter().map(str::to_string).collect();
+            assert_eq!(kill_targets(&args).unwrap(), expected);
+        }
+        for args in [vec!["0"], vec!["-9", "-420001"], vec!["$FICTION_PID"]] {
+            let args: Vec<_> = args.into_iter().map(str::to_string).collect();
+            assert!(kill_targets(&args).is_err(), "{args:?}");
+        }
     }
 }

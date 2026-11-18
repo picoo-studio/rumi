@@ -169,9 +169,9 @@ fn fix_card_auto_finalize_prompt(task_id: &str, error: &str) -> String {
     format!(
         "该任务尚未满足“提交并推 main 才算完成”：{error}。\n\
 按机制自动收尾，不要直接 done：\n\
-1) 在 worktree 里仅提交本卡改动文件（不得夹带主目录他人未提交改动）。\n\
-2) 提交信息必须含任务卡号 {task_id} 与一句验收结论。\n\
-3) 执行 fetch + rebase origin/main；非快进冲突时继续重试 fetch+rebase，禁止 force push。\n\
+1) 在主目录 main 仅提交本卡改动，不建 worktree/PR、不重启、不夹带他人改动。\n\
+2) 中文提交信息必须含任务卡号 {task_id} 与一句验收结论。\n\
+3) 先 fetch，必要时 rebase origin/main；保留他人脏改动，不自动 stash；非快进先核实再恢复，禁止 force push。\n\
 4) 执行本卡定向测试与 cargo build。\n\
 5) 推送 git push origin HEAD:main。\n\
 6) 在结果回写提交 sha 与文件清单，并追加：RUMI_COMMIT {{\"sha\":\"<commit>\",\"message\":\"<subject>\",\"files\":[\"<path>\"]}}。\n\
@@ -271,28 +271,25 @@ impl Inner {
         };
         crate::jobs::task::apply_commit_receipt_from_result(&mut record, full);
         let repo = self.fix_card_repo(job);
-        if !record.commit_sha.is_empty()
-            && !record.commit_files.is_empty()
-            && record.commit_message.contains(&record.id)
-            && repo.as_ref().is_some_and(|repo| {
-                self.fix_card_git(
+        let receipt = repo
+            .as_ref()
+            .ok_or_else(|| "无法定位执行仓库".to_string())
+            .and_then(|repo| {
+                crate::repo_policy::verify_commit(
                     repo,
-                    &[
-                        "merge-base",
-                        "--is-ancestor",
-                        &record.commit_sha,
-                        "refs/remotes/origin/main",
-                    ],
+                    &record.id,
+                    &record.commit_sha,
+                    &record.commit_message,
+                    &record.commit_files,
                 )
-                .is_some()
-            })
-        {
+            });
+        if receipt.is_ok() {
             return (Verdict::Accept, false);
         }
         let (task, checkpoint) = match verdict {
             Verdict::Continue { task, checkpoint } => (task, checkpoint),
             Verdict::Pass | Verdict::Accept => (
-                fix_card_auto_finalize_prompt(&record.id, "提交尚未核实已进入 origin/main"),
+                fix_card_auto_finalize_prompt(&record.id, &receipt.unwrap_err()),
                 crate::agent::job_loop::Checkpoint::default(),
             ),
             other => return (other, false),
@@ -3943,8 +3940,10 @@ mod progress_query_tests {
                 let mut inner = hub.inner.lock().await;
                 data = inner.data.clone();
                 let (root, repo) = closeout_fixture(&mut inner);
-                let message = format!("fix({root}): fiction verification passed");
-                git(&repo, &["commit", "--allow-empty", "-m", &message]);
+                let message = format!("修复({root})：定向验收通过");
+                std::fs::write(repo.join("fiction.rs"), "after\n").unwrap();
+                git(&repo, &["add", "fiction.rs"]);
+                git(&repo, &["commit", "-m", &message]);
                 let sha = git(&repo, &["rev-parse", "HEAD"]);
                 let full = format!(
                     "结论：修复完成。\nRUMI_COMMIT {}\nRUMI_LOOP {{\"decision\":\"continue\",\"kind\":\"task\",\"task\":\"核对收尾\"}}",
