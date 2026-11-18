@@ -137,6 +137,8 @@ pub(crate) struct ChatConfig {
     pub url: String,
     pub model: String,
     pub key_file: String,
+    /// Optional llm.json override; thinking is disabled by default.
+    pub enable_thinking: bool,
 }
 
 impl Default for ChatConfig {
@@ -145,6 +147,7 @@ impl Default for ChatConfig {
             url: "https://llm-gw.maxiot-inc.com/v1/chat/completions".into(),
             model: "sh-Qwen3.8-Flash-Next-FP8".into(),
             key_file: "~/.rumi/llm.key".into(),
+            enable_thinking: false,
         }
     }
 }
@@ -183,6 +186,7 @@ pub(crate) async fn chat_completion(
         "messages": messages,
         "stream": false,
         "temperature": 0,
+        "chat_template_kwargs": {"enable_thinking": config.enable_thinking},
         "response_format": {"type": "json_object"}
     });
     if serde_json::to_vec(&payload)
@@ -382,6 +386,65 @@ mod tests {
                 model.chat_content(input).await,
                 Err(ModelError::InvalidConfiguration(_))
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_completion_defaults_thinking_off_and_respects_llm_json_override() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let data =
+            Scratch(std::env::temp_dir().join(format!("rumi-chat-{}", crate::protocol::nid())));
+        std::fs::create_dir_all(&data.0).unwrap();
+        let key = data.0.join("mock.key");
+        std::fs::write(&key, "fictional-test-key\n").unwrap();
+        assert!(!ChatConfig::default().enable_thinking);
+        for override_value in [None, Some(false), Some(true)] {
+            let expected = override_value.unwrap_or(false);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let messages = json!([{"role": "user", "content": "fictional task"}]);
+            let expected_messages = messages.clone();
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let expected_messages = expected_messages.clone();
+                    async move {
+                        assert_eq!(
+                            body,
+                            json!({
+                                "model": "fictional-model",
+                                "messages": expected_messages,
+                                "stream": false,
+                                "temperature": 0,
+                                "chat_template_kwargs": {"enable_thinking": expected},
+                                "response_format": {"type": "json_object"}
+                            })
+                        );
+                        Json(json!({"choices":[{"message":{"content":r#"{"ok":true}"#}}]}))
+                    }
+                }),
+            );
+            let mut server = tokio::task::JoinSet::new();
+            server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut input = json!({
+                "url": format!("http://{address}/v1/chat/completions"),
+                "model": "fictional-model",
+                "key_file": key
+            });
+            if let Some(value) = override_value {
+                input["enable_thinking"] = json!(value);
+            }
+            let config: ChatConfig = serde_json::from_value(input).unwrap();
+            assert_eq!(
+                chat_completion(&config, messages).await.unwrap(),
+                r#"{"ok":true}"#
+            );
+            drop(server);
         }
     }
 }
