@@ -2224,13 +2224,17 @@ mod runner_selection_tests {
     }
 
     fn join_named(inner: &mut Inner, name: &str, device: &str, editor: bool) -> String {
+        join_seat(inner, name, device, true, editor)
+    }
+
+    fn join_seat(inner: &mut Inner, name: &str, device: &str, agent: bool, editor: bool) -> String {
         inner
             .join(
                 &Outbox::new(),
                 ClientMsg::Join {
                     name: name.into(),
                     token: String::new(),
-                    agent: true,
+                    agent,
                     editor,
                     silent: false,
                     device: device.into(),
@@ -2492,11 +2496,18 @@ mod runner_selection_tests {
             let remote = join(&mut inner, "fiction-indigo");
             mount_mention_worker(&mut inner, &sender);
             mount_mention_worker(&mut inner, &remote);
+            let requester = join_seat(
+                &mut inner,
+                "fiction-requester",
+                "fiction-copper",
+                false,
+                false,
+            );
             let expected =
                 crate::protocol::device_agent_target("*", "fiction-copper", "fiction-worker");
             for runner in [None, Some("fiction-worker".into())] {
                 inner.on_client(
-                    &sender,
+                    &requester,
                     ClientMsg::Say {
                         text: format!("@fiction-worker inspect {}", nid()),
                         ask: true,
@@ -2505,7 +2516,13 @@ mod runner_selection_tests {
                     },
                 );
             }
-            task_text(&mut inner, &sender, "fiction-worker", "inspect task", &[]);
+            task_text(
+                &mut inner,
+                &requester,
+                "fiction-worker",
+                "inspect task",
+                &[],
+            );
             assert_eq!(inner.jobs.len(), 3);
             assert!(inner.jobs.values().all(|job| job.runner == expected));
             assert!(inner.jobs.values().all(|job| job_host(job) == sender));
@@ -2744,13 +2761,20 @@ mod runner_selection_tests {
             let mut inner = hub.inner.lock().await;
             data = inner.data.clone();
             let host = join(&mut inner, "fiction-copper");
+            let requester = join_seat(
+                &mut inner,
+                "fiction-requester",
+                "fiction-copper",
+                false,
+                false,
+            );
             let target = crate::protocol::device_agent_target(
                 "fiction-pilot",
                 "fiction-copper",
                 "fiction-pilot",
             );
             task(&mut inner, &host, &target, &["fiction-resource"]);
-            task(&mut inner, &host, &target, &["fiction-resource"]);
+            task(&mut inner, &requester, &target, &["fiction-resource"]);
             let id = inner
                 .jobs
                 .values()
@@ -2880,17 +2904,28 @@ mod runner_selection_tests {
                 {
                     let mut inner = hub.inner.lock().await;
                     data = inner.data.clone();
-                    let sender = join_named(&mut inner, "fiction-copper", "desk-copper", true);
+                    let local = join_named(&mut inner, "fiction-copper", "desk-copper", true);
                     let remote = join_named(&mut inner, "fiction-indigo", "desk-indigo", true);
+                    let sender =
+                        join_seat(&mut inner, "fiction-requester", "desk-copper", false, false);
                     if offline {
-                        let seat = inner.seats.get_mut(&sender).unwrap();
+                        let seat = inner.seats.get_mut(&local).unwrap();
                         seat.editor = false;
                         seat.agent = false;
                         inner.agents.remove("fiction-copper");
                     } else {
                         let target = crate::protocol::device_agent_target("*", "desk-copper", RUMI);
                         for _ in 0..crate::protocol::BACKGROUND_SLOTS {
-                            task(&mut inner, &sender, &target, &[]);
+                            inner
+                                .assign(
+                                    &target,
+                                    Scope::Room,
+                                    "fiction-requester",
+                                    None,
+                                    format!("occupied {}", nid()),
+                                    AskFlags::task(None),
+                                )
+                                .unwrap();
                         }
                     }
                     let text = format!("fiction fallback {entry} offline={offline}");
@@ -3119,7 +3154,16 @@ mod runner_selection_tests {
             );
             let target_a = crate::protocol::device_agent_target("*", "fiction-copper", RUMI);
             for _ in 0..crate::protocol::BACKGROUND_SLOTS {
-                task(&mut inner, &a, &target_a, &[]);
+                inner
+                    .assign(
+                        &target_a,
+                        Scope::Room,
+                        "fiction-requester",
+                        None,
+                        format!("occupied {}", nid()),
+                        AskFlags::task(None),
+                    )
+                    .unwrap();
             }
             inner.dispatch(
                 &a,
@@ -3410,13 +3454,20 @@ mod runner_selection_tests {
             data = inner.data.clone();
             let a = join(&mut inner, "fiction-copper");
             join(&mut inner, "fiction-indigo");
+            let requester = join_seat(
+                &mut inner,
+                "fiction-requester",
+                "fiction-copper",
+                false,
+                false,
+            );
             task(&mut inner, &a, "fiction-pilot", &["fiction-lock"]);
             let first_id = inner.jobs.values().next().unwrap().id.clone();
             assert_eq!(
                 inner.resolve_runner(Some("fiction-pilot")).unwrap(),
                 "fiction-pilot"
             );
-            task(&mut inner, &a, "", &[" fiction-lock "]);
+            task(&mut inner, &requester, "", &[" fiction-lock "]);
             assert_eq!(inner.jobs.len(), 2, "资源冲突时应入队等待，不应直接丢弃");
             let resources = vec!["fiction-lock".into()];
             assert_eq!(
