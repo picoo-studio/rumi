@@ -257,6 +257,11 @@ async fn long_task_reports_opening_real_prog_and_full_result_over_tcp() {
 
 #[tokio::test]
 async fn send_defaults_report_the_same_long_task() {
+    if !crate::test_util::isolated(
+        "client::tui::reporting_tests::send_defaults_report_the_same_long_task",
+    ) {
+        return;
+    }
     reporting_case("send").await;
 }
 
@@ -437,6 +442,8 @@ process.stdin.on("end", () => process.exit(0));
                 "127.0.0.1".into(),
                 "--port".into(),
                 hub.addr.port().to_string(),
+                "--data".into(),
+                fixture.dir.join("data").display().to_string(),
                 "--to".into(),
                 "mac".into(),
                 "核对本地输入".into(),

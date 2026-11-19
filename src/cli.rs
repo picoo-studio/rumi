@@ -1871,6 +1871,11 @@ mod tests {
 
     #[tokio::test]
     async fn preferred_hub_send_authenticates_without_explicit_token() {
+        if !crate::test_util::isolated(
+            "cli::tests::preferred_hub_send_authenticates_without_explicit_token",
+        ) {
+            return;
+        }
         use crate::protocol::ServerMsg;
         use rumi_core::client::{Client, Join};
 
@@ -2209,6 +2214,12 @@ mod tests {
 
     #[tokio::test]
     async fn configured_loopback_hub_disconnect_only_reconnects_without_spawning_local_hub() {
+        if !crate::test_util::isolated(
+            "cli::tests::configured_loopback_hub_disconnect_only_reconnects_without_spawning_local_hub",
+        ) {
+            return;
+        }
+        std::env::remove_var(crate::agent::perm::TASK_ENV);
         let dir = scratch();
         std::fs::write(
             dir.join("prefer-hub.json"),
@@ -2316,9 +2327,20 @@ mod tests {
 
     #[tokio::test]
     async fn reload_force_replaces_mismatched_exe_and_rewrites_hub_json() {
+        if !crate::test_util::isolated(
+            "cli::tests::reload_force_replaces_mismatched_exe_and_rewrites_hub_json",
+        ) {
+            return;
+        }
+        std::env::remove_var(crate::agent::perm::TASK_ENV);
         let hub_exe = std::env::var_os("RUMI_TEST_HUB_EXE")
             .map(PathBuf::from)
             .filter(|p| p.is_file())
+            .or_else(|| {
+                let exe = std::env::current_exe().unwrap();
+                let path = exe.parent()?.parent()?.join("rumi");
+                path.is_file().then_some(path)
+            })
             .or_else(|| {
                 let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/rumi");
                 p.is_file().then_some(p)

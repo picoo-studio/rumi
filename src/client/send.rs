@@ -1512,6 +1512,11 @@ mod tests {
 
     #[tokio::test]
     async fn device_selection_send_reaches_only_requested_socket_and_finishes() {
+        if !crate::test_util::isolated(
+            "client::send::tests::device_selection_send_reaches_only_requested_socket_and_finishes",
+        ) {
+            return;
+        }
         let (hub, port, dir) = boot().await;
         let mut clients = Vec::new();
         for device in ["fiction-copper", "fiction-indigo"] {
@@ -1584,6 +1589,11 @@ mod tests {
 
     #[tokio::test]
     async fn send_rumi_aliases_wait_for_canonical_results_with_source_labels() {
+        if !crate::test_util::isolated(
+            "client::send::tests::send_rumi_aliases_wait_for_canonical_results_with_source_labels",
+        ) {
+            return;
+        }
         let (hub, port, dir) = boot().await;
         let mut runner = join_runner(port, "fixture-seat", true).await;
         for alias in [crate::protocol::RUMI, "rumi", "copilot"] {
@@ -1697,6 +1707,11 @@ mod tests {
 
     #[tokio::test]
     async fn send_waits_for_the_only_runner_and_lands_in_history() {
+        if !crate::test_util::isolated(
+            "client::send::tests::send_waits_for_the_only_runner_and_lands_in_history",
+        ) {
+            return;
+        }
         let (hub, port, dir) = boot().await;
         let mut mac = join_agent(port, "mac").await;
         let opts = opts(port, &dir, "ping");
@@ -1724,6 +1739,11 @@ mod tests {
 
     #[tokio::test]
     async fn send_to_named_runner_when_several_are_online() {
+        if !crate::test_util::isolated(
+            "client::send::tests::send_to_named_runner_when_several_are_online",
+        ) {
+            return;
+        }
         let (hub, port, dir) = boot().await;
         let mut mac = join_agent(port, "mac").await;
         let _lee = join_agent(port, "lee").await;
@@ -1761,6 +1781,11 @@ mod tests {
 
     #[tokio::test]
     async fn several_runners_without_to_does_not_post() {
+        if !crate::test_util::isolated(
+            "client::send::tests::several_runners_without_to_does_not_post",
+        ) {
+            return;
+        }
         let (hub, port, dir) = boot().await;
         let _mac = join_agent(port, "mac").await;
         let _lee = join_agent(port, "lee").await;
@@ -1777,6 +1802,9 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_does_not_enter_or_leave() {
+        if !crate::test_util::isolated("client::send::tests::dispatch_does_not_enter_or_leave") {
+            return;
+        }
         let (hub, port, dir) = boot().await;
         let mut mac = join_agent(port, "mac").await;
         let opts = opts(port, &dir, "通知");
@@ -1812,6 +1840,11 @@ mod tests {
 
     #[tokio::test]
     async fn missing_runner_fails_without_a_room_line() {
+        if !crate::test_util::isolated(
+            "client::send::tests::missing_runner_fails_without_a_room_line",
+        ) {
+            return;
+        }
         let (hub, port, dir) = boot().await;
         let _mac = join_agent(port, "mac").await;
         let mut opts = opts(port, &dir, "没人");
@@ -1828,6 +1861,9 @@ mod tests {
 
     #[tokio::test]
     async fn wait_timeout_is_exit_two() {
+        if !crate::test_util::isolated("client::send::tests::wait_timeout_is_exit_two") {
+            return;
+        }
         let (hub, port, dir) = boot().await;
         let _mac = join_agent(port, "mac").await;
         let mut opts = opts(port, &dir, "别回");
@@ -1839,6 +1875,11 @@ mod tests {
 
     #[tokio::test]
     async fn no_wait_returns_after_the_say_is_in_the_room() {
+        if !crate::test_util::isolated(
+            "client::send::tests::no_wait_returns_after_the_say_is_in_the_room",
+        ) {
+            return;
+        }
         let (hub, port, dir) = boot().await;
         let mut mac = join_agent(port, "mac").await;
         let mut opts = opts(port, &dir, "先走");
@@ -1863,6 +1904,9 @@ mod tests {
 
     #[tokio::test]
     async fn dm_is_a_normal_ask_and_is_stored() {
+        if !crate::test_util::isolated("client::send::tests::dm_is_a_normal_ask_and_is_stored") {
+            return;
+        }
         let (hub, port, dir) = boot().await;
         let mut mac = join_agent(port, "mac").await;
         let mut opts = opts(port, &dir, "私信");
