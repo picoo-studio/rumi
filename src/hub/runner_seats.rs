@@ -573,7 +573,7 @@ mod tests {
                 .into_iter()
                 .find(|row| row.name == target)
                 .unwrap();
-            assert_eq!(row.cwd, data.display().to_string());
+            assert_eq!(Path::new(&row.cwd), data.canonicalize().unwrap());
         }
         let id = assign(&hub, &agent, "fiction second device").await;
         wait_for(&hub, |inner| !inner.jobs.contains_key(&id)).await;
