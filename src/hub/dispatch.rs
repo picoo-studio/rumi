@@ -1427,11 +1427,20 @@ impl Inner {
                 );
             }
         }
-        self.assign(
+        let record = crate::jobs::task::load(&self.data, &origin.id);
+        let runner = pinned_runner_parts(
             &source.runner,
+            record
+                .as_ref()
+                .map(|record| record.execution_device.as_str())
+                .unwrap_or(""),
+            crate::protocol::is_rumi(&source.runner),
+        );
+        self.assign(
+            &runner,
             scope,
             who,
-            (scope == Scope::Dm).then(|| source.runner.clone()),
+            (scope == Scope::Dm).then(|| runner.clone()),
             text,
             flags,
         )
@@ -4164,6 +4173,131 @@ mod runner_selection_tests {
                     .collect::<Vec<_>>(),
                 vec!["continue_wait", "cancel"]
             );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    fn last_err(inner: &Inner, host: &str) -> Option<String> {
+        let sent = inner.clients[host].inner.lock().unwrap();
+        sent.q.iter().rev().find_map(|frame| {
+            match serde_json::from_slice::<ServerMsg>(&frame.frame[4..]).ok()? {
+                ServerMsg::Err { message } => Some(message),
+                _ => None,
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn resume_and_continue_keep_original_device_when_same_agent_is_elsewhere() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let copper = join(&mut inner, "fiction-copper");
+            let indigo = join(&mut inner, "fiction-indigo");
+            mount_mention_worker(&mut inner, &copper);
+            mount_mention_worker(&mut inner, &indigo);
+            let pinned =
+                crate::protocol::device_agent_target("*", "fiction-indigo", "fiction-worker");
+            task_text(
+                &mut inner,
+                &indigo,
+                &pinned,
+                "在独立 worktree 修改仓库并提交",
+                &[],
+            );
+            inner.schedule();
+            let job = inner.jobs.values().next().cloned().expect("pinned job");
+            assert_eq!(job_host(&job), indigo);
+            assert_eq!(job.execution_device, "fiction-indigo");
+            let task_id = crate::jobs::task::owner(&data, &job.id).unwrap();
+            inner.archive(&job, "paused", "执行端重启/断线，进程已不在");
+            inner.jobs.remove(&job.id);
+            // 模拟已落盘但 runner 字段被写成未限定名的暂停卡。
+            let mut record = crate::jobs::task::load(&data, &task_id).unwrap();
+            record.runner = "fiction-worker".into();
+            record.execution_device = "fiction-indigo".into();
+            record.status = crate::jobs::task::TaskStatus::Paused;
+            crate::jobs::task::save(&data, &record).unwrap();
+            inner
+                .control_task(
+                    "fiction-pilot",
+                    &task_id,
+                    crate::protocol::TaskAction::Resume,
+                )
+                .unwrap();
+            let resumed = inner
+                .jobs
+                .values()
+                .find(|candidate| candidate.id != job.id)
+                .cloned()
+                .expect("resumed job");
+            assert_eq!(resumed.runner, pinned);
+            assert_eq!(job_host(&resumed), indigo);
+            assert_ne!(job_host(&resumed), copper);
+
+            // 同名 agent 多设备时，continue 也必须钉原设备。
+            let mut continued = inner.jobs.remove(&resumed.id).unwrap();
+            continued.runner = "fiction-worker".into();
+            continued.execution_device = "fiction-indigo".into();
+            let mut record = crate::jobs::task::load(&data, &task_id).unwrap();
+            record.status = crate::jobs::task::TaskStatus::Running;
+            crate::jobs::task::save(&data, &record).unwrap();
+            inner.spawn_continue(
+                &continued,
+                "继续在独立 worktree 修改仓库并提交",
+                "已完成一部分",
+                &crate::agent::job_loop::Checkpoint::default(),
+            );
+            let child = inner
+                .jobs
+                .values()
+                .find(|candidate| candidate.parent == continued.id)
+                .cloned()
+                .expect("continued job");
+            assert_eq!(child.runner, pinned);
+            assert_eq!(job_host(&child), indigo);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn in_job_same_agent_followup_without_parent_is_rejected() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let copper = join(&mut inner, "fiction-copper");
+            let indigo = join(&mut inner, "fiction-indigo");
+            mount_mention_worker(&mut inner, &copper);
+            mount_mention_worker(&mut inner, &indigo);
+            let pinned =
+                crate::protocol::device_agent_target("*", "fiction-indigo", "fiction-worker");
+            task_text(
+                &mut inner,
+                &indigo,
+                &pinned,
+                "在独立 worktree 修改仓库并提交",
+                &[],
+            );
+            inner.schedule();
+            assert_eq!(inner.jobs.len(), 1);
+            let before = inner.jobs.keys().cloned().collect::<Vec<_>>();
+            task_text(
+                &mut inner,
+                &indigo,
+                "fiction-worker",
+                "再开一张同类修复卡继续改仓库",
+                &[],
+            );
+            assert_eq!(inner.jobs.len(), 1);
+            assert_eq!(inner.jobs.keys().cloned().collect::<Vec<_>>(), before);
+            let err = last_err(&inner, &indigo).expect("rejection");
+            assert!(err.contains("父卡") && err.contains("拒绝"), "{err}");
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();

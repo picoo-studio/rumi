@@ -248,7 +248,13 @@ impl Inner {
                             && answer.choice.as_deref() == Some("continue_wait")
                     })
             });
-            if self.runner_host(&pending.runner).is_none() && !waiting_again {
+            let runner =
+                pinned_runner_parts(&pending.runner, &record.execution_device, pending.rumi);
+            if self.runner_host(&runner).is_none()
+                && !waiting_again
+                && !(crate::protocol::is_device_agent_target(&runner)
+                    && self.resolve_runner(Some(&runner)).is_ok())
+            {
                 continue;
             }
             let mut flags = AskFlags::task(pending.watch.clone());
@@ -278,7 +284,7 @@ impl Inner {
             flags.depends_on = record.depends_on.clone();
             if self
                 .assign(
-                    &pending.runner,
+                    &runner,
                     if record.scope == "room" {
                         Scope::Room
                     } else {

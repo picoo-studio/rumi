@@ -1088,6 +1088,42 @@ impl Inner {
         }
     }
 
+    fn pinned_runner_for_resume(&self, task: &crate::protocol::Task) -> String {
+        if let Some(job) = self.jobs.get(&task.job_id) {
+            return pinned_runner(job);
+        }
+        if let Some(job) = self.jobs.values().find(|job| {
+            crate::jobs::task::owner(&self.data, &job.id).as_deref() == Some(task.id.as_str())
+        }) {
+            return pinned_runner(job);
+        }
+        pinned_runner_parts(
+            &task.runner,
+            &task.execution_device,
+            crate::protocol::is_rumi(&task.runner),
+        )
+    }
+
+    fn orphan_followup_rejection(&self, name: &str, runner: &str) -> Option<String> {
+        let source = self.jobs.values().find(|job| {
+            !job.chat
+                && !job.foreground
+                && matches!(job.life, Life::Queued | Life::Inflight)
+                && job_host(job) == name
+        })?;
+        let source_agent = crate::protocol::device_agent_parts(&source.runner)
+            .map(|(_, _, agent)| agent)
+            .unwrap_or_else(|| source.runner.clone());
+        let new_agent = crate::protocol::device_agent_parts(runner)
+            .map(|(_, _, agent)| agent)
+            .unwrap_or_else(|| runner.trim().to_string());
+        if source_agent.eq_ignore_ascii_case(&new_agent) {
+            Some("任务内续跑必须带父卡 id，已拒绝无父卡的同类任务".into())
+        } else {
+            None
+        }
+    }
+
     pub(super) fn start_independent(
         &mut self,
         name: &str,
@@ -1137,6 +1173,12 @@ impl Inner {
                 return;
             }
         };
+        if !chat {
+            if let Some(message) = self.orphan_followup_rejection(name, runner) {
+                self.send_to(name, &ServerMsg::Err { message });
+                return;
+            }
+        }
         let mut flags = AskFlags::task(None);
         flags.task = !chat;
         flags.managed = !chat;
@@ -1938,7 +1980,7 @@ impl Inner {
                     );
                     RUMI.to_string()
                 } else {
-                    task.runner.clone()
+                    self.pinned_runner_for_resume(&task)
                 };
                 let (scope, peer, job_id) = (task.scope, task.peer.clone(), task.job_id.clone());
                 let id = task.id.clone();
@@ -3300,7 +3342,11 @@ impl Inner {
             }
         };
         let job = &linked;
-        if self.runner_host(&job.runner).is_none() {
+        let runner = pinned_runner(job);
+        if self.runner_host(&runner).is_none()
+            && !(crate::protocol::is_device_agent_target(&runner)
+                && self.resolve_runner(Some(&runner)).is_ok())
+        {
             self.mark_blocked(job, "执行者不在，没法继续");
             self.queue_review(job, Phase::Blocked, "执行者不在，没法继续");
             self.ack_review(job);
@@ -3590,7 +3636,7 @@ impl Inner {
                     };
                     record.pending.push(crate::jobs::task::PendingContinuation {
                         parent: parent.clone(),
-                        runner: job.runner.clone(),
+                        runner: runner.clone(),
                         text: next,
                         ready_at_ms: now_ms() + Self::continue_backoff_ms(source.iter),
                         iter: flags.iter,
@@ -3620,7 +3666,7 @@ impl Inner {
                 };
                 record.pending.push(crate::jobs::task::PendingContinuation {
                     parent: parent.clone(),
-                    runner: job.runner.clone(),
+                    runner: runner.clone(),
                     text: next,
                     ready_at_ms: now_ms() + Self::continue_backoff_ms(source.iter),
                     iter: flags.iter,
@@ -3644,14 +3690,7 @@ impl Inner {
                 return;
             }
         }
-        self.assign(
-            &job.runner,
-            job.scope,
-            &job.asker,
-            job.to.clone(),
-            next,
-            flags,
-        );
+        self.assign(&runner, job.scope, &job.asker, job.to.clone(), next, flags);
     }
 
     fn cancel_task_chain_for_followup(&mut self, task_id: &str, requester_job: &str) -> usize {
@@ -4294,9 +4333,18 @@ mod progress_query_tests {
                     .or_else(|| record.pending.first().map(|pending| pending.text.clone()))
                     .expect("should schedule auto finalize continuation");
                 assert!(followup_text.contains("按机制自动收尾"), "{followup_text}");
-                assert!(followup_text.contains("在本卡独立 worktree 修改"), "{followup_text}");
-                assert!(!followup_text.contains("主目录 main 仅提交本卡改动"), "{followup_text}");
-                assert!(!followup_text.contains("不建 worktree/PR"), "{followup_text}");
+                assert!(
+                    followup_text.contains("在本卡独立 worktree 修改"),
+                    "{followup_text}"
+                );
+                assert!(
+                    !followup_text.contains("主目录 main 仅提交本卡改动"),
+                    "{followup_text}"
+                );
+                assert!(
+                    !followup_text.contains("不建 worktree/PR"),
+                    "{followup_text}"
+                );
                 let rows = crate::jobs::query(
                     &data,
                     &crate::jobs::JobQuery {

@@ -108,6 +108,35 @@ pub(super) fn shown_runner(job: &Job) -> String {
     }
 }
 
+/// 续跑/resume 钉住原执行设备和 runner，避免按同名 agent 重新选设备。
+pub(super) fn pinned_runner(job: &Job) -> String {
+    pinned_runner_parts(&job.runner, &job.execution_device, job.rumi)
+}
+
+pub(super) fn pinned_runner_parts(runner: &str, execution_device: &str, rumi: bool) -> String {
+    if crate::protocol::is_device_agent_target(runner) {
+        return runner.to_string();
+    }
+    let device = execution_device.trim();
+    if device.is_empty() {
+        return if rumi {
+            RUMI.to_string()
+        } else {
+            runner.trim().to_string()
+        };
+    }
+    let agent = if rumi && (runner.trim().is_empty() || crate::protocol::is_rumi(runner)) {
+        RUMI
+    } else {
+        let name = runner.trim();
+        if name.is_empty() {
+            return runner.to_string();
+        }
+        name
+    };
+    crate::protocol::device_agent_target("*", device, agent)
+}
+
 pub(super) fn job_host(job: &Job) -> &str {
     if job.host.is_empty() {
         job.runner.as_str()
@@ -220,5 +249,21 @@ mod tests {
             ts: 1,
         })
         .is_some());
+    }
+
+    #[test]
+    fn pinned_runner_keeps_qualified_target_and_pins_device() {
+        assert_eq!(
+            pinned_runner_parts("*/fiction-indigo/fiction-worker", "fiction-copper", false),
+            "*/fiction-indigo/fiction-worker"
+        );
+        assert_eq!(
+            pinned_runner_parts("fiction-worker", "fiction-indigo", false),
+            crate::protocol::device_agent_target("*", "fiction-indigo", "fiction-worker")
+        );
+        assert_eq!(
+            pinned_runner_parts("fiction-worker", "", false),
+            "fiction-worker"
+        );
     }
 }
