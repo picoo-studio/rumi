@@ -565,12 +565,10 @@ impl Inner {
                 deployment,
             } => {
                 if let Some(seat) = self.seats.get_mut(name) {
-                    if seat.agent
-                        && seat.session == crate::client::runner::SESSION
-                        && matches!(
-                            update_state.as_str(),
-                            "ci_pending" | "ci_red" | "activation_pending"
-                        )
+                    if matches!(
+                        update_state.as_str(),
+                        "ci_pending" | "ci_red" | "activation_pending"
+                    )
                     {
                         self.freshness_sent
                             .retain(|(device, _)| device != &seat.device);

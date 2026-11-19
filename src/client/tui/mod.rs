@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Stdout, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -511,6 +512,16 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 crate::log_err_here(&format!("压缩结果发送失败：{e}"));
                             }
                         });
+                    }
+                } else if let ServerMsg::DeviceUpdate { sha } = msg {
+                    if opts.port != 18787 {
+                        if let Some(net) = net_tx.clone() {
+                            let data = opts.data.clone();
+                            let cwd = cwd.clone();
+                            tokio::spawn(async move {
+                                let _ = apply_freshness_update(net, data, cwd, sha).await;
+                            });
+                        }
                     }
                 } else if matches!(msg, ServerMsg::Job { .. }) {
                     let req = JobReq::from_server(msg, &ui.name).expect("job frame");
@@ -1033,6 +1044,57 @@ fn apply_update_result(ui: &mut UiState, result: Result<String, String>) {
         Ok(summary) => ui.toast = summary,
         Err(e) => ui.toast = e,
     }
+}
+
+async fn apply_freshness_update(
+    net: mpsc::Sender<ClientMsg>,
+    data: PathBuf,
+    cwd: PathBuf,
+    target: String,
+) -> Result<(), String> {
+    let local = crate::client::device::local_update_snapshot();
+    net.send(ClientMsg::DeviceStatus {
+        sha: local.sha,
+        update_state: "updating".into(),
+        update_error: String::new(),
+        deployment: None,
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let (updated, state) = tokio::task::spawn_blocking(move || {
+        let mut result = crate::update::run_target(&data, &cwd, Some(&target));
+        let state = crate::client::device::primary_repo(&cwd)
+            .and_then(|repo| crate::update::update_snapshot(&repo));
+        if result.is_ok() {
+            if let Err(error) = &state {
+                result = Err(error.clone());
+            }
+        }
+        (result, state)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    net.send(ClientMsg::DeviceStatus {
+        sha: crate::client::device::local_update_snapshot().sha,
+        update_state: match &updated {
+            Ok(_) => state
+                .as_ref()
+                .map(|state| state.state.as_str())
+                .ok()
+                .filter(|state| !state.is_empty())
+                .unwrap_or("waiting"),
+            Err(error) if error.starts_with("ci_red") => "ci_red",
+            Err(error) if error.starts_with("ci_pending") => "ci_pending",
+            Err(error) if error.starts_with("activation_pending") => "activation_pending",
+            Err(_) => "failed",
+        }
+        .into(),
+        update_error: updated.as_ref().err().cloned().unwrap_or_default(),
+        deployment: None,
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    updated.map(|_| ())
 }
 
 fn drop_latest_aide_preview(ui: &mut UiState) -> bool {

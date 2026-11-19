@@ -19,19 +19,28 @@ pub(super) struct Probe {
 impl Inner {
     pub(super) fn apply_freshness(&mut self, sha: &str, ci: crate::update::CiState) {
         self.freshness_ci.clear();
-        let mut devices: Vec<_> = self
-            .seats
-            .iter()
-            .filter(|(key, seat)| {
-                self.clients.contains_key(*key)
-                    && seat.agent
-                    && seat.session == crate::client::runner::SESSION
-                    && crate::client::device::device_has_role(&self.data, &seat.device, "rumi-dev")
-            })
-            .map(|(key, seat)| (seat.device.clone(), key.clone()))
+        let mut routed: HashMap<String, (String, bool, u64)> = HashMap::new();
+        for (key, seat) in self.seats.iter().filter(|(key, seat)| {
+            self.clients.contains_key(*key)
+                && crate::client::device::device_has_role(&self.data, &seat.device, "rumi-dev")
+        }) {
+            let preferred = seat.agent && seat.session == crate::client::runner::SESSION;
+            let replace = match routed.get(&seat.device) {
+                None => true,
+                Some((_, existing_preferred, existing_gen)) => {
+                    (preferred && !existing_preferred)
+                        || (*existing_preferred == preferred && seat.gen > *existing_gen)
+                }
+            };
+            if replace {
+                routed.insert(seat.device.clone(), (key.clone(), preferred, seat.gen));
+            }
+        }
+        let mut devices: Vec<_> = routed
+            .into_iter()
+            .map(|(device, (host, _, _))| (device, host))
             .collect();
         devices.sort();
-        devices.dedup_by(|a, b| a.0 == b.0);
         for (device, host) in devices {
             let Some(state) = self.deployment_for_device(&device) else {
                 continue;
@@ -169,6 +178,40 @@ mod tests {
                 1
             );
             assert_eq!(inner.room.len(), room);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn freshness_routes_green_update_to_tui_when_runner_absent() {
+        let (hub, dir) = hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            let (tui, out) = join(&mut inner, "desk", false, "tui");
+            crate::client::device::set_device_roles(&dir, "desk", vec!["rumi-dev".into()]).unwrap();
+            inner.on_client(
+                &tui,
+                crate::device_state::status_message(crate::protocol::DeploymentState {
+                    repository: crate::protocol::RepositoryState {
+                        head: Some("1111111111111111111111111111111111111111".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            );
+            let sha = "2222222222222222222222222222222222222222";
+            inner.apply_freshness(sha, crate::update::CiState::Green);
+            inner.apply_freshness(sha, crate::update::CiState::Green);
+            assert_eq!(
+                frames(&out)
+                    .iter()
+                    .filter(|msg| matches!(
+                        msg, ServerMsg::DeviceUpdate { sha: target } if target == sha
+                    ))
+                    .count(),
+                1
+            );
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(dir).unwrap();
