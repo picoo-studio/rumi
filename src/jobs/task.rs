@@ -3588,7 +3588,8 @@ mod tests {
         on_progress(&data, "fiction-plan", "当前：核对 fixture.rs");
         let record = load(&data, "fiction-plan").unwrap();
         assert_eq!(record.steps.len(), plan.steps.len());
-        assert_eq!(record.events.len(), 3);
+        assert_eq!(record.events.len(), 4);
+        assert_eq!(record.events[3].title, "当前：核对 fixture.rs");
         assert_eq!(record.cursor, 1);
         assert_eq!(record.steps[0].status, StepStatus::Running);
         assert!(record.steps[0].summary.contains("修改 fixture.rs · 过"));
@@ -3986,8 +3987,9 @@ mod tests {
         let mut record = on_job(&data, &ev("task-fiction", "", "done", "task")).unwrap();
         record.deleted = true;
         save(&data, &record).unwrap();
+        let saved = load(&data, &record.id).unwrap();
         assert!(merge_requirement(&data, &record.id, update).is_err());
-        assert_eq!(load(&data, &record.id).unwrap(), record);
+        assert_eq!(load(&data, &record.id).unwrap(), saved);
         std::fs::remove_dir_all(data).unwrap();
     }
 
