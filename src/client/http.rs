@@ -1357,10 +1357,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn several_runners_need_an_explicit_runner() {
+    async fn several_runners_select_an_available_runner() {
         let run = boot("secret").await;
-        let mac = join_agent(run.hub_addr, "secret", "mac").await;
-        let lee = join_agent(run.hub_addr, "secret", "lee").await;
+        let mut mac = join_agent(run.hub_addr, "secret", "mac").await;
+        let mut lee = join_agent(run.hub_addr, "secret", "lee").await;
         let (code, resp) = http_post(
             run.http_port,
             "/assign",
@@ -1368,10 +1368,20 @@ mod tests {
             r#"{"text":"选谁"}"#,
         )
         .await;
-        assert_eq!(code, 400, "{resp}");
-        assert_eq!(api(&resp)["error"], "多个 runner，请指定 runner: lee, mac");
+        assert_eq!(code, 202, "{resp}");
+        let job = tokio::select! {
+            job = take_job(&mut mac) => job,
+            job = take_job(&mut lee) => job,
+        };
+        assert!(
+            matches!(&job, ServerMsg::Job { job_id, text, asker, .. }
+                if api(&resp)["job_id"] == *job_id && text == "选谁" && asker == "HTTP"),
+            "{job:?}: {resp}"
+        );
         let (_peers, room) = room_snapshot(run.hub_addr, "secret").await;
-        assert!(!room.iter().any(|item| hist_text(item).contains("选谁")));
+        assert!(room
+            .iter()
+            .any(|item| hist_text(item) == dispatch_notice("HTTP", "选谁")));
         drop(mac);
         drop(lee);
         run.shutdown().await;
@@ -1489,6 +1499,7 @@ mod tests {
 
     struct Running {
         hub: crate::hub::Hub,
+        http: tokio::task::JoinHandle<io::Result<()>>,
         hub_addr: SocketAddr,
         http_port: u16,
         dir: PathBuf,
@@ -1496,6 +1507,8 @@ mod tests {
 
     impl Running {
         async fn shutdown(self) {
+            self.http.abort();
+            let _ = self.http.await;
             self.hub.shutdown().await;
             let _ = std::fs::remove_dir_all(&self.dir);
         }
@@ -1507,13 +1520,16 @@ mod tests {
             .await
             .unwrap();
         let hub_addr = hub.addr;
-        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let http_port = probe.local_addr().unwrap().port();
-        drop(probe);
-        hub.spawn_http(http_port, token.to_string(), Vec::new());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let http_port = listener.local_addr().unwrap().port();
+        let token = token.to_string();
+        let http = tokio::spawn(async move {
+            serve_listener(listener, token, hub_addr, HashSet::new()).await
+        });
         wait_http(http_port).await;
         Running {
             hub,
+            http,
             hub_addr,
             http_port,
             dir,
