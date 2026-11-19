@@ -12,6 +12,7 @@ pub(super) struct Submission {
     peer: Option<String>,
     local_id: String,
     id: Option<String>,
+    settled_jobs: Vec<String>,
 }
 
 pub(super) fn message_id() -> String {
@@ -53,6 +54,7 @@ pub(super) fn sending(ui: &mut UiState, text: &str, room: bool, id: &str) {
         peer,
         local_id: id.into(),
         id: None,
+        settled_jobs: Vec::new(),
     });
 }
 
@@ -80,30 +82,43 @@ pub(super) fn forget_submission(ui: &mut UiState, id: &str) {
 }
 
 pub(super) fn sync_submission(ui: &mut UiState) {
-    if submission_bubble(ui).is_some_and(|bubble| {
-        matches!(
-            bubble.phase,
-            Phase::Done | Phase::Error | Phase::Accepted | Phase::Blocked
-        )
-    }) {
+    let settled = ui.progress.submission.as_ref().is_some_and(|submission| {
+        ui.task_pool.as_ref().is_some_and(|pool| {
+            pool.turns.iter().any(|turn| {
+                turn.submission_id == submission.local_id
+                    && submission.settled_jobs.contains(&turn.job_id)
+            })
+        })
+    });
+    if settled
+        || submission_bubble(ui).is_some_and(|bubble| {
+            matches!(
+                bubble.phase,
+                Phase::Done | Phase::Error | Phase::Accepted | Phase::Blocked
+            )
+        })
+    {
         ui.progress.submission = None;
     }
 }
 
 pub(super) fn settle_submission(ui: &mut UiState, id: &str, phase: Phase) {
-    if matches!(
+    if !matches!(
         phase,
         Phase::Done | Phase::Error | Phase::Accepted | Phase::Blocked
-    ) && ui.progress.submission.as_ref().is_some_and(|submission| {
-        submission.local_id == id
-            || ui.task_pool.as_ref().is_some_and(|pool| {
-                pool.turns
-                    .iter()
-                    .any(|turn| turn.job_id == id && turn.submission_id == submission.local_id)
-            })
-    }) {
-        ui.progress.submission = None;
+    ) {
+        return;
     }
+    if let Some(submission) = &mut ui.progress.submission {
+        if submission.local_id == id {
+            ui.progress.submission = None;
+            return;
+        }
+        if !submission.settled_jobs.iter().any(|job| job == id) {
+            submission.settled_jobs.push(id.into());
+        }
+    }
+    sync_submission(ui);
 }
 
 fn submission_bubble(ui: &UiState) -> Option<&Bubble> {
@@ -463,7 +478,7 @@ mod tests {
         };
         let line = pool_line(&ui, 100).to_string();
         assert!(
-            line.starts_with(" ○/○/○") && line.contains("发送中"),
+            !line.contains('○') && !line.contains('●') && line.contains("发送中"),
             "{line}"
         );
         apply_server(
@@ -477,7 +492,7 @@ mod tests {
                 ts: now_ms(),
             },
         );
-        assert_eq!(pool_line(&ui, 100).to_string(), " ○/○/○");
+        assert_eq!(pool_line(&ui, 100).to_string(), " ");
         assert!(ui.progress.submission.is_some());
         snapshot(&mut ui, &[("old", "old-request")]);
         assert!(!pool_line(&ui, 100).to_string().contains("等待处理"));
@@ -727,14 +742,14 @@ mod tests {
                 ts: now_ms(),
             },
         );
-        assert_eq!(pool_line(&ui, 100).to_string(), " ○/○/○");
+        assert_eq!(pool_line(&ui, 100).to_string(), " ");
         assert!(ui.progress.submission.is_some());
         ui.task_pool = None;
         super::super::commands::restore_pending_sends(&mut ui);
         assert!(ui.progress.submission.is_none());
         assert!(ui.input.is_empty());
         assert!(text(&ui).contains("已确认"));
-        assert_eq!(pool_line(&ui, 100).to_string(), " ○/○/○");
+        assert_eq!(pool_line(&ui, 100).to_string(), " ");
     }
 
     #[test]
@@ -870,7 +885,7 @@ mod tests {
     #[test]
     fn pool_circles_keep_fixed_width_for_unknown_idle_execution_wait_and_queue() {
         let mut ui = sample();
-        assert_eq!(pool_line(&ui, 80).to_string(), " ○/○/○");
+        assert_eq!(pool_line(&ui, 80).to_string(), " ");
         snapshot(&mut ui, &[]);
         let pool = ui.task_pool.as_mut().unwrap();
         pool.slots = vec![
@@ -942,8 +957,8 @@ mod tests {
     #[test]
     fn idle_or_unknown_pool_never_animates_even_with_stale_progress_or_a_queue() {
         let mut ui = sample();
-        let mut baseline = None;
         for known in [false, true] {
+            let mut baseline = None;
             snapshot(&mut ui, &[("j", "latest")]);
             let pool = ui.task_pool.as_mut().unwrap();
             pool.slots = vec![None, None, None];
@@ -1217,7 +1232,16 @@ mod tests {
             }
         })
         .await
-        .expect("chat/pool snapshot did not converge");
+        .unwrap_or_else(|_| {
+            panic!(
+                "chat/pool snapshot did not converge: {:?}; {:?}",
+                ui.task_pool,
+                ui.bubbles
+                    .iter()
+                    .map(|b| (&b.job_id, b.phase, &b.text, &b.status))
+                    .collect::<Vec<_>>()
+            )
+        });
     }
 
     #[tokio::test]
@@ -1225,6 +1249,15 @@ mod tests {
         use crate::protocol::ClientMsg;
         use rumi_core::client::{Client, Join};
 
+        let occupied = |ui: &UiState| {
+            ui.task_pool.as_ref().map_or(0, |pool| {
+                pool.devices
+                    .iter()
+                    .flat_map(|device| &device.slots)
+                    .filter(|slot| slot.state.is_some())
+                    .count()
+            })
+        };
         let data = std::env::temp_dir().join(format!("rumi-pool-chat-{}", crate::protocol::nid()));
         let hub = crate::hub::start_hub("127.0.0.1", 0, String::new(), data.clone())
             .await
@@ -1258,10 +1291,13 @@ mod tests {
             text: text.into(),
         };
         let mut jobs = Vec::new();
-        for (client, runner, request, status) in [
+        for (index, (client, runner, request, status)) in [
             (&mut a, "worker-a", "request-a", "旧任务过程"),
             (&mut b, "worker-b", "request-b", "最新任务过程"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             room.send(ClientMsg::Say {
                 text: format!("{runner} 的问题"),
                 ask: true,
@@ -1292,6 +1328,7 @@ mod tests {
                 .unwrap();
             pump(&mut room, &mut ui, |ui| {
                 super::super::progress::status_text(ui).contains(status)
+                    && occupied(ui) == index + 1
             })
             .await;
             assert!(
@@ -1301,7 +1338,7 @@ mod tests {
             jobs.push(id);
         }
         let pool = ui.task_pool.as_ref().unwrap();
-        assert_eq!(pool.slots.iter().flatten().count(), 2);
+        assert_eq!(occupied(&ui), 2);
         assert!(pool.turns.iter().any(|turn| turn.job_id == jobs[0]));
         assert!(!process_shown(&ui, "旧任务过程"));
         a.send(progress(&jobs[0], Phase::Thinking, "旧任务仍在跑"))
@@ -1325,30 +1362,15 @@ mod tests {
             .await
             .unwrap();
         pump(&mut room, &mut ui, |ui| {
-            text(ui).contains("旧任务终稿")
-                && ui
-                    .task_pool
-                    .as_ref()
-                    .unwrap()
-                    .slots
-                    .iter()
-                    .flatten()
-                    .count()
-                    == 1
+            text(ui).contains("旧任务终稿") && occupied(ui) == 1
         })
         .await;
+        assert!(pool_line(&ui, 100).to_string().contains("最新任务继续"));
         b.send(progress(&jobs[1], Phase::Done, "最新任务终稿"))
             .await
             .unwrap();
         pump(&mut room, &mut ui, |ui| {
-            text(ui).contains("最新任务终稿")
-                && ui
-                    .task_pool
-                    .as_ref()
-                    .unwrap()
-                    .slots
-                    .iter()
-                    .all(Option::is_none)
+            text(ui).contains("最新任务终稿") && occupied(ui) == 0
         })
         .await;
         assert!(text(&ui).contains("旧任务终稿"));
@@ -1442,7 +1464,7 @@ pub(super) fn pool_bubble(ui: &UiState) -> Option<&Bubble> {
                     Phase::Thinking | Phase::Streaming | Phase::Replace | Phase::Note
                 )
                 && ui.task_pool.as_ref().is_some_and(|pool| {
-                    pool.slots.iter().any(Option::is_some)
+                    pool_active(pool)
                         && pool
                             .turns
                             .iter()
@@ -1452,15 +1474,23 @@ pub(super) fn pool_bubble(ui: &UiState) -> Option<&Bubble> {
         .max_by_key(|bubble| bubble.ts)
 }
 
+fn pool_active(pool: &crate::protocol::TaskPool) -> bool {
+    if pool.devices.is_empty() {
+        pool.slots.iter().any(Option::is_some)
+    } else {
+        pool.devices
+            .iter()
+            .flat_map(|device| &device.slots)
+            .any(|slot| slot.state.is_some())
+    }
+}
+
 pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
     let cols = width as usize;
     let indent = unicode_width::UnicodeWidthStr::width(paint::PROMPT).saturating_sub(1);
     let mut spans = vec![Span::raw(" ".repeat(indent))];
     let submission = submission_status(ui);
-    let active = ui
-        .task_pool
-        .as_ref()
-        .is_some_and(|pool| pool.slots.iter().any(Option::is_some));
+    let active = ui.task_pool.as_ref().is_some_and(pool_active);
     let reserve = if submission.is_some() || active {
         14
     } else {

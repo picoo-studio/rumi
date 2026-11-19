@@ -129,6 +129,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         } => {
             ui.task_pool = pool;
             ui.tasks.sync(records);
+            super::activity::sync_submission(ui);
         }
         ServerMsg::Crons { crons } => {
             ui.tasks.sync_crons(crons);
@@ -285,6 +286,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }),
             };
             let _ = to;
+            super::activity::settle_submission(ui, &job_id, phase);
             if matches!(
                 phase,
                 Phase::Other
@@ -297,7 +299,6 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 return;
             }
             if phase == Phase::Error && text == "断线取消" {
-                super::activity::settle_submission(ui, &job_id, phase);
                 if let Some(i) = ui.bubbles.iter().rposition(|b| {
                     b.kind == Kind::Copilot && b.job_id.as_deref() == Some(job_id.as_str())
                 }) {
@@ -925,6 +926,8 @@ mod boundary_tests {
         room.send(ClientMsg::Tasks).await.unwrap();
         for (request, text, expected) in [
             ("first-fiction", "fictional work", "正在处理"),
+            ("second-fiction", "second fictional work", "正在处理"),
+            ("third-fiction", "third fictional work", "正在处理"),
             ("queued-fiction", "different fictional work", "排队中"),
             ("duplicate-fiction", "fictional work", "已有相同任务在处理"),
         ] {
@@ -939,19 +942,20 @@ mod boundary_tests {
                 .unwrap();
                 loop {
                     apply_server(&mut ui, room.recv().await.unwrap().unwrap());
-                    let rendered = transcript::lines(&ui, 100)
+                    let mut rendered = transcript::lines(&ui, 100)
                         .0
                         .iter()
                         .map(|row| row.to_string())
                         .collect::<Vec<_>>()
                         .join("\n");
+                    rendered.push_str(&super::super::activity::pool_line(&ui, 100).to_string());
                     if rendered.contains(text) && rendered.contains(expected) {
                         break;
                     }
                 }
             })
             .await
-            .expect("receipt/status not rendered within one second");
+            .unwrap_or_else(|_| panic!("{request}: receipt/status not rendered within one second"));
             let log = std::fs::read_to_string(data.join("log/chat")).unwrap();
             assert!(log.contains(text));
         }
