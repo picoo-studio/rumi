@@ -291,21 +291,43 @@ mod tests {
         );
     }
 
-    fn published(inner: &Inner) -> TaskPool {
-        inner.clients["observer"]
-            .inner
-            .lock()
-            .unwrap()
-            .q
-            .iter()
-            .rev()
-            .find_map(
-                |item| match serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap() {
-                    ServerMsg::Tasks { pool, .. } => pool,
-                    _ => None,
-                },
-            )
-            .expect("subscriber did not receive a pool snapshot")
+    async fn published_tasks(inner: &Inner, observer: &str) -> ServerMsg {
+        let expected = inner.task_pool(&inner.person_of(observer));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let message = inner.clients[observer]
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .q
+                    .iter()
+                    .rev()
+                    .find_map(|item| {
+                        let message =
+                            serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap();
+                        if matches!(&message, ServerMsg::Tasks { pool: Some(pool), .. }
+                            if pool == &expected)
+                        {
+                            Some(message)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(message) = message {
+                    return message;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("subscriber did not receive the current task pool snapshot")
+    }
+
+    async fn published(inner: &Inner) -> TaskPool {
+        match published_tasks(inner, "observer").await {
+            ServerMsg::Tasks { pool: Some(pool), .. } => pool,
+            _ => unreachable!(),
+        }
     }
 
     #[tokio::test]
@@ -322,7 +344,7 @@ mod tests {
                     .join(
                         &Outbox::new(),
                         ClientMsg::Join {
-                            name: "fiction-owner".into(),
+                            name: format!("owner-{device}"),
                             token: String::new(),
                             agent: true,
                             editor: true,
@@ -335,7 +357,7 @@ mod tests {
                     .unwrap();
                 hosts.push(host);
             }
-            inner.editor = Some(hosts[1].clone());
+            inner.editor = Some("owner-kite-garden".into());
             let mut flags = AskFlags::task(None);
             flags.task = true;
             flags.loop_on = false;
@@ -357,25 +379,13 @@ mod tests {
             assert_eq!(rec.execution_device, "kite-garden");
             inner.task_subscribers.insert(hosts[0].clone());
             inner.publish_tasks();
-            let snapshot = || {
-                let out = &inner.clients[&hosts[0]];
-                out.inner
-                    .lock()
-                    .unwrap()
-                    .q
-                    .iter()
-                    .rev()
-                    .find_map(|item| {
-                        match serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap() {
-                            ServerMsg::Tasks { tasks, .. } => {
-                                tasks.into_iter().find(|t| t.id == id)
-                            }
-                            _ => None,
-                        }
-                    })
-                    .unwrap()
+            let snapshot = match published_tasks(&inner, &hosts[0]).await {
+                ServerMsg::Tasks { tasks, .. } => {
+                    tasks.into_iter().find(|task| task.id == id).unwrap()
+                }
+                _ => unreachable!(),
             };
-            assert_eq!(snapshot().execution_device, "kite-garden");
+            assert_eq!(snapshot.execution_device, "kite-garden");
             let mut flags = AskFlags::task(None);
             flags.task = true;
             flags.loop_on = false;
@@ -397,7 +407,7 @@ mod tests {
                 .unwrap()
                 .execution_device
                 .is_empty());
-            inner.editor = Some(hosts[0].clone());
+            inner.editor = Some("owner-mist-island".into());
             inner.finish_inflight(&hosts[1], &id, Phase::Done, "fiction completed".into());
             let rec = crate::jobs::task::load(&data, &id).unwrap();
             assert_eq!(rec.execution_device, "kite-garden");
@@ -440,14 +450,14 @@ mod tests {
             let mut inner = hub.inner.lock().await;
             inner.clients.insert("observer".into(), Outbox::new());
             inner.on_client("observer", ClientMsg::Tasks);
-            assert!(published(&inner).slots.iter().all(Option::is_none));
+            assert!(published(&inner).await.slots.iter().all(Option::is_none));
             let a = submit(&mut inner, "a", false);
             let b = submit(&mut inner, "b", false);
             let c = submit(&mut inner, "c", false);
             let d = submit(&mut inner, "d", false);
             let background_ids = [a.clone(), b.clone(), c.clone(), d.clone()];
             let front = submit(&mut inner, "dialogue", true);
-            let pool = published(&inner);
+            let pool = published(&inner).await;
             assert_eq!(pool.slots, vec![Some(ExecutionState::Running); 3]);
             assert_eq!(pool.queued, 1);
             assert_eq!(pool.turns.len(), 5);
@@ -459,19 +469,19 @@ mod tests {
                 started_ms: now_ms(),
             };
             pulse(&mut inner, "outsider", &a, &wait);
-            assert_eq!(published(&inner), pool, "wrong host changed slot state");
+            assert_eq!(published(&inner).await, pool, "wrong host changed slot state");
             pulse(&mut inner, "a", &a, &wait);
-            assert_eq!(published(&inner).slots[0], Some(wait));
+            assert_eq!(published(&inner).await.slots[0], Some(wait));
             pulse(&mut inner, "a", &a, &ExecutionState::Running);
-            assert_eq!(published(&inner).slots[0], Some(ExecutionState::Running));
+            assert_eq!(published(&inner).await.slots[0], Some(ExecutionState::Running));
             inner.finish_inflight("a", &a, Phase::Done, "结论：完成".into());
-            assert_eq!(published(&inner).queued, 0);
-            assert_eq!(published(&inner).slots.iter().flatten().count(), 3);
+            assert_eq!(published(&inner).await.queued, 0);
+            assert_eq!(published(&inner).await.slots.iter().flatten().count(), 3);
             assert!(inner.jobs[&d].life == Life::Inflight);
             for (runner, id) in [("b", b), ("c", c), ("d", d)] {
                 inner.finish_inflight(runner, &id, Phase::Done, "结论：完成".into());
             }
-            assert!(published(&inner).slots.iter().all(Option::is_none));
+            assert!(published(&inner).await.slots.iter().all(Option::is_none));
             assert!(inner.jobs[&front].life == Life::Inflight);
             for id in background_ids {
                 assert!(
@@ -640,6 +650,21 @@ mod tests {
             .unwrap();
         {
             let mut inner = hub.inner.lock().await;
+            inner
+                .join(
+                    &Outbox::new(),
+                    ClientMsg::Join {
+                        name: "fiction-owner".into(),
+                        token: String::new(),
+                        agent: true,
+                        editor: true,
+                        silent: false,
+                        device: "fiction-overflow-device".into(),
+                        client_kind: ClientKind::Desktop,
+                        session: String::new(),
+                    },
+                )
+                .unwrap();
             let runner = crate::protocol::device_agent_target(
                 "fiction-owner",
                 "fiction-overflow-device",
@@ -649,11 +674,12 @@ mod tests {
             for _ in 0..(crate::protocol::BACKGROUND_SLOTS + 1) {
                 ids.push(submit(&mut inner, &runner, false));
             }
-            let overflow = ids.last().unwrap().clone();
             let host = inner.jobs[&ids[0]].host.clone();
-            let job = inner.jobs.get_mut(&overflow).unwrap();
-            job.life = Life::Inflight;
-            job.host = host;
+            for id in &ids {
+                let job = inner.jobs.get_mut(id).unwrap();
+                job.life = Life::Inflight;
+                job.host = host.clone();
+            }
             let pool = inner.task_pool("fiction-owner");
             assert_eq!(pool.devices.len(), 1);
             let device = &pool.devices[0];
