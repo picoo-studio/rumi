@@ -1,5 +1,7 @@
 //! net apply responsibility extracted from the event loop.
 
+use std::path::PathBuf;
+
 use super::*;
 
 pub(super) fn apply_cleared(ui: &mut UiState, scope: Scope, a: &str, b: &str) {
@@ -95,6 +97,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 },
             );
         }
+
         ServerMsg::DeviceUpdate { .. }
         | ServerMsg::DevicePing { .. }
         | ServerMsg::DeviceReply { .. }
@@ -406,6 +409,57 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         }
         ServerMsg::Cleared { scope, a, b } => apply_cleared(ui, scope, &a, &b),
     }
+}
+
+pub(super) async fn apply_freshness_update(
+    net: mpsc::Sender<ClientMsg>,
+    data: PathBuf,
+    cwd: PathBuf,
+    target: String,
+) -> Result<(), String> {
+    let local = crate::client::device::local_update_snapshot();
+    net.send(ClientMsg::DeviceStatus {
+        sha: local.sha,
+        update_state: "updating".into(),
+        update_error: String::new(),
+        deployment: None,
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let (updated, state) = tokio::task::spawn_blocking(move || {
+        let mut result = crate::update::run_target(&data, &cwd, Some(&target));
+        let state = crate::client::device::primary_repo(&cwd)
+            .and_then(|repo| crate::update::update_snapshot(&repo));
+        if result.is_ok() {
+            if let Err(error) = &state {
+                result = Err(error.clone());
+            }
+        }
+        (result, state)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    net.send(ClientMsg::DeviceStatus {
+        sha: crate::client::device::local_update_snapshot().sha,
+        update_state: match &updated {
+            Ok(_) => state
+                .as_ref()
+                .map(|state| state.state.as_str())
+                .ok()
+                .filter(|state| !state.is_empty())
+                .unwrap_or("waiting"),
+            Err(error) if error.starts_with("ci_red") => "ci_red",
+            Err(error) if error.starts_with("ci_pending") => "ci_pending",
+            Err(error) if error.starts_with("activation_pending") => "activation_pending",
+            Err(_) => "failed",
+        }
+        .into(),
+        update_error: updated.as_ref().err().cloned().unwrap_or_default(),
+        deployment: None,
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    updated.map(|_| ())
 }
 
 pub(super) fn work_status(previous: &str, text: &str) -> String {
