@@ -40,15 +40,14 @@ fn visible(task: &Task, ui: &UiState) -> bool {
 
 pub(super) fn managed(ui: &UiState, bubble: &Bubble) -> bool {
     bubble.kind == Kind::Copilot
-        && (bubble
+        && bubble
             .job_id
-            .as_ref()
-            .is_some_and(|id| ui.progress.jobs.contains(id))
-            || ui
-                .tasks
-                .records()
-                .iter()
-                .any(|task| bubble.job_id.as_deref() == Some(task.job_id.as_str())))
+            .as_deref()
+            .is_some_and(|id| managed_job(ui, id))
+}
+
+pub(super) fn managed_job(ui: &UiState, id: &str) -> bool {
+    ui.progress.jobs.contains(id) || ui.tasks.records().iter().any(|task| task.job_id == id)
 }
 
 pub(super) fn sync(ui: &mut UiState) {
@@ -359,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_and_progress_use_footer_without_stacking_cards_or_changing_chat() {
+    fn pending_questions_keep_notices_while_progress_stays_in_footer() {
         use super::super::{handle_key, term_links, InputHist};
         use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
 
@@ -393,6 +392,9 @@ mod tests {
                     pool,
                 },
             );
+            let with_questions = transcript(&ui);
+            assert!(with_questions.starts_with(&before));
+            assert_eq!(with_questions.matches("? 选择改造范围").count(), count);
             terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
             let shown = frame_text(&terminal);
             let y = ui.transcript_origin.1 + ui.transcript_size.1 + 1;
@@ -426,12 +428,9 @@ mod tests {
                 .hits
                 .iter()
                 .all(|(rect, _)| rect.y == y || rect.y == 24));
-            if count == 0 {
-                assert!(ui.progress.pending_hit.is_none());
-            } else {
-                assert_eq!(ui.progress.pending_hit.unwrap().y, 24);
-            }
-            assert_eq!(transcript(&ui), before);
+            assert!(ui.progress.hits.is_empty());
+            assert!(ui.progress.pending_hit.is_none());
+            assert_eq!(transcript(&ui), with_questions);
         }
 
         ui.input.clear();
@@ -441,14 +440,13 @@ mod tests {
             None,
         ));
         ui.input = "保留草稿".into();
-        let pending = ui.progress.pending_hit.unwrap();
         let mut hist = InputHist::default();
         handle_key(
             &mut ui,
             Event::Mouse(MouseEvent {
                 kind: MouseEventKind::Up(MouseButton::Left),
-                column: pending.x,
-                row: pending.y,
+                column: 0,
+                row: 24,
                 modifiers: KeyModifiers::NONE,
             }),
             &mut hist,
@@ -456,19 +454,21 @@ mod tests {
             &mut None,
         );
         terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
-        assert!(frame_text(&terminal).contains("待决清单"));
+        assert!(!frame_text(&terminal).contains("待决清单"));
         assert_eq!(ui.input, "保留草稿");
+        term_links::open_pending(&mut ui);
+        terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
+        assert!(frame_text(&terminal).contains("待决清单"));
         term_links::key(
             &mut ui,
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             None,
         );
         terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
-        let entry = ui.progress.hits.last().unwrap().0;
-        assert!(click(&mut ui, entry.x, entry.y));
-        assert_eq!(ui.progress.selected.as_deref(), Some("latest"));
+        assert!(!click(&mut ui, 0, row.unwrap()));
+        assert!(ui.progress.selected.is_none());
         terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
-        assert!(frame_text(&terminal).contains("进展：任务-latest"));
+        assert!(!frame_text(&terminal).contains("进展：任务-latest"));
         key(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         ui.input.clear();
         assert!(!key(
@@ -479,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn status_click_opens_bound_live_drawer_and_blank_click_does_nothing() {
+    fn status_click_stays_inert_while_live_status_updates() {
         let mut ui = sample();
         ui.bubbles.clear();
         ui.tasks
@@ -492,16 +492,18 @@ mod tests {
             "当前：编译中",
             false,
         );
+        super::super::tests::running_pool(&mut ui);
         let mut terminal = Terminal::new(TestBackend::new(120, 27)).unwrap();
         terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
-        let first = ui.progress.hits[0].0;
-        assert!(!click(&mut ui, 119, first.y));
+        let y = ui.transcript_origin.1 + ui.transcript_size.1 + 1;
+        assert!(ui.progress.hits.is_empty());
+        assert!(!click(&mut ui, 119, y));
         assert!(!open(&ui));
-        assert!(click(&mut ui, first.x, first.y));
+        assert!(!click(&mut ui, 0, y));
         terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
         let shown = frame_text(&terminal);
-        assert!(shown.contains("进展：任务-a"), "{shown}");
-        assert!(shown.contains("当前：编译中"), "{shown}");
+        assert!(!shown.contains("进展：任务-a"), "{shown}");
+        assert!(shown.contains("编译中"), "{shown}");
         let before = transcript(&ui);
         progress(
             &mut ui,
@@ -512,14 +514,14 @@ mod tests {
             false,
         );
         terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
-        assert!(frame_text(&terminal).contains("当前：测试中"));
+        assert!(frame_text(&terminal).contains("测试中"));
         assert_eq!(transcript(&ui), before);
         key(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!open(&ui));
     }
 
     #[test]
-    fn progress_drawer_is_modal_preserves_composer_and_reaches_clipped_tasks() {
+    fn disabled_drawer_does_not_consume_navigation_or_change_composer() {
         let mut ui = sample();
         ui.bubbles.clear();
         ui.tasks.sync(vec![
@@ -539,15 +541,16 @@ mod tests {
         ));
         let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
         terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
-        let first = ui.progress.hits[0].0;
-        assert!(click(&mut ui, first.x, first.y));
+        assert!(ui.progress.hits.is_empty());
+        assert!(!click(&mut ui, 0, 0));
+        ui.progress.selected = Some("b".into());
         ui.input = "保留输入".into();
-        assert!(key(
+        assert!(!key(
             &mut ui,
             KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
         ));
-        assert_eq!(ui.progress.selected.as_deref(), Some("a"));
-        assert!(key(
+        assert_eq!(ui.progress.selected.as_deref(), Some("b"));
+        assert!(!key(
             &mut ui,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
         ));
@@ -560,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn drawer_scrolls_and_closes_safely_after_task_removal_or_scope_change() {
+    fn disabled_drawer_stays_hidden_after_task_removal_or_scope_change() {
         let mut ui = sample();
         ui.bubbles.clear();
         ui.tasks
@@ -575,24 +578,27 @@ mod tests {
         );
         let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
         terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
-        let first = ui.progress.hits[0].0;
-        assert!(click(&mut ui, first.x, first.y));
+        assert!(ui.progress.hits.is_empty());
+        ui.progress.selected = Some("room".into());
         terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
-        assert!(ui.progress.max_scroll > 0);
+        assert_eq!(ui.progress.max_scroll, 0);
         for _ in 0..100 {
-            key(&mut ui, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            assert!(!key(
+                &mut ui,
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
+            ));
         }
         assert_eq!(ui.progress.scroll, ui.progress.max_scroll);
         ui.view = View::Dm("bob".into());
         terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
         let shown = frame_text(&terminal);
         assert!(!shown.contains("内部细节"), "{shown}");
-        assert!(shown.contains("任务已不可见"));
+        assert!(!shown.contains("任务已不可见"));
         key(&mut ui, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(ui.progress.selected.as_deref(), Some("private"));
+        assert_eq!(ui.progress.selected.as_deref(), Some("room"));
         ui.tasks.sync(Vec::new());
         terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
-        assert!(frame_text(&terminal).contains("任务已不可见"));
+        assert!(!frame_text(&terminal).contains("任务已不可见"));
         key(&mut ui, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!open(&ui));
     }
@@ -698,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn input_dispatch_opens_mouse_drawer_and_keeps_modal_paste_and_enter_read_only() {
+    fn disabled_drawer_does_not_capture_mouse_paste_or_enter() {
         use super::super::{handle_key, input, InputHist};
         use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
         let mut ui = sample();
@@ -706,34 +712,37 @@ mod tests {
         ui.tasks.sync(vec![task("managed", Scope::Room)]);
         let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
         terminal.draw(|f| frame::draw(f, &mut ui)).unwrap();
-        let rect = ui.progress.hits[0].0;
+        assert!(ui.progress.hits.is_empty());
+        ui.progress.selected = Some("managed".into());
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let mut hist = InputHist::default();
         handle_key(
             &mut ui,
             Event::Mouse(MouseEvent {
                 kind: MouseEventKind::Up(MouseButton::Left),
-                column: rect.x,
-                row: rect.y,
+                column: 0,
+                row: 0,
                 modifiers: KeyModifiers::NONE,
             }),
             &mut hist,
             Some(&tx),
             &mut None,
         );
-        assert!(open(&ui));
+        assert!(!open(&ui));
         ui.input = "保留输入".into();
+        ui.cursor = ui.input.chars().count();
         handle_key(
             &mut ui,
-            Event::Paste("不要写入".into()),
+            Event::Paste("粘贴".into()),
             &mut hist,
             Some(&tx),
             &mut None,
         );
         input::apply_paste(
             &mut ui,
-            Ok(super::super::clipboard::Content::Text("不要写入".into())),
+            Ok(super::super::clipboard::Content::Text("剪贴板".into())),
         );
+        assert_eq!(ui.input, "保留输入粘贴剪贴板");
         handle_key(
             &mut ui,
             Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
@@ -741,8 +750,11 @@ mod tests {
             Some(&tx),
             &mut None,
         );
-        assert!(rx.try_recv().is_err());
-        assert_eq!(ui.input, "保留输入");
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            crate::protocol::ClientMsg::Say { text, .. } if text == "保留输入粘贴剪贴板"
+        ));
+        assert!(ui.input.is_empty());
         handle_key(
             &mut ui,
             Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
