@@ -113,7 +113,7 @@ fn active_running_step_index(task: &Task, steps: &[TaskStep]) -> Option<usize> {
 }
 
 fn span(task: &Task, step: &TaskStep, next: Option<&TaskStep>, now: u64, active: bool) -> String {
-    let end = if active {
+    let end = if active && !task_ended(task) {
         Some(now)
     } else if step.ended_ms > 0 {
         Some(step.ended_ms)
@@ -891,6 +891,11 @@ mod tests {
     fn task_detail_omits_execution_full_text_and_preserves_logs() {
         use ratatui::{backend::TestBackend, Terminal};
 
+        if !crate::test_util::isolated(
+            "client::tui::task_view::tests::task_detail_omits_execution_full_text_and_preserves_logs",
+        ) {
+            return;
+        }
         let data = crate::test_util::scratch();
         crate::set_data(data.clone());
         assert_eq!(crate::data_dir(), Some(data.as_path()));
@@ -1107,7 +1112,8 @@ mod tests {
                     title: format!("step-{index}"),
                     status: match index % 5 {
                         0 => StepStatus::Done,
-                        1 => StepStatus::Running,
+                        1 if index + 5 >= count => StepStatus::Running,
+                        1 => StepStatus::Done,
                         2 => StepStatus::Pending,
                         3 => StepStatus::Failed,
                         _ => StepStatus::Skipped,
