@@ -347,7 +347,9 @@ mod boundary_tests {
         ui.cursor = 1;
         let shows: Vec<_> = hits(&ui).into_iter().map(|h| (h.show, h.hint)).collect();
         assert!(
-            shows.iter().any(|(s, h)| s == "/name" && h == "命名"),
+            shows
+                .iter()
+                .any(|(s, h)| s == "/name" && h == "起名或改名"),
             "{shows:?}"
         );
         assert!(!shows.iter().any(|(s, _)| s == "/名称"), "{shows:?}");
