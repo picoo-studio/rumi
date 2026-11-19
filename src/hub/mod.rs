@@ -46,6 +46,7 @@ pub(super) struct Inner {
     device_probes: HashMap<String, devices::Probe>,
     local_device: Option<(String, crate::protocol::DeploymentState)>,
     draining_runners: HashSet<String>,
+    toolless_seats: HashMap<String, u64>,
     agents: HashSet<String>,
     /// Mounted agent name -> owner and optional place. Not a peer. Kept across disconnect.
     mounts: HashMap<String, crate::agent::backends::Mount>,
@@ -198,6 +199,7 @@ pub async fn start_hub(
         device_probes: HashMap::new(),
         local_device: None,
         draining_runners: HashSet::new(),
+        toolless_seats: HashMap::new(),
         agents: HashSet::new(),
         mounts,
         device_mounts: HashMap::new(),

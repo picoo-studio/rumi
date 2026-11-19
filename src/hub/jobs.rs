@@ -2826,6 +2826,14 @@ impl Inner {
             phase = Phase::Error;
             text = STOPPED.into();
         }
+        if phase == Phase::Error
+            && text == crate::agent::copilot::EXECUTION_TOOLS_REQUIRED
+            && !job.chat
+            && !job.foreground
+        {
+            self.reject_toolless_job(host, job_id);
+            return;
+        }
         if phase == Phase::Done && text.is_empty() {
             text = job.answer.clone();
         }
@@ -3995,6 +4003,124 @@ mod progress_query_tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn execution_job_toolless_rejection_reroutes_same_device_without_handoff() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let mut hosts = Vec::new();
+            for (device, session) in [
+                ("fiction-device", ""),
+                ("fiction-other-device", crate::client::runner::SESSION),
+                ("fiction-device", crate::client::runner::SESSION),
+            ] {
+                let out = Outbox::new();
+                let (key, _) = inner
+                    .join(
+                        &out,
+                        ClientMsg::Join {
+                            name: "fiction-owner".into(),
+                            token: String::new(),
+                            agent: true,
+                            editor: true,
+                            silent: false,
+                            device: device.into(),
+                            client_kind: crate::protocol::ClientKind::Desktop,
+                            session: session.into(),
+                        },
+                    )
+                    .unwrap();
+                hosts.push((key, out));
+            }
+            let runner = "fiction-owner/fiction-device/rumi-bot";
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.managed = true;
+            let id = inner
+                .assign(
+                    runner,
+                    Scope::Room,
+                    "fiction-requester",
+                    None,
+                    "清理 cron 页面里的任务".into(),
+                    flags,
+                )
+                .unwrap();
+            assert_eq!(inner.jobs[&id].host, hosts[0].0);
+            assert!(hosts[0].1.inner.lock().unwrap().q.iter().any(|item| matches!(
+                serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap(),
+                ServerMsg::Job { job_id, task: true, rumi: true, edit: false, foreground: false, .. }
+                    if job_id == id
+            )));
+            inner.finish_inflight(
+                &hosts[0].0,
+                &id,
+                Phase::Error,
+                crate::agent::copilot::EXECUTION_TOOLS_REQUIRED.into(),
+            );
+            assert_eq!(inner.jobs.len(), 1);
+            assert_eq!(inner.jobs[&id].host, hosts[2].0);
+            assert!(inner.jobs[&id].life == Life::Inflight);
+            assert_eq!(inner.jobs[&id].runner, runner);
+            assert!(inner.reviews.is_empty());
+            let record = crate::jobs::task::load(&data, &id).unwrap();
+            assert!(record.confirmation.is_none());
+            assert!(record.pending.is_empty());
+            inner.finish_inflight(
+                &hosts[2].0,
+                &id,
+                Phase::Error,
+                crate::agent::copilot::EXECUTION_TOOLS_REQUIRED.into(),
+            );
+            assert!(inner.jobs[&id].life == Life::Queued);
+            assert!(inner
+                .waiting_reason(&inner.jobs[&id])
+                .unwrap()
+                .contains("等待同设备带工具执行席位"));
+            assert!(inner.reviews.is_empty());
+            let record = crate::jobs::task::load(&data, &id).unwrap();
+            assert!(record.confirmation.is_none());
+            assert!(record.pending.is_empty());
+            // A new connection can restore tools; an old generation's rejection
+            // must not quarantine that device forever.
+            inner
+                .join(
+                    &hosts[2].1,
+                    ClientMsg::Join {
+                        name: "fiction-owner".into(),
+                        token: String::new(),
+                        agent: true,
+                        editor: true,
+                        silent: false,
+                        device: "fiction-device".into(),
+                        client_kind: crate::protocol::ClientKind::Desktop,
+                        session: crate::client::runner::SESSION.into(),
+                    },
+                )
+                .unwrap();
+            assert!(inner.jobs[&id].life == Life::Inflight);
+            assert_eq!(inner.jobs[&id].host, hosts[2].0);
+            // Late output from the rejected session must not settle the rerouted job.
+            inner.finish_inflight(&hosts[0].0, &id, Phase::Done, "late".into());
+            assert_eq!(inner.jobs[&id].host, hosts[2].0);
+            let next = inner
+                .assign(
+                    runner,
+                    Scope::Room,
+                    "fiction-requester",
+                    None,
+                    "保存 cron 清理结果".into(),
+                    AskFlags::task(None),
+                )
+                .unwrap();
+            assert_eq!(inner.jobs[&next].host, hosts[2].0);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]

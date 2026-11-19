@@ -2720,7 +2720,7 @@ impl Inner {
     }
 
     pub(super) fn runner_host_for_job(&self, job: &Job) -> Option<String> {
-        self.runner_host(&shown_runner(job))
+        self.execution_job_host(job)
             .filter(|host| !self.draining_runners.contains(host))
     }
 
@@ -2779,6 +2779,9 @@ impl Inner {
         let runner = &shown_runner(job);
         let host = self.runner_host_for_job(job);
         if host.is_none() {
+            if self.runner_host(runner).is_some() && self.execution_job_host(job).is_none() {
+                return Some("等待同设备带工具执行席位（已排除无工具连接）".into());
+            }
             if let Some((_, device, _)) = crate::protocol::device_agent_parts(runner) {
                 let reason = self
                     .offline_queue_pin_reason(job)

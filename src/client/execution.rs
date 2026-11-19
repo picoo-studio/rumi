@@ -124,6 +124,10 @@ pub(super) async fn run_plain(
     context: Option<String>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
+    if job.task && !job.chat && !job.foreground && !allow_tools {
+        finish(&net, &job, Err(copilot::EXECUTION_TOOLS_REQUIRED.into())).await;
+        return;
+    }
     if job.chat {
         let identity = crate::agent::prompt::voice_lead(&job.voice, &job.duty)
             + crate::agent::prompt::SAFETY_CONTRACT
@@ -235,6 +239,10 @@ pub(super) async fn run_rumi(
     log: Arc<Mutex<RunLog>>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
+    if job.task && !job.chat && !job.foreground && (side || !seat_tools_enabled) {
+        finish(&net, &job, Err(copilot::EXECUTION_TOOLS_REQUIRED.into())).await;
+        return;
+    }
     let agent = if job.duty.trim().is_empty() {
         match crate::agent::prompt::read_agent() {
             Ok(agent) => agent,
@@ -305,6 +313,10 @@ pub(super) async fn bot_turn(
     log: &Arc<Mutex<RunLog>>,
     rec: Option<Arc<crate::agent::archive::Rec>>,
 ) {
+    if job.task && !job.chat && !job.foreground && (side || !seat_tools_enabled) {
+        finish(net, job, Err(copilot::EXECUTION_TOOLS_REQUIRED.into())).await;
+        return;
+    }
     let _ = net
         .send(prog(job, Phase::Thinking, "正在接通中".into()))
         .await;
@@ -381,14 +393,14 @@ fn resolve_rumi_tool_access(
     seat_can_edit: bool,
     seat_tools_enabled: bool,
 ) -> Result<bool, String> {
-    if chat || job.foreground || !job.edit {
+    if chat || job.foreground || !(job.edit || job.task) {
         return Ok(false);
     }
-    if !seat_can_edit {
+    if job.edit && !seat_can_edit {
         return Err("任务已授权代码执行，但目标执行席位未授权编辑能力".into());
     }
     if !seat_tools_enabled {
-        return Err("任务已授权代码执行，但目标执行席位未开启工具能力".into());
+        return Err(copilot::EXECUTION_TOOLS_REQUIRED.into());
     }
     Ok(true)
 }
@@ -442,7 +454,7 @@ pub(super) async fn chat_route(
     cancel: &watch::Receiver<bool>,
     rec: Option<&crate::agent::archive::Rec>,
 ) -> Result<bool, String> {
-    if job.context_state.is_some() {
+    if job.task || job.context_state.is_some() {
         return Ok(false);
     }
     if light_chat(job, asked) {
@@ -484,7 +496,7 @@ pub(super) fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<Strin
     let mut dispatch = crate::agent::prompt::section_from(agent, "DISPATCH").or_else(|_| {
         crate::agent::prompt::section_from(crate::agent::prompt::DEFAULT_AGENT, "DISPATCH")
     })?;
-    if job.edit && !job.foreground && !job.review {
+    if (job.edit || job.task) && !job.foreground && !job.review {
         for section in ["PLAYBOOK", "INTENT"] {
             dispatch.push_str(&crate::agent::prompt::section_from(agent, section).or_else(
                 |_| {
@@ -506,7 +518,7 @@ pub(super) fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<Strin
         &job.asker,
         asked,
         &job.transcript,
-        job.edit && !job.foreground,
+        (job.edit || job.task) && !job.foreground && !job.chat,
         false,
     )?;
     if job.foreground {
@@ -1127,6 +1139,75 @@ mod boundary_tests {
         assert!(err.contains("未授权编辑能力"), "{err}");
         let err = resolve_rumi_tool_access(&req, false, true, false).unwrap_err();
         assert!(err.contains("未开启工具能力"), "{err}");
+    }
+
+    #[test]
+    fn named_device_execution_jobs_enable_tools_without_edit_grant() {
+        let mut req = job("清理 cron 页面里的任务");
+        req.runner = "fiction-owner/fiction-device/rumi-bot".into();
+        req.rumi = true;
+        req.task = true;
+        assert!(!req.edit);
+        assert!(resolve_rumi_tool_access(&req, false, false, true).unwrap());
+        let prompt = bot_prompt(crate::agent::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
+        assert!(prompt.contains(crate::agent::prompt::TOOL_ACCESS_CONTRACT));
+        assert!(!prompt.contains(crate::agent::prompt::NO_TOOLS_CONTRACT));
+        assert!(!req.edit);
+    }
+
+    #[tokio::test]
+    async fn execution_job_on_toolless_seat_returns_before_backend() {
+        for (rumi, side, tools) in [
+            (true, false, false),
+            (true, true, true),
+            (false, false, false),
+        ] {
+            let mut req = job("清理 cron 页面里的任务");
+            req.rumi = rumi;
+            req.task = true;
+            let (net, mut messages) = mpsc::channel(16);
+            let (_cancel_tx, cancel) = watch::channel(false);
+            if rumi {
+                run_rumi(
+                    req,
+                    net,
+                    "nonexistent-backend".into(),
+                    ".".into(),
+                    cancel,
+                    side,
+                    false,
+                    tools,
+                    Arc::new(Mutex::new(RunLog::default())),
+                    None,
+                )
+                .await;
+            } else {
+                run_plain(
+                    req,
+                    net,
+                    "nonexistent-backend".into(),
+                    ".".into(),
+                    tools,
+                    cancel,
+                    None,
+                    None,
+                )
+                .await;
+            }
+            let mut rejected = false;
+            while let Ok(msg) = messages.try_recv() {
+                if let ClientMsg::Prog { phase, text, .. } = msg {
+                    if phase == Phase::Error {
+                        assert_eq!(
+                            text,
+                            "RUMI_EXECUTION_TOOLS_REQUIRED：目标执行席位未开启工具能力"
+                        );
+                        rejected = true;
+                    }
+                }
+            }
+            assert!(rejected);
+        }
     }
 
     #[test]

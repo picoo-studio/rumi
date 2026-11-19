@@ -1382,6 +1382,9 @@ fn startup_error(opts: &Opts, started: Instant, error: String) -> String {
     error
 }
 
+pub(crate) const EXECUTION_TOOLS_REQUIRED: &str =
+    "RUMI_EXECUTION_TOOLS_REQUIRED：目标执行席位未开启工具能力";
+
 pub async fn run(
     opts: Opts,
     tx: mpsc::Sender<Ev>,

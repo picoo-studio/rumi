@@ -4,6 +4,66 @@ use super::*;
 use crate::client::runner::SESSION;
 
 impl Inner {
+    pub(super) fn execution_job_host(&self, job: &Job) -> Option<String> {
+        let host = self.runner_host(&shown_runner(job))?;
+        if job.chat || job.foreground {
+            return Some(host);
+        }
+        let rejected = |key: &str| {
+            self.toolless_seats.get(key).is_some_and(|generation| {
+                self.seats.get(key).map(|seat| seat.gen).unwrap_or_default() == *generation
+            })
+        };
+        if !rejected(&host) {
+            return Some(host);
+        }
+        let seat = self
+            .seats
+            .get(&host)
+            .filter(|seat| !seat.device.is_empty())?;
+        self.seats
+            .iter()
+            .filter(|(key, other)| {
+                other.person == seat.person
+                    && other.device == seat.device
+                    && (if job.rumi { other.editor } else { other.agent })
+                    && self.clients.contains_key(*key)
+                    && !self.silent.contains(*key)
+                    && !self.draining_runners.contains(*key)
+                    && !rejected(key)
+            })
+            .min_by_key(|(_, other)| (other.session != SESSION, other.gen))
+            .map(|(key, _)| key.clone())
+    }
+
+    pub(super) fn reject_toolless_job(&mut self, host: &str, id: &str) {
+        let generation = self
+            .seats
+            .get(host)
+            .map(|seat| seat.gen)
+            .unwrap_or_default();
+        self.toolless_seats.insert(host.into(), generation);
+        self.main_repo_guards.remove(id);
+        let job = self.jobs.get_mut(id).expect("validated inflight job");
+        job.runner = pinned_runner(job);
+        job.life = Life::Queued;
+        job.host.clear();
+        job.answer.clear();
+        job.execution = Default::default();
+        job.status = "执行席位无工具，等待同设备带工具席位".into();
+        let job = job.clone();
+        crate::jobs::task::append_log(
+            &self.data,
+            id,
+            "routing",
+            None,
+            host,
+            crate::agent::copilot::EXECUTION_TOOLS_REQUIRED,
+        );
+        self.archive(&job, "queued", &job.status);
+        self.promote(&job.runner);
+    }
+
     pub(super) fn idle_runner_host(&self, hosts: Vec<String>, editor: bool) -> Option<String> {
         let mut hosts: Vec<_> = hosts
             .into_iter()
