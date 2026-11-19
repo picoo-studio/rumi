@@ -44,12 +44,15 @@ impl Inner {
             if !behind {
                 continue;
             }
-            match ci {
+            match &ci {
                 crate::update::CiState::Red => {
                     self.freshness_ci.insert(device, "ci_red".into());
                 }
                 crate::update::CiState::Pending => {
                     self.freshness_ci.insert(device, "ci_pending".into());
+                }
+                crate::update::CiState::Blocked(reason) => {
+                    self.freshness_ci.insert(device, reason.clone());
                 }
                 crate::update::CiState::Green => {
                     if self.freshness_sent.insert((device, sha.into())) {
@@ -142,12 +145,17 @@ mod tests {
             for (ci, reason) in [
                 (crate::update::CiState::Red, "ci_red"),
                 (crate::update::CiState::Pending, "ci_pending"),
+                (
+                    crate::update::CiState::Blocked("ci_new_failures：suite::new".into()),
+                    "ci_new_failures：suite::new",
+                ),
             ] {
                 inner.apply_freshness(sha, ci);
                 assert!(!frames(&out)
                     .iter()
                     .any(|msg| matches!(msg, ServerMsg::DeviceUpdate { .. })));
                 assert_eq!(inner.device_list()[0].update_state, reason);
+                assert_eq!(inner.device_list()[0].update_error, reason);
             }
             inner.apply_freshness(sha, crate::update::CiState::Green);
             inner.apply_freshness(sha, crate::update::CiState::Green);
@@ -874,7 +882,9 @@ impl Inner {
                     merged.push(row);
                 }
             }
-            self.devices_reply(who, id, Ok(json!({"devices":merged})));
+            let result = crate::device_state::read_ci_gate(&self.data)
+                .map(|gate| json!({"devices":merged,"ci_gate":gate}));
+            self.devices_reply(who, id, result);
             return;
         }
         match action {

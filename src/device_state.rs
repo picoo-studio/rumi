@@ -3,6 +3,72 @@ use std::process::Command;
 
 use crate::protocol::{BinaryState, DeploymentState, ProcessState, RepositoryState};
 
+#[derive(Debug)]
+pub(crate) struct CiReport {
+    pub failures: std::collections::BTreeSet<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct CiBaseline {
+    pub sha: String,
+    pub failures: std::collections::BTreeSet<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct CiGate {
+    pub sha: String,
+    pub state: crate::update::CiState,
+    pub baseline: Option<CiBaseline>,
+}
+
+pub(crate) fn read_ci_gate(data: &Path) -> Result<CiGate, String> {
+    match std::fs::read(data.join("ci-gate.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "CI 门禁记录无效".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(CiGate {
+            sha: String::new(),
+            state: crate::update::CiState::Pending,
+            baseline: None,
+        }),
+        Err(error) => Err(format!("读取 CI 门禁失败：{error}")),
+    }
+}
+
+pub(crate) fn record_ci(
+    data: &Path,
+    sha: &str,
+    report: Result<CiReport, crate::update::CiState>,
+) -> Result<crate::update::CiState, String> {
+    use crate::update::CiState;
+    let mut gate = read_ci_gate(data)?;
+    gate.sha = sha.into();
+    gate.state = match report {
+        Err(state) => state,
+        Ok(report) => {
+            let added: Vec<_> = report
+                .failures
+                .iter()
+                .filter(|name| {
+                    gate.baseline
+                        .as_ref()
+                        .is_some_and(|baseline| !baseline.failures.contains(*name))
+                })
+                .cloned()
+                .collect();
+            if added.is_empty() {
+                gate.baseline = Some(CiBaseline {
+                    sha: sha.into(),
+                    failures: report.failures,
+                });
+                CiState::Green
+            } else {
+                CiState::Blocked(format!("ci_new_failures：{}", added.join(", ")))
+            }
+        }
+    };
+    crate::update::write_json(&data.join("ci-gate.json"), &gate)?;
+    Ok(gate.state)
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -314,6 +380,71 @@ pub(crate) fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ci_report(failures: &[&str]) -> CiReport {
+        CiReport {
+            failures: failures.iter().map(|name| (*name).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn freshness_gate_same_failures_pass_and_persist() {
+        let data = crate::test_util::scratch();
+        record_ci(&data, "old", Ok(ci_report(&["suite::old"]))).unwrap();
+        assert_eq!(
+            record_ci(&data, "next", Ok(ci_report(&["suite::old"]))).unwrap(),
+            crate::update::CiState::Green
+        );
+        let gate = read_ci_gate(&data).unwrap();
+        assert_eq!(gate.sha, "next");
+        assert_eq!(
+            gate.baseline.unwrap().failures,
+            ci_report(&["suite::old"]).failures
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn freshness_gate_new_failure_blocks_and_names_it_without_advancing_baseline() {
+        let data = crate::test_util::scratch();
+        record_ci(&data, "old", Ok(ci_report(&["suite::old"]))).unwrap();
+        assert_eq!(
+            record_ci(&data, "next", Ok(ci_report(&["suite::new", "suite::old"]))).unwrap(),
+            crate::update::CiState::Blocked("ci_new_failures：suite::new".into())
+        );
+        let gate = read_ci_gate(&data).unwrap();
+        assert_eq!(gate.baseline.unwrap().sha, "old");
+        assert_eq!(gate.sha, "next");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn freshness_gate_timeout_blocks_even_without_baseline() {
+        let data = crate::test_util::scratch();
+        let blocked = crate::update::CiState::Blocked("ci_test_incomplete：timed_out".into());
+        assert_eq!(
+            record_ci(&data, "next", Err(blocked.clone())).unwrap(),
+            blocked
+        );
+        assert!(read_ci_gate(&data).unwrap().baseline.is_none());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn freshness_gate_no_baseline_seeds_and_passes_then_tracks_last_release() {
+        let data = crate::test_util::scratch();
+        assert_eq!(
+            record_ci(&data, "first", Ok(ci_report(&["suite::old"]))).unwrap(),
+            crate::update::CiState::Green
+        );
+        assert_eq!(read_ci_gate(&data).unwrap().baseline.unwrap().sha, "first");
+        record_ci(&data, "fixed", Ok(ci_report(&[]))).unwrap();
+        assert_eq!(
+            record_ci(&data, "regression", Ok(ci_report(&["suite::old"]))).unwrap(),
+            crate::update::CiState::Blocked("ci_new_failures：suite::old".into())
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     fn git(repo: &Path, args: &[&str]) -> String {
         capture(repo, "git", args).unwrap()

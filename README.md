@@ -500,13 +500,20 @@ rumi --host 127.0.0.1 --port 8787 --token secret --edit
 ```
 
 The hub checks online `rumi-dev` devices every 60 seconds against GitHub's
-latest `main` SHA and the `CI` workflow (`ci.yml`, push to main). Only a completed
-successful run for that exact SHA permits an update. Red or unknown/running CI
-silently sets device status to `ci_red` or `ci_pending`; it never posts chat.
-This requires authenticated `gh` access to the origin repository on each dev
-machine; missing credentials or failed queries are treated as pending.
+latest `main` SHA and the `CI` workflow (`ci.yml`, push to main). An update is
+allowed when Build succeeds, Test finishes normally, and its failed-test set
+contains no additions to the last allowed version. The first complete result
+seeds the baseline, including historical failures. The hub atomically persists
+the baseline and current verdict in `ci-gate.json` in its data directory.
+New failures, failed builds, cancelled/timed-out tests and incomplete logs block
+updates; device status includes the reason and any newly failing test names,
+without posting chat. Unknown/running CI remains pending.
+This requires authenticated `gh` access to the origin repository; missing
+credentials or failed queries block updates.
 
-Automatic updates, `rumi update` and TUI `/update` share the CI gate, fetch,
+Automatic updates, `rumi update` and TUI `/update` share the hub's persisted CI
+verdict for the exact latest SHA (an unavailable or not-yet-updated hub blocks
+manual updates), fetch,
 `merge --ff-only origin/main`, release build and atomic installation. Only the
 primary worktree on branch `main` is modified; task worktrees are untouched.
 Dirty/non-fast-forward/build failures leave running binaries unchanged.
