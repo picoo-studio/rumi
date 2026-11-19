@@ -449,7 +449,7 @@ impl Store {
         chars: usize,
     ) -> io::Result<String> {
         let entries = self.read()?;
-        if let Some(task) = task {
+        if let (Some(task), Some(at)) = (task, prompt.find("当前消息（来自 ")) {
             let data = self.root.parent().expect("evidence has data directory");
             let sessions = crate::jobs::task::load(data, task)
                 .map(|record| record.aide_sessions)
@@ -483,7 +483,6 @@ impl Store {
                 }
             }
             binding.push('\n');
-            let at = prompt.find("当前消息（来自 ").unwrap_or(prompt.len());
             prompt.insert_str(at, &binding);
         }
         if entries.is_empty() {
@@ -717,6 +716,44 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn evidence_task_binding_does_not_change_raw_message_or_job_text() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        for original in ["", "ping", "fictional job\nwith full text"] {
+            let injected = store
+                .inject_for(
+                    Some(&fixture.0),
+                    "fictional-worker",
+                    Some("fictional-task"),
+                    original.into(),
+                )
+                .unwrap();
+            assert_eq!(injected, original);
+        }
+    }
+
+    #[test]
+    fn evidence_task_binding_precedes_current_message_without_changing_it() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let original = fixture.prompt();
+        let at = original.find("当前消息（来自 ").unwrap();
+        let injected = store
+            .inject_for(
+                Some(&fixture.0),
+                "fictional-worker",
+                Some("fictional-task"),
+                original.clone(),
+            )
+            .unwrap();
+        let binding = "AIDE 当前任务：fictional-task。\n本任务尚未绑定会话；需要 AIDE 时新开会话，禁止复用别的任务的旧会话。创建后立即通过 rumi evidence put 绑定本任务，再继续执行。\n\n";
+        assert_eq!(
+            injected,
+            format!("{}{binding}{}", &original[..at], &original[at..])
+        );
     }
 
     #[test]
