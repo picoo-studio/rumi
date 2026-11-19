@@ -102,6 +102,9 @@ struct DetailLayoutKey {
     task_id: String,
     width: usize,
     height: usize,
+    palette: crate::client::theme::Palette,
+    expanded_goal: bool,
+    expanded_evidence: bool,
     focus: Option<usize>,
     draft_choice: Option<String>,
     draft_text: String,
@@ -1872,6 +1875,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         task_id: task.id.clone(),
         width,
         height: detail_area.height as usize,
+        palette: ui.palette,
+        expanded_goal: expanded,
+        expanded_evidence: evidence_expanded,
         focus,
         draft_choice: draft.choice.clone(),
         draft_text: draft.text.clone(),
@@ -4369,7 +4375,7 @@ mod tests {
                     assert!(ui.selectable_lines[0].starts_with(&format!("{label} goal-counter")));
                 } else {
                     assert!(!rendered.contains("轮"), "{rendered}");
-                    assert_eq!(ui.selectable_lines[0], "goal-counter");
+                    assert_eq!(ui.selectable_lines[0], "goal-counter · blocked");
                 }
                 assert!(!ui.want_restart && !ui.want_reload);
             }
@@ -4445,7 +4451,10 @@ mod tests {
                             record.iteration,
                         );
                         if round <= 1 && width == 120 {
-                            assert_eq!(ui.selectable_lines[0], format!("{prefix}{title}"));
+                            assert_eq!(
+                                ui.selectable_lines[0],
+                                format!("{prefix}{title} · inflight")
+                            );
                             let (x, y) = ui.transcript_origin;
                             let buffer = terminal.backend().buffer();
                             assert_eq!(
@@ -5911,6 +5920,8 @@ mod tests {
     #[test]
     fn task_tabs_click_switches_full_pages_and_sends_only_selected_task_action() {
         let mut ui = super::super::tests::sample();
+        super::super::tests::running_pool(&mut ui);
+        ui.task_pool.as_mut().unwrap().slots[0] = None;
         ui.tasks
             .sync(vec![task("first", "inflight"), task("second", "queued")]);
         ui.input = "/up".into();
@@ -5924,6 +5935,9 @@ mod tests {
                 .lines()
                 .next()
                 .unwrap()
+                .split_once("Rumi v")
+                .unwrap()
+                .0
                 .split_whitespace()
                 .collect::<Vec<_>>(),
             ["Current", "Tasks", "Cron"]
@@ -6040,6 +6054,8 @@ mod tests {
     #[test]
     fn task_page_keeps_pool_snapshot_after_running_header() {
         let mut ui = super::super::tests::sample();
+        super::super::tests::running_pool(&mut ui);
+        ui.task_pool.as_mut().unwrap().slots[0] = None;
         ui.tasks.sync(vec![task("j", "inflight")]);
         set_page(&mut ui, Page::Tasks);
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
@@ -6673,7 +6689,11 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        for row in ["[ ] goal-queued", "[x] goal-accepted", "[ ] goal-stopped"] {
+        for row in [
+            "[ ] P2 [0.4KB] goal-queued",
+            "[x] [0.4KB] goal-accepted",
+            "[ ] [0.4KB] goal-stopped",
+        ] {
             assert!(rendered.contains(row), "{rendered}");
         }
         assert!(rendered.contains("Executor:"));
@@ -6692,7 +6712,7 @@ mod tests {
             .draw(|frame| super::super::frame::draw(frame, &mut ui))
             .unwrap();
         let rendered = text(&terminal);
-        assert!(rendered.contains("[x] goal-accepted"));
+        assert!(rendered.contains("[x] [0.4KB] goal-accepted"));
         assert!(!rendered.contains("agent:"), "{rendered}");
         assert!(!rendered.contains("goal-queued"));
         assert!(!rendered.contains("goal-stopped"));
@@ -6845,8 +6865,12 @@ mod tests {
     fn task_secondary_tabs_leave_one_blank_row_before_list_and_hits_align() {
         for (width, height) in [(45, 12), (80, 20), (120, 26)] {
             let mut ui = super::super::tests::sample();
-            ui.tasks
-                .sync(vec![task("a", "queued"), task("b", "queued")]);
+            let records = ["a", "b"].map(|id| {
+                let mut record = task(id, "queued");
+                record.title = id.into();
+                record
+            });
+            ui.tasks.sync(records.into());
             set_page(&mut ui, Page::Tasks);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
@@ -6888,11 +6912,11 @@ mod tests {
                 let Action::Select(id) = action else {
                     continue;
                 };
-                assert!(text(&terminal)
-                    .lines()
-                    .nth(rect.y as usize)
-                    .unwrap()
-                    .contains(&format!("goal-{id}")));
+                let buffer = terminal.backend().buffer();
+                let row: String = (list.x..list.right().saturating_sub(2))
+                    .map(|x| buffer[(x, rect.y)].symbol())
+                    .collect();
+                assert!(row.trim_end().ends_with(&id), "{width}: {row}");
                 assert!(click(&mut ui, None, rect.x, rect.y));
                 assert_eq!(ui.tasks.selected.as_deref(), Some(id.as_str()));
             }
@@ -7795,7 +7819,7 @@ mod tests {
             terminal
                 .draw(|frame| super::super::frame::draw(frame, &mut ui))
                 .unwrap();
-            let expected: Vec<String> = format!("[R12] {}", original.title)
+            let expected: Vec<String> = format!("[R12] {} · inflight", original.title)
                 .lines()
                 .flat_map(|line| {
                     paint::wrap_spans(
@@ -8337,7 +8361,7 @@ mod tests {
                 for width in [80, 120] {
                     let mut ui = super::super::tests::sample();
                     let mut terminal = Terminal::new(TestBackend::new(width, 100)).unwrap();
-                    for (round, title) in ["summary-one", "summary-two", "summary-three"]
+                    for (round, title) in ["summary-one", "summary-two", "summary-new"]
                         .into_iter()
                         .enumerate()
                     {
@@ -8533,7 +8557,7 @@ mod tests {
                         ("Q", 90, Color::Reset, true),
                         ("G", 170, ui.palette.mist, false),
                         ("H", 100, ui.palette.mist, false),
-                        ("Z", 105, ui.palette.summary, false),
+                        ("Z", 105, ui.palette.accent, false),
                     ] {
                         let mut found = 0;
                         let mut rows = std::collections::BTreeSet::new();
@@ -9035,7 +9059,7 @@ mod tests {
     }
 
     #[test]
-    fn running_status_removes_current_prefix_and_keeps_alignment() {
+    fn running_status_keeps_current_summary_on_its_own_aligned_row() {
         use crate::protocol::TaskStep;
         for running in 1..=3 {
             for width in [72, 140] {
@@ -9069,32 +9093,20 @@ mod tests {
                     .chars()
                     .filter(|ch| !ch.is_whitespace() && !matches!(ch, '│' | '├' | '└' | '.'))
                     .collect();
-                assert!(!shown.contains("当前："), "{shown}");
+                assert!(shown.contains("当前：正在进行"), "{shown}");
                 assert_eq!(compact.matches("正在进行").count(), 1, "{shown}");
                 let title = super::super::tests::cell_at(&terminal, "甲").unwrap();
                 let status = super::super::tests::cell_at(&terminal, "正").unwrap();
-                if width == 140 {
-                    assert_eq!(title.1, status.1, "{shown}");
-                } else {
-                    let buffer = terminal.backend().buffer();
-                    for y in title.1 + 1..=status.1 {
-                        if (ui.tasks.detail.x..ui.tasks.detail.right())
-                            .all(|x| matches!(buffer[(x, y)].symbol(), " " | "│"))
-                        {
-                            continue;
-                        }
-                        let x = (ui.tasks.detail.x..ui.tasks.detail.right())
-                            .find(|x| matches!(buffer[(*x, y)].symbol(), "甲" | "正"))
-                            .unwrap();
-                        assert_eq!(x, title.0, "{shown}");
-                    }
-                }
+                let prefix = super::super::tests::cell_at(&terminal, "当").unwrap();
+                assert_eq!(prefix.0, title.0, "{shown}");
+                assert_eq!(status.0, title.0 + 6, "{shown}");
+                assert_eq!(status.1, title.1 + 1, "{shown}");
             }
         }
     }
 
     #[test]
-    fn step_titles_and_checks_keep_hanging_indent_after_reconnect() {
+    fn step_titles_elide_and_checks_keep_hanging_indent_after_reconnect() {
         use crate::protocol::{AcceptanceResult, TaskStep};
         for width in [72, 100, 140] {
             let mut ui = super::super::tests::sample();
@@ -9148,7 +9160,11 @@ mod tests {
                             positions.push(x);
                         }
                     }
-                    assert!(positions.len() > 1, "{symbol} should wrap\n{rendered}");
+                    assert_eq!(
+                        positions.len() > 1,
+                        symbol == "丙",
+                        "{symbol}: step titles elide, checks wrap\n{rendered}"
+                    );
                     assert!(
                         positions.iter().all(|x| *x == positions[0]),
                         "{symbol}: {positions:?}"
@@ -9157,6 +9173,12 @@ mod tests {
                 let first = super::super::tests::cell_at(&terminal, "甲").unwrap();
                 let second = super::super::tests::cell_at(&terminal, "乙").unwrap();
                 assert_eq!(first.0, second.0, "9 and 10 align");
+                for y in [first.1, second.1] {
+                    let row: String = (ui.tasks.detail.x..ui.tasks.detail.right())
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect();
+                    assert!(row.trim_end().ends_with('…'), "{row}");
+                }
             }
         }
     }
@@ -9413,12 +9435,12 @@ mod boundary_tests {
         let mut term = Terminal::new(TestBackend::new(72, 20)).unwrap();
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let text = frame_text(&term);
-        assert!(text.contains("检索 · templates"), "{text}");
+        assert!(text.contains("检索 2 个关键词"), "{text}");
         assert!(!text.contains("当前："), "{text}");
         assert!(!text.contains("复验列表"), "{text}");
         let progress = text
             .lines()
-            .find(|line| line.contains("检索 · templates"))
+            .find(|line| line.contains("检索 2 个关键词"))
             .unwrap();
         assert!(progress.contains(&runner), "{text}");
         assert!(progress.contains("●/○"), "{text}");
@@ -9610,7 +9632,7 @@ mod boundary_tests {
         assert!(ui.transcript_size.1 > 0);
         assert!(!ui.selectable_lines.is_empty());
         let joined = ui.selectable_lines.join("\n");
-        assert_eq!(ui.selectable_lines[0], "goal-copy-target");
+        assert_eq!(ui.selectable_lines[0], "goal-copy-target · inflight");
         assert!(joined.contains("goal-copy-target"), "{joined}");
         assert!(joined.contains("Todos 0/1"), "{joined}");
     }

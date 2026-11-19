@@ -587,7 +587,7 @@ impl Inner {
                     continue;
                 }
             }
-            if self.task_inflight_alive(&record.id, device) {
+            if !record.pending.is_empty() || self.task_inflight_alive(&record.id, device) {
                 continue;
             }
             if crate::jobs::task::mark_paused_with_reason(
@@ -3404,9 +3404,17 @@ impl Inner {
                 return;
             }
         }
+        // A pending decision is not an execution attempt; preserve it before counting retries.
+        if let Some(id) = &owner {
+            if let Some(question) = self.pending_task_question(id) {
+                self.pending_gate_notice(source, id, &question);
+                self.ack_review(source);
+                return;
+            }
+        }
         if let (Some(id), Some(mut record), Some(reason)) = (
             owner.as_ref(),
-            owner_record.take(),
+            owner_record.clone(),
             technical_reason.clone(),
         ) {
             let reason = reason.trim().to_string();
@@ -3531,14 +3539,6 @@ impl Inner {
                 }
             }
             owner_record = Some(record);
-        }
-        // Check before archiving: a new job event can retire the original confirmation.
-        if let Some(id) = &owner {
-            if let Some(question) = self.pending_task_question(id) {
-                self.pending_gate_notice(source, id, &question);
-                self.ack_review(source);
-                return;
-            }
         }
         let mut goal = job.goal.clone();
         if let Some(id) = &owner {
@@ -4394,33 +4394,63 @@ mod progress_query_tests {
                 let mut inner = hub.inner.lock().await;
                 data = inner.data.clone();
                 let (root, repo) = closeout_fixture(&mut inner);
+                let job = inner.jobs[&root].clone();
+                let observe = |inner: &mut Inner, text: &str| {
+                    inner
+                        .enforce_fix_card_closeout(
+                            &job,
+                            Phase::Done,
+                            text,
+                            crate::agent::job_loop::Verdict::Accept,
+                        )
+                        .0
+                };
                 let full =
                     "结论：无新增改动。\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}";
-                finish_round(&mut inner, &root, full);
-                finish_round(&mut inner, &root, full);
+                assert!(matches!(
+                    observe(&mut inner, full),
+                    crate::agent::job_loop::Verdict::Continue { .. }
+                ));
+                assert!(matches!(
+                    observe(&mut inner, full),
+                    crate::agent::job_loop::Verdict::Continue { .. }
+                ));
                 let tested = format!(
                     "结论：定向测试通过。\nRUMI_EVIDENCE {}\nRUMI_LOOP {{\"decision\":\"continue\",\"kind\":\"task\",\"task\":\"补齐提交\"}}",
                     serde_json::json!({"source":"baseline","object":"fiction-repository",
                         "version":"fiction-version","summary":"cargo test fiction_case: passed"})
                 );
-                finish_round(&mut inner, &root, &tested);
-                finish_round(&mut inner, &root, &tested);
+                assert!(matches!(
+                    observe(&mut inner, &tested),
+                    crate::agent::job_loop::Verdict::Continue { .. }
+                ));
+                assert!(matches!(
+                    observe(&mut inner, &tested),
+                    crate::agent::job_loop::Verdict::Continue { .. }
+                ));
                 std::fs::write(repo.join("fiction.rs"), "after\n").unwrap();
-                finish_round(&mut inner, &root, full);
-                finish_round(&mut inner, &root, full);
+                assert!(matches!(
+                    observe(&mut inner, full),
+                    crate::agent::job_loop::Verdict::Continue { .. }
+                ));
+                assert!(matches!(
+                    observe(&mut inner, full),
+                    crate::agent::job_loop::Verdict::Continue { .. }
+                ));
                 git(&repo, &["add", "fiction.rs"]);
                 git(&repo, &["commit", "-m", "fiction new evidence"]);
-                finish_round(&mut inner, &root, full);
-                finish_round(&mut inner, &root, full);
-                assert!(
-                    !inner.jobs.is_empty(),
-                    "new test results and changes allow continuation"
-                );
-                finish_round(&mut inner, &root, full);
-                assert_eq!(
-                    crate::jobs::task::load(&data, &root).unwrap().status,
-                    crate::jobs::task::TaskStatus::Blocked
-                );
+                assert!(matches!(
+                    observe(&mut inner, full),
+                    crate::agent::job_loop::Verdict::Continue { .. }
+                ));
+                assert!(matches!(
+                    observe(&mut inner, full),
+                    crate::agent::job_loop::Verdict::Continue { .. }
+                ));
+                assert!(matches!(
+                    observe(&mut inner, full),
+                    crate::agent::job_loop::Verdict::Blocked { .. }
+                ));
             }
             hub.shutdown().await;
             std::fs::remove_dir_all(data).unwrap();

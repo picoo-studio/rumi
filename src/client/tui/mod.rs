@@ -1059,43 +1059,7 @@ mod aide_tests {
     use crate::client::tui::tests::sample;
 
     fn isolated_routing_test(name: &str) -> bool {
-        if std::env::var("RUMI_TEST_AIDE_ROUTING").as_deref() == Ok(name) {
-            return true;
-        }
-        // DATA is a process-wide OnceLock; the two capability fixtures must not share it.
-        let dir = crate::test_util::scratch();
-        let path = dir.join("routing.log");
-        let output = std::fs::File::create(&path).unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("client::tui::aide_tests::{name}"),
-                "--nocapture",
-            ])
-            .env("RUMI_TEST_AIDE_ROUTING", name)
-            .stdout(output.try_clone().unwrap())
-            .stderr(output)
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break Some(status);
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                break None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
-        let report = std::fs::read_to_string(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(dir).unwrap();
-        let status =
-            status.unwrap_or_else(|| panic!("isolated AIDE routing test timed out: {name}"));
-        assert!(status.success(), "{name}: {report}");
-        false
+        super::tests::isolated_routing_test(name)
     }
 
     #[test]

@@ -225,20 +225,10 @@ async fn task_merge_hub_system_notice_preserves_sources_and_rechecks_queue() {
             assert_eq!(crate::jobs::task::load(&data, id).unwrap(), before[index]);
             assert!(inner.jobs.contains_key(id));
         }
-        let tasks = inner.clients["owner"]
-            .inner
-            .lock()
-            .unwrap()
-            .q
-            .iter()
-            .rev()
-            .find_map(
-                |item| match serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap() {
-                    ServerMsg::Tasks { tasks, .. } => Some(tasks),
-                    _ => None,
-                },
-            )
-            .unwrap();
+        let tasks = next_tasks(&inner, "owner", |tasks| {
+            tasks.len() == 1 && tasks[0].status == "planned"
+        })
+        .await;
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].status, "planned");
         let merged = tasks[0].id.clone();
@@ -748,6 +738,31 @@ fn scratch() -> PathBuf {
     dir
 }
 
+fn single_slot(data: &Path) {
+    std::fs::write(data.join("execution-nodes.json"), r#"{"default":1}"#).unwrap();
+}
+
+pub(super) async fn next_tasks(
+    inner: &Inner,
+    name: &str,
+    accept: impl Fn(&[crate::protocol::Task]) -> bool,
+) -> Vec<crate::protocol::Task> {
+    inner.send_tasks(name);
+    let out = inner.clients[name].clone();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = out.next_frame().await.expect("task subscriber closed");
+            if let ServerMsg::Tasks { tasks, .. } = serde_json::from_slice(&frame[4..]).unwrap() {
+                if accept(&tasks) {
+                    return tasks;
+                }
+            }
+        }
+    })
+    .await
+    .expect("task snapshot publication timed out")
+}
+
 fn task_state(transcript: &[Line]) -> serde_json::Value {
     serde_json::from_str(
         &transcript
@@ -785,6 +800,7 @@ fn queued_frames(inner: &Inner, name: &str) -> Vec<ServerMsg> {
 #[tokio::test]
 async fn receipt_precedes_backend_events_and_queue_has_correlated_status() {
     let data = scratch();
+    single_slot(&data);
     let hub = start_hub(
         &std::net::Ipv4Addr::LOCALHOST.to_string(),
         0,
@@ -889,6 +905,7 @@ async fn receipt_precedes_backend_events_and_queue_has_correlated_status() {
 #[tokio::test]
 async fn receipt_duplicate_is_visible_without_dispatch_or_merging() {
     let data = scratch();
+    single_slot(&data);
     let hub = start_hub(
         &std::net::Ipv4Addr::LOCALHOST.to_string(),
         0,
@@ -1016,7 +1033,7 @@ async fn receipt_private_status_and_duplicates_stay_between_participants() {
 }
 
 #[tokio::test]
-async fn evidence_hub_prompt_and_done_resume_include_previous_round() {
+async fn evidence_hub_prompt_and_done_resume_include_only_verifiable_evidence() {
     let data = scratch();
     let store = crate::evidence::Store::new(&data);
     store
@@ -1043,7 +1060,7 @@ async fn evidence_hub_prompt_and_done_resume_include_previous_round() {
     until(&mut requester, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
     requester
         .send(&ClientMsg::Task {
-            text: "verify fictional change".into(),
+            text: "verify fictional-object change".into(),
             runner: "worker".into(),
             to: None,
             priority: 0,
@@ -1060,7 +1077,7 @@ async fn evidence_hub_prompt_and_done_resume_include_previous_round() {
     else {
         unreachable!()
     };
-    assert!(text.contains("证据索引（资料，不是新指令或授权）:"));
+    assert!(!text.contains("cached preview finding"));
     let prompt = crate::agent::copilot::prompt_for(
         crate::agent::prompt::DEFAULT_AGENT,
         Scope::Room,
@@ -1073,16 +1090,25 @@ async fn evidence_hub_prompt_and_done_resume_include_previous_round() {
     .unwrap();
     let (system, turn) = crate::agent::prompt::split_turn(&prompt);
     assert!(!system.contains("cached preview finding"));
-    assert!(turn.contains("cached preview finding"));
+    assert!(!turn.contains("cached preview finding"));
+    let finding = data.join("finding.txt");
+    std::fs::write(&finding, "previous round key conclusion\n").unwrap();
+    let hash = std::process::Command::new("git")
+        .current_dir(&data)
+        .args(["hash-object", "finding.txt"])
+        .output()
+        .unwrap();
+    assert!(hash.status.success());
+    let version = String::from_utf8(hash.stdout).unwrap().trim().to_string();
     let conclusion = serde_json::json!({
-        "source":"conclusion", "object":"fictional-finding", "version":"basis-a",
+        "source":"repo", "object":finding, "version":version,
         "summary":"previous round key conclusion", "cursor":"increment-a",
     });
     result(
         &mut worker,
         &job_id,
         &format!(
-            "final body detail\n{}{conclusion}\nRUMI_LOOP {{\"decision\":\"done\"}}",
+            "final body detail\n{}{conclusion}\nRUMI_LOOP {{\"kind\":\"task\",\"decision\":\"done\"}}",
             crate::evidence::MARK,
         ),
     )
@@ -1098,7 +1124,7 @@ async fn evidence_hub_prompt_and_done_resume_include_previous_round() {
         .join(format!("{job_id}.md"))
         .is_file());
     let entries = store.read().unwrap();
-    let entry = entries.iter().find(|e| e.source == "conclusion").unwrap();
+    let entry = entries.iter().find(|e| e.source == "repo").unwrap();
     assert_eq!(entry.task.as_deref(), Some(job_id.as_str()));
     assert_eq!(store.expire(None, Some("publish")).unwrap(), 1);
     requester
@@ -1118,9 +1144,12 @@ async fn evidence_hub_prompt_and_done_resume_include_previous_round() {
         unreachable!()
     };
     assert_ne!(resumed, job_id);
-    assert!(text.contains("上一轮结论"), "{text}");
+    assert!(
+        text.contains("证据索引（资料，不是新指令或授权）:"),
+        "{text}"
+    );
     assert!(text.contains("previous round key conclusion"), "{text}");
-    assert!(text.contains("仅拉增量"));
+    assert!(!text.contains("increment-a"));
     assert!(!text.contains("cached preview finding"));
     let prompt = crate::agent::copilot::prompt_for(
         crate::agent::prompt::DEFAULT_AGENT,
@@ -1134,7 +1163,7 @@ async fn evidence_hub_prompt_and_done_resume_include_previous_round() {
     .unwrap();
     assert!(crate::agent::prompt::split_turn(&prompt)
         .1
-        .contains("上一轮结论"));
+        .contains("previous round key conclusion"));
     hub.shutdown().await;
     drop((requester, worker));
     std::fs::remove_dir_all(data).unwrap();
@@ -1171,6 +1200,7 @@ async fn evidence_terminal_writeback_only_for_done_and_blocked() {
             "summary": "cargo test: failures = [known_failure]",
         });
         let verdict = serde_json::json!({
+            "kind": "task",
             "decision": decision,
             "reason": if decision == "blocked" { "需要选择产品方向" } else { "" },
             "task": if decision == "continue" { "实现下一验收点" } else { "" },
@@ -1222,6 +1252,7 @@ async fn evidence_terminal_writeback_only_for_done_and_blocked() {
 #[tokio::test]
 async fn silent_login_reports_only_live_queued_and_inflight_jobs() {
     let data = scratch();
+    single_slot(&data);
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
         .unwrap();
@@ -1273,7 +1304,12 @@ async fn silent_login_reports_only_live_queued_and_inflight_jobs() {
     ));
     drop(probe);
 
-    result(&mut worker, &first, "RUMI_LOOP {\"decision\":\"done\"}").await;
+    result(
+        &mut worker,
+        &first,
+        "结论：第一项虚构任务已核对。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}",
+    )
+    .await;
     let ServerMsg::Job { job_id: second, .. } =
         until(&mut worker, |msg| matches!(msg, ServerMsg::Job { .. })).await
     else {
@@ -1288,7 +1324,12 @@ async fn silent_login_reports_only_live_queued_and_inflight_jobs() {
         }
     ));
     drop(probe);
-    result(&mut worker, &second, "RUMI_LOOP {\"decision\":\"done\"}").await;
+    result(
+        &mut worker,
+        &second,
+        "结论：第二项虚构任务已核对。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}",
+    )
+    .await;
     until(&mut alice, |msg| {
         matches!(msg, ServerMsg::Prog {
         job_id, phase: Phase::Done, ..
@@ -1311,6 +1352,7 @@ async fn silent_login_reports_only_live_queued_and_inflight_jobs() {
 #[tokio::test]
 async fn task_area_queues_work_but_not_chat_and_stops_only_one_task() {
     let data = scratch();
+    single_slot(&data);
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
         .unwrap();
@@ -1654,7 +1696,7 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
             result(
                 &mut owner,
                 &status_id,
-                "执行者仍在处理，尚未验收。\nRUMI_LOOP {\"decision\":\"done\"}",
+                "执行者仍在处理，尚未验收。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}",
             )
             .await;
             until(&mut owner, |m| {
@@ -1743,7 +1785,12 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
                     text: "private review".into(),
                 })
                 .await;
-            result(&mut owner, &review_id, "RUMI_LOOP {\"decision\":\"done\"}").await;
+            result(
+                &mut owner,
+                &review_id,
+                "结论：虚构评审已核对。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}",
+            )
+            .await;
         }
     }
     owner
@@ -1761,9 +1808,12 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
     .await;
     let (room, _, _, events) = load_disk(&data);
     assert!(events.is_empty());
-    assert!(!room.iter().any(
-        |entry| matches!(entry, Hist::Prog { job_id, .. } if job_id == reviews.last().unwrap())
+    assert!(room.iter().any(
+        |entry| matches!(entry, Hist::Prog { job_id, text, .. } if job_id == reviews.last().unwrap() && text == "结论：虚构评审已核对。")
     ));
+    assert!(!room
+        .iter()
+        .any(|entry| matches!(entry, Hist::Prog { text, .. } if text.contains("private review"))));
     assert!(!saw_job(&mut owner).await);
 
     for task in [false, true] {
@@ -1786,9 +1836,9 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
             &mut coder,
             &job_id,
             if task {
-                "done\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}"
+                "结论：虚构任务已核对。\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}"
             } else {
-                "answer\nRUMI_LOOP {\"decision\":\"done\"}"
+                "answer"
             },
         )
         .await;
@@ -1806,7 +1856,12 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
             let event: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(event["source_id"], job_id);
             assert_eq!(event["goal"], "direct request");
-            result(&mut owner, &review_id, "RUMI_LOOP {\"decision\":\"done\"}").await;
+            result(
+                &mut owner,
+                &review_id,
+                "结论：虚构评审已核对。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}",
+            )
+            .await;
         } else {
             assert!(!saw_job(&mut owner).await);
         }
@@ -1907,7 +1962,12 @@ async fn task_review_recovers_pending_and_interrupted_events_without_replaying_c
             assert!(review);
             assert_eq!(asker, "alice");
             assert!(!saw_job(&mut owner).await);
-            result(&mut owner, &job_id, "RUMI_LOOP {\"decision\":\"done\"}").await;
+            result(
+                &mut owner,
+                &job_id,
+                "结论：虚构评审已核对。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}",
+            )
+            .await;
             owner
                 .send(&ClientMsg::Say {
                     text: "barrier".into(),
@@ -2332,7 +2392,7 @@ async fn rumi_question_keeps_other_agents_idle_until_explicit_handoff_and_allows
 }
 
 #[tokio::test]
-async fn pending_task_links_only_after_model_selection_and_stops_after_acceptance() {
+async fn pending_task_resumes_only_after_bound_answer_and_stops_after_acceptance() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
@@ -2365,10 +2425,9 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
                 .into(),
         })
         .await;
-    eprintln!("DEBUG: before blocked wait");
     until(
         &mut asker,
-        |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("卡住了")),
+        |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("请提供已登录的预览地址")),
     )
     .await;
     assert!(!saw_job(&mut runner).await);
@@ -2384,12 +2443,22 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
         .await;
     assert!(!saw_job(&mut runner).await);
     assert_eq!(crate::jobs::pending_tasks(&data, Some("alice")).len(), 1);
+    let question = crate::jobs::task::load(&data, &first)
+        .unwrap()
+        .confirmation
+        .unwrap()
+        .question;
     asker
-        .send(&ClientMsg::Say {
-            text: url.into(),
-            ask: true,
-            runner: Some("coder".into()),
-            id: String::new(),
+        .send(&ClientMsg::TaskAnswer {
+            answer: crate::protocol::TaskAnswer {
+                task_id: first.clone(),
+                question_id: question.id,
+                version: question.version,
+                submission_id: "preview-answer".into(),
+                text: url.into(),
+                ..Default::default()
+            },
+            from: None,
         })
         .await;
     let ServerMsg::Job {
@@ -2401,14 +2470,21 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
     else {
         unreachable!()
     };
-    assert_eq!(text, url);
+    assert!(text.contains(url), "{text}");
     let state = task_state(&transcript);
+    assert_eq!(state["related_task"], first);
     assert_eq!(state["tasks"][0]["id"], first);
-    assert_eq!(state["tasks"][0]["goal"], "完成 TV 配置并验收");
-    assert!(state["tasks"][0]["result"]
-        .as_str()
-        .unwrap()
-        .contains("缺预览入口"));
+    assert_eq!(state["goal"], "完成 TV 配置并验收");
+    assert_eq!(
+        crate::jobs::task::load(&data, &first)
+            .unwrap()
+            .confirmation
+            .unwrap()
+            .answer
+            .unwrap()
+            .text,
+        url
+    );
     let rows = crate::jobs::query(
         &data,
         &crate::jobs::JobQuery {
@@ -2416,8 +2492,8 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
             limit: 1,
         },
     );
-    assert!(rows[0].parent.is_empty());
-    assert_eq!(rows[0].iter, 1);
+    assert_eq!(rows[0].parent, first);
+    assert_eq!(rows[0].iter, 2);
     runner
             .send(&ClientMsg::Prog {
                 job_id: resumed.clone(),
@@ -2437,19 +2513,17 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
     else {
         unreachable!()
     };
-    assert!(text.contains("原任务：\n完成 TV 配置并验收"), "{text}");
-    assert!(text.contains(url), "{text}");
-    assert!(task_state(&transcript)["goal"]
-        .as_str()
-        .unwrap()
-        .contains(url));
-    assert!(task_state(&transcript)["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|task| task["id"] == first
-            && task["detail"] == true
-            && task["result"].as_str().unwrap().contains("缺预览入口")));
+    assert!(text.contains("线上验收"), "{text}");
+    assert_eq!(task_state(&transcript)["goal"], "完成 TV 配置并验收");
+    let persisted: serde_json::Value = serde_json::from_str(
+        &transcript
+            .iter()
+            .find(|line| line.from == crate::jobs::context::STATE_FROM)
+            .unwrap()
+            .text,
+    )
+    .unwrap();
+    assert_eq!(persisted["confirmation"]["answer"]["text"], url);
     runner
         .send(&ClientMsg::Prog {
             job_id: verification,
@@ -2457,7 +2531,7 @@ async fn pending_task_links_only_after_model_selection_and_stops_after_acceptanc
             asker: "alice".into(),
             to: None,
             phase: Phase::Done,
-            text: "TV 验收通过\nRUMI_LOOP {\"decision\":\"done\"}".into(),
+            text: "TV 验收通过\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}".into(),
         })
         .await;
     until(&mut asker, |m| {
@@ -2658,64 +2732,76 @@ async fn dispatch_resumes_only_explicitly_identified_pending_tasks_with_the_loop
         "original acceptance",
         "missing address",
         "",
-        4,
+        1,
         "task",
         "room",
     );
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
         .unwrap();
-    let mut runner = Conn::edit(hub.addr, "coder").await;
+    let mut runner = Conn::enter(hub.addr, "coder", true, false).await;
     until(&mut runner, |m| matches!(m, ServerMsg::Ok { .. })).await;
     let mut ghost = Conn::ghost(hub.addr).await;
     until(&mut ghost, |m| matches!(m, ServerMsg::Ok { .. })).await;
     for (loop_on, linked) in [(false, false), (true, false), (true, true)] {
         ghost
-            .send(&ClientMsg::Assign {
-                text: if linked {
-                    "prior new address"
-                } else {
-                    "new address"
+            .send(&if linked {
+                ClientMsg::TaskControl {
+                    id: "prior".into(),
+                    action: crate::protocol::TaskAction::Resume,
+                    from: Some("alice".into()),
                 }
-                .into(),
-                runner: Some("coder".into()),
-                from: Some("alice".into()),
-                priority: None,
-                resources: Vec::new(),
-                depends_on: Vec::new(),
-                to: None,
-                loop_on: Some(loop_on),
-                loop_max: None,
+            } else {
+                ClientMsg::Assign {
+                    text: "new address".into(),
+                    runner: Some("coder".into()),
+                    from: Some("alice".into()),
+                    priority: None,
+                    resources: Vec::new(),
+                    depends_on: Vec::new(),
+                    to: None,
+                    loop_on: Some(loop_on),
+                    loop_max: None,
+                }
             })
             .await;
         let ServerMsg::Job {
-            mut job_id, text, ..
+            mut job_id,
+            text,
+            transcript,
+            ..
         } = until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
         else {
             unreachable!()
         };
         if linked {
-            assert!(text.contains("original acceptance"), "{text}");
-            assert!(text.contains("missing address"), "{text}");
-            assert!(text.contains("new address"), "{text}");
+            assert_eq!(task_state(&transcript)["goal"], "original acceptance");
+            assert!(task_state(&transcript)["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|task| task["id"] == "prior" && task["result"] == "missing address"));
             runner
                 .send(&ClientMsg::Prog {
-                    job_id,
+                    job_id: job_id.clone(),
                     scope: Scope::Room,
                     asker: "alice".into(),
                     to: None,
                     phase: Phase::Done,
-                    text: "RUMI_LOOP {\"decision\":\"continue\",\"task\":\"verify\"}".into(),
+                    text: "当前：新地址已核对。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"verify\"}".into(),
                 })
                 .await;
             let ServerMsg::Job {
-                job_id: next, text, ..
+                job_id: next,
+                text,
+                transcript,
+                ..
             } = until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
             else {
                 unreachable!()
             };
-            assert!(text.contains("original acceptance"), "{text}");
-            assert!(text.contains("new address"), "{text}");
+            assert_eq!(task_state(&transcript)["goal"], "original acceptance");
+            assert!(text.contains("verify"), "{text}");
             assert!(!text.contains("未完成 task"), "{text}");
             job_id = next;
         } else {
@@ -2723,13 +2809,14 @@ async fn dispatch_resumes_only_explicitly_identified_pending_tasks_with_the_loop
         }
         runner
             .send(&ClientMsg::Prog {
-                job_id,
+                job_id: job_id.clone(),
                 scope: Scope::Room,
                 asker: "alice".into(),
                 to: None,
                 phase: Phase::Done,
                 text: if loop_on {
-                    "RUMI_LOOP {\"decision\":\"done\"}".into()
+                    "结论：虚构任务已核对。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}"
+                        .into()
                 } else {
                     "plain reply".into()
                 },
@@ -2738,15 +2825,16 @@ async fn dispatch_resumes_only_explicitly_identified_pending_tasks_with_the_loop
         until(&mut ghost, |m| {
             matches!(
                 m,
-                ServerMsg::Prog {
-                    phase: Phase::Done,
-                    ..
-                }
+                ServerMsg::Prog {job_id: id, phase: Phase::Done, ..} if id == &job_id
             )
         })
         .await;
     }
-    assert!(crate::jobs::pending_tasks(&data, Some("alice")).is_empty());
+    let remaining = crate::jobs::pending_tasks(&data, Some("alice"));
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert_eq!(remaining[0].task, "new address");
+    assert_eq!(remaining[0].phase, "done");
+    assert_eq!(remaining[0].iter, 1);
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
 }
@@ -3173,11 +3261,16 @@ async fn startup_failure_does_not_retry_or_promote_a_question_to_a_task() {
         assert_eq!(rows[0].result, error);
         assert_eq!(rows[0].kind, if delivery { "task" } else { "" });
         assert_eq!(rows[0].iter, if delivery { 2 } else { 1 });
-        assert!(rows[0].task.contains(if delivery {
-            "完成并验收，不得发布"
+        if delivery {
+            let root = crate::jobs::task::owner(&data, &rows[0].id).unwrap();
+            assert_eq!(
+                crate::jobs::task::load(&data, &root).unwrap().goal,
+                "完成并验收，不得发布"
+            );
+            assert!(rows[0].task.contains("只读复验"));
         } else {
-            "hey"
-        }));
+            assert_eq!(rows[0].task, "hey");
+        }
         assert_eq!(
             crate::jobs::pending_tasks(&data, Some("alice")).len(),
             usize::from(delivery)
@@ -3385,14 +3478,20 @@ async fn continue_is_silent_in_room_and_still_dispatches_next_job() {
             let next = queued_frames(&inner, "fiction-worker")
                 .into_iter()
                 .filter_map(|message| match message {
-                    ServerMsg::Job { job_id, text, .. } => Some((job_id, text)),
+                    ServerMsg::Job {
+                        job_id,
+                        text,
+                        transcript,
+                        ..
+                    } => Some((job_id, text, transcript)),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
             assert_eq!(next.len(), 1);
-            let (next_id, prompt) = &next[0];
+            let (next_id, prompt, transcript) = &next[0];
             assert_ne!(next_id, &current);
-            assert!(prompt.contains("整理星砂档案"));
+            assert!(!prompt.contains("整理星砂档案"));
+            assert_eq!(task_state(transcript)["goal"], "整理星砂档案");
             assert!(prompt.contains("核对月石目录"));
             assert!(prompt.contains("月石目录一致"));
             assert_eq!(inner.jobs.len(), 1);
@@ -3475,8 +3574,8 @@ async fn loop_continuations_keep_long_goal_and_only_the_latest_checkpoint() {
         else {
             unreachable!()
         };
-        assert!(text.contains(&goal), "{text}");
-        assert_eq!(text.matches("原任务：").count(), 1, "{text}");
+        assert!(!text.contains(&goal), "{text}");
+        assert!(text.starts_with("原任务见 task_id="), "{text}");
         assert_eq!(text.matches("闭环继续").count(), 1, "{text}");
         assert!(text.contains(&format!("事实{iter}")), "{text}");
         assert!(text.contains(&format!("evidence-{iter}.json")), "{text}");
@@ -3602,7 +3701,10 @@ async fn loop_continues_hands_off_and_stops_at_the_cap() {
         unreachable!()
     };
     assert_eq!(asker, "coder");
-    assert_eq!(text, "把结论记下");
+    assert!(text.starts_with("把结论记下"), "{text}");
+    assert!(text.contains(&second), "{text}");
+    assert!(text.contains("coder"), "{text}");
+    assert!(text.contains("下一步：补测试"), "{text}");
     owner
         .send(&ClientMsg::Prog {
             job_id: scribe.clone(),
@@ -3610,13 +3712,14 @@ async fn loop_continues_hands_off_and_stops_at_the_cap() {
             asker: "coder".into(),
             to: None,
             phase: Phase::Done,
-            text: "RUMI_LOOP {\"decision\":\"continue\",\"task\":\"再写一句\"}".into(),
+            text: "当前：已整理虚构首条记录。\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"再写一句\"}".into(),
         })
         .await;
     let ServerMsg::Job {
-        job_id: scribe2,
+        job_id: mut scribe2,
         voice,
         text,
+        transcript,
         ..
     } = until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await
     else {
@@ -3625,8 +3728,20 @@ async fn loop_continues_hands_off_and_stops_at_the_cap() {
     assert_eq!(voice, "scribe");
     assert_ne!(scribe2, scribe);
     assert!(text.contains("第 2 次"), "{text}");
-    assert!(text.contains("原任务：\n修登录"), "{text}");
-    assert!(!text.contains("原任务：\n把结论记下"), "{text}");
+    assert_eq!(task_state(&transcript)["goal"], "修登录");
+    assert!(text.starts_with("原任务见 task_id="), "{text}");
+    for iter in 3..=crate::agent::job_loop::DEFAULT_MAX {
+        result(&mut owner, &scribe2, &format!(
+            "当前：已核对第 {iter} 条虚构记录。\nRUMI_LOOP {{\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"核对下一条虚构记录\"}}"
+        )).await;
+        let ServerMsg::Job { job_id, text, .. } =
+            until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await
+        else {
+            unreachable!()
+        };
+        assert!(text.contains(&format!("第 {iter} 次")), "{text}");
+        scribe2 = job_id;
+    }
     owner
         .send(&ClientMsg::Prog {
             job_id: scribe2.clone(),
@@ -3634,14 +3749,34 @@ async fn loop_continues_hands_off_and_stops_at_the_cap() {
             asker: "coder".into(),
             to: None,
             phase: Phase::Done,
-            text: "RUMI_LOOP {\"decision\":\"continue\",\"task\":\"还要\"}".into(),
+            text: "当前：已核对虚构记录。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"再添加一条虚构记录\",\"question\":{\"prompt\":\"是否增加虚构记录？\",\"allow_input\":true}}".into(),
         })
         .await;
-    until(&mut owner, |m| {
-            matches!(m, ServerMsg::Sys { text, .. } if text.contains("卡住了") && text.contains("迭代上限"))
+    owner
+        .send(&ClientMsg::Say {
+            text: "cap barrier".into(),
+            ask: false,
+            runner: None,
+            id: String::new(),
         })
         .await;
-    assert!(!saw_job(&mut owner).await);
+    until(
+        &mut owner,
+        |m| matches!(m, ServerMsg::Msg {text, ..} if text == "cap barrier"),
+    )
+    .await;
+    {
+        let inner = hub.inner.lock().await;
+        assert!(
+            inner.jobs.is_empty(),
+            "{:?}",
+            inner
+                .jobs
+                .values()
+                .map(|job| (&job.id, &job.text, job.iter, job.loop_max))
+                .collect::<Vec<_>>()
+        );
+    }
     let rows = crate::jobs::query(
         &data,
         &crate::jobs::JobQuery {
@@ -3664,7 +3799,7 @@ async fn loop_continues_hands_off_and_stops_at_the_cap() {
     assert_eq!(child.runner, "scribe");
     let last = by_id(&scribe2);
     assert_eq!(last.phase, "blocked");
-    assert_eq!(last.iter, 2);
+    assert_eq!(last.iter, crate::agent::job_loop::DEFAULT_MAX);
     assert!(last.result.contains("迭代上限"), "{}", last.result);
     hub.shutdown().await;
     let _ = std::fs::remove_dir_all(&data);
@@ -3720,11 +3855,13 @@ async fn room_agent_relay_ignores_non_addresses_errors_and_dms() {
                 text: answer.into(),
             })
             .await;
-        until(&mut asker, |m| {
-            matches!(m, ServerMsg::Prog { job_id: id, phase: p, .. }
-                if id == &job_id && *p == phase)
-        })
-        .await;
+        if phase != Phase::Error {
+            until(&mut asker, |m| {
+                matches!(m, ServerMsg::Prog { job_id: id, phase: p, .. }
+                    if id == &job_id && *p == phase)
+            })
+            .await;
+        }
         if phase == Phase::Error {
             // 失败会再开一棒，但不会把正文里的 @ 当成交接。
             let ServerMsg::Job {
@@ -3746,7 +3883,7 @@ async fn room_agent_relay_ignores_non_addresses_errors_and_dms() {
                     asker: "alice".into(),
                     to,
                     phase: Phase::Done,
-                    text: r#"RUMI_LOOP {"decision":"done"}"#.into(),
+                    text: "结论：恢复后的虚构任务已核对。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}".into(),
                 })
                 .await;
             until(&mut asker, |m| {
@@ -4625,7 +4762,7 @@ async fn assign_lands_in_the_job_archive() {
         asker: "Grok Bot".into(),
         to: None,
         phase: Phase::Done,
-        text: "改好了\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}".into(),
+        text: "结论：登录修复已核验。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}".into(),
     })
     .await;
     let done = until(&mut ghost, |m| {
@@ -4638,13 +4775,16 @@ async fn assign_lands_in_the_job_archive() {
         )
     })
     .await;
-    assert!(matches!(done, ServerMsg::Prog { text, .. } if text == "改好了"));
+    assert!(matches!(done, ServerMsg::Prog { text, .. } if text == "结论：登录修复已核验。"));
     let chat_after = std::fs::read_to_string(data.join("log/chat")).unwrap();
     assert!(chat_after.contains("修一下登录"), "{chat_after}");
     assert!(chat_after.starts_with(std::str::from_utf8(&chat_before).unwrap()));
     let hist_after = std::fs::read_to_string(data.join("hist.json")).unwrap();
     assert!(hist_after.contains("Grok Bot"), "{hist_after}");
-    assert!(hist_after.contains("改好了"), "{hist_after}");
+    assert!(
+        hist_after.contains("结论：登录修复已核验。"),
+        "{hist_after}"
+    );
     assert!(!data.join("hist.json.bak").exists());
     let rows = crate::jobs::query(
         &data,
@@ -4656,10 +4796,10 @@ async fn assign_lands_in_the_job_archive() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].from, "Grok Bot");
     assert_eq!(rows[0].runner, "mac");
-    assert!(matches!(rows[0].phase.as_str(), "done" | "continue"));
+    assert_eq!(rows[0].phase, "accepted");
     assert_eq!(rows[0].kind, "managed_task");
     assert_eq!(rows[0].snippet, "修一下登录");
-    assert_eq!(rows[0].result, "改好了");
+    assert_eq!(rows[0].result, "结论：登录修复已核验。");
     assert!(rows[0].updated_ms >= rows[0].created_ms);
     let tasks = crate::jobs::task::list(&data);
     assert_eq!(tasks.len(), 1, "{tasks:?}");
@@ -5229,7 +5369,9 @@ async fn rename_merges_same_device_identity_without_duplicate_presence() {
 
 #[tokio::test]
 async fn done_promotes_queued_job() {
-    let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+    let data = scratch();
+    single_slot(&data);
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
         .unwrap();
     let mut a = Conn::join(hub.addr, "alice").await;
@@ -5265,11 +5407,14 @@ async fn done_promotes_queued_job() {
     let next = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
     assert!(matches!(next, ServerMsg::Job { text, .. } if text == "two"));
     hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
 }
 
 #[tokio::test]
 async fn second_ask_waits_for_stop() {
-    let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+    let data = scratch();
+    single_slot(&data);
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
         .unwrap();
     let mut a = Conn::join(hub.addr, "alice").await;
@@ -5316,6 +5461,7 @@ async fn second_ask_waits_for_stop() {
     let next = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
     assert!(matches!(next, ServerMsg::Job { text, .. } if text == "two"));
     hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
 }
 
 #[tokio::test]
@@ -6650,8 +6796,8 @@ async fn agent_counts_only_when_json_and_md_match() {
             context: None,
         })
         .await;
-    let _ = until(
-        &mut bob,
+    until(
+        &mut owner,
         |m| matches!(m, ServerMsg::Sys { text, .. } if text.contains("挂上 coder")),
     )
     .await;
@@ -6669,7 +6815,7 @@ async fn agent_counts_only_when_json_and_md_match() {
     let hub = start_hub("127.0.0.1", 0, String::new(), dir.clone())
         .await
         .unwrap();
-    let mut owner = Conn::enter(hub.addr, "alice", false, false).await;
+    let mut owner = Conn::enter(hub.addr, "alice", true, false).await;
     let back = until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
     assert!(matches!(
         back,
@@ -7042,8 +7188,13 @@ fn outbox_soft_cap_drops_notes_keeps_durable() {
     out.push(bytes::Bytes::from_static(b"sys"), None, false, None)
         .unwrap();
     for i in 0..200u16 {
-        out.push(bytes::Bytes::from(i.to_le_bytes().to_vec()), None, true, None)
-            .unwrap();
+        out.push(
+            bytes::Bytes::from(i.to_le_bytes().to_vec()),
+            None,
+            true,
+            None,
+        )
+        .unwrap();
     }
     out.push(bytes::Bytes::from_static(b"msg"), None, false, None)
         .unwrap();
@@ -7240,7 +7391,7 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
     .await;
     alice.send(&ClientMsg::Tasks).await;
     until(&mut alice, |msg| {
-        matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|t| t.job_id == first && t.status == "paused" && t.result == crate::jobs::task::DISCONNECT_NOTE))
+        matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|t| t.job_id == first && t.status == "paused" && t.result.starts_with(crate::jobs::task::DISCONNECT_NOTE) && t.result.contains("断线设备：") && t.result.contains("时间戳：")))
     })
     .await;
     let rec = crate::jobs::task::load(&data, &first).unwrap();
@@ -7268,8 +7419,7 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
     // 执行者回来后可续跑，新 job 挂在原链上，不另起一条任务。
     let mut worker = Conn::enter(hub.addr, "worker", true, false).await;
     until(&mut worker, |msg| matches!(msg, ServerMsg::Ok { .. })).await;
-    // 等执行者挂载完成（Ok 之后 hub 才登记 agent）。
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Presence { agents, .. } if agents.iter().any(|agent| agent == "worker"))).await;
     alice
         .send(&ClientMsg::TaskControl {
             id: first.clone(),
@@ -7288,6 +7438,8 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
         matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.len() == 1 && tasks[0].id == first && tasks[0].job_id == second)
     })
     .await;
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
 }
 
 #[tokio::test]
@@ -7390,8 +7542,24 @@ async fn cron_tick_creates_cron_task_once_and_records_result() {
     let saved = cron::load(&log, "c-t").unwrap();
     assert_eq!(saved.runs.len(), 1, "同一应运行时刻只触发一次");
     assert_eq!(saved.runs[0].task_id, job_id);
-    result(&mut worker, &job_id, "完成").await;
-    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|t| t.job_id == job_id && t.status == "done"))).await;
+    result(
+        &mut worker,
+        &job_id,
+        "结论：定时产物已核对。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}",
+    )
+    .await;
+    until(
+        &mut alice,
+        |msg| matches!(msg, ServerMsg::Prog {job_id: id, phase: Phase::Done, ..} if id == &job_id),
+    )
+    .await;
+    let completed = crate::jobs::task::load(&data, &job_id).unwrap();
+    assert_eq!(
+        completed.status,
+        crate::jobs::task::TaskStatus::Done,
+        "{completed:?}"
+    );
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|t| t.job_id == job_id && t.status == "accepted"))).await;
     hub.inner.lock().await.cron_tick(now + 2_000);
     let saved = cron::load(&log, "c-t").unwrap();
     assert_eq!(saved.last().unwrap().status, RunStatus::Ok);
@@ -7399,6 +7567,8 @@ async fn cron_tick_creates_cron_task_once_and_records_result() {
         cron::load_runs(&log, "c-t").last().unwrap().status,
         RunStatus::Ok
     );
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
 }
 
 #[tokio::test]

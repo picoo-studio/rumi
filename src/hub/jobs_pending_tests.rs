@@ -1102,7 +1102,7 @@ async fn answered_fiction_recovery_preserves_explicit_stop_pause_delete_and_with
             });
             record.confirmation = Some(confirmation);
             task::save(&data, &record).unwrap();
-            records.push(record);
+            records.push(task::load(&data, &record.id).unwrap());
         }
         inner.schedule();
         assert!(inner.jobs.is_empty());
@@ -1155,6 +1155,7 @@ async fn answered_confirmation_queues_and_dispatches_unfinished_fiction_task() {
                     } else {
                         crate::protocol::StepStatus::Pending
                     },
+                    ended_ms: if n == 1 { 1 } else { 0 },
                     ..Default::default()
                 })
                 .collect();

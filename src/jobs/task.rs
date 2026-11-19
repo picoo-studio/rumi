@@ -1570,6 +1570,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
             {
                 TaskStatus::Done
             }
+            TaskStatus::Done if !rec.pending.is_empty() => TaskStatus::Queued,
             TaskStatus::Done if completion_error(&rec).is_some() => TaskStatus::Paused,
             other => other,
         };

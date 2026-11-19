@@ -1055,7 +1055,7 @@ mod boundary_tests {
     }
 
     #[test]
-    fn pending_shortcut_hint_gates_drafts_but_mouse_keeps_them() {
+    fn pending_shortcut_hint_gates_drafts_and_hidden_panel_has_no_mouse_target() {
         for images in [false, true] {
             let mut ui = sample();
             let mut task =
@@ -1097,8 +1097,8 @@ mod boundary_tests {
                 None,
                 &mut None,
             );
-            assert!(ui.tasks.page == tasks::Page::Tasks);
-            assert_eq!(ui.tasks.selected_id(), Some("pending"));
+            assert!(ui.tasks.page == tasks::Page::Current);
+            assert_eq!(ui.tasks.selected_id(), None);
             assert_eq!(ui.input, draft);
             assert_eq!(ui.images.len(), usize::from(images));
         }

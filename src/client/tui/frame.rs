@@ -23,7 +23,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .constraints([Constraint::Min(1), Constraint::Length(foot_h)])
         .split(area);
     let Some(work) = tasks::layout(frame, ui, chunks[0]) else {
-        frame.render_widget(Paragraph::new(foot), chunks[1]);
+        frame.render_widget(Paragraph::new(footer(ui, area.width)), chunks[1]);
         super::progress::draw_hint(
             frame,
             ui,
@@ -595,6 +595,8 @@ mod tests {
 
         let mut ui = sample();
         ui.bubbles.truncate(1);
+        running_pool(&mut ui);
+        ui.task_pool.as_mut().unwrap().slots[0] = None;
         let mut term = Terminal::new(TestBackend::new(72, 18)).unwrap();
         term.draw(|f| draw(f, &mut ui)).unwrap();
         let baseline = term.backend().buffer().clone();
@@ -657,6 +659,8 @@ mod tests {
         for (width, height) in [(80, 20), (32, 12)] {
             let mut ui = sample();
             ui.bubbles.truncate(1);
+            running_pool(&mut ui);
+            ui.task_pool.as_mut().unwrap().slots[0] = None;
             ui.bubbles[0].kind = Kind::Copilot;
             ui.bubbles[0].phase = Phase::Error;
             ui.bubbles[0].text = "error: boom".into();

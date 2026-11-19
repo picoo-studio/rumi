@@ -441,6 +441,20 @@ impl Inner {
 mod tests {
     use super::*;
 
+    fn release_backoff(inner: &mut Inner, root: &str) {
+        let mut record = crate::jobs::task::load(&inner.data, root).unwrap();
+        assert_eq!(record.pending.len(), 1);
+        assert!(record.pending[0].ready_at_ms > now_ms());
+        record.pending[0].ready_at_ms = 0;
+        crate::jobs::task::save(&inner.data, &record).unwrap();
+        inner.schedule();
+        assert!(
+            inner.jobs.values().any(|job| job.parent == root),
+            "{:?}",
+            crate::jobs::task::load(&inner.data, root)
+        );
+    }
+
     async fn hub() -> Hub {
         let data = std::env::temp_dir().join(format!("rumi-scheduler-{}", nid()));
         start_hub("127.0.0.1", 0, String::new(), data)
@@ -682,14 +696,17 @@ mod tests {
             task::save(&data, &dependency).unwrap();
             inner.cron_tick(now_ms() as i64);
             assert!(inner.jobs[&id].status.contains("已删除"));
-            inner.send_tasks("fiction-worker");
-            let out = inner.clients["fiction-worker"].inner.lock().unwrap();
-            assert!(out.q.iter().any(|item| matches!(
-                serde_json::from_slice::<ServerMsg>(&item.frame[4..]).unwrap(),
-                ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|task|
-                    task.job_id == id && task.result.contains("fiction-dependency") && task.result.contains("已删除"))
-            )));
-            drop(out);
+            let tasks = super::super::tests::next_tasks(&inner, "fiction-worker", |tasks| {
+                tasks.iter().any(|task| {
+                    task.job_id == id
+                        && task.result.contains("fiction-dependency")
+                        && task.result.contains("已删除")
+                })
+            })
+            .await;
+            assert!(tasks.iter().any(|task| task.job_id == id
+                && task.result.contains("fiction-dependency")
+                && task.result.contains("已删除")));
             dependency.deleted = false;
             dependency.status = TaskStatus::Done;
             task::save(&data, &dependency).unwrap();
@@ -1029,6 +1046,7 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
                 let record = crate::jobs::task::load(&data, &id).unwrap();
                 assert!(record.confirmation.is_none());
                 assert_ne!(record.status, crate::jobs::task::TaskStatus::Blocked);
+                release_backoff(&mut inner, &id);
                 let next = inner
                     .jobs
                     .values()
@@ -1403,6 +1421,20 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
                 .unwrap();
             assert!(inner.jobs[&deferred].life == Life::Queued);
             let source = inner.jobs[&active].clone();
+            let mut record = crate::jobs::task::load(&data, &active).unwrap();
+            record.confirmation = Some(crate::protocol::TaskConfirmation {
+                question: crate::protocol::TaskQuestion {
+                    id: active.clone(),
+                    version: "fiction-version".into(),
+                    prompt: "请提供虚构地址".into(),
+                    allow_input: true,
+                    ..Default::default()
+                },
+                answer: None,
+                step: 0,
+                withdrawn: false,
+            });
+            crate::jobs::task::save(&data, &record).unwrap();
             inner.mark_blocked(&source, "等待用户补充");
             assert_eq!(
                 crate::jobs::task::load(&data, &active).unwrap().status,
@@ -1759,7 +1791,7 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
                         "worker-fiction",
                         &leaf,
                         Phase::Done,
-                        "RUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"整理虚构证据\"}"
+                        "当前：已核对本轮虚构材料。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"整理虚构证据\"}"
                             .into(),
                     );
                     leaf = inner
@@ -1904,6 +1936,9 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
                 before.acceptance = vec!["原始虚构验收".into()];
                 crate::jobs::task::save(&data, &before).unwrap();
                 inner.finish_inflight("worker-fiction", &root, Phase::Done, full.into());
+                if full.contains("technical") {
+                    release_backoff(&mut inner, &root);
+                }
                 let next = inner.jobs.values().find(|job| job.parent == root).unwrap().clone();
                 let after = crate::jobs::task::load(&data, &root).unwrap();
                 assert_eq!(after.goal, before.goal);
@@ -2306,7 +2341,7 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
     }
 
     #[tokio::test]
-    async fn late_blocked_from_old_round_cancels_already_restarted_rounds() {
+    async fn late_blocked_from_cancelled_round_does_not_cancel_its_replacement() {
         let hub = hub().await;
         let data;
         {
@@ -2349,12 +2384,12 @@ RUMI_LOOP {"kind":"task","decision":"blocked","blocker_kind":"information","reas
                 "发现待决\nRUMI_LOOP {\"decision\":\"blocked\",\"reason\":\"请你提供复现地址后再继续\",\"question\":{\"prompt\":\"请提供复现地址\",\"allow_input\":true}}"
                     .into(),
             );
-            assert!(!inner.jobs.contains_key(&deferred));
-            assert!(inner
-                .jobs
-                .values()
-                .all(|job| crate::jobs::task::owner(&data, &job.id).as_deref() != Some(&active)));
-            assert!(crate::jobs::task::read_log(&data, &active)
+            assert!(!inner.jobs.contains_key(&active));
+            assert!(inner.jobs[&deferred].life == Life::Inflight);
+            let record = crate::jobs::task::load(&data, &active).unwrap();
+            assert_eq!(record.status, crate::jobs::task::TaskStatus::Running);
+            assert!(record.confirmation.is_none());
+            assert!(!crate::jobs::task::read_log(&data, &active)
                 .iter()
                 .any(|line| line["event"] == "pending_gate"));
         }

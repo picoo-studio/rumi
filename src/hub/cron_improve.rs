@@ -327,6 +327,7 @@ mod tests {
         review["action"] = json!("review");
         source.result = format!("RUMI_PROPOSALS {}", json!([proposal(), review]));
         task::save(&data, &source).unwrap();
+        let source = task::load(&data, &source.id).unwrap();
         def.runs.push(run);
         let mut inner = hub.inner.lock().await;
         assert!(inner.cron_refresh(&mut def, 42));
