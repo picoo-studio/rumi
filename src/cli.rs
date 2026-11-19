@@ -66,6 +66,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if raw.first().map(String::as_str) == Some("__reload-hub") {
         return crate::update::worker(&raw[1..]).await.map_err(Into::into);
     }
+    if raw.first().map(String::as_str) == Some("__activate-update") {
+        return crate::update::activation_worker(&raw[1..])
+            .await
+            .map_err(Into::into);
+    }
     if raw.first().map(String::as_str) == Some("upgrade") {
         return crate::release::entry(&raw[1..])
             .await
@@ -319,6 +324,21 @@ fn runner_restart_data_dir(tokens: &[String]) -> PathBuf {
         .unwrap_or_else(|| data_dir(None))
 }
 
+pub(crate) fn update_runner_candidate(
+    process: &crate::client::device::RuntimeProcessInfo,
+    data: &Path,
+) -> bool {
+    if process.role != "runner" {
+        return false;
+    }
+    let tokens = split_command_tokens(&process.command);
+    let runner_data = runner_restart_data_dir(&tokens);
+    matches!((std::fs::canonicalize(&runner_data), std::fs::canonicalize(data)),
+        (Ok(a), Ok(b)) if a == b)
+        && !crate::update::protected_data_dir(&runner_data)
+        && command_option(&tokens, "--port").as_deref() != Some("18787")
+}
+
 fn process_runner_restart_plan(
     process: &crate::client::device::RuntimeProcessInfo,
     release_binary: &Path,
@@ -328,6 +348,12 @@ fn process_runner_restart_plan(
         return None;
     }
     let tokens = split_command_tokens(&process.command);
+    let data = runner_restart_data_dir(&tokens);
+    if crate::update::protected_data_dir(&data)
+        || command_option(&tokens, "--port").as_deref() == Some("18787")
+    {
+        return None;
+    }
     if tokens.len() < 2 || !tokens.iter().skip(1).any(|token| token == "runner") {
         return None;
     }
@@ -340,7 +366,7 @@ fn process_runner_restart_plan(
     Some(RunnerRestartPlan {
         pid: process.pid,
         started_at: process.started_at.clone(),
-        data: runner_restart_data_dir(&tokens),
+        data,
         args: tokens.into_iter().skip(1).collect(),
         reason: format!(
             "{} · release={}",

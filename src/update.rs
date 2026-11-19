@@ -7,13 +7,276 @@ use std::time::Duration;
 
 const RUMI_BIN_NAME: &str = "rumi";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CiState {
+    Green,
+    Red,
+    Pending,
+}
+
+fn ci_state(sha: &str, run: &serde_json::Value) -> CiState {
+    if run["head_sha"] != sha || run["head_branch"] != "main" || run["event"] != "push" {
+        return CiState::Pending;
+    }
+    if run["status"] != "completed" {
+        CiState::Pending
+    } else if run["conclusion"] == "success" {
+        CiState::Green
+    } else if run["conclusion"].as_str().is_some_and(|conclusion| {
+        matches!(
+            conclusion,
+            "failure" | "cancelled" | "timed_out" | "action_required" | "startup_failure" | "stale"
+        )
+    }) {
+        CiState::Red
+    } else {
+        CiState::Pending
+    }
+}
+
+fn gh_json(repo: &Path, endpoint: &str, query: &str) -> Result<serde_json::Value, String> {
+    let mut child = Command::new("gh")
+        .args(["api", "--hostname", "github.com", endpoint, "--jq", query])
+        .current_dir(repo)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("CI 查询启动失败：{error}"))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if child
+            .try_wait()
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().map_err(|error| error.to_string())?;
+            child.wait().map_err(|error| error.to_string())?;
+            return Err("CI 查询超时".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!("CI 查询失败：{}", output.status));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| "CI 响应无效".into())
+}
+
+pub(crate) fn latest_ci(repo: &Path) -> Result<(String, CiState), String> {
+    let remote = Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .current_dir(repo)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !remote.status.success() {
+        return Err("无法读取 origin".into());
+    }
+    let origin = github_origin(String::from_utf8_lossy(&remote.stdout).trim())?;
+    let head = gh_json(repo, &format!("repos/{origin}/commits/main"), "{sha: .sha}")?;
+    let sha = head["sha"]
+        .as_str()
+        .filter(|sha| valid_sha(sha))
+        .ok_or("CI 主线 SHA 无效")?;
+    let run = gh_json(repo, &format!(
+        "repos/{origin}/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha={sha}&per_page=1"
+    ), ".workflow_runs[0] | {head_sha, head_branch, event, status, conclusion}")?;
+    Ok((sha.into(), ci_state(sha, &run)))
+}
+
+fn github_origin(url: &str) -> Result<String, String> {
+    let path = if let Some(path) = url.strip_prefix("git@github.com:") {
+        path.to_owned()
+    } else {
+        let url = reqwest::Url::parse(url).map_err(|_| "origin 不是 GitHub 仓库")?;
+        if url.host_str() != Some("github.com") || !matches!(url.scheme(), "https" | "ssh") {
+            return Err("origin 不是受支持的 GitHub 仓库".into());
+        }
+        url.path().trim_start_matches('/').to_owned()
+    };
+    let path = path.trim_end_matches('/').trim_end_matches(".git");
+    let parts: Vec<_> = path.split('/').collect();
+    if parts.len() != 2
+        || parts.iter().any(|part| {
+            part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        })
+    {
+        return Err("origin 仓库路径无效".into());
+    }
+    Ok(path.into())
+}
+
+fn valid_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Attempts {
+    #[serde(default)]
+    attempted: std::collections::BTreeSet<String>,
+    pub sha: String,
+    pub state: String,
+    pub error: String,
+}
+
+fn read_attempts(dir: &Path) -> Result<Attempts, String> {
+    match std::fs::read(dir.join("rumi-update.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Attempts::default()),
+        Err(error) => Err(format!("读取更新记录失败：{error}")),
+    }
+}
+
+fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    let pending = path.with_extension("pending");
+    std::fs::write(&pending, bytes)
+        .and_then(|_| std::fs::rename(&pending, path))
+        .map_err(|error| format!("保存更新状态失败：{error}"))
+}
+
+struct FileLock(std::fs::File);
+
+impl FileLock {
+    fn acquire(path: &Path) -> Result<Self, String> {
+        Self::wait(path, Duration::ZERO)
+    }
+
+    fn wait(path: &Path, wait: Duration) -> Result<Self, String> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .map_err(|error| error.to_string())?;
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self(file)),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(format!("无法取得更新锁：{error}")),
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Explicit unlock also releases a lock briefly inherited by a concurrently spawned child.
+        if let Err(error) = self.0.unlock() {
+            crate::log_err_here(&format!("释放更新锁失败：{error}"));
+        }
+    }
+}
+
+fn storage(repo: &Path) -> Result<PathBuf, String> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(repo)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err("无法确定主仓更新状态目录".into());
+    }
+    Ok(PathBuf::from(
+        String::from_utf8_lossy(&output.stdout).trim(),
+    ))
+}
+
+pub(crate) fn update_snapshot(repo: &Path) -> Result<Attempts, String> {
+    read_attempts(&storage(repo)?)
+}
+
+fn attempt_once(
+    dir: &Path,
+    sha: &str,
+    action: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    if !valid_sha(sha) {
+        return Err("目标 SHA 无效".into());
+    }
+    let _lock = FileLock::acquire(&dir.join("rumi-update.lock"))?;
+    let mut state = read_attempts(dir)?;
+    if !state.attempted.insert(sha.into()) {
+        if state.sha == sha && matches!(state.state.as_str(), "waiting" | "updated") {
+            return Ok(format!("同 SHA 已构建：{}", state.state));
+        }
+        return Err(format!("同 SHA 已尝试，跳过：{}", state.error));
+    }
+    state.sha = sha.into();
+    state.state = "updating".into();
+    state.error.clear();
+    write_json(&dir.join("rumi-update.json"), &state)?;
+    let result = action();
+    state.state = if result.is_ok() { "waiting" } else { "failed" }.into();
+    state.error = result.as_ref().err().cloned().unwrap_or_default();
+    write_json(&dir.join("rumi-update.json"), &state)?;
+    result
+}
+
 pub(crate) fn run() -> Result<String, String> {
     run_at(&crate::cli::data_dir(None))
 }
 
 pub(crate) fn run_at(data: &Path) -> Result<String, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let (_, _, repo) = crate::client::device::run_origin_update(&cwd)?;
+    run_target(
+        data,
+        &crate::client::device::resolved_update_repo(&cwd),
+        None,
+    )
+}
+
+pub(crate) fn run_target(
+    data: &Path,
+    cwd: &Path,
+    expected: Option<&str>,
+) -> Result<String, String> {
+    run_checked_target(data, cwd, expected, latest_ci, build_and_activate)
+}
+
+fn run_checked_target(
+    data: &Path,
+    cwd: &Path,
+    expected: Option<&str>,
+    ci_query: impl FnOnce(&Path) -> Result<(String, CiState), String>,
+    action: impl FnOnce(&Path, &Path, &str) -> Result<String, String>,
+) -> Result<String, String> {
+    if protected_data_dir(data)
+        || crate::cli::read_hub_meta(data)
+            .and_then(|meta| meta.launch)
+            .is_some_and(|launch| launch.port == 18787)
+    {
+        return Err("18787 本地 hub 受保护，已跳过".into());
+    }
+    if activation_target(data)?.is_some() {
+        return Err("activation_pending：等待上一版本启用".into());
+    }
+    let repo = crate::client::device::primary_repo(cwd)?;
+    let (sha, ci) = ci_query(&repo).map_err(|error| format!("ci_pending：{error}"))?;
+    if expected.is_some_and(|expected| expected != sha) {
+        return Err("ci_pending：主线已变化".into());
+    }
+    match ci {
+        CiState::Red => return Err("ci_red".into()),
+        CiState::Pending => return Err("ci_pending".into()),
+        CiState::Green => {}
+    }
+    attempt_once(&storage(&repo)?, &sha, || action(data, &repo, &sha))
+}
+
+fn build_and_activate(data: &Path, repo: &Path, sha: &str) -> Result<String, String> {
+    crate::client::device::run_origin_update(repo, sha)?;
     let deployment = crate::device_state::collect_at(data, &repo);
     if !deployment.errors.is_empty() {
         return Err(format!(
@@ -26,12 +289,12 @@ pub(crate) fn run_at(data: &Path) -> Result<String, String> {
         .head
         .as_deref()
         .ok_or("缺少源码 HEAD")?;
-    let sha = deployment
+    let release_sha = deployment
         .release
         .sha
         .as_deref()
         .ok_or("缺少 release sha")?;
-    if !crate::client::device::runtime_matches_target(sha, head) {
+    if !crate::client::device::runtime_matches_target(release_sha, head) {
         return Err("release 与源码 HEAD 不一致，未重启任何进程".into());
     }
     let binary = Path::new(&deployment.release.path);
@@ -43,22 +306,253 @@ pub(crate) fn run_at(data: &Path) -> Result<String, String> {
         binary,
     )?;
     install_binary(binary, &target)?;
-    let processes = crate::client::device::collect_runtime_processes(data)?;
-    let runners = crate::cli::restart_outdated_runners(&processes, binary, &deployment)?;
-    let hub = request_hub(binary, data, None)?;
+    request_activation(binary, data, repo, sha)?;
     Ok(format!(
-        "HEAD={head} 二进制={} runner={} hub={hub}",
+        "HEAD={head} 二进制={} runner/hub=延后（任务结束并排空后重启）",
         deployment
             .release
             .version
             .as_deref()
             .ok_or("缺少二进制版本")?,
-        if runners.is_empty() {
-            "无需"
-        } else {
-            "已重启"
-        },
     ))
+}
+
+fn activation_target(data: &Path) -> Result<Option<String>, String> {
+    match std::fs::read(data.join("update-activate.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(crate) fn activation_pending(data: &Path) -> Result<bool, String> {
+    Ok(activation_target(data)?.is_some_and(|target| {
+        !crate::client::device::runtime_matches_target(env!("RUMI_BUILD_COMMIT"), &target)
+    }))
+}
+
+pub(crate) fn write_drain_receipt(data: &Path) -> Result<(), String> {
+    let pid = std::process::id();
+    let target = activation_target(data)?.ok_or("缺少启用目标")?;
+    std::fs::create_dir_all(data.join("runtime")).map_err(|error| error.to_string())?;
+    write_json(
+        &data.join("runtime").join(format!("{pid}.update-ready")),
+        &(crate::device_state::process_start(pid)?, target),
+    )
+}
+
+pub(crate) struct DrainReceipt(PathBuf);
+
+impl DrainReceipt {
+    pub(crate) fn new(data: &Path) -> Result<Self, String> {
+        let receipt = Self(
+            data.join("runtime")
+                .join(format!("{}.update-ready", std::process::id())),
+        );
+        match std::fs::remove_file(&receipt.0) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("清理旧排空回执失败：{error}")),
+        }
+        Ok(receipt)
+    }
+}
+
+impl Drop for DrainReceipt {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.0) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                crate::log_err_here(&format!("清理排空回执失败：{error}"));
+            }
+        }
+    }
+}
+
+fn runner_drained(
+    data: &Path,
+    process: &crate::client::device::RuntimeProcessInfo,
+) -> Result<bool, String> {
+    let bytes = match std::fs::read(
+        data.join("runtime")
+            .join(format!("{}.update-ready", process.pid)),
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("读取排空回执失败：{error}")),
+    };
+    let (start, sha): (String, String) =
+        serde_json::from_slice(&bytes).map_err(|error| format!("排空回执无效：{error}"))?;
+    Ok(start == process.started_at && activation_target(data)?.as_deref() == Some(&sha))
+}
+
+fn activation_idle(
+    data: &Path,
+    processes: &[crate::client::device::RuntimeProcessInfo],
+) -> Result<bool, String> {
+    if crate::cli::active_running_jobs(data) != 0 {
+        return Ok(false);
+    }
+    for process in processes {
+        if !runner_drained(data, process)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn request_activation(binary: &Path, data: &Path, repo: &Path, sha: &str) -> Result<(), String> {
+    if !valid_sha(sha) {
+        return Err("启用目标必须是完整 SHA".into());
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data.join("reload.log"))
+        .map_err(|error| error.to_string())?;
+    write_json(&data.join("update-activate.json"), &sha)?;
+    let mut command = Command::new(binary);
+    command
+        .arg("__activate-update")
+        .arg(data)
+        .arg(repo)
+        .arg(sha)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            std::fs::remove_file(data.join("update-activate.json"))
+                .map_err(|cleanup| format!("启动延后启用失败：{error}；清理请求失败：{cleanup}"))?;
+            return Err(format!("启动延后启用失败：{error}"));
+        }
+    };
+    let started = (|| {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(data.join("activation.lock"))
+            .map_err(|error| error.to_string())?;
+        for _ in 0..40 {
+            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                return Err(format!("延后启用提前退出：{status}，详见 reload.log"));
+            }
+            match lock.try_lock() {
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+                Err(error) => return Err(format!("核对启用锁失败：{error}")),
+                Ok(()) => lock.unlock().map_err(|error| error.to_string())?,
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err("延后启用未在 2 秒内就绪".into())
+    })();
+    if let Err(error) = started {
+        if child
+            .try_wait()
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            child.kill().map_err(|error| error.to_string())?;
+        }
+        child.wait().map_err(|error| error.to_string())?;
+        std::fs::remove_file(data.join("update-activate.json"))
+            .map_err(|cleanup| format!("{error}；清理请求失败：{cleanup}"))?;
+        return Err(error);
+    }
+    std::thread::spawn(move || {
+        if let Err(error) = child.wait().and_then(|status| {
+            if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(status.to_string()))
+            }
+        }) {
+            crate::log_err_here(&format!("延后启用失败：{error}"));
+        }
+    });
+    Ok(())
+}
+
+pub(crate) async fn activation_worker(args: &[String]) -> Result<(), String> {
+    if args.len() != 3 || !valid_sha(&args[2]) {
+        return Err("无效启用参数".into());
+    }
+    if !crate::client::device::runtime_matches_target(env!("RUMI_BUILD_COMMIT"), &args[2]) {
+        return Err("启用进程与目标 SHA 不一致".into());
+    }
+    let data = Path::new(&args[0]);
+    if protected_data_dir(data)
+        || crate::cli::read_hub_meta(data)
+            .and_then(|meta| meta.launch)
+            .is_some_and(|launch| launch.port == 18787)
+    {
+        return Err("18787 本地 hub 受保护，已跳过".into());
+    }
+    let _lock = FileLock::acquire(&data.join("activation.lock"))?;
+    let repo = Path::new(&args[1]);
+    let binary = std::env::current_exe().map_err(|error| error.to_string())?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(86400);
+    let result = activate_when_idle(data, repo, &binary, &args[2], deadline).await;
+    let dir = storage(repo)?;
+    let _update_lock = FileLock::wait(&dir.join("rumi-update.lock"), Duration::from_secs(10))?;
+    let mut state = read_attempts(&dir)?;
+    if state.sha == args[2] {
+        state.state = if result.is_ok() { "updated" } else { "failed" }.into();
+        state.error = result.as_ref().err().cloned().unwrap_or_default();
+        write_json(&dir.join("rumi-update.json"), &state)?;
+    }
+    if activation_target(data)?.as_deref() == Some(&args[2]) {
+        std::fs::remove_file(data.join("update-activate.json"))
+            .map_err(|error| format!("清理启用请求失败：{error}"))?;
+    }
+    result.map(|_| ())
+}
+
+async fn activate_when_idle(
+    data: &Path,
+    repo: &Path,
+    binary: &Path,
+    sha: &str,
+    deadline: tokio::time::Instant,
+) -> Result<String, String> {
+    loop {
+        if activation_target(data)?.as_deref() != Some(sha) {
+            return Err("启用目标已变化，未重启".into());
+        }
+        let deployment = crate::device_state::collect_at(data, repo);
+        if !crate::client::device::runtime_matches_target(
+            deployment.release.sha.as_deref().unwrap_or(""),
+            sha,
+        ) {
+            return Err("release 已变化，未重启".into());
+        }
+        let processes: Vec<_> = crate::client::device::collect_runtime_processes(data)?
+            .into_iter()
+            .filter(|process| crate::cli::update_runner_candidate(process, data))
+            .filter(|process| {
+                deployment.processes.iter().any(|row| {
+                    row.pid == process.pid && deployment.needs_restart(row) == Some(true)
+                })
+            })
+            .collect();
+        if activation_idle(data, &processes)? {
+            crate::cli::restart_outdated_runners(&processes, binary, &deployment)?;
+            let hub = request_hub(binary, data, None)?;
+            return Ok(format!("runner 已启用；hub={hub}"));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("延后启用等待超过 24 小时，未重启".into());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 pub(crate) fn reload(
@@ -454,6 +948,194 @@ mod tests {
 
     use crate::test_util::scratch;
 
+    #[test]
+    fn freshness_ci_requires_exact_successful_main_push() {
+        let sha = "2222222222222222222222222222222222222222";
+        for (status, conclusion, expected) in [
+            ("completed", "success", CiState::Green),
+            ("completed", "failure", CiState::Red),
+            ("in_progress", "", CiState::Pending),
+            ("queued", "", CiState::Pending),
+            ("completed", "cancelled", CiState::Red),
+            ("completed", "", CiState::Pending),
+        ] {
+            let run = serde_json::json!({"head_sha":sha,"head_branch":"main",
+                "event":"push","status":status,"conclusion":conclusion});
+            assert_eq!(ci_state(sha, &run), expected);
+            assert_eq!(ci_state("different", &run), CiState::Pending);
+        }
+        assert_eq!(ci_state(sha, &serde_json::Value::Null), CiState::Pending);
+    }
+
+    #[test]
+    fn freshness_failed_sha_is_persisted_and_never_retried_by_shared_entry() {
+        let dir = scratch();
+        let sha = "2222222222222222222222222222222222222222";
+        let mut calls = 0;
+        assert!(attempt_once(&dir, sha, || {
+            calls += 1;
+            Err("build_failed".into())
+        })
+        .is_err());
+        assert!(attempt_once(&dir, sha, || {
+            calls += 1;
+            Ok("must not run".into())
+        })
+        .is_err());
+        assert_eq!(calls, 1);
+        let state = read_attempts(&dir).unwrap();
+        assert_eq!(state.state, "failed");
+        assert_eq!(state.error, "build_failed");
+        let next = attempt_once(&dir, "3333333333333333333333333333333333333333", || {
+            Ok("new target".into())
+        });
+        assert!(next.is_ok(), "{next:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn freshness_manual_and_automatic_share_ci_and_attempt_gate_in_primary_repo() {
+        let data = scratch();
+        let repo = data.join("repo");
+        let worktree = data.join("card");
+        let git = |cwd: &Path, args: &[&str]| {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&data, &["init", "-b", "main", repo.to_str().unwrap()]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=fiction",
+                "-c",
+                "user.email=fiction@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "fiction",
+            ],
+        );
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "task/card",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(worktree.join("unfinished"), "preserve").unwrap();
+        let sha = "2222222222222222222222222222222222222222";
+        for expected in [None, Some(sha)] {
+            for ci in [CiState::Red, CiState::Pending] {
+                let result = run_checked_target(
+                    &data,
+                    &worktree,
+                    expected,
+                    |_| Ok((sha.into(), ci)),
+                    |_, _, _| panic!("CI gate bypassed"),
+                );
+                assert_eq!(
+                    result.unwrap_err(),
+                    if ci == CiState::Red {
+                        "ci_red"
+                    } else {
+                        "ci_pending"
+                    }
+                );
+            }
+        }
+        let mut calls = 0;
+        for expected in [None, Some(sha)] {
+            let result = run_checked_target(
+                &data,
+                &worktree,
+                expected,
+                |_| Ok((sha.into(), CiState::Green)),
+                |_, cwd, _| {
+                    assert_eq!(
+                        std::fs::canonicalize(cwd).unwrap(),
+                        std::fs::canonicalize(&repo).unwrap()
+                    );
+                    calls += 1;
+                    Err("dirty".into())
+                },
+            );
+            assert!(result.is_err());
+        }
+        assert_eq!(calls, 1);
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("unfinished")).unwrap(),
+            "preserve"
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn freshness_activation_requires_runner_drain_receipt_and_idle_jobs() {
+        let dir = scratch();
+        write_json(
+            &dir.join("update-activate.json"),
+            &"2222222222222222222222222222222222222222",
+        )
+        .unwrap();
+        let process = crate::client::device::RuntimeProcessInfo {
+            role: "runner".into(),
+            pid: std::process::id(),
+            started_at: crate::device_state::process_start(std::process::id()).unwrap(),
+            build_commit: "1111111".into(),
+            official_runner: true,
+            command: String::new(),
+        };
+        assert!(!runner_drained(&dir, &process).unwrap());
+        write_drain_receipt(&dir).unwrap();
+        assert!(runner_drained(&dir, &process).unwrap());
+        let mut replaced = process.clone();
+        replaced.started_at = "another process".into();
+        assert!(!runner_drained(&dir, &replaced).unwrap());
+        let processes = vec![process];
+        assert!(activation_idle(&dir, &processes).unwrap());
+        let now = crate::protocol::now_ms();
+        crate::jobs::persist(&dir, "fiction-running", "a", "b", "inflight", "", "", now);
+        assert!(!activation_idle(&dir, &processes).unwrap());
+        crate::jobs::persist(&dir, "fiction-running", "a", "b", "done", "", "", now + 1);
+        assert!(activation_idle(&dir, &processes).unwrap());
+        assert!(!activation_idle(&dir, &[replaced]).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn freshness_uses_origin_not_gh_repo_override_and_rejects_short_activation_sha() {
+        for origin in [
+            "git@github.com:picoo-studio/rumi.git",
+            "https://github.com/picoo-studio/rumi.git",
+            "ssh://git@github.com/picoo-studio/rumi.git",
+        ] {
+            assert_eq!(github_origin(origin).unwrap(), "picoo-studio/rumi");
+        }
+        assert!(github_origin("https://github.com.example.invalid/owner/repo").is_err());
+        let dir = scratch();
+        assert!(request_activation(Path::new("/fiction/unused"), &dir, &dir, "2222222").is_err());
+        assert!(!dir.join("update-activate.json").exists());
+        assert!(request_activation(
+            Path::new("/usr/bin/false"),
+            &dir,
+            &dir,
+            "2222222222222222222222222222222222222222"
+        )
+        .is_err());
+        assert!(!dir.join("update-activate.json").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn hub_meta(data: &Path, binary: &Path, pid: u32, port: u16, build: &str) {
         let meta = crate::cli::HubMeta {
             pid,
@@ -491,6 +1173,15 @@ mod tests {
         native_binary(&binary, b"new");
         hub_meta(&dir, &binary, u32::MAX, 18787, "1+1");
         assert!(request_hub(&binary, &dir, None).unwrap().contains("跳过"));
+        assert!(run_checked_target(
+            &dir,
+            &dir,
+            None,
+            |_| panic!("protected hub must not query CI"),
+            |_, _, _| panic!("protected hub must not update")
+        )
+        .unwrap_err()
+        .contains("受保护"));
         assert!(crate::cli::reload_hub_force("127.0.0.1", 18787, "", &dir)
             .await
             .unwrap_err()

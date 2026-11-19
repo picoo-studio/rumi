@@ -16,6 +16,52 @@ pub(super) struct Probe {
     started: Instant,
 }
 
+impl Inner {
+    pub(super) fn apply_freshness(&mut self, sha: &str, ci: crate::update::CiState) {
+        self.freshness_ci.clear();
+        let mut devices: Vec<_> = self
+            .seats
+            .iter()
+            .filter(|(key, seat)| {
+                self.clients.contains_key(*key)
+                    && seat.agent
+                    && seat.session == crate::client::runner::SESSION
+                    && crate::client::device::device_has_role(&self.data, &seat.device, "rumi-dev")
+            })
+            .map(|(key, seat)| (seat.device.clone(), key.clone()))
+            .collect();
+        devices.sort();
+        devices.dedup_by(|a, b| a.0 == b.0);
+        for (device, host) in devices {
+            let Some(state) = self.deployment_for_device(&device) else {
+                continue;
+            };
+            let matches = |value: &str| crate::client::device::runtime_matches_target(value, sha);
+            let behind = sha.is_empty()
+                || !state.repository.head.as_deref().is_some_and(matches)
+                || !state.release.sha.as_deref().is_some_and(matches)
+                || state.processes.iter().any(|process| !matches(&process.sha));
+            if !behind {
+                continue;
+            }
+            match ci {
+                crate::update::CiState::Red => {
+                    self.freshness_ci.insert(device, "ci_red".into());
+                }
+                crate::update::CiState::Pending => {
+                    self.freshness_ci.insert(device, "ci_pending".into());
+                }
+                crate::update::CiState::Green => {
+                    if self.freshness_sent.insert((device, sha.into())) {
+                        self.send_to(&host, &ServerMsg::DeviceUpdate { sha: sha.into() });
+                    }
+                }
+            }
+        }
+        self.fanout(&self.presence(), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,6 +118,52 @@ mod tests {
             .await
             .unwrap();
         (hub, dir)
+    }
+
+    #[tokio::test]
+    async fn freshness_dispatches_only_green_ci_and_reports_red_pending_without_chat() {
+        let (hub, dir) = hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            let (runner, out) = join(&mut inner, "desk", true, crate::client::runner::SESSION);
+            crate::client::device::set_device_roles(&dir, "desk", vec!["rumi-dev".into()]).unwrap();
+            inner.on_client(
+                &runner,
+                crate::device_state::status_message(crate::protocol::DeploymentState {
+                    repository: crate::protocol::RepositoryState {
+                        head: Some("1111111111111111111111111111111111111111".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            );
+            let sha = "2222222222222222222222222222222222222222";
+            let room = inner.room.len();
+            for (ci, reason) in [
+                (crate::update::CiState::Red, "ci_red"),
+                (crate::update::CiState::Pending, "ci_pending"),
+            ] {
+                inner.apply_freshness(sha, ci);
+                assert!(!frames(&out)
+                    .iter()
+                    .any(|msg| matches!(msg, ServerMsg::DeviceUpdate { .. })));
+                assert_eq!(inner.device_list()[0].update_state, reason);
+            }
+            inner.apply_freshness(sha, crate::update::CiState::Green);
+            inner.apply_freshness(sha, crate::update::CiState::Green);
+            assert_eq!(
+                frames(&out)
+                    .iter()
+                    .filter(|msg| matches!(
+                        msg, ServerMsg::DeviceUpdate { sha: target } if target == sha
+                    ))
+                    .count(),
+                1
+            );
+            assert_eq!(inner.room.len(), room);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

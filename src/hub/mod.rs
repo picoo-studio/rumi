@@ -45,6 +45,8 @@ pub(super) struct Inner {
     seat_gen: u64,
     device_probes: HashMap<String, devices::Probe>,
     local_device: Option<(String, crate::protocol::DeploymentState)>,
+    freshness_ci: HashMap<String, String>,
+    freshness_sent: HashSet<(String, String)>,
     draining_runners: HashSet<String>,
     toolless_seats: HashMap<String, u64>,
     agents: HashSet<String>,
@@ -198,6 +200,8 @@ pub async fn start_hub(
         seat_gen: 0,
         device_probes: HashMap::new(),
         local_device: None,
+        freshness_ci: HashMap::new(),
+        freshness_sent: HashSet::new(),
         draining_runners: HashSet::new(),
         toolless_seats: HashMap::new(),
         agents: HashSet::new(),
@@ -245,6 +249,9 @@ pub async fn start_hub(
             .await
             .map_err(std::io::Error::other)?;
         inner.lock().await.local_device = Some((device.clone(), state));
+        if addr.port() != 18787 && !crate::update::protected_data_dir(&data) {
+            scheduler::spawn_freshness(&inner, cwd.clone());
+        }
         let weak = Arc::downgrade(&inner);
         tokio::spawn(async move {
             loop {

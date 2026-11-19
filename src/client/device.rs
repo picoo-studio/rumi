@@ -217,16 +217,6 @@ fn run_capture(cwd: &Path, bin: &str, args: &[&str]) -> Result<std::process::Out
         .map_err(|e| format!("{bin} 执行失败：{e}"))
 }
 
-fn stderr_tail(output: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let line = stderr
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("命令失败");
-    line.trim().to_string()
-}
-
 fn short_sha(sha: &str) -> String {
     sha.chars().take(12).collect()
 }
@@ -242,7 +232,7 @@ pub(crate) fn runtime_matches_target(runtime_sha: &str, target_sha: &str) -> boo
 fn source_head_sha(cwd: &Path) -> Result<String, String> {
     let output = run_capture(cwd, "git", &["rev-parse", "--short=12", "HEAD"])?;
     if !output.status.success() {
-        return Err(format!("读取源码提交失败：{}", stderr_tail(&output)));
+        return Err(format!("读取源码提交失败：{}", output.status));
     }
     let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if sha.is_empty() {
@@ -253,17 +243,42 @@ fn source_head_sha(cwd: &Path) -> Result<String, String> {
 
 pub(crate) fn resolved_update_repo(cwd: &Path) -> PathBuf {
     let executable = std::env::current_exe().ok();
-    resolve_update_repo(executable.as_deref(), cwd)
+    let repo = resolve_update_repo(executable.as_deref(), cwd);
+    primary_repo(&repo).unwrap_or(repo)
 }
 
-pub(crate) fn run_origin_update(cwd: &Path) -> Result<(UpdateSnapshot, String, PathBuf), String> {
-    let repo = resolved_update_repo(cwd);
-    let target_sha = origin_main_sha(&repo)?;
-    let snapshot = apply_origin_update(&repo, &target_sha);
+pub(crate) fn primary_repo(cwd: &Path) -> Result<PathBuf, String> {
+    let output = run_capture(cwd, "git", &["worktree", "list", "--porcelain"])?;
+    if !output.status.success() {
+        return Err("无法确定主仓目录".into());
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("worktree "))
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .ok_or("无法确定主仓目录".into())
+}
+
+pub(crate) fn run_origin_update(
+    cwd: &Path,
+    target_sha: &str,
+) -> Result<(UpdateSnapshot, String, PathBuf), String> {
+    let repo = primary_repo(cwd)?;
+    let branch = run_capture(&repo, "git", &["symbolic-ref", "--short", "HEAD"])?;
+    if !branch.status.success() || String::from_utf8_lossy(&branch.stdout).trim() != "main" {
+        return Err("主仓目录不在 main，跳过更新".into());
+    }
+    let fetched = origin_main_sha(&repo)?;
+    if fetched != target_sha {
+        return Err("主线已变化，等待新 SHA 的 CI 结果".into());
+    }
+    let snapshot = apply_origin_update(&repo, target_sha);
     if snapshot.update_state == "failed" {
         return Err(snapshot.update_error);
     }
-    Ok((snapshot, target_sha, repo))
+    Ok((snapshot, fetched, repo))
 }
 
 pub(crate) fn collect_runtime_processes(
@@ -421,17 +436,17 @@ fn finalize_post_build_snapshot(mut snapshot: UpdateSnapshot, target_sha: &str) 
 pub(crate) fn origin_main_sha(cwd: &Path) -> Result<String, String> {
     let output = run_capture(cwd, "git", &["fetch", "origin", "main"])?;
     if !output.status.success() {
-        return Err(format!("git fetch 失败：{}", stderr_tail(&output)));
+        return Err(format!("git fetch 失败：{}", output.status));
     }
-    let output = run_capture(cwd, "git", &["rev-parse", "FETCH_HEAD"])?;
+    let output = run_capture(cwd, "git", &["rev-parse", "refs/remotes/origin/main"])?;
     if !output.status.success() {
-        return Err(format!("读取 FETCH_HEAD 失败：{}", stderr_tail(&output)));
+        return Err(format!("读取 origin/main 失败：{}", output.status));
     }
     let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if sha.is_empty() {
         return Err("FETCH_HEAD 为空".into());
     }
-    Ok(short_sha(&sha))
+    Ok(sha)
 }
 
 pub(crate) fn apply_origin_update(cwd: &Path, target_sha: &str) -> UpdateSnapshot {
@@ -458,7 +473,7 @@ pub(crate) fn apply_origin_update(cwd: &Path, target_sha: &str) -> UpdateSnapsho
     };
     if !dirty.status.success() {
         snapshot.update_state = "failed".into();
-        snapshot.update_error = format!("git status 失败：{}", stderr_tail(&dirty));
+        snapshot.update_error = format!("git status 失败：{}", dirty.status);
         return snapshot;
     }
     if !String::from_utf8_lossy(&dirty.stdout).trim().is_empty() {
@@ -468,15 +483,15 @@ pub(crate) fn apply_origin_update(cwd: &Path, target_sha: &str) -> UpdateSnapsho
     }
 
     if !runtime_matches_target(&source_before, target_sha) {
-        let pull = run_capture(cwd, "git", &["pull", "--ff-only", "origin", "main"]);
+        let pull = run_capture(cwd, "git", &["merge", "--ff-only", "origin/main"]);
         let Ok(pull) = pull else {
             snapshot.update_state = "failed".into();
-            snapshot.update_error = "git pull 失败".into();
+            snapshot.update_error = "git merge --ff-only 失败".into();
             return snapshot;
         };
         if !pull.status.success() {
             snapshot.update_state = "failed".into();
-            snapshot.update_error = format!("git pull 失败：{}", stderr_tail(&pull));
+            snapshot.update_error = format!("git merge --ff-only 失败：{}", pull.status);
             return snapshot;
         }
 
@@ -506,7 +521,7 @@ pub(crate) fn apply_origin_update(cwd: &Path, target_sha: &str) -> UpdateSnapsho
     };
     if !build.status.success() {
         snapshot.update_state = "failed".into();
-        snapshot.update_error = format!("cargo build --release 失败：{}", stderr_tail(&build));
+        snapshot.update_error = format!("cargo build --release 失败：{}", build.status);
         return snapshot;
     }
 

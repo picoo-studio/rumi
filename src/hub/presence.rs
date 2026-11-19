@@ -144,15 +144,37 @@ impl Inner {
             .filter(|(k, _)| {
                 self.clients.contains_key(k.as_str()) && !self.silent.contains(k.as_str())
             })
-            .map(|(_, s)| Device {
-                name: s.person.clone(),
-                device: s.device.clone(),
-                kind: s.kind,
-                roles: linked.roles.get(&s.device).cloned().unwrap_or_default(),
-                sha: s.sha.clone(),
-                update_state: s.update_state.clone(),
-                update_error: s.update_error.clone(),
-                deployment: self.deployment_for_device(&s.device),
+            .map(|(_, s)| {
+                let status = self
+                    .seats
+                    .iter()
+                    .filter(|(key, seat)| {
+                        self.clients.contains_key(*key)
+                            && seat.device == s.device
+                            && seat.agent
+                            && seat.session == crate::client::runner::SESSION
+                    })
+                    .max_by_key(|(_, seat)| seat.gen)
+                    .map(|(_, seat)| seat)
+                    .unwrap_or(s);
+                Device {
+                    name: s.person.clone(),
+                    device: s.device.clone(),
+                    kind: s.kind,
+                    roles: linked.roles.get(&s.device).cloned().unwrap_or_default(),
+                    sha: status.sha.clone(),
+                    update_state: self
+                        .freshness_ci
+                        .get(&s.device)
+                        .cloned()
+                        .unwrap_or_else(|| status.update_state.clone()),
+                    update_error: self
+                        .freshness_ci
+                        .get(&s.device)
+                        .cloned()
+                        .unwrap_or_else(|| status.update_error.clone()),
+                    deployment: self.deployment_for_device(&s.device),
+                }
             })
             .collect();
         if let Some((device, state)) = &self.local_device {

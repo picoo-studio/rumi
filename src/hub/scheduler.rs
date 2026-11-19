@@ -4,6 +4,37 @@
 
 use super::*;
 
+pub(super) fn spawn_freshness(inner: &Arc<Mutex<Inner>>, cwd: PathBuf) {
+    let weak = Arc::downgrade(inner);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let Some(hub) = weak.upgrade() else { break };
+            let repo = cwd.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let repo = crate::client::device::resolved_update_repo(&repo);
+                crate::update::latest_ci(&repo)
+            })
+            .await;
+            let mut hub = hub.lock().await;
+            match result {
+                Ok(Ok((sha, ci))) => hub.apply_freshness(&sha, ci),
+                error => {
+                    let error = match error {
+                        Ok(Err(error)) => error,
+                        Err(error) => error.to_string(),
+                        Ok(Ok(_)) => unreachable!(),
+                    };
+                    crate::log_err(&hub.data, &format!("自动保鲜：{error}"));
+                    hub.apply_freshness("", crate::update::CiState::Pending);
+                }
+            }
+        }
+    });
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NodeLimits {

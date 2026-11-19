@@ -678,6 +678,9 @@ pub fn device_agent_parts(target: &str) -> Option<(String, String, String)> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    DeviceUpdate {
+        sha: String,
+    },
     RunnerDrainAck {
         id: String,
     },

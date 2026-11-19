@@ -23,6 +23,11 @@ const TURN_CHUNK_ACTION: &str = "turn_chunk";
 const JOB_HEARTBEAT_ACTION: &str = "job_heartbeat";
 const TURN_CHUNK_BYTES: usize = 8192;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+type UpdateFn = fn(&Path, &Path, &str) -> Result<String, String>;
+
+fn shared_update(data: &Path, cwd: &Path, sha: &str) -> Result<String, String> {
+    crate::update::run_target(data, cwd, Some(sha))
+}
 
 async fn write_msg(
     write: &mut (impl tokio::io::AsyncWrite + Unpin),
@@ -160,7 +165,8 @@ pub(super) async fn reconnect(
     let mut failures = 0u32;
     while !*stopped.borrow() {
         let mut connected_at = None;
-        let result = connection_once(opts, bin, cwd, stopped, &mut connected_at).await;
+        let result =
+            connection_once(opts, bin, cwd, stopped, &mut connected_at, shared_update).await;
         if *stopped.borrow() {
             break;
         }
@@ -378,7 +384,7 @@ pub(crate) async fn connection(
     cwd: &Path,
     stopped: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
-    connection_once(opts, bin, cwd, stopped, &mut None).await
+    connection_once(opts, bin, cwd, stopped, &mut None, shared_update).await
 }
 
 async fn connection_once(
@@ -387,6 +393,7 @@ async fn connection_once(
     cwd: &Path,
     stopped: &mut watch::Receiver<bool>,
     connected_at: &mut Option<std::time::Instant>,
+    updater: UpdateFn,
 ) -> Result<(), String> {
     let mut name = login(opts)?;
     let sock = tokio::select! {
@@ -506,11 +513,13 @@ async fn connection_once(
     let _reporter = crate::device_state::report(opts.data.clone(), cwd.to_path_buf(), net.clone());
     let mut running = Running::new();
     let mut pulses = copilot::subscribe_voices();
-    let mut update_tick = tokio::time::interval(Duration::from_secs(30));
-    update_tick.tick().await;
+    let mut activation_tick = tokio::time::interval(Duration::from_secs(1));
+    let _drain_receipt = crate::update::DrainReceipt::new(&opts.data)?;
+    let mut drain_request = None;
+    let mut drain_acknowledged = false;
+    let mut drain_recorded = false;
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(30));
     heartbeat_tick.tick().await;
-    let mut seen_target_sha = String::new();
     let mut updates = JoinSet::new();
     let mut probe = None;
     let probe_deadline = tokio::time::sleep(CONNECT_TIMEOUT);
@@ -550,16 +559,29 @@ async fn connection_once(
                         }
                     }
                 }
-                _ = update_tick.tick(), if updates.is_empty() => {
-                    let cwd = cwd.to_path_buf();
-                    let net = net.clone();
-                    let seen = seen_target_sha.clone();
-                    let busy = !running.jobs.is_empty();
-                    updates.spawn(async move { update_status(cwd, net, seen, busy).await });
+                _ = activation_tick.tick(), if opts.port != 18787 => {
+                    let pending = crate::update::activation_pending(&opts.data)?;
+                    if pending && drain_request.is_none() {
+                        let id = crate::protocol::nid();
+                        write_msg(&mut write, &ClientMsg::RunnerDrain { id: id.clone() })
+                            .await.map_err(|error| error.to_string())?;
+                        drain_request = Some(id);
+                    }
+                    let idle = running.jobs.is_empty() && running.tasks.is_empty()
+                        && updates.is_empty() && outgoing.is_empty();
+                    if drain_acknowledged && idle {
+                        if !pending {
+                            break 'connection Err("延后启用结束，恢复接单".into());
+                        }
+                        if !drain_recorded {
+                            crate::update::write_drain_receipt(&opts.data)?;
+                            drain_recorded = true;
+                        }
+                    }
                 }
                 done = updates.join_next(), if !updates.is_empty() => {
                     match done {
-                        Some(Ok(Ok(sha))) => seen_target_sha = sha,
+                        Some(Ok(Ok(()))) => {},
                         Some(Ok(Err(error))) => {
                             crate::log_err(&opts.data, &format!("runner 更新检查失败：{error}"));
                         }
@@ -604,6 +626,18 @@ async fn connection_once(
                         Err(error) => break 'connection Err(error.to_string()),
                     };
                     match msg {
+                        ServerMsg::DeviceUpdate { sha } => {
+                            if opts.port != 18787 && updates.is_empty() {
+                                let data = opts.data.clone();
+                                let cwd = cwd.to_path_buf();
+                                let net = net.clone();
+                                updates.spawn(async move { update_status(data, cwd, net, sha, updater).await });
+                            }
+                        }
+                        ServerMsg::RunnerDrainAck { id }
+                            if drain_request.as_deref() == Some(id.as_str()) => {
+                            drain_acknowledged = true;
+                        }
                         ServerMsg::DeviceReply { id, result, error }
                             if probe.as_deref() == Some(id.as_str()) => {
                             if let Some(error) = error {
@@ -758,48 +792,13 @@ async fn connection_once(
 }
 
 async fn update_status(
+    data: PathBuf,
     cwd: PathBuf,
     net: mpsc::Sender<ClientMsg>,
-    seen: String,
-    busy: bool,
-) -> Result<String, String> {
-    let cwd_for_remote = cwd.clone();
-    let target =
-        tokio::task::spawn_blocking(move || super::device::origin_main_sha(&cwd_for_remote))
-            .await
-            .map_err(|e| e.to_string())?;
+    target: String,
+    updater: UpdateFn,
+) -> Result<(), String> {
     let local = super::device::local_update_snapshot();
-    let target = match target {
-        Ok(sha) => sha,
-        Err(error) => {
-            net.send(ClientMsg::DeviceStatus {
-                sha: local.sha,
-                update_state: "failed".into(),
-                update_error: error.clone(),
-                deployment: None,
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-            return Err(error);
-        }
-    };
-    if target.is_empty() || target == seen {
-        return Ok(seen);
-    }
-    if super::device::runtime_matches_target(&local.sha, &target) {
-        return Ok(target);
-    }
-    if busy {
-        net.send(ClientMsg::DeviceStatus {
-            sha: local.sha,
-            update_state: "waiting".into(),
-            update_error: "有运行中的任务，稍后更新".into(),
-            deployment: None,
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        return Ok(seen);
-    }
     net.send(ClientMsg::DeviceStatus {
         sha: local.sha,
         update_state: "updating".into(),
@@ -808,21 +807,40 @@ async fn update_status(
     })
     .await
     .map_err(|e| e.to_string())?;
-    let target_for_update = target.clone();
-    let updated = tokio::task::spawn_blocking(move || {
-        super::device::apply_origin_update(&cwd, &target_for_update)
+    let (updated, state) = tokio::task::spawn_blocking(move || {
+        let mut result = updater(&data, &cwd, &target);
+        let state = super::device::primary_repo(&cwd)
+            .and_then(|repo| crate::update::update_snapshot(&repo));
+        if result.is_ok() {
+            if let Err(error) = &state {
+                result = Err(error.clone());
+            }
+        }
+        (result, state)
     })
     .await
     .map_err(|e| e.to_string())?;
     net.send(ClientMsg::DeviceStatus {
-        sha: updated.sha,
-        update_state: updated.update_state,
-        update_error: updated.update_error,
+        sha: super::device::local_update_snapshot().sha,
+        update_state: match &updated {
+            Ok(_) => state
+                .as_ref()
+                .map(|state| state.state.as_str())
+                .ok()
+                .filter(|state| !state.is_empty())
+                .unwrap_or("waiting"),
+            Err(error) if error.starts_with("ci_red") => "ci_red",
+            Err(error) if error.starts_with("ci_pending") => "ci_pending",
+            Err(error) if error.starts_with("activation_pending") => "activation_pending",
+            Err(_) => "failed",
+        }
+        .into(),
+        update_error: updated.as_ref().err().cloned().unwrap_or_default(),
         deployment: None,
     })
     .await
     .map_err(|e| e.to_string())?;
-    Ok(target)
+    updated.map(|_| ())
 }
 
 pub(crate) fn service(kind: &str, opts: &ClientOpts) -> Result<String, Box<dyn std::error::Error>> {
@@ -1122,6 +1140,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runner_freshness_writes_idle_receipt_only_after_hub_drain_ack() {
+        let data = crate::test_util::scratch();
+        std::fs::write(data.join("device"), "fiction-runner-device").unwrap();
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mut opts = options(&data, listener.local_addr().unwrap().port());
+        let (stop, mut stopped) = watch::channel(false);
+        let cwd = data.clone();
+        let process = tokio::spawn(async move {
+            connection(&mut opts, Path::new("/fiction/unused"), &cwd, &mut stopped).await
+        });
+        let mut socket = accept_join(&listener).await;
+        crate::wire::write_msg(&mut socket, &hello()).await.unwrap();
+        assert!(matches!(
+            read_msg::<ClientMsg>(&mut socket).await.unwrap(),
+            ClientMsg::DeviceStatus { .. }
+        ));
+        std::fs::write(
+            data.join("update-activate.json"),
+            serde_json::to_vec("2222222222222222222222222222222222222222").unwrap(),
+        )
+        .unwrap();
+        let drain = timeout(Duration::from_secs(3), read_msg::<ClientMsg>(&mut socket))
+            .await
+            .unwrap()
+            .unwrap();
+        let ClientMsg::RunnerDrain { id } = drain else {
+            panic!("missing drain request")
+        };
+        let receipt = data
+            .join("runtime")
+            .join(format!("{}.update-ready", std::process::id()));
+        assert!(!receipt.exists());
+        crate::wire::write_msg(
+            &mut socket,
+            &ServerMsg::DevicePing {
+                id: "still-connected".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(read_msg::<ClientMsg>(&mut socket).await.unwrap(),
+            ClientMsg::DevicePong { id } if id == "still-connected"));
+        assert!(!receipt.exists());
+        crate::wire::write_msg(&mut socket, &ServerMsg::RunnerDrainAck { id })
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(3), async {
+            while !receipt.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("idle runner did not acknowledge drain");
+        stop.send(true).unwrap();
+        timeout(Duration::from_secs(2), process)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!receipt.exists());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn runner_update_fetch_does_not_block_transport_or_discard_partial_frame() {
         use tokio::io::AsyncWriteExt;
 
@@ -1149,7 +1233,18 @@ mod tests {
         let (stop, mut stopped) = watch::channel(false);
         let cwd = data.clone();
         let process = tokio::spawn(async move {
-            connection(&mut opts, Path::new("/fiction/unused"), &cwd, &mut stopped).await
+            fn fetch_only(_: &Path, repo: &Path, _: &str) -> Result<String, String> {
+                super::super::device::origin_main_sha(repo)
+            }
+            connection_once(
+                &mut opts,
+                Path::new("/fiction/unused"),
+                &cwd,
+                &mut stopped,
+                &mut None,
+                fetch_only,
+            )
+            .await
         });
         let mut socket = accept_join(&listener).await;
         crate::wire::write_msg(&mut socket, &hello()).await.unwrap();
@@ -1157,6 +1252,16 @@ mod tests {
             read_msg::<ClientMsg>(&mut socket).await.unwrap(),
             ClientMsg::DeviceStatus { .. }
         ));
+        crate::wire::write_msg(
+            &mut socket,
+            &ServerMsg::DeviceUpdate {
+                sha: "2222222222222222222222222222222222222222".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(read_msg::<ClientMsg>(&mut socket).await.unwrap(),
+            ClientMsg::DeviceStatus { update_state, .. } if update_state == "updating"));
         let frame = crate::wire::frame_of(&ServerMsg::DevicePing {
             id: "fiction-fragmented".into(),
         })

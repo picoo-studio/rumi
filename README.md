@@ -499,8 +499,25 @@ On the Mac that should run Copilot and apply edits, join with `--edit` (the defa
 rumi --host 127.0.0.1 --port 8787 --token secret --edit
 ```
 
-`rumi update` and TUI `/update` share fast-forward-only pull, release build,
-atomic installation, outdated-runner restart, and deferred local-hub activation.
+The hub checks online `rumi-dev` devices every 60 seconds against GitHub's
+latest `main` SHA and the `CI` workflow (`ci.yml`, push to main). Only a completed
+successful run for that exact SHA permits an update. Red or unknown/running CI
+silently sets device status to `ci_red` or `ci_pending`; it never posts chat.
+This requires authenticated `gh` access to the origin repository on each dev
+machine; missing credentials or failed queries are treated as pending.
+
+Automatic updates, `rumi update` and TUI `/update` share the CI gate, fetch,
+`merge --ff-only origin/main`, release build and atomic installation. Only the
+primary worktree on branch `main` is modified; task worktrees are untouched.
+Dirty/non-fast-forward/build failures leave running binaries unchanged.
+An attempt is recorded before modifying the repository, under its Git common
+directory (`rumi-update.json`), so the same SHA is never attempted twice, even
+after a reconnect/restart or a manual `/update`.
+After building, a bounded internal activation worker asks each outdated local
+runner to drain, waits for its acknowledgement, completed work and flushed
+results, then restarts it with the original arguments. Local hub activation
+uses the existing deferred reload path. No external script or system daemon is
+installed. Activation failures are recorded in device status and `reload.log`.
 `/reload` uses the same activation module without pulling or compiling.
 An outdated local hub restarts only after running jobs finish; queued jobs
 waiting for a device do not block it. Bind address, TCP/HTTP ports, token and
@@ -956,7 +973,7 @@ have their running SHA inferred from a replaced executable.
 `rumi update` uses the same collector and restart predicate after fetching,
 fast-forwarding and building the release binary. A changed SHA or a release
 mtime newer than process registration marks a known process for restart.
-Known outdated runners are restarted, retaining their arguments; an older
+Known outdated runners are drained and restarted, retaining their arguments; an older
 local hub is queued for idle-time restart by the same module as `/reload`.
 The one-line summary includes HEAD, binary version, and runner/hub activation
 status. Deferred-worker errors are written to `reload.log`; waiting is bounded
