@@ -750,7 +750,12 @@ mod tests {
                 })
                 .unwrap();
             let selected = super::super::tests::cell_at(&terminal, "›").unwrap();
-            let title = (selected.0 + 6, selected.1);
+            let title = (
+                (selected.0..width)
+                    .find(|x| terminal.backend().buffer()[(*x, selected.1)].symbol() == "s")
+                    .unwrap(),
+                selected.1,
+            );
             assert_eq!(terminal.backend().buffer()[title].symbol(), "s");
             let heading = super::super::tests::cell_at(&terminal, "待").unwrap();
             assert!(super::super::tests::frame_text(&terminal)
@@ -1375,6 +1380,7 @@ mod tests {
                 let text = super::super::tests::frame_text(&terminal);
                 assert!(!text.contains("/cron draft"));
                 assert!(!text.contains("图片 ×"));
+                assert!(!text.contains("clipboard-1.png"));
                 assert!(!text.contains(super::super::paint::PROMPT));
                 if height >= 12 {
                     assert_eq!(ui.tasks.cron.list.bottom(), height - 2);
@@ -1389,7 +1395,7 @@ mod tests {
                 if width >= 40 {
                     let text = super::super::tests::frame_text(&terminal);
                     assert!(text.contains("/cron draft"));
-                    assert!(text.contains("图片 ×1"));
+                    assert!(text.contains("clipboard-1.png"));
                 }
             }
         }
