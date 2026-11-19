@@ -585,12 +585,7 @@ async fn listed_snapshots_keep_their_control_boundary_and_displayed_status() {
             let shown = view(&data, "fiction-owner");
             for rec in &listed {
                 let task = shown.iter().find(|task| task.id == rec.id).unwrap();
-                let expected = if rec.status == TaskStatus::Done {
-                    "accepted"
-                } else {
-                    rec.status.as_str()
-                };
-                assert_eq!(task.status, expected, "{}", rec.id);
+                assert_eq!(task.status, rec.status.as_str(), "{}", rec.id);
             }
             // Deleting a child must not clear its independent historical parent.
             inner
@@ -602,7 +597,7 @@ async fn listed_snapshots_keep_their_control_boundary_and_displayed_status() {
                     .find(|t| t.id == "fiction-parent")
                     .unwrap()
                     .status,
-                "accepted",
+                "done",
             );
             for rec in listed {
                 if rec.id == "fiction-child" {

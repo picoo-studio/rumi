@@ -1,6 +1,6 @@
 //! `rumi task`：列出 / 查看任务记录，停止 / 暂停 / 启动 / 续跑。
 //!
-//! list / show 只读数据目录；控制动作走 hub（静默连接 + `TaskControl{from}`），不改进程。
+//! list / show 共享只读事件投影；控制动作走 hub（静默连接 + `TaskControl{from}`），不改进程。
 
 use std::path::Path;
 use std::time::Duration;
@@ -340,7 +340,7 @@ fn print_json(value: &impl serde::Serialize) -> i32 {
 }
 
 fn show(data: &Path, id: &str, json: bool) -> i32 {
-    let Some(rec) = task::load(data, id) else {
+    let Some(rec) = task::projected(data, id) else {
         return fail(format!("没有任务 {id}（旧任务用 rumi jobs show）"));
     };
     if json {

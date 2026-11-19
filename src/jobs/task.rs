@@ -791,7 +791,23 @@ pub fn merge(
 /// 全部可读的任务记录（不含已删除），新的在前。损坏的跳过。
 /// 终态复用任务视图投影；读取不改写快照。
 pub fn list(data: &Path) -> Vec<TaskRecord> {
-    let mut records = snapshots(data);
+    list_in_repo(data, None)
+}
+
+/// 详情与列表共用事件投影，但不为单卡查询重算所有提出人的视图。
+pub fn projected(data: &Path, id: &str) -> Option<TaskRecord> {
+    project_records(data, vec![load(data, id)?], None).pop()
+}
+
+fn list_in_repo(data: &Path, repo: Option<&Path>) -> Vec<TaskRecord> {
+    project_records(data, snapshots(data), repo)
+}
+
+fn project_records(
+    data: &Path,
+    mut records: Vec<TaskRecord>,
+    repo: Option<&Path>,
+) -> Vec<TaskRecord> {
     if records.is_empty() {
         return records;
     }
@@ -802,13 +818,20 @@ pub fn list(data: &Path) -> Vec<TaskRecord> {
             limit: usize::MAX,
         },
     );
+    for record in &mut records {
+        project_accepted(data, record, &rows, repo);
+    }
     let people: std::collections::HashSet<_> = records
         .iter()
         .map(|record| record.source.from.as_str())
         .collect();
+    let projected_records: std::collections::HashMap<_, _> = records
+        .iter()
+        .map(|record| (record.id.clone(), record.clone()))
+        .collect();
     let projected: std::collections::HashMap<_, _> = people
         .into_iter()
-        .flat_map(|person| view(data, &rows, person))
+        .flat_map(|person| view_in_repo(data, &rows, person, repo, Some(&projected_records)))
         .map(|task| (task.id.clone(), task))
         .collect();
     for record in &mut records {
@@ -841,65 +864,113 @@ pub fn reconcile(data: &Path) -> std::io::Result<()> {
 }
 
 fn reconcile_in_repo(data: &Path, repo: &Path) -> std::io::Result<()> {
-    let rows = super::query(
-        data,
-        &super::JobQuery {
-            id: None,
-            limit: usize::MAX,
-        },
-    );
-    for mut record in list(data) {
-        let latest = record
-            .jobs
-            .last()
-            .and_then(|id| rows.iter().find(|row| row.id == *id));
-        if record.status == TaskStatus::Paused
-            && !record.pause_req
-            && completion_error(&record).is_none()
-            && latest.is_some_and(|row| row.phase == "accepted" && row.kind != "review")
-            && (7..=64).contains(&record.commit_sha.len())
-            && record.commit_sha.bytes().all(|ch| ch.is_ascii_hexdigit())
-        {
-            // 巡检只核对交付分支，不要求本机 HEAD 已追上远端。
-            match std::process::Command::new("git")
-                .args([
-                    "merge-base",
-                    "--is-ancestor",
-                    &record.commit_sha,
-                    "refs/remotes/origin/main",
-                ])
-                .current_dir(repo)
-                .output()
-            {
-                Ok(output) if output.status.success() => {
-                    record.status = TaskStatus::Done;
-                    if let Some(row) = latest.filter(|row| !row.result.is_empty()) {
-                        record.result = row.result.clone();
-                    }
-                }
-                Ok(output) if output.status.code() == Some(1) => {}
-                Ok(output) => {
-                    crate::log_err(
-                        data,
-                        &format!(
-                            "暂停任务终态核验未通过 {}：git {}",
-                            record.id, output.status
-                        ),
-                    );
-                }
-                Err(error) => {
-                    crate::log_err(
-                        data,
-                        &format!("暂停任务终态核验未通过 {}：{error}", record.id),
-                    );
-                }
-            }
-        }
+    for record in list_in_repo(data, Some(repo)) {
         if load(data, &record.id).as_ref() != Some(&record) {
             save(data, &record)?;
         }
     }
     Ok(())
+}
+
+fn consume_started_continuations(record: &mut TaskRecord, rows: &[super::JobRecord]) {
+    record.pending.retain(|pending| {
+        // 手动续跑可能替换提示正文，但不能再执行此前同一轮的自动续跑。
+        !(pending.loop_on
+            && pending.ready_at_ms > 0
+            && pending.submission_id.is_empty()
+            && pending.review_of.is_empty()
+            && rows.iter().any(|row| {
+                row.kind != "review"
+                    && record.jobs.contains(&row.id)
+                    && row.id != pending.parent
+                    && row.parent == pending.parent
+                    && row.runner == pending.runner
+                    && row.iter == pending.iter
+                    && row.created_ms >= pending.ready_at_ms
+            }))
+    });
+}
+
+fn project_accepted(
+    data: &Path,
+    record: &mut TaskRecord,
+    rows: &[super::JobRecord],
+    repo: Option<&Path>,
+) {
+    if record.status != TaskStatus::Paused || record.pause_req {
+        return;
+    }
+    let Some(latest) = record
+        .jobs
+        .last()
+        .and_then(|id| rows.iter().find(|row| row.id == *id))
+        .filter(|row| row.phase == "accepted" && row.kind != "review")
+    else {
+        return;
+    };
+    let mut completed = record.clone();
+    consume_started_continuations(&mut completed, rows);
+    if completion_error(&completed).is_some()
+        || !(7..=64).contains(&completed.commit_sha.len())
+        || !completed
+            .commit_sha
+            .bytes()
+            .all(|ch| ch.is_ascii_hexdigit())
+    {
+        return;
+    }
+    let resolved;
+    let repo = match repo {
+        Some(repo) => repo,
+        None => match std::env::current_dir() {
+            Ok(cwd) => {
+                resolved = crate::client::device::resolved_update_repo(&cwd);
+                &resolved
+            }
+            Err(error) => {
+                crate::log_err(
+                    data,
+                    &format!("暂停任务终态核验未通过 {}：{error}", record.id),
+                );
+                return;
+            }
+        },
+    };
+    // 只核对交付分支，不要求本机 HEAD 已追上远端。
+    match std::process::Command::new("git")
+        .args([
+            "merge-base",
+            "--is-ancestor",
+            &completed.commit_sha,
+            "refs/remotes/origin/main",
+        ])
+        .current_dir(repo)
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            completed.status = TaskStatus::Done;
+            if !latest.result.is_empty() {
+                completed.result = latest.result.clone();
+            }
+            *record = completed;
+        }
+        Ok(output) if output.status.code() == Some(1) => {}
+        Ok(output) => {
+            crate::log_err(
+                data,
+                &format!(
+                    "暂停任务终态核验未通过 {}：git {}",
+                    record.id, output.status
+                ),
+            );
+        }
+        Err(error) => {
+            crate::log_err(
+                data,
+                &format!("暂停任务终态核验未通过 {}：{error}", record.id),
+            );
+        }
+    }
 }
 
 pub(super) fn snapshots(data: &Path) -> Vec<TaskRecord> {
@@ -1557,6 +1628,16 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         rec.result = ev.result.to_string();
         apply_commit_receipt_from_result(&mut rec, ev.result);
     }
+    if matches!(ev.phase, "done" | "accepted") && !confirmation_review && !pause_receipt {
+        let rows = super::query(
+            data,
+            &super::JobQuery {
+                id: None,
+                limit: usize::MAX,
+            },
+        );
+        consume_started_continuations(&mut rec, &rows);
+    }
     if let Some(status) =
         TaskStatus::from_phase(ev.phase, ev.result).filter(|_| !confirmation_review)
     {
@@ -2100,6 +2181,16 @@ fn kind_str(k: TaskKind) -> &'static str {
 /// tasks 页数据：旧链推导为底，叠上 `log/task` 记录的步骤等字段；
 /// 再补上 kind 为空、仍在排队或执行的普通派发，让进行中的任务可见。
 pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::protocol::Task> {
+    view_in_repo(data, rows, person, None, None)
+}
+
+fn view_in_repo(
+    data: &Path,
+    rows: &[super::JobRecord],
+    person: &str,
+    repo: Option<&Path>,
+    projected_records: Option<&std::collections::HashMap<String, TaskRecord>>,
+) -> Vec<crate::protocol::Task> {
     use crate::protocol::{Scope, Task};
     use std::collections::{HashMap, HashSet};
     let mut recs: HashMap<String, TaskRecord> =
@@ -2165,8 +2256,15 @@ pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::
         .collect();
     tasks.retain(|task| !deleted.contains(&task.id) && !merged.contains(&task.id));
     for task in &mut tasks {
+        if task.status == "accepted" {
+            task.status = "done".into();
+        }
         if let Some(rec) = recs.get(&task.id) {
-            let mut rec = rec.clone();
+            let projected = projected_records.and_then(|records| records.get(&task.id));
+            let mut rec = projected.unwrap_or(rec).clone();
+            if projected.is_none() {
+                project_accepted(data, &mut rec, &rows, repo);
+            }
             if cleared.contains(task.job_id.as_str()) {
                 rec.pending.clear();
             }
@@ -3398,6 +3496,145 @@ mod tests {
         (data, repo, rec)
     }
 
+    fn resumed_accepted_fixture(name: &str) -> (PathBuf, PathBuf, TaskRecord) {
+        let (data, repo, mut rec) = paused_accepted_fixture(name);
+        super::super::persist_meta(
+            &data,
+            "fiction-resumed",
+            "alice",
+            "max",
+            "accepted",
+            "manually resumed with a different prompt",
+            "已验收并交付",
+            30,
+            &rec.id,
+            2,
+            "managed_task",
+            "room",
+            "",
+        );
+        rec.jobs.push("fiction-resumed".into());
+        rec.pending.push(PendingContinuation {
+            parent: rec.id.clone(),
+            runner: "max".into(),
+            text: "old automatic continuation".into(),
+            ready_at_ms: 20,
+            iter: 2,
+            loop_on: true,
+            ..Default::default()
+        });
+        save(&data, &rec).unwrap();
+        (data, repo, rec)
+    }
+
+    #[test]
+    fn accepted_projection_lists_and_shows_done_without_rewriting_paused_snapshots() {
+        let (data, repo, rec) = resumed_accepted_fixture("accepted-projection");
+        let output = std::process::Command::new("git")
+            .args(["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        for with_pending in [false, true] {
+            let mut snapshot = rec.clone();
+            if !with_pending {
+                snapshot.pending.clear();
+            }
+            save(&data, &snapshot).unwrap();
+            for cached in [false, true] {
+                if cached {
+                    crate::jobs::enable_cache(&data);
+                }
+                let rows = super::super::query(
+                    &data,
+                    &super::super::JobQuery {
+                        id: None,
+                        limit: usize::MAX,
+                    },
+                );
+                let projected = list_in_repo(&data, Some(&repo)).remove(0);
+                assert_eq!(projected.status, TaskStatus::Done);
+                assert!(projected.pending.is_empty());
+                assert!(crate::task_cli::render_list_record(&projected).contains("done"));
+                let detail = project_records(&data, vec![snapshot.clone()], Some(&repo)).remove(0);
+                assert_eq!(detail.status, TaskStatus::Done);
+                assert!(detail.pending.is_empty());
+                assert!(crate::task_cli::render_record(&detail).contains("[done]"));
+                let shown = view_in_repo(&data, &rows, "alice", Some(&repo), None).remove(0);
+                assert_eq!(shown.status, "done");
+                assert_eq!(load(&data, &rec.id).unwrap(), snapshot);
+            }
+        }
+        reconcile_in_repo(&data, &repo).unwrap();
+        let repaired = load(&data, &rec.id).unwrap();
+        assert_eq!(repaired.status, TaskStatus::Done);
+        assert!(repaired.pending.is_empty());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn accepted_projection_preserves_unexecuted_continuations() {
+        let (data, repo, rec) = resumed_accepted_fixture("accepted-unexecuted");
+        let output = std::process::Command::new("git")
+            .args(["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        for unmatched in [
+            "parent",
+            "runner",
+            "iteration",
+            "newer",
+            "manual",
+            "answer",
+            "review",
+        ] {
+            let mut snapshot = rec.clone();
+            let pending = &mut snapshot.pending[0];
+            match unmatched {
+                "parent" => pending.parent = "another-parent".into(),
+                "runner" => pending.runner = "another-runner".into(),
+                "iteration" => pending.iter += 1,
+                "newer" => pending.ready_at_ms = 31,
+                "manual" => pending.loop_on = false,
+                "answer" => pending.submission_id = "answer-submission".into(),
+                "review" => pending.review_of = rec.id.clone(),
+                _ => unreachable!(),
+            }
+            save(&data, &snapshot).unwrap();
+            let projected = list_in_repo(&data, Some(&repo)).remove(0);
+            assert_eq!(projected.status, TaskStatus::Paused, "{unmatched}");
+            assert_eq!(projected.pending, snapshot.pending, "{unmatched}");
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn resumed_terminal_events_consume_started_automatic_continuations() {
+        let (data, _repo, rec) = resumed_accepted_fixture("accepted-consume-pending");
+        for phase in ["done", "accepted"] {
+            save(&data, &rec).unwrap();
+            let completed = on_job(
+                &data,
+                &JobEvent {
+                    result: "已验收并交付",
+                    ..ev("fiction-resumed", &rec.id, phase, "task")
+                },
+            )
+            .unwrap();
+            assert_eq!(completed.status, TaskStatus::Done, "{phase}");
+            assert!(completed.pending.is_empty());
+            assert!(completion_error(&completed).is_none());
+            let saved = load(&data, &rec.id).unwrap();
+            assert_eq!(saved.status, TaskStatus::Done);
+            assert!(saved.pending.is_empty());
+            assert_eq!(saved.result, completed.result);
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
     #[test]
     fn reconcile_recovers_accepted_pushed_paused_tasks_only_after_verification() {
         let (data, repo, rec) = paused_accepted_fixture("paused-accepted-pushed");
@@ -3447,7 +3684,7 @@ mod tests {
 
     #[test]
     fn reconcile_keeps_accepted_but_unpushed_tasks_paused() {
-        let (data, repo, rec) = paused_accepted_fixture("paused-accepted-unpushed");
+        let (data, repo, rec) = resumed_accepted_fixture("paused-accepted-unpushed");
         reconcile_in_repo(&data, &repo).unwrap();
         assert_eq!(load(&data, &rec.id).unwrap(), rec);
         std::fs::remove_dir_all(data).unwrap();
@@ -4096,7 +4333,6 @@ mod tests {
             answer.result = rec.result.clone();
             let expected = match phase {
                 "blocked" => "paused",
-                "accepted" => "accepted",
                 _ => "done",
             };
             assert_eq!(view(&data, &[answer], "alice")[0].status, expected);
