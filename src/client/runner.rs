@@ -218,10 +218,10 @@ fn task_id_from_context_state(job: &JobReq) -> Option<String> {
 fn should_isolate_repo_edit_task(job: &JobReq) -> bool {
     job.rumi
         && job.edit
-        && job.task
         && !job.chat
         && !job.review
         && (crate::repo_policy::is_repository_card(&job.text)
+            || crate::repo_policy::is_repository_card_state(job.context_state.as_deref())
             || matches!(
                 crate::agent::intent::parse(&job.text),
                 crate::agent::intent::Intent::Edit
@@ -1015,6 +1015,33 @@ mod tests {
         );
         job.context_state = Some("{}".into());
         assert!(task_id_from_context_state(&job).is_none());
+    }
+
+    #[test]
+    fn should_isolate_repo_edit_task_when_state_marks_repository_card() {
+        let job = JobReq {
+            job_id: "fiction-job".into(),
+            runner: "rumi".into(),
+            scope: Scope::Room,
+            asker: "owner".into(),
+            to: None,
+            text: "续跑任务 [fiction-task]".into(),
+            mcp_config: None,
+            images: Vec::new(),
+            transcript: Vec::new(),
+            edit: true,
+            rumi: true,
+            review: false,
+            reissue: false,
+            voice: String::new(),
+            prior: String::new(),
+            duty: String::new(),
+            chat: false,
+            task: false,
+            foreground: false,
+            context_state: Some(r#"{"id":"fiction-task","goal":"【修复卡】修复问题"}"#.into()),
+        };
+        assert!(should_isolate_repo_edit_task(&job));
     }
 
     #[test]

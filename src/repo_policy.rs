@@ -17,6 +17,19 @@ pub(crate) fn task_id_from_state(state: Option<&str>) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
+pub(crate) fn is_repository_card_state(state: Option<&str>) -> bool {
+    let Some(state) = state else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(state) else {
+        return false;
+    };
+    ["goal", "original_request", "task", "title"]
+        .iter()
+        .filter_map(|field| value[*field].as_str())
+        .any(is_repository_card)
+}
+
 pub(crate) fn task_worktree_path(repo_root: &Path, task_id: &str) -> Result<PathBuf, String> {
     let name = repo_root
         .file_name()
@@ -385,6 +398,19 @@ mod tests {
         );
         assert!(task_id_from_state(Some("{}")).is_none());
         assert!(task_id_from_state(None).is_none());
+    }
+
+    #[test]
+    fn repository_card_state_recognizes_goal_and_original_request() {
+        assert!(is_repository_card_state(Some(
+            r#"{"goal":"【修复卡】修复分支问题","original_request":"普通文本"}"#
+        )));
+        assert!(is_repository_card_state(Some(
+            r#"{"goal":"普通文本","original_request":"【代码修改卡】补齐逻辑"}"#
+        )));
+        assert!(!is_repository_card_state(Some(r#"{"goal":"普通文本"}"#)));
+        assert!(!is_repository_card_state(Some("invalid")));
+        assert!(!is_repository_card_state(None));
     }
 
     #[test]

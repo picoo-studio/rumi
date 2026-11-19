@@ -2698,13 +2698,15 @@ impl Inner {
             });
         }
         if !chat && !foreground {
-            if let Some(task_id) = crate::jobs::task::owner(&self.data, id) {
-                if let Some(rec) = crate::jobs::task::load(&self.data, &task_id) {
-                    transcript.push(Line {
-                        from: crate::jobs::context::STATE_FROM.into(),
-                        text: crate::jobs::context::task_state(&rec),
-                    });
-                }
+            let state = crate::jobs::task::owner(&self.data, id)
+                .and_then(|task_id| crate::jobs::task::load(&self.data, &task_id))
+                .or_else(|| crate::jobs::task::load(&self.data, id))
+                .map(|rec| crate::jobs::context::task_state(&rec));
+            if let Some(state) = state {
+                transcript.push(Line {
+                    from: crate::jobs::context::STATE_FROM.into(),
+                    text: state,
+                });
             }
         }
         let prior = if rumi && !review && !task && !chat && !progress_query {
@@ -4648,6 +4650,27 @@ mod progress_query_tests {
             assert!(!transcript
                 .iter()
                 .any(|line| line.from == crate::prefs::INJECTION_FROM));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn job_request_still_includes_task_state_when_owner_link_missing() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let id = task(&mut inner);
+            let _ = std::fs::remove_file(data.join("task").join("job").join(&id));
+            let (_, request) = inner.job_request(&id).unwrap().unwrap();
+            let ServerMsg::Job { transcript, .. } = request else {
+                panic!("expected job")
+            };
+            assert!(transcript
+                .iter()
+                .any(|line| line.from == crate::jobs::context::STATE_FROM));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
