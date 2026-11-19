@@ -335,7 +335,12 @@ pub(super) async fn bot_turn(
         }
     };
     if allow_tools && job.rumi && !job.review && crate::repo_policy::is_repository_card(asked) {
-        if let Err(error) = crate::repo_policy::preflight(&cwd) {
+        let Some(task_id) = crate::repo_policy::task_id_from_state(job.context_state.as_deref())
+        else {
+            finish(net, job, Err("缺少任务 id，无法校验独立 worktree".into())).await;
+            return;
+        };
+        if let Err(error) = crate::repo_policy::preflight(&cwd, &task_id) {
             finish(net, job, Err(error)).await;
             return;
         }
@@ -1152,6 +1157,7 @@ mod boundary_tests {
         let mut req = job("【修复卡】\n规则：修复 rumi 自身");
         req.rumi = true;
         req.edit = true;
+        req.context_state = Some(r#"{"id":"fiction-task"}"#.into());
         let prompt = bot_prompt(crate::agent::prompt::DEFAULT_AGENT, &req, &req.text).unwrap();
         assert_eq!(prompt.matches("git push origin HEAD:main").count(), 1);
         assert!(prompt.contains("不设默认只读阶段"));

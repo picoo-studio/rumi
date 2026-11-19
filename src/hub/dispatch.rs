@@ -4302,4 +4302,56 @@ mod runner_selection_tests {
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
     }
+
+    #[tokio::test]
+    async fn identity_card_is_not_rerouted_by_pure_runner_policy() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let original = join_editor(&mut inner, "fiction-indigo");
+            let copper = join_editor(&mut inner, "fiction-copper");
+            for device in ["fiction-indigo", "fiction-copper"] {
+                crate::client::device::set_device_mcp_servers(
+                    &data,
+                    device,
+                    vec!["fiction-login".into()],
+                )
+                .unwrap();
+            }
+            inner.drop_peer(&original, None);
+            let target = crate::protocol::device_agent_target("*", "fiction-indigo", RUMI);
+            let mut flags = AskFlags::task(None);
+            flags.task = true;
+            flags.managed = true;
+            flags.loop_on = false;
+            let id = inner
+                .assign(
+                    &target,
+                    Scope::Room,
+                    "fiction-pilot",
+                    None,
+                    "【修复卡】\n规则：用 fiction-login 登录态改仓库".into(),
+                    flags,
+                )
+                .unwrap();
+            let offline_since = now_ms().saturating_sub(inner.offline_queue_reroute_ms() + 1);
+            let job = inner.jobs.get_mut(&id).unwrap();
+            job.offline_since_ms = Some(offline_since);
+            inner.schedule();
+            let job = inner.jobs.get(&id).expect("identity job stays queued");
+            assert_eq!(job.runner, target);
+            assert_ne!(job.host, copper);
+            let reason = inner
+                .offline_queue_pin_reason(job)
+                .expect("identity stays pinned");
+            assert!(
+                reason.contains("身份") || reason.contains("登录"),
+                "{reason}"
+            );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }

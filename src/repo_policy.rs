@@ -1,10 +1,32 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(crate) fn is_repository_card(text: &str) -> bool {
     ["【修复卡】", "【代码修改卡】"]
         .iter()
         .any(|header| text.trim_start().starts_with(header))
+}
+
+pub(crate) fn task_branch(task_id: &str) -> String {
+    format!("task/{task_id}")
+}
+
+pub(crate) fn task_id_from_state(state: Option<&str>) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(state?).ok()?;
+    let id = value["id"].as_str()?.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+pub(crate) fn task_worktree_path(repo_root: &Path, task_id: &str) -> Result<PathBuf, String> {
+    let name = repo_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or("主仓目录无效：无法推导 worktree 根目录".to_string())?;
+    let parent = repo_root
+        .parent()
+        .ok_or("主仓目录无效：无法推导父目录".to_string())?;
+    Ok(parent.join(format!("{name}-worktrees")).join(task_id))
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -20,18 +42,36 @@ fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
-pub(crate) fn preflight(repo: &Path) -> Result<(), String> {
-    let branch = git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
-    if branch != b"main\n" {
-        return Err("rumi 自身修改须在主目录 main 执行，不自动切换分支".into());
-    }
+fn git_text(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let bytes = git(repo, args)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "Git 输出不是 UTF-8".to_string())?;
+    Ok(text.trim().to_string())
+}
+
+fn is_linked_worktree(repo: &Path) -> Result<bool, String> {
     let git_dir = git(repo, &["rev-parse", "--absolute-git-dir"])?;
     let common = git(
         repo,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
-    if git_dir != common {
-        return Err("rumi 自身修改不在 worktree 执行，请使用主目录 main".into());
+    Ok(git_dir != common)
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    let canon = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canon(left) == canon(right)
+}
+
+pub(crate) fn preflight(repo: &Path, task_id: &str) -> Result<(), String> {
+    let expected = task_branch(task_id);
+    let branch = git_text(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    if branch != expected {
+        return Err(format!(
+            "仓库卡须在独立 worktree 的 {expected} 分支执行，当前是 {branch}"
+        ));
+    }
+    if !is_linked_worktree(repo)? {
+        return Err("仓库卡须在独立 worktree 执行，不能复用主目录".into());
     }
     Ok(())
 }
@@ -43,13 +83,12 @@ pub(crate) fn verify_commit(
     message: &str,
     files: &[String],
 ) -> Result<(), String> {
-    preflight(repo)?;
     if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|ch| ch.is_ascii_hexdigit()) {
         return Err("提交回执须使用完整 Git SHA".into());
     }
-    let subject = git(repo, &["show", "-s", "--format=%s", sha])?;
-    let subject = std::str::from_utf8(&subject).map_err(|_| "提交标题不是 UTF-8")?;
-    if subject.trim_end() != message
+    let _ = git(repo, &["fetch", "origin", "--prune"]);
+    let subject = git_text(repo, &["show", "-s", "--format=%s", sha])?;
+    if subject != message
         || !message.contains(task)
         || !message
             .chars()
@@ -84,7 +123,6 @@ pub(crate) fn verify_commit(
     if actual.is_empty() || actual != reported {
         return Err("提交回执文件清单与真实提交不一致".into());
     }
-    git(repo, &["merge-base", "--is-ancestor", sha, "HEAD"])?;
     git(
         repo,
         &[
@@ -93,8 +131,84 @@ pub(crate) fn verify_commit(
             sha,
             "refs/remotes/origin/main",
         ],
-    )?;
+    )
+    .map_err(|_| "未推送到 origin/main 的改动不算进度，不能标 done".to_string())?;
     Ok(())
+}
+
+pub(crate) fn prepare_task_worktree(repo_root: &Path, task_id: &str) -> Result<PathBuf, String> {
+    let repo_root = PathBuf::from(git_text(repo_root, &["rev-parse", "--show-toplevel"])?);
+    if is_linked_worktree(&repo_root)? {
+        return Err("接仓库卡须从主仓目录建立独立 worktree，不能以已有 worktree 当主仓".into());
+    }
+    let branch = git_text(&repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    if branch != "main" {
+        return Err(format!(
+            "主仓目录须保持 main，当前是 {branch}，主仓只用于 pull 和 build"
+        ));
+    }
+    git(&repo_root, &["fetch", "origin", "--prune"])?;
+    git(
+        repo_root.as_path(),
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/main",
+        ],
+    )
+    .map_err(|_| "主仓缺少 origin/main，无法建立任务分支".to_string())?;
+
+    let branch_name = task_branch(task_id);
+    let remote_task = format!("refs/remotes/origin/{branch_name}");
+    let has_remote_task = git(
+        &repo_root,
+        &["show-ref", "--verify", "--quiet", &remote_task],
+    )
+    .is_ok();
+    let start_point = if has_remote_task {
+        format!("origin/{branch_name}")
+    } else {
+        "origin/main".to_string()
+    };
+
+    let worktree_dir = task_worktree_path(&repo_root, task_id)?;
+    if worktree_dir.exists() {
+        let existing_root = git_text(&worktree_dir, &["rev-parse", "--show-toplevel"])?;
+        if !same_path(Path::new(&existing_root), &worktree_dir) {
+            return Err(format!(
+                "已有路径 {} 不是预期的任务 worktree",
+                worktree_dir.display()
+            ));
+        }
+        git(
+            &worktree_dir,
+            &["checkout", "-B", &branch_name, &start_point],
+        )?;
+    } else {
+        let root = worktree_dir
+            .parent()
+            .ok_or("任务 worktree 路径无效".to_string())?;
+        std::fs::create_dir_all(root)
+            .map_err(|error| format!("创建任务 worktree 根目录失败：{error}"))?;
+        git(
+            &repo_root,
+            &[
+                "worktree",
+                "add",
+                "-B",
+                &branch_name,
+                &worktree_dir.to_string_lossy(),
+                &start_point,
+            ],
+        )?;
+    }
+
+    if !has_remote_task {
+        git(&worktree_dir, &["push", "-u", "origin", &branch_name])?;
+    }
+    preflight(&worktree_dir, task_id)?;
+    Ok(worktree_dir)
 }
 
 #[cfg(test)]
@@ -108,11 +222,15 @@ mod tests {
             .into()
     }
 
+    fn configure(repo: &Path) {
+        command(repo, &["config", "user.name", "Fiction"]);
+        command(repo, &["config", "user.email", "fiction@example.invalid"]);
+    }
+
     fn fixture() -> std::path::PathBuf {
         let repo = crate::test_util::scratch();
         command(&repo, &["init", "--initial-branch=main"]);
-        command(&repo, &["config", "user.name", "Fiction"]);
-        command(&repo, &["config", "user.email", "fiction@example.invalid"]);
+        configure(&repo);
         std::fs::write(repo.join("change.rs"), "before\n").unwrap();
         command(&repo, &["add", "change.rs"]);
         command(&repo, &["commit", "-m", "基线"]);
@@ -120,21 +238,105 @@ mod tests {
         repo
     }
 
-    #[test]
-    fn repo_policy_preflight_rejects_branch_detached_and_linked_worktree() {
-        let repo = fixture();
-        preflight(&repo).unwrap();
-        command(&repo, &["checkout", "-b", "fiction"]);
-        assert!(preflight(&repo).unwrap_err().contains("main"));
-        command(&repo, &["checkout", "--detach"]);
-        assert!(preflight(&repo).is_err());
-        let worktree = repo.join("linked");
+    fn origin_and_device(name: &str) -> (PathBuf, PathBuf) {
+        let seed = fixture();
+        let origin = crate::test_util::scratch();
         command(
-            &repo,
-            &["worktree", "add", worktree.to_str().unwrap(), "main"],
+            &seed,
+            &[
+                "clone",
+                "--bare",
+                seed.to_str().unwrap(),
+                origin.to_str().unwrap(),
+            ],
         );
-        assert!(preflight(&worktree).unwrap_err().contains("worktree"));
+        let home = crate::test_util::scratch();
+        let device = home.join(name);
+        command(
+            &origin,
+            &["clone", origin.to_str().unwrap(), device.to_str().unwrap()],
+        );
+        configure(&device);
+        std::fs::remove_dir_all(&seed).unwrap();
+        (origin, device)
+    }
+
+    fn task_worktree(repo: &Path, task_id: &str) -> PathBuf {
+        let worktree = task_worktree_path(repo, task_id).unwrap();
+        let root = worktree.parent().unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        command(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-B",
+                &task_branch(task_id),
+                worktree.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        worktree
+    }
+
+    #[test]
+    fn repo_policy_preflight_requires_isolated_task_worktree() {
+        let repo = fixture();
+        assert!(preflight(&repo, "fiction-task")
+            .unwrap_err()
+            .contains("worktree"));
+        let worktree = task_worktree(&repo, "fiction-task");
+        preflight(&worktree, "fiction-task").unwrap();
+        assert!(preflight(&worktree, "other-task")
+            .unwrap_err()
+            .contains("task/other-task"));
+        command(&worktree, &["checkout", "--detach"]);
+        assert!(preflight(&worktree, "fiction-task").is_err());
+        std::fs::remove_dir_all(repo.parent().unwrap().join(format!(
+            "{}-worktrees",
+            repo.file_name().unwrap().to_str().unwrap()
+        )))
+        .ok();
         std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn prepare_task_worktree_uses_origin_task_branch() {
+        let (_origin, first) = origin_and_device("fiction-alpha");
+        let task = "fiction-task-1";
+        let first_tree = prepare_task_worktree(&first, task).unwrap();
+        preflight(&first_tree, task).unwrap();
+        assert_eq!(
+            git_text(&first_tree, &["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap(),
+            task_branch(task)
+        );
+        std::fs::write(first_tree.join("progress.rs"), "pushed\n").unwrap();
+        command(&first_tree, &["add", "progress.rs"]);
+        command(&first_tree, &["commit", "-m", "推进 fiction-task-1"]);
+        command(&first_tree, &["push", "origin", &task_branch(task)]);
+        std::fs::write(first_tree.join("local-only.rs"), "unpushed\n").unwrap();
+        command(&first_tree, &["add", "local-only.rs"]);
+        command(&first_tree, &["commit", "-m", "未推送"]);
+
+        let origin = PathBuf::from(git_text(&first, &["remote", "get-url", "origin"]).unwrap());
+        let second_home = crate::test_util::scratch();
+        let second = second_home.join("fiction-beta");
+        command(
+            &origin,
+            &["clone", origin.to_str().unwrap(), second.to_str().unwrap()],
+        );
+        configure(&second);
+        let first_tree_path = first_tree.clone();
+        let second_tree = prepare_task_worktree(&second, task).unwrap();
+        assert!(same_path(
+            &second_tree,
+            &task_worktree_path(&second, task).unwrap()
+        ));
+        assert!(!same_path(&second_tree, &first_tree_path));
+        assert!(!second_tree.starts_with(&first_tree_path));
+        assert!(second_tree.join("progress.rs").exists());
+        assert!(!second_tree.join("local-only.rs").exists());
+        preflight(&second_tree, task).unwrap();
     }
 
     #[test]
@@ -146,7 +348,9 @@ mod tests {
         command(&repo, &["commit", "-m", message]);
         let sha = command(&repo, &["rev-parse", "HEAD"]);
         let files = vec!["change.rs".into()];
-        assert!(verify_commit(&repo, "task-1", &sha, message, &files).is_err());
+        assert!(verify_commit(&repo, "task-1", &sha, message, &files)
+            .unwrap_err()
+            .contains("不能标 done"));
         command(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         verify_commit(&repo, "task-1", &sha, message, &files).unwrap();
         assert!(verify_commit(&repo, "task-1", &sha, "伪造 task-1", &files).is_err());
@@ -171,5 +375,21 @@ mod tests {
                 .contains("文件清单")
         );
         std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn task_id_from_state_reads_json_id() {
+        assert_eq!(
+            task_id_from_state(Some(r#"{"id":"fiction-task"}"#)).as_deref(),
+            Some("fiction-task")
+        );
+        assert!(task_id_from_state(Some("{}")).is_none());
+        assert!(task_id_from_state(None).is_none());
+    }
+
+    #[test]
+    fn task_worktree_path_uses_task_id_and_repo_name() {
+        let path = task_worktree_path(Path::new("/tmp/fiction-repo"), "fiction-task").unwrap();
+        assert_eq!(path, Path::new("/tmp/fiction-repo-worktrees/fiction-task"));
     }
 }

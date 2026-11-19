@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -206,49 +205,8 @@ impl Drop for Running {
     }
 }
 
-fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|error| format!("git {} 执行失败：{error}", args.join(" ")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let reason = stderr
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("命令失败");
-        return Err(format!("git {} 失败：{}", args.join(" "), reason.trim()));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-fn git_ok(cwd: &Path, args: &[&str]) -> Result<(), String> {
-    git_stdout(cwd, args).map(|_| ())
-}
-
 fn task_id_from_context_state(job: &JobReq) -> Option<String> {
-    let state = job.context_state.as_deref()?;
-    let value = serde_json::from_str::<serde_json::Value>(state).ok()?;
-    let id = value["id"].as_str()?.trim();
-    (!id.is_empty()).then(|| id.to_string())
-}
-
-fn task_worktree_path(repo_root: &Path, task_id: &str) -> Result<(PathBuf, String), String> {
-    let name = repo_root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .ok_or("主仓目录无效：无法推导 worktree 根目录".to_string())?;
-    let parent = repo_root
-        .parent()
-        .ok_or("主仓目录无效：无法推导父目录".to_string())?;
-    let branch = format!("task/{task_id}");
-    Ok((
-        parent.join(format!("{name}-worktrees")).join(task_id),
-        branch,
-    ))
+    crate::repo_policy::task_id_from_state(job.context_state.as_deref())
 }
 
 fn should_isolate_repo_edit_task(job: &JobReq) -> bool {
@@ -256,53 +214,18 @@ fn should_isolate_repo_edit_task(job: &JobReq) -> bool {
         && job.edit
         && job.task
         && !job.chat
-        && matches!(
-            crate::agent::intent::parse(&job.text),
-            crate::agent::intent::Intent::Edit
-        )
+        && !job.review
+        && (crate::repo_policy::is_repository_card(&job.text)
+            || matches!(
+                crate::agent::intent::parse(&job.text),
+                crate::agent::intent::Intent::Edit
+            ))
 }
 
 fn prepare_repo_task_dir(job: &JobReq, base_dir: &Path) -> Result<PathBuf, String> {
-    let repo_root = PathBuf::from(git_stdout(base_dir, &["rev-parse", "--show-toplevel"])?);
-    let branch = git_stdout(&repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
-    if branch != "main" {
-        return Err(format!(
-            "主仓目录守卫拒绝执行：{} 当前分支是 {branch}，要求为 main",
-            repo_root.display()
-        ));
-    }
     let task_id = task_id_from_context_state(job)
         .ok_or("主仓目录守卫拒绝执行：缺少任务 id，无法生成独立 worktree".to_string())?;
-    let (worktree_dir, branch_name) = task_worktree_path(&repo_root, &task_id)?;
-    if worktree_dir.exists() {
-        let existing_root = git_stdout(&worktree_dir, &["rev-parse", "--show-toplevel"])?;
-        let expected = worktree_dir.to_string_lossy();
-        if existing_root != expected {
-            return Err(format!(
-                "主仓目录守卫拒绝执行：{} 不是预期的任务 worktree",
-                worktree_dir.display()
-            ));
-        }
-    } else {
-        let root = worktree_dir
-            .parent()
-            .ok_or("任务 worktree 路径无效".to_string())?;
-        std::fs::create_dir_all(root)
-            .map_err(|error| format!("创建任务 worktree 根目录失败：{error}"))?;
-        git_ok(&repo_root, &["fetch", "origin", "main", "--prune"])?;
-        git_ok(
-            &repo_root,
-            &[
-                "worktree",
-                "add",
-                "-B",
-                &branch_name,
-                &worktree_dir.to_string_lossy(),
-                "origin/main",
-            ],
-        )?;
-    }
-    Ok(worktree_dir)
+    crate::repo_policy::prepare_task_worktree(base_dir, &task_id)
 }
 
 impl Running {
@@ -1078,10 +1001,14 @@ mod tests {
 
     #[test]
     fn task_worktree_path_uses_task_id_and_repo_name() {
-        let root = Path::new("/tmp/fiction-repo");
-        let (path, branch) = task_worktree_path(root, "fiction-task").unwrap();
+        let path =
+            crate::repo_policy::task_worktree_path(Path::new("/tmp/fiction-repo"), "fiction-task")
+                .unwrap();
         assert_eq!(path, Path::new("/tmp/fiction-repo-worktrees/fiction-task"));
-        assert_eq!(branch, "task/fiction-task");
+        assert_eq!(
+            crate::repo_policy::task_branch("fiction-task"),
+            "task/fiction-task"
+        );
     }
 
     #[test]
