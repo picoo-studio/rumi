@@ -358,9 +358,11 @@ mod tests {
             .await
             .unwrap();
         let port = hub.addr.port();
-        let mut agent = Client::connect("127.0.0.1", port).await.unwrap();
-        agent
-            .join(Join {
+        // Use the raw transport so the fixture, not Client's pump, controls probe replies.
+        let mut agent = tokio::net::TcpStream::connect(hub.addr).await.unwrap();
+        crate::wire::write_msg(
+            &mut agent,
+            &ClientMsg::Join {
                 name: "alice".into(),
                 token: "test-secret".into(),
                 agent: true,
@@ -369,11 +371,14 @@ mod tests {
                 device: "desk".into(),
                 client_kind: crate::protocol::ClientKind::Desktop,
                 session: String::new(),
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await
+        .unwrap();
         assert!(matches!(
-            agent.recv().await.unwrap().unwrap(),
+            crate::wire::read_msg::<ServerMsg>(&mut agent)
+                .await
+                .unwrap(),
             ServerMsg::Ok { .. }
         ));
         let connection = || Connection {
@@ -413,13 +418,17 @@ mod tests {
         let status =
             tokio::task::spawn_blocking(move || connection_status(&status_dir, &status_target));
         loop {
-            let message = tokio::time::timeout(Duration::from_secs(2), agent.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            let message = tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::wire::read_msg::<ServerMsg>(&mut agent),
+            )
+            .await
+            .unwrap()
+            .unwrap();
             if let ServerMsg::DevicePing { id } = message {
-                agent.send(ClientMsg::DevicePong { id }).await.unwrap();
+                crate::wire::write_msg(&mut agent, &ClientMsg::DevicePong { id })
+                    .await
+                    .unwrap();
                 break;
             }
         }
@@ -463,7 +472,13 @@ mod tests {
                 text,
                 voice,
                 ..
-            } = agent.recv().await.unwrap().unwrap()
+            } = tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::wire::read_msg::<ServerMsg>(&mut agent),
+            )
+            .await
+            .unwrap()
+            .unwrap()
             {
                 assert_eq!(job_id, assigned["job_id"].as_str().unwrap());
                 assert!(text.contains("run only on desk"));
@@ -484,13 +499,17 @@ mod tests {
             )
         });
         loop {
-            let message = tokio::time::timeout(Duration::from_secs(2), agent.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            let message = tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::wire::read_msg::<ServerMsg>(&mut agent),
+            )
+            .await
+            .unwrap()
+            .unwrap();
             if let ServerMsg::DevicePing { id } = message {
-                agent.send(ClientMsg::DevicePong { id }).await.unwrap();
+                crate::wire::write_msg(&mut agent, &ClientMsg::DevicePong { id })
+                    .await
+                    .unwrap();
                 break;
             }
         }
