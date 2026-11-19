@@ -7559,7 +7559,7 @@ async fn cron_tick_creates_cron_task_once_and_records_result() {
         crate::jobs::task::TaskStatus::Done,
         "{completed:?}"
     );
-    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|t| t.job_id == job_id && t.status == "accepted"))).await;
+    until(&mut alice, |msg| matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|t| t.job_id == job_id && t.status == "done"))).await;
     hub.inner.lock().await.cron_tick(now + 2_000);
     let saved = cron::load(&log, "c-t").unwrap();
     assert_eq!(saved.last().unwrap().status, RunStatus::Ok);

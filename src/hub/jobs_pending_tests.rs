@@ -679,7 +679,7 @@ async fn resolved_confirmation_view_ignores_historical_blocked_and_preserves_lat
                     assert_eq!(visible.result, "虚构最新结果");
                     assert!(!inner.task_has_pending_gate(&root.id));
                     if phase == "accepted" {
-                        assert_eq!(visible.status, "accepted");
+                        assert_eq!(visible.status, "done");
                     }
                 }
                 assert_eq!(visible.confirmation, record.confirmation);
