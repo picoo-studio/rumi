@@ -35,10 +35,12 @@ fn ci_state(sha: &str, run: &serde_json::Value) -> CiState {
     }
 }
 
-fn gh_output(repo: &Path, args: &[&str]) -> Result<String, String> {
-    let mut child = Command::new("gh")
-        .args(args)
-        .current_dir(repo)
+fn gh_output(repo: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    ci_output(Command::new("gh").args(args).current_dir(repo), timeout)
+}
+
+fn ci_output(command: &mut Command, timeout: Duration) -> Result<String, String> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -51,7 +53,7 @@ fn gh_output(repo: &Path, args: &[&str]) -> Result<String, String> {
         stdout.take(32 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
         Ok::<_, std::io::Error>(bytes)
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
             break status;
@@ -60,7 +62,7 @@ fn gh_output(repo: &Path, args: &[&str]) -> Result<String, String> {
             child.kill().map_err(|error| error.to_string())?;
             child.wait().map_err(|error| error.to_string())?;
             let _ = reader.join();
-            return Err("CI 查询超时".into());
+            return Err(format!("CI 查询超时（上限 {} 秒）", timeout.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -81,6 +83,7 @@ fn gh_json(repo: &Path, endpoint: &str, query: &str) -> Result<serde_json::Value
     let text = gh_output(
         repo,
         &["api", "--hostname", "github.com", endpoint, "--jq", query],
+        Duration::from_secs(20),
     )?;
     serde_json::from_str(&text).map_err(|_| "CI 响应无效".into())
 }
@@ -147,6 +150,8 @@ pub(crate) fn latest_ci(repo: &Path, data: &Path) -> Result<(String, CiState), S
                 "--allow-escape-sequences",
                 &endpoint,
             ],
+            // Log downloads redirect to blob storage and can be much slower than metadata.
+            Duration::from_secs(120),
         )?;
         let report = ci_report_from_log(&log)?;
         let test_succeeded = job["steps"].as_array().is_some_and(|steps| {
@@ -1144,6 +1149,29 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use crate::test_util::scratch;
+
+    #[test]
+    fn freshness_ci_output_allows_slow_download_and_drains_pipe() {
+        let output = ci_output(
+            Command::new("sh").args(["-c", "sleep 0.1; head -c 262144 /dev/zero"]),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(output.len(), 262144);
+    }
+
+    #[test]
+    fn freshness_ci_output_still_rejects_timeout_and_command_failure() {
+        let error =
+            ci_output(Command::new("sleep").arg("5"), Duration::from_millis(20)).unwrap_err();
+        assert!(error.starts_with("CI 查询超时"), "{error}");
+        let error = ci_output(
+            Command::new("sh").args(["-c", "exit 1"]),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(error.starts_with("CI 查询失败"), "{error}");
+    }
 
     #[tokio::test]
     async fn freshness_manual_reads_hub_baseline_and_rejects_stale_verdict() {
