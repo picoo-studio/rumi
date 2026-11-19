@@ -3157,6 +3157,29 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
+    fn isolated_env_test(name: &str) -> bool {
+        const CHILD: &str = "RUMI_COPILOT_ENV_TEST";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("agent::copilot::tests::{name}"),
+                "--nocapture",
+            ])
+            .env(CHILD, name)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     fn write_fake_bin(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
@@ -3172,6 +3195,9 @@ mod tests {
 
     #[test]
     fn resolve_spawn_bin_prefers_rumi_copilot_bin_over_path() {
+        if isolated_env_test("resolve_spawn_bin_prefers_rumi_copilot_bin_over_path") {
+            return;
+        }
         let _guard = env_lock().lock().unwrap();
         let _saved = EnvGuard::new();
         let root = std::env::temp_dir().join(format!("rumi-copilot-bin-{}", session_id()));
@@ -3194,6 +3220,9 @@ mod tests {
 
     #[test]
     fn resolve_spawn_bin_finds_binary_in_fake_path() {
+        if isolated_env_test("resolve_spawn_bin_finds_binary_in_fake_path") {
+            return;
+        }
         let _guard = env_lock().lock().unwrap();
         let _saved = EnvGuard::new();
         let root = std::env::temp_dir().join(format!("rumi-copilot-path-{}", session_id()));
@@ -3212,6 +3241,9 @@ mod tests {
 
     #[test]
     fn resolve_spawn_bin_reports_clear_error_when_path_is_empty() {
+        if isolated_env_test("resolve_spawn_bin_reports_clear_error_when_path_is_empty") {
+            return;
+        }
         let _guard = env_lock().lock().unwrap();
         let _saved = EnvGuard::new();
         let name = format!("fake-copilot-missing-{}", session_id());
@@ -3229,6 +3261,11 @@ mod tests {
 
     #[test]
     fn resolve_spawn_bin_uses_login_shell_when_path_is_empty_and_caches_result() {
+        if isolated_env_test(
+            "resolve_spawn_bin_uses_login_shell_when_path_is_empty_and_caches_result",
+        ) {
+            return;
+        }
         let _guard = env_lock().lock().unwrap();
         let _saved = EnvGuard::new();
         let root = std::env::temp_dir().join(format!("rumi-copilot-login-shell-{}", session_id()));
@@ -3879,10 +3916,8 @@ custom-context
         )
         .unwrap();
         assert!(converge.contains("提示分层：converge"), "{converge}");
-        assert!(
-            converge.contains("结构化确认：确需人决定的 blocked task"),
-            "{converge}"
-        );
+        let blocker = crate::agent::prompt::section_from(agent, "BLOCKER").unwrap();
+        assert!(converge.contains(blocker.trim()), "{converge}");
         let aide = prompt_for(
             agent,
             Scope::Room,
@@ -3894,10 +3929,7 @@ custom-context
         )
         .unwrap();
         assert!(aide.contains("提示分层：aide"), "{aide}");
-        assert!(
-            aide.contains("结构化确认：确需人决定的 blocked task"),
-            "{aide}"
-        );
+        assert!(aide.contains(blocker.trim()), "{aide}");
     }
 
     #[test]

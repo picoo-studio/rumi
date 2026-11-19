@@ -344,7 +344,7 @@ mod tests {
     fn brief_uses_the_agent_description() {
         assert!(brief(crate::agent::prompt::DEFAULT_AGENT)
             .unwrap()
-            .contains("触发："));
+            .contains("先明确落点、改动、验证方式"));
         assert_eq!(brief("## INTENT\n只认这一句\n").unwrap(), "只认这一句\n");
         assert!(brief("").is_err());
     }
