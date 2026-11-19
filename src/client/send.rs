@@ -1644,19 +1644,22 @@ mod tests {
     #[tokio::test]
     async fn runner_choices_include_rumi_and_invalid_targets_are_rejected_by_hub() {
         let (hub, port, dir) = boot().await;
-        let _runner = join_runner(port, "fixture-seat", true).await;
+        let mut runner = join_runner(port, "fixture-seat", true).await;
         let mut dispatcher = Client::connect_silent("127.0.0.1", port, "").await.unwrap();
         let agents = hello(&mut dispatcher).await.unwrap();
         assert!(agents.iter().any(|name| name == crate::protocol::RUMI));
         assert!(agents.iter().any(|name| name == "fixture-seat"));
         let err = pick_runner(None, &agents).unwrap_err();
         assert!(err.contains(crate::protocol::RUMI), "{err}");
-        for target in [None, Some("missing/runner"), Some("missing-runner")] {
+        for (target, expected) in [
+            ("missing/runner", "missing/runner 不在线或没有此 agent"),
+            ("missing-runner", "missing-runner 不在线"),
+        ] {
             dispatcher
                 .assign(
                     "fixture task",
                     "Fixture Relay",
-                    target.map(str::to_string),
+                    Some(target.to_string()),
                     None,
                 )
                 .await
@@ -1669,16 +1672,24 @@ mod tests {
             let ServerMsg::Err { message } = msg else {
                 panic!("{msg:?}");
             };
-            if let Some(target) = target {
-                assert_eq!(message, format!("{target} 不在线"));
-            } else {
-                assert!(message.contains("多个 runner"), "{message}");
-                assert!(message.contains(crate::protocol::RUMI), "{message}");
-            }
+            assert_eq!(message, expected);
         }
         assert!(!room(port).await.iter().any(|h| matches!(
             h,
             Hist::Sys { text, .. } if text.contains("fixture task")
+        )));
+        dispatcher
+            .assign("fixture task", "Fixture Relay", None, None)
+            .await
+            .unwrap();
+        let ServerMsg::Job { text, asker, .. } = until_job(&mut runner).await else {
+            unreachable!();
+        };
+        assert_eq!(text, "fixture task");
+        assert_eq!(asker, "Fixture Relay");
+        assert!(room(port).await.iter().any(|h| matches!(
+            h,
+            Hist::Sys { text, .. } if text == "从 Fixture Relay 收到：fixture task"
         )));
         hub.shutdown().await;
         std::fs::remove_dir_all(dir).unwrap();
