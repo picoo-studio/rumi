@@ -977,7 +977,7 @@ mod tests {
         assert_static_transcript, cell_at, cell_x, cell_y, fg_at, first_glyph, frame_text,
         running_pool, sample,
     };
-    use super::super::{apply_hist, apply_server, Bubble, Kind};
+    use super::super::{apply_hist, apply_server, Bubble, Kind, UiState};
     use super::{name_chips, paint_mentions, presence_tail, system_action, CLUSTER};
     use crate::protocol::{dispatch_notice, hhmm, Hist, Phase, Scope, ServerMsg, RUMI, STOPPED};
 
@@ -1486,82 +1486,68 @@ mod tests {
     }
 
     #[test]
-    fn completed_notice_is_a_single_system_record_in_conversation_view() {
+    fn completion_ack_is_silent_and_final_reply_appears_once_live_and_replayed() {
         let ts = 1_700_000_000_000;
         for replay in [false, true] {
             let mut ui = sample();
             ui.bubbles.clear();
-            if replay {
-                apply_hist(
-                    &mut ui,
-                    Hist::Prog {
-                        job_id: "completed-job".into(),
-                        scope: Scope::Room,
-                        asker: "alice".into(),
-                        runner: "coder".into(),
-                        to: None,
-                        phase: Phase::Accepted,
-                        text: "修复登录 已完成".into(),
-                        ts,
-                    },
-                );
-            } else {
-                apply_server(
-                    &mut ui,
-                    ServerMsg::Prog {
-                        job_id: "completed-job".into(),
-                        scope: Scope::Room,
-                        asker: "alice".into(),
-                        runner: "coder".into(),
-                        to: None,
-                        phase: Phase::Accepted,
-                        text: "修复登录 已完成".into(),
-                        ts,
-                    },
-                );
-            }
+            let apply = |ui: &mut UiState, phase| {
+                if replay {
+                    apply_hist(
+                        ui,
+                        Hist::Prog {
+                            job_id: "completed-job".into(),
+                            scope: Scope::Room,
+                            asker: "alice".into(),
+                            runner: "coder".into(),
+                            to: None,
+                            phase,
+                            text: "修复登录 已完成".into(),
+                            ts,
+                        },
+                    );
+                } else {
+                    apply_server(
+                        ui,
+                        ServerMsg::Prog {
+                            job_id: "completed-job".into(),
+                            scope: Scope::Room,
+                            asker: "alice".into(),
+                            runner: "coder".into(),
+                            to: None,
+                            phase,
+                            text: "修复登录 已完成".into(),
+                            ts,
+                        },
+                    );
+                }
+            };
+            apply(&mut ui, Phase::Accepted);
+            assert!(ui.bubbles.is_empty());
+            apply(&mut ui, Phase::Done);
+            apply(&mut ui, Phase::Accepted);
+            assert_eq!(ui.bubbles.len(), 1);
+            assert_eq!(ui.bubbles[0].phase, Phase::Done);
+            assert_eq!(ui.bubbles[0].text, "修复登录 已完成");
+            assert!(!super::is_record(&ui.bubbles[0]));
             for width in [72, 16] {
-                let (lines, asks, replies, names) = super::lines(&ui, width);
-                assert!(asks.is_empty() && replies.is_empty() && names.is_empty());
+                let (lines, _, _, _) = super::lines(&ui, width);
                 let mut text = String::new();
                 for line in &lines {
                     assert!(line.width() <= width as usize);
                     for span in &line.spans {
-                        if span.style == Style::default() {
-                            continue;
-                        }
                         text.push_str(&span.content);
-                        let color = if span.content.contains('✓') {
-                            ui.palette.online
-                        } else {
-                            ui.palette.dim
-                        };
-                        assert_eq!(span.style.fg, Some(color));
                     }
                 }
-                assert_eq!(text, format!("✓ 修复登录 已完成  {}", hhmm(ts)));
-                if width == 72 {
-                    assert_eq!(lines.len(), 1);
-                } else {
-                    assert!(lines.len() > 1);
-                }
+                let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+                assert_eq!(compact.matches("修复登录已完成").count(), 1, "{text}");
+                assert!(!text.contains('✓'), "{text}");
             }
             let mut term = Terminal::new(TestBackend::new(72, 16)).unwrap();
             term.draw(|f| draw(f, &mut ui)).unwrap();
             let text = frame_text(&term);
-            assert_eq!(text.matches("✓ 修复登录 已完成").count(), 1, "{text}");
-            for absent in ["coder", "╯", "↩"] {
-                assert!(cell_x(&term, absent).is_none(), "{text}");
-            }
-            let y = line_of(&text, "修复登录 已完成") as u16;
-            let x = first_glyph(&term, y).unwrap();
-            assert_eq!(fg_at(&term, x, y), Some(ui.palette.online));
-            assert_eq!(fg_at(&term, x + 2, y), Some(ui.palette.dim));
-            let mut ordinary = ui.bubbles[0].clone();
-            for kind in [Kind::Human, Kind::Copilot] {
-                ordinary.kind = kind;
-                assert!(!super::is_record(&ordinary));
-            }
+            assert_eq!(text.matches("修复登录 已完成").count(), 1, "{text}");
+            assert!(!text.contains('✓'), "{text}");
         }
     }
 
