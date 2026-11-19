@@ -110,6 +110,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     };
     let mut ui = UiState {
         name: String::new(),
+        session: format!("tui-{}-{}", std::process::id(), crate::protocol::nid()),
         peers: Vec::new(),
         devices: Vec::new(),
         agents: Vec::new(),
@@ -204,6 +205,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             opts.port,
             opts.token.clone(),
             ui.login.clone(),
+            ui.session.clone(),
             opts.data.clone(),
             opts.edit,
         );
@@ -374,6 +376,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             opts.port,
                             opts.token.clone(),
                             name,
+                            ui.session.clone(),
                             opts.data.clone(),
                             opts.edit,
                         );
@@ -403,6 +406,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                                 opts.port,
                                 opts.token.clone(),
                                 who,
+                                ui.session.clone(),
                                 opts.data.clone(),
                                 opts.edit,
                             );

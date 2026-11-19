@@ -72,6 +72,8 @@ pub(super) enum Note {
 
 pub(super) struct UiState {
     pub(super) name: String,
+    /// One window identity, retained across automatic and manual reconnects.
+    pub(super) session: String,
     pub(super) peers: Vec<String>,
     /// Live clients behind `peers`. Empty when the hub is old and sent none.
     pub(super) devices: Vec<Device>,

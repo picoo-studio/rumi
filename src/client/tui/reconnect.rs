@@ -8,11 +8,12 @@ pub(super) fn spawn_boot(
     port: u16,
     token: String,
     name: String,
+    session: String,
     data: std::path::PathBuf,
     editor: bool,
 ) {
     tokio::spawn(async move {
-        let result = dial(&host, port, &token, name, &data, editor).await;
+        let result = dial(&host, port, &token, name, session, &data, editor).await;
         let _ = tx.send(Note::Boot(result));
     });
 }
@@ -56,12 +57,13 @@ pub(super) fn schedule_reconnect(
         ui.name.clone()
     };
     ui.login = who.clone();
+    let session = ui.session.clone();
     tokio::spawn(async move {
         tokio::time::sleep(wait).await;
         if gen.load(Ordering::SeqCst) != mine {
             return;
         }
-        let result = dial(&host, port, &token, who, &data, editor).await;
+        let result = dial(&host, port, &token, who, session, &data, editor).await;
         if gen.load(Ordering::SeqCst) != mine {
             return;
         }
@@ -74,6 +76,7 @@ pub(super) async fn dial(
     port: u16,
     token: &str,
     name: String,
+    session: String,
     data: &std::path::Path,
     editor: bool,
 ) -> Result<
@@ -99,7 +102,7 @@ pub(super) async fn dial(
             silent: false,
             device: crate::client::device::stable_device(data),
             client_kind: ClientKind::Desktop,
-            session: String::new(),
+            session,
         },
     )
     .await
@@ -180,6 +183,68 @@ mod boundary_tests {
     use super::*;
     use std::{future::Future, task::Poll};
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn two_tuis_same_device_survive_keepalive_windows() {
+        let data = crate::test_util::scratch();
+        let hub = crate::hub::start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .unwrap();
+        let mut connections = Vec::new();
+        for _ in 0..2 {
+            let (notes, mut events) = mpsc::unbounded_channel();
+            spawn_boot(
+                notes,
+                "127.0.0.1".into(),
+                hub.addr.port(),
+                String::new(),
+                "fiction-tui-owner".into(),
+                tests::sample().session,
+                data.clone(),
+                false,
+            );
+            let Note::Boot(Ok((mut read, write))) =
+                tokio::time::timeout(Duration::from_secs(5), events.recv())
+                    .await
+                    .expect("TUI boot timed out")
+                    .expect("TUI boot channel closed")
+            else {
+                panic!("TUI boot failed");
+            };
+            assert!(matches!(
+                read_msg::<ServerMsg>(&mut read).await.unwrap(),
+                ServerMsg::Ok { .. }
+            ));
+            connections.push((read, write));
+        }
+        let mut tasks = Vec::new();
+        for (mut read, mut write) in connections {
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..2 {
+                    tokio::time::timeout(Duration::from_secs(15), async {
+                        loop {
+                            let msg = read_msg::<ServerMsg>(&mut read)
+                                .await
+                                .expect("TUI disconnected before keepalive (early eof)");
+                            if let ServerMsg::DevicePing { id } = msg {
+                                write_msg(&mut write, &ClientMsg::DevicePong { id })
+                                    .await
+                                    .unwrap();
+                                break;
+                            }
+                        }
+                    })
+                    .await
+                    .expect("TUI did not receive keepalive");
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     #[tokio::test]
     async fn device_tools_network_answers_probes_without_chat_or_model() {

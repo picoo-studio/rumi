@@ -20,6 +20,8 @@
 //!   same label. The later join does not kick the earlier one and does not
 //!   drop its unread frames. This is how a runner and a person can both be
 //!   open on one machine.
+//! - Each TUI window generates its own session and retains it across reconnects,
+//!   so multiple windows on the same device do not take over one another.
 //! - An empty session keeps the old rule: the same name and label are one
 //!   seat, and the newer socket replaces the older one.
 //! - A different label is a second live client (MacBook and Pixel). Presence
