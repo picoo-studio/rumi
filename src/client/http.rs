@@ -76,11 +76,15 @@ pub async fn serve(
         return Ok(());
     }
     let allow_ips = parse_allow_ips(&allow_ips)?;
-    let bind = bind_addr(addr, allow_ips.is_empty());
-    let listener = TcpListener::bind(bind)
-        .await
-        .map_err(|e| bind_err(bind, e))?;
+    let listener = bind_listener(addr, allow_ips.is_empty()).await?;
     serve_listener(listener, token, hub, allow_ips).await
+}
+
+async fn bind_listener(addr: SocketAddr, local_only: bool) -> io::Result<TcpListener> {
+    let bind = bind_addr(addr, local_only);
+    TcpListener::bind(bind)
+        .await
+        .map_err(|e| bind_err(bind, e))
 }
 
 async fn serve_listener(
@@ -1089,15 +1093,18 @@ mod tests {
 
     #[tokio::test]
     async fn serve_binds_loopback_even_if_asked_for_wildcard() {
-        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
+        let listener = bind_listener(SocketAddr::from(([0, 0, 0, 0], 0)), true)
+            .await
+            .unwrap();
+        let bound = listener.local_addr().unwrap();
+        assert_eq!(bound.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let port = bound.port();
         let task = tokio::spawn(async move {
-            serve(
-                SocketAddr::from(([0, 0, 0, 0], port)),
+            serve_listener(
+                listener,
                 "secret".into(),
                 SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
-                Vec::new(),
+                HashSet::new(),
             )
             .await
             .unwrap();
