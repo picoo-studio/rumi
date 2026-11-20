@@ -384,35 +384,12 @@ pub(crate) fn settle_answered_confirmation(
     {
         rec.status = TaskStatus::Done;
         rec.cursor = 0;
+        rec.pending.clear();
     } else {
-        if rec.pending.is_empty() {
-            let progress = rec.iteration.unwrap_or(crate::protocol::TaskIteration {
-                current: last.iter.max(1),
-                ..Default::default()
-            });
-            let confirmation = rec.confirmation.as_ref().unwrap();
-            let answer = confirmation.answer.as_ref().unwrap();
-            let text = format!(
-                "{}\n\n原待决已解除（原问题与绑定回答）：{}\n原验收标准不变：{}\n仅按本次回答的范围续接未完成内容，不重做已完成步骤。",
-                resume_prompt(&rec.id, &rec.goal, &rec.result, Some(rec)),
-                serde_json::to_string(confirmation).expect("confirmation serializes"),
-                rec.acceptance.join("；"),
-            );
-            rec.pending.push(task::PendingContinuation {
-                parent: last.id.clone(),
-                runner: last.runner.clone(),
-                text,
-                iter: progress.current.saturating_add(1),
-                loop_on: true,
-                loop_max: progress.budget,
-                loop_total: progress.total,
-                rumi: crate::protocol::is_rumi(&last.runner),
-                submission_id: answer.submission_id.clone(),
-                to: (rec.scope == "dm").then(|| last.runner.clone()),
-                ..Default::default()
-            });
-        }
-        rec.status = TaskStatus::Queued;
+        rec.pending.clear();
+        rec.status = TaskStatus::Paused;
+        rec.result =
+            "待决已解除，已停止自动续跑；如需继续请在工作台手动点击「继续」或「启动」。".into();
     }
     rec.updated_ms = crate::protocol::now_ms();
     Ok(true)
@@ -865,8 +842,10 @@ mod tests {
 
     #[test]
     fn stale_pending_in_blocked_task_does_not_block_answer() {
-        let data =
-            std::env::temp_dir().join(format!("rumi-confirm-stale-pending-{}", crate::protocol::nid()));
+        let data = std::env::temp_dir().join(format!(
+            "rumi-confirm-stale-pending-{}",
+            crate::protocol::nid()
+        ));
         let reply = confirmation_fixture(&data);
         let mut rec = task::load(&data, "t1").unwrap();
         rec.pending.push(task::PendingContinuation {
@@ -913,8 +892,10 @@ mod tests {
     #[test]
     fn live_pending_in_blocked_task_rejects_answer_with_job_id() {
         use crate::protocol::TaskAnswerRejection;
-        let data =
-            std::env::temp_dir().join(format!("rumi-confirm-live-pending-{}", crate::protocol::nid()));
+        let data = std::env::temp_dir().join(format!(
+            "rumi-confirm-live-pending-{}",
+            crate::protocol::nid()
+        ));
         let reply = confirmation_fixture(&data);
         let mut rec = task::load(&data, "t1").unwrap();
         rec.pending.push(task::PendingContinuation {
@@ -939,7 +920,11 @@ mod tests {
         );
         let error = answer(&data, "alice", &reply, Default::default()).unwrap_err();
         assert_eq!(error.kind, TaskAnswerRejection::Rejected);
-        assert!(error.message.contains("job_id=live-job"), "{}", error.message);
+        assert!(
+            error.message.contains("job_id=live-job"),
+            "{}",
+            error.message
+        );
         assert!(task::load(&data, "t1")
             .unwrap()
             .confirmation
@@ -1076,6 +1061,65 @@ mod tests {
         assert!(check(TaskAction::Start, "planned", false).is_ok());
         assert!(check(TaskAction::Resume, "accepted", false).is_ok());
         assert!(check(TaskAction::Stop, "accepted", false).is_err());
+    }
+
+    #[test]
+    fn fulfill_confirmation_stops_auto_enqueue_and_requires_manual_continue() {
+        let data =
+            std::env::temp_dir().join(format!("rumi-confirm-fulfill-{}", crate::protocol::nid()));
+        let mut rec = five(2);
+        rec.status = TaskStatus::Blocked;
+        rec.acceptance = vec!["虚构验收：继续需手动触发".into()];
+        rec.jobs = vec!["fiction-parent".into()];
+        rec.confirmation = Some(crate::protocol::TaskConfirmation {
+            withdrawn: false,
+            step: 2,
+            question: crate::protocol::TaskQuestion {
+                id: "fiction-q".into(),
+                version: "fiction-v1".into(),
+                prompt: "虚构问题".into(),
+                allow_input: true,
+                options: vec![crate::protocol::TaskOption {
+                    id: "fiction-opt".into(),
+                    label: "虚构选项".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            answer: None,
+        });
+        task::save(&data, &rec).unwrap();
+        crate::agent::archive::append_job_context(
+            &data,
+            1,
+            "fiction-parent",
+            "alice",
+            "coder",
+            "done",
+            "已执行",
+            "已完成",
+            "",
+            1,
+            "task",
+            "room",
+        );
+        let answer = crate::protocol::TaskAnswer {
+            task_id: rec.id.clone(),
+            question_id: "fiction-q".into(),
+            version: "fiction-v1".into(),
+            submission_id: "system-fulfill:fiction-1".into(),
+            choice: Some("fiction-opt".into()),
+            text: "虚构回答".into(),
+        };
+        assert_eq!(
+            fulfill_confirmation(&data, &answer, "fiction-fulfiller", "fiction-evidence"),
+            Ok(true)
+        );
+        let after = task::load(&data, &rec.id).unwrap();
+        assert_eq!(after.status, TaskStatus::Paused);
+        assert!(after.pending.is_empty());
+        assert!(after.result.contains("手动点击「继续」"));
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

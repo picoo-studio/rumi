@@ -320,6 +320,15 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                     return recover("完成态缺少明确结论；请在正文写出可交付结论");
                 }
             }
+            if input.review {
+                return match decision {
+                    Decision::Continue { .. } | Decision::Handoff { .. } => Verdict::Blocked {
+                        reason: "停止自动续跑：执行器结果已回写；如需二次推进请手动继续。".into(),
+                    },
+                    Decision::Done => Verdict::Pass,
+                    _ => apply(decision, input.iter, max),
+                };
+            }
             match decision {
                 Decision::Continue { .. } | Decision::Handoff { .. } => {
                     settle_continue(decision, input, max, &reason)
@@ -359,6 +368,9 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
             }
         }
         Ok(None) => {
+            if input.review {
+                return Verdict::Pass;
+            }
             let technical = (input.failed && (input.loop_on || has_marker(input.text)))
                 || value
                     .as_ref()
@@ -1485,21 +1497,28 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
     #[test]
     fn review_of_blocked_source_cannot_continue_or_handoff() {
         let cont = "未完成\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"等待已发出的单轮复测任务返回并回收三项结果\",\"reason\":\"超时/排队\"}";
-        assert_eq!(review(&review_of(cont, "blocked")), Verdict::Accept);
+        assert!(matches!(
+            review(&review_of(cont, "blocked")),
+            Verdict::Blocked { reason } if reason.contains("手动继续")
+        ));
         assert_eq!(
             review(&review_of(
                 "失败\nRUMI_LOOP {\"decision\":\"handoff\",\"to\":\"coder\",\"task\":\"verify\"}",
                 "error"
             )),
-            Verdict::Accept
+            Verdict::Blocked {
+                reason: "停止自动续跑：执行器结果已回写；如需二次推进请手动继续。".into()
+            }
         );
-        assert!(matches!(
+        assert_eq!(
             review(&review_of(
                 "RUMI_LOOP {\"decision\":\"continue\",\"task\":\"check evidence\"}",
                 "done"
             )),
-            Verdict::Continue { .. }
-        ));
+            Verdict::Blocked {
+                reason: "停止自动续跑：执行器结果已回写；如需二次推进请手动继续。".into()
+            }
+        );
     }
 
     #[test]
@@ -1535,10 +1554,16 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
     #[test]
     fn review_gap_followup_handoff_or_continue_is_accepted() {
         let handoff = "已交接给 max-bridge，继续核对 MaxIOT bridge 与 Deno 工程入口。\nRUMI_LOOP {\"decision\":\"handoff\",\"task\":\"确认 MaxIOT bridge/Deno 工程入口与实际实现缺口\",\"to\":\"max-bridge\",\"reason\":\"上一轮已确认 tool 清单，下一步定位真实入口\"}";
-        assert_eq!(review(&review_input(handoff)), Verdict::Accept);
+        assert!(matches!(
+            review(&review_input(handoff)),
+            Verdict::Blocked { reason } if reason.contains("手动继续")
+        ));
         let cont =
             "需要再查。\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"补查 Deno 工程入口缺口\"}";
-        assert_eq!(review(&review_input(cont)), Verdict::Accept);
+        assert!(matches!(
+            review(&review_input(cont)),
+            Verdict::Blocked { reason } if reason.contains("手动继续")
+        ));
         // 非评审链路：同类 handoff 仍放行（由编排决定）。
         assert_eq!(
             review(&input(handoff, true, 1, 4, false)),
@@ -1552,20 +1577,29 @@ RUMI_LOOP {"decision":"continue","task":"补上验收","reason":"还没跑测试
             review(&review_input(
                 "needs verification\nRUMI_LOOP {\"decision\":\"handoff\",\"to\":\"coder\",\"task\":\"verify\"}"
             )),
-            Verdict::Handoff {
-                to: "coder".into(),
-                task: "verify".into(),
+            Verdict::Blocked {
+                reason: "停止自动续跑：执行器结果已回写；如需二次推进请手动继续。".into(),
             }
         );
         assert_eq!(
             review(&review_input(
                 "RUMI_LOOP {\"decision\":\"continue\",\"task\":\"check evidence\"}"
             )),
-            Verdict::Continue {
-                task: "check evidence".into(),
-                checkpoint: Checkpoint::default(),
+            Verdict::Blocked {
+                reason: "停止自动续跑：执行器结果已回写；如需二次推进请手动继续。".into(),
             }
         );
+    }
+
+    #[test]
+    fn review_done_or_unmarked_result_does_not_auto_accept() {
+        assert_eq!(
+            review(&review_input(
+                "结论已给出\nRUMI_LOOP {\"decision\":\"done\",\"kind\":\"task\"}"
+            )),
+            Verdict::Pass
+        );
+        assert_eq!(review(&review_input("执行器返回完成日志")), Verdict::Pass);
     }
 
     #[test]
