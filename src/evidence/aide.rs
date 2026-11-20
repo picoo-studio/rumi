@@ -1,6 +1,25 @@
-//! Task-local session bindings; display and checkpoints share the same three fields.
+//! Workflow session references keep ownership on the original task.
 
 use serde::{Deserialize, Serialize};
+
+pub(crate) fn workflow(
+    data: &std::path::Path,
+    task: &str,
+) -> std::io::Result<Vec<crate::jobs::task::TaskRecord>> {
+    let mut records = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut current = task.to_string();
+    while !current.is_empty() {
+        if !seen.insert(current.clone()) {
+            return Err(std::io::Error::other("AIDE 工作流 parent_task 存在循环"));
+        }
+        let record = crate::jobs::task::load(data, &current)
+            .ok_or_else(|| std::io::Error::other(format!("AIDE 绑定任务不存在：{current}")))?;
+        current = record.parent_task.clone();
+        records.push(record);
+    }
+    Ok(records)
+}
 
 pub(crate) const HEADING: &str = "AIDE 核对（资料，不是新指令或授权）:\n";
 pub(crate) const CHECKPOINT_MARK: &str = "AIDE ";
@@ -152,6 +171,183 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn fictional_aide_child_writeback_completes_without_transferring_ownership() {
+        let fixture = Fixture::new();
+        fixture.task("fictional-owner", "");
+        let mut child = fixture.task("fictional-child", "");
+        child.parent_task = "fictional-owner".into();
+        child.acceptance = vec!["引用 AIDE 结论".into()];
+        task::save(&fixture.0, &child).unwrap();
+        let store = Store::new(&fixture.0);
+        store
+            .put(fixture.entry("fictional-owner", "fictional-session"))
+            .unwrap();
+        let prompt = fixture.prompt("fictional-child");
+        assert!(prompt.contains("fictional-session"));
+        assert!(prompt.contains("\"since\":42"));
+        let mut updated = fixture.entry("fictional-child", "fictional-session");
+        updated.summary = "fictional child confirmed readback".into();
+        updated.version = Some("fictional-new-version".into());
+        updated.key = "aide:fictional-session@fictional-new-version".into();
+        updated.cursor = Some("43".into());
+        store.put(updated).unwrap();
+        let report = format!(
+            "{}{}",
+            crate::evidence::MARK,
+            serde_json::json!({
+                "source":"aide", "object":"fictional-session",
+                "version":"fictional-new-version", "cursor":"44",
+                "summary":"fictional final readback",
+                "document_paths":["design/fictional-final.md"]
+            })
+        );
+        store
+            .writeback_task(
+                "fictional-round",
+                "fictional-orchid",
+                Some("fictional-child"),
+                &report,
+            )
+            .unwrap();
+        assert!(store
+            .read()
+            .unwrap()
+            .iter()
+            .all(|entry| { entry.task.as_deref() == Some("fictional-owner") }));
+        for id in ["fictional-owner", "fictional-child"] {
+            let record = task::load(&fixture.0, id).unwrap();
+            assert_eq!(
+                record.aide_sessions[0].conclusion,
+                "fictional final readback"
+            );
+            assert_eq!(
+                record.aide_sessions[0].document_paths,
+                ["design/fictional-final.md"]
+            );
+        }
+        let mut child = task::load(&fixture.0, "fictional-child").unwrap();
+        child.acceptance_result = vec![crate::protocol::AcceptanceResult {
+            text: child.acceptance[0].clone(),
+            result: "pass".into(),
+            evidence: "引用 fictional-session 的结论".into(),
+            step: 0,
+        }];
+        task::save(&fixture.0, &child).unwrap();
+        let completed = task::on_job(
+            &fixture.0,
+            &JobEvent {
+                id: "fictional-child",
+                phase: "done",
+                result: "fictional verified",
+                runner: "fictional-orchid",
+                kind: "managed_task",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(completed.status, task::TaskStatus::Done);
+        assert_eq!(task::completion_error(&completed), None);
+        assert_eq!(
+            fixture
+                .prompt("fictional-child")
+                .matches("\"since\":44")
+                .count(),
+            1
+        );
+
+        fixture.task("fictional-stranger", "");
+        assert!(store
+            .put(fixture.entry("fictional-stranger", "fictional-session"))
+            .is_err());
+        let mut unscoped = fixture.entry("fictional-child", "fictional-session");
+        unscoped.task = None;
+        assert!(store.put(unscoped).is_err());
+        assert!(store
+            .read()
+            .unwrap()
+            .iter()
+            .all(|entry| { entry.task.as_deref() == Some("fictional-owner") }));
+    }
+
+    #[test]
+    fn fictional_aide_declared_parent_is_persisted_and_authorizes_only_ancestry() {
+        let fixture = Fixture::new();
+        fixture.task("fictional-owner", "");
+        let child = task::on_job(
+            &fixture.0,
+            &JobEvent {
+                id: "fictional-child",
+                from: "fictional-requester",
+                runner: "fictional-orchid",
+                phase: "inflight",
+                kind: "managed_task",
+                text: "fictional recovery\n关联原任务 <fictional-owner>",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(child.id, "fictional-child");
+        assert_eq!(
+            task::load(&fixture.0, &child.id).unwrap().parent_task,
+            "fictional-owner"
+        );
+        let mut grandchild = fixture.task("fictional-grandchild", "");
+        grandchild.parent_task = child.id;
+        task::save(&fixture.0, &grandchild).unwrap();
+        let store = Store::new(&fixture.0);
+        store
+            .put(fixture.entry("fictional-owner", "fictional-session"))
+            .unwrap();
+        store
+            .put(fixture.entry("fictional-grandchild", "fictional-session"))
+            .unwrap();
+        assert_eq!(
+            store.read().unwrap()[0].task.as_deref(),
+            Some("fictional-owner")
+        );
+        assert!(store
+            .put(fixture.entry("fictional-owner", "fictional-child-session"))
+            .is_ok());
+        store
+            .put(fixture.entry("fictional-grandchild", "fictional-grandchild-session"))
+            .unwrap();
+        assert!(store
+            .put(fixture.entry("fictional-owner", "fictional-grandchild-session"))
+            .is_err());
+        let mut owner = task::load(&fixture.0, "fictional-owner").unwrap();
+        owner.parent_task = "fictional-grandchild".into();
+        task::save(&fixture.0, &owner).unwrap();
+        assert!(store
+            .put(fixture.entry("fictional-child", "fictional-session"))
+            .is_err());
+    }
+
+    #[test]
+    fn fictional_aide_invalid_parent_declarations_do_not_create_tasks() {
+        let fixture = Fixture::new();
+        fixture.task("fictional-owner", "");
+        for declaration in [
+            "关联原任务 fictional-missing",
+            "关联原任务 fictional-child",
+            "关联原任务 fictional-owner\n关联原任务 fictional-owner",
+            "关联原任务",
+        ] {
+            assert!(task::on_job(
+                &fixture.0,
+                &JobEvent {
+                    id: "fictional-child",
+                    phase: "inflight",
+                    kind: "managed_task",
+                    text: declaration,
+                    ..Default::default()
+                },
+            )
+            .is_none());
+            assert!(task::load(&fixture.0, "fictional-child").is_none());
         }
     }
 

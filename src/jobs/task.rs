@@ -1731,8 +1731,30 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         return None;
     }
     let id = joined.unwrap_or_else(|| ev.id.to_string());
-    let mut rec = load(data, &id).unwrap_or_else(|| TaskRecord {
+    let existing = load(data, &id);
+    let mut parent_task = String::new();
+    if existing.is_none() {
+        for declaration in ev
+            .text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("关联原任务").map(str::trim))
+        {
+            let parent = declaration
+                .trim_start_matches([':', '：'])
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(['`', '<', '>']);
+            if !parent_task.is_empty() || parent == id || load(data, parent).is_none() {
+                crate::log_err(data, "关联原任务声明无效：须唯一指向已存在的其他任务");
+                return None;
+            }
+            parent_task = parent.to_string();
+        }
+    }
+    let mut rec = existing.unwrap_or_else(|| TaskRecord {
         id: id.clone(),
+        parent_task,
         title: crate::agent::prompt::clip_head(ev.text.lines().next().unwrap_or(""), 200),
         goal: ev.text.to_string(),
         original_request: ev.text.to_string(),
