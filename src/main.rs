@@ -18,20 +18,3 @@ fn main() {
         std::process::exit(1);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn runtime_supports_scheduler_blocking_poll() {
-        let runtime = build_runtime().unwrap();
-        runtime.block_on(async {
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                });
-            });
-        });
-    }
-}

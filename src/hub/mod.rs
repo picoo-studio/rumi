@@ -435,8 +435,6 @@ mod types;
 mod util;
 
 #[cfg(test)]
-mod keep_alive_tests;
-#[cfg(test)]
 mod tests;
 
 use history::*;

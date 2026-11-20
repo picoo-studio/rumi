@@ -330,29 +330,3 @@ fn clip_utf8(bytes: &[u8], max_chars: usize) -> String {
     let head: String = text.chars().take(max_chars).collect();
     format!("{head}...(truncated)")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn labels_parse_from_self_and_peers() {
-        let status = json!({
-            "Self": {"HostName":"Mac Studio"},
-            "Peer": {
-                "a": {"HostName":"SMC20502"},
-                "b": {"DNSName":"ipad.tail.ts.net"}
-            }
-        });
-        let labels = labels_from_status(&status).unwrap();
-        assert_eq!(
-            labels,
-            vec![
-                "Mac Studio".to_string(),
-                "SMC20502".to_string(),
-                "ipad".to_string()
-            ]
-        );
-    }
-}

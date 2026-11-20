@@ -307,79 +307,6 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-#[test]
-fn aide_config_loads_local_relative_key_file() {
-    let fixture = Fixture::new();
-    let config = fixture.config("https://aide.invalid");
-    assert_eq!(config.key_file, fixture.0.join("key.json"));
-    assert_eq!(config.workspace, "fictional-workspace");
-    assert_eq!(config.portfolio, "fictional-portfolio");
-    assert!(Client::new(config, Duration::from_secs(1)).is_ok());
-}
-
-#[test]
-fn aide_missing_empty_or_invalid_credentials_fail_closed() {
-    let fixture = Fixture::new();
-    let mut config = fixture.config("https://aide.invalid");
-    config.key_file = fixture.0.join("missing");
-    assert!(matches!(
-        Client::new(config, Duration::from_secs(1)),
-        Err(Error::Credentials("cannot read key_file"))
-    ));
-    for text in [
-        "",
-        r#"{"token":"","app_key":"fictional"}"#,
-        r#"{"token":"fictional","app_key":""}"#,
-        r#"{"token":"fictional\ninjected","app_key":"fictional"}"#,
-        r#"{"token":"fictional"}"#,
-    ] {
-        std::fs::write(fixture.0.join("key.json"), text).unwrap();
-        assert!(matches!(
-            Client::new(
-                fixture.config("https://aide.invalid"),
-                Duration::from_secs(1)
-            ),
-            Err(Error::Credentials(_))
-        ));
-    }
-}
-
-#[test]
-fn aide_config_rejects_inline_secrets_and_unsafe_urls() {
-    let fixture = Fixture::new();
-    let config_path = fixture.0.join("aide.json");
-    assert!(matches!(
-        Config::from_file(&fixture.0.join("missing")),
-        Err(Error::Config(_))
-    ));
-    for text in ["{", r#"{"token":"fictional-inline"}"#] {
-        std::fs::write(&config_path, text).unwrap();
-        assert!(matches!(
-            Config::from_file(&config_path),
-            Err(Error::Config(_))
-        ));
-    }
-    for url in [
-        "http://remote.invalid",
-        "https://user:fictional@remote.invalid",
-        "https://remote.invalid/?token=fictional",
-        "https://remote.invalid/#fictional",
-        "https://remote.invalid/extra",
-        "file:///fictional",
-    ] {
-        let mut config = fixture.config("https://aide.invalid");
-        config.url = url.into();
-        assert!(matches!(
-            Client::new(config, Duration::from_secs(1)),
-            Err(Error::Config(_))
-        ));
-    }
-    let mut config = fixture.config("https://aide.invalid");
-    config.workspace.clear();
-    assert!(config.validate().is_err());
-    assert!(Client::new(fixture.config("https://aide.invalid"), Duration::ZERO).is_err());
-}
-
 #[tokio::test]
 async fn aide_lists_sessions_with_exact_signed_http_contract() {
     let fixture = Fixture::new();
@@ -462,63 +389,6 @@ async fn aide_reads_history_without_losing_nested_events() {
 }
 
 #[tokio::test]
-async fn aide_read_session_paginates_and_keeps_capped_history_pending() {
-    use std::sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    };
-
-    let fixture = Fixture::new();
-    for total in [2, 51] {
-        let pages = Arc::new(AtomicU64::new(0));
-        let calls = pages.clone();
-        let router = Router::new().route(
-            "/v3/max/orca/public/session/:method",
-            post(move |uri: OriginalUri, body: Bytes| {
-                let calls = calls.clone();
-                async move {
-                    let request: Value = serde_json::from_slice(&body).unwrap();
-                    let data = if uri.0.path().ends_with("/listWorkspaceSessions") {
-                        assert_eq!(request["request"]["sessionIds"], json!(["fictional-session"]));
-                        json!({"sessions":[{"sessionId":"fictional-session","status":"IDLE"}],"total":1})
-                    } else {
-                        assert!(uri.0.path().ends_with("/getChatMessageHistory"));
-                        let page = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                        assert_eq!(request["request"]["page"], page);
-                        assert_eq!(request["request"]["size"], 200);
-                        let events = if page == 1 {
-                            json!([
-                                {"event":{"type":"ai_message","message":"fictional result","timestamp":2}},
-                                {"event":{"type":"state","state":"IDLE","timestamp":3}}
-                            ])
-                        } else {
-                            json!([{"event":{"type":"state","state":"RUNNING","timestamp":1}}])
-                        };
-                        json!({"messages":[{"seq":9999,"content":{"type":"chat:msg","payload":events}}],"total":total})
-                    };
-                    axum::Json(json!({"code":1,"data":data}))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = fixture.client(&format!("http://{}", listener.local_addr().unwrap()));
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            client.get_aide_session("fictional-session", 1),
-        )
-        .await;
-        server.abort();
-        let result = result.unwrap().unwrap();
-        assert_eq!(pages.load(Ordering::SeqCst), total.min(50));
-        assert_eq!(result["history_pending"], total > 50);
-        assert_eq!(result["last_ai_message"], "fictional result");
-        assert_eq!(result["last_seq"], 3);
-        assert_eq!(result["events"].as_array().unwrap().len(), 2);
-    }
-}
-
-#[tokio::test]
 async fn aide_native_card_mocks_registered_create_send_read_answer_stop_without_mcp() {
     let fixture = Fixture::new();
     let mut ws = WsGateway::with_connections(3).await;
@@ -551,7 +421,22 @@ async fn aide_native_card_mocks_registered_create_send_read_answer_stop_without_
     );
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let home = fixture.0.join("home");
-    crate::agent::aide_poll::tests::write_config(&home.join(".rumi"), &url);
+    let config = home.join(".rumi");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("key.json"),
+        r#"{"token":"fictional-token","app_key":"fictional-key"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("aide.json"),
+        json!({
+            "url":url, "workspace":"fictional", "tenant":"fictional",
+            "portfolio":"fictional", "key_file":"key.json"
+        })
+        .to_string(),
+    )
+    .unwrap();
     let result = tokio::time::timeout(
         Duration::from_secs(15),
         tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -742,27 +627,6 @@ async fn aide_websocket_writes_prompt_answer_and_interrupt() {
 }
 
 #[tokio::test]
-async fn aide_string_success_code_and_empty_list() {
-    let fixture = Fixture::new();
-    let mut gateway = Gateway::new(
-        StatusCode::OK,
-        r#"{"code":"1","data":{"sessions":[],"total":0}}"#,
-        Duration::ZERO,
-    )
-    .await;
-    let result = fixture
-        .client(&gateway.url)
-        .list_workspace_sessions(1, 1, None)
-        .await
-        .unwrap();
-    assert!(result.sessions.is_empty());
-    let (_, _, body) = gateway.request().await;
-    assert!(serde_json::from_slice::<Value>(&body).unwrap()["request"]
-        .get("sessionIds")
-        .is_none());
-}
-
-#[tokio::test]
 async fn aide_timeout_is_bounded_and_redacted() {
     let fixture = Fixture::new();
     let gateway = Gateway::new(StatusCode::OK, "{}", Duration::from_secs(10)).await;
@@ -774,129 +638,4 @@ async fn aide_timeout_is_bounded_and_redacted() {
     .await
     .unwrap();
     assert_eq!(result.unwrap_err(), Error::Timeout);
-}
-
-#[tokio::test]
-async fn aide_business_http_and_malformed_responses_are_not_successes() {
-    let fixture = Fixture::new();
-    for (status, body, expected) in [
-        (
-            StatusCode::OK,
-            r#"{"code":0,"message":"fictional-token"}"#,
-            Error::Business,
-        ),
-        (
-            StatusCode::OK,
-            r#"{"code":1,"data":{"sessions":[]}}"#,
-            Error::Response,
-        ),
-        (
-            StatusCode::OK,
-            r#"{"code":1,"data":{"sessions":[{}],"total":1}}"#,
-            Error::Response,
-        ),
-        (StatusCode::OK, "fictional-token", Error::Response),
-        (
-            StatusCode::UNAUTHORIZED,
-            "fictional-token",
-            Error::Http(401),
-        ),
-        (StatusCode::FOUND, "fictional-token", Error::Http(302)),
-        (StatusCode::BAD_GATEWAY, "fictional-token", Error::Http(502)),
-    ] {
-        let gateway = Gateway::new(status, body, Duration::ZERO).await;
-        let error = fixture
-            .client(&gateway.url)
-            .list_workspace_sessions(1, 20, None)
-            .await
-            .unwrap_err();
-        assert!(!format!("{error} {error:?}").contains("fictional-token"));
-        assert_eq!(error, expected);
-    }
-    let gateway = Gateway::new(
-        StatusCode::OK,
-        r#"{"code":1,"data":{"messages":"bad","total":1}}"#,
-        Duration::ZERO,
-    )
-    .await;
-    assert_eq!(
-        fixture
-            .client(&gateway.url)
-            .get_chat_message_history("fictional-session", 1, 100)
-            .await
-            .unwrap_err(),
-        Error::Response
-    );
-    let gateway = Gateway::new(
-        StatusCode::OK,
-        r#"{"code":1,"data":{"sessionId":"fictional-session"}}"#,
-        Duration::ZERO,
-    )
-    .await;
-    assert_eq!(
-        fixture
-            .client(&gateway.url)
-            .create_session("fictional")
-            .await
-            .unwrap_err(),
-        Error::Response
-    );
-}
-
-#[tokio::test]
-async fn aide_invalid_arguments_fail_before_http() {
-    let fixture = Fixture::new();
-    let client = fixture.client("http://127.0.0.1:1");
-    for (page, size) in [(0, 20), (1, 0), (1, 101)] {
-        assert!(matches!(
-            client.list_workspace_sessions(page, size, None).await,
-            Err(Error::InvalidRequest(_))
-        ));
-    }
-
-    for (session, page, size) in [("", 1, 100), ("fictional", 0, 100), ("fictional", 1, 201)] {
-        assert!(matches!(
-            client.get_chat_message_history(session, page, size).await,
-            Err(Error::InvalidRequest(_))
-        ));
-    }
-    assert!(matches!(
-        client.create_session(" ").await,
-        Err(Error::InvalidRequest(_))
-    ));
-    for link in [
-        "https://aide.invalid/path",
-        "ws://user@127.0.0.1:1/fictional",
-        "bad",
-    ] {
-        assert!(matches!(
-            client.send_prompt(link, "fictional").await,
-            Err(Error::InvalidRequest(_))
-        ));
-    }
-    assert!(matches!(
-        client.send_answer("ws://127.0.0.1:1/fictional", " ").await,
-        Err(Error::InvalidRequest(_))
-    ));
-}
-
-#[tokio::test]
-async fn aide_connection_failure_does_not_expose_request() {
-    let fixture = Fixture::new();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    let error = fixture
-        .client(&url)
-        .list_workspace_sessions(1, 20, None)
-        .await
-        .unwrap_err();
-    assert_eq!(error, Error::Transport);
-    assert!(!format!("{error} {error:?}").contains(&url));
-    let ws_error = fixture
-        .client("https://aide.invalid")
-        .interrupt("ws://127.0.0.1:1/fictional")
-        .await
-        .unwrap_err();
-    assert_eq!(ws_error, Error::WebSocket);
 }

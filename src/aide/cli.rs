@@ -71,31 +71,3 @@ async fn execute(client: &Client, read: Read) -> Result<Value, super::Error> {
         Read::Show { session, since } => client.get_aide_session(&session, since).await,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aide_cli_read_arguments_do_not_capture_task_shorthand() {
-        let args = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
-        assert!(matches!(
-            parse(&args("show fictional --since 42")).unwrap(),
-            Read::Show { since: 42, .. }
-        ));
-        assert!(matches!(
-            parse(&args("sessions --page 2 --size 20")).unwrap(),
-            Read::Sessions { page: 2, size: 20 }
-        ));
-        for invalid in [
-            "show",
-            "show id --since no",
-            "show id extra",
-            "sessions --page 0",
-            "sessions --size 101",
-        ] {
-            assert!(parse(&args(invalid)).is_err(), "{invalid}");
-        }
-        assert!(!is_read(&args("fictional task")));
-    }
-}

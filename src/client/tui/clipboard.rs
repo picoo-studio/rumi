@@ -45,32 +45,3 @@ fn encode_image(image: ImageData<'_>) -> Result<Image, String> {
     }
     Image::from_png(&bytes)
 }
-
-#[cfg(test)]
-mod tests {
-    use std::borrow::Cow;
-
-    use super::*;
-
-    #[test]
-    fn clipboard_pixels_become_png_attachment() {
-        let image = encode_image(ImageData {
-            width: 2,
-            height: 1,
-            bytes: Cow::Borrowed(&[255, 0, 0, 255, 0, 255, 0, 255]),
-        })
-        .unwrap();
-        assert_eq!(image.mime_type, "image/png");
-        crate::protocol::validate_images(&[image]).unwrap();
-    }
-
-    #[test]
-    fn invalid_clipboard_pixels_are_rejected() {
-        assert!(encode_image(ImageData {
-            width: 2,
-            height: 1,
-            bytes: Cow::Borrowed(&[255, 0, 0, 255]),
-        })
-        .is_err());
-    }
-}

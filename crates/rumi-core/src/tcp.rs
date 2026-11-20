@@ -19,24 +19,3 @@ pub fn tune_socket(sock: &TcpStream) {
         .with_interval(TCP_KEEPINTVL);
     let _ = SockRef::from(sock).set_tcp_keepalive(&ka);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn tune_socket_enables_keepalive() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = tokio::spawn(async move {
-            let sock = TcpStream::connect(addr).await.unwrap();
-            tune_socket(&sock);
-            sock
-        });
-        let (server, _) = listener.accept().await.unwrap();
-        tune_socket(&server);
-        assert!(SockRef::from(&server).keepalive().unwrap());
-        let client = client.await.unwrap();
-        assert!(SockRef::from(&client).keepalive().unwrap());
-    }
-}

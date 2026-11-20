@@ -261,24 +261,3 @@ pub(super) fn persisted(data: &Path, event: Ev, write: impl FnOnce()) {
 pub(super) fn rows(data: &Path) -> Option<Vec<JobRecord>> {
     with(data, |state| state.rows.values().cloned().collect())
 }
-
-#[cfg(test)]
-fn reads() -> &'static Mutex<HashMap<PathBuf, usize>> {
-    static READS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-    READS.get_or_init(Mutex::default)
-}
-
-#[cfg(test)]
-pub(super) fn disk_read(data: &Path) {
-    *reads().lock().unwrap().entry(data.into()).or_default() += 1;
-}
-
-#[cfg(test)]
-pub(crate) fn disk_reads(data: &Path) -> usize {
-    reads()
-        .lock()
-        .unwrap()
-        .get(data)
-        .copied()
-        .unwrap_or_default()
-}

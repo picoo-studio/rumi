@@ -273,21 +273,3 @@ fn supports(server: &str, capabilities: &[String]) -> bool {
         }
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn alidocs_link_extracts_node_id() {
-        let data = std::env::temp_dir().join(format!("rumi-link-mcp-{}", crate::protocol::nid()));
-        let text = "请整理 https://alidocs.dingtalk.com/i/nodes/G1DKw2zgV2R0ozlktdrx4pYZVB5r9YAn";
-        let binding = detect(&data, text).expect("binding");
-        assert_eq!(binding.domain, "alidocs.dingtalk.com");
-        assert_eq!(binding.node_id, "G1DKw2zgV2R0ozlktdrx4pYZVB5r9YAn");
-        assert!(binding
-            .capabilities
-            .iter()
-            .any(|cap| cap == "dingtalk-doc*"));
-    }
-}

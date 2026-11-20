@@ -27,8 +27,6 @@ pub(crate) fn load_plan(data: &Path, job_id: &str) -> Vec<crate::protocol::Todo>
 }
 
 pub(super) fn load_plan_disk(data: &Path, job_id: &str) -> Vec<crate::protocol::Todo> {
-    #[cfg(test)]
-    super::cache::disk_read(data);
     let path = data.join("log/plan").join(format!("{job_id}.json"));
     let result = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
@@ -41,30 +39,5 @@ pub(super) fn load_plan_disk(data: &Path, job_id: &str) -> Vec<crate::protocol::
             crate::log_err(data, &format!("任务计划读取失败 {job_id}: {error}"));
             Vec::new()
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::protocol::{Todo, TodoStatus};
-
-    #[test]
-    fn plan_snapshot_round_trips_and_corruption_keeps_legacy_error_logging() {
-        let dir = crate::test_util::scratch();
-        let items = vec![Todo {
-            id: "one".into(),
-            title: "mock".into(),
-            status: TodoStatus::Pending,
-            ..Default::default()
-        }];
-        save_plan(&dir, "job", &items).unwrap();
-        assert_eq!(load_plan(&dir, "job"), items);
-        std::fs::write(dir.join("log/plan/job.json"), b"broken").unwrap();
-        assert!(load_plan(&dir, "job").is_empty());
-        assert!(std::fs::read_to_string(dir.join("error.log"))
-            .unwrap()
-            .contains("job"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

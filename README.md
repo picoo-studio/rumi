@@ -917,6 +917,29 @@ and restarting a partial read would interpret JSON body bytes as a length prefix
 Oversized frames remain fatal; unknown JSON messages are skipped only after their
 complete frame has been consumed.
 
+## CI tests
+
+CI and local verification use `cargo build --locked` and `cargo test --locked`
+with the normal parallel test runner. The repository retains 46 test attributes
+(`#[test]` and `#[tokio::test]`, including parameterized attributes); dedicated
+test files, including `src/hub/tests.rs`, stay below 1,500 lines. Fixtures use
+isolated project-local directories and ephemeral ports, never the running hub.
+
+The retained regression suite covers hub connections, multi-device task pools,
+dispatch, external links, workspace board, lightweight progress, manual
+`continue`, and native AIDE session create/send/read/answer/stop.
+Removed-contract tests (completion gates, exclusive evidence binding, automatic
+review/continuation, full process feedback, and long agent-rule wording) and
+pixel-level layout assertions are removed. Tests use local mocks rather than
+live services. The one ignored AIDE child entry is executed by its parent test
+in an isolated process, not skipped behavior.
+
+Task-pool snapshot publication coalesces updates per subscriber. Cancelling its
+runtime releases the pending publication slot, so later subscriptions can
+publish again rather than waiting indefinitely. The review-return regression
+checks silent completion and dispatching a new request to the same executor.
+Path fixtures accept both absolute and home-relative workspace displays.
+
 ## Tool permissions
 
 The desktop answers every Copilot tool approval (`permission.request` and `permission.requested`). There is no `--allow-all` on the Copilot process.

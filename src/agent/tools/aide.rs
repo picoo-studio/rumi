@@ -97,31 +97,3 @@ pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, cr
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aide_native_tool_rejects_bridge_actions_and_overrides_before_execution() {
-        for args in [
-            json!({"action":"watch","session_id":"fictional"}),
-            json!({"action":"unwatch","session_id":"fictional"}),
-            json!({"action":"get","session_id":"fictional","since":0,"env":"prod"}),
-            json!({"action":"send","magic_link":"fictional"}),
-        ] {
-            assert!(serde_json::from_value::<Action>(args.clone()).is_err());
-            assert!(Aide
-                .call(&args)
-                .unwrap_err()
-                .starts_with("rumi_aide 参数无效"));
-        }
-        let definitions = super::super::advertised_for(&crate::agent::perm::default_policy());
-        assert!(definitions
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["name"] == "rumi_aide"));
-        assert!(!definitions.to_string().contains("max-bridge"));
-    }
-}

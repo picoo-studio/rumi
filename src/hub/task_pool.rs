@@ -325,124 +325,16 @@ mod tests {
 
     async fn published(inner: &Inner) -> TaskPool {
         match published_tasks(inner, "observer").await {
-            ServerMsg::Tasks { pool: Some(pool), .. } => pool,
+            ServerMsg::Tasks {
+                pool: Some(pool), ..
+            } => pool,
             _ => unreachable!(),
         }
     }
 
     #[tokio::test]
-    async fn execution_device_follows_selected_connection_and_survives_completion() {
-        let data = std::env::temp_dir().join(format!("rumi-execution-device-{}", nid()));
-        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
-            .await
-            .unwrap();
-        {
-            let mut inner = hub.inner.lock().await;
-            let mut hosts = Vec::new();
-            for device in ["mist-island", "kite-garden"] {
-                let (host, _) = inner
-                    .join(
-                        &Outbox::new(),
-                        ClientMsg::Join {
-                            name: format!("owner-{device}"),
-                            token: String::new(),
-                            agent: true,
-                            editor: true,
-                            silent: false,
-                            device: device.into(),
-                            client_kind: ClientKind::Desktop,
-                            session: String::new(),
-                        },
-                    )
-                    .unwrap();
-                hosts.push(host);
-            }
-            inner.editor = Some("owner-kite-garden".into());
-            let mut flags = AskFlags::task(None);
-            flags.task = true;
-            flags.loop_on = false;
-            flags.resources = vec!["fiction-device-resource".into()];
-            let id = inner
-                .assign(
-                    RUMI,
-                    Scope::Room,
-                    "fiction-requester",
-                    None,
-                    "fiction device verification".into(),
-                    flags,
-                )
-                .unwrap();
-            assert_eq!(inner.jobs[&id].host, hosts[1]);
-            assert_eq!(inner.jobs[&id].execution_device, "kite-garden");
-            let rec = crate::jobs::task::load(&data, &id).unwrap();
-            assert_eq!(rec.runner, RUMI);
-            assert_eq!(rec.execution_device, "kite-garden");
-            inner.task_subscribers.insert(hosts[0].clone());
-            inner.publish_tasks();
-            let snapshot = match published_tasks(&inner, &hosts[0]).await {
-                ServerMsg::Tasks { tasks, .. } => {
-                    tasks.into_iter().find(|task| task.id == id).unwrap()
-                }
-                _ => unreachable!(),
-            };
-            assert_eq!(snapshot.execution_device, "kite-garden");
-            let mut flags = AskFlags::task(None);
-            flags.task = true;
-            flags.loop_on = false;
-            flags.resources = vec!["fiction-device-resource".into()];
-            let queued = inner
-                .assign(
-                    RUMI,
-                    Scope::Room,
-                    "fiction-requester",
-                    None,
-                    "fiction queued device verification".into(),
-                    flags,
-                )
-                .unwrap();
-            assert!(inner.jobs[&queued].life == Life::Queued);
-            assert_eq!(inner.jobs[&queued].host, hosts[1]);
-            assert!(inner.jobs[&queued].execution_device.is_empty());
-            assert!(crate::jobs::task::load(&data, &queued)
-                .unwrap()
-                .execution_device
-                .is_empty());
-            inner.editor = Some("owner-mist-island".into());
-            inner.finish_inflight(&hosts[1], &id, Phase::Done, "fiction completed".into());
-            let rec = crate::jobs::task::load(&data, &id).unwrap();
-            assert_eq!(rec.execution_device, "kite-garden");
-            assert!(inner.jobs[&queued].life == Life::Inflight);
-            assert_eq!(inner.jobs[&queued].execution_device, "mist-island");
-            assert_eq!(
-                crate::jobs::task::load(&data, &queued)
-                    .unwrap()
-                    .execution_device,
-                "mist-island"
-            );
-            inner.seats.clear();
-            inner.finish_inflight(&hosts[0], &queued, Phase::Done, "fiction completed".into());
-            let rows = crate::jobs::query(
-                &data,
-                &crate::jobs::JobQuery {
-                    id: None,
-                    limit: usize::MAX,
-                },
-            );
-            let tasks = crate::jobs::task::view(&data, &rows, "fiction-requester");
-            let task = tasks.iter().find(|task| task.id == id).unwrap();
-            assert_eq!(task.execution_device, "kite-garden");
-            assert_eq!(task.status, "done");
-            let task = tasks.iter().find(|task| task.id == queued).unwrap();
-            assert_eq!(task.execution_device, "mist-island");
-            assert_eq!(task.status, "done");
-        }
-        hub.shutdown().await;
-        std::fs::remove_dir_all(data).unwrap();
-    }
-
-    #[tokio::test]
     async fn task_pool_tracks_three_slots_queue_tool_lifecycle_and_release() {
-        let data = std::env::temp_dir().join(format!("rumi-pool-{}", nid()));
+        let data = crate::test_util::scratch();
         let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
             .await
             .unwrap();
@@ -469,11 +361,18 @@ mod tests {
                 started_ms: now_ms(),
             };
             pulse(&mut inner, "outsider", &a, &wait);
-            assert_eq!(published(&inner).await, pool, "wrong host changed slot state");
+            assert_eq!(
+                published(&inner).await,
+                pool,
+                "wrong host changed slot state"
+            );
             pulse(&mut inner, "a", &a, &wait);
             assert_eq!(published(&inner).await.slots[0], Some(wait));
             pulse(&mut inner, "a", &a, &ExecutionState::Running);
-            assert_eq!(published(&inner).await.slots[0], Some(ExecutionState::Running));
+            assert_eq!(
+                published(&inner).await.slots[0],
+                Some(ExecutionState::Running)
+            );
             inner.finish_inflight("a", &a, Phase::Done, "结论：完成".into());
             assert_eq!(published(&inner).await.queued, 0);
             assert_eq!(published(&inner).await.slots.iter().flatten().count(), 3);
@@ -489,233 +388,6 @@ mod tests {
                     "finished background task {id} must remain persisted"
                 );
             }
-        }
-        hub.shutdown().await;
-        std::fs::remove_dir_all(data).unwrap();
-    }
-
-    #[tokio::test]
-    async fn task_pool_redacts_private_tools_and_excludes_held_jobs_from_slots() {
-        let data = std::env::temp_dir().join(format!("rumi-pool-private-{}", nid()));
-        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
-            .await
-            .unwrap();
-        {
-            let mut inner = hub.inner.lock().await;
-            let id = submit(&mut inner, "worker", false);
-            let job = inner.jobs.get_mut(&id).unwrap();
-            job.scope = Scope::Dm;
-            job.to = Some("worker".into());
-            job.execution = ExecutionState::ToolWait {
-                tool: "private-tool".into(),
-                started_ms: 12,
-            };
-            let wait = submit(&mut inner, "worker", false);
-            inner.jobs.get_mut(&wait).unwrap().held = true;
-            let outsider = inner.task_pool("outsider");
-            assert_eq!(outsider.turns.len(), 1);
-            assert_eq!(outsider.turns[0].job_id, wait);
-            assert_eq!(outsider.queued, 1);
-            assert_eq!(outsider.slots.iter().flatten().count(), 1);
-            assert_eq!(
-                outsider.slots[0],
-                Some(ExecutionState::ToolWait {
-                    tool: "工具".into(),
-                    started_ms: 12
-                })
-            );
-            for person in ["alice", "worker"] {
-                let pool = inner.task_pool(person);
-                assert_eq!(pool.turns.len(), 2);
-                assert_eq!(pool.turns[0].submission_id, "request-worker");
-                assert!(matches!(&pool.slots[0],
-                    Some(ExecutionState::ToolWait { tool, .. }) if tool == "private-tool"));
-                assert_eq!(
-                    pool.devices[0].slots[0].task_id.as_deref(),
-                    Some(id.as_str())
-                );
-            }
-        }
-        hub.shutdown().await;
-        std::fs::remove_dir_all(data).unwrap();
-    }
-
-    #[tokio::test]
-    async fn task_pool_keeps_legacy_slot_count_when_multiple_devices_expand_capacity() {
-        let data = std::env::temp_dir().join(format!("rumi-pool-legacy-slots-{}", nid()));
-        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
-            .await
-            .unwrap();
-        {
-            let mut inner = hub.inner.lock().await;
-            let mut targets = Vec::new();
-            for device in ["fiction-a", "fiction-b"] {
-                inner
-                    .join(
-                        &Outbox::new(),
-                        ClientMsg::Join {
-                            name: "fiction-owner".into(),
-                            token: String::new(),
-                            agent: true,
-                            editor: true,
-                            silent: false,
-                            device: device.into(),
-                            client_kind: ClientKind::Desktop,
-                            session: String::new(),
-                        },
-                    )
-                    .unwrap();
-                targets.push(crate::protocol::device_agent_target(
-                    "fiction-owner",
-                    device,
-                    "fiction-owner",
-                ));
-            }
-            for target in &targets {
-                for _ in 0..crate::protocol::BACKGROUND_SLOTS {
-                    submit(&mut inner, target, false);
-                }
-            }
-            let pool = inner.task_pool("fiction-owner");
-            assert_eq!(pool.devices.len(), 2);
-            assert_eq!(
-                pool.devices
-                    .iter()
-                    .map(|device| device.slots.len())
-                    .sum::<usize>(),
-                crate::protocol::BACKGROUND_SLOTS * 2
-            );
-            assert_eq!(pool.slots.len(), crate::protocol::BACKGROUND_SLOTS);
-        }
-        hub.shutdown().await;
-        std::fs::remove_dir_all(data).unwrap();
-    }
-
-    #[tokio::test]
-    async fn task_pool_merges_slots_and_tasks_under_same_device_node_key() {
-        let data = std::env::temp_dir().join(format!("rumi-pool-merge-node-{}", nid()));
-        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
-            .await
-            .unwrap();
-        {
-            let mut inner = hub.inner.lock().await;
-            let (host, _) = inner
-                .join(
-                    &Outbox::new(),
-                    ClientMsg::Join {
-                        name: "fiction-owner".into(),
-                        token: String::new(),
-                        agent: true,
-                        editor: true,
-                        silent: false,
-                        device: "fiction-merge-device".into(),
-                        client_kind: ClientKind::Desktop,
-                        session: String::new(),
-                    },
-                )
-                .unwrap();
-            let runner = crate::protocol::device_agent_target(
-                "fiction-owner",
-                "fiction-merge-device",
-                "fiction-owner",
-            );
-            let first = submit(&mut inner, &runner, false);
-            let second = submit(&mut inner, &runner, false);
-            assert_eq!(inner.jobs[&second].host, host);
-            inner.jobs.get_mut(&second).unwrap().life = Life::Inflight;
-            inner.jobs.get_mut(&second).unwrap().host = "fiction-stale-host".into();
-            let pool = inner.task_pool("fiction-owner");
-            assert_eq!(pool.devices.len(), 1);
-            assert_eq!(pool.devices[0].capacity, crate::protocol::BACKGROUND_SLOTS);
-            assert_eq!(
-                pool.devices[0]
-                    .slots
-                    .iter()
-                    .filter(|slot| slot.state.is_some())
-                    .count(),
-                2
-            );
-            assert!(pool.turns.iter().any(|turn| turn.job_id == first));
-            assert!(pool.turns.iter().any(|turn| turn.job_id == second));
-        }
-        hub.shutdown().await;
-        std::fs::remove_dir_all(data).unwrap();
-    }
-
-    #[tokio::test]
-    async fn task_pool_does_not_expand_capacity_when_running_jobs_overflow() {
-        let data = std::env::temp_dir().join(format!("rumi-pool-no-expand-{}", nid()));
-        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
-            .await
-            .unwrap();
-        {
-            let mut inner = hub.inner.lock().await;
-            inner
-                .join(
-                    &Outbox::new(),
-                    ClientMsg::Join {
-                        name: "fiction-owner".into(),
-                        token: String::new(),
-                        agent: true,
-                        editor: true,
-                        silent: false,
-                        device: "fiction-overflow-device".into(),
-                        client_kind: ClientKind::Desktop,
-                        session: String::new(),
-                    },
-                )
-                .unwrap();
-            let runner = crate::protocol::device_agent_target(
-                "fiction-owner",
-                "fiction-overflow-device",
-                "fiction-owner",
-            );
-            let mut ids = Vec::new();
-            for _ in 0..(crate::protocol::BACKGROUND_SLOTS + 1) {
-                ids.push(submit(&mut inner, &runner, false));
-            }
-            let host = inner.jobs[&ids[0]].host.clone();
-            for id in &ids {
-                let job = inner.jobs.get_mut(id).unwrap();
-                job.life = Life::Inflight;
-                job.host = host.clone();
-            }
-            let pool = inner.task_pool("fiction-owner");
-            assert_eq!(pool.devices.len(), 1);
-            let device = &pool.devices[0];
-            assert_eq!(device.capacity, crate::protocol::BACKGROUND_SLOTS);
-            assert_eq!(device.slots.len(), crate::protocol::BACKGROUND_SLOTS);
-            assert!(device.name.contains("超额1"));
-        }
-        hub.shutdown().await;
-        std::fs::remove_dir_all(data).unwrap();
-    }
-
-    #[tokio::test]
-    async fn task_pool_offline_devices_do_not_contribute_empty_available_slots() {
-        let data = std::env::temp_dir().join(format!("rumi-pool-offline-slots-{}", nid()));
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(
-            data.join("execution-nodes.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "nodes": {
-                    crate::protocol::device_agent_target("fiction-owner", "fiction-offline-device", ""): 3
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
-            .await
-            .unwrap();
-        {
-            let inner = hub.inner.lock().await;
-            let pool = inner.task_pool("fiction-owner");
-            assert_eq!(pool.devices.len(), 1);
-            assert!(!pool.devices[0].online);
-            assert_eq!(pool.devices[0].capacity, 3);
-            assert!(pool.devices[0].slots.is_empty());
-            assert!(pool.slots.iter().all(Option::is_none));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();

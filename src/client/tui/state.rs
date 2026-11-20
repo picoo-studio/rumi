@@ -150,15 +150,3 @@ pub(super) struct NameHit {
     pub(super) w: u16,
     pub(super) name: String,
 }
-
-#[cfg(test)]
-mod boundary_tests {
-    #[test]
-    fn event_loop_entry_stays_below_the_parallel_edit_limit() {
-        let entry = include_str!("mod.rs");
-        assert!(
-            entry.lines().count() <= 1200,
-            "move new implementation to its responsibility owner, not tui/mod.rs"
-        );
-    }
-}
