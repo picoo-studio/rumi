@@ -3049,6 +3049,7 @@ impl Inner {
         } else {
             (verdict, None)
         };
+        let mut writeback_note: Option<(String, String)> = None;
         if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
             || (phase == Phase::Done
                 && matches!(
@@ -3072,6 +3073,43 @@ impl Inner {
             ) {
                 let message = format!("任务 {} 证据回写失败：{error}", job.id);
                 crate::log_err(&self.data, &message);
+                if let Some(task_id) = task_id
+                    .map(str::to_string)
+                    .or_else(|| crate::jobs::task::owner(&self.data, &job.id))
+                    .or_else(|| {
+                        crate::jobs::task::load(&self.data, &job.id).map(|record| record.id)
+                    })
+                {
+                    if let Some(mut record) = crate::jobs::task::load(&self.data, &task_id) {
+                        let note = format!("证据回写失败：{error}");
+                        writeback_note = Some((task_id.clone(), note.clone()));
+                        if !record.result.lines().any(|line| line.trim() == note) {
+                            if !record.result.trim().is_empty() {
+                                record.result.push('\n');
+                            }
+                            record.result.push_str(&note);
+                            record.updated_ms = now_ms();
+                            if let Err(save_error) = crate::jobs::task::save(&self.data, &record) {
+                                crate::log_err(
+                                    &self.data,
+                                    &format!(
+                                        "任务 {} 证据回写失败原因保存失败：{save_error}",
+                                        task_id
+                                    ),
+                                );
+                            } else {
+                                crate::jobs::task::append_log(
+                                    &self.data,
+                                    &task_id,
+                                    "writeback_error",
+                                    None,
+                                    &job.id,
+                                    &note,
+                                );
+                            }
+                        }
+                    }
+                }
                 self.send_person(&job.asker, &ServerMsg::Err { message });
             }
         }
@@ -3234,6 +3272,32 @@ impl Inner {
             crate::agent::job_loop::Verdict::Error { reason } => {
                 self.emit_terminal(&job, Phase::Error, reason);
                 self.ack_review(&job);
+            }
+        }
+        if let Some((task_id, note)) = writeback_note {
+            if let Some(mut record) = crate::jobs::task::load(&self.data, &task_id) {
+                if !record.result.lines().any(|line| line.trim() == note) {
+                    if !record.result.trim().is_empty() {
+                        record.result.push('\n');
+                    }
+                    record.result.push_str(&note);
+                    record.updated_ms = now_ms();
+                    if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                        crate::log_err(
+                            &self.data,
+                            &format!("任务 {} 证据回写失败原因保存失败：{error}", task_id),
+                        );
+                    } else {
+                        crate::jobs::task::append_log(
+                            &self.data,
+                            &task_id,
+                            "writeback_error",
+                            None,
+                            &job.id,
+                            &note,
+                        );
+                    }
+                }
             }
         }
         self.promote(&runner);
@@ -4669,6 +4733,45 @@ mod progress_query_tests {
         record.title = "merge-fiction-1".into();
         crate::jobs::task::save(&inner.data, &record).unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn writeback_failure_reason_is_persisted_on_task_result() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let root = task(&mut inner);
+            let host = inner.jobs[&root].host.clone();
+            let full = format!(
+                "结论：完成。\n{}{{\nRUMI_LOOP {{\"decision\":\"done\",\"kind\":\"task\",\"task_id\":\"{}\"}}",
+                crate::evidence::MARK,
+                root
+            );
+            inner.finish_inflight(&host, &root, Phase::Done, full);
+            let record = crate::jobs::task::load(&data, &root).unwrap();
+            assert_eq!(record.status, crate::jobs::task::TaskStatus::Done);
+            assert!(
+                record.result.contains("证据回写失败："),
+                "{}",
+                record.result
+            );
+            let rows = crate::jobs::query(
+                &data,
+                &crate::jobs::JobQuery {
+                    id: None,
+                    limit: usize::MAX,
+                },
+            );
+            let shown = crate::jobs::task::view(&data, &rows, "fiction-owner")
+                .into_iter()
+                .find(|task| task.id == root)
+                .unwrap();
+            assert!(shown.result.contains("证据回写失败："), "{}", shown.result);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]

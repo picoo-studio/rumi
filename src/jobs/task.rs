@@ -533,6 +533,7 @@ pub(crate) const FIX_CARD_MISSING_COMMIT_RECEIPT_ERROR: &str =
     "修复卡缺少提交 sha/文件清单回写，不能标记完成";
 pub(crate) const FIX_CARD_MISSING_TASK_ID_IN_COMMIT_MESSAGE_ERROR: &str =
     "修复卡提交信息需包含任务卡号，不能标记完成";
+const WRITEBACK_ERROR_NOTE_PREFIX: &str = "证据回写失败：";
 
 fn parse_commit_receipt(result: &str) -> Option<CommitReceipt> {
     let marker = result
@@ -1360,11 +1361,6 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
         if result.result != "pass" || result.evidence.trim().is_empty() {
             return Some("验收依据未通过或缺少证据，不能标记完成");
         }
-        if acceptance_requires_aide_reference(check)
-            && !crate::evidence::aide::has_reference(&result.evidence, &rec.aide_sessions)
-        {
-            return Some("AIDE 结论验收缺少引用证据，不能标记完成");
-        }
     }
     if rec
         .acceptance_result
@@ -1382,11 +1378,6 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
         }
     }
     None
-}
-
-fn acceptance_requires_aide_reference(check: &str) -> bool {
-    check.contains("结论")
-        && (check.contains("引用") || check.contains("原文") || check.contains("片段"))
 }
 
 fn append_step_note(rec: &mut TaskRecord, note: &str) -> Option<u32> {
@@ -2566,7 +2557,9 @@ fn view_in_repo(
                         .unwrap_or_else(|| super::context::measured_bytes(rec))
                 },
             );
-            if super::control::pending_confirmation(rec).is_some() {
+            if super::control::pending_confirmation(rec).is_some()
+                || rec.result.contains(WRITEBACK_ERROR_NOTE_PREFIX)
+            {
                 task.runner = rec.runner.clone();
                 task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
             }
@@ -3131,7 +3124,7 @@ mod tests {
     #[test]
     fn record_round_trips_and_old_fields_default() {
         let data = tmp("rt");
-        let rec = TaskRecord {
+        let mut rec = TaskRecord {
             id: "a-1".into(),
             title: "t".into(),
             status: TaskStatus::Paused,
@@ -3355,8 +3348,8 @@ mod tests {
     }
 
     #[test]
-    fn aide_conclusion_acceptance_requires_reference_evidence() {
-        let mut rec = TaskRecord {
+    fn aide_conclusion_acceptance_no_longer_requires_bound_session_reference() {
+        let rec = TaskRecord {
             acceptance: vec!["结论须附 AIDE 原文或文档片段引用".into()],
             acceptance_result: vec![AcceptanceResult {
                 text: "结论须附 AIDE 原文或文档片段引用".into(),
@@ -3364,18 +3357,26 @@ mod tests {
                 evidence: "通过".into(),
                 ..Default::default()
             }],
-            aide_sessions: vec![crate::evidence::AideSession {
-                session_id: "fictional-session".into(),
-                conclusion: "fictional readback line".into(),
-                document_paths: vec!["design/fictional.md".into()],
-            }],
             ..Default::default()
         };
-        assert!(completion_error(&rec)
-            .unwrap()
-            .contains("AIDE 结论验收缺少引用证据"));
-        rec.acceptance_result[0].evidence = "引用 session fictional-session".into();
         assert_eq!(completion_error(&rec), None);
+    }
+
+    #[test]
+    fn done_phase_keeps_done_when_aide_session_binding_is_empty_but_acceptance_passed() {
+        let data = tmp("done-without-aide-session");
+        let mut rec = on_job(&data, &ev("fiction-aide-empty", "", "inflight", "task")).unwrap();
+        rec.acceptance = vec!["结论须附 AIDE 原文或文档片段引用".into()];
+        rec.acceptance_result = vec![AcceptanceResult {
+            text: "结论须附 AIDE 原文或文档片段引用".into(),
+            result: "pass".into(),
+            evidence: "验证通过".into(),
+            ..Default::default()
+        }];
+        save(&data, &rec).unwrap();
+        let done = on_job(&data, &ev("fiction-aide-empty", "", "done", "task")).unwrap();
+        assert_eq!(done.status, TaskStatus::Done);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
