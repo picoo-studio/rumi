@@ -1877,6 +1877,9 @@ impl Engine {
         if let Some(dir) = cwd {
             validate_spawn_cwd(dir)?;
             cmd.current_dir(dir);
+            if let Some(target) = crate::repo_policy::copilot_cargo_target(dir)? {
+                cmd.env("CARGO_TARGET_DIR", target);
+            }
         }
         // SSH 等拿不到钥匙串的会话里，copilot 读不到登录态。没设令牌变量时，
         // 用数据目录里的 copilot.token（权限 600，只读不写日志）补上。

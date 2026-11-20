@@ -557,6 +557,33 @@ adding a task; an existing `@owner/device/agent` completion also pins the device
 
 By default the dispatch stays in a closed loop (`--no-loop` turns it off, `--loop-max N` caps the chain, default 4). After each Copilot turn the hub reads a `RUMI_LOOP` decision and either continues the same chain, hands the task to another mounted agent, accepts it, or stops with a blocker. `rumi send` waits for accept, handoff, or blocked instead of the first `done`.
 
+### Task worktree build cache and cleanup
+
+Copilot processes launched in `task/*` linked worktrees inherit a repository-specific
+`CARGO_TARGET_DIR` under `~/.rumi/cargo-target/<hash-of-canonical-git-common-dir>`.
+Their shell/tool Cargo commands share this cache across cards. An explicit
+`CARGO_TARGET_DIR` is preserved (including relative paths); no global environment
+or checked-in Cargo configuration is changed. Manually launched shells must set
+that environment themselves. Cargo's native target-directory lock serializes
+concurrent builds; no extra build slots or target deletion is performed.
+
+`rumi worktree prune --repo /path/to/main-repo` defaults to dry-run. `--apply`
+fetches remote refs, rechecks candidates, then uses non-force `git worktree remove`.
+Worktrees are registered in the common Git directory when Rumi prepares them,
+with the exact task ID, repository, path and task-data root. Existing task branches
+and worktrees are reused without resetting their commits or working files.
+
+Only registered worktrees with a matching task snapshot in `done`, `cancelled` or
+`failed`, no working/untracked/ignored files, HEAD contained in a remote-tracking
+branch, and no detected process working directory inside them can be removed.
+Unverifiable ownership, missing snapshots, active directories or failed checks are
+reported and retained. Legacy unregistered worktrees are retained; directory names
+are not evidence of task ownership. Main repositories, branches, task records and
+shared targets are never deleted. Dry-run uses local remote refs (not fresh push
+proof); apply requires a successful fetch. Run cleanup only while runners are idle:
+the management lock excludes concurrent Rumi preparation/removal, not arbitrary
+external shells entering a directory.
+
 ### Several named agents
 
 One room stays the entry. Work fans out by agent name: `@coder` in the room, or `rumi send --to coder`. Each name is its own `copilot` process on the desktop that mounted it.
