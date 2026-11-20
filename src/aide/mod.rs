@@ -241,7 +241,7 @@ impl Client {
         if title.trim().is_empty() {
             return Err(Error::InvalidRequest("title must not be empty"));
         }
-        self.post(
+        let session: CreatedSession = self.post(
             "createSession",
             json!({
                 "request": {
@@ -252,7 +252,104 @@ impl Client {
                 }
             }),
         )
-        .await
+        .await?;
+        self.remember_transport(&session.session_id, &session.magic_link)?;
+        Ok(session)
+    }
+
+    fn transport_path(&self, session_id: &str) -> PathBuf {
+        let identity = format!(
+            "{}\n{}\n{session_id}",
+            self.config.url, self.config.workspace
+        );
+        let hash = digest::digest(&digest::SHA256, identity.as_bytes());
+        let name: String = hash
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        self.config
+            .key_file
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("aide-transports")
+            .join(name)
+    }
+
+    fn remember_transport(&self, session_id: &str, magic_link: &str) -> Result<(), Error> {
+        use std::io::Write;
+        parse_magic_link(magic_link)?;
+        let path = self.transport_path(session_id);
+        std::fs::create_dir_all(
+            path.parent()
+                .ok_or(Error::Config("missing transport directory"))?,
+        )
+        .map_err(|_| Error::Config("cannot create private transport directory"))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(&path)
+            .and_then(|mut file| file.write_all(magic_link.as_bytes()))
+            .map_err(|_| Error::Config("cannot save private session transport"))
+    }
+
+    pub(crate) async fn continue_session(
+        &self,
+        session_id: &str,
+        open: &str,
+        text: &str,
+    ) -> Result<String, Error> {
+        let magic_link = if open.starts_with("ws://") || open.starts_with("wss://") {
+            parse_magic_link(open)?;
+            open.to_string()
+        } else {
+            std::fs::read_to_string(self.transport_path(session_id)).map_err(|_| {
+                Error::InvalidRequest(
+                    "original session has no usable local sending link; no session was created",
+                )
+            })?
+        };
+        let before = self.get_aide_session(session_id, 0).await?;
+        if before["effective_state"] != "IDLE" || before["history_pending"] != false {
+            return Err(Error::InvalidRequest(
+                "original session is not ready; prompt was not sent",
+            ));
+        }
+        let since = before["last_seq"].as_u64().ok_or(Error::Response)?;
+        self.send_prompt(&magic_link, text).await?;
+        // One user-requested turn, not an automatic continuation loop.
+        let read_result = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let reply = self.get_aide_session(session_id, since).await?;
+                let state = reply["effective_state"].as_str().ok_or(Error::Response)?;
+                if matches!(state, "ERROR" | "STOPPED" | "LIMIT_REACHED")
+                    || state.starts_with("AWAITING_")
+                {
+                    return Err(Error::Business);
+                }
+                let fresh_message = reply["events"]
+                    .as_array()
+                    .ok_or(Error::Response)?
+                    .iter()
+                    .any(|event| event["type"] == "ai_message");
+                if state == "IDLE" && reply["history_pending"] == false && fresh_message {
+                    return reply["last_ai_message"]
+                        .as_str()
+                        .filter(|text| !text.trim().is_empty())
+                        .map(str::to_owned)
+                        .ok_or(Error::Response);
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(86_400), read_result)
+            .await
+            .map_err(|_| Error::Timeout)?
     }
 
     pub async fn send_prompt(&self, magic_link: &str, text: &str) -> Result<(), Error> {

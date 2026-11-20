@@ -2619,7 +2619,7 @@ impl Inner {
         let rumi = job.rumi;
         let review = !job.review_of.is_empty();
         let chat = job.chat;
-        let task = job.managed;
+        let task = job.managed || job.submission_id.starts_with("manual-continue:");
         let foreground = job.foreground;
         let progress_query = self.is_progress_job(job);
         if !chat {
@@ -2839,17 +2839,19 @@ impl Inner {
         if phase == Phase::Done && text.is_empty() {
             text = job.answer.clone();
         }
-        if let Some(reason) = crate::agent::job_loop::guard_reason(&text) {
-            let job = job.clone();
-            self.record_guard(&job, &reason);
-            return;
+        if !job.submission_id.starts_with("manual-continue:") {
+            if let Some(reason) = crate::agent::job_loop::guard_reason(&text) {
+                let job = job.clone();
+                self.record_guard(&job, &reason);
+                return;
+            }
         }
         let stop = phase == Phase::Error && text == STOPPED;
         let Some(job) = self.jobs.remove(job_id) else {
             return;
         };
         let runner = job.runner.clone();
-        if stop && !job.chat {
+        if stop && !job.chat && !job.submission_id.starts_with("manual-continue:") {
             self.main_repo_guards.remove(job_id);
             self.emit_terminal(&job, phase, text);
             self.ack_review(&job);
@@ -2861,6 +2863,68 @@ impl Inner {
 
     pub(super) fn settle(&mut self, mut job: Job, phase: Phase, mut full: String) {
         let repo_guard = self.main_repo_guards.remove(&job.id);
+        if job.submission_id.starts_with("manual-continue:") {
+            let request = crate::task_cli::ContinueRequest::decode(&job.text);
+            match request {
+                Ok(Some(request)) => {
+                    let conclusion = crate::agent::job_loop::public_text(&full);
+                    self.emit_terminal(&job, phase, conclusion.clone());
+                    if let Some(mut record) = crate::jobs::task::load(&self.data, &request.task_id)
+                    {
+                        let note = format!(
+                            "你说了什么：\n{}\n→ 得到什么结论：\n{conclusion}",
+                            request.text
+                        );
+                        crate::jobs::task::append_log(
+                            &self.data,
+                            &record.id,
+                            "continue_result",
+                            None,
+                            &job.id,
+                            &note,
+                        );
+                        let n = record
+                            .events
+                            .last()
+                            .map_or(1, |event| event.n.saturating_add(1));
+                        record.events.push(crate::jobs::task::TaskStep {
+                            n,
+                            title: "手动继续：输入 → 结论".into(),
+                            summary: note,
+                            job_id: job.id.clone(),
+                            agent: job.runner.clone(),
+                            status: if phase == Phase::Done {
+                                crate::jobs::task::StepStatus::Done
+                            } else {
+                                crate::jobs::task::StepStatus::Failed
+                            },
+                            started_ms: job.accepted_ms,
+                            ended_ms: now_ms(),
+                            ..Default::default()
+                        });
+                        if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                            crate::log_err(&self.data, &format!("继续轮次保存失败：{error}"));
+                            self.send_person(
+                                &job.asker,
+                                &ServerMsg::Err {
+                                    message: format!("继续轮次保存失败：{error}"),
+                                },
+                            );
+                        }
+                    } else {
+                        let message = "原任务记录丢失，继续结论未能回写".to_string();
+                        crate::log_err(&self.data, &message);
+                        self.send_person(&job.asker, &ServerMsg::Err { message });
+                    }
+                    self.publish_tasks();
+                }
+                _ => {
+                    self.emit_terminal(&job, Phase::Error, "手动继续请求损坏，未自动续跑".into());
+                }
+            }
+            self.promote(&job.runner);
+            return;
+        }
         if !job.review_of.is_empty() && self.review_has_pending_gate(&job.review_of) {
             self.archive(&job, "blocked", "原任务待决问题未回答，忽略迟到评审");
             self.ack_review(&job);

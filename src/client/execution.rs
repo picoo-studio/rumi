@@ -128,6 +128,9 @@ pub(super) async fn run_plain(
         finish(&net, &job, Err(copilot::EXECUTION_TOOLS_REQUIRED.into())).await;
         return;
     }
+    if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
+        return;
+    }
     if job.chat {
         let identity = crate::agent::prompt::voice_lead(&job.voice, &job.duty)
             + crate::agent::prompt::SAFETY_CONTRACT
@@ -243,6 +246,9 @@ pub(super) async fn run_rumi(
         finish(&net, &job, Err(copilot::EXECUTION_TOOLS_REQUIRED.into())).await;
         return;
     }
+    if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
+        return;
+    }
     let agent = if job.duty.trim().is_empty() {
         match crate::agent::prompt::read_agent() {
             Ok(agent) => agent,
@@ -284,6 +290,84 @@ pub(super) fn pin_prior(prompt: String, prior: &str, stopped: bool, log: &str) -
     insert_before_ask(prompt, &block)
 }
 
+async fn run_manual_continue(
+    job: &JobReq,
+    net: &mpsc::Sender<ClientMsg>,
+    bin: &std::path::Path,
+    cwd: &std::path::Path,
+    cancel: watch::Receiver<bool>,
+    relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> bool {
+    let request = match crate::task_cli::ContinueRequest::decode(&job.text) {
+        Ok(None) => return false,
+        Ok(Some(request)) => request,
+        Err(error) => {
+            finish(net, job, Err(error)).await;
+            return true;
+        }
+    };
+    let mut opts = packed(
+        bin.into(),
+        cwd.into(),
+        request.prompt(),
+        "continue",
+        turn_rec_with_relay(job, relay),
+    );
+    opts.mcp_config = job.mcp_config.clone();
+    let (tx, mut rx) = mpsc::channel(32);
+    let forward = async {
+        while let Some(event) = rx.recv().await {
+            match event {
+                Ev::ToolEvent {
+                    action,
+                    target,
+                    result,
+                } => {
+                    let _ = net
+                        .send(ClientMsg::TaskEvent {
+                            job_id: job.job_id.clone(),
+                            action,
+                            target,
+                            result,
+                        })
+                        .await;
+                }
+                Ev::Execution(state) => {
+                    let _ = net
+                        .send(prog(
+                            job,
+                            Phase::Pulse,
+                            serde_json::to_string(&state).expect("execution serializes"),
+                        ))
+                        .await;
+                }
+                _ => {}
+            }
+        }
+    };
+    let work = async {
+        match request.kind.as_str() {
+            "copilot" => copilot::resume(&job.voice, &request.session_id, opts, tx, cancel).await,
+            "aide" => {
+                let client = match crate::aide::Client::configured() {
+                    Ok(client) => client,
+                    Err(error) => return Err(error.to_string()),
+                };
+                let mut cancel = cancel;
+                let prompt = request.prompt();
+                tokio::select! {
+                    biased;
+                    _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => Err(STOPPED.into()),
+                    result = client.continue_session(&request.session_id, &request.open, &prompt) => result.map_err(|error| error.to_string()),
+                }
+            }
+            _ => Err("未知执行器，未新建会话".into()),
+        }
+    };
+    let (result, _) = tokio::join!(work, forward);
+    finish(net, job, result).await;
+    true
+}
 pub(super) fn insert_before_ask(prompt: String, block: &str) -> String {
     for mark in ["当前消息（来自 ", "原话："] {
         if let Some(i) = prompt.rfind(mark) {

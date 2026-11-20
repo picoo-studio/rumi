@@ -146,6 +146,7 @@ pub(super) fn hint(ui: &UiState, cols: usize) -> Line<'static> {
     if tasks {
         actions.extend([
             ("n", "新任务"),
+            ("c", "继续原会话"),
             ("↑↓", "选择"),
             ("␣", toggle),
             ("dd", "删除"),

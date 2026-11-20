@@ -101,6 +101,80 @@ struct WsGateway {
     frames: mpsc::Receiver<Value>,
 }
 
+#[tokio::test]
+async fn manual_continue_aide_sends_to_original_transport_and_reads_only_new_conclusion() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let fixture = Fixture::new();
+    let mut ws = WsGateway::with_connections(2).await;
+    let sent = Arc::new(AtomicBool::new(false));
+    let state = sent.clone();
+    let router = Router::new().route("/v3/max/orca/public/session/:method",
+        post(move |uri: OriginalUri, body: Bytes| {
+            let state = state.clone();
+            async move {
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let data = if uri.0.path().ends_with("/listWorkspaceSessions") {
+                    assert_eq!(request["request"]["sessionIds"], json!(["fictional-session"]));
+                    json!({"sessions":[{"sessionId":"fictional-session","status":"IDLE"}],"total":1})
+                } else {
+                    assert!(uri.0.path().ends_with("/getChatMessageHistory"), "must not create session");
+                    assert_eq!(request["request"]["sessionId"], "fictional-session");
+                    let events = if state.load(Ordering::SeqCst) {
+                        json!([{"event":{"type":"ai_message","message":"fictional new conclusion","timestamp":5}},
+                               {"event":{"type":"state","state":"IDLE","timestamp":6}}])
+                    } else {
+                        json!([{"event":{"type":"ai_message","message":"fictional old conclusion","timestamp":1}},
+                               {"event":{"type":"state","state":"IDLE","timestamp":2}}])
+                    };
+                    json!({"messages":[{"content":{"type":"chat:msg","payload":events}}],"total":1})
+                };
+                axum::Json(json!({"code":1,"data":data}))
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = fixture.client(&format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    assert!(matches!(
+        client
+            .continue_session("fictional-session", "", "fictional input")
+            .await,
+        Err(Error::InvalidRequest(_))
+    ));
+    client
+        .remember_transport("fictional-session", &ws.url)
+        .unwrap();
+    for open in [String::new(), ws.url.clone()] {
+        sent.store(false, Ordering::SeqCst);
+        let work = client.continue_session(
+            "fictional-session",
+            &open,
+            "fictional previous → fictional input",
+        );
+        let observe = async {
+            let frame = ws.frame().await;
+            assert_eq!(frame["type"], "chat:prompt");
+            assert_eq!(
+                frame["payload"]["text"],
+                "fictional previous → fictional input"
+            );
+            sent.store(true, Ordering::SeqCst);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(work, observe)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), "fictional new conclusion");
+        if open.is_empty() {
+            std::fs::remove_file(client.transport_path("fictional-session")).unwrap();
+        }
+    }
+    server.abort();
+}
+
 impl WsGateway {
     async fn new() -> Self {
         Self::with_connections(1).await

@@ -490,6 +490,10 @@ fn room_key_tracked(
                 tasks::begin_compose(ui, false, String::new());
                 return false;
             }
+            KeyCode::Char('c' | 'C') if key.modifiers.is_empty() => {
+                tasks::continue_key(ui);
+                return false;
+            }
             KeyCode::Char(' ') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 tasks::toggle_key(ui, net_tx);
                 return false;

@@ -102,6 +102,9 @@ impl Inner {
     }
 
     pub(super) fn offline_queue_pin_reason(&self, job: &Job) -> Option<&'static str> {
+        if job.submission_id.starts_with("manual-continue:") {
+            return Some("手动继续绑定原会话，不改派");
+        }
         self.identity_pin_reason(job).or_else(|| {
             (!Self::is_repository_card(&job.goal)).then_some("未声明为仅需仓库的卡，不改派")
         })
@@ -451,6 +454,21 @@ impl Inner {
         target: &str,
         result: &str,
     ) -> String {
+        if action == crate::task_cli::CONTINUE_ACTION {
+            let who = if target.is_empty() { name } else { target };
+            let reply = self.continue_task(who, job_id, result);
+            self.send_to(
+                name,
+                &match reply {
+                    Ok(()) => ServerMsg::Sys {
+                        text: format!("任务 {job_id} 已发送到原会话；结果将回写同卡"),
+                        ts: now_ms(),
+                    },
+                    Err(message) => ServerMsg::Err { message },
+                },
+            );
+            return name.to_string();
+        }
         let Some(job) = self.jobs.get(job_id) else {
             return name.to_string();
         };
@@ -470,6 +488,24 @@ impl Inner {
             }
             return name.to_string();
         }
+        if action == "copilot_session" {
+            if let Some(id) = crate::jobs::task::owner(&self.data, job_id) {
+                if let Err(error) = crate::jobs::task::add_external_link(
+                    &self.data,
+                    &id,
+                    crate::protocol::TaskExternalLink {
+                        kind: "copilot".into(),
+                        r#ref: target.into(),
+                        open: format!("copilot --resume {target}"),
+                        label: "Copilot 会话".into(),
+                    },
+                ) {
+                    crate::log_err(&self.data, &error.to_string());
+                }
+            }
+            self.publish_tasks();
+            return name.to_string();
+        }
         if let Err(error) =
             crate::agent::aide_poll::record(&self.data, job_id, action, target, result, &job.runner)
         {
@@ -477,6 +513,72 @@ impl Inner {
         }
         self.publish_tasks();
         name.to_string()
+    }
+
+    pub(super) fn continue_task(&mut self, who: &str, id: &str, text: &str) -> Result<(), String> {
+        let record = crate::jobs::task::load(&self.data, id).ok_or("任务不存在")?;
+        if !crate::jobs::control::same_requester_identity(&record.source.from, who) {
+            return Err("只能由原任务提出人继续".into());
+        }
+        if self.task_job(id)?.is_some() {
+            return Err("任务仍在执行或排队；未重复发送".into());
+        }
+        let request = crate::task_cli::continue_request(&record, Some(text))?;
+        if self.runner_host(&record.runner).is_none() {
+            return Err("原执行器不在线；未改派、未新建会话".into());
+        }
+        if record.jobs.is_empty() {
+            let bound = crate::jobs::task::on_job(
+                &self.data,
+                &crate::jobs::task::JobEvent {
+                    id: &record.id,
+                    from: &record.source.from,
+                    runner: &record.runner,
+                    phase: record.status.as_str(),
+                    text: &record.goal,
+                    result: &record.result,
+                    kind: "task",
+                    scope: &record.scope,
+                    ts: now_ms(),
+                    ..Default::default()
+                },
+            )
+            .ok_or("无法绑定原任务执行链；未发送")?;
+            crate::jobs::task::save(&self.data, &bound)
+                .map_err(|error| format!("原任务绑定保存失败：{error}"))?;
+        }
+        let mut flags = AskFlags::task(None);
+        flags.task = true;
+        flags.managed = false;
+        flags.loop_on = false;
+        flags.parent = record
+            .jobs
+            .last()
+            .cloned()
+            .unwrap_or_else(|| record.id.clone());
+        flags.goal = Some(record.goal.clone());
+        flags.priority = record.priority;
+        flags.resources = record.resources.clone();
+        flags.depends_on = record.depends_on.clone();
+        flags.submission_id = format!("manual-continue:{}", nid());
+        let scope = if record.scope == "dm" {
+            Scope::Dm
+        } else {
+            Scope::Room
+        };
+        let peer = (scope == Scope::Dm).then(|| record.runner.clone());
+        let job_id = self
+            .assign(&record.runner, scope, who, peer, request.encode(), flags)
+            .ok_or("继续请求未入队")?;
+        crate::jobs::task::append_log(
+            &self.data,
+            id,
+            "continue_input",
+            None,
+            &job_id,
+            &request.text,
+        );
+        Ok(())
     }
 
     fn on_turn_chunk(&mut self, job: &Job, target: &str, result: &str) -> Result<(), String> {
@@ -568,8 +670,7 @@ impl Inner {
                     if matches!(
                         update_state.as_str(),
                         "ci_pending" | "ci_red" | "activation_pending"
-                    )
-                    {
+                    ) {
                         self.freshness_sent
                             .retain(|(device, _)| device != &seat.device);
                     }
@@ -944,7 +1045,12 @@ impl Inner {
                 target,
                 result,
             } => {
-                self.on_task_event(name, &job_id, &action, &target, &result);
+                let target = if action == crate::task_cli::CONTINUE_ACTION {
+                    name
+                } else {
+                    &target
+                };
+                self.on_task_event(name, &job_id, &action, target, &result);
             }
             ClientMsg::Ask { .. } => unreachable!("image requests are normalized by on_client"),
             ClientMsg::Join { .. } => {}

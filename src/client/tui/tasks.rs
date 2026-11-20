@@ -2559,7 +2559,11 @@ fn fullscreen_detail_column(content: Rect) -> Rect {
     let usable = content.width.saturating_sub(gutter.saturating_mul(2));
     let width = usable.min(132).max(24);
     let x = content.x + (content.width.saturating_sub(width)) / 2;
-    Rect { x, width, ..content }
+    Rect {
+        x,
+        width,
+        ..content
+    }
 }
 
 fn answer_key(ui: &UiState) -> Option<(String, String)> {
@@ -2971,6 +2975,25 @@ pub(super) fn toggle_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
         Err(reason) => ui.toast = reason.into(),
     }
 }
+pub(super) fn continue_key(ui: &mut UiState) {
+    if !ui.input.is_empty() || !ui.images.is_empty() {
+        ui.toast = "先发送或清空草稿".into();
+        return;
+    }
+    let Some(task) = ui.tasks.selected_task() else {
+        ui.toast = "先选中任务".into();
+        return;
+    };
+    if task.external_links.is_empty() {
+        ui.toast = "任务没有执行器会话外部链接".into();
+        return;
+    }
+    ui.input = format!("/task continue {} --text ", task.id);
+    ui.cursor = ui.input.chars().count();
+    set_page(ui, Page::Current);
+    ui.toast = "继续原会话：填写这句话后 Enter；不自动续跑".into();
+}
+
 /// d：第一次提示，第二次删除。运行中/排队中不删；要先发给 hub，发不出去就不删。
 pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
     let Some(task) = ui.tasks.selected_task() else {
@@ -3512,6 +3535,25 @@ fn task_device_option(arg: &str) -> Result<(&str, Option<&str>), &'static str> {
 }
 
 fn task_command(arg: &str) -> Result<Option<ClientMsg>, &'static str> {
+    if let Some(rest) = arg.trim().strip_prefix("continue ") {
+        let (id, text) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if text.trim() == "--text" {
+            return Err("继续文本不能为空");
+        }
+        let text = text
+            .trim()
+            .strip_prefix("--text ")
+            .unwrap_or(text.trim())
+            .trim();
+        if id.is_empty() {
+            return Err("用法 /task continue 完整任务id [--text 文本]");
+        }
+        return Ok(Some(crate::task_cli::continue_message(
+            id,
+            "",
+            if text.is_empty() { "继续" } else { text },
+        )));
+    }
     let words: Vec<_> = arg.split_whitespace().collect();
     let Some(verb) = words.first().copied() else {
         return Ok(None);
@@ -3686,6 +3728,35 @@ mod tests {
     use crate::protocol::{Backend, ClientKind, Device, ServerMsg, TodoStatus};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn manual_continue_tui_entry_opens_editable_same_card_draft() {
+        let mut ui = super::super::tests::sample();
+        let mut card = task("fictional-continue-card", "done");
+        card.external_links.push(crate::protocol::TaskExternalLink {
+            kind: "copilot".into(),
+            r#ref: "fictional-session".into(),
+            open: "copilot --resume fictional-session".into(),
+            label: "fictional session".into(),
+        });
+        ui.tasks.records = vec![card];
+        ui.tasks.selected = Some("fictional-continue-card".into());
+        ui.tasks.page = Page::Tasks;
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            None,
+        );
+        assert!(ui.tasks.page == Page::Current);
+        assert_eq!(ui.input, "/task continue fictional-continue-card --text ");
+        merge_press(
+            &mut ui,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            None,
+        );
+        assert!(ui.input.ends_with("--text c"));
+        assert!(task_command("continue fictional-continue-card --text").is_err());
+    }
 
     fn merge_ui() -> (UiState, Terminal<TestBackend>) {
         let mut ui = super::super::tests::sample();
@@ -9713,4 +9784,15 @@ mod boundary_tests {
         assert!(joined.contains("goal-copy-target"), "{joined}");
         assert!(joined.contains("Todos 0/1"), "{joined}");
     }
+}
+#[test]
+fn manual_continue_tui_command_preserves_input_and_task_id() {
+    let message = task_command("continue fictional-card --text fictional multi word input")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(message, ClientMsg::TaskEvent { job_id, action, result, .. }
+            if job_id == "fictional-card" && action == crate::task_cli::CONTINUE_ACTION
+            && result == "fictional multi word input")
+    );
 }

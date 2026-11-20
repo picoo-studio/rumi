@@ -154,6 +154,7 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
             }
         }
         ["answer", id] => answer(&data, &opts, id).await,
+        ["continue", id] => continue_task(&data, &opts, id).await,
         ["update", id] => control(&data, &opts, id, None).await,
         [verb, id] => {
             let action = match *verb {
@@ -576,6 +577,128 @@ fn sanitize_open(open: String) -> String {
     }
 }
 
+pub(crate) const CONTINUE_ACTION: &str = "task_continue";
+pub(crate) const CONTINUE_PREFIX: &str = "RUMI_TASK_CONTINUE ";
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ContinueRequest {
+    pub task_id: String,
+    pub kind: String,
+    pub session_id: String,
+    pub open: String,
+    pub text: String,
+    pub previous: String,
+}
+
+impl ContinueRequest {
+    pub(crate) fn prompt(&self) -> String {
+        format!(
+            "上一轮结论：\n{}\n\n用户这句：\n{}",
+            self.previous, self.text
+        )
+    }
+
+    pub(crate) fn encode(&self) -> String {
+        format!(
+            "{CONTINUE_PREFIX}{}",
+            serde_json::to_string(self).expect("continue serializes")
+        )
+    }
+
+    pub(crate) fn decode(text: &str) -> Result<Option<Self>, String> {
+        let Some(text) = text.strip_prefix(CONTINUE_PREFIX) else {
+            return Ok(None);
+        };
+        serde_json::from_str(text.lines().next().unwrap_or(""))
+            .map(Some)
+            .map_err(|error| format!("手动继续请求损坏：{error}"))
+    }
+}
+
+pub(crate) fn continue_request(
+    record: &task::TaskRecord,
+    text: Option<&str>,
+) -> Result<ContinueRequest, String> {
+    let link = record
+        .external_links
+        .iter()
+        .rev()
+        .find(|link| {
+            let id = link.r#ref.trim();
+            !id.is_empty()
+                && !id.contains(char::is_whitespace)
+                && match link.kind.as_str() {
+                    "copilot" => link.open == format!("copilot --resume {id}"),
+                    "aide" => !id.contains("://"),
+                    _ => false,
+                }
+        })
+        .ok_or("任务没有可用的执行器会话外部链接；未新建会话或任务")?;
+    let text = text.unwrap_or("继续").trim();
+    if text.is_empty() {
+        return Err("继续文本不能为空".into());
+    }
+    Ok(ContinueRequest {
+        task_id: record.id.clone(),
+        kind: link.kind.clone(),
+        session_id: link.r#ref.clone(),
+        open: link.open.clone(),
+        text: text.into(),
+        previous: record.result.clone(),
+    })
+}
+
+pub(crate) fn continue_message(id: &str, from: &str, text: &str) -> ClientMsg {
+    ClientMsg::TaskEvent {
+        job_id: id.into(),
+        action: CONTINUE_ACTION.into(),
+        target: from.into(),
+        result: text.into(),
+    }
+}
+
+async fn continue_task(data: &Path, opts: &Opts, id: &str) -> i32 {
+    let Some(record) = task::load(data, id) else {
+        return fail(format!("没有任务 {id}"));
+    };
+    let request = match continue_request(&record, opts.text.as_deref()) {
+        Ok(request) => request,
+        Err(error) => return fail(error),
+    };
+    let from = opts.from.as_deref().unwrap_or(&record.source.from);
+    if from.trim().is_empty() {
+        return fail("缺少 --from（找不到任务发起人）");
+    }
+    let mut client = match Client::connect_silent(&opts.host, opts.port, &opts.token).await {
+        Ok(client) => client,
+        Err(error) => return fail(error),
+    };
+    match tokio::time::timeout(WAIT, client.recv()).await {
+        Ok(Some(Ok(ServerMsg::Ok { .. }))) => {}
+        Ok(Some(Ok(ServerMsg::Err { message }))) => return fail(message),
+        _ => return fail("登录没有回应"),
+    }
+    if let Err(error) = client.send(continue_message(id, from, &request.text)).await {
+        return fail(error);
+    }
+    let reply = async {
+        loop {
+            match client.recv().await {
+                Some(Ok(ServerMsg::Sys { text, .. })) => {
+                    println!("{text}");
+                    return 0;
+                }
+                Some(Ok(ServerMsg::Err { message })) => return fail(message),
+                Some(Ok(_)) => {}
+                _ => return fail("hub 连接已断开；请核对任务记录，勿盲目重发"),
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, reply)
+        .await
+        .unwrap_or_else(|_| fail("hub 没有回应；发送结果未知，请核对任务记录，勿盲目重发"))
+}
+
 async fn control(data: &Path, opts: &Opts, id: &str, action: Option<TaskAction>) -> i32 {
     if action.is_none()
         && opts.priority.is_none()
@@ -755,8 +878,10 @@ fn print_help() {
          rumi task file <id> --para inbox|project|area|resource|archive --bucket 名称 [--json]\n\
          rumi task update <id> [--priority N] [--resource KEY ... | --clear-resources] [--depends-on ID ... | --clear-depends-on] [--from 名字]\n\
          rumi task answer <id> [--choice ID] [--text 文本] [--from 名字] [--question-id Q --version V] [--submission-id ID] [--host H --port P --token T]\n\
+         rumi task continue <id> [--text 文本] [--from 名字] [--host H --port P --token T]\n\
          rumi task stop|pause|start|resume|delete <id> [--from 名字] [--host H --port P --token T]\n\
          \n\
+         continue 仅向已登记的原执行器会话发送文本（默认「继续」）与上一轮结论，结果回写同卡，不自动续跑；无可用链接时报错。\n\
          pause 可续跑；stop 后不自动续跑，可用 start 显式重启并保留进度；resume 从上次未完成的步骤接着做；delete 可直接删除 planned（待开始），或删除已结束、已暂停、阻塞且没有存活 job 的任务。"
     );
 }
@@ -764,6 +889,62 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn manual_continue_requires_registered_session_not_job_link() {
+        let data = crate::test_util::scratch();
+        let mut record = task::TaskRecord {
+            id: "fictional-card".into(),
+            result: "fictional previous conclusion".into(),
+            ..Default::default()
+        };
+        task::save(&data, &record).unwrap();
+        let args = vec![
+            "continue".into(),
+            record.id.clone(),
+            "--data".into(),
+            data.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(entry(&args).await, 1);
+        assert_eq!(task::list(&data).len(), 1);
+        assert!(task::load(&data, &record.id).unwrap().jobs.is_empty());
+        record
+            .external_links
+            .push(crate::protocol::TaskExternalLink {
+                kind: "copilot".into(),
+                r#ref: "fictional-job".into(),
+                open: "rumi jobs show fictional-job".into(),
+                label: "Copilot 续看".into(),
+            });
+        assert!(continue_request(&record, Some("fictional input")).is_err());
+        for kind in ["copilot", "aide"] {
+            record
+                .external_links
+                .push(crate::protocol::TaskExternalLink {
+                    kind: kind.into(),
+                    r#ref: "fictional-session".into(),
+                    open: if kind == "copilot" {
+                        "copilot --resume fictional-session".into()
+                    } else {
+                        "rumi aide show fictional-session --since 0".into()
+                    },
+                    label: "fictional session".into(),
+                });
+            let request = continue_request(&record, Some("fictional input")).unwrap();
+            assert_eq!(request.kind, kind);
+            assert_eq!(request.session_id, "fictional-session");
+            assert!(request.prompt().contains("fictional previous conclusion"));
+            assert!(request.prompt().contains("fictional input"));
+            assert_eq!(
+                ContinueRequest::decode(&request.encode())
+                    .unwrap()
+                    .unwrap()
+                    .task_id,
+                record.id
+            );
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     fn scratch() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("rumi-task-cli-{}", crate::protocol::nid()))

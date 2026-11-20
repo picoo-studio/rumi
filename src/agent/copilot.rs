@@ -1401,6 +1401,41 @@ pub async fn run(
     engine.turn(&opts, &tx, &mut cancel, started).await
 }
 
+pub(crate) async fn resume(
+    voice: &str,
+    session: &str,
+    opts: Opts,
+    tx: mpsc::Sender<Ev>,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<String, String> {
+    if session.trim().is_empty() {
+        return Err("Copilot 原会话 ID 为空；未新建会话".into());
+    }
+    let started = Instant::now();
+    let engine = if voice.is_empty() {
+        engine_for(&opts.bin, true, opts.mcp_config.as_deref()).await?
+    } else {
+        engine_for_key(
+            &voice_key(voice, &opts.bin, &opts.cwd, opts.mcp_config.as_deref()),
+            &opts.bin,
+            true,
+            Some(&opts.cwd),
+            opts.mcp_config.as_deref(),
+        )
+        .await?
+    };
+    engine
+        .turn_session(
+            &opts,
+            &tx,
+            &mut cancel,
+            TurnBudget::default(),
+            started,
+            Some(session),
+        )
+        .await
+}
+
 /// Independent conversation engine. Never shares the task engine's ask lock or tools.
 pub async fn run_side(
     mut opts: Opts,
@@ -2037,9 +2072,22 @@ impl Engine {
         budget: TurnBudget,
         started: Instant,
     ) -> Result<String, String> {
+        self.turn_session(opts, tx, cancel, budget, started, None)
+            .await
+    }
+
+    async fn turn_session(
+        &self,
+        opts: &Opts,
+        tx: &mpsc::Sender<Ev>,
+        cancel: &mut watch::Receiver<bool>,
+        budget: TurnBudget,
+        started: Instant,
+        resume: Option<&str>,
+    ) -> Result<String, String> {
         validate_images(&opts.images)?;
         let mut clock = TurnClock::new(started);
-        let sid = session_id();
+        let sid = resume.map(str::to_owned).unwrap_or_else(session_id);
         let mut events = self.rpc.listen(&sid);
         let _unlisten = Unlisten {
             rpc: &self.rpc,
@@ -2058,7 +2106,7 @@ impl Engine {
         let result = async {
             let _ = tx.send(Ev::Status("冷启动中：加载 MCP 与索引".into())).await;
             let created = self.session_request(
-                "session.create",
+                if resume.is_some() { "session.resume" } else { "session.create" },
                 worker_params(&sid, opts, crate::data_dir(), self.voice.as_deref())?,
                 "创建会话",
                 budget.request,
@@ -2070,7 +2118,14 @@ impl Engine {
             )
             .await?;
             if created["sessionId"].as_str() != Some(sid.as_str()) {
-                return Err(technical_error("session.create 返回缺失或不匹配的 sessionId；请求未发送"));
+                return Err(technical_error("会话创建/续接返回缺失或不匹配的 sessionId；请求未发送，未尝试新建替代会话"));
+            }
+            if !matches!(opts.kind, "chat" | "steer" | "compact") {
+                tx.send(Ev::ToolEvent {
+                    action: "copilot_session".into(),
+                    target: sid.clone(),
+                    result: "已登记".into(),
+                }).await.map_err(|_| "Copilot 会话登记通道已断开；请求未发送")?;
             }
             let _ = tx.send(Ev::Status("正在发送中".into())).await;
             self.session_request(
@@ -2228,7 +2283,9 @@ impl Engine {
                 Err(e) => rec.section("error", e),
             }
         }
-        if !self.rpc.dead.load(Ordering::SeqCst) {
+        if matches!(opts.kind, "chat" | "steer" | "compact")
+            && !self.rpc.dead.load(Ordering::SeqCst)
+        {
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 self.rpc.call("session.delete", json!({"sessionId": sid})),
@@ -4661,6 +4718,94 @@ custom-context
     #[tokio::test]
     async fn mock_bin_returns_pong() {
         mock_turn(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn manual_continue_copilot_resumes_exact_session_never_creates_or_deletes() {
+        let dir = crate::test_util::scratch();
+        let path = dir.join("fictional-copilot.js");
+        let script = format!(
+            "{}{}",
+            test_node_shebang(),
+            r#"
+const fs = require("fs");
+let buf = Buffer.alloc(0), sid = null;
+function emit(obj) {
+  const body = Buffer.from(JSON.stringify(obj));
+  fs.writeSync(1, `Content-Length: ${body.length}\r\n\r\n`); fs.writeSync(1, body);
+}
+function handle(msg) {
+  const reply = (result) => emit({jsonrpc:"2.0", id:msg.id, result});
+  if (msg.method === "ping") return reply({message:"pong"});
+  if (msg.method === "session.create" || msg.method === "session.delete")
+    throw new Error("must not create or delete original session");
+  if (msg.method === "session.resume") {
+    sid = msg.params.sessionId;
+    if (sid !== "fictional-original-session") throw new Error("wrong session");
+    return reply({sessionId:sid});
+  }
+  if (msg.method === "session.send") {
+    if (msg.params.sessionId !== sid || !msg.params.prompt.includes("fictional previous")
+        || !msg.params.prompt.includes("fictional input")) throw new Error("wrong prompt");
+    reply({messageId:"fictional-message"});
+    for (const [type,data] of [["assistant.message",{content:"fictional conclusion"}],["session.idle",{}]])
+      emit({jsonrpc:"2.0",method:"session.event",params:{sessionId:sid,event:{type,data}}});
+    return;
+  }
+  reply({});
+}
+process.stdin.on("data", c => {
+  buf = Buffer.concat([buf,c]);
+  for (;;) {
+    const sep = buf.indexOf("\r\n\r\n"); if (sep < 0) break;
+    const len = Number(/content-length:\s*(\d+)/i.exec(buf.subarray(0,sep).toString())[1]);
+    if (buf.length < sep+4+len) break;
+    const msg = JSON.parse(buf.subarray(sep+4,sep+4+len)); buf = buf.subarray(sep+4+len); handle(msg);
+  }
+});
+"#
+        );
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let engine = Engine::spawn(&path, true, None, 0, Some(&dir), None)
+            .await
+            .unwrap();
+        let opts = Opts {
+            bin: path,
+            cwd: dir.clone(),
+            prompt: "上一轮结论：fictional previous\n用户这句：fictional input".into(),
+            images: Vec::new(),
+            prompt_log: None,
+            kind: "continue",
+            allow_tools: true,
+            mcp_config: None,
+            rec: None,
+        };
+        let (tx, mut rx) = mpsc::channel(32);
+        let (_cancel, mut cancelled) = watch::channel(false);
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            engine.turn_session(
+                &opts,
+                &tx,
+                &mut cancelled,
+                TurnBudget::default(),
+                Instant::now(),
+                Some("fictional-original-session"),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.contains("fictional conclusion"));
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(event,
+            Ev::ToolEvent { action, target, .. } if action == "copilot_session" && target == "fictional-original-session")));
+        engine.kill();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
