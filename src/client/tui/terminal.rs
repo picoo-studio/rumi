@@ -150,7 +150,8 @@ impl RawTerm {
 
     pub(super) fn draw(&mut self, ui: &mut UiState) -> io::Result<()> {
         let completed = self.terminal.draw(|frame| draw(frame, ui))?;
-        let links = term_links::screen_links(ui, completed.area);
+        let mut links = term_links::screen_links(ui, completed.area);
+        links.extend(tasks::screen_links(ui));
         let mut runs = self
             .links
             .iter()

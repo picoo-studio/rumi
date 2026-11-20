@@ -502,8 +502,14 @@ fn room_key_tracked(
                 return false;
             }
             KeyCode::Char('g') if key.modifiers.is_empty() => {
-                if !tasks::enter_key(ui) {
+                if !tasks::open_selected_cron(ui) {
                     ui.toast = "这条不是定时任务".into();
+                }
+                return false;
+            }
+            KeyCode::Char('o' | 'O') if key.modifiers.is_empty() => {
+                if !tasks::open_selected_external(ui, true) {
+                    ui.toast = "这条没有可打开的命令链接".into();
                 }
                 return false;
             }
