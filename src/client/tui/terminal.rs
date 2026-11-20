@@ -4,6 +4,8 @@
 //! VS Code (1.72+) and iTerm2 (3.1+) open them with Cmd+click on macOS.
 //! VS Code uses Alt+click instead when editor.multiCursorModifier is ctrlCmd.
 //! RUMI_NO_MOUSE=1 leaves all mouse events with the emulator (keyboard controls remain).
+//! Command labels are not OSC 8: plain click opens a new terminal; the dim control copies.
+//! Keep mouse capture enabled for command clicks (Enter also opens the selected link).
 //! Apple Terminal does not support OSC 8 short-label links; disabling capture cannot add it.
 
 use super::*;

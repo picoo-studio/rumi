@@ -31,9 +31,10 @@ const CONFIRM_WAIT: Duration = Duration::from_secs(5);
 #[derive(Clone, Copy)]
 enum ExternalOpenMode {
     Default,
-    NewTerminal,
+    Copy,
 }
 
+#[derive(Clone, Copy)]
 struct ExternalLinkOps {
     copy_command: fn(&str) -> Result<(), String>,
     open_command_in_terminal: fn(&str) -> Result<(), String>,
@@ -44,6 +45,13 @@ const EXTERNAL_LINK_OPS: ExternalLinkOps = ExternalLinkOps {
     open_command_in_terminal: open_command_new_terminal,
 };
 
+#[cfg(test)]
+thread_local! {
+    static TEST_EXTERNAL_LINK_OPS: std::cell::Cell<Option<ExternalLinkOps>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
 pub(super) fn is_external_url(open: &str) -> bool {
     let value = open.trim();
     value.starts_with("http://")
@@ -53,11 +61,19 @@ pub(super) fn is_external_url(open: &str) -> bool {
 }
 
 pub(super) fn open_task_external(ui: &mut UiState, open: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(ops) = TEST_EXTERNAL_LINK_OPS.with(std::cell::Cell::get) {
+        return open_task_external_with(ui, open, ExternalOpenMode::Default, &ops);
+    }
     open_task_external_with(ui, open, ExternalOpenMode::Default, &EXTERNAL_LINK_OPS)
 }
 
-pub(super) fn open_task_external_in_terminal(ui: &mut UiState, open: &str) -> Result<(), String> {
-    open_task_external_with(ui, open, ExternalOpenMode::NewTerminal, &EXTERNAL_LINK_OPS)
+pub(super) fn copy_task_external(ui: &mut UiState, open: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(ops) = TEST_EXTERNAL_LINK_OPS.with(std::cell::Cell::get) {
+        return open_task_external_with(ui, open, ExternalOpenMode::Copy, &ops);
+    }
+    open_task_external_with(ui, open, ExternalOpenMode::Copy, &EXTERNAL_LINK_OPS)
 }
 
 fn open_task_external_with(
@@ -78,25 +94,20 @@ fn open_task_external_with(
         return Ok(());
     }
     match mode {
-        ExternalOpenMode::Default => {
+        ExternalOpenMode::Copy => {
             (ops.copy_command)(value)?;
             ui.toast = "已复制命令".into();
             Ok(())
         }
-        ExternalOpenMode::NewTerminal => match (ops.open_command_in_terminal)(value) {
-            Ok(()) => {
-                ui.toast = "已在新终端窗口打开".into();
-                Ok(())
-            }
-            Err(error) => {
-                (ops.copy_command)(value)?;
-                ui.toast = format!("未找到可用终端，已复制命令：{error}");
-                Ok(())
-            }
-        },
+        ExternalOpenMode::Default => {
+            (ops.open_command_in_terminal)(value)?;
+            ui.toast = "已在新终端窗口打开".into();
+            Ok(())
+        }
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn spawn_command(program: &str, args: &[&str]) -> Result<(), String> {
     let mut command = Command::new(program);
     command
@@ -127,7 +138,19 @@ fn open_command_new_terminal(command: &str) -> Result<(), String> {
         "-e",
         script.as_str(),
     ];
-    spawn_command("osascript", &args)
+    // Wait for the Apple event result: spawning osascript alone hides permission failures.
+    let output = Command::new("osascript")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("启动 osascript 失败: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "新终端打开失败: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -2171,7 +2194,7 @@ pub(super) fn sample_task(id: &str, from: &str, question: TaskQuestion) -> Task 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::client::tui::tests::sample;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -2288,6 +2311,25 @@ mod tests {
         Err("fictional terminal missing".into())
     }
 
+    pub(in crate::client::tui) fn with_mock_external_ops(run: impl FnOnce()) -> Vec<String> {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_EXTERNAL_LINK_OPS.with(|ops| ops.set(None));
+            }
+        }
+        reset_events();
+        TEST_EXTERNAL_LINK_OPS.with(|ops| {
+            ops.set(Some(ExternalLinkOps {
+                copy_command: mock_copy_command,
+                open_command_in_terminal: mock_open_terminal,
+            }));
+        });
+        let _restore = Restore;
+        run();
+        take_events()
+    }
+
     #[test]
     fn external_url_never_spawns_or_copies() {
         let mut ui = sample();
@@ -2296,7 +2338,7 @@ mod tests {
             copy_command: mock_copy_command,
             open_command_in_terminal: mock_open_terminal,
         };
-        for mode in [ExternalOpenMode::Default, ExternalOpenMode::NewTerminal] {
+        for mode in [ExternalOpenMode::Default, ExternalOpenMode::Copy] {
             open_task_external_with(&mut ui, "https://fictional.example/rumi/12", mode, &ops)
                 .unwrap();
             assert!(take_events().is_empty());
@@ -2313,7 +2355,7 @@ mod tests {
     }
 
     #[test]
-    fn external_command_default_copies_command() {
+    fn external_command_secondary_action_copies_command() {
         let mut ui = sample();
         reset_events();
         let ops = ExternalLinkOps {
@@ -2323,7 +2365,7 @@ mod tests {
         open_task_external_with(
             &mut ui,
             "rumi aide show fictional-session --since 42",
-            ExternalOpenMode::Default,
+            ExternalOpenMode::Copy,
             &ops,
         )
         .unwrap();
@@ -2335,32 +2377,29 @@ mod tests {
     }
 
     #[test]
-    fn external_command_new_terminal_fallback_copies_command() {
+    fn external_command_open_failure_is_reported_without_copying() {
         let mut ui = sample();
         reset_events();
         let ops = ExternalLinkOps {
             copy_command: mock_copy_command,
             open_command_in_terminal: mock_open_terminal_fail,
         };
-        open_task_external_with(
+        let error = open_task_external_with(
             &mut ui,
             "copilot --resume fictional-thread",
-            ExternalOpenMode::NewTerminal,
+            ExternalOpenMode::Default,
             &ops,
         )
-        .unwrap();
+        .unwrap_err();
         assert_eq!(
             take_events(),
-            vec![
-                "terminal_fail:copilot --resume fictional-thread".to_string(),
-                "copy:copilot --resume fictional-thread".to_string()
-            ]
+            vec!["terminal_fail:copilot --resume fictional-thread".to_string()]
         );
-        assert!(ui.toast.contains("未找到可用终端，已复制命令"));
+        assert_eq!(error, "fictional terminal missing");
     }
 
     #[test]
-    fn external_command_new_terminal_opens_when_available() {
+    fn external_command_default_opens_new_terminal() {
         let mut ui = sample();
         reset_events();
         let ops = ExternalLinkOps {
@@ -2370,7 +2409,7 @@ mod tests {
         open_task_external_with(
             &mut ui,
             "rumi jobs show fictional-job",
-            ExternalOpenMode::NewTerminal,
+            ExternalOpenMode::Default,
             &ops,
         )
         .unwrap();

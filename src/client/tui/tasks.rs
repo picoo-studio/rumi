@@ -74,16 +74,25 @@ pub(super) fn screen_links(ui: &UiState, area: Rect) -> Vec<(Rect, String)> {
         .collect()
 }
 
-fn mark_external_spans(links: &mut Vec<(Rect, String)>, line: &Line<'_>, area: Rect, open: &str) {
-    if !super::term_links::is_external_url(open) || open.trim().chars().any(char::is_control) {
-        return;
-    }
+fn mark_external_spans(
+    links: &mut Vec<(Rect, String)>,
+    hits: &mut Vec<(Rect, Action)>,
+    line: &Line<'_>,
+    area: Rect,
+    open: &str,
+) {
+    let native_url =
+        super::term_links::is_external_url(open) && !open.trim().chars().any(char::is_control);
     let mut x = area.x;
     for span in &line.spans {
         let width =
             (span.width().min(u16::MAX as usize) as u16).min(area.right().saturating_sub(x));
         if width > 0 && span.style.add_modifier.contains(Modifier::UNDERLINED) {
-            links.push((Rect::new(x, area.y, width, 1), open.trim().to_string()));
+            let rect = Rect::new(x, area.y, width, 1);
+            hits.push((rect, Action::ExternalLink(open.to_string())));
+            if native_url {
+                links.push((rect, open.trim().to_string()));
+            }
         }
         x = x.saturating_add(width);
     }
@@ -178,7 +187,7 @@ enum Action {
     MergeSubmit,
     MergeCancel,
     ExternalLink(String),
-    ExternalLinkTerminal(String),
+    ExternalLinkCopy(String),
 }
 
 const PENDING_FILTERS: [(&str, Option<&str>); 6] = [
@@ -1838,7 +1847,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 context,
                 row_body
             );
-            row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
             let style = row_style(&ui.palette, selected || marked, &task.status);
             if let Some(link) = task.external_links.first() {
                 let label = super::task_view::external_link_label(link);
@@ -1851,14 +1859,17 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     ]);
                     mark_external_spans(
                         &mut ui.tasks.external_links,
+                        &mut ui.tasks.hits,
                         &line,
                         Rect::new(list_area.x, list_area.y + i as u16, width as u16, 1),
                         &link.open,
                     );
+                    row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
                     lines.push(line);
                     continue;
                 }
             }
+            row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
             lines.push(Line::from(Span::styled(text, style)));
         }
         let list_len = rows.len();
@@ -2533,8 +2544,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let mut controls = Vec::new();
     let command_link = task
         .external_links
-        .first()
-        .filter(|link| !super::term_links::is_external_url(&link.open))
+        .iter()
+        .find(|link| !super::term_links::is_external_url(&link.open))
         .map(|link| link.open.clone());
     if has_evidence {
         controls.push((
@@ -2550,14 +2561,18 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         controls.push((Action::ToggleGoal, "收起目标 e"));
     }
     if let Some(open) = command_link {
-        controls.push((Action::ExternalLinkTerminal(open), "新终端打开 o"));
+        controls.push((Action::ExternalLinkCopy(open), "复制命令"));
     }
     let mut spans = Vec::new();
     let mut x = 0u16;
     for (action, name) in controls {
         let label = format!("  [{name}]");
         let w = Line::raw(label.as_str()).width() as u16;
-        spans.push(Span::raw(label));
+        spans.push(if matches!(action, Action::ExternalLinkCopy(_)) {
+            Span::styled(label, Style::default().fg(ui.palette.dim))
+        } else {
+            Span::raw(label)
+        });
         if x < parts[1].width {
             ui.tasks.hits.push((
                 Rect {
@@ -2597,6 +2612,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 for row in start..end {
                     mark_external_spans(
                         &mut ui.tasks.external_links,
+                        &mut ui.tasks.hits,
                         &lines[row],
                         Rect::new(
                             body_area.x,
@@ -2607,6 +2623,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                         open,
                     );
                 }
+                continue;
             }
             ui.tasks.hits.push((
                 Rect {
@@ -3194,7 +3211,7 @@ pub(super) fn open_external_in_terminal_key(ui: &mut UiState) {
         ui.toast = "任务没有外部链接".into();
         return;
     };
-    if let Err(error) = super::term_links::open_task_external_in_terminal(ui, &open) {
+    if let Err(error) = super::term_links::open_task_external(ui, &open) {
         ui.toast = error;
     }
 }
@@ -3389,8 +3406,8 @@ pub(super) fn click_modified(
                 ui.toast = error;
             }
         }
-        Some(Action::ExternalLinkTerminal(open)) => {
-            if let Err(error) = super::term_links::open_task_external_in_terminal(ui, &open) {
+        Some(Action::ExternalLinkCopy(open)) => {
+            if let Err(error) = super::term_links::copy_task_external(ui, &open) {
                 ui.toast = error;
             }
         }
@@ -3854,6 +3871,183 @@ fn submission_options(mut arg: &str) -> Result<(&str, SubmissionOpts), &'static 
 mod tests {
     use super::*;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn external_command_label_click_opens_and_secondary_control_copies() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let command = "rumi jobs show fictional-job";
+        for mode in [PaneMode::ListOnly, PaneMode::DetailOnly, PaneMode::Split] {
+            let mut ui = super::super::tests::sample();
+            let mut card = task("fictional-command", "done");
+            card.external_links.push(crate::protocol::TaskExternalLink {
+                kind: "copilot".into(),
+                label: "Fictional command".into(),
+                r#ref: "fictional-session".into(),
+                open: command.into(),
+            });
+            ui.tasks.records = vec![card];
+            ui.tasks.page = Page::Tasks;
+            ui.tasks.pane_mode = mode;
+            let mut terminal = Terminal::new(TestBackend::new(400, 60)).unwrap();
+            terminal
+                .draw(|frame| {
+                    layout(frame, &mut ui, frame.area());
+                })
+                .unwrap();
+            assert!(screen_links(&ui, terminal.backend().buffer().area).is_empty());
+            let labels: Vec<_> = ui
+                .tasks
+                .hits
+                .iter()
+                .filter_map(|(rect, action)| {
+                    matches!(action, Action::ExternalLink(_)).then_some(*rect)
+                })
+                .collect();
+            assert_eq!(labels.len(), if mode == PaneMode::Split { 2 } else { 1 });
+            for rect in labels {
+                let buffer = terminal.backend().buffer();
+                let text = (rect.x..rect.right())
+                    .map(|x| buffer[(x, rect.y)].symbol())
+                    .collect::<String>();
+                assert_eq!(text, "Fictional command");
+                for x in rect.x..rect.right() {
+                    assert_eq!(buffer[(x, rect.y)].fg, ui.palette.mention);
+                    assert!(buffer[(x, rect.y)].modifier.contains(Modifier::UNDERLINED));
+                }
+                assert!(!buffer[(rect.x - 1, rect.y)]
+                    .modifier
+                    .contains(Modifier::UNDERLINED));
+                assert!(!buffer[(rect.right(), rect.y)]
+                    .modifier
+                    .contains(Modifier::UNDERLINED));
+                let mut hist = super::super::input::InputHist::default();
+                let events = super::super::term_links::tests::with_mock_external_ops(|| {
+                    for kind in [
+                        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                        MouseEventKind::Up(crossterm::event::MouseButton::Left),
+                    ] {
+                        super::super::input::handle_key(
+                            &mut ui,
+                            Event::Mouse(crossterm::event::MouseEvent {
+                                kind,
+                                column: rect.x,
+                                row: rect.y,
+                                modifiers: KeyModifiers::NONE,
+                            }),
+                            &mut hist,
+                            None,
+                            &mut None,
+                        );
+                    }
+                });
+                assert_eq!(events, vec![format!("terminal:{command}")]);
+                let events = super::super::term_links::tests::with_mock_external_ops(|| {
+                    click_modified(&mut ui, None, rect.x - 1, rect.y, KeyModifiers::NONE);
+                    click_modified(&mut ui, None, rect.right(), rect.y, KeyModifiers::NONE);
+                });
+                assert!(events.is_empty());
+            }
+            if mode != PaneMode::ListOnly {
+                let rect = ui
+                    .tasks
+                    .hits
+                    .iter()
+                    .find_map(|(rect, action)| {
+                        matches!(action, Action::ExternalLinkCopy(_)).then_some(*rect)
+                    })
+                    .unwrap();
+                let events = super::super::term_links::tests::with_mock_external_ops(|| {
+                    click_modified(&mut ui, None, rect.x, rect.y, KeyModifiers::NONE);
+                });
+                assert_eq!(events, vec![format!("copy:{command}")]);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires an isolated macOS terminal and a real mouse click"]
+    fn external_command_real_macos_click() {
+        use std::time::{Duration, Instant};
+        let evidence = std::path::PathBuf::from(
+            std::env::var_os("RUMI_LINK_CLICK_EVIDENCE").expect("set RUMI_LINK_CLICK_EVIDENCE"),
+        );
+        let marker = evidence.with_extension("executed");
+        let mut ui = super::super::tests::sample();
+        let mut card = task("fictional-gui-command", "done");
+        card.title = "Fictional click verification".into();
+        card.external_links.push(crate::protocol::TaskExternalLink {
+            kind: "copilot".into(),
+            label: "Fictional command".into(),
+            r#ref: "fictional-session".into(),
+            open: format!(
+                "printf 'fictional-command-executed\\n' > '{}'",
+                marker.display()
+            ),
+        });
+        ui.tasks.records = vec![card];
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
+        let mut terminal = super::super::terminal::RawTerm::enter().unwrap();
+        let mut hist = super::super::input::InputHist::default();
+        let mut mouse_up = None;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < deadline {
+            terminal.draw(&mut ui).unwrap();
+            let rects: Vec<_> = ui
+                .tasks
+                .hits
+                .iter()
+                .filter_map(|(rect, action)| {
+                    matches!(action, Action::ExternalLink(_)).then_some([
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                    ])
+                })
+                .collect();
+            let size = terminal.terminal.size().unwrap();
+            std::fs::write(
+                &evidence,
+                serde_json::to_vec(&serde_json::json!({
+                    "term_program": std::env::var("TERM_PROGRAM").unwrap_or_default(),
+                    "label_rects": rects,
+                    "size": [size.width, size.height],
+                    "mouse_up": mouse_up,
+                    "toast": ui.toast,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            if ui.toast == "已在新终端窗口打开" {
+                assert!(mouse_up.is_some(), "must open through a real mouse event");
+                let marker_deadline = Instant::now() + Duration::from_secs(5);
+                while !marker.exists() && Instant::now() < marker_deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(
+                    std::fs::read_to_string(&marker).unwrap(),
+                    "fictional-command-executed\n"
+                );
+                return;
+            }
+            if crossterm::event::poll(Duration::from_millis(200)).unwrap() {
+                let event = crossterm::event::read().unwrap();
+                if let Event::Mouse(mouse) = event {
+                    if mouse.kind == MouseEventKind::Up(crossterm::event::MouseButton::Left) {
+                        mouse_up = Some([mouse.column, mouse.row]);
+                    }
+                }
+                assert!(
+                    !super::super::input::handle_key(&mut ui, event, &mut hist, None, &mut None,),
+                    "click verification cancelled"
+                );
+            }
+        }
+        panic!("no successful command click: {}", ui.toast);
+    }
 
     #[test]
     fn external_links_render_native_targets_only_on_label_cells() {
