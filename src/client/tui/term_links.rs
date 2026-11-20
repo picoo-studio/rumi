@@ -35,13 +35,11 @@ enum ExternalOpenMode {
 }
 
 struct ExternalLinkOps {
-    open_url: fn(&str) -> Result<(), String>,
     copy_command: fn(&str) -> Result<(), String>,
     open_command_in_terminal: fn(&str) -> Result<(), String>,
 }
 
 const EXTERNAL_LINK_OPS: ExternalLinkOps = ExternalLinkOps {
-    open_url: open_url_system,
     copy_command: copy_command_clipboard,
     open_command_in_terminal: open_command_new_terminal,
 };
@@ -73,8 +71,10 @@ fn open_task_external_with(
         return Err("外部链接为空".into());
     }
     if is_external_url(value) {
-        (ops.open_url)(value)?;
-        ui.toast = "已打开链接".into();
+        if value.chars().any(char::is_control) {
+            return Err("外部链接含无效控制字符".into());
+        }
+        ui.toast = "由终端打开：Cmd/Ctrl+点击标签；捕获冲突可用 RUMI_NO_MOUSE=1 rumi".into();
         return Ok(());
     }
     match mode {
@@ -108,26 +108,6 @@ fn spawn_command(program: &str, args: &[&str]) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("启动 {program} 失败: {error}"))
-}
-
-#[cfg(target_os = "macos")]
-fn open_url_system(url: &str) -> Result<(), String> {
-    spawn_command("open", &[url])
-}
-
-#[cfg(target_os = "linux")]
-fn open_url_system(url: &str) -> Result<(), String> {
-    spawn_command("xdg-open", &[url])
-}
-
-#[cfg(target_os = "windows")]
-fn open_url_system(url: &str) -> Result<(), String> {
-    spawn_command("cmd", &["/C", "start", "", url])
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn open_url_system(_: &str) -> Result<(), String> {
-    Err("当前系统不支持打开链接".into())
 }
 
 fn copy_command_clipboard(command: &str) -> Result<(), String> {
@@ -932,8 +912,9 @@ pub(super) fn hit_at(ui: &UiState, x: u16, y: u16) -> Option<usize> {
 }
 
 pub(super) fn screen_links(ui: &UiState, area: Rect) -> Vec<(Rect, String)> {
+    let external = super::tasks::screen_links(ui, area);
     let Some(source) = &ui.term_links.source else {
-        return Vec::new();
+        return external;
     };
     let drawer_y = drawer_open(ui).then(|| {
         area.bottom()
@@ -978,6 +959,7 @@ pub(super) fn screen_links(ui: &UiState, area: Rect) -> Vec<(Rect, String)> {
         uri.push_str("&source=");
         uri.push_str(source);
     }
+    links.extend(external);
     links
 }
 
@@ -2195,7 +2177,7 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
-    use std::sync::{Mutex, OnceLock};
+    use std::cell::RefCell;
 
     const SOURCE: &str = "0123456789abcdef0123456789abcdef";
 
@@ -2279,63 +2261,55 @@ mod tests {
         assert!(key(ui, KeyEvent::new(code, KeyModifiers::NONE), None));
     }
 
-    fn events() -> &'static Mutex<Vec<String>> {
-        static EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-        EVENTS.get_or_init(|| Mutex::new(Vec::new()))
+    thread_local! {
+        static EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
     fn reset_events() {
-        events().lock().unwrap().clear();
+        EVENTS.with_borrow_mut(Vec::clear);
     }
 
     fn take_events() -> Vec<String> {
-        std::mem::take(&mut *events().lock().unwrap())
-    }
-
-    fn mock_open_url(url: &str) -> Result<(), String> {
-        events().lock().unwrap().push(format!("url:{url}"));
-        Ok(())
+        EVENTS.with_borrow_mut(std::mem::take)
     }
 
     fn mock_copy_command(command: &str) -> Result<(), String> {
-        events().lock().unwrap().push(format!("copy:{command}"));
+        EVENTS.with_borrow_mut(|events| events.push(format!("copy:{command}")));
         Ok(())
     }
 
     fn mock_open_terminal(command: &str) -> Result<(), String> {
-        events().lock().unwrap().push(format!("terminal:{command}"));
+        EVENTS.with_borrow_mut(|events| events.push(format!("terminal:{command}")));
         Ok(())
     }
 
     fn mock_open_terminal_fail(command: &str) -> Result<(), String> {
-        events()
-            .lock()
-            .unwrap()
-            .push(format!("terminal_fail:{command}"));
+        EVENTS.with_borrow_mut(|events| events.push(format!("terminal_fail:{command}")));
         Err("fictional terminal missing".into())
     }
 
     #[test]
-    fn external_url_default_open_uses_browser() {
+    fn external_url_never_spawns_or_copies() {
         let mut ui = sample();
         reset_events();
         let ops = ExternalLinkOps {
-            open_url: mock_open_url,
             copy_command: mock_copy_command,
             open_command_in_terminal: mock_open_terminal,
         };
-        open_task_external_with(
-            &mut ui,
-            "https://fictional.example/rumi/12",
-            ExternalOpenMode::Default,
-            &ops,
-        )
-        .unwrap();
-        assert_eq!(
-            take_events(),
-            vec!["url:https://fictional.example/rumi/12".to_string()]
-        );
-        assert_eq!(ui.toast, "已打开链接");
+        for mode in [ExternalOpenMode::Default, ExternalOpenMode::NewTerminal] {
+            open_task_external_with(&mut ui, "https://fictional.example/rumi/12", mode, &ops)
+                .unwrap();
+            assert!(take_events().is_empty());
+            assert!(ui.toast.contains("由终端打开"));
+            assert!(open_task_external_with(
+                &mut ui,
+                "https://fictional.example/\x1b]8;;",
+                mode,
+                &ops,
+            )
+            .is_err());
+            assert!(take_events().is_empty());
+        }
     }
 
     #[test]
@@ -2343,7 +2317,6 @@ mod tests {
         let mut ui = sample();
         reset_events();
         let ops = ExternalLinkOps {
-            open_url: mock_open_url,
             copy_command: mock_copy_command,
             open_command_in_terminal: mock_open_terminal,
         };
@@ -2366,7 +2339,6 @@ mod tests {
         let mut ui = sample();
         reset_events();
         let ops = ExternalLinkOps {
-            open_url: mock_open_url,
             copy_command: mock_copy_command,
             open_command_in_terminal: mock_open_terminal_fail,
         };
@@ -2392,7 +2364,6 @@ mod tests {
         let mut ui = sample();
         reset_events();
         let ops = ExternalLinkOps {
-            open_url: mock_open_url,
             copy_command: mock_copy_command,
             open_command_in_terminal: mock_open_terminal,
         };

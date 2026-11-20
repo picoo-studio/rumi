@@ -1,4 +1,10 @@
 //! terminal responsibility extracted from the event loop.
+//!
+//! External URL labels use OSC 8; rumi never launches their browser handler.
+//! VS Code (1.72+) and iTerm2 (3.1+) open them with Cmd+click on macOS.
+//! VS Code uses Alt+click instead when editor.multiCursorModifier is ctrlCmd.
+//! RUMI_NO_MOUSE=1 leaves all mouse events with the emulator (keyboard controls remain).
+//! Apple Terminal does not support OSC 8 short-label links; disabling capture cannot add it.
 
 use super::*;
 use ratatui::backend::Backend;
@@ -65,6 +71,7 @@ impl TerminalModes {
         &mut self,
         out: &mut impl Write,
         keyboard_enhancement: Option<KeyboardEnhancementFlags>,
+        mouse_capture: bool,
     ) -> io::Result<()> {
         self.alternate_screen = true;
         execute!(out, EnterAlternateScreen)?;
@@ -73,8 +80,10 @@ impl TerminalModes {
             execute!(out, PushKeyboardEnhancementFlags(flags))?;
         }
         execute!(out, Clear(ClearType::Purge))?;
-        self.mouse = true;
-        execute!(out, EnableMouseCapture)?;
+        if mouse_capture {
+            self.mouse = true;
+            execute!(out, EnableMouseCapture)?;
+        }
         self.bracketed_paste = true;
         execute!(out, EnableBracketedPaste)?;
         self.cursor_hidden = true;
@@ -132,7 +141,13 @@ impl RawTerm {
         let keyboard_enhancement = supports_keyboard_enhancement()
             .unwrap_or(false)
             .then(|| keyboard_flags(term_program.as_deref()));
-        modes.enter(&mut stdout, keyboard_enhancement)?;
+        // Native link handlers run in the emulator, not in our mouse event handler.
+        // RUMI_NO_MOUSE=1 keeps all clicks/selection there; keyboard navigation is unchanged.
+        modes.enter(
+            &mut stdout,
+            keyboard_enhancement,
+            std::env::var_os("RUMI_NO_MOUSE").as_deref() != Some(std::ffi::OsStr::new("1")),
+        )?;
         let terminal = Terminal::new(CrosstermBackend::new(stdout))?;
         Ok(Self {
             terminal,
@@ -200,4 +215,56 @@ fn emit_links<B: Backend + Write>(backend: &mut B, runs: &[LinkRun]) -> io::Resu
     }
     crossterm::queue!(backend, crossterm::cursor::RestorePosition)?;
     Write::flush(backend)
+}
+
+#[cfg(test)]
+pub(super) fn test_link_output(buffer: &Buffer, links: &[(Rect, String)]) -> String {
+    let runs = links
+        .iter()
+        .map(|(rect, uri)| (Some(uri.clone()), link_cells(buffer, *rect)))
+        .collect::<Vec<_>>();
+    let mut output = Vec::new();
+    let mut backend = CrosstermBackend::new(&mut output);
+    emit_links(&mut backend, &runs).unwrap();
+    String::from_utf8(output).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_capture_can_be_disabled_without_changing_other_modes() {
+        for mouse in [true, false] {
+            let mut modes = TerminalModes::default();
+            let mut output = Vec::new();
+            modes.enter(&mut output, None, mouse).unwrap();
+            assert_eq!(modes.mouse, mouse);
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(output.contains("\x1b[?1000h"), mouse);
+            assert!(output.contains("\x1b[?2004h"));
+            let mut restored = Vec::new();
+            modes.restore(&mut restored).unwrap();
+            let restored = String::from_utf8(restored).unwrap();
+            assert_eq!(restored.contains("\x1b[?1000l"), mouse);
+            assert!(restored.contains("\x1b[?2004l"));
+        }
+    }
+
+    #[test]
+    fn old_link_region_is_repainted_without_osc8_target() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 1));
+        buffer.set_string(0, 0, "plain label", ratatui::style::Style::default());
+        let mut output = Vec::new();
+        let mut backend = CrosstermBackend::new(&mut output);
+        emit_links(
+            &mut backend,
+            &[(None, link_cells(&buffer, Rect::new(0, 0, 11, 1)))],
+        )
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("\x1b]8;;\x1b\\"));
+        assert!(output.contains("plain label"));
+        assert!(!output.contains("https://"));
+    }
 }

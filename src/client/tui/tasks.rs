@@ -44,6 +44,7 @@ pub(super) struct State {
     detail: Rect,
     pane_mode: PaneMode,
     hits: Vec<(Rect, Action)>,
+    external_links: Vec<(Rect, String)>,
     answers: HashMap<(String, String), AnswerDraft>,
     optimistic_deleted: HashMap<String, u64>,
     last_answer: Option<crate::protocol::TaskAnswer>,
@@ -57,6 +58,35 @@ pub(super) struct State {
 
 fn external_link_style(palette: &crate::client::theme::Palette, base: Style) -> Style {
     base.fg(palette.mention).add_modifier(Modifier::UNDERLINED)
+}
+
+pub(super) fn screen_links(ui: &UiState, area: Rect) -> Vec<(Rect, String)> {
+    if ui.tasks.page != Page::Tasks || ui.tasks.merge.is_some() {
+        return Vec::new();
+    }
+    ui.tasks
+        .external_links
+        .iter()
+        .filter_map(|(rect, uri)| {
+            let rect = rect.intersection(area);
+            (!rect.is_empty()).then(|| (rect, uri.clone()))
+        })
+        .collect()
+}
+
+fn mark_external_spans(links: &mut Vec<(Rect, String)>, line: &Line<'_>, area: Rect, open: &str) {
+    if !super::term_links::is_external_url(open) || open.trim().chars().any(char::is_control) {
+        return;
+    }
+    let mut x = area.x;
+    for span in &line.spans {
+        let width =
+            (span.width().min(u16::MAX as usize) as u16).min(area.right().saturating_sub(x));
+        if width > 0 && span.style.add_modifier.contains(Modifier::UNDERLINED) {
+            links.push((Rect::new(x, area.y, width, 1), open.trim().to_string()));
+        }
+        x = x.saturating_add(width);
+    }
 }
 
 struct MergeForm {
@@ -801,6 +831,7 @@ fn tab_style(ui: &UiState, selected: bool) -> Style {
 
 pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<Rect> {
     ui.tasks.hits.clear();
+    ui.tasks.external_links.clear();
     let areas = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1813,10 +1844,18 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 let label = super::task_view::external_link_label(link);
                 let marker = format!(" · {label}");
                 if let Some(prefix) = text.strip_suffix(marker.as_str()) {
-                    lines.push(Line::from(vec![
+                    let line = Line::from(vec![
                         Span::styled(prefix.to_string(), style),
-                        Span::styled(marker, external_link_style(&ui.palette, style)),
-                    ]));
+                        Span::styled(" · ", style),
+                        Span::styled(label, external_link_style(&ui.palette, style)),
+                    ]);
+                    mark_external_spans(
+                        &mut ui.tasks.external_links,
+                        &line,
+                        Rect::new(list_area.x, list_area.y + i as u16, width as u16, 1),
+                        &link.open,
+                    );
+                    lines.push(line);
                     continue;
                 }
             }
@@ -2123,6 +2162,29 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 ));
                 continue;
             }
+            if let Detail::ExternalLink { label, open } = line {
+                let start = all_lines.len();
+                let indent = 2.min(width.saturating_sub(1));
+                for (row, spans) in paint::wrap_spans(
+                    vec![Span::styled(
+                        label.clone(),
+                        external_link_style(&ui.palette, Style::default()),
+                    )],
+                    width.saturating_sub(indent).max(1),
+                )
+                .into_iter()
+                .enumerate()
+                {
+                    let mut line = vec![Span::raw(paint::fit(
+                        if row == 0 { "- " } else { "  " },
+                        indent,
+                    ))];
+                    line.extend(spans);
+                    all_lines.push(Line::from(line));
+                }
+                all_answer_hits.push((start, all_lines.len(), Action::ExternalLink(open.clone())));
+                continue;
+            }
             let mut action = None;
             let rendered;
             let (text, mut style) = match line {
@@ -2157,14 +2219,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     (&rendered, Style::default().add_modifier(Modifier::BOLD))
                 }
                 Detail::Goal(t) => (t, Style::default().fg(ui.palette.mist)),
-                Detail::Addition { .. } | Detail::Evidence(_) => unreachable!(),
+                Detail::Addition { .. } | Detail::Evidence(_) | Detail::ExternalLink { .. } => {
+                    unreachable!()
+                }
                 Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),
                 Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
-                Detail::ExternalLink { label, open } => {
-                    rendered = format!("  {label}");
-                    action = Some((Action::ExternalLink(open.clone()), usize::MAX));
-                    (&rendered, external_link_style(&ui.palette, Style::default()))
-                }
                 Detail::FoldedSteps(count) => {
                     rendered = format!("│ {}. 已折叠{count}个步骤", " ".repeat(dot_column - 2));
                     (&rendered, Style::default().fg(ui.palette.dim))
@@ -2534,6 +2593,21 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         let end = end.min(ui.tasks.detail_scroll + height);
         if start < end {
             let y = start - ui.tasks.detail_scroll;
+            if let Action::ExternalLink(open) = &action {
+                for row in start..end {
+                    mark_external_spans(
+                        &mut ui.tasks.external_links,
+                        &lines[row],
+                        Rect::new(
+                            body_area.x,
+                            body_area.y + (row - ui.tasks.detail_scroll) as u16,
+                            body_area.width,
+                            1,
+                        ),
+                        open,
+                    );
+                }
+            }
             ui.tasks.hits.push((
                 Rect {
                     x: body_area.x,
@@ -3780,6 +3854,133 @@ fn submission_options(mut arg: &str) -> Result<(&str, SubmissionOpts), &'static 
 mod tests {
     use super::*;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn external_links_render_native_targets_only_on_label_cells() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let url = "https://fictional.example/project/pull/12";
+        for (mode, width, height) in [
+            (PaneMode::ListOnly, 220, 30),
+            (PaneMode::DetailOnly, 120, 60),
+            (PaneMode::Split, 400, 60),
+        ] {
+            let mut ui = super::super::tests::sample();
+            let mut card = task("fictional-link", "done");
+            card.title = "fictional".into();
+            card.external_links.push(crate::protocol::TaskExternalLink {
+                kind: "pr".into(),
+                label: "PR #12".into(),
+                r#ref: "12".into(),
+                open: url.into(),
+            });
+            ui.tasks.records = vec![card];
+            ui.tasks.page = Page::Tasks;
+            ui.tasks.pane_mode = mode;
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    layout(frame, &mut ui, frame.area());
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let links = super::super::term_links::screen_links(&ui, buffer.area);
+            assert_eq!(links.len(), if mode == PaneMode::Split { 2 } else { 1 });
+            for (rect, uri) in &links {
+                assert_eq!(uri, url);
+                let text = (rect.x..rect.right())
+                    .map(|x| buffer[(x, rect.y)].symbol())
+                    .collect::<String>();
+                assert_eq!(text, "PR #12");
+                for x in rect.x..rect.right() {
+                    assert!(buffer[(x, rect.y)].modifier.contains(Modifier::UNDERLINED));
+                }
+                for x in rect.x.saturating_sub(2)..rect.x {
+                    assert!(!buffer[(x, rect.y)].modifier.contains(Modifier::UNDERLINED));
+                }
+                assert!(!buffer[(rect.right(), rect.y)]
+                    .modifier
+                    .contains(Modifier::UNDERLINED));
+                if mode == PaneMode::DetailOnly {
+                    assert_eq!(buffer[(rect.x - 2, rect.y)].symbol(), "-");
+                    assert_eq!(buffer[(rect.x - 1, rect.y)].symbol(), " ");
+                }
+            }
+            let output = super::super::terminal::test_link_output(buffer, &links);
+            let osc8 = format!("\x1b]8;;{url}\x1b\\");
+            assert!(output.contains(&osc8));
+            assert!(output.contains("PR #12"));
+            assert!(!output.replace(&osc8, "").contains(url));
+
+            // A redraw with no links must remove stale screen marks.
+            ui.tasks.records[0].external_links.clear();
+            terminal
+                .draw(|frame| {
+                    layout(frame, &mut ui, frame.area());
+                })
+                .unwrap();
+            assert!(
+                super::super::term_links::screen_links(&ui, terminal.backend().buffer().area)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_external_links_keep_indentation_unstyled_and_commands_out_of_osc8() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut ui = super::super::tests::sample();
+        let mut card = task("fictional-wrap", "done");
+        let label = "虚构链接abcdefghijklmnopqrstuvwx";
+        card.external_links = vec![
+            crate::protocol::TaskExternalLink {
+                kind: "pr".into(),
+                label: label.into(),
+                r#ref: "12".into(),
+                open: "https://fictional.example/12".into(),
+            },
+            crate::protocol::TaskExternalLink {
+                kind: "copilot".into(),
+                label: "fictional command".into(),
+                r#ref: "fictional-session".into(),
+                open: "copilot --resume fictional-session".into(),
+            },
+        ];
+        ui.tasks.records = vec![card];
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
+        let mut terminal = Terminal::new(TestBackend::new(24, 80)).unwrap();
+        terminal
+            .draw(|frame| {
+                layout(frame, &mut ui, frame.area());
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let links = screen_links(&ui, buffer.area);
+        assert!(links.len() > 1);
+        let mut visible_label = String::new();
+        for (index, (rect, uri)) in links.iter().enumerate() {
+            assert_eq!(uri, "https://fictional.example/12");
+            assert_eq!(
+                buffer[(rect.x - 2, rect.y)].symbol(),
+                if index == 0 { "-" } else { " " }
+            );
+            assert!(!buffer[(rect.x - 2, rect.y)]
+                .modifier
+                .contains(Modifier::UNDERLINED));
+            assert!(!buffer[(rect.x - 1, rect.y)]
+                .modifier
+                .contains(Modifier::UNDERLINED));
+            let mut x = rect.x;
+            while x < rect.right() {
+                let symbol = buffer[(x, rect.y)].symbol();
+                visible_label.push_str(symbol);
+                x += unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16;
+            }
+        }
+        assert_eq!(visible_label, label);
+    }
 
     #[test]
     fn manual_continue_tui_entry_opens_editable_same_card_draft() {
