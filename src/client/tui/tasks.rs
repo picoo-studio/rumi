@@ -55,6 +55,10 @@ pub(super) struct State {
     detail_cache_incremental_appends: u64,
 }
 
+fn external_link_style(palette: &crate::client::theme::Palette, base: Style) -> Style {
+    base.fg(palette.mention).add_modifier(Modifier::UNDERLINED)
+}
+
 struct MergeForm {
     ids: Vec<String>,
     choice: usize,
@@ -143,6 +147,8 @@ enum Action {
     MergeGoal(usize),
     MergeSubmit,
     MergeCancel,
+    ExternalLink(String),
+    ExternalLinkTerminal(String),
 }
 
 const PENDING_FILTERS: [(&str, Option<&str>); 6] = [
@@ -1780,7 +1786,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             }
             suffix.push(task_one_line_status(task));
             if let Some(link) = task.external_links.first() {
-                suffix.push(link.open.clone());
+                suffix.push(super::task_view::external_link_label(link));
             }
             let row_body = if suffix.is_empty() {
                 crate::agent::copilot::one_line(&task.title)
@@ -1802,10 +1808,19 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 row_body
             );
             row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
-            lines.push(Line::from(Span::styled(
-                text,
-                row_style(&ui.palette, selected || marked, &task.status),
-            )));
+            let style = row_style(&ui.palette, selected || marked, &task.status);
+            if let Some(link) = task.external_links.first() {
+                let label = super::task_view::external_link_label(link);
+                let marker = format!(" · {label}");
+                if let Some(prefix) = text.strip_suffix(marker.as_str()) {
+                    lines.push(Line::from(vec![
+                        Span::styled(prefix.to_string(), style),
+                        Span::styled(marker, external_link_style(&ui.palette, style)),
+                    ]));
+                    continue;
+                }
+            }
+            lines.push(Line::from(Span::styled(text, style)));
         }
         let list_len = rows.len();
         frame.render_widget(
@@ -2145,6 +2160,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 Detail::Addition { .. } | Detail::Evidence(_) => unreachable!(),
                 Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),
                 Detail::Meta(t) => (t, Style::default().fg(ui.palette.dim)),
+                Detail::ExternalLink { label, open } => {
+                    rendered = format!("  {label}");
+                    action = Some((Action::ExternalLink(open.clone()), usize::MAX));
+                    (&rendered, external_link_style(&ui.palette, Style::default()))
+                }
                 Detail::FoldedSteps(count) => {
                     rendered = format!("│ {}. 已折叠{count}个步骤", " ".repeat(dot_column - 2));
                     (&rendered, Style::default().fg(ui.palette.dim))
@@ -2452,6 +2472,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     };
     let height = body_area.height as usize;
     let mut controls = Vec::new();
+    let command_link = task
+        .external_links
+        .first()
+        .filter(|link| !super::term_links::is_external_url(&link.open))
+        .map(|link| link.open.clone());
     if has_evidence {
         controls.push((
             Action::ToggleEvidence,
@@ -2464,6 +2489,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     }
     if ui.tasks.goal_toggle && expanded {
         controls.push((Action::ToggleGoal, "收起目标 e"));
+    }
+    if let Some(open) = command_link {
+        controls.push((Action::ExternalLinkTerminal(open), "新终端打开 o"));
     }
     let mut spans = Vec::new();
     let mut x = 0u16;
@@ -3059,6 +3087,17 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
 
 /// Tasks 页 Enter：预约行或定时来源的任务 → 打开 Cron 页。返回 true = 已处理。
 pub(super) fn enter_key(ui: &mut UiState) -> bool {
+    if let Some(open) = ui
+        .tasks
+        .selected_task()
+        .and_then(|task| task.external_links.first())
+        .map(|link| link.open.clone())
+    {
+        if let Err(error) = super::term_links::open_task_external(ui, &open) {
+            ui.toast = error;
+        }
+        return true;
+    }
     let Some(cron) = ui
         .tasks
         .selected_task()
@@ -3069,6 +3108,21 @@ pub(super) fn enter_key(ui: &mut UiState) -> bool {
     };
     super::cron::open(ui, Some(&cron));
     true
+}
+
+pub(super) fn open_external_in_terminal_key(ui: &mut UiState) {
+    let Some(open) = ui
+        .tasks
+        .selected_task()
+        .and_then(|task| task.external_links.first())
+        .map(|link| link.open.clone())
+    else {
+        ui.toast = "任务没有外部链接".into();
+        return;
+    };
+    if let Err(error) = super::term_links::open_task_external_in_terminal(ui, &open) {
+        ui.toast = error;
+    }
 }
 
 /// 跳到 Tasks 页并选中任务（Cron 页 Enter）。
@@ -3256,6 +3310,16 @@ pub(super) fn click_modified(
             focus_answer(ui, index);
         }
         Some(Action::AnswerSubmit) => submit_answer(ui, net),
+        Some(Action::ExternalLink(open)) => {
+            if let Err(error) = super::term_links::open_task_external(ui, &open) {
+                ui.toast = error;
+            }
+        }
+        Some(Action::ExternalLinkTerminal(open)) => {
+            if let Err(error) = super::term_links::open_task_external_in_terminal(ui, &open) {
+                ui.toast = error;
+            }
+        }
         Some(Action::MergeGoal(_) | Action::MergeSubmit | Action::MergeCancel) => {}
         None => return ui.tasks.page == Page::Tasks && ui.tasks.page_area.contains((x, y).into()),
     }

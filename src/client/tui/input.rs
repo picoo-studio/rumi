@@ -474,6 +474,10 @@ fn room_key_tracked(
                 tasks::continue_key(ui);
                 return false;
             }
+            KeyCode::Char('o' | 'O') if key.modifiers.is_empty() => {
+                tasks::open_external_in_terminal_key(ui);
+                return false;
+            }
             KeyCode::Char(' ') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 tasks::toggle_key(ui, net_tx);
                 return false;

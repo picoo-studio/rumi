@@ -79,6 +79,7 @@ pub(super) enum Detail {
     },
     Progress(String),
     Body(String),
+    ExternalLink { label: String, open: String },
     Meta(String),
     StepsStart,
     Step(StepStatus, String),
@@ -87,6 +88,27 @@ pub(super) enum Detail {
     AnswerInput,
     AnswerSubmit,
     Blank,
+}
+
+pub(super) fn external_link_label(link: &crate::protocol::TaskExternalLink) -> String {
+    let label = link.label.trim();
+    if !label.is_empty() {
+        return label.to_string();
+    }
+    match link.kind.as_str() {
+        "copilot" => "Copilot 会话".into(),
+        "aide" => "AIDE 会话".into(),
+        "pr" => {
+            let id = link.r#ref.trim();
+            if id.is_empty() {
+                "PR".into()
+            } else {
+                format!("PR #{id}")
+            }
+        }
+        "branch" => "分支".into(),
+        _ => "外部链接".into(),
+    }
 }
 
 fn task_ended(task: &Task) -> bool {
@@ -733,10 +755,10 @@ pub(super) fn detail(
     if !task.external_links.is_empty() {
         out.push(Detail::Meta("外部链接：".into()));
         for link in &task.external_links {
-            out.push(Detail::Body(format!(
-                "  [{}] {} ({}) -> {}",
-                link.kind, link.label, link.r#ref, link.open
-            )));
+            out.push(Detail::ExternalLink {
+                label: external_link_label(link),
+                open: link.open.clone(),
+            });
         }
     }
     out.push(Detail::Meta(format!(
@@ -744,6 +766,47 @@ pub(super) fn detail(
         task.from, task.id
     )));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_task() -> Task {
+        serde_json::from_value(serde_json::json!({
+            "id": "fictional-task",
+            "job_id": "fictional-task",
+            "scope": "room",
+            "peer": null,
+            "from": "alice",
+            "runner": "worker",
+            "title": "fictional title",
+            "status": "running",
+            "result": "",
+            "updated_ms": 1
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn external_link_label_uses_short_name() {
+        let mut task = sample_task();
+        task.external_links.push(crate::protocol::TaskExternalLink {
+            kind: "pr".into(),
+            label: String::new(),
+            r#ref: "12".into(),
+            open: "https://fictional.example/project/pull/12".into(),
+        });
+        let rows = detail(&task, &[], None, "just-now");
+        let links: Vec<_> = rows
+            .into_iter()
+            .filter_map(|row| match row {
+                Detail::ExternalLink { label, open } => Some((label, open)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, vec![("PR #12".into(), "https://fictional.example/project/pull/12".into())]);
+    }
 }
 
 /// 空格：运行中→暂停；paused/blocked→继续；planned/queued→启动；cancelled→重启。

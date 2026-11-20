@@ -1,6 +1,7 @@
 //! 终端词条第一阶段：聊天正文里的选项/说明/异常链接、回复绑定、说明抽屉。
 
 use std::time::{Duration, Instant};
+use std::{process::Command, process::Stdio};
 
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -26,6 +27,154 @@ const OPTION_SEP: &str = "　";
 const DRAWER_DEPTH: usize = 2;
 const ACTIVE_QUESTIONS: usize = 2;
 const CONFIRM_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+enum ExternalOpenMode {
+    Default,
+    NewTerminal,
+}
+
+struct ExternalLinkOps {
+    open_url: fn(&str) -> Result<(), String>,
+    copy_command: fn(&str) -> Result<(), String>,
+    open_command_in_terminal: fn(&str) -> Result<(), String>,
+}
+
+const EXTERNAL_LINK_OPS: ExternalLinkOps = ExternalLinkOps {
+    open_url: open_url_system,
+    copy_command: copy_command_clipboard,
+    open_command_in_terminal: open_command_new_terminal,
+};
+
+pub(super) fn is_external_url(open: &str) -> bool {
+    let value = open.trim();
+    value.starts_with("http://")
+        || value.starts_with("https://")
+        || value.starts_with("ws://")
+        || value.starts_with("wss://")
+}
+
+pub(super) fn open_task_external(ui: &mut UiState, open: &str) -> Result<(), String> {
+    open_task_external_with(ui, open, ExternalOpenMode::Default, &EXTERNAL_LINK_OPS)
+}
+
+pub(super) fn open_task_external_in_terminal(ui: &mut UiState, open: &str) -> Result<(), String> {
+    open_task_external_with(ui, open, ExternalOpenMode::NewTerminal, &EXTERNAL_LINK_OPS)
+}
+
+fn open_task_external_with(
+    ui: &mut UiState,
+    open: &str,
+    mode: ExternalOpenMode,
+    ops: &ExternalLinkOps,
+) -> Result<(), String> {
+    let value = open.trim();
+    if value.is_empty() {
+        return Err("外部链接为空".into());
+    }
+    if is_external_url(value) {
+        (ops.open_url)(value)?;
+        ui.toast = "已打开链接".into();
+        return Ok(());
+    }
+    match mode {
+        ExternalOpenMode::Default => {
+            (ops.copy_command)(value)?;
+            ui.toast = "已复制命令".into();
+            Ok(())
+        }
+        ExternalOpenMode::NewTerminal => match (ops.open_command_in_terminal)(value) {
+            Ok(()) => {
+                ui.toast = "已在新终端窗口打开".into();
+                Ok(())
+            }
+            Err(error) => {
+                (ops.copy_command)(value)?;
+                ui.toast = format!("未找到可用终端，已复制命令：{error}");
+                Ok(())
+            }
+        },
+    }
+}
+
+fn spawn_command(program: &str, args: &[&str]) -> Result<(), String> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("启动 {program} 失败: {error}"))
+}
+
+#[cfg(target_os = "macos")]
+fn open_url_system(url: &str) -> Result<(), String> {
+    spawn_command("open", &[url])
+}
+
+#[cfg(target_os = "linux")]
+fn open_url_system(url: &str) -> Result<(), String> {
+    spawn_command("xdg-open", &[url])
+}
+
+#[cfg(target_os = "windows")]
+fn open_url_system(url: &str) -> Result<(), String> {
+    spawn_command("cmd", &["/C", "start", "", url])
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn open_url_system(_: &str) -> Result<(), String> {
+    Err("当前系统不支持打开链接".into())
+}
+
+fn copy_command_clipboard(command: &str) -> Result<(), String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("无法打开剪贴板: {e}"))?;
+    clipboard
+        .set_text(command.to_string())
+        .map_err(|e| format!("复制命令失败: {e}"))
+}
+
+#[cfg(target_os = "macos")]
+fn open_command_new_terminal(command: &str) -> Result<(), String> {
+    let escaped = command.replace('\\', "\\\\").replace('\"', "\\\"");
+    let script = format!("tell application \"Terminal\" to do script \"{escaped}\"");
+    let args = [
+        "-e",
+        "tell application \"Terminal\" to activate",
+        "-e",
+        script.as_str(),
+    ];
+    spawn_command("osascript", &args)
+}
+
+#[cfg(target_os = "linux")]
+fn open_command_new_terminal(command: &str) -> Result<(), String> {
+    let candidates: &[(&str, &[&str])] = &[
+        ("x-terminal-emulator", &["-e", "sh", "-lc", command]),
+        ("gnome-terminal", &["--", "sh", "-lc", command]),
+        ("konsole", &["-e", "sh", "-lc", command]),
+        ("alacritty", &["-e", "sh", "-lc", command]),
+    ];
+    for (program, args) in candidates {
+        if spawn_command(program, args).is_ok() {
+            return Ok(());
+        }
+    }
+    Err("未检测到可用终端".into())
+}
+
+#[cfg(target_os = "windows")]
+fn open_command_new_terminal(command: &str) -> Result<(), String> {
+    spawn_command("cmd", &["/C", "start", "cmd", "/K", command])
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn open_command_new_terminal(_: &str) -> Result<(), String> {
+    Err("当前系统不支持新开终端".into())
+}
 
 struct Confirmation {
     target: TermTarget,
@@ -2046,6 +2195,7 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use std::sync::{Mutex, OnceLock};
 
     const SOURCE: &str = "0123456789abcdef0123456789abcdef";
 
@@ -2127,5 +2277,136 @@ mod tests {
 
     fn press(ui: &mut UiState, code: KeyCode) {
         assert!(key(ui, KeyEvent::new(code, KeyModifiers::NONE), None));
+    }
+
+    fn events() -> &'static Mutex<Vec<String>> {
+        static EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+        EVENTS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    fn reset_events() {
+        events().lock().unwrap().clear();
+    }
+
+    fn take_events() -> Vec<String> {
+        std::mem::take(&mut *events().lock().unwrap())
+    }
+
+    fn mock_open_url(url: &str) -> Result<(), String> {
+        events().lock().unwrap().push(format!("url:{url}"));
+        Ok(())
+    }
+
+    fn mock_copy_command(command: &str) -> Result<(), String> {
+        events().lock().unwrap().push(format!("copy:{command}"));
+        Ok(())
+    }
+
+    fn mock_open_terminal(command: &str) -> Result<(), String> {
+        events().lock().unwrap().push(format!("terminal:{command}"));
+        Ok(())
+    }
+
+    fn mock_open_terminal_fail(command: &str) -> Result<(), String> {
+        events()
+            .lock()
+            .unwrap()
+            .push(format!("terminal_fail:{command}"));
+        Err("fictional terminal missing".into())
+    }
+
+    #[test]
+    fn external_url_default_open_uses_browser() {
+        let mut ui = sample();
+        reset_events();
+        let ops = ExternalLinkOps {
+            open_url: mock_open_url,
+            copy_command: mock_copy_command,
+            open_command_in_terminal: mock_open_terminal,
+        };
+        open_task_external_with(
+            &mut ui,
+            "https://fictional.example/rumi/12",
+            ExternalOpenMode::Default,
+            &ops,
+        )
+        .unwrap();
+        assert_eq!(
+            take_events(),
+            vec!["url:https://fictional.example/rumi/12".to_string()]
+        );
+        assert_eq!(ui.toast, "已打开链接");
+    }
+
+    #[test]
+    fn external_command_default_copies_command() {
+        let mut ui = sample();
+        reset_events();
+        let ops = ExternalLinkOps {
+            open_url: mock_open_url,
+            copy_command: mock_copy_command,
+            open_command_in_terminal: mock_open_terminal,
+        };
+        open_task_external_with(
+            &mut ui,
+            "rumi aide show fictional-session --since 42",
+            ExternalOpenMode::Default,
+            &ops,
+        )
+        .unwrap();
+        assert_eq!(
+            take_events(),
+            vec!["copy:rumi aide show fictional-session --since 42".to_string()]
+        );
+        assert_eq!(ui.toast, "已复制命令");
+    }
+
+    #[test]
+    fn external_command_new_terminal_fallback_copies_command() {
+        let mut ui = sample();
+        reset_events();
+        let ops = ExternalLinkOps {
+            open_url: mock_open_url,
+            copy_command: mock_copy_command,
+            open_command_in_terminal: mock_open_terminal_fail,
+        };
+        open_task_external_with(
+            &mut ui,
+            "copilot --resume fictional-thread",
+            ExternalOpenMode::NewTerminal,
+            &ops,
+        )
+        .unwrap();
+        assert_eq!(
+            take_events(),
+            vec![
+                "terminal_fail:copilot --resume fictional-thread".to_string(),
+                "copy:copilot --resume fictional-thread".to_string()
+            ]
+        );
+        assert!(ui.toast.contains("未找到可用终端，已复制命令"));
+    }
+
+    #[test]
+    fn external_command_new_terminal_opens_when_available() {
+        let mut ui = sample();
+        reset_events();
+        let ops = ExternalLinkOps {
+            open_url: mock_open_url,
+            copy_command: mock_copy_command,
+            open_command_in_terminal: mock_open_terminal,
+        };
+        open_task_external_with(
+            &mut ui,
+            "rumi jobs show fictional-job",
+            ExternalOpenMode::NewTerminal,
+            &ops,
+        )
+        .unwrap();
+        assert_eq!(
+            take_events(),
+            vec!["terminal:rumi jobs show fictional-job".to_string()]
+        );
+        assert_eq!(ui.toast, "已在新终端窗口打开");
     }
 }
