@@ -529,6 +529,36 @@ fn label(status: &str) -> &str {
     }
 }
 
+fn sanitize_detail_title(raw: &str, task: &Task) -> String {
+    let mut parts = raw.split(" · ");
+    let Some(first) = parts.next() else {
+        return raw.to_string();
+    };
+    let result = task.result.trim();
+    let runner = task.runner.trim();
+    let mut out = vec![first.to_string()];
+    for part in parts {
+        let item = part.trim();
+        if !result.is_empty() && item == result {
+            continue;
+        }
+        if !runner.is_empty()
+            && (item == format!("@{runner}") || item == format!("agent: {runner}"))
+        {
+            continue;
+        }
+        if item == "基础信息" {
+            continue;
+        }
+        out.push(part.to_string());
+    }
+    if out.len() == 1 {
+        out[0].clone()
+    } else {
+        out.join(" · ")
+    }
+}
+
 /// 终态：已结束、不会再自己动的任务。blocked 仍等人，不算。
 fn finished(status: &str) -> bool {
     matches!(
@@ -1613,7 +1643,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             (columns[0], columns[2])
         }
         PaneMode::ListOnly => (content, Rect::default()),
-        PaneMode::DetailOnly => (Rect::default(), content),
+        PaneMode::DetailOnly => (Rect::default(), fullscreen_detail_column(content)),
     };
     let detail_column = Rect {
         y: detail_column.y + detail_column.height.min(1),
@@ -1677,7 +1707,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                             list_area.width.saturating_sub(2),
                             1,
                         ));
-                        lines.push(Line::default());
+                        // 兜底渲染“待开始”，即使 secondary tabs 空间不足也不让首行丢失标题。
+                        lines.push(Line::from(Span::styled(
+                            format!("  {name}"),
+                            Style::default().fg(ui.palette.dim),
+                        )));
                         continue;
                     }
                     let mut spans = vec![Span::styled(
@@ -2103,7 +2137,10 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                         .add_modifier(Modifier::BOLD),
                 ),
                 Detail::Body(t) => (t, Style::default()),
-                Detail::Title(t) => (t, Style::default().add_modifier(Modifier::BOLD)),
+                Detail::Title(t) => {
+                    rendered = sanitize_detail_title(t, task);
+                    (&rendered, Style::default().add_modifier(Modifier::BOLD))
+                }
                 Detail::Goal(t) => (t, Style::default().fg(ui.palette.mist)),
                 Detail::Addition { .. } | Detail::Evidence(_) => unreachable!(),
                 Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),
@@ -2512,6 +2549,17 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.detail_scroll,
         &ui.palette,
     );
+}
+
+fn fullscreen_detail_column(content: Rect) -> Rect {
+    if content.width < 48 {
+        return content;
+    }
+    let gutter = (content.width / 24).clamp(2, 8);
+    let usable = content.width.saturating_sub(gutter.saturating_mul(2));
+    let width = usable.min(132).max(24);
+    let x = content.x + (content.width.saturating_sub(width)) / 2;
+    Rect { x, width, ..content }
 }
 
 fn answer_key(ui: &UiState) -> Option<(String, String)> {
@@ -6269,6 +6317,8 @@ mod tests {
         assert!(!ui.tasks.detail.is_empty());
         assert!(ui.tasks.agent_bar.is_empty());
         assert!(ui.tasks.detail.width > split_detail.width);
+        assert!(ui.tasks.detail.x > ui.tasks.page_area.x);
+        assert!(ui.tasks.detail.right() < ui.tasks.page_area.right());
         assert!(!text(&terminal).contains("Executor:"));
 
         ui.tasks.detail_scroll = ui.tasks.detail_max;
