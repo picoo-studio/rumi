@@ -1004,6 +1004,14 @@ fn task_execution_label(ui: &UiState, task: &Task) -> Option<String> {
     Some(format!("{owner}({device})"))
 }
 
+fn task_one_line_status(task: &Task) -> String {
+    if task.result.trim().is_empty() {
+        task.status.clone()
+    } else {
+        crate::agent::copilot::one_line(task.result.trim())
+    }
+}
+
 fn task_runner_agent(task: &Task) -> String {
     crate::protocol::device_agent_parts(&task.runner)
         .map(|(_, _, agent)| agent.trim().to_string())
@@ -1732,6 +1740,23 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             // Reserve a title cell even when metadata fills a narrow pane.
             let prefix_width =
                 width.saturating_sub(unicode_width::UnicodeWidthStr::width(context.as_str()) + 2);
+            let mut suffix = Vec::new();
+            if let Some(executor) = task_execution_label(ui, task) {
+                suffix.push(executor);
+            }
+            suffix.push(task_one_line_status(task));
+            if let Some(link) = task.external_links.first() {
+                suffix.push(link.open.clone());
+            }
+            let row_body = if suffix.is_empty() {
+                crate::agent::copilot::one_line(&task.title)
+            } else {
+                format!(
+                    "{} · {}",
+                    crate::agent::copilot::one_line(&task.title),
+                    suffix.join(" · ")
+                )
+            };
             let text = format!(
                 "{}{} {}",
                 if prefix_width == 0 {
@@ -1740,7 +1765,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     paint::fit(&prefix, prefix_width)
                 },
                 context,
-                crate::agent::copilot::one_line(&task.title)
+                row_body
             );
             row_hit(ui, list_area, i as u16, Action::Select(task.id.clone()));
             lines.push(Line::from(Span::styled(
@@ -4873,6 +4898,7 @@ mod tests {
             no_go: Vec::new(),
             acceptance: Vec::new(),
             acceptance_result: Vec::new(),
+            external_links: Vec::new(),
             cron: String::new(),
             confirmation: None,
             iteration: None,
@@ -9616,6 +9642,7 @@ mod boundary_tests {
             no_go: Vec::new(),
             acceptance: Vec::new(),
             acceptance_result: Vec::new(),
+            external_links: Vec::new(),
             cron: String::new(),
             confirmation: None,
             iteration: None,

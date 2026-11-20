@@ -1293,6 +1293,8 @@ pub struct Task {
     pub acceptance: Vec<String>,
     #[serde(default)]
     pub acceptance_result: Vec<AcceptanceResult>,
+    #[serde(default)]
+    pub external_links: Vec<TaskExternalLink>,
     /// 定时任务 id（source=cron 时）；其它来源为空。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cron: String,
@@ -1300,6 +1302,19 @@ pub struct Task {
     pub confirmation: Option<TaskConfirmation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iteration: Option<TaskIteration>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskExternalLink {
+    /// copilot / aide / pr / branch / other
+    pub kind: String,
+    /// External id, e.g. submission/session/PR number/branch name.
+    pub r#ref: String,
+    /// Openable URL or command.
+    pub open: String,
+    /// Human-friendly label.
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -228,6 +228,7 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
                 no_go: Vec::new(),
                 acceptance: Vec::new(),
                 acceptance_result: Vec::new(),
+                external_links: Vec::new(),
                 cron: String::new(),
                 confirmation: None,
                 iteration: Some(crate::protocol::TaskIteration {

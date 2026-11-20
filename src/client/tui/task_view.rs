@@ -815,6 +815,15 @@ pub(super) fn detail(
             task.depends_on.join(", ")
         )));
     }
+    if !task.external_links.is_empty() {
+        out.push(Detail::Meta("外部链接：".into()));
+        for link in &task.external_links {
+            out.push(Detail::Body(format!(
+                "  [{}] {} ({}) -> {}",
+                link.kind, link.label, link.r#ref, link.open
+            )));
+        }
+    }
     out.push(Detail::Meta(format!(
         "{} · 更新 {updated} · {}",
         task.from, task.id
@@ -881,6 +890,7 @@ mod tests {
             no_go: Vec::new(),
             acceptance: Vec::new(),
             acceptance_result: Vec::new(),
+            external_links: Vec::new(),
             cron: String::new(),
             confirmation: None,
             iteration: None,

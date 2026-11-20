@@ -193,6 +193,163 @@ fn bind_aide_session_ids(rec: &mut TaskRecord) {
     }
 }
 
+fn maybe_push_external_link(
+    links: &mut Vec<crate::protocol::TaskExternalLink>,
+    mut link: crate::protocol::TaskExternalLink,
+) {
+    link.kind = link.kind.trim().to_lowercase();
+    link.r#ref = link.r#ref.trim().to_string();
+    link.open = link.open.trim().to_string();
+    link.label = link.label.trim().to_string();
+    if link.kind.is_empty() || link.r#ref.is_empty() || link.open.is_empty() {
+        return;
+    }
+    if !links.iter().any(|existing| {
+        existing.kind == link.kind
+            && existing.r#ref == link.r#ref
+            && existing.open == link.open
+            && existing.label == link.label
+    }) {
+        links.push(link);
+    }
+}
+
+fn aide_session_jump_links(text: &str) -> std::collections::HashMap<String, String> {
+    let mut links = std::collections::HashMap::new();
+    for token in text.split_whitespace().map(|token| {
+        token.trim_matches(|ch: char| matches!(ch, ')' | ']' | '}' | '，' | '。' | '"' | '\''))
+    }) {
+        if !token.starts_with("https://aide.maxiot.com/") {
+            continue;
+        }
+        let Some((_, query)) = token.split_once('?') else {
+            continue;
+        };
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if key == "sessionId" && !value.is_empty() {
+                links
+                    .entry(value.to_string())
+                    .or_insert_with(|| token.to_string());
+            }
+        }
+    }
+    links
+}
+
+fn detect_url_links(text: &str) -> Vec<crate::protocol::TaskExternalLink> {
+    let mut links = Vec::new();
+    for token in text.split_whitespace() {
+        let url =
+            token.trim_matches(|ch: char| matches!(ch, ')' | ']' | '}' | '，' | '。' | '"' | '\''));
+        if !(url.starts_with("http://")
+            || url.starts_with("https://")
+            || url.starts_with("ws://")
+            || url.starts_with("wss://"))
+        {
+            continue;
+        }
+        let open = redact_sensitive_url(url);
+        let (kind, label, r#ref) = if open.starts_with("ws://") || open.starts_with("wss://") {
+            (
+                "aide".to_string(),
+                "AIDE magic-link".to_string(),
+                open.clone(),
+            )
+        } else if let Some((_, id)) = url.split_once("/pull/") {
+            (
+                "pr".to_string(),
+                "PR".to_string(),
+                id.split(['/', '?', '#']).next().unwrap_or(url).to_string(),
+            )
+        } else if url.contains("/tree/") || url.contains("/compare/") {
+            let branch = url
+                .rsplit('/')
+                .next()
+                .unwrap_or(url)
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(url)
+                .to_string();
+            ("branch".to_string(), "分支".to_string(), branch)
+        } else {
+            ("other".to_string(), "外部链接".to_string(), url.to_string())
+        };
+        maybe_push_external_link(
+            &mut links,
+            crate::protocol::TaskExternalLink {
+                kind,
+                r#ref,
+                open,
+                label,
+            },
+        );
+    }
+    links
+}
+
+fn redact_sensitive_url(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let sensitive = query.split('&').any(|pair| {
+        let key = pair
+            .split_once('=')
+            .map(|(key, _)| key)
+            .unwrap_or(pair)
+            .to_ascii_lowercase();
+        ["token", "secret", "sig", "signature", "auth", "key"]
+            .iter()
+            .any(|needle| key.contains(needle))
+    });
+    if sensitive {
+        base.to_string()
+    } else {
+        url.to_string()
+    }
+}
+
+fn auto_register_external_links(rec: &mut TaskRecord, ev: &JobEvent) {
+    if !ev.id.is_empty() {
+        let reference = if ev.submission_id.is_empty() {
+            ev.id.to_string()
+        } else {
+            ev.submission_id.to_string()
+        };
+        maybe_push_external_link(
+            &mut rec.external_links,
+            crate::protocol::TaskExternalLink {
+                kind: "copilot".into(),
+                r#ref: reference,
+                open: format!("rumi jobs show {}", ev.id),
+                label: "Copilot 续看".into(),
+            },
+        );
+    }
+    let aide_jump = aide_session_jump_links(&rec.goal);
+    for session in &rec.aide_sessions {
+        let open = aide_jump
+            .get(&session.session_id)
+            .cloned()
+            .unwrap_or_else(|| format!("rumi aide show {} --since 0", session.session_id));
+        maybe_push_external_link(
+            &mut rec.external_links,
+            crate::protocol::TaskExternalLink {
+                kind: "aide".into(),
+                r#ref: session.session_id.clone(),
+                open,
+                label: "AIDE 会话".into(),
+            },
+        );
+    }
+    for link in detect_url_links(ev.text)
+        .into_iter()
+        .chain(detect_url_links(ev.result))
+    {
+        maybe_push_external_link(&mut rec.external_links, link);
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
@@ -298,6 +455,8 @@ pub struct TaskRecord {
     pub(crate) checkpoint: crate::agent::job_loop::Checkpoint,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aide_sessions: Vec<crate::evidence::AideSession>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_links: Vec<crate::protocol::TaskExternalLink>,
     pub source: TaskSource,
     pub status: TaskStatus,
     pub kind: TaskKind,
@@ -522,6 +681,11 @@ pub fn save(data: &Path, rec: &TaskRecord) -> std::io::Result<()> {
                 rec.aide_sessions.push(session);
             }
         }
+        let incoming_links = std::mem::take(&mut rec.external_links);
+        rec.external_links = previous.external_links;
+        for link in incoming_links {
+            maybe_push_external_link(&mut rec.external_links, link);
+        }
     }
     save_snapshot(data, rec)
 }
@@ -598,6 +762,19 @@ pub(crate) fn bind_aide(
     for session in sessions {
         crate::evidence::aide::merge(&mut rec.aide_sessions, session.clone());
     }
+    save_snapshot(data, rec)
+}
+
+pub(crate) fn add_external_link(
+    data: &Path,
+    id: &str,
+    link: crate::protocol::TaskExternalLink,
+) -> std::io::Result<()> {
+    let _lock = snapshot_lock(data, id)?;
+    let mut rec = super::cache::fresh_record(data, id)
+        .unwrap_or_else(|| load_disk(data, id))
+        .ok_or_else(|| std::io::Error::other("任务不存在"))?;
+    maybe_push_external_link(&mut rec.external_links, link);
     save_snapshot(data, rec)
 }
 
@@ -1569,6 +1746,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         ..TaskRecord::default()
     });
     bind_aide_session_ids(&mut rec);
+    auto_register_external_links(&mut rec, ev);
     if !rec.jobs.iter().any(|j| j == ev.id) {
         rec.jobs.push(ev.id.to_string());
         link(data, ev.id, &id);
@@ -2307,6 +2485,7 @@ fn view_in_repo(
             task.no_go = rec.no_go.clone();
             task.acceptance = rec.acceptance.clone();
             task.acceptance_result = rec.acceptance_result.clone();
+            task.external_links = rec.external_links.clone();
             task.confirmation = rec.confirmation.clone();
             task.iteration = rec.iteration.or(task.iteration);
             task.execution_device = rec.execution_device.clone();
@@ -2399,6 +2578,7 @@ fn view_in_repo(
             no_go: Vec::new(),
             acceptance: Vec::new(),
             acceptance_result: Vec::new(),
+            external_links: Vec::new(),
             cron: String::new(),
             confirmation: None,
             iteration: Some(crate::protocol::TaskIteration {
@@ -2481,6 +2661,12 @@ mod tests {
             r#"{"id":"merge-fiction","checkpoint":{"pending":42}}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn legacy_record_without_external_links_defaults_to_empty() {
+        let record: TaskRecord = serde_json::from_str(r#"{"id":"legacy-fiction"}"#).unwrap();
+        assert!(record.external_links.is_empty());
     }
 
     fn tmp(name: &str) -> PathBuf {
@@ -2856,6 +3042,14 @@ mod tests {
         );
         assert!(rec.aide_sessions[0].conclusion.is_empty());
         assert!(rec.aide_sessions[0].document_paths.is_empty());
+        assert!(rec.external_links.iter().any(|link| {
+            link.kind == "copilot"
+                && link.r#ref == first.id
+                && link.open == format!("rumi jobs show {}", first.id)
+        }));
+        assert!(rec.external_links.iter().any(|link| {
+            link.kind == "aide" && link.r#ref == "SES_1" && link.open.contains("sessionId=SES_1")
+        }));
 
         let mut second = ev("aide-round-2", "aide-root", "inflight", "task");
         second.text =

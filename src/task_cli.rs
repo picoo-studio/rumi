@@ -27,6 +27,11 @@ struct Opts {
     question_id: Option<String>,
     version: Option<String>,
     submission_id: Option<String>,
+    link_kind: Option<String>,
+    link_ref: Option<String>,
+    link_url: Option<String>,
+    link_label: Option<String>,
+    done_limit: usize,
     json: bool,
     para: Option<crate::jobs::filing::Para>,
     bucket: Option<String>,
@@ -48,6 +53,11 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
         question_id: None,
         version: None,
         submission_id: None,
+        link_kind: None,
+        link_ref: None,
+        link_url: None,
+        link_label: None,
+        done_limit: 10,
         json: false,
         para: None,
         bucket: None,
@@ -79,6 +89,14 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
             "--bucket" => val("--bucket").map(|v| opts.bucket = Some(v)),
             "--from" => val("--from").map(|v| opts.from = Some(v)),
             "--submission-id" => val("--submission-id").map(|v| opts.submission_id = Some(v)),
+            "--kind" => val("--kind").map(|v| opts.link_kind = Some(v)),
+            "--ref" => val("--ref").map(|v| opts.link_ref = Some(v)),
+            "--url" => val("--url").map(|v| opts.link_url = Some(v)),
+            "--label" => val("--label").map(|v| opts.link_label = Some(v)),
+            "--done" => val("--done").and_then(|v| {
+                opts.done_limit = v.parse().map_err(|_| "完成条数必须是整数".to_string())?;
+                Ok(())
+            }),
             "--limit" => val("--limit").and_then(|v| {
                 opts.limit = v.parse().map_err(|_| "条数不对".to_string())?;
                 Ok(())
@@ -124,6 +142,8 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
     {
         [] | ["list"] => list(&data, opts.limit, opts.json, opts.para),
         ["show", id] => show(&data, id, opts.json),
+        ["board"] => board(&data, opts.done_limit, opts.json),
+        ["link", id] => link(&data, id, &opts),
         ["file", id] => {
             let (Some(para), Some(bucket)) = (opts.para, opts.bucket.as_deref()) else {
                 return fail("file 必须指定 --para 和 --bucket");
@@ -310,6 +330,15 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
     if !rec.commit_message.is_empty() {
         out.push_str(&format!("提交信息：{}\n", rec.commit_message));
     }
+    if !rec.external_links.is_empty() {
+        out.push_str("外部链接：\n");
+        for link in &rec.external_links {
+            out.push_str(&format!(
+                "  - [{}] {} ({}) -> {}\n",
+                link.kind, link.label, link.r#ref, link.open
+            ));
+        }
+    }
     out.push_str(&format!(
         "来源 {} · {} · jobs {}（rumi jobs show <id>）\n",
         rec.source.kind.as_str(),
@@ -361,6 +390,141 @@ fn show(data: &Path, id: &str, json: bool) -> i32 {
         );
     }
     0
+}
+
+#[derive(serde::Serialize)]
+struct BoardRow {
+    id: String,
+    title: String,
+    executor: String,
+    status: String,
+    summary: String,
+    links: Vec<crate::protocol::TaskExternalLink>,
+}
+
+#[derive(serde::Serialize, Default)]
+struct Board {
+    need_answer: Vec<BoardRow>,
+    running: Vec<BoardRow>,
+    pending_acceptance: Vec<BoardRow>,
+    done: Vec<BoardRow>,
+}
+
+fn board_row(record: &task::TaskRecord) -> BoardRow {
+    let summary = if !record.result.trim().is_empty() {
+        crate::agent::copilot::one_line(record.result.trim())
+    } else {
+        record.status.as_str().to_string()
+    };
+    BoardRow {
+        id: record.id.clone(),
+        title: crate::agent::copilot::one_line(record.title.trim()),
+        executor: execution_label(record),
+        status: record.status.as_str().to_string(),
+        summary,
+        links: record.external_links.clone(),
+    }
+}
+
+fn board(data: &Path, done_limit: usize, json: bool) -> i32 {
+    let mut recs = task::list(data);
+    recs.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
+    let mut board = Board::default();
+    for rec in recs {
+        let row = board_row(&rec);
+        if rec
+            .confirmation
+            .as_ref()
+            .is_some_and(|confirmation| !confirmation.withdrawn && confirmation.answer.is_none())
+        {
+            board.need_answer.push(row);
+            continue;
+        }
+        match rec.status {
+            task::TaskStatus::Queued | task::TaskStatus::Running => board.running.push(row),
+            task::TaskStatus::Done => {
+                if board.done.len() < done_limit.max(1) {
+                    board.done.push(row);
+                }
+            }
+            _ => board.pending_acceptance.push(row),
+        }
+    }
+    if json {
+        return print_json(&board);
+    }
+    for (title, rows) in [
+        ("需要我回答", &board.need_answer),
+        ("在跑", &board.running),
+        ("待验收", &board.pending_acceptance),
+        ("已完成", &board.done),
+    ] {
+        println!("{title}:");
+        if rows.is_empty() {
+            println!("  （空）");
+            continue;
+        }
+        for row in rows {
+            println!(
+                "  {} | {} | {} | {}",
+                row.title, row.executor, row.status, row.summary
+            );
+            for link in &row.links {
+                println!(
+                    "    - [{}] {} ({}) -> {}",
+                    link.kind, link.label, link.r#ref, link.open
+                );
+            }
+        }
+    }
+    0
+}
+
+fn link(data: &Path, id: &str, opts: &Opts) -> i32 {
+    let Some(kind) = opts.link_kind.as_ref() else {
+        return fail("link 需要 --kind");
+    };
+    let Some(reference) = opts.link_ref.as_ref() else {
+        return fail("link 需要 --ref");
+    };
+    let link = crate::protocol::TaskExternalLink {
+        kind: kind.clone(),
+        r#ref: reference.clone(),
+        open: sanitize_open(
+            opts.link_url
+                .clone()
+                .unwrap_or_else(|| format!("rumi task show {id}")),
+        ),
+        label: opts
+            .link_label
+            .clone()
+            .unwrap_or_else(|| format!("{}:{}", kind, reference)),
+    };
+    match task::add_external_link(data, id, link) {
+        Ok(()) => show(data, id, opts.json),
+        Err(error) => fail(error),
+    }
+}
+
+fn sanitize_open(open: String) -> String {
+    let Some((base, query)) = open.split_once('?') else {
+        return open;
+    };
+    let sensitive = query.split('&').any(|pair| {
+        let key = pair
+            .split_once('=')
+            .map(|(key, _)| key)
+            .unwrap_or(pair)
+            .to_ascii_lowercase();
+        ["token", "secret", "sig", "signature", "auth", "key"]
+            .iter()
+            .any(|needle| key.contains(needle))
+    });
+    if sensitive {
+        base.to_string()
+    } else {
+        open
+    }
 }
 
 async fn control(data: &Path, opts: &Opts, id: &str, action: Option<TaskAction>) -> i32 {
@@ -537,6 +701,8 @@ fn print_help() {
     println!(
         "rumi task [list] [--limit N] [--para inbox|project|area|resource|archive] [--json]\n\
          rumi task show <id> [--json]\n\
+         rumi task board [--done N] [--json]\n\
+         rumi task link <id> --kind K --ref R [--url U] [--label L] [--json]\n\
          rumi task file <id> --para inbox|project|area|resource|archive --bucket 名称 [--json]\n\
          rumi task update <id> [--priority N] [--resource KEY ... | --clear-resources] [--depends-on ID ... | --clear-depends-on] [--from 名字]\n\
          rumi task answer <id> [--choice ID] [--text 文本] [--from 名字] [--question-id Q --version V] [--submission-id ID] [--host H --port P --token T]\n\
@@ -680,6 +846,62 @@ mod tests {
         assert!(detail.contains("提交 SHA：12e20ca73e9087eda08ea9beca1785ba84135558"));
         assert!(detail.contains("提交文件：src/a.rs, src/b.rs"));
         assert!(detail.contains("提交信息：1a1c94b3256-8 fix: 验收通过"));
+    }
+
+    #[tokio::test]
+    async fn link_command_persists_and_board_json_groups_rows() {
+        let data = scratch();
+        let mut running = task::TaskRecord {
+            id: "fiction-running".into(),
+            title: "running".into(),
+            status: task::TaskStatus::Running,
+            runner: "fiction-worker".into(),
+            ..Default::default()
+        };
+        task::save(&data, &running).unwrap();
+        let done = task::TaskRecord {
+            id: "fiction-done".into(),
+            title: "done".into(),
+            status: task::TaskStatus::Done,
+            runner: "fiction-worker".into(),
+            ..Default::default()
+        };
+        task::save(&data, &done).unwrap();
+        assert_eq!(
+            entry(&[
+                "--data".into(),
+                data.display().to_string(),
+                "link".into(),
+                "fiction-running".into(),
+                "--kind".into(),
+                "pr".into(),
+                "--ref".into(),
+                "42".into(),
+                "--url".into(),
+                "https://github.com/example/repo/pull/42".into(),
+                "--label".into(),
+                "PR-42".into(),
+            ])
+            .await,
+            0
+        );
+        running = task::load(&data, "fiction-running").unwrap();
+        assert_eq!(running.external_links.len(), 1);
+        assert_eq!(running.external_links[0].kind, "pr");
+        assert!(render_record(&running).contains("PR-42"));
+        assert_eq!(
+            entry(&[
+                "--data".into(),
+                data.display().to_string(),
+                "--json".into(),
+                "board".into(),
+                "--done".into(),
+                "1".into(),
+            ])
+            .await,
+            0
+        );
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     fn seed_blocked_task(data: &Path) {
