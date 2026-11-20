@@ -256,6 +256,16 @@ fn execution_label(rec: &task::TaskRecord) -> String {
     }
 }
 
+fn progress_status(rec: &task::TaskRecord) -> String {
+    match rec.progress_status.as_str() {
+        "running" => "在跑".into(),
+        "need_answer" => "等回答".into(),
+        "done" => "完成".into(),
+        "failed" => "失败".into(),
+        _ => rec.status.as_str().to_string(),
+    }
+}
+
 pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
     let mut out = format!(
         "任务 {}  [{}]\n优先级：{}（{}）\n上下文：{}\n资源：{}\n目标：{}\n",
@@ -320,6 +330,15 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
     }
     if !rec.result.is_empty() {
         out.push_str(&format!("结果：{}\n", rec.result.trim()));
+    }
+    if !rec.progress_status.is_empty() {
+        out.push_str(&format!("进度状态：{}\n", progress_status(rec)));
+    }
+    if !rec.progress_headline.is_empty() {
+        out.push_str(&format!("现状：{}\n", rec.progress_headline.trim()));
+    }
+    if !rec.progress_conclusion.is_empty() {
+        out.push_str(&format!("执行器结论：{}\n", rec.progress_conclusion.trim()));
     }
     if !rec.commit_sha.is_empty() {
         out.push_str(&format!("提交 SHA：{}\n", rec.commit_sha));
@@ -398,6 +417,8 @@ struct BoardRow {
     title: String,
     executor: String,
     status: String,
+    headline: String,
+    conclusion: String,
     summary: String,
     links: Vec<crate::protocol::TaskExternalLink>,
 }
@@ -411,7 +432,21 @@ struct Board {
 }
 
 fn board_row(record: &task::TaskRecord) -> BoardRow {
-    let summary = if !record.result.trim().is_empty() {
+    let headline = if !record.progress_headline.trim().is_empty() {
+        crate::agent::copilot::one_line(record.progress_headline.trim())
+    } else {
+        String::new()
+    };
+    let conclusion = if !record.progress_conclusion.trim().is_empty() {
+        crate::agent::copilot::one_line(record.progress_conclusion.trim())
+    } else {
+        String::new()
+    };
+    let summary = if !conclusion.is_empty() {
+        conclusion.clone()
+    } else if !headline.is_empty() {
+        headline.clone()
+    } else if !record.result.trim().is_empty() {
         crate::agent::copilot::one_line(record.result.trim())
     } else {
         record.status.as_str().to_string()
@@ -420,7 +455,9 @@ fn board_row(record: &task::TaskRecord) -> BoardRow {
         id: record.id.clone(),
         title: crate::agent::copilot::one_line(record.title.trim()),
         executor: execution_label(record),
-        status: record.status.as_str().to_string(),
+        status: progress_status(record),
+        headline,
+        conclusion,
         summary,
         links: record.external_links.clone(),
     }
@@ -466,8 +503,20 @@ fn board(data: &Path, done_limit: usize, json: bool) -> i32 {
         }
         for row in rows {
             println!(
-                "  {} | {} | {} | {}",
-                row.title, row.executor, row.status, row.summary
+                "  {} | {} | {} | {} | {}",
+                row.title,
+                row.executor,
+                row.status,
+                if row.headline.is_empty() {
+                    "—"
+                } else {
+                    &row.headline
+                },
+                if row.conclusion.is_empty() {
+                    &row.summary
+                } else {
+                    &row.conclusion
+                },
             );
             for link in &row.links {
                 println!(
@@ -846,6 +895,39 @@ mod tests {
         assert!(detail.contains("提交 SHA：12e20ca73e9087eda08ea9beca1785ba84135558"));
         assert!(detail.contains("提交文件：src/a.rs, src/b.rs"));
         assert!(detail.contains("提交信息：1a1c94b3256-8 fix: 验收通过"));
+    }
+
+    #[test]
+    fn render_shows_progress_brief_fields_for_task_show() {
+        let rec = task::TaskRecord {
+            progress_status: "need_answer".into(),
+            progress_headline: "AIDE 会话 fictional-session 等待回答".into(),
+            progress_conclusion: "待确认".into(),
+            ..Default::default()
+        };
+        let detail = render_record(&rec);
+        assert!(detail.contains("进度状态：等回答"));
+        assert!(detail.contains("现状：AIDE 会话 fictional-session 等待回答"));
+        assert!(detail.contains("执行器结论：待确认"));
+    }
+
+    #[test]
+    fn board_row_prefers_progress_brief_over_task_result() {
+        let rec = task::TaskRecord {
+            id: "fiction-progress".into(),
+            title: "fiction title".into(),
+            status: task::TaskStatus::Running,
+            progress_status: "done".into(),
+            progress_headline: "AIDE 会话 fictional-session 已返回有效回复".into(),
+            progress_conclusion: "虚构结论".into(),
+            result: "不应覆盖".into(),
+            ..Default::default()
+        };
+        let row = board_row(&rec);
+        assert_eq!(row.status, "完成");
+        assert_eq!(row.headline, "AIDE 会话 fictional-session 已返回有效回复");
+        assert_eq!(row.conclusion, "虚构结论");
+        assert_eq!(row.summary, "虚构结论");
     }
 
     #[tokio::test]

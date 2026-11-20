@@ -468,6 +468,12 @@ pub struct TaskRecord {
     pub depends_on: Vec<String>,
     pub queue_seq: u64,
     pub result: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub progress_status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub progress_headline: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub progress_conclusion: String,
     /// 范围与落点（rumi_plan.scope）。`scope` 字段是 room/dm。
     pub scope_note: String,
     pub no_go: Vec<String>,
@@ -776,6 +782,46 @@ pub(crate) fn add_external_link(
         .ok_or_else(|| std::io::Error::other("任务不存在"))?;
     maybe_push_external_link(&mut rec.external_links, link);
     save_snapshot(data, rec)
+}
+
+fn normalize_progress_status(status: &str) -> Option<&'static str> {
+    match status.trim() {
+        "running" => Some("running"),
+        "need_answer" => Some("need_answer"),
+        "done" => Some("done"),
+        "failed" => Some("failed"),
+        _ => None,
+    }
+}
+
+pub(crate) fn update_progress_brief(
+    data: &Path,
+    id: &str,
+    status: &str,
+    headline: &str,
+    conclusion: &str,
+) -> std::io::Result<bool> {
+    let Some(status) = normalize_progress_status(status) else {
+        return Err(std::io::Error::other("任务轻量进度状态不合法"));
+    };
+    let _lock = snapshot_lock(data, id)?;
+    let mut rec = super::cache::fresh_record(data, id)
+        .unwrap_or_else(|| load_disk(data, id))
+        .ok_or_else(|| std::io::Error::other("任务不存在"))?;
+    let headline = crate::agent::copilot::one_line(headline.trim());
+    let conclusion = crate::agent::copilot::one_line(conclusion.trim());
+    let changed = rec.progress_status != status
+        || rec.progress_headline != headline
+        || rec.progress_conclusion != conclusion;
+    if !changed {
+        return Ok(false);
+    }
+    rec.progress_status = status.to_string();
+    rec.progress_headline = headline;
+    rec.progress_conclusion = conclusion;
+    rec.updated_ms = crate::protocol::now_ms();
+    save_snapshot(data, rec)?;
+    Ok(true)
 }
 
 fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
@@ -5063,6 +5109,46 @@ mod tests {
         let rec = load(&data, "w-1").unwrap();
         assert!(rec.events.is_empty());
         assert!(rec.steps.is_empty());
+    }
+
+    #[test]
+    fn progress_brief_updates_only_three_fields_without_writing_task_log() {
+        let data = tmp("brief-progress");
+        on_job(&data, &ev("brief-1", "", "queued", "task")).unwrap();
+        let before = read_log(&data, "brief-1").len();
+        let changed = update_progress_brief(
+            &data,
+            "brief-1",
+            "running",
+            "等待 AIDE 会话 fictional-session 返回结果",
+            "继续等待",
+        )
+        .unwrap();
+        assert!(changed);
+        let rec = load(&data, "brief-1").unwrap();
+        assert_eq!(rec.progress_status, "running");
+        assert_eq!(
+            rec.progress_headline,
+            "等待 AIDE 会话 fictional-session 返回结果"
+        );
+        assert_eq!(rec.progress_conclusion, "继续等待");
+        assert!(rec.events.is_empty());
+        assert_eq!(read_log(&data, "brief-1").len(), before);
+    }
+
+    #[test]
+    fn old_record_without_progress_brief_fields_is_readable() {
+        let value = serde_json::json!({
+            "id":"legacy-fiction",
+            "title":"legacy-title",
+            "goal":"legacy-goal",
+            "status":"running",
+            "source":{"kind":"chat","from":"fiction-user","submission_id":""}
+        });
+        let record: TaskRecord = serde_json::from_value(value).unwrap();
+        assert!(record.progress_status.is_empty());
+        assert!(record.progress_headline.is_empty());
+        assert!(record.progress_conclusion.is_empty());
     }
 
     #[test]
