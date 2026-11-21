@@ -241,7 +241,8 @@ impl Client {
         if title.trim().is_empty() {
             return Err(Error::InvalidRequest("title must not be empty"));
         }
-        let session: CreatedSession = self.post(
+        let data: Value = self
+            .post(
             "createSession",
             json!({
                 "request": {
@@ -253,6 +254,7 @@ impl Client {
             }),
         )
         .await?;
+        let session = parse_created_session(data)?;
         self.remember_transport(&session.session_id, &session.magic_link)?;
         Ok(session)
     }
@@ -451,17 +453,70 @@ impl Client {
 fn parse_magic_link(value: &str) -> Result<reqwest::Url, Error> {
     let url =
         reqwest::Url::parse(value).map_err(|_| Error::InvalidRequest("invalid magic_link"))?;
-    if url.scheme() != "ws"
+    if !matches!(url.scheme(), "ws" | "wss")
         || url.host_str().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
     {
         return Err(Error::InvalidRequest(
-            "magic_link must be a ws URL without credentials",
+            "magic_link must be a ws/wss URL without credentials",
         ));
     }
     Ok(url)
+}
+
+fn parse_created_session(data: Value) -> Result<CreatedSession, Error> {
+    for candidate in collect_session_candidates(&data) {
+        let Ok(session) = serde_json::from_value::<CreatedSession>(candidate.clone()) else {
+            continue;
+        };
+        if session.session_id.trim().is_empty() {
+            return Err(Error::InvalidRequest("missing session_id in create response"));
+        }
+        if session.magic_link.trim().is_empty() {
+            return Err(Error::InvalidRequest("missing magic_link in create response"));
+        }
+        return Ok(session);
+    }
+    if contains_any_key(&data, &["sessionId", "session_id"]) {
+        return Err(Error::InvalidRequest("missing magic_link in create response"));
+    }
+    if contains_any_key(&data, &["magicLink", "wsMagicLink", "magic_link", "ws_magic_link"]) {
+        return Err(Error::InvalidRequest("missing session_id in create response"));
+    }
+    Err(Error::Response)
+}
+
+fn collect_session_candidates(value: &Value) -> Vec<Value> {
+    let mut candidates = Vec::new();
+    candidates.push(value.clone());
+    if let Some(map) = value.as_object() {
+        for key in ["session", "result", "payload", "message", "response"] {
+            if let Some(nested) = map.get(key) {
+                candidates.push(nested.clone());
+            }
+        }
+        for key in ["result", "payload", "response"] {
+            if let Some(inner) = map.get(key).and_then(Value::as_object) {
+                if let Some(session) = inner.get("session") {
+                    candidates.push(session.clone());
+                }
+            }
+        }
+    }
+    candidates
+}
+
+fn contains_any_key(value: &Value, keys: &[&str]) -> bool {
+    match value {
+        Value::Object(map) => {
+            map.keys().any(|key| keys.contains(&key.as_str()))
+                || map.values().any(|nested| contains_any_key(nested, keys))
+        }
+        Value::Array(items) => items.iter().any(|nested| contains_any_key(nested, keys)),
+        _ => false,
+    }
 }
 
 async fn websocket_send_text(url: &reqwest::Url, text: &str) -> Result<(), Error> {

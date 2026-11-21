@@ -590,6 +590,62 @@ async fn aide_create_session_sends_portfolio_and_parses_magic_link() {
 }
 
 #[tokio::test]
+async fn aide_create_session_accepts_nested_session_shape_and_wss_link() {
+    let fixture = Fixture::new();
+    let gateway = Gateway::new(
+        StatusCode::OK,
+        r#"{"code":1,"data":{"result":{"session":{"sessionId":"fictional-session","wsMagicLink":"wss://example.test/fictional","status":"IDLE"}}}}"#,
+        Duration::ZERO,
+    )
+    .await;
+    let created = fixture
+        .client(&gateway.url)
+        .create_session("Fictional Session")
+        .await
+        .unwrap();
+    assert_eq!(created.session_id, "fictional-session");
+    assert_eq!(created.magic_link, "wss://example.test/fictional");
+    assert_eq!(created.extra["status"], "IDLE");
+}
+
+#[tokio::test]
+async fn aide_create_session_reports_missing_magic_link() {
+    let fixture = Fixture::new();
+    let gateway = Gateway::new(
+        StatusCode::OK,
+        r#"{"code":1,"data":{"result":{"session":{"sessionId":"fictional-session"}}}}"#,
+        Duration::ZERO,
+    )
+    .await;
+    let error = fixture
+        .client(&gateway.url)
+        .create_session("Fictional Session")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        Error::InvalidRequest("missing magic_link in create response")
+    );
+}
+
+#[tokio::test]
+async fn aide_create_session_reports_invalid_response_shape() {
+    let fixture = Fixture::new();
+    let gateway = Gateway::new(
+        StatusCode::OK,
+        r#"{"code":1,"data":{"result":{"payload":{"unexpected":"shape"}}}}"#,
+        Duration::ZERO,
+    )
+    .await;
+    let error = fixture
+        .client(&gateway.url)
+        .create_session("Fictional Session")
+        .await
+        .unwrap_err();
+    assert_eq!(error, Error::Response);
+}
+
+#[tokio::test]
 async fn aide_websocket_writes_prompt_answer_and_interrupt() {
     let fixture = Fixture::new();
     let mut prompt = WsGateway::new().await;
