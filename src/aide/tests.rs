@@ -609,6 +609,43 @@ async fn aide_create_session_accepts_nested_session_shape_and_wss_link() {
 }
 
 #[tokio::test]
+async fn aide_create_session_accepts_snake_case_shape() {
+    let fixture = Fixture::new();
+    let gateway = Gateway::new(
+        StatusCode::OK,
+        r#"{"code":1,"data":{"session_id":"fictional-session","magic_link":"wss://example.test/fictional","status":"IDLE"}}"#,
+        Duration::ZERO,
+    )
+    .await;
+    let created = fixture
+        .client(&gateway.url)
+        .create_session("Fictional Session")
+        .await
+        .unwrap();
+    assert_eq!(created.session_id, "fictional-session");
+    assert_eq!(created.magic_link, "wss://example.test/fictional");
+    assert_eq!(created.extra["status"], "IDLE");
+}
+
+#[tokio::test]
+async fn aide_create_session_accepts_split_session_and_open_link() {
+    let fixture = Fixture::new();
+    let gateway = Gateway::new(
+        StatusCode::OK,
+        r#"{"code":1,"data":{"session":{"sessionId":"fictional-session"},"open":"wss://example.test/fictional"}}"#,
+        Duration::ZERO,
+    )
+    .await;
+    let created = fixture
+        .client(&gateway.url)
+        .create_session("Fictional Session")
+        .await
+        .unwrap();
+    assert_eq!(created.session_id, "fictional-session");
+    assert_eq!(created.magic_link, "wss://example.test/fictional");
+}
+
+#[tokio::test]
 async fn aide_create_session_reports_missing_magic_link() {
     let fixture = Fixture::new();
     let gateway = Gateway::new(

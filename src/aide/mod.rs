@@ -155,8 +155,16 @@ pub struct HistoryPage {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatedSession {
+    #[serde(alias = "session_id")]
     pub session_id: String,
-    #[serde(alias = "wsMagicLink")]
+    #[serde(
+        alias = "wsMagicLink",
+        alias = "magic_link",
+        alias = "ws_magic_link",
+        alias = "open",
+        alias = "wsUrl",
+        alias = "ws_url"
+    )]
     pub magic_link: String,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
@@ -480,10 +488,42 @@ fn parse_created_session(data: Value) -> Result<CreatedSession, Error> {
         }
         return Ok(session);
     }
+
+    let session_id = find_first_non_empty_string(&data, &["sessionId", "session_id"]);
+    let magic_link = find_first_non_empty_string(
+        &data,
+        &[
+            "magicLink",
+            "wsMagicLink",
+            "magic_link",
+            "ws_magic_link",
+            "open",
+            "wsUrl",
+            "ws_url",
+        ],
+    );
+    if let (Some(session_id), Some(magic_link)) = (session_id, magic_link) {
+        return Ok(CreatedSession {
+            session_id,
+            magic_link,
+            extra: serde_json::Map::new(),
+        });
+    }
     if contains_any_key(&data, &["sessionId", "session_id"]) {
         return Err(Error::InvalidRequest("missing magic_link in create response"));
     }
-    if contains_any_key(&data, &["magicLink", "wsMagicLink", "magic_link", "ws_magic_link"]) {
+    if contains_any_key(
+        &data,
+        &[
+            "magicLink",
+            "wsMagicLink",
+            "magic_link",
+            "ws_magic_link",
+            "open",
+            "wsUrl",
+            "ws_url",
+        ],
+    ) {
         return Err(Error::InvalidRequest("missing session_id in create response"));
     }
     Err(Error::Response)
@@ -517,6 +557,27 @@ fn contains_any_key(value: &Value, keys: &[&str]) -> bool {
         }
         Value::Array(items) => items.iter().any(|nested| contains_any_key(nested, keys)),
         _ => false,
+    }
+}
+
+fn find_first_non_empty_string(value: &Value, keys: &[&str]) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for key in keys {
+                if let Some(text) = map.get(*key).and_then(Value::as_str) {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        return Some(text.to_string());
+                    }
+                }
+            }
+            map.values()
+                .find_map(|nested| find_first_non_empty_string(nested, keys))
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|nested| find_first_non_empty_string(nested, keys)),
+        _ => None,
     }
 }
 
