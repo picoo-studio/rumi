@@ -13,6 +13,9 @@ use tokio::net::TcpStream;
 pub(crate) mod cli;
 mod read;
 
+pub(crate) const NO_USABLE_LOCAL_SENDING_LINK: &str =
+    "original session has no usable local sending link; no session was created";
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Config(&'static str),
@@ -311,9 +314,7 @@ impl Client {
             open.to_string()
         } else {
             std::fs::read_to_string(self.transport_path(session_id)).map_err(|_| {
-                Error::InvalidRequest(
-                    "original session has no usable local sending link; no session was created",
-                )
+                Error::InvalidRequest(NO_USABLE_LOCAL_SENDING_LINK)
             })?
         };
         let before = self.get_aide_session(session_id, 0).await?;

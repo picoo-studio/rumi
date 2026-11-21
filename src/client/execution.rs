@@ -355,10 +355,28 @@ async fn run_manual_continue(
                 };
                 let mut cancel = cancel;
                 let prompt = request.prompt();
-                tokio::select! {
+                let continue_current = tokio::select! {
                     biased;
-                    _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => Err(STOPPED.into()),
-                    result = client.continue_session(&request.session_id, &request.open, &prompt) => result.map_err(|error| error.to_string()),
+                    _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => return Err(STOPPED.into()),
+                    result = client.continue_session(&request.session_id, &request.open, &prompt) => result,
+                };
+                match continue_current {
+                    Ok(result) => Ok(result),
+                    Err(crate::aide::Error::InvalidRequest(
+                        crate::aide::NO_USABLE_LOCAL_SENDING_LINK,
+                    )) => {
+                        let created = client
+                            .create_session(&format!("task-{}-continue", request.task_id))
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        rebind_task_aide_session(&request.task_id, &created.session_id)?;
+                        tokio::select! {
+                            biased;
+                            _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => return Err(STOPPED.into()),
+                            result = client.continue_session(&created.session_id, "", &prompt) => result.map_err(|error| error.to_string()),
+                        }
+                    }
+                    Err(error) => Err(error.to_string()),
                 }
             }
             _ => Err("未知执行器，未新建会话".into()),
@@ -367,6 +385,40 @@ async fn run_manual_continue(
     let (result, _) = tokio::join!(work, forward);
     finish(net, job, result).await;
     true
+}
+
+fn rebind_task_aide_session(task_id: &str, session_id: &str) -> Result<(), String> {
+    let data = crate::data_dir().ok_or("缺少数据目录，无法改绑 AIDE 会话")?;
+    rebind_task_aide_session_at(data, task_id, session_id)
+}
+
+fn rebind_task_aide_session_at(
+    data: &std::path::Path,
+    task_id: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    crate::jobs::task::bind_aide(
+        data,
+        task_id,
+        &[crate::evidence::AideSession {
+            session_id: session_id.to_string(),
+            conclusion: String::new(),
+            document_paths: Vec::new(),
+        }],
+    )
+    .map_err(|error| format!("任务改绑 AIDE 会话失败：{error}"))?;
+    crate::jobs::task::add_external_link(
+        data,
+        task_id,
+        crate::protocol::TaskExternalLink {
+            kind: "aide".into(),
+            r#ref: session_id.to_string(),
+            open: format!("rumi aide show {session_id} --since 0"),
+            label: "AIDE 会话".into(),
+        },
+    )
+    .map_err(|error| format!("任务 AIDE 外链更新失败：{error}"))?;
+    Ok(())
 }
 pub(super) fn insert_before_ask(prompt: String, block: &str) -> String {
     for mark in ["当前消息（来自 ", "原话："] {
@@ -835,5 +887,30 @@ pub(super) fn prog(job: &JobReq, phase: Phase, text: String) -> ClientMsg {
         to: job.to.clone(),
         phase,
         text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rebind_task_aide_session_updates_task_record() {
+        let data = crate::test_util::scratch();
+        let record = crate::jobs::task::TaskRecord {
+            id: "fictional-task".into(),
+            ..Default::default()
+        };
+        crate::jobs::task::save(&data, &record).unwrap();
+        super::rebind_task_aide_session_at(&data, "fictional-task", "fictional-session").unwrap();
+        let updated = crate::jobs::task::load(&data, "fictional-task").unwrap();
+        assert!(updated
+            .aide_sessions
+            .iter()
+            .any(|session| session.session_id == "fictional-session"));
+        assert!(updated.external_links.iter().any(|link| {
+            link.kind == "aide"
+                && link.r#ref == "fictional-session"
+                && link.open == "rumi aide show fictional-session --since 0"
+        }));
+        std::fs::remove_dir_all(data).unwrap();
     }
 }
