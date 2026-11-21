@@ -252,8 +252,8 @@ impl Client {
         if title.trim().is_empty() {
             return Err(Error::InvalidRequest("title must not be empty"));
         }
-        let data: Value = self
-            .post(
+        let envelope = self
+            .post_envelope(
             "createSession",
             json!({
                 "request": {
@@ -265,7 +265,20 @@ impl Client {
             }),
         )
         .await?;
-        let session = parse_created_session(data)?;
+        let data = envelope.get("data").cloned().unwrap_or(Value::Null);
+        let session = match parse_created_session(data) {
+            Ok(session) => session,
+            Err(Error::InvalidRequest("missing magic_link in create response")) => {
+                match parse_created_session(envelope.clone()) {
+                    Ok(session) => session,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(Error::InvalidRequest("missing session_id in create response")) | Err(Error::Response) => {
+                parse_created_session(envelope)?
+            }
+            Err(error) => return Err(error),
+        };
         self.remember_transport(&session.session_id, &session.magic_link)?;
         Ok(session)
     }
@@ -391,6 +404,11 @@ impl Client {
     }
 
     async fn post<T: DeserializeOwned>(&self, method: &str, body: Value) -> Result<T, Error> {
+        let envelope = self.post_envelope(method, body).await?;
+        serde_json::from_value(envelope["data"].clone()).map_err(|_| Error::Response)
+    }
+
+    async fn post_envelope(&self, method: &str, body: Value) -> Result<Value, Error> {
         let body = body.to_string();
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -455,7 +473,7 @@ impl Client {
         if envelope["success"] != true && envelope["code"] != 1 && envelope["code"] != "1" {
             return Err(Error::Business);
         }
-        serde_json::from_value(envelope["data"].clone()).map_err(|_| Error::Response)
+        Ok(envelope)
     }
 }
 

@@ -646,11 +646,29 @@ async fn aide_create_session_accepts_split_session_and_open_link() {
 }
 
 #[tokio::test]
+async fn aide_create_session_accepts_open_link_outside_data() {
+    let fixture = Fixture::new();
+    let gateway = Gateway::new(
+        StatusCode::OK,
+        r#"{"code":1,"open":"wss://example.test/fictional","data":{"session":{"sessionId":"fictional-session"}}}"#,
+        Duration::ZERO,
+    )
+    .await;
+    let created = fixture
+        .client(&gateway.url)
+        .create_session("Fictional Session")
+        .await
+        .unwrap();
+    assert_eq!(created.session_id, "fictional-session");
+    assert_eq!(created.magic_link, "wss://example.test/fictional");
+}
+
+#[tokio::test]
 async fn aide_create_session_reports_missing_magic_link() {
     let fixture = Fixture::new();
     let gateway = Gateway::new(
         StatusCode::OK,
-        r#"{"code":1,"data":{"result":{"session":{"sessionId":"fictional-session"}}}}"#,
+        r#"{"code":1,"data":{"session":{"sessionId":"fictional-session"}}}"#,
         Duration::ZERO,
     )
     .await;

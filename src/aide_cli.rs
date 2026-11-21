@@ -65,6 +65,9 @@ fn parse_create(args: &[String]) -> Result<Action, String> {
             }
             "--json" => as_json = true,
             "-h" | "--help" => return Ok(Action::Help),
+            "--host" | "--port" | "--token" | "--data" => {
+                it.next().ok_or_else(|| format!("缺少 {arg} 值"))?;
+            }
             other => return Err(format!("未知参数 {other}")),
         }
     }
@@ -95,6 +98,9 @@ fn parse_send_like(args: &[String], send: bool) -> Result<Action, String> {
                 );
             }
             "-h" | "--help" => return Ok(Action::Help),
+            "--host" | "--port" | "--token" | "--data" => {
+                it.next().ok_or_else(|| format!("缺少 {arg} 值"))?;
+            }
             other => return Err(format!("未知参数 {other}")),
         }
     }
@@ -124,6 +130,9 @@ fn parse_stop(args: &[String]) -> Result<Action, String> {
                 );
             }
             "-h" | "--help" => return Ok(Action::Help),
+            "--host" | "--port" | "--token" | "--data" => {
+                it.next().ok_or_else(|| format!("缺少 {arg} 值"))?;
+            }
             other => return Err(format!("未知参数 {other}")),
         }
     }
@@ -223,4 +232,41 @@ rumi aide
   其余参数沿用旧行为：等价于 rumi send --type aide ...
 "
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_create_accepts_forwarded_hub_flags() {
+        let args = vec![
+            "create".to_string(),
+            "--title".to_string(),
+            "test".to_string(),
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            "8787".to_string(),
+            "--token".to_string(),
+            "secret".to_string(),
+        ];
+        let action = parse(&args).expect("create should parse");
+        assert!(matches!(action, Action::Create { .. }));
+    }
+
+    #[test]
+    fn parse_send_accepts_forwarded_hub_flags() {
+        let args = vec![
+            "send".to_string(),
+            "--magic-link".to_string(),
+            "wss://example.invalid/ws".to_string(),
+            "--text".to_string(),
+            "hello".to_string(),
+            "--data".to_string(),
+            "/tmp/rumi".to_string(),
+        ];
+        let action = parse(&args).expect("send should parse");
+        assert!(matches!(action, Action::Send { .. }));
+    }
 }
