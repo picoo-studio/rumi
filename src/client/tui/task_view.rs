@@ -261,12 +261,21 @@ fn next_addition(text: &str, from: usize) -> Option<(usize, String, u32, usize)>
     text[from..].match_indices(MARKER).find_map(|(offset, _)| {
         let offset = from + offset;
         let (header, body) = text[offset + MARKER.len()..].split_once('\n')?;
-        let (source, round) = header.strip_suffix(" 轮）：")?.rsplit_once(" 第 ")?;
-        let round = round.parse::<u32>().ok()?;
-        if source.is_empty() || round == 0 {
-            return None;
-        }
-        Some((offset, source.to_string(), round, text.len() - body.len()))
+        let (source, round) = if let Some(header) = header.strip_suffix(" 轮）：") {
+            let (source, round) = header.rsplit_once(" 第 ")?;
+            let round = round.parse::<u32>().ok()?;
+            if source.is_empty() || round == 0 {
+                return None;
+            }
+            (source.to_string(), round)
+        } else {
+            let source = header.strip_suffix("）：")?;
+            if source.is_empty() {
+                return None;
+            }
+            (source.to_string(), 0)
+        };
+        Some((offset, source, round, text.len() - body.len()))
     })
 }
 
@@ -301,7 +310,7 @@ fn goal(out: &mut Vec<Detail>, title: &str, text: &str) {
         let end = next.as_ref().map_or(text.len(), |a| a.0);
         let body = text[body_start..end].trim();
         out.push(Detail::Addition {
-            source: format!("#{round}"),
+            source: job_id.clone(),
             job_id,
             round,
             text: body.to_string(),
@@ -491,9 +500,6 @@ pub(super) fn detail(
         .any(|(index, step)| step_visible(index) && Some(step.n) == target);
     let title = task.title.trim();
     let mut out = Vec::new();
-    if let Some(iteration) = task.iteration {
-        out.push(Detail::Head(format!("[R{}]", iteration.current)));
-    }
     let display_title = if task.status.trim().is_empty() {
         title.to_string()
     } else {
@@ -528,7 +534,7 @@ pub(super) fn detail(
                 continue;
             }
             out.push(Detail::Addition {
-                source: format!("#{round}"),
+                source: id.clone(),
                 job_id: id,
                 round,
                 text: input,
@@ -786,6 +792,40 @@ mod tests {
             "updated_ms": 1
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn detail_shows_additions_without_a_round_badge() {
+        let mut task = sample_task();
+        task.goal = "\
+fictional goal
+
+新增要求（来源 fictional-job）：
+add fictional note
+
+新增要求（来源 fictional-job 第 3 轮）：
+old fictional note"
+            .into();
+        let rows = detail(&task, &[], None, "just-now");
+        let rendered = format!("{rows:?}");
+        assert!(!rendered.contains("[R"));
+        assert!(!rendered.contains("#3"));
+        let additions: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Detail::Addition {
+                    source, job_id, text, ..
+                } => Some((source.as_str(), job_id.as_str(), text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            additions,
+            vec![
+                ("fictional-job", "fictional-job", "add fictional note"),
+                ("fictional-job", "fictional-job", "old fictional note"),
+            ]
+        );
     }
 
     #[test]

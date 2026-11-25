@@ -1064,11 +1064,9 @@ impl Inner {
                 depends_on,
                 to,
                 loop_on,
-                loop_max,
             } => {
                 return self.dispatch(
                     name, text, runner, from, priority, resources, depends_on, to, loop_on,
-                    loop_max,
                 );
             }
             ClientMsg::Rename { name: next } => return self.rename(name, &next),
@@ -1526,12 +1524,6 @@ impl Inner {
         flags.rumi = crate::protocol::is_rumi(&source.runner);
         flags.submission_id = origin.submission_id.clone();
         if let Some(record) = crate::jobs::task::load(&self.data, &origin.id) {
-            if let Some(progress) = record.iteration {
-                flags.loop_total = progress.total;
-                flags.loop_max = progress.budget;
-                // Replaying an interrupted execution does not consume another round.
-                flags.iter = progress.current;
-            }
             if record.checkpoint != Default::default() {
                 text = crate::jobs::control::resume_prompt(
                     &origin.id,
@@ -1625,9 +1617,8 @@ impl Inner {
                 depends_on,
                 to,
                 loop_on,
-                loop_max,
             } => self.dispatch(
-                name, text, runner, from, priority, resources, depends_on, to, loop_on, loop_max,
+                name, text, runner, from, priority, resources, depends_on, to, loop_on,
             ),
             ClientMsg::JobCancel { id, from } => {
                 let who = from.unwrap_or_default().trim().to_string();
@@ -1719,7 +1710,6 @@ impl Inner {
         depends_on: Vec<String>,
         to: Option<String>,
         loop_on: Option<bool>,
-        _loop_max: Option<u32>,
     ) -> String {
         let text = text.trim().to_string();
         if text.is_empty() {

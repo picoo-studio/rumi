@@ -1,10 +1,9 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::jobs::task::{self, TaskRecord, TaskStatus};
-use crate::jobs::{self, JobQuery};
 
 pub(crate) fn entry(args: &[String]) -> i32 {
     match parse(args) {
@@ -68,9 +67,7 @@ fn parse(args: &[String]) -> Result<Action, String> {
 struct CardMetric {
     created_ms: u64,
     completed: bool,
-    rounds: u32,
     tokens: u64,
-    empty_rounds: u32,
 }
 
 fn collect(data: &Path) -> std::io::Result<Vec<CardMetric>> {
@@ -78,14 +75,6 @@ fn collect(data: &Path) -> std::io::Result<Vec<CardMetric>> {
     if cards.is_empty() {
         return Ok(Vec::new());
     }
-    let job_rows = jobs::query(
-        data,
-        &JobQuery {
-            id: None,
-            limit: usize::MAX,
-        },
-    );
-    let known_jobs: HashSet<String> = job_rows.into_iter().map(|row| row.id).collect();
     let turn_files = turn_file_map(data)?;
     let mut token_cache: HashMap<String, u64> = HashMap::new();
     let mut out = Vec::with_capacity(cards.len());
@@ -96,12 +85,6 @@ fn collect(data: &Path) -> std::io::Result<Vec<CardMetric>> {
         }
         ids.sort();
         ids.dedup();
-        let rounds = ids.iter().filter(|id| known_jobs.contains(*id)).count() as u32;
-        let rounds = if rounds == 0 {
-            ids.len() as u32
-        } else {
-            rounds
-        };
         let tokens = ids
             .iter()
             .map(|id| {
@@ -116,16 +99,10 @@ fn collect(data: &Path) -> std::io::Result<Vec<CardMetric>> {
                 tokens
             })
             .sum();
-        let empty_rounds = task::read_log(data, &record.id)
-            .iter()
-            .filter(|line| line.get("event") == Some(&Value::String("continue_empty".into())))
-            .count() as u32;
         out.push(CardMetric {
             created_ms: record.created_ms,
             completed: record.status == TaskStatus::Done,
-            rounds,
             tokens,
-            empty_rounds,
         });
     }
     Ok(out)
@@ -199,39 +176,15 @@ fn parse_turn_tokens(path: &Path) -> std::io::Result<u64> {
 struct Aggregate {
     cards: usize,
     completed: usize,
-    one_pass: usize,
-    rounds_sum: u64,
     tokens_sum: u64,
-    empty_sum: u64,
 }
 
 impl Aggregate {
     fn add(&mut self, card: &CardMetric) {
         self.cards += 1;
-        self.rounds_sum = self.rounds_sum.saturating_add(card.rounds as u64);
         self.tokens_sum = self.tokens_sum.saturating_add(card.tokens);
-        self.empty_sum = self.empty_sum.saturating_add(card.empty_rounds as u64);
         if card.completed {
             self.completed += 1;
-            if card.rounds == 1 {
-                self.one_pass += 1;
-            }
-        }
-    }
-
-    fn one_pass_rate(&self) -> f64 {
-        if self.completed == 0 {
-            0.0
-        } else {
-            (self.one_pass as f64) * 100.0 / (self.completed as f64)
-        }
-    }
-
-    fn avg_rounds(&self) -> f64 {
-        if self.cards == 0 {
-            0.0
-        } else {
-            self.rounds_sum as f64 / self.cards as f64
         }
     }
 
@@ -240,14 +193,6 @@ impl Aggregate {
             0.0
         } else {
             self.tokens_sum as f64 / self.cards as f64
-        }
-    }
-
-    fn avg_empty(&self) -> f64 {
-        if self.cards == 0 {
-            0.0
-        } else {
-            self.empty_sum as f64 / self.cards as f64
         }
     }
 }
@@ -263,19 +208,8 @@ fn render(cards: &[CardMetric], by_week: bool) -> String {
     let mut out = String::new();
     out.push_str("修复卡统计（基于 log/jobs + log/task）\n");
     out.push_str(&format!("卡数  {}\n", all.cards));
-    out.push_str(&format!(
-        "一次通过率  {:.2}% ({}/{})\n",
-        all.one_pass_rate(),
-        all.one_pass,
-        all.completed
-    ));
-    out.push_str(&format!("平均轮数  {:.2}\n", all.avg_rounds()));
+    out.push_str(&format!("已完成  {}\n", all.completed));
     out.push_str(&format!("单卡 token（平均）  {:.2}\n", all.avg_tokens()));
-    out.push_str(&format!(
-        "空转轮数（总计/单卡平均）  {} / {:.2}\n",
-        all.empty_sum,
-        all.avg_empty()
-    ));
     if by_week {
         let mut weekly: BTreeMap<i64, Aggregate> = BTreeMap::new();
         for card in cards {
@@ -285,17 +219,14 @@ fn render(cards: &[CardMetric], by_week: bool) -> String {
                 .add(card);
         }
         out.push_str("\n按周（周一）\n");
-        out.push_str("week_start  卡数  已完成  一次通过率  平均轮数  单卡token均值  空转总数\n");
+        out.push_str("week_start  卡数  已完成  单卡token均值\n");
         for (day, agg) in weekly.iter().rev() {
             out.push_str(&format!(
-                "{}  {}  {}  {:.2}%  {:.2}  {:.2}  {}\n",
+                "{}  {}  {}  {:.2}\n",
                 format_day(*day),
                 agg.cards,
                 agg.completed,
-                agg.one_pass_rate(),
-                agg.avg_rounds(),
                 agg.avg_tokens(),
-                agg.empty_sum
             ));
         }
     }
@@ -331,7 +262,7 @@ fn print_help() {
         "\
 rumi stats — 修复卡质量指标
 
-  rumi stats              输出修复卡一次通过率、平均轮数、单卡 token、空转轮数
+  rumi stats              输出修复卡数量、完成数、单卡 token
   rumi stats --week       额外按周输出
   rumi stats --data DIR   指定数据目录（默认 ~/.rumi）
 "

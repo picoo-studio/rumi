@@ -660,7 +660,7 @@ curl -sS -H 'Authorization: Bearer secret' \
 `rumi jobs cancel ID` stops a single job through the running hub, including legacy jobs
 without a task record. It appends a stopped terminal record without deleting logs.
 Connection options are `--host`, `--port`, `--token`, `--from`, and `--data`.
-`rumi stats` reports fix-card quality metrics from `log/jobs` + `log/task`: first-pass rate, average rounds, average per-card token usage, and empty-loop counts. Add `--week` for weekly buckets.
+`rumi stats` reports fix-card counts and average per-card token usage from `log/task` and turn logs. Add `--week` for weekly buckets.
 
 The hub appends a snapshot to `log/jobs` when a job is queued, starts, finishes, or is cleared. `log/chat` and `hist.json` are left as they are. `hist.json` only keeps the latest room and DM lines and does not store the task text on the job, so the index is the record you query. A finished job that predates the index still shows up when `hist.json` has its progress entry.
 
@@ -672,7 +672,7 @@ rumi jobs --data ~/.rumi
 rumi stats --week
 ```
 
-Each row is the id, from, runner, kind, phase (`queued`, `inflight`, `done`, `error`, `cleared`, and for the loop `continue`, `handoff`, `accepted`, `blocked`), a short snippet of the task, and created/updated timestamps. The id may be a unique prefix. `rumi jobs ID` also prints the stored task and result, plus the parent id and iteration when the job is part of a chain.
+Each row is the id, from, runner, kind, phase (`queued`, `inflight`, `done`, `error`, `cleared`, and for the loop `continue`, `handoff`, `accepted`, `blocked`), a short snippet of the task, and created/updated timestamps. The id may be a unique prefix. `rumi jobs ID` also prints the stored task and result, plus the parent id when the job is part of a chain.
 
 A finished Copilot turn is not acceptance. The built-in prompt asks for one machine-readable line:
 
@@ -873,14 +873,14 @@ blocked snapshot no longer replaces those choices; older append-only records als
 benefit when read, without rewriting the archive.
 Status-only questions about an already queued or running worker finish as ordinary
 answers, without linking or accepting that task. The worker keeps running and its
-result returns as an event; observers should not spend continuation rounds polling it.
+result returns as an event; observers should not keep polling it.
 Greetings do not trigger historical lookups or resume old tasks. Recent small talk,
 idle agents or an empty task list alone do not prove that no unfinished work exists.
 
 An agent's task result returns to rumi-bot as a targeted, persisted event. Rumi's
 `DISPATCH` and `REVIEW` policies decide whether to continue, hand off, clarify, or
-accept against the original goal. It can dispatch the same agent again on a new
-round. Results are data, not new user instructions or authorization. A review
+accept against the original goal. It can dispatch the same agent again when the
+work is not finished. Results are data, not new user instructions or authorization. A review
 with only a `done` decision is silent, avoiding a second copy of the agent's answer.
 Ordinary questions and DMs do not trigger result reviews.
 Pending events survive disconnection and hub restart, resume when rumi is online,

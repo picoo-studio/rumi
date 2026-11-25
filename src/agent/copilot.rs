@@ -3240,6 +3240,102 @@ process.stdin.on("data", c => {
     }
 
     #[tokio::test]
+    async fn many_tool_steps_finish_in_one_execution() {
+        let dir = crate::test_util::scratch();
+        let path = dir.join("fictional-copilot.js");
+        let script = format!(
+            "{}{}",
+            test_node_shebang(),
+            r#"
+const fs = require("fs");
+let buf = Buffer.alloc(0), sid = null, sent = 0;
+function emit(obj) {
+  const body = Buffer.from(JSON.stringify(obj));
+  fs.writeSync(1, `Content-Length: ${body.length}\r\n\r\n`); fs.writeSync(1, body);
+}
+function handle(msg) {
+  const reply = (result) => emit({jsonrpc:"2.0", id:msg.id, result});
+  if (msg.method === "ping") return reply({message:"pong"});
+  if (msg.method === "session.create") {
+    sid = msg.params.sessionId;
+    return reply({sessionId:sid});
+  }
+  if (msg.method === "session.send") {
+    sent += 1;
+    if (sent !== 1) throw new Error("task must stay in one execution");
+    reply({messageId:"fictional-message"});
+    const ev = (type, data) => emit({jsonrpc:"2.0", method:"session.event", params:{sessionId:sid, event:{type, data}}});
+    for (const id of ["fictional-read", "fictional-edit", "fictional-check"]) {
+      ev("tool.execution_start", {toolCallId:id, toolName:"view", arguments:{path:"fictional.txt"}});
+      ev("tool.execution_complete", {toolCallId:id, toolName:"view", success:true});
+    }
+    ev("assistant.message", {content:"虚构结论：三步都在这一次执行里完成。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}"});
+    ev("session.idle", {});
+    return;
+  }
+  reply({});
+}
+process.stdin.on("data", c => {
+  buf = Buffer.concat([buf,c]);
+  for (;;) {
+    const sep = buf.indexOf("\r\n\r\n"); if (sep < 0) break;
+    const len = Number(/content-length:\s*(\d+)/i.exec(buf.subarray(0,sep).toString())[1]);
+    if (buf.length < sep+4+len) break;
+    const msg = JSON.parse(buf.subarray(sep+4,sep+4+len)); buf = buf.subarray(sep+4+len); handle(msg);
+  }
+});
+"#
+        );
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let engine = Engine::spawn(&path, true, None, 0, Some(&dir), None)
+            .await
+            .unwrap();
+        let opts = Opts {
+            bin: path,
+            cwd: dir.clone(),
+            prompt: "finish the fictional widget".into(),
+            images: Vec::new(),
+            prompt_log: None,
+            kind: "task",
+            allow_tools: true,
+            mcp_config: None,
+            rec: None,
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        let (_cancel, mut cancelled) = watch::channel(false);
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            engine.turn_session(
+                &opts,
+                &tx,
+                &mut cancelled,
+                TurnBudget::default(),
+                Instant::now(),
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.contains("虚构结论：三步都在这一次执行里完成。"));
+        assert!(!result.contains('轮'));
+        let mut tools = 0;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event, Ev::ToolEvent { result, .. } if result == "过") {
+                tools += 1;
+            }
+        }
+        assert_eq!(tools, 3);
+        engine.kill();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn mock_bin_receives_image_blob_attachments() {
         mock_turn(true, false).await;
     }

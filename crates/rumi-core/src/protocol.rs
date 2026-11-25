@@ -397,13 +397,10 @@ pub enum ClientMsg {
         /// DM peer. Empty means the room.
         #[serde(default)]
         to: Option<String>,
-        /// `Some(true)` 开闭环：失败或没做完会再派，直到验收、交接或卡住。
+        /// `Some(true)` 开闭环：失败或没做完会再派，直到验收、交接、阻塞或总体续跑上限。
         /// 省略表示这一次派发不开，房间里 @ 出来的任务另算。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         loop_on: Option<bool>,
-        /// Legacy field accepted for wire compatibility; no longer limits execution.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        loop_max: Option<u32>,
     },
     Say {
         text: String,
@@ -1226,8 +1223,6 @@ pub struct Task {
     pub cron: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<TaskConfirmation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub iteration: Option<TaskIteration>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1241,34 +1236,6 @@ pub struct TaskExternalLink {
     pub open: String,
     /// Human-friendly label.
     pub label: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TaskIteration {
-    pub current: u32,
-    pub total: Option<u32>,
-    /// Legacy stored budget, retained for compatibility only.
-    pub budget: u32,
-}
-
-impl Default for TaskIteration {
-    fn default() -> Self {
-        Self {
-            current: 1,
-            total: None,
-            budget: 4,
-        }
-    }
-}
-
-impl TaskIteration {
-    pub fn label(self) -> String {
-        match self.total {
-            Some(total) => format!("第 {}/{} 轮（计划参考）", self.current, total),
-            None => format!("第 {} 轮", self.current),
-        }
-    }
 }
 
 pub const BACKGROUND_SLOTS: usize = 3;

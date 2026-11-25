@@ -250,9 +250,6 @@ pub(crate) fn render_show(row: &JobRecord) -> String {
     if !row.parent.is_empty() {
         field(&mut out, "上游", &row.parent);
     }
-    if row.iter > 0 {
-        field(&mut out, "迭代", &row.iter.to_string());
-    }
     field(&mut out, "开始", &jobs::format_ts(row.created_ms));
     field(&mut out, "更新", &jobs::format_ts(row.updated_ms));
     out
