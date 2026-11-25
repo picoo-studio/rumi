@@ -166,7 +166,7 @@ pub(crate) async fn chat_completion(
 ) -> Result<String, ModelError> {
     const GATEWAY_TIMEOUT: Duration = Duration::from_secs(3);
     let url = reqwest::Url::parse(&config.url).map_err(|_| ModelError::InvalidResponse)?;
-    let host = url.host_str().unwrap_or("<unknown>").to_string();
+    let host = redact_host(url.host_str());
     let loopback = url.host_str().is_some_and(|host| {
         host == "localhost"
             || host
@@ -230,10 +230,7 @@ pub(crate) async fn chat_completion(
     }
     let mut body = Vec::new();
     let mut first_byte_ms = None;
-    while let Some(chunk) = tokio::time::timeout(
-        GATEWAY_TIMEOUT.saturating_sub(started.elapsed()),
-        response.chunk(),
-    )
+    while let Some(chunk) = tokio::time::timeout(GATEWAY_TIMEOUT, response.chunk())
     .await
     .map_err(|_| ModelError::GatewayTimedOut {
         phase: if first_byte_ms.is_none() {
@@ -261,4 +258,52 @@ pub(crate) async fn chat_completion(
         .as_str()
         .map(str::to_owned)
         .ok_or(ModelError::InvalidResponse)
+}
+
+fn redact_host(host: Option<&str>) -> String {
+    let Some(host) = host else {
+        return "<unknown>".into();
+    };
+    if let Ok(ipv4) = host.parse::<std::net::Ipv4Addr>() {
+        let [a, b, c, _] = ipv4.octets();
+        return format!("{a}.{b}.{c}.x");
+    }
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return "xxxx:xxxx::".into();
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return "localhost".into();
+    }
+    let labels: Vec<&str> = host.split('.').filter(|label| !label.is_empty()).collect();
+    match labels.as_slice() {
+        [] => "<unknown>".into(),
+        [single] => {
+            let mut chars = single.chars();
+            match chars.next() {
+                Some(first) => format!("{first}***"),
+                None => "***".into(),
+            }
+        }
+        [name, tld] => {
+            let mut chars = name.chars();
+            let prefix = chars.next().unwrap_or('*');
+            format!("{prefix}***.{tld}")
+        }
+        [first, .., tld] => format!("{first}.***.{tld}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_host;
+
+    #[test]
+    fn redacts_domain_host() {
+        assert_eq!(redact_host(Some("llm-gw.maxiot-inc.com")), "llm-gw.***.com");
+    }
+
+    #[test]
+    fn redacts_ipv4_host() {
+        assert_eq!(redact_host(Some("10.2.3.4")), "10.2.3.x");
+    }
 }

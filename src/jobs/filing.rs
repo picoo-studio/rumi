@@ -174,7 +174,10 @@ async fn classify(config: &ChatConfig, rec: &TaskRecord) -> Result<Filing, Strin
         {"role": "user", "content": input.to_string()}
     ]);
     let content = chat_completion(config, messages).await.map_err(|error| match error {
-            ModelError::TimedOut => "timeout".to_string(),
+            ModelError::TimedOut => {
+                "timeout phase=connect connect_ms=n/a first_byte_ms=n/a total_ms=n/a host=<unknown>"
+                    .to_string()
+            }
             ModelError::GatewayTimedOut {
                 phase,
                 connect_ms,
@@ -268,4 +271,82 @@ pub(super) fn append(data: &Path, id: &str, filing: &Filing) -> std::io::Result<
     let mut bytes = serde_json::to_vec(filing)?;
     bytes.push(b'\n');
     file.write_all(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify, confidence_to_percent, Para};
+    use crate::agent::local_model::ChatConfig;
+    use crate::jobs::task::TaskRecord;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn confidence_accepts_decimal() {
+        assert_eq!(confidence_to_percent(&serde_json::json!(0.42)), Some(42));
+        assert_eq!(confidence_to_percent(&serde_json::json!(0.995)), Some(100));
+        assert_eq!(confidence_to_percent(&serde_json::json!(67.2)), Some(67));
+    }
+
+    #[tokio::test]
+    async fn classify_gateway_non_inbox_within_timeout_budget() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = r#"{"choices":[{"message":{"content":"{\"para\":\"project\",\"bucket\":\"rumi\",\"confidence\":0.42}"}}]}"#;
+        let split = payload.len() / 2;
+        let (first, second) = payload.as_bytes().split_at(split);
+        let _server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0_u8; 2048];
+            let _ = socket.read(&mut request).await.unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                first.len() + second.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(first).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            socket.write_all(second).await.unwrap();
+            let _ = socket.flush().await;
+        });
+
+        let mut key_file = std::env::temp_dir();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let nonce = SEQ.fetch_add(1, Ordering::Relaxed);
+        key_file.push(format!("rumi-llm-key-{stamp}-{nonce}.txt"));
+        std::fs::File::create(&key_file)
+            .unwrap()
+            .write_all(b"test-key")
+            .unwrap();
+
+        let config = ChatConfig {
+            url: format!("http://{addr}/v1/chat/completions"),
+            model: "test-model".into(),
+            key_file: key_file.to_string_lossy().to_string(),
+            enable_thinking: false,
+        };
+        let mut rec = TaskRecord::default();
+        rec.title = "fix para timeout".into();
+        rec.repository = "ssh://git.example.com/rumi.git".into();
+        rec.commit_files = vec![
+            "src/jobs/filing.rs".into(),
+            "src/agent/local_model.rs".into(),
+        ];
+        let started = std::time::Instant::now();
+        let filing = classify(&config, &rec).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(filing.para, Para::Project);
+        assert_eq!(filing.bucket, "rumi");
+        assert_eq!(filing.confidence, 42);
+
+        let _ = std::fs::remove_file(PathBuf::from(&key_file));
+    }
 }
