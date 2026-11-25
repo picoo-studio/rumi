@@ -677,7 +677,7 @@ Each row is the id, from, runner, kind, phase (`queued`, `inflight`, `done`, `er
 A finished Copilot turn is not acceptance. The built-in prompt asks for one machine-readable line:
 
 ```text
-RUMI_LOOP {"decision":"continue|handoff|done|blocked","task":"...","to":"...","reason":"..."}
+RUMI_LOOP {"kind":"task","decision":"continue|handoff|done|blocked","task":"...","to":"...","reason":"..."}
 ```
 
 The hub appends the next stage to `log/jobs`. `continue` opens another job on the same chain. `handoff` opens a job on another mounted agent and posts `从 X 收到：…`. `accepted` closes the chain. `blocked` stops and tells the room why. With the loop enabled, a failure or an answer that still looks unfinished continues until the cap, then blocks. Room `@` jobs use the same review. HTTP assign stays one shot unless the body sets `"loop": true` or the answer itself carries a decision. `rumi send` enables the loop unless `--no-loop` is set.
