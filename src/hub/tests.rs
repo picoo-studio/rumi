@@ -153,11 +153,13 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
     let mut asker = Conn::join(hub.addr, "fiction-asker").await;
     until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
     asker
-        .send(&ClientMsg::Say {
+        .send(&ClientMsg::Task {
             text: "fiction deliver and verify".into(),
-            ask: true,
-            runner: Some(RUMI.into()),
-            id: String::new(),
+            runner: RUMI.into(),
+            to: None,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
         })
         .await;
     let ServerMsg::Job { job_id: root, .. } =
@@ -265,9 +267,19 @@ async fn room_job_hits_sender_only() {
     .await;
     let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
     match job {
-        ServerMsg::Job { asker, text, .. } => {
+        ServerMsg::Job {
+            asker,
+            text,
+            chat,
+            transcript,
+            task,
+            ..
+        } => {
             assert_eq!(asker, "alice");
             assert_eq!(text, "hi");
+            assert!(chat);
+            assert!(transcript.is_empty());
+            assert!(!task);
         }
         _ => unreachable!(),
     }

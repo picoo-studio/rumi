@@ -1708,7 +1708,7 @@ fn source_of(ev: &JobEvent) -> SourceKind {
     }
 }
 
-/// 建或更新 job 所属的任务。kind 为空的普通对话不建记录（进行中的由 task_list 现场列出）。
+/// 建或更新 job 所属的任务。kind 为空的普通对话不建记录，也不在任务列表里合成卡片。
 pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     let joined = owner(data, ev.id)
         .or_else(|| {
@@ -2417,7 +2417,6 @@ fn view_in_repo(
     repo: Option<&Path>,
     projected_records: Option<&std::collections::HashMap<String, TaskRecord>>,
 ) -> Vec<crate::protocol::Task> {
-    use crate::protocol::{Scope, Task};
     use std::collections::{HashMap, HashSet};
     let mut recs: HashMap<String, TaskRecord> =
         all(data).into_iter().map(|r| (r.id.clone(), r)).collect();
@@ -2572,66 +2571,6 @@ fn view_in_repo(
             task.status = super::control::effective(&task.status, &task.result, None);
         }
     }
-    let known: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
-    for row in &rows {
-        if !row.kind.is_empty()
-            || !row.parent.is_empty()
-            || !matches!(row.phase.as_str(), "queued" | "inflight")
-            || known.contains(&row.id)
-            || deleted.contains(&row.id)
-            || merged.contains(&row.id)
-        {
-            continue;
-        }
-        let (scope, peer) = match row.scope.as_str() {
-            "room" => (Scope::Room, None),
-            "dm" if row.from == person => (Scope::Dm, Some(row.runner.clone())),
-            "dm" if row.runner == person => (Scope::Dm, Some(row.from.clone())),
-            _ => continue,
-        };
-        let title = if row.task.starts_with("[WIP]") {
-            crate::agent::prompt::clip_head(&row.task, 600)
-        } else {
-            crate::agent::prompt::clip_head(&format!("[WIP] {}", row.task), 600)
-        };
-        tasks.push(Task {
-            id: row.id.clone(),
-            job_id: row.id.clone(),
-            jobs: vec![row.id.clone()],
-            scope,
-            peer,
-            from: row.from.clone(),
-            runner: row.runner.clone(),
-            execution_device: String::new(),
-            context_bytes: Some(super::context::measured_bytes(&TaskRecord {
-                goal: row.task.clone(),
-                result: row.result.clone(),
-                ..Default::default()
-            })),
-            title,
-            status: row.phase.clone(),
-            result: crate::agent::prompt::clip_ends(&row.result, 2000),
-            created_ms: row.created_ms,
-            updated_ms: row.updated_ms,
-            priority: 0,
-            resources: Vec::new(),
-            depends_on: Vec::new(),
-            queue_order: 0,
-            todos: Vec::new(),
-            kind: "simple".into(),
-            source: "chat".into(),
-            cursor: 0,
-            steps: Vec::new(),
-            goal: String::new(),
-            scope_note: String::new(),
-            no_go: Vec::new(),
-            acceptance: Vec::new(),
-            acceptance_result: Vec::new(),
-            external_links: Vec::new(),
-            cron: String::new(),
-            confirmation: None,
-        });
-    }
     tasks.sort_by(|a, b| {
         b.updated_ms
             .cmp(&a.updated_ms)
@@ -2680,4 +2619,38 @@ pub fn mark_paused_with_reason(data: &Path, id: &str, reason: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::JobRecord;
+    use super::view;
+
+    #[test]
+    fn plain_inflight_message_does_not_become_a_card() {
+        let data = crate::test_util::scratch();
+        let row = JobRecord {
+            submission_id: String::new(),
+            id: "fictional-job".into(),
+            from: "fiction-user".into(),
+            runner: "fiction-coder".into(),
+            phase: "inflight".into(),
+            snippet: "hey".into(),
+            task: "hey".into(),
+            result: String::new(),
+            created_ms: 1,
+            updated_ms: 1,
+            parent: String::new(),
+            iter: 1,
+            kind: String::new(),
+            scope: "room".into(),
+        };
+        let tasks = view(&data, &[row], "fiction-user");
+        assert!(
+            tasks
+                .iter()
+                .all(|task| task.id != "fictional-job" && task.steps.is_empty()),
+            "plain message became a card"
+        );
+    }
 }

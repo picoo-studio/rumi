@@ -132,39 +132,16 @@ pub(super) async fn run_plain(
         return;
     }
     if job.chat {
-        let identity = crate::agent::prompt::voice_lead(&job.voice, &job.duty)
-            + crate::agent::prompt::SAFETY_CONTRACT
-            + crate::agent::prompt::NO_TOOLS_CONTRACT
-            + crate::agent::prompt::CHAT_CONTRACT;
-        let recent: Vec<_> = job
-            .transcript
-            .iter()
-            .map(|line| (line.from.as_str(), line.text.as_str()))
-            .collect();
-        let prompt = crate::agent::prompt::assemble(
-            &identity,
-            if job.scope == Scope::Room {
-                crate::agent::prompt::CHAN_ROOM
-            } else {
-                crate::agent::prompt::CHAN_DM
-            },
-            &recent,
-            "",
-            &job.asker,
-            &job.text,
-        );
-        let mut opts = packed(
+        launch_chat(
+            &job,
+            &net,
             bin,
             cwd,
-            prompt,
-            "chat",
+            cancel,
+            false,
+            &job.voice,
+            None,
             turn_rec_with_relay(&job, relay.clone()),
-        );
-        opts.mcp_config = job.mcp_config.clone();
-        finish(
-            &net,
-            &job,
-            drive(&net, &job, opts, cancel, true, false, &job.voice, None).await,
         )
         .await;
         return;
@@ -247,6 +224,21 @@ pub(super) async fn run_rumi(
         return;
     }
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
+        return;
+    }
+    if job.chat {
+        launch_chat(
+            &job,
+            &net,
+            bin,
+            cwd,
+            cancel,
+            side,
+            "",
+            Some(log),
+            turn_rec_with_relay(&job, relay),
+        )
+        .await;
         return;
     }
     let agent = if job.duty.trim().is_empty() {
@@ -465,7 +457,7 @@ pub(super) async fn bot_turn(
         }
     };
     let prompt = match if chat {
-        crate::agent::prompt::chat_prompt(agent, job.scope, &job.asker, asked, &job.transcript)
+        Ok(copilot::launch_prompt(&job.text))
     } else {
         bot_prompt(agent, job, asked)
     } {
@@ -696,6 +688,28 @@ pub(super) fn with_log(prompt: String, job: &JobReq) -> String {
     }
 }
 
+async fn launch_chat(
+    job: &JobReq,
+    net: &mpsc::Sender<ClientMsg>,
+    bin: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+    cancel: watch::Receiver<bool>,
+    side: bool,
+    voice: &str,
+    log: Option<Arc<Mutex<RunLog>>>,
+    rec: Option<Arc<crate::agent::archive::Rec>>,
+) {
+    let mut opts = packed(bin, cwd, copilot::launch_prompt(&job.text), "chat", rec);
+    opts.mcp_config = job.mcp_config.clone();
+    opts.allow_tools = false;
+    finish(
+        net,
+        job,
+        drive(net, job, opts, cancel, true, side, voice, log).await,
+    )
+    .await;
+}
+
 pub(super) fn packed(
     bin: std::path::PathBuf,
     cwd: std::path::PathBuf,
@@ -856,6 +870,9 @@ fn prepare_preferences(opts: &mut Opts, job: &JobReq) -> Result<(), String> {
 }
 
 fn prepare_task_context(opts: &mut Opts, job: &JobReq) {
+    if matches!(opts.kind, "chat" | "steer" | "compact") {
+        return;
+    }
     let Some(state) = job.context_state.as_deref() else {
         return;
     };

@@ -309,6 +309,11 @@ fn server_args_with_mcp(full: bool, mcp_path: Option<&Path>) -> Vec<String> {
     args
 }
 
+/// Plain Copilot launch: the text that will be sent is the user text alone.
+pub fn launch_prompt(user_text: &str) -> String {
+    user_text.to_string()
+}
+
 pub fn prompt_for(
     agent: &str,
     scope: Scope,
@@ -2221,12 +2226,9 @@ impl Engine {
                 if opts.kind == "chat" {
                     let text = crate::agent::job_loop::public_text(&s);
                     if text.trim().is_empty() {
-                        return Err("闲聊没有返回正文；未执行任何任务".into());
+                        return Err("没有返回正文".into());
                     }
-                    Ok(format!(
-                        "{}\nRUMI_LOOP {{\"decision\":\"done\"}}",
-                        text.trim()
-                    ))
+                    Ok(text.trim().to_string())
                 } else {
                     Ok(with_changes(&acc, s, opts.kind == "review"))
                 }
@@ -2295,8 +2297,12 @@ impl Engine {
 }
 
 fn send_params(sid: &str, opts: &Opts) -> Value {
-    let (_, turn) = crate::agent::prompt::split_turn(&opts.prompt);
-    let mut params = json!({"sessionId": sid, "prompt": turn});
+    let prompt = if opts.kind == "chat" {
+        opts.prompt.as_str()
+    } else {
+        crate::agent::prompt::split_turn(&opts.prompt).1
+    };
+    let mut params = json!({"sessionId": sid, "prompt": prompt});
     if !opts.images.is_empty() {
         params["attachments"] = Value::Array(
             opts.images
@@ -2379,35 +2385,18 @@ fn prompt_token_breakdown(prompt: &str) -> PromptTokenBreakdown {
 fn turn_params(sid: &str, opts: &Opts) -> Value {
     let allow_tools = opts.allow_tools && !matches!(opts.kind, "chat" | "compact" | "steer");
     let mut params = create_params(sid, &opts.cwd, allow_tools);
+    if opts.kind == "chat" {
+        return params;
+    }
     let (identity, _) = crate::agent::prompt::split_turn(&opts.prompt);
     if !identity.is_empty() {
-        params["systemMessage"] = if opts.kind == "chat" {
-            json!({
-                "mode": "customize",
-                "sections": {
-                    "identity": {"action": "replace", "content": identity},
-                    "tone": {"action": "remove"},
-                    "tool_efficiency": {"action": "remove"},
-                    "environment_context": {"action": "remove"},
-                    "code_change_rules": {"action": "remove"},
-                    "guidelines": {"action": "remove"},
-                    "tool_instructions": {"action": "remove"},
-                    "custom_instructions": {"action": "remove"},
-                    "last_instructions": {"action": "remove"}
-                }
-            })
-        } else {
-            json!({
-                "mode": "customize",
-                "sections": {
-                    "identity": {"action": "append", "content": identity},
-                    "tool_efficiency": {"action": "remove"}
-                }
-            })
-        };
-    }
-    if opts.kind == "chat" {
-        params["reasoningEffort"] = json!("low");
+        params["systemMessage"] = json!({
+            "mode": "customize",
+            "sections": {
+                "identity": {"action": "append", "content": identity},
+                "tool_efficiency": {"action": "remove"}
+            }
+        });
     }
     params
 }
@@ -3149,6 +3138,47 @@ mod tests {
     #[tokio::test]
     async fn mock_bin_returns_pong() {
         mock_turn(false, false).await;
+    }
+
+    #[test]
+    fn plain_message_outgoing_payload_equals_user_input() {
+        let user = "hey";
+        let opts = Opts {
+            bin: PathBuf::from("fictional-copilot"),
+            cwd: PathBuf::from("fictional-workspace"),
+            prompt: launch_prompt(user),
+            images: Vec::new(),
+            prompt_log: None,
+            kind: "chat",
+            allow_tools: false,
+            mcp_config: None,
+            rec: None,
+        };
+        let sent = send_params("fictional-session", &opts);
+        assert_eq!(
+            sent,
+            json!({"sessionId": "fictional-session", "prompt": user})
+        );
+        assert_eq!(sent["prompt"].as_str(), Some(user));
+        let created = turn_params("fictional-session", &opts);
+        assert!(created.get("systemMessage").is_none());
+        assert_eq!(created["availableTools"], json!([]));
+        let body = format!("{created}{sent}");
+        for marker in [
+            "身份",
+            "房间最近",
+            "证据索引",
+            "rumi_plan",
+            "RUMI_LOOP",
+            "当前消息",
+            "任务状态",
+            "当前任务完整上下文",
+            "PLAYBOOK",
+            "定位真实",
+            "续看",
+        ] {
+            assert!(!body.contains(marker), "{marker} leaked into {body}");
+        }
     }
 
     #[tokio::test]

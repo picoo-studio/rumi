@@ -1016,7 +1016,7 @@ impl Inner {
             scope,
             &job.submission_id,
         );
-        // 普通对话进行中也列在 tasks 里，结束时要撤下，所以每次都推。
+        // 任务列表只反映已有任务记录。普通对话不建卡。
         self.publish_tasks();
     }
 
@@ -2623,10 +2623,6 @@ impl Inner {
         let to = job.to.clone();
         let mut text = job.text.clone();
         let mcp_config = self.mcp_configs.get(&asker).cloned();
-        if let Some(hint) = super::link_mcp::executor_hint_sentence(&self.data, &text) {
-            text.push_str("\n\n");
-            text.push_str(&hint);
-        }
         let images = job.images.clone();
         let edit = job.edit;
         let rumi = job.rumi;
@@ -2636,6 +2632,10 @@ impl Inner {
         let foreground = job.foreground;
         let progress_query = self.is_progress_job(job);
         if !chat {
+            if let Some(hint) = super::link_mcp::executor_hint_sentence(&self.data, &text) {
+                text.push_str("\n\n");
+                text.push_str(&hint);
+            }
             let rows = crate::jobs::query(
                 &self.data,
                 &crate::jobs::JobQuery {
@@ -2653,7 +2653,11 @@ impl Inner {
                 .inject_for(cwd, &shown_runner(job), task_id, text.clone())
                 .map_err(|error| format!("任务 {id} 证据索引读取失败：{error}"))?;
         }
-        let mut transcript = self.transcript(scope, &asker, &runner);
+        let mut transcript = if chat {
+            Vec::new()
+        } else {
+            self.transcript(scope, &asker, &runner)
+        };
         if !chat && !foreground && !progress_query {
             let rows = crate::jobs::query(
                 &self.data,
@@ -2674,7 +2678,7 @@ impl Inner {
                     .map_err(|error| format!("任务 {id} 偏好序列化失败：{error}"))?,
             });
         }
-        if scope == Scope::Room {
+        if scope == Scope::Room && !chat {
             let rows = crate::jobs::query(
                 &self.data,
                 &crate::jobs::JobQuery {
@@ -3816,9 +3820,9 @@ impl Inner {
                     runner: runner.clone(),
                     text: next,
                     ready_at_ms: now_ms() + Self::continue_backoff_ms(source.iter),
-                        iter: flags.iter,
-                        loop_on: flags.loop_on,
-                        watch: flags.watch,
+                    iter: flags.iter,
+                    loop_on: flags.loop_on,
+                    watch: flags.watch,
                     relay_path: flags.relay_path,
                     edit: flags.edit,
                     rumi: flags.rumi,

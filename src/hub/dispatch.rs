@@ -1222,6 +1222,8 @@ impl Inner {
                     self.start_rumi(&who, &runner, text, images, id)
                 } else if ask {
                     let mut flags = AskFlags::task(None);
+                    flags.chat = true;
+                    flags.loop_on = false;
                     flags.images = images;
                     flags.submission_id = id;
                     self.assign(&runner, Scope::Room, &who, None, text, flags)
@@ -1306,6 +1308,8 @@ impl Inner {
                 }
                 if ask {
                     let mut flags = AskFlags::task(None);
+                    flags.chat = true;
+                    flags.loop_on = false;
                     flags.images = images;
                     flags.submission_id = id;
                     self.assign(&to, Scope::Dm, &who, Some(to.clone()), text, flags);
@@ -1451,6 +1455,9 @@ impl Inner {
         if super::scheduler::is_rumi_repo_edit_request(&text) {
             flags.task = true;
             flags.managed = true;
+        } else {
+            flags.chat = true;
+            flags.loop_on = false;
         }
         self.assign(runner, Scope::Room, asker, None, text, flags)
     }
