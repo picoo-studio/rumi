@@ -51,7 +51,7 @@ pub struct JobRecord {
     pub updated_ms: u64,
     /// 上一棒的 job id。空表示这条自己开头。
     pub parent: String,
-    /// 这条链上的第几轮。0 是旧记录，没有这一栏。
+    /// 自动续跑次数。0 是旧记录，没有这一栏。不作为展示用的轮次。
     pub iter: u32,
     pub kind: String,
     pub scope: String,
@@ -227,10 +227,6 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol
                 external_links: Vec::new(),
                 cron: String::new(),
                 confirmation: None,
-                iteration: Some(crate::protocol::TaskIteration {
-                    current: row.iter.max(1),
-                    ..Default::default()
-                }),
             },
         );
     }

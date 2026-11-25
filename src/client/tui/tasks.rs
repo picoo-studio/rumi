@@ -4248,7 +4248,6 @@ mod tests {
             external_links: Vec::new(),
             cron: String::new(),
             confirmation: None,
-            iteration: None,
         }
     }
 }

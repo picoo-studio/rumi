@@ -491,7 +491,7 @@ pub fn resume_prompt(task_id: &str, goal: &str, last: &str, rec: Option<&TaskRec
             } else {
                 "未完成"
             },
-            iteration_context(rec),
+            checkpoint_note(rec),
         );
     }
     let cursor = rec.map_or(0, |r| r.cursor);
@@ -537,21 +537,15 @@ pub fn resume_prompt(task_id: &str, goal: &str, last: &str, rec: Option<&TaskRec
     if !last.is_empty() {
         out.push_str(&format!("\n上次结果：{last}"));
     }
-    out.push_str(&iteration_context(rec));
+    out.push_str(&checkpoint_note(rec));
     out
 }
 
-fn iteration_context(rec: Option<&TaskRecord>) -> String {
+fn checkpoint_note(rec: Option<&TaskRecord>) -> String {
     let Some(rec) = rec else {
         return String::new();
     };
     let mut out = String::new();
-    if let Some(progress) = rec.iteration {
-        out.push_str(&format!(
-            "\n持久迭代进度：{}；轮数仅供参考，不限制续跑，未验收须保留检查点。",
-            progress.label()
-        ));
-    }
     if rec.checkpoint != Default::default() {
         out.push_str(&format!(
             "\n持久检查点（非验收）：{}",

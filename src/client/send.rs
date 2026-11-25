@@ -154,12 +154,6 @@ where
             "--target" => target = Some(next_flag(&mut it, "--target")?),
             "--output" => output = Some(next_flag(&mut it, "--output")?),
             "--file" => files.push(next_flag(&mut it, "--file")?),
-            "--loop-max" => {
-                return Err(
-                    "--loop-max 已废弃：闭环不再限制轮数，请移除此参数；关闭闭环请用 --no-loop"
-                        .into(),
-                );
-            }
             "--timeout" => {
                 let secs: u64 = next_flag(&mut it, "--timeout")?
                     .parse()
@@ -651,7 +645,6 @@ async fn execute(opts: SendOpts) -> i32 {
             Some(runner.clone()),
             opts.dm.clone(),
             Some(opts.loop_on),
-            None,
             opts.priority,
             opts.resources.clone(),
             Vec::new(),

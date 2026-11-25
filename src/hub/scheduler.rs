@@ -299,8 +299,6 @@ impl Inner {
             flags.parent = pending.parent.clone();
             flags.iter = pending.iter;
             flags.loop_on = pending.loop_on;
-            flags.loop_max = pending.loop_max;
-            flags.loop_total = pending.loop_total;
             flags.relay_path = pending.relay_path.clone();
             flags.edit = pending.edit;
             flags.rumi = pending.rumi;

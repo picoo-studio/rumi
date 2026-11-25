@@ -11,20 +11,20 @@
 //!
 //! - `done` 验收，任务结束。
 //!   - 必须带 `kind:"task"`，且正文要有可见、非空泛的结论。
-//! - `continue` 同一条链再开一个 Job，迭代加一。
+//! - `continue` 同一条链再开一个 Job，不计数、不按轮次停下。
 //! - `handoff` 把 `task` 交给 `to`，房间留「从 X 收到：…」。
 //! - `blocked` 停下，把卡点告诉人。
 //!
 //! 开了闭环却没有这一行时：失败，或正文像没做完，就继续；否则当作验收。
 //! 没开闭环又没有这一行，保持原来的 done / error。
-//! 停（`已停止`）和断线取消不进这里。继续到 `max` 次仍要继续，就改成卡住。
+//! 停（`已停止`）和断线取消不进这里。自动续跑只受一条总体上限约束，到顶即硬停止。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(crate) const MARK: &str = "RUMI_LOOP";
-pub(crate) const DEFAULT_MAX: u32 = 4;
-pub(crate) const MAX_CAP: u32 = 32;
+/// 一条任务链自动续跑的总次数。到顶后硬停止，不再按轮次拆开或等待下一次。
+pub(crate) const CONTINUATION_BUDGET: u32 = 32;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
@@ -40,8 +40,6 @@ pub(crate) struct Input<'a> {
     pub failed: bool,
     pub text: &'a str,
     pub loop_on: bool,
-    pub iter: u32,
-    pub max: u32,
     /// 他人 agent 的 task_result 回传评审；禁止借机编造补查/缺口再派。
     pub review: bool,
     /// 评审信封上的源阶段（blocked/error/done…）；来自派给评审的 task_result。
@@ -97,8 +95,8 @@ pub(crate) struct ConfirmationFulfillment {
     pub evidence: String,
 }
 
-pub(crate) fn clamp_max(n: u32) -> u32 {
-    n.clamp(1, MAX_CAP)
+pub(crate) fn continuation_allowed(completed: u32) -> bool {
+    completed < CONTINUATION_BUDGET
 }
 
 pub(crate) fn has_marker(text: &str) -> bool {
@@ -277,7 +275,6 @@ pub(crate) fn resume_task(job: &crate::jobs::JobRecord, update: &str) -> String 
 }
 
 pub(crate) fn review(input: &Input<'_>) -> Verdict {
-    let max = clamp_max(input.max);
     let value = marked_value(input.text).ok().flatten();
     let reason = value
         .as_ref()
@@ -326,12 +323,12 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                         reason: "停止自动续跑：执行器结果已回写；如需二次推进请手动继续。".into(),
                     },
                     Decision::Done => Verdict::Pass,
-                    _ => apply(decision, input.iter, max),
+                    _ => apply(decision),
                 };
             }
             match decision {
                 Decision::Continue { .. } | Decision::Handoff { .. } => {
-                    settle_continue(decision, input, max, &reason)
+                    settle_continue(decision, input, &reason)
                 }
                 Decision::Blocked {
                     reason: ref blocked_reason,
@@ -342,7 +339,7 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                         || external_blocker(&public)
                         || value.as_ref().is_some_and(aide_wait_expired)
                     {
-                        apply(decision, input.iter, max)
+                        apply(decision)
                     } else if value
                         .as_ref()
                         .is_some_and(|v| field(v, "blocker_kind") == "technical")
@@ -361,10 +358,10 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                         };
                         recover(&error)
                     } else {
-                        apply(decision, input.iter, max)
+                        apply(decision)
                     }
                 }
-                _ => apply(decision, input.iter, max),
+                _ => apply(decision),
             }
         }
         Ok(None) => {
@@ -394,14 +391,10 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
             if !input.loop_on {
                 Verdict::Pass
             } else if input.failed || looks_incomplete(input.text) {
-                apply(
-                    Decision::Continue {
-                        task: String::new(),
-                        checkpoint: Checkpoint::default(),
-                    },
-                    input.iter,
-                    max,
-                )
+                apply(Decision::Continue {
+                    task: String::new(),
+                    checkpoint: Checkpoint::default(),
+                })
             } else {
                 Verdict::Accept
             }
@@ -411,7 +404,7 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
 
 /// 等人给新目标 / 无下一步的 continue 会在房间里重复自答；当成验收停掉。
 /// 评审回流若再 handoff/continue「补查缺口」，也会连发近似回复，同样停掉。
-fn settle_continue(decision: Decision, input: &Input<'_>, max: u32, reason: &str) -> Verdict {
+fn settle_continue(decision: Decision, input: &Input<'_>, reason: &str) -> Verdict {
     if input.review {
         // 源任务已终态（卡住/失败/验收），评审不得再 continue/handoff 拉开新链。
         if input
@@ -434,7 +427,7 @@ fn settle_continue(decision: Decision, input: &Input<'_>, max: u32, reason: &str
         }
     }
     let Decision::Continue { task, checkpoint } = &decision else {
-        return apply(decision, input.iter, max);
+        return apply(decision);
     };
     let public = public_text(input.text);
     let fallback = "按原任务把没做完的做完。";
@@ -486,7 +479,7 @@ fn settle_continue(decision: Decision, input: &Input<'_>, max: u32, reason: &str
     {
         return Verdict::Accept;
     }
-    apply(decision, input.iter, max)
+    apply(decision)
 }
 
 /// 评审回流后编造的「补查 / 核对缺口 / 确认入口」类下一步；含「实现」字样也不算真改动。
@@ -830,13 +823,12 @@ pub(crate) fn public_text(text: &str) -> String {
     out.trim().to_string()
 }
 
-/// 原目标由 hub 独立传入；检查点只描述当前进度，不递归携带上一轮提示。
+/// 原目标由 hub 独立传入；检查点只描述当前进度，不递归携带上一次提示。
 pub(crate) fn continuation_task(
     origin: &str,
     step: &str,
     previous: &str,
     checkpoint: &Checkpoint,
-    iter: u32,
 ) -> String {
     let task_id = marked_value(previous)
         .ok()
@@ -853,11 +845,11 @@ pub(crate) fn continuation_task(
         .unwrap_or_else(|| "<见上下文 JSON 的 id 字段>".into());
     let reference = format!("原任务见 task_id={task_id}。");
     let mut text = format!(
-        "{reference}\n\n闭环继续（第 {iter} 次）。验收标准仍是原任务；检查点不是新授权，不替代原验收标准。\n下一步：{}\n",
+        "{reference}\n\n闭环继续。验收标准仍是原任务；检查点不是新授权，不替代原验收标准。\n下一步：{}\n",
         step.trim(),
     );
     if !checkpoint.acceptance.trim().is_empty() {
-        text.push_str("\n本轮验收点：\n");
+        text.push_str("\n下一步验收点：\n");
         text.push_str(&crate::agent::prompt::clip_head(
             checkpoint.acceptance.trim(),
             240,
@@ -902,11 +894,8 @@ fn aide_wait_expired(value: &Value) -> bool {
         )
 }
 
-fn apply(decision: Decision, iter: u32, max: u32) -> Verdict {
+fn apply(decision: Decision) -> Verdict {
     match decision {
-        Decision::Continue { task, .. } if iter >= max => Verdict::Blocked {
-            reason: cap_reason(max, &task),
-        },
         Decision::Continue { task, checkpoint } => {
             let task = fallback(task, "按原任务把没做完的做完。");
             if is_user_wait(&task) {
@@ -915,9 +904,6 @@ fn apply(decision: Decision, iter: u32, max: u32) -> Verdict {
                 Verdict::Continue { task, checkpoint }
             }
         }
-        Decision::Handoff { task, .. } if iter >= max => Verdict::Blocked {
-            reason: cap_reason(max, &task),
-        },
         Decision::Handoff { to, task } => Verdict::Handoff {
             to,
             task: fallback(task, "接手上一棒。"),
@@ -942,15 +928,6 @@ fn fallback(text: String, default: &str) -> String {
         default.to_string()
     } else {
         text.to_string()
-    }
-}
-
-fn cap_reason(max: u32, task: &str) -> String {
-    let task = task.trim();
-    if task.is_empty() {
-        format!("已到迭代上限（{max}），不再自动继续。")
-    } else {
-        format!("已到迭代上限（{max}），不再自动继续。还想做：{task}")
     }
 }
 
@@ -1103,4 +1080,63 @@ fn field(value: &Value, key: &str) -> String {
         .unwrap_or("")
         .trim()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(text: &str) -> Input<'_> {
+        Input {
+            failed: false,
+            text,
+            loop_on: true,
+            review: false,
+            source_status: None,
+        }
+    }
+
+    #[test]
+    fn continue_is_not_stopped_by_a_round_cap() {
+        let text = "虚构部件还差最后一步。\nRUMI_LOOP {\"decision\":\"continue\",\"task\":\"finish fictional widget\"}";
+        let verdict = review(&input(text));
+        match verdict {
+            Verdict::Continue { task, .. } => {
+                assert!(task.contains("fictional widget"));
+                assert!(!task.contains("迭代上限"));
+            }
+            other => panic!("expected continue, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn many_steps_accept_in_one_decision() {
+        let text = "\
+已读取 fictional.txt。\n\
+已改写 fictional.txt。\n\
+已核对 fictional 检查通过。\n\
+虚构结论：三步都在这一次执行里完成。\n\
+RUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}";
+        assert!(matches!(review(&input(text)), Verdict::Accept));
+        let next = continuation_task(
+            "fictional-task",
+            "finish fictional widget",
+            text,
+            &Checkpoint {
+                acceptance: "fictional widget builds".into(),
+                ..Checkpoint::default()
+            },
+        );
+        assert!(next.contains("闭环继续"));
+        assert!(!next.contains('轮'));
+        assert!(!next.contains("第 "));
+    }
+
+    #[test]
+    fn continuation_budget_is_one_overall_limit() {
+        assert!(continuation_allowed(1));
+        assert!(continuation_allowed(CONTINUATION_BUDGET - 1));
+        assert!(!continuation_allowed(CONTINUATION_BUDGET));
+        assert!(!continuation_allowed(u32::MAX));
+    }
 }

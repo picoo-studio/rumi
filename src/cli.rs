@@ -763,7 +763,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   rumi task             查看、控制任务；--help 查看参数
   rumi cron             查看、管理定时任务；--help 查看参数
   rumi jobs [ID]        最近派发 / 查看一条记录，rumi log 为别名
-  rumi stats            修复卡指标（一次通过率、轮数、token、空转）；--help 查看参数
+  rumi stats            修复卡指标（数量、完成数、token）；--help 查看参数
   rumi prefs ...        偏好档案（list/add/forget/import）
   rumi notify test [--name NAME]
                         测试本机出站 webhook；status 查看最近投递结果
@@ -864,8 +864,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --dm PEER            改发私信，忽略 --to
   --no-wait            派发后立即退出
   --timeout SECS       等待超时，默认 600 秒
-  --loop / --no-loop   开启 / 关闭闭环，默认开启，不限制轮数
-                        --loop-max 已废弃，请移除此参数
+  --loop / --no-loop   开启 / 关闭闭环，默认开启。一次执行内连续完成，直到完成、阻塞、需要人或总体续跑上限
   --type fix|aide      使用内置卡模板
                         fix 必填 --phenomenon/--rule/--targeted-test/--file
                         aide 需 --goal/--target/--output；若 TEXT 含 AIDE 链接且带 sessionId 可省略

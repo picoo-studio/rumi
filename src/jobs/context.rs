@@ -77,7 +77,6 @@ fn context_requirement_updates(rec: &TaskRecord) -> Vec<serde_json::Value> {
             }
             serde_json::json!({
                 "source": update.source,
-                "round": update.round,
                 "text": text,
                 "acceptance": update.acceptance,
             })
@@ -168,7 +167,6 @@ fn task_state_with_event_limit(rec: &TaskRecord, limit: usize) -> String {
         "result": rec.result,
         "checkpoint": rec.checkpoint,
         "refs": rec.refs,
-        "iteration": rec.iteration,
         "aide_sessions": rec.aide_sessions,
     })
     .to_string()

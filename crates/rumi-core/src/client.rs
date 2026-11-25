@@ -141,11 +141,10 @@ impl Client {
         runner: Option<String>,
         to: Option<String>,
     ) -> io::Result<()> {
-        self.assign_with(text, from, runner, to, None, None).await
+        self.assign_with(text, from, runner, to, None).await
     }
 
     /// [`Client::assign`] plus the closed loop. `loop_on` omitted leaves the hub default.
-    /// `loop_max` is retained for compatibility and no longer limits execution.
     pub async fn assign_with(
         &self,
         text: impl Into<String>,
@@ -153,7 +152,6 @@ impl Client {
         runner: Option<String>,
         to: Option<String>,
         loop_on: Option<bool>,
-        loop_max: Option<u32>,
     ) -> io::Result<()> {
         self.assign_task_with(
             text,
@@ -161,7 +159,6 @@ impl Client {
             runner,
             to,
             loop_on,
-            loop_max,
             None,
             Vec::new(),
             Vec::new(),
@@ -177,7 +174,6 @@ impl Client {
         runner: Option<String>,
         to: Option<String>,
         loop_on: Option<bool>,
-        loop_max: Option<u32>,
         priority: Option<i32>,
         resources: Vec<String>,
         depends_on: Vec<String>,
@@ -193,7 +189,6 @@ impl Client {
             depends_on,
             to: to.filter(|t| !t.is_empty()),
             loop_on,
-            loop_max,
         })
         .await
     }

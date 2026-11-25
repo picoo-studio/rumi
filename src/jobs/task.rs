@@ -408,7 +408,6 @@ pub struct TaskSource {
 #[serde(default)]
 pub struct RequirementUpdate {
     pub source: String,
-    pub round: u32,
     pub text: String,
     pub acceptance: String,
 }
@@ -420,10 +419,9 @@ pub struct PendingContinuation {
     pub runner: String,
     pub text: String,
     pub ready_at_ms: u64,
+    /// 自动续跑次数，只用于总体上限。旧记录里的轮次字段不再驱动执行。
     pub iter: u32,
     pub loop_on: bool,
-    pub loop_max: u32,
-    pub loop_total: Option<u32>,
     pub watch: Option<String>,
     pub relay_path: Vec<String>,
     pub edit: bool,
@@ -450,7 +448,6 @@ pub struct TaskRecord {
     pub requirement_updates: Vec<RequirementUpdate>,
     pub pending: Vec<PendingContinuation>,
     pub confirmation: Option<crate::protocol::TaskConfirmation>,
-    pub iteration: Option<crate::protocol::TaskIteration>,
     #[serde(default, deserialize_with = "checkpoint_or_default")]
     pub(crate) checkpoint: crate::agent::job_loop::Checkpoint,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1651,8 +1648,7 @@ pub fn record_tool_event(
         job_id: job_id.to_string(),
         ..TaskStep::default()
     });
-    let round = rec.iteration.map_or(1, |iteration| iteration.current);
-    let note = format!("#{round} · {} · {summary}", event_title(&event));
+    let note = format!("{} · {summary}", event_title(&event));
     let step = append_step_note(&mut rec, &note);
     rec.updated_ms = event.ts;
     save(data, &rec).map_err(|error| format!("任务事件写入任务记录失败 {id}: {error}"))?;
@@ -1829,10 +1825,9 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
                     job_id: event.job_id.clone(),
                     ..Default::default()
                 });
-                let round = rec.iteration.map_or(1, |iteration| iteration.current);
                 append_step_note(
                     &mut rec,
-                    &format!("#{round} · {} · {}", event_title(&event), event.result),
+                    &format!("{} · {}", event_title(&event), event.result),
                 );
             }
         }
@@ -1952,8 +1947,8 @@ pub fn merge_requirement(
         rec.goal = format!("{}\n\n{}", rec.original_request, rec.goal);
     }
     rec.goal.push_str(&format!(
-        "\n\n新增要求（来源 {} 第 {} 轮）：\n{}",
-        update.source, update.round, update.text
+        "\n\n新增要求（来源 {}）：\n{}",
+        update.source, update.text
     ));
     bind_aide_session_ids(&mut rec);
     if !update.acceptance.trim().is_empty() && !rec.acceptance.contains(&update.acceptance) {
@@ -2540,7 +2535,6 @@ fn view_in_repo(
             task.acceptance_result = rec.acceptance_result.clone();
             task.external_links = rec.external_links.clone();
             task.confirmation = rec.confirmation.clone();
-            task.iteration = rec.iteration.or(task.iteration);
             task.execution_device = rec.execution_device.clone();
             task.context_bytes = Some(
                 if cleared.contains(task.job_id.as_str()) && !recs[&task.id].pending.is_empty() {
@@ -2636,10 +2630,6 @@ fn view_in_repo(
             external_links: Vec::new(),
             cron: String::new(),
             confirmation: None,
-            iteration: Some(crate::protocol::TaskIteration {
-                current: row.iter.max(1),
-                ..Default::default()
-            }),
         });
     }
     tasks.sort_by(|a, b| {

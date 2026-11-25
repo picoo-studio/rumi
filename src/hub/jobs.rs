@@ -228,16 +228,18 @@ fn is_rumi_repo_edit_job(job: &Job) -> bool {
 #[derive(Default, Serialize, Deserialize)]
 struct FixCardCloseout {
     evidence: Vec<String>,
-    empty_rounds: u32,
+    /// 旧收尾记录里的字段名。连续没有新证据的次数，不是轮次计数。
+    #[serde(rename = "empty_rounds")]
+    unchanged_passes: u32,
 }
 
 impl FixCardCloseout {
     fn observe(&mut self, evidence: Vec<String>) {
         let changed = evidence.iter().any(|item| !self.evidence.contains(item));
-        self.empty_rounds = if changed {
+        self.unchanged_passes = if changed {
             0
         } else {
-            self.empty_rounds.saturating_add(1)
+            self.unchanged_passes.saturating_add(1)
         };
         for item in evidence {
             if !self.evidence.contains(&item) {
@@ -476,9 +478,9 @@ impl Inner {
             &job.id,
             &note,
         );
-        if state.empty_rounds >= 2 {
+        if state.unchanged_passes >= 2 {
             return (Verdict::Blocked {
-                reason: "停止自动续跑：修复卡收尾连续两轮无新证据（无新提交、无新测试结果、无新改动），保留原验收与未完成事项。".into(),
+                reason: "停止自动续跑：修复卡收尾连续两次没有新证据（无新提交、无新测试结果、无新改动），保留原验收与未完成事项。".into(),
             }, true);
         }
         let task = if previous.is_some() {
@@ -1323,7 +1325,6 @@ impl Inner {
         let previous = record.clone();
         let update = RequirementUpdate {
             source: submission_id.to_string(),
-            round: record.requirement_updates.len().saturating_add(1) as u32,
             text: text.to_string(),
             acceptance: String::new(),
         };
@@ -1372,8 +1373,6 @@ impl Inner {
                 flags.parent = job.id.clone();
                 flags.iter = job.iter.saturating_add(1);
                 flags.loop_on = job.loop_on;
-                flags.loop_max = job.loop_max;
-                flags.loop_total = job.loop_total;
                 flags.watch = job.watch.clone();
                 flags.relay_path = job.relay_path.clone();
                 flags.edit = job.edit;
@@ -1520,10 +1519,6 @@ impl Inner {
             .iter()
             .find(|row| &row.id == parent)
             .ok_or("任务链不完整")?;
-        let progress = record.iteration.unwrap_or(crate::protocol::TaskIteration {
-            current: source.iter.max(1),
-            ..Default::default()
-        });
         let option = answer.choice.as_ref().and_then(|id| {
             confirmation
                 .question
@@ -1571,10 +1566,8 @@ impl Inner {
                 parent: parent.clone(),
                 runner: runner.clone(),
                 text,
-                iter: progress.current.saturating_add(1),
+                iter: source.iter.max(1).saturating_add(1),
                 loop_on: true,
-                loop_max: progress.budget,
-                loop_total: progress.total,
                 edit: crate::protocol::is_rumi(&runner) && self.editors.contains(who),
                 rumi: crate::protocol::is_rumi(&runner),
                 submission_id: answer.submission_id.clone(),
@@ -2461,8 +2454,6 @@ impl Inner {
                 watch: flags.watch,
                 relay_path: flags.relay_path,
                 loop_on: flags.loop_on,
-                loop_max: crate::agent::job_loop::clamp_max(flags.loop_max),
-                loop_total: flags.loop_total,
                 parent: flags.parent,
                 iter: flags.iter.max(1),
                 task: flags.task,
@@ -2925,11 +2916,11 @@ impl Inner {
                             ..Default::default()
                         });
                         if let Err(error) = crate::jobs::task::save(&self.data, &record) {
-                            crate::log_err(&self.data, &format!("继续轮次保存失败：{error}"));
+                            crate::log_err(&self.data, &format!("继续结论保存失败：{error}"));
                             self.send_person(
                                 &job.asker,
                                 &ServerMsg::Err {
-                                    message: format!("继续轮次保存失败：{error}"),
+                                    message: format!("继续结论保存失败：{error}"),
                                 },
                             );
                         }
@@ -3013,8 +3004,6 @@ impl Inner {
             failed: phase == Phase::Error,
             text: &full,
             loop_on: job.loop_on,
-            iter: job.iter,
-            max: job.loop_max,
             review: !job.review_of.is_empty(),
             source_status: source_status.as_deref(),
         });
@@ -3454,8 +3443,8 @@ impl Inner {
         Ok(linked)
     }
 
-    fn continue_backoff_ms(iter: u32) -> u64 {
-        let exp = iter.saturating_sub(1).min(4);
+    fn continue_backoff_ms(completed: u32) -> u64 {
+        let exp = completed.saturating_sub(1).min(4);
         let delay = CONTINUE_BACKOFF_BASE_MS.saturating_mul(1u64 << exp);
         delay.min(CONTINUE_BACKOFF_MAX_MS)
     }
@@ -3491,6 +3480,15 @@ impl Inner {
         checkpoint: &crate::agent::job_loop::Checkpoint,
     ) {
         if self.is_progress_job(job) {
+            return;
+        }
+        if !crate::agent::job_loop::continuation_allowed(job.iter) {
+            let reason = format!(
+                "自动续跑已达总体上限（{}），本次执行已停止。请核对卡点后手动继续。",
+                crate::agent::job_loop::CONTINUATION_BUDGET
+            );
+            self.emit_terminal(job, Phase::Error, reason);
+            self.ack_review(job);
             return;
         }
         let source = job;
@@ -3706,7 +3704,6 @@ impl Inner {
                     id,
                     crate::jobs::task::RequirementUpdate {
                         source: source.id.clone(),
-                        round: source.iter,
                         text: source.goal.clone(),
                         acceptance: if source.foreground {
                             checkpoint.acceptance.clone()
@@ -3745,20 +3742,12 @@ impl Inner {
             },
             "",
         );
-        let next = crate::agent::job_loop::continuation_task(
-            &goal,
-            task,
-            full,
-            checkpoint,
-            job.iter.saturating_add(1),
-        );
+        let next = crate::agent::job_loop::continuation_task(&goal, task, full, checkpoint);
         let mut flags = AskFlags::task(job.watch.clone());
         flags.edit = job.edit;
         flags.rumi = job.rumi;
         flags.relay_path = job.relay_path.clone();
         flags.loop_on = job.loop_on;
-        flags.loop_max = job.loop_max;
-        flags.loop_total = job.loop_total;
         flags.parent = parent.clone();
         flags.submission_id = job.submission_id.clone();
         flags.iter = job.iter.saturating_add(1);
@@ -3801,8 +3790,6 @@ impl Inner {
                         ready_at_ms: now_ms() + Self::continue_backoff_ms(source.iter),
                         iter: flags.iter,
                         loop_on: flags.loop_on,
-                        loop_max: flags.loop_max,
-                        loop_total: flags.loop_total,
                         watch: flags.watch,
                         relay_path: flags.relay_path,
                         edit: flags.edit,
@@ -3829,11 +3816,9 @@ impl Inner {
                     runner: runner.clone(),
                     text: next,
                     ready_at_ms: now_ms() + Self::continue_backoff_ms(source.iter),
-                    iter: flags.iter,
-                    loop_on: flags.loop_on,
-                    loop_max: flags.loop_max,
-                    loop_total: flags.loop_total,
-                    watch: flags.watch,
+                        iter: flags.iter,
+                        loop_on: flags.loop_on,
+                        watch: flags.watch,
                     relay_path: flags.relay_path,
                     edit: flags.edit,
                     rumi: flags.rumi,
@@ -3970,7 +3955,6 @@ impl Inner {
             job.id.clone()
         };
         flags.loop_on = true;
-        flags.loop_max = job.loop_max;
         flags.task = linked.task;
         flags.managed = linked.managed;
         flags.goal = Some(linked.goal.clone());
@@ -4067,7 +4051,6 @@ impl Inner {
         flags.relay_path = relay_path;
         flags.parent = job.id.clone();
         flags.loop_on = job.loop_on;
-        flags.loop_max = job.loop_max;
         flags.task = job.task;
         flags.managed = job.managed;
         self.note(&dispatch_notice(&sender, body));

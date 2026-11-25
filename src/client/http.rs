@@ -553,7 +553,6 @@ async fn dispatch(hub: SocketAddr, token: &str, req: &DispatchReq) -> Result<Out
             req.runner.clone(),
             req.to.clone(),
             Some(req.loop_on),
-            None,
         )
         .await
         .map_err(|_| HttpError::new(StatusCode::BAD_GATEWAY, "连接断了"))?;
