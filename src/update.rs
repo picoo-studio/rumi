@@ -6,6 +6,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const RUMI_BIN_NAME: &str = "rumi";
+const HUB_ADDRESS_MISSING_ERROR: &str = "未配置 Hub 地址，不能验证目标 Hub";
+const HUB_CI_SKIPPED_NOTE: &str = "跳过 Hub 校验：未配置 Hub 地址，改为直连 CI 校验";
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CiState {
@@ -441,16 +443,36 @@ pub(crate) fn run_target(
         data,
         cwd,
         expected,
-        |repo| latest_hub_ci(data, repo),
+        |repo| ci_with_hub_fallback(data, repo, latest_hub_ci, latest_ci),
         build_and_activate,
     )
+}
+
+fn should_skip_hub_ci(error: &str) -> bool {
+    error.trim() == HUB_ADDRESS_MISSING_ERROR
+}
+
+fn ci_with_hub_fallback(
+    data: &Path,
+    repo: &Path,
+    hub_ci: impl FnOnce(&Path, &Path) -> Result<(String, CiState), String>,
+    direct_ci: impl FnOnce(&Path, &Path) -> Result<(String, CiState), String>,
+) -> Result<(String, CiState, Option<String>), String> {
+    match hub_ci(data, repo) {
+        Ok((sha, state)) => Ok((sha, state, None)),
+        Err(error) if should_skip_hub_ci(&error) => {
+            let (sha, state) = direct_ci(repo, data)?;
+            Ok((sha, state, Some(HUB_CI_SKIPPED_NOTE.into())))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn run_checked_target(
     data: &Path,
     cwd: &Path,
     expected: Option<&str>,
-    ci_query: impl FnOnce(&Path) -> Result<(String, CiState), String>,
+    ci_query: impl FnOnce(&Path) -> Result<(String, CiState, Option<String>), String>,
     action: impl FnOnce(&Path, &Path, &str) -> Result<String, String>,
 ) -> Result<String, String> {
     if protected_data_dir(data)
@@ -464,7 +486,7 @@ fn run_checked_target(
         return Err("activation_pending：等待上一版本启用".into());
     }
     let repo = crate::client::device::primary_repo(cwd)?;
-    let (sha, ci) = ci_query(&repo).map_err(|error| format!("ci_pending：{error}"))?;
+    let (sha, ci, ci_note) = ci_query(&repo).map_err(|error| format!("ci_pending：{error}"))?;
     if expected.is_some_and(|expected| expected != sha) {
         return Err("ci_pending：主线已变化".into());
     }
@@ -474,7 +496,12 @@ fn run_checked_target(
         CiState::Blocked(reason) => return Err(reason),
         CiState::Green => {}
     }
-    attempt_once(&storage(&repo)?, &sha, || action(data, &repo, &sha))
+    let result = attempt_once(&storage(&repo)?, &sha, || action(data, &repo, &sha))?;
+    if let Some(note) = ci_note {
+        Ok(format!("{result}\n{note}"))
+    } else {
+        Ok(result)
+    }
 }
 
 fn build_and_activate(data: &Path, repo: &Path, sha: &str) -> Result<String, String> {
@@ -1141,4 +1168,87 @@ fn install_binary(source: &std::path::Path, target: &std::path::Path) -> Result<
         let _ = std::fs::remove_file(&temp);
     }
     result.map_err(|e| format!("原子替换 {} 失败: {e}", target.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_repo() -> std::path::PathBuf {
+        let root = crate::test_util::scratch();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo dir");
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "test"]);
+        std::fs::write(repo.join("README.md"), "ok\n").expect("write readme");
+        run_git(&repo, &["add", "README.md"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        repo
+    }
+
+    fn run_git(repo: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {:?} failed", args);
+    }
+
+    #[test]
+    fn ci_with_hub_fallback_uses_hub_when_available() {
+        let repo = setup_repo();
+        let data = repo.join(".rumi-data");
+        std::fs::create_dir_all(&data).expect("create data dir");
+        let result = ci_with_hub_fallback(
+            &data,
+            &repo,
+            |_data, _repo| Ok(("abc123".into(), CiState::Green)),
+            |_repo, _data| panic!("direct CI should not run when hub CI is available"),
+        )
+        .expect("hub ci fallback result");
+        assert_eq!(result.0, "abc123");
+        assert_eq!(result.1, CiState::Green);
+        assert_eq!(result.2, None);
+    }
+
+    #[test]
+    fn ci_with_hub_fallback_degrades_when_hub_missing() {
+        let repo = setup_repo();
+        let data = repo.join(".rumi-data");
+        std::fs::create_dir_all(&data).expect("create data dir");
+        let result = ci_with_hub_fallback(
+            &data,
+            &repo,
+            |_data, _repo| Err(HUB_ADDRESS_MISSING_ERROR.into()),
+            |_repo, _data| Ok(("def456".into(), CiState::Green)),
+        )
+        .expect("fallback ci result");
+        assert_eq!(result.0, "def456");
+        assert_eq!(result.1, CiState::Green);
+        assert_eq!(result.2.as_deref(), Some(HUB_CI_SKIPPED_NOTE));
+    }
+
+    #[test]
+    fn run_checked_target_appends_ci_skip_note() {
+        let repo = setup_repo();
+        let data = repo.join(".rumi-data");
+        std::fs::create_dir_all(&data).expect("create data dir");
+        let output = run_checked_target(
+            &data,
+            &repo,
+            None,
+            |_repo| {
+                Ok((
+                    "1234567890abcdef1234567890abcdef12345678".into(),
+                    CiState::Green,
+                    Some(HUB_CI_SKIPPED_NOTE.into()),
+                ))
+            },
+            |_data, _repo, _sha| Ok("updated".into()),
+        )
+        .expect("run checked target");
+        assert_eq!(output, format!("updated\n{}", HUB_CI_SKIPPED_NOTE));
+    }
 }
