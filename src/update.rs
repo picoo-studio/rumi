@@ -157,9 +157,15 @@ pub(crate) fn latest_ci(repo: &Path, data: &Path) -> Result<(String, CiState), S
         )?;
         let report = ci_report_from_log(&log)?;
         let test_succeeded = job["steps"].as_array().is_some_and(|steps| {
-            steps
+            let tests: Vec<_> = steps
                 .iter()
-                .any(|step| step["name"] == "Test" && step["conclusion"] == "success")
+                .filter(|step| step["name"].as_str().is_some_and(|name| name.starts_with("Test")))
+                .collect();
+            !tests.is_empty()
+                && !tests.iter().any(|step| step["conclusion"] == "failure")
+                && tests.iter().all(|step| {
+                    matches!(step["conclusion"].as_str(), Some("success" | "skipped"))
+                })
         });
         if test_succeeded != report.failures.is_empty() {
             return Err(CiState::Blocked(
@@ -193,19 +199,26 @@ fn validate_ci_job(job: &serde_json::Value) -> Result<(), CiState> {
     if !build.is_some_and(|step| step["status"] == "completed" && step["conclusion"] == "success") {
         return Err(CiState::Blocked("ci_build_failed：编译未通过".into()));
     }
-    let test = steps.iter().find(|step| step["name"] == "Test");
-    if !test.is_some_and(|step| {
-        step["status"] == "completed"
-            && matches!(step["conclusion"].as_str(), Some("success" | "failure"))
-    }) || !matches!(job["conclusion"].as_str(), Some("success" | "failure"))
+    let is_test_step =
+        |step: &&serde_json::Value| step["name"].as_str().is_some_and(|name| name.starts_with("Test"));
+    let tests: Vec<_> = steps.iter().filter(is_test_step).collect();
+    if tests.is_empty()
+        || tests.iter().any(|step| {
+            step["status"] != "completed"
+                || !matches!(
+                    step["conclusion"].as_str(),
+                    Some("success" | "failure" | "skipped")
+                )
+        })
+        || !matches!(job["conclusion"].as_str(), Some("success" | "failure"))
     {
         return Err(CiState::Blocked(
-            "ci_test_incomplete：测试超时、取消或未正常结束".into(),
+            "ci_test_incomplete：测试步骤未正常结束".into(),
         ));
     }
     if steps
         .iter()
-        .any(|step| step["name"] != "Test" && step["conclusion"] == "failure")
+        .any(|step| !step["name"].as_str().is_some_and(|name| name.starts_with("Test")) && step["conclusion"] == "failure")
     {
         return Err(CiState::Blocked("ci_job_failed：非测试步骤失败".into()));
     }
@@ -1194,6 +1207,34 @@ mod tests {
             .status()
             .expect("run git");
         assert!(status.success(), "git {:?} failed", args);
+    }
+
+    #[test]
+    fn validate_ci_job_accepts_split_test_steps() {
+        let job = serde_json::json!({
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [
+                {"name": "Build", "status": "completed", "conclusion": "success"},
+                {"name": "Detect reporting-related changes", "status": "completed", "conclusion": "success"},
+                {"name": "Test (default)", "status": "completed", "conclusion": "success"},
+                {"name": "Test reporting short cases", "status": "completed", "conclusion": "skipped"}
+            ]
+        });
+        assert!(validate_ci_job(&job).is_ok());
+    }
+
+    #[test]
+    fn validate_ci_job_treats_prefixed_test_failure_as_test_failure() {
+        let job = serde_json::json!({
+            "status": "completed",
+            "conclusion": "failure",
+            "steps": [
+                {"name": "Build", "status": "completed", "conclusion": "success"},
+                {"name": "Test (default)", "status": "completed", "conclusion": "failure"}
+            ]
+        });
+        assert!(validate_ci_job(&job).is_ok());
     }
 
     #[test]
