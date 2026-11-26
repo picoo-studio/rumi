@@ -139,6 +139,7 @@ pub(super) async fn run_plain(
             "chat",
             turn_rec_with_relay(&job, relay.clone()),
         );
+        attach_session(&mut opts, &job);
         opts.mcp_config = job.mcp_config.clone();
         let (res, gateway_diag) =
             drive(&net, &job, opts, cancel, true, false, &job.voice, None).await;
@@ -193,6 +194,7 @@ pub(super) async fn run_plain(
         }
     }
     let mut opts = packed(bin, cwd, with_log(prompt, &job), "plain", rec);
+    attach_session(&mut opts, &job);
     opts.allow_tools = allow_tools;
     opts.mcp_config = job.mcp_config.clone();
     if let Some(logged) = prompt_log {
@@ -285,6 +287,7 @@ async fn run_manual_continue(
         "continue",
         turn_rec_with_relay(job, relay),
     );
+    attach_session(&mut opts, &job);
     opts.mcp_config = job.mcp_config.clone();
     let (tx, mut rx) = mpsc::channel(32);
     let forward = async {
@@ -481,6 +484,7 @@ pub(super) async fn bot_turn(
         },
         rec,
     );
+    attach_session(&mut opts, &job);
     opts.allow_tools = allow_tools;
     opts.mcp_config = job.mcp_config.clone();
     let (res, gateway_diag) =
@@ -664,6 +668,18 @@ pub(super) fn with_log(prompt: String, job: &JobReq) -> String {
     }
 }
 
+fn attach_session(opts: &mut Opts, job: &JobReq) {
+    opts.history_key = crate::agent::rig_memory::history_key(
+        job.scope,
+        &job.asker,
+        job.to.as_deref(),
+        &job.runner,
+    );
+    opts.history_peer = job.to.clone().unwrap_or_default();
+    opts.asker = job.asker.clone();
+    opts.runner = job.runner.clone();
+}
+
 pub(super) fn packed(
     bin: std::path::PathBuf,
     cwd: std::path::PathBuf,
@@ -684,6 +700,10 @@ pub(super) fn packed(
         source_device: String::new(),
         source_role: String::new(),
         source_job_id: None,
+        history_key: String::new(),
+        history_peer: String::new(),
+        asker: String::new(),
+        runner: String::new(),
         gateway_diag: None,
     }
 }

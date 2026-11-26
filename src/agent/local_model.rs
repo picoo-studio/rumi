@@ -189,6 +189,15 @@ pub(crate) struct ChatConfig {
     pub enable_thinking: bool,
     #[serde(default)]
     pub enable_rig_loop: bool,
+    /// Model context window in tokens. Conservative default 128K.
+    #[serde(default = "default_context_window_tokens")]
+    pub context_window_tokens: u64,
+    /// Tokens reserved for the model reply when checking compaction.
+    #[serde(default = "default_reserve_tokens")]
+    pub reserve_tokens: u64,
+    /// Newest history kept as original text when compacting.
+    #[serde(default = "default_keep_recent_tokens")]
+    pub keep_recent_tokens: u64,
     pub timeout_ms: u64,
     #[serde(default = "default_turn_log_active_max_bytes")]
     pub turn_log_active_max_bytes: u64,
@@ -199,6 +208,9 @@ pub(crate) struct ChatConfig {
 }
 
 const DEFAULT_GATEWAY_TIMEOUT_MS: u64 = 120_000;
+pub(crate) const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
+pub(crate) const DEFAULT_RESERVE_TOKENS: u64 = 16_384;
+pub(crate) const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
 const DEFAULT_TURN_LOG_ACTIVE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const DEFAULT_TURN_LOG_ARCHIVE_MAX_BYTES: u64 = 200 * 1024 * 1024;
 const DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL: &str = "https://api64.ipify.org";
@@ -206,6 +218,18 @@ pub(crate) const GATEWAY_NO_PROXY: bool = true;
 
 fn default_gateway_timeout_ms() -> u64 {
     DEFAULT_GATEWAY_TIMEOUT_MS
+}
+
+fn default_context_window_tokens() -> u64 {
+    DEFAULT_CONTEXT_WINDOW_TOKENS
+}
+
+fn default_reserve_tokens() -> u64 {
+    DEFAULT_RESERVE_TOKENS
+}
+
+fn default_keep_recent_tokens() -> u64 {
+    DEFAULT_KEEP_RECENT_TOKENS
 }
 
 fn default_turn_log_active_max_bytes() -> u64 {
@@ -232,6 +256,9 @@ impl Default for ChatConfig {
             key_file: "~/.rumi/llm.key".into(),
             enable_thinking: false,
             enable_rig_loop: false,
+            context_window_tokens: default_context_window_tokens(),
+            reserve_tokens: default_reserve_tokens(),
+            keep_recent_tokens: default_keep_recent_tokens(),
             timeout_ms: default_gateway_timeout_ms(),
             turn_log_active_max_bytes: default_turn_log_active_max_bytes(),
             turn_log_archive_max_bytes: default_turn_log_archive_max_bytes(),

@@ -776,6 +776,9 @@ impl Inner {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.local_job_cancels.insert(job.id.clone(), cancel_tx);
         let asker = job.asker.clone();
+        let runner = job.runner.clone();
+        let scope = job.scope;
+        let to = job.to.clone();
         let id = job.id.clone();
         let local_device = job.execution_device.clone();
         let event_tx = self.local_job_tx.clone();
@@ -798,6 +801,15 @@ impl Inner {
                 source_device,
                 source_role: "hub".into(),
                 source_job_id: Some(id.clone()),
+                history_key: crate::agent::rig_memory::history_key(
+                    scope,
+                    &asker,
+                    to.as_deref(),
+                    &runner,
+                ),
+                history_peer: to.clone().unwrap_or_default(),
+                asker: asker.clone(),
+                runner: runner.clone(),
                 gateway_diag: Some(gateway_diag.clone()),
             };
             let forward = async {

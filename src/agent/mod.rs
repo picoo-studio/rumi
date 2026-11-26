@@ -15,4 +15,5 @@ pub(crate) mod perm;
 pub(crate) mod prompt;
 pub(crate) mod rig_hook;
 pub(crate) mod rig_loop;
+pub(crate) mod rig_memory;
 pub(crate) mod tools;

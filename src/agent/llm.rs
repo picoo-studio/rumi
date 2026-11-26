@@ -283,6 +283,12 @@ pub struct Opts {
     pub source_device: String,
     pub source_role: String,
     pub source_job_id: Option<String>,
+    /// Checkpoint key (`room` or a sanitized DM pair). Empty skips history load.
+    pub history_key: String,
+    /// DM peer when history is a direct message; empty for the room.
+    pub history_peer: String,
+    pub asker: String,
+    pub runner: String,
     pub gateway_diag: Option<Arc<Mutex<Option<crate::protocol::GatewayDiag>>>>,
 }
 
@@ -1505,6 +1511,10 @@ pub(crate) async fn compact(bin: PathBuf, cwd: PathBuf, prompt: String) -> Resul
         source_device: String::new(),
         source_role: String::new(),
         source_job_id: None,
+        history_key: String::new(),
+        history_peer: String::new(),
+        asker: String::new(),
+        runner: String::new(),
         gateway_diag: None,
     };
     if let Some(config) = load_gateway_config_if_present()? {
@@ -3664,6 +3674,10 @@ process.stdin.on("data", c => {
             source_device: String::new(),
             source_role: String::new(),
             source_job_id: None,
+            history_key: String::new(),
+            history_peer: String::new(),
+            asker: String::new(),
+            runner: String::new(),
             gateway_diag: None,
         };
         let (tx, mut rx) = mpsc::channel(32);
@@ -3758,6 +3772,10 @@ process.stdin.on("data", c => {
             source_device: String::new(),
             source_role: String::new(),
             source_job_id: None,
+            history_key: String::new(),
+            history_peer: String::new(),
+            asker: String::new(),
+            runner: String::new(),
             gateway_diag: None,
         };
         let (tx, mut rx) = mpsc::channel(64);
@@ -3956,6 +3974,10 @@ process.stdin.on("end", () => process.exit(0));
             source_device: String::new(),
             source_role: String::new(),
             source_job_id: None,
+            history_key: String::new(),
+            history_peer: String::new(),
+            asker: String::new(),
+            runner: String::new(),
             gateway_diag: None,
         };
         let run = tokio::spawn(async move { run(opts, tx, crx).await });
@@ -4096,6 +4118,10 @@ process.stdin.on("end", () => process.exit(0));
             source_device: String::new(),
             source_role: String::new(),
             source_job_id: None,
+            history_key: String::new(),
+            history_peer: String::new(),
+            asker: String::new(),
+            runner: String::new(),
             gateway_diag: None,
         }
     }
@@ -4205,6 +4231,10 @@ process.stdin.on("end", () => process.exit(0));
             source_device: "fictional-studio".into(),
             source_role: "runner".into(),
             source_job_id: Some("fictional-job-1".into()),
+            history_key: String::new(),
+            history_peer: String::new(),
+            asker: String::new(),
+            runner: String::new(),
             gateway_diag: None,
         };
         let (tx, _rx) = mpsc::channel(4);
@@ -4259,6 +4289,10 @@ process.stdin.on("end", () => process.exit(0));
             source_device: "fictional-studio".into(),
             source_role: "runner".into(),
             source_job_id: Some("fictional-job-fail".into()),
+            history_key: String::new(),
+            history_peer: String::new(),
+            asker: String::new(),
+            runner: String::new(),
             gateway_diag: None,
         };
         let err = run_gateway_turn(&fail_opts, &tx, &mut cancel, &fail_config)
@@ -4348,6 +4382,10 @@ process.stdin.on("end", () => process.exit(0));
             source_device: "fictional-studio".into(),
             source_role: "runner".into(),
             source_job_id: Some("fictional-job-403".into()),
+            history_key: String::new(),
+            history_peer: String::new(),
+            asker: String::new(),
+            runner: String::new(),
             gateway_diag: Some(slot.clone()),
         };
         let (tx, _rx) = mpsc::channel(4);
@@ -4421,6 +4459,10 @@ process.stdin.on("end", () => process.exit(0));
             source_device: "fictional-studio".into(),
             source_role: "hub".into(),
             source_job_id: None,
+            history_key: String::new(),
+            history_peer: String::new(),
+            asker: String::new(),
+            runner: String::new(),
             gateway_diag: None,
         };
         let (tx, _rx) = mpsc::channel(4);
@@ -4473,6 +4515,10 @@ process.stdin.on("end", () => process.exit(0));
             source_device: String::new(),
             source_role: String::new(),
             source_job_id: None,
+            history_key: String::new(),
+            history_peer: String::new(),
+            asker: String::new(),
+            runner: String::new(),
             gateway_diag: None,
         };
         let (tx, _rx) = mpsc::channel(4);
