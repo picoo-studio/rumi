@@ -1372,6 +1372,8 @@ pub async fn warm(bin: PathBuf, full: bool) -> Result<(), String> {
 fn startup_error(opts: &Opts, started: Instant, error: String) -> String {
     let error = format!("{STARTUP_FAILED}{error}");
     if let Some(rec) = &opts.rec {
+        let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
+        rec_section_safe(rec, &format!("prompt {}", opts.kind), shown);
         rec.section(
             "preflight",
             &json!({
@@ -1381,7 +1383,19 @@ fn startup_error(opts: &Opts, started: Instant, error: String) -> String {
             })
             .to_string(),
         );
-        rec.section("error", &error);
+        rec_section_safe(rec, "error", &error);
+        rec.section(
+            "timing",
+            &json!({
+                "kind": opts.kind,
+                "prompt_bytes": opts.prompt.len(),
+                "response_ms": started.elapsed().as_millis(),
+                "total_ms": started.elapsed().as_millis(),
+                "success": false,
+                "stage": "startup",
+            })
+            .to_string(),
+        );
     }
     error
 }
@@ -1607,15 +1621,63 @@ async fn run_gateway_turn(
     cancel: &mut watch::Receiver<bool>,
     config: &ChatConfig,
 ) -> Result<String, String> {
+    let started = Instant::now();
     if *cancel.borrow() {
+        if let Some(rec) = &opts.rec {
+            let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
+            rec_section_safe(rec, &format!("prompt {}", opts.kind), shown);
+            rec_section_safe(rec, "error", STOPPED);
+            rec.section(
+                "timing",
+                &json!({
+                    "kind": opts.kind,
+                    "prompt_bytes": opts.prompt.len(),
+                    "response_ms": started.elapsed().as_millis(),
+                    "total_ms": started.elapsed().as_millis(),
+                    "success": false,
+                })
+                .to_string(),
+            );
+        }
         return Err(STOPPED.into());
+    }
+    if let Some(rec) = &opts.rec {
+        let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
+        rec_section_safe(rec, &format!("prompt {}", opts.kind), shown);
     }
     let messages = json!([
         {"role":"system","content":"你是 rumi 的执行助手。输出可读结论，必要时给出下一步。"},
         {"role":"user","content":opts.prompt}
     ]);
-    let content = chat_completion(&config, messages).await.map_err(gateway_error)?;
-    let answer = normalize_reply(&content);
+    let result = chat_completion(&config, messages)
+        .await
+        .map_err(gateway_error)
+        .and_then(|content| {
+            let answer = normalize_reply(&content);
+            if answer.trim().is_empty() {
+                Err("LLM 网关返回空回复".to_string())
+            } else {
+                Ok(answer)
+            }
+        });
+    if let Some(rec) = &opts.rec {
+        match &result {
+            Ok(answer) => rec_section_safe(rec, "result", answer),
+            Err(error) => rec_section_safe(rec, "error", error),
+        }
+        rec.section(
+            "timing",
+            &json!({
+                "kind": opts.kind,
+                "prompt_bytes": opts.prompt.len(),
+                "response_ms": started.elapsed().as_millis(),
+                "total_ms": started.elapsed().as_millis(),
+                "success": result.is_ok(),
+            })
+            .to_string(),
+        );
+    }
+    let answer = result?;
     let _ = tx.send(Ev::Replace(answer.clone())).await;
     Ok(answer)
 }
@@ -2163,7 +2225,27 @@ impl Engine {
         started: Instant,
         resume: Option<&str>,
     ) -> Result<String, String> {
-        validate_images(&opts.images)?;
+        if let Some(rec) = &opts.rec {
+            let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
+            rec_section_safe(rec, &format!("prompt {}", opts.kind), shown);
+        }
+        if let Err(error) = validate_images(&opts.images) {
+            if let Some(rec) = &opts.rec {
+                rec_section_safe(rec, "error", &error.to_string());
+                rec.section(
+                    "timing",
+                    &json!({
+                        "kind": opts.kind,
+                        "prompt_bytes": opts.prompt.len(),
+                        "response_ms": started.elapsed().as_millis(),
+                        "total_ms": started.elapsed().as_millis(),
+                        "success": false,
+                    })
+                    .to_string(),
+                );
+            }
+            return Err(error);
+        }
         let mut clock = TurnClock::new(started);
         let sid = resume.map(str::to_owned).unwrap_or_else(session_id);
         let mut events = self.rpc.listen(&sid);
@@ -2171,10 +2253,6 @@ impl Engine {
             rpc: &self.rpc,
             sid: sid.clone(),
         };
-        if let Some(rec) = &opts.rec {
-            let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
-            rec.section(&format!("prompt {}", opts.kind), shown);
-        }
         let mut acc = Acc {
             status: "正在发送中".into(),
             report_root: Some(opts.cwd.clone()),
@@ -2357,8 +2435,8 @@ impl Engine {
         }
         if let Some(rec) = &opts.rec {
             match &result {
-                Ok(s) => rec.section("result", s),
-                Err(e) => rec.section("error", e),
+                Ok(s) => rec_section_safe(rec, "result", s),
+                Err(e) => rec_section_safe(rec, "error", e),
             }
         }
         if matches!(opts.kind, "chat" | "steer" | "compact")
@@ -2379,6 +2457,87 @@ impl Engine {
         let _ = tx.send(Ev::Trace(format!("turn_timing {timing}"))).await;
         result
     }
+}
+
+fn rec_section_safe(rec: &crate::agent::archive::Rec, name: &str, body: &str) {
+    rec.section(name, &redact_sensitive_log_text(body));
+}
+
+fn redact_sensitive_log_text(text: &str) -> String {
+    text.lines()
+        .map(redact_sensitive_log_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn redact_sensitive_log_line(line: &str) -> String {
+    let mut text = line.to_string();
+    let lower = line.trim_start().to_ascii_lowercase();
+    let header_prefixes = [
+        "authorization:",
+        "proxy-authorization:",
+        "cookie:",
+        "set-cookie:",
+        "x-api-key:",
+        "api-key:",
+        "x-rumi-token:",
+    ];
+    if header_prefixes.iter().any(|prefix| lower.starts_with(prefix)) {
+        let name = line.split(':').next().unwrap_or("header");
+        return format!("{name}: [REDACTED]");
+    }
+    text = redact_kv(&text, "api_key=");
+    text = redact_kv(&text, "apikey=");
+    text = redact_kv(&text, "token=");
+    text = redact_kv(&text, "password=");
+    text = redact_kv(&text, "secret=");
+    text = redact_prefix(&text, "Bearer ");
+    text = redact_prefix(&text, "bearer ");
+    text = redact_prefix(&text, "sk-");
+    text = redact_prefix(&text, "ghp_");
+    text = redact_prefix(&text, "github_pat_");
+    text = redact_prefix(&text, "xoxb-");
+    text = redact_prefix(&text, "xoxp-");
+    text
+}
+
+fn redact_kv(input: &str, key: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(index) = rest.find(key) {
+        let (head, tail) = rest.split_at(index);
+        out.push_str(head);
+        out.push_str(key);
+        out.push_str("[REDACTED]");
+        let value = &tail[key.len()..];
+        let cut = value
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '&' | ',' | '"' | '\'' | ')' | ']'))
+            .unwrap_or(value.len());
+        rest = &value[cut..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_prefix(input: &str, marker: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(index) = rest.find(marker) {
+        let (head, tail) = rest.split_at(index);
+        out.push_str(head);
+        out.push_str(marker);
+        out.push_str("[REDACTED]");
+        let value = &tail[marker.len()..];
+        let cut = value
+            .find(|ch: char| {
+                ch.is_whitespace()
+                    || matches!(ch, '&' | ',' | '"' | '\'' | ')' | ']' | ':' | ';' | '/')
+            })
+            .unwrap_or(value.len());
+        rest = &value[cut..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn send_params(sid: &str, opts: &Opts) -> Value {
@@ -3725,6 +3884,148 @@ process.stdin.on("end", () => process.exit(0));
         }
     }
 
+    async fn serve_gateway_once(status: u16, body: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = body.to_string();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 32 * 1024];
+            let mut read = 0usize;
+            loop {
+                let n = stream.read(&mut buf[read..]).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                read += n;
+                if let Some(cut) = std::str::from_utf8(&buf[..read])
+                    .ok()
+                    .and_then(|head| head.find("\r\n\r\n"))
+                {
+                    let headers = &buf[..cut];
+                    let header_text = String::from_utf8_lossy(headers).to_ascii_lowercase();
+                    let content_length = header_text
+                        .split("\r\n")
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let needed = cut + 4 + content_length;
+                    while read < needed {
+                        let n = stream.read(&mut buf[read..]).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        read += n;
+                    }
+                    break;
+                }
+            }
+            let reason = if status == 200 { "OK" } else { "ERR" };
+            let reply = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        format!("http://{addr}/v1/chat/completions")
+    }
+
+    #[tokio::test]
+    async fn gateway_turn_archives_prompt_result_error_and_timing() {
+        fn turn_file(dir: &Path, id: &str) -> PathBuf {
+            std::fs::read_dir(dir.join("log/t"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name == id || name.ends_with(&format!("-{id}")))
+                })
+                .unwrap()
+        }
+        let dir = crate::test_util::scratch();
+        let key_file = dir.join("llm.key");
+        std::fs::write(&key_file, "fictional-key").unwrap();
+        let url = serve_gateway_once(
+            200,
+            r#"{"choices":[{"message":{"content":"回复 token=fictional123\nAuthorization: Bearer fictional"}}]}"#,
+        )
+        .await;
+        let config = ChatConfig {
+            url,
+            model: "fictional-model".into(),
+            key_file: key_file.to_string_lossy().into_owned(),
+            enable_thinking: false,
+        };
+        let rec = crate::agent::archive::open_turn(&dir, "gw-success", "alice", "虚构用户提问")
+            .unwrap();
+        let opts = Opts {
+            bin: dir.join("fictional"),
+            cwd: dir.clone(),
+            prompt: "请回答\nAuthorization: Bearer fictional\napi_key=fictional-key".into(),
+            images: Vec::new(),
+            prompt_log: None,
+            kind: "chat",
+            allow_tools: false,
+            mcp_config: None,
+            rec: Some(rec),
+        };
+        let (tx, _rx) = mpsc::channel(4);
+        let (_cancel, mut cancel) = watch::channel(false);
+        let answer = run_gateway_turn(&opts, &tx, &mut cancel, &config)
+            .await
+            .unwrap();
+        assert_eq!(answer, "回复 token=fictional123\nAuthorization: Bearer fictional");
+        let log = std::fs::read_to_string(turn_file(&dir, "gw-success")).unwrap();
+        assert!(log.contains("虚构用户提问"));
+        assert!(log.contains("--- prompt chat"));
+        assert!(log.contains("--- result"));
+        assert!(log.contains("--- timing"));
+        assert!(log.contains("Authorization: [REDACTED]"));
+        assert!(!log.contains("fictional-key"));
+        assert!(!log.contains("Bearer fictional"));
+        assert!(log.contains("\"success\":true"));
+
+        let fail_dir = crate::test_util::scratch();
+        let fail_key = fail_dir.join("llm.key");
+        std::fs::write(&fail_key, "fictional-key").unwrap();
+        let fail_url = serve_gateway_once(500, r#"{"error":"boom"}"#).await;
+        let fail_config = ChatConfig {
+            url: fail_url,
+            model: "fictional-model".into(),
+            key_file: fail_key.to_string_lossy().into_owned(),
+            enable_thinking: false,
+        };
+        let fail_opts = Opts {
+            bin: fail_dir.join("fictional"),
+            cwd: fail_dir.clone(),
+            prompt: "失败测试 token=fictional".into(),
+            images: Vec::new(),
+            prompt_log: None,
+            kind: "chat",
+            allow_tools: false,
+            mcp_config: None,
+            rec: crate::agent::archive::open_turn(&fail_dir, "gw-fail", "alice", "失败问题"),
+        };
+        let err = run_gateway_turn(&fail_opts, &tx, &mut cancel, &fail_config)
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 500"), "{err}");
+        let fail_log = std::fs::read_to_string(turn_file(&fail_dir, "gw-fail")).unwrap();
+        assert!(fail_log.contains("--- prompt chat"));
+        assert!(fail_log.contains("--- error"));
+        assert!(fail_log.contains("--- timing"));
+        assert!(fail_log.contains("\"success\":false"));
+        assert!(!fail_log.contains("token=fictional"));
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(fail_dir).unwrap();
+    }
+
     #[tokio::test]
     async fn startup_failures_are_archived_without_sending_tasks() {
         let dir = crate::test_util::scratch();
@@ -3765,8 +4066,10 @@ process.stdin.on("end", () => process.exit(0));
                 .path();
             let log = std::fs::read_to_string(path).unwrap();
             assert!(log.contains(&format!("--- error\n{error}\n")));
+            assert!(log.contains("--- prompt test\nhey\n"));
+            assert!(log.contains("--- timing\n"));
+            assert!(log.contains("\"success\":false"));
             assert!(!log.contains("--- events\n"));
-            assert!(!log.contains("--- prompt\n"));
             let preflight: Value = serde_json::from_str(
                 log.split("--- preflight\n")
                     .nth(1)
