@@ -359,6 +359,43 @@ async fn ordinary_message_is_forwarded_verbatim_without_task_card() {
 }
 
 #[tokio::test]
+async fn ordinary_message_to_rumi_is_forwarded_verbatim_without_task_card() {
+    let data = scratch();
+    write_duty(&data, RUMI, crate::agent::prompt::DEFAULT_AGENT);
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let mut owner = Conn::edit(hub.addr, "fiction-host").await;
+    let mut asker = Conn::join(hub.addr, "fiction-asker").await;
+    let _ = until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let _ = until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let asked = "  fictional direct line\nfictional tail with spaces  ";
+    asker
+        .send(&ClientMsg::Say {
+            runner: Some(RUMI.into()),
+            text: asked.into(),
+            ask: true,
+            id: String::new(),
+        })
+        .await;
+    let ServerMsg::Job { job_id, text, .. } =
+        until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(text, asked);
+    result(&mut owner, &job_id, "fictional direct done").await;
+    let _ = until(
+        &mut asker,
+        |m| matches!(m, ServerMsg::Prog { phase: Phase::Done, text, .. } if text == "fictional direct done"),
+    )
+    .await;
+    assert!(crate::jobs::task::list(&data).is_empty());
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test]
 async fn bad_token_rejected() {
     let hub = start_hub("127.0.0.1", 0, "secret".into(), scratch())
         .await

@@ -1165,9 +1165,9 @@ impl Inner {
                     );
                     return name.to_string();
                 }
-                let rumi_edit = ask && crate::protocol::is_rumi(&runner);
+                let runner_is_rumi = ask && crate::protocol::is_rumi(&runner);
                 if ask
-                    && !rumi_edit
+                    && !runner_is_rumi
                     && self.runner_host(&runner).is_none()
                     && !(unqualified && crate::protocol::is_device_agent_target(&runner))
                 {
@@ -1218,9 +1218,7 @@ impl Inner {
                 {
                     return name.to_string();
                 }
-                let assigned = if rumi_edit {
-                    self.start_rumi(&who, &runner, text, images, id)
-                } else if ask {
+                let assigned = if ask {
                     let mut flags = AskFlags::task(None);
                     flags.images = images;
                     flags.submission_id = id;
@@ -1432,28 +1430,6 @@ impl Inner {
         }
         let config = self.mcp_configs.get(&person).cloned();
         self.send_to(name, &ServerMsg::McpConfig { config });
-    }
-
-    pub(super) fn start_rumi(
-        &mut self,
-        asker: &str,
-        runner: &str,
-        text: String,
-        images: Vec<Image>,
-        submission_id: String,
-    ) -> Option<String> {
-        let may_edit = self.editors.contains(asker);
-        let mut flags = AskFlags::task(None);
-        flags.edit = may_edit;
-        flags.rumi = true;
-        flags.foreground = true;
-        flags.images = images;
-        flags.submission_id = submission_id;
-        if super::scheduler::is_rumi_repo_edit_request(&text) {
-            flags.task = true;
-            flags.managed = true;
-        }
-        self.assign(runner, Scope::Room, asker, None, text, flags)
     }
 
     pub(super) fn retry_job(

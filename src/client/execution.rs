@@ -231,7 +231,11 @@ pub(super) async fn run_rumi(
     } else {
         job.duty.clone()
     };
-    let asked = prompt_text(&job.text);
+    let asked = if job.chat {
+        job.text.clone()
+    } else {
+        prompt_text(&job.text)
+    };
     let prior = job.prior.clone();
     let rec = turn_rec_with_relay(&job, relay);
     bot_turn(
