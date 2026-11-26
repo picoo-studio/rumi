@@ -752,6 +752,172 @@ impl Inner {
         self.relay_prog(&msg, watch.as_deref());
     }
 
+    fn send_job_cancel(&mut self, host: &str, job_id: String) {
+        if host == HUB_CHAT_HOST {
+            if let Some(cancel) = self.local_job_cancels.get(&job_id) {
+                let _ = cancel.send(true);
+            }
+            return;
+        }
+        self.send_to(host, &ServerMsg::Cancel { job_id });
+    }
+
+    fn launch_local_chat(
+        &mut self,
+        job_id: &str,
+        text: String,
+        mcp_config: Option<String>,
+        images: Vec<Image>,
+    ) {
+        let Some(job) = self.jobs.get(job_id) else {
+            return;
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.local_job_cancels.insert(job.id.clone(), cancel_tx);
+        let asker = job.asker.clone();
+        let id = job.id.clone();
+        let event_tx = self.local_job_tx.clone();
+        let data = self.data.clone();
+        tokio::spawn(async move {
+            let (ev_tx, mut ev_rx) = mpsc::channel(32);
+            let rec = crate::agent::archive::open_turn(&data, &id, &asker, &text);
+            let opts = crate::agent::llm::Opts {
+                bin: crate::agent::llm::which_bin(),
+                cwd: crate::agent::llm::cwd(),
+                prompt: text,
+                images,
+                prompt_log: None,
+                kind: "chat",
+                allow_tools: false,
+                mcp_config,
+                rec,
+            };
+            let forward = async {
+                while let Some(ev) = ev_rx.recv().await {
+                    let event = match ev {
+                        crate::agent::llm::Ev::Status(text) => Some(LocalJobEvent::Prog {
+                            job_id: id.clone(),
+                            phase: Phase::Thinking,
+                            text,
+                        }),
+                        crate::agent::llm::Ev::Milestone(text) => Some(LocalJobEvent::Prog {
+                            job_id: id.clone(),
+                            phase: Phase::Note,
+                            text,
+                        }),
+                        crate::agent::llm::Ev::Delta(text) => Some(LocalJobEvent::Prog {
+                            job_id: id.clone(),
+                            phase: Phase::Streaming,
+                            text,
+                        }),
+                        crate::agent::llm::Ev::Replace(text) => Some(LocalJobEvent::Prog {
+                            job_id: id.clone(),
+                            phase: Phase::Replace,
+                            text,
+                        }),
+                        crate::agent::llm::Ev::Execution(state) => serde_json::to_string(&state)
+                            .ok()
+                            .map(|text| LocalJobEvent::Prog {
+                                job_id: id.clone(),
+                                phase: Phase::Pulse,
+                                text,
+                            }),
+                        _ => None,
+                    };
+                    if let Some(event) = event {
+                        let _ = event_tx.send(event);
+                    }
+                }
+            };
+            let work = crate::agent::llm::run(opts, ev_tx, cancel_rx);
+            let (result, _) = tokio::join!(work, forward);
+            let (phase, text) = match result {
+                Ok(text) => (Phase::Done, text),
+                Err(error) => (Phase::Error, error),
+            };
+            let _ = event_tx.send(LocalJobEvent::Prog {
+                job_id: id,
+                phase,
+                text,
+            });
+        });
+    }
+
+    pub(super) fn on_local_job_event(&mut self, event: LocalJobEvent) {
+        match event {
+            LocalJobEvent::Prog {
+                job_id,
+                phase,
+                text,
+            } => self.on_job_prog(HUB_CHAT_HOST, job_id, phase, text),
+        }
+    }
+
+    pub(super) fn on_job_prog(&mut self, host: &str, job_id: String, phase: Phase, text: String) {
+        let Some(job) = self.jobs.get(&job_id) else {
+            return;
+        };
+        if job_host(job) != host || job.life != Life::Inflight {
+            return;
+        }
+        if let Some(reason) = crate::agent::job_loop::guard_reason(&text) {
+            let job = job.clone();
+            self.record_guard(&job, &reason);
+            return;
+        }
+        match phase {
+            Phase::Pulse => {
+                self.update_execution(&job_id, &text);
+                if let Some(job) = self.jobs.get(&job_id) {
+                    self.touch_job_progress(job, now_ms());
+                }
+            }
+            Phase::Streaming | Phase::Replace => {
+                if let Some(job) = self.jobs.get_mut(&job_id) {
+                    match phase {
+                        Phase::Streaming => job.answer.push_str(&text),
+                        Phase::Replace => job.answer = text,
+                        _ => {}
+                    }
+                }
+            }
+            Phase::Thinking | Phase::Note => {
+                let text = crate::agent::job_loop::progress_text(&text);
+                if phase == Phase::Note {
+                    crate::jobs::task::on_progress(&self.data, &job_id, &text);
+                }
+                let ts = now_ms();
+                if let Some(job) = self.jobs.get_mut(&job_id) {
+                    let step = text.trim();
+                    if !step.is_empty() {
+                        job.status = step.to_string();
+                    }
+                }
+                let Some(job) = self.jobs.get(&job_id) else {
+                    return;
+                };
+                self.touch_job_progress(job, ts);
+                self.publish_tasks();
+                let watch = job.watch.clone();
+                let msg = ServerMsg::Prog {
+                    job_id,
+                    scope: job.scope,
+                    asker: job.asker.clone(),
+                    runner: shown_runner(job),
+                    to: job.to.clone(),
+                    phase,
+                    text,
+                    ts,
+                };
+                self.relay_prog(&msg, watch.as_deref());
+            }
+            Phase::Other | Phase::Accepted | Phase::Blocked | Phase::Handoff | Phase::Continue => {}
+            Phase::Done | Phase::Error => {
+                self.finish_inflight(host, &job_id, phase, text);
+            }
+        }
+    }
+
     pub(super) fn duplicate_submission(
         &mut self,
         runner: &str,
@@ -1776,7 +1942,7 @@ impl Inner {
         if let Some(job) = self.jobs.get_mut(id) {
             job.isolated_stop = true;
             let host = job_host(job).to_string();
-            self.send_to(&host, &ServerMsg::Cancel { job_id: id.into() });
+            self.send_job_cancel(&host, id.into());
         } else if let Some(mut job) = queued {
             job.isolated_stop = true;
             self.emit_terminal(&job, Phase::Error, STOPPED.into());
@@ -1922,7 +2088,7 @@ impl Inner {
                     job.isolated_stop = true;
                     let host = job_host(job).to_string();
                     let job_id = job.id.clone();
-                    self.send_to(&host, &ServerMsg::Cancel { job_id });
+                    self.send_job_cancel(&host, job_id);
                 } else {
                     self.promote(&task.runner);
                 }
@@ -2573,11 +2739,18 @@ impl Inner {
         let job = self.jobs.get_mut(id).unwrap();
         job.life = Life::Inflight;
         job.host = host.clone();
-        job.execution_device = self
-            .seats
-            .get(&host)
-            .map(|seat| seat.device.clone())
-            .unwrap_or_default();
+        job.execution_device = if host == HUB_CHAT_HOST {
+            self.local_device
+                .as_ref()
+                .map(|(device, _)| device.clone())
+                .or_else(|| self.machine.first().cloned())
+                .unwrap_or_default()
+        } else {
+            self.seats
+                .get(&host)
+                .map(|seat| seat.device.clone())
+                .unwrap_or_default()
+        };
         if queued {
             if let Err(message) = self.save_queue() {
                 let job = self.jobs.get_mut(id).unwrap();
@@ -2597,6 +2770,19 @@ impl Inner {
                     crate::agent::llm::one_line(text),
                 ),
             );
+        }
+        if self.jobs.get(id).is_some_and(|job| job.chat) {
+            let ServerMsg::Job {
+                text,
+                mcp_config,
+                images,
+                ..
+            } = request
+            else {
+                return;
+            };
+            self.launch_local_chat(id, text, mcp_config, images);
+            return;
         }
         self.send_to(&host, &request);
     }
@@ -2835,6 +3021,7 @@ impl Inner {
         mut phase: Phase,
         mut text: String,
     ) {
+        self.local_job_cancels.remove(job_id);
         let Some(job) = self.jobs.get(job_id) else {
             return;
         };
@@ -3820,9 +4007,9 @@ impl Inner {
                     runner: runner.clone(),
                     text: next,
                     ready_at_ms: now_ms() + Self::continue_backoff_ms(source.iter),
-                        iter: flags.iter,
-                        loop_on: flags.loop_on,
-                        watch: flags.watch,
+                    iter: flags.iter,
+                    loop_on: flags.loop_on,
+                    watch: flags.watch,
                     relay_path: flags.relay_path,
                     edit: flags.edit,
                     rumi: flags.rumi,
@@ -3861,7 +4048,7 @@ impl Inner {
                     job.isolated_stop = true;
                     let host = job_host(job).to_string();
                     let job_id = job.id.clone();
-                    self.send_to(&host, &ServerMsg::Cancel { job_id });
+                    self.send_job_cancel(&host, job_id);
                     cancelled += 1;
                 }
                 continue;

@@ -1234,7 +1234,9 @@ impl Inner {
             }
             ClientMsg::Dm { to, text, ask, id } => {
                 let to = to.trim().to_string();
-                let text = crate::protocol::replayed_text(&text).unwrap_or(&text).to_string();
+                let text = crate::protocol::replayed_text(&text)
+                    .unwrap_or(&text)
+                    .to_string();
                 if to.is_empty() || text.trim().is_empty() {
                     self.send_to(
                         name,
@@ -1321,74 +1323,7 @@ impl Inner {
                 let _ = scope;
                 let _ = asker;
                 let _ = to;
-                let Some(job) = self.jobs.get(&job_id) else {
-                    return name.to_string();
-                };
-                if job_host(job) != name || job.life != Life::Inflight {
-                    return name.to_string();
-                }
-                if let Some(reason) = crate::agent::job_loop::guard_reason(&text) {
-                    let job = job.clone();
-                    self.record_guard(&job, &reason);
-                    return name.to_string();
-                }
-                match phase {
-                    Phase::Pulse => {
-                        self.update_execution(&job_id, &text);
-                        if let Some(job) = self.jobs.get(&job_id) {
-                            self.touch_job_progress(job, now_ms());
-                        }
-                    }
-                    Phase::Streaming | Phase::Replace => {
-                        // 不扇出；全文留给空 Done 的终态评审。
-                        if let Some(job) = self.jobs.get_mut(&job_id) {
-                            match phase {
-                                Phase::Streaming => job.answer.push_str(&text),
-                                Phase::Replace => job.answer = text,
-                                _ => {}
-                            }
-                        }
-                    }
-                    Phase::Thinking | Phase::Note => {
-                        let text = crate::agent::job_loop::progress_text(&text);
-                        // Tool status/timer updates have no call identity and belong only in live state.
-                        if phase == Phase::Note {
-                            crate::jobs::task::on_progress(&self.data, &job_id, &text);
-                        }
-                        let ts = now_ms();
-                        if let Some(job) = self.jobs.get_mut(&job_id) {
-                            let step = text.trim();
-                            if !step.is_empty() {
-                                job.status = step.to_string();
-                            }
-                        }
-                        let Some(job) = self.jobs.get(&job_id) else {
-                            return name.to_string();
-                        };
-                        self.touch_job_progress(job, ts);
-                        self.publish_tasks();
-                        let watch = job.watch.clone();
-                        let msg = ServerMsg::Prog {
-                            job_id,
-                            scope: job.scope,
-                            asker: job.asker.clone(),
-                            runner: shown_runner(job),
-                            to: job.to.clone(),
-                            phase,
-                            text,
-                            ts,
-                        };
-                        self.relay_prog(&msg, watch.as_deref());
-                    }
-                    Phase::Other
-                    | Phase::Accepted
-                    | Phase::Blocked
-                    | Phase::Handoff
-                    | Phase::Continue => {}
-                    Phase::Done | Phase::Error => {
-                        self.finish_inflight(name, &job_id, phase, text);
-                    }
-                }
+                self.on_job_prog(name, job_id, phase, text);
             }
         }
         name.to_string()

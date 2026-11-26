@@ -5,8 +5,11 @@ use crate::client::runner::SESSION;
 
 impl Inner {
     pub(super) fn execution_job_host(&self, job: &Job) -> Option<String> {
+        if job.chat {
+            return Some(HUB_CHAT_HOST.into());
+        }
         let host = self.runner_host(&shown_runner(job))?;
-        if job.chat || job.foreground {
+        if job.foreground {
             return Some(host);
         }
         let rejected = |key: &str| {

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Mutex, Notify};
+use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::protocol::{
@@ -71,6 +71,8 @@ pub(super) struct Inner {
     cron_subscribers: HashSet<String>,
     turn_chunk_seq: HashMap<String, u64>,
     main_repo_guards: HashMap<String, jobs::MainRepoGuard>,
+    local_job_tx: mpsc::UnboundedSender<LocalJobEvent>,
+    local_job_cancels: HashMap<String, watch::Sender<bool>>,
     data: PathBuf,
     seq: u64,
     route_epoch: u64,
@@ -186,6 +188,7 @@ pub async fn start_hub(
     let mounts = load_mounts(&data);
     let jobs = scheduler::load_queue(&data)?;
     let mcp_configs = load_mcp_configs(&data);
+    let (local_job_tx, mut local_job_rx) = mpsc::unbounded_channel();
     let seq = jobs
         .values()
         .map(|job| job.seq)
@@ -222,6 +225,8 @@ pub async fn start_hub(
         cron_subscribers: HashSet::new(),
         turn_chunk_seq: HashMap::new(),
         main_repo_guards: HashMap::new(),
+        local_job_tx,
+        local_job_cancels: HashMap::new(),
         data,
         seq,
         route_epoch: 0,
@@ -282,6 +287,12 @@ pub async fn start_hub(
                 _ = flag.changed() => {
                     if *flag.borrow() {
                         break;
+                    }
+                }
+                event = local_job_rx.recv() => {
+                    if let Some(event) = event {
+                        let mut hub = hub.lock().await;
+                        hub.on_local_job_event(event);
                     }
                 }
                 accepted = listener.accept() => {

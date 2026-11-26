@@ -252,7 +252,7 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
 }
 
 #[tokio::test]
-async fn room_job_hits_sender_only() {
+async fn ordinary_room_ask_fans_out_message_without_job_dispatch() {
     let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
         .await
         .unwrap();
@@ -267,23 +267,15 @@ async fn room_job_hits_sender_only() {
         id: String::new(),
     })
     .await;
-    let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;
-    match job {
-        ServerMsg::Job { asker, text, .. } => {
-            assert_eq!(asker, "alice");
-            assert_eq!(text, "hi");
-        }
-        _ => unreachable!(),
-    }
     let msg = until(&mut b, |m| matches!(m, ServerMsg::Msg { .. })).await;
     assert!(matches!(msg, ServerMsg::Msg { from, text, .. } if from == "alice" && text == "hi"));
-    let late = timeout(Duration::from_millis(200), b.recv()).await;
-    assert!(late.is_err() || !matches!(late.unwrap(), ServerMsg::Job { .. }));
+    assert!(!saw_job(&mut a).await);
+    assert!(!saw_job(&mut b).await);
     hub.shutdown().await;
 }
 
 #[tokio::test]
-async fn dm_job_hits_target() {
+async fn ordinary_dm_ask_reaches_peer_without_job_dispatch() {
     let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
         .await
         .unwrap();
@@ -298,99 +290,108 @@ async fn dm_job_hits_target() {
         id: String::new(),
     })
     .await;
-    let job = until(&mut b, |m| matches!(m, ServerMsg::Job { .. })).await;
-    match job {
-        ServerMsg::Job {
-            asker, scope, text, ..
+    let msg = until(&mut b, |m| matches!(m, ServerMsg::Msg { .. })).await;
+    match msg {
+        ServerMsg::Msg {
+            from, scope, text, ..
         } => {
-            assert_eq!(asker, "alice");
+            assert_eq!(from, "alice");
             assert_eq!(scope, Scope::Dm);
             assert_eq!(text, "看一下");
         }
         _ => unreachable!(),
     }
-    let for_a = timeout(Duration::from_millis(250), async {
-        loop {
-            let msg = a.recv().await;
-            if matches!(msg, ServerMsg::Job { .. }) {
-                return true;
-            }
-        }
-    })
-    .await;
-    assert!(for_a.is_err());
+    assert!(!saw_job(&mut a).await);
+    assert!(!saw_job(&mut b).await);
     hub.shutdown().await;
 }
 
 #[tokio::test]
-async fn ordinary_message_is_forwarded_verbatim_without_task_card() {
+async fn ordinary_message_runs_on_hub_without_remote_job_dispatch() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
         .unwrap();
-    let mut owner = Conn::join(hub.addr, "fiction-owner").await;
-    let mut runner = Conn::enter(hub.addr, "fiction-runner", true, false).await;
-    let _ = until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
-    let _ = until(&mut runner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let mut remote = Conn::enter_device(
+        hub.addr,
+        "fictional-remote",
+        true,
+        "fictional-remote",
+        ClientKind::Desktop,
+    )
+    .await;
+    let mut asker = Conn::enter_device(
+        hub.addr,
+        "fictional-person",
+        false,
+        "fictional-person",
+        ClientKind::Desktop,
+    )
+    .await;
+    let _ = until(&mut remote, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let _ = until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
     let asked = "  fictional payload\nline two with spaces  ";
-    owner
+    asker
         .send(&ClientMsg::Say {
-            runner: Some("fiction-runner".into()),
+            runner: Some("fictional-remote".into()),
             text: asked.into(),
             ask: true,
             id: String::new(),
         })
         .await;
-    let ServerMsg::Job { job_id, text, .. } =
-        until(&mut runner, |m| matches!(m, ServerMsg::Job { .. })).await
-    else {
-        unreachable!()
-    };
-    assert_eq!(text, asked);
-    result(&mut runner, &job_id, "fictional done").await;
-    let _ = until(
-        &mut owner,
-        |m| matches!(m, ServerMsg::Prog { phase: Phase::Done, text, .. } if text == "fictional done"),
-    )
-    .await;
+    assert!(!saw_job(&mut remote).await);
+    let _ = timeout(Duration::from_millis(250), asker.recv()).await;
     assert!(crate::jobs::task::list(&data).is_empty());
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
 }
 
 #[tokio::test]
-async fn ordinary_message_to_rumi_is_forwarded_verbatim_without_task_card() {
+async fn explicit_task_still_dispatches_to_remote_runner() {
     let data = scratch();
-    write_duty(&data, RUMI, crate::agent::prompt::DEFAULT_AGENT);
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
         .await
         .unwrap();
-    let mut owner = Conn::edit(hub.addr, "fiction-host").await;
-    let mut asker = Conn::join(hub.addr, "fiction-asker").await;
-    let _ = until(&mut owner, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    let mut remote = Conn::enter_device(
+        hub.addr,
+        "fictional-remote",
+        true,
+        "fictional-remote",
+        ClientKind::Desktop,
+    )
+    .await;
+    let mut asker = Conn::enter_device(
+        hub.addr,
+        "fictional-person",
+        false,
+        "fictional-person",
+        ClientKind::Desktop,
+    )
+    .await;
+    let _ = until(&mut remote, |m| matches!(m, ServerMsg::Ok { .. })).await;
     let _ = until(&mut asker, |m| matches!(m, ServerMsg::Ok { .. })).await;
-    let asked = "  fictional direct line\nfictional tail with spaces  ";
     asker
-        .send(&ClientMsg::Say {
-            runner: Some(RUMI.into()),
-            text: asked.into(),
-            ask: true,
-            id: String::new(),
+        .send(&ClientMsg::Task {
+            text: "fictional task".into(),
+            runner: "fictional-remote".into(),
+            to: None,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
         })
         .await;
     let ServerMsg::Job { job_id, text, .. } =
-        until(&mut owner, |m| matches!(m, ServerMsg::Job { .. })).await
+        until(&mut remote, |m| matches!(m, ServerMsg::Job { .. })).await
     else {
         unreachable!()
     };
-    assert_eq!(text, asked);
-    result(&mut owner, &job_id, "fictional direct done").await;
+    assert_eq!(text, "fictional task");
+    result(&mut remote, &job_id, "fictional done").await;
     let _ = until(
         &mut asker,
-        |m| matches!(m, ServerMsg::Prog { phase: Phase::Done, text, .. } if text == "fictional direct done"),
+        |m| matches!(m, ServerMsg::Prog { phase: Phase::Done, text, .. } if text == "fictional done"),
     )
     .await;
-    assert!(crate::jobs::task::list(&data).is_empty());
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
 }
@@ -590,15 +591,17 @@ async fn progress_updates_live_task_and_only_result_reaches_history() {
     let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
         .await
         .unwrap();
-    let mut a = Conn::join(hub.addr, "alice").await;
+    let mut a = Conn::enter(hub.addr, "alice", true, false).await;
     let mut b = Conn::join(hub.addr, "bob").await;
     let _ = until(&mut a, |m| matches!(m, ServerMsg::Ok { .. })).await;
     let _ = until(&mut b, |m| matches!(m, ServerMsg::Ok { .. })).await;
-    a.send(&ClientMsg::Say {
-        runner: Some("alice".into()),
+    a.send(&ClientMsg::Task {
         text: "hi".into(),
-        ask: true,
-        id: String::new(),
+        runner: "alice".into(),
+        to: None,
+        priority: 0,
+        resources: Vec::new(),
+        depends_on: Vec::new(),
     })
     .await;
     let job = until(&mut a, |m| matches!(m, ServerMsg::Job { .. })).await;

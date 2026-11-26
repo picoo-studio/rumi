@@ -62,6 +62,16 @@ impl AskFlags {
     }
 }
 
+pub(super) const HUB_CHAT_HOST: &str = "__hub_chat__";
+
+pub(super) enum LocalJobEvent {
+    Prog {
+        job_id: String,
+        phase: Phase,
+        text: String,
+    },
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Job {
     pub(super) id: String,
