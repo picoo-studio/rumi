@@ -1,5 +1,6 @@
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+use std::{path::Path, path::PathBuf};
 
 use rumi_core::client::Client;
 use serde::Deserialize;
@@ -15,6 +16,12 @@ struct Connection {
     port: u16,
     token: String,
     owner: Mutex<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeviceRoute {
+    InProcess,
+    PreferredHub { data: PathBuf, owner: String },
 }
 
 static CONNECTION: OnceLock<Connection> = OnceLock::new();
@@ -121,10 +128,21 @@ impl Tool for Devices {
         {
             return Err("此设备操作不接受 target/text 等多余参数".into());
         }
-        let connection = CONNECTION
-            .get()
-            .ok_or("当前进程没有 Rumi 连接，设备工具不可用")?;
-        let result = request(connection, args)?;
+        let route = resolve_device_route(
+            CONNECTION.get().is_some(),
+            crate::data_dir(),
+            crate::client::saved_name(),
+            || crate::cli::data_dir(None),
+        );
+        let result = match route {
+            DeviceRoute::InProcess => {
+                let connection = CONNECTION
+                    .get()
+                    .ok_or("当前进程没有 Rumi 连接，设备工具不可用")?;
+                request(connection, args)?
+            }
+            DeviceRoute::PreferredHub { data, owner } => request_from_data(&data, args, owner)?,
+        };
         if status {
             Ok(json!({"hub_authenticated":true,"device":result}))
         } else {
@@ -144,6 +162,7 @@ pub(crate) fn connection_status(data: &std::path::Path, target: &str) -> Result<
             target: target.into(),
             text: String::new(),
         },
+        String::new(),
     )?;
     Ok(json!({"hub_authenticated":true,"device":result}))
 }
@@ -156,6 +175,7 @@ pub(crate) fn device_status(data: &std::path::Path, target: &str) -> Result<Valu
             target: String::new(),
             text: String::new(),
         },
+        String::new(),
     )?;
     if !target.is_empty() {
         let rows = result["devices"].as_array_mut().ok_or("Hub 设备响应无效")?;
@@ -167,14 +187,35 @@ pub(crate) fn device_status(data: &std::path::Path, target: &str) -> Result<Valu
     Ok(result)
 }
 
-fn request_from_data(data: &std::path::Path, args: Args) -> Result<Value, String> {
+fn resolve_device_route<F>(
+    has_in_process_connection: bool,
+    process_data_dir: Option<&Path>,
+    saved_name: Option<String>,
+    fallback_data_dir: F,
+) -> DeviceRoute
+where
+    F: FnOnce() -> PathBuf,
+{
+    if has_in_process_connection {
+        return DeviceRoute::InProcess;
+    }
+    let data = process_data_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(fallback_data_dir);
+    let owner = saved_name.unwrap_or_else(|| crate::protocol::DEFAULT_SOURCE.to_string());
+    DeviceRoute::PreferredHub { data, owner }
+}
+
+fn request_from_data(data: &Path, args: Args, owner: String) -> Result<Value, String> {
     let hub = crate::client::device::load_preferred_hub(data)?;
-    let host = hub.host.ok_or("未配置 Hub 地址，不能验证目标 Hub")?;
+    let host = hub
+        .host
+        .ok_or("未配置 Hub 地址（prefer-hub.json 缺少 host），设备工具不可用")?;
     let connection = Connection {
         host,
         port: hub.port.unwrap_or(8787),
         token: hub.token.unwrap_or_default(),
-        owner: Mutex::new(String::new()),
+        owner: Mutex::new(owner),
     };
     let result = std::thread::spawn(move || request(&connection, args))
         .join()
@@ -238,4 +279,79 @@ fn request(connection: &Connection, args: Args) -> Result<Value, String> {
             .await
             .map_err(|_| "设备操作超时，未取得回执；派发结果未知时不可直接重发".to_string())?
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{request_from_data, resolve_device_route, Args, DeviceRoute};
+    use crate::protocol::DeviceAction;
+    use std::path::PathBuf;
+
+    #[test]
+    fn route_prefers_in_process_connection() {
+        let route = resolve_device_route(true, None, None, || PathBuf::from("/tmp/fallback"));
+        assert_eq!(route, DeviceRoute::InProcess);
+    }
+
+    #[test]
+    fn route_uses_fallback_data_dir_when_process_data_missing() {
+        let route = resolve_device_route(false, None, Some("SavedUser".into()), || {
+            PathBuf::from("/tmp/rumi-fallback")
+        });
+        assert_eq!(
+            route,
+            DeviceRoute::PreferredHub {
+                data: PathBuf::from("/tmp/rumi-fallback"),
+                owner: "SavedUser".into()
+            }
+        );
+    }
+
+    #[test]
+    fn route_uses_protocol_default_source_when_saved_name_missing() {
+        let route = resolve_device_route(false, None, None, || PathBuf::from("/tmp/rumi-fallback"));
+        assert_eq!(
+            route,
+            DeviceRoute::PreferredHub {
+                data: PathBuf::from("/tmp/rumi-fallback"),
+                owner: crate::protocol::DEFAULT_SOURCE.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn route_uses_process_data_dir_without_fallback() {
+        let route = resolve_device_route(
+            false,
+            Some(std::path::Path::new("/tmp/process-data")),
+            Some("SavedUser".into()),
+            || PathBuf::from("/tmp/ignored"),
+        );
+        assert_eq!(
+            route,
+            DeviceRoute::PreferredHub {
+                data: PathBuf::from("/tmp/process-data"),
+                owner: "SavedUser".into()
+            }
+        );
+    }
+
+    #[test]
+    fn request_from_data_reports_missing_prefer_hub_host() {
+        let data = crate::test_util::scratch();
+        let err = request_from_data(
+            &data,
+            Args {
+                action: DeviceAction::List,
+                target: String::new(),
+                text: String::new(),
+            },
+            String::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "未配置 Hub 地址（prefer-hub.json 缺少 host），设备工具不可用"
+        );
+    }
 }
