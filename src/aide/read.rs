@@ -2,6 +2,11 @@ use super::{Client, Error, Session};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+/// 默认只把最近这一段事件交给模型，避免 since=0 时整段历史无截断回灌。
+pub(crate) const GET_EVENT_TAIL_COUNT: usize = 20;
+/// 事件数组 JSON 的字符上限；超了再从更早的事件往下丢。
+pub(crate) const GET_EVENTS_MAX_CHARS: usize = 16 * 1024;
+
 impl Client {
     /// Read-only equivalent of get_aide_session. Cursor is event time, never history seq.
     pub async fn get_aide_session(&self, session_id: &str, since: u64) -> Result<Value, Error> {
@@ -137,15 +142,158 @@ fn summarize(
         .max()
         .unwrap_or(0)
         .max(since);
-    let incremental: Vec<_> = events
+    let incremental: Vec<Value> = events
         .iter()
         .filter(|event| event["timestamp"].as_u64().unwrap() > since)
+        .cloned()
         .collect();
-    Ok(json!({
+    let window = take_recent_events(&incremental, GET_EVENT_TAIL_COUNT, GET_EVENTS_MAX_CHARS);
+    let mut body = json!({
         "session_id":session.session_id, "title":session.title,
         "effective_state":effective, "last_state":last_state,
         "history_pending":history_pending, "last_ai_message":last_message,
         "pending_question":question, "limit_reached":limit,
-        "last_seq":last_seq, "events":incremental
-    }))
+        "last_seq":last_seq, "events":window.events,
+        "events_omitted":window.omitted, "events_from_seq":window.from_seq
+    });
+    if window.omitted > 0 {
+        body["events_note"] = json!("仅保留最近增量；更早事件已省略。可用 since/last_seq 续读。");
+    }
+    Ok(body)
+}
+
+pub(crate) struct EventWindow {
+    pub events: Vec<Value>,
+    pub omitted: usize,
+    pub from_seq: Option<u64>,
+}
+
+/// 从增量事件里取尾段：先按条数，再按 JSON 字符数从更早的一边收缩。
+pub(crate) fn take_recent_events(
+    events: &[Value],
+    max_count: usize,
+    max_chars: usize,
+) -> EventWindow {
+    if events.is_empty() {
+        return EventWindow {
+            events: Vec::new(),
+            omitted: 0,
+            from_seq: None,
+        };
+    }
+    let mut start = events.len().saturating_sub(max_count);
+    loop {
+        let slice = &events[start..];
+        let encoded = serde_json::to_string(slice).unwrap_or_default();
+        if encoded.chars().count() <= max_chars || slice.len() <= 1 {
+            return EventWindow {
+                events: slice.to_vec(),
+                omitted: start,
+                from_seq: slice.first().and_then(|event| event["timestamp"].as_u64()),
+            };
+        }
+        start += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(ts: u64, message: &str) -> Value {
+        json!({"type":"ai_message","message":message,"timestamp":ts})
+    }
+
+    #[test]
+    fn take_recent_events_keeps_short_incremental() {
+        let events = vec![event(10, "fictional-one"), event(20, "fictional-two")];
+        let window = take_recent_events(&events, GET_EVENT_TAIL_COUNT, GET_EVENTS_MAX_CHARS);
+        assert_eq!(window.omitted, 0);
+        assert_eq!(window.events.len(), 2);
+        assert_eq!(window.from_seq, Some(10));
+    }
+
+    #[test]
+    fn take_recent_events_drops_older_count() {
+        let events: Vec<_> = (1..=8)
+            .map(|i| event(i * 10, &format!("fictional-{i}")))
+            .collect();
+        let window = take_recent_events(&events, 3, GET_EVENTS_MAX_CHARS);
+        assert_eq!(window.omitted, 5);
+        assert_eq!(window.events.len(), 3);
+        assert_eq!(window.from_seq, Some(60));
+        assert_eq!(window.events.last().unwrap()["message"], "fictional-8");
+    }
+
+    #[test]
+    fn take_recent_events_shrinks_to_char_budget() {
+        let events = vec![
+            event(1, &"fictional-alpha-".repeat(20)),
+            event(2, &"fictional-bravo-".repeat(20)),
+            event(3, "fictional-tail"),
+        ];
+        let window = take_recent_events(&events, 10, 80);
+        assert_eq!(window.events.len(), 1);
+        assert_eq!(window.omitted, 2);
+        assert_eq!(window.events[0]["message"], "fictional-tail");
+        assert_eq!(window.from_seq, Some(3));
+    }
+
+    fn session() -> Session {
+        Session {
+            session_id: "fictional-session".into(),
+            title: Some("fictional title".into()),
+            status: Some("IDLE".into()),
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    fn history(events: &[Value]) -> Value {
+        json!({
+            "content": {
+                "type": "chat:msg",
+                "payload": events.iter().map(|event| json!({"event": event})).collect::<Vec<_>>()
+            }
+        })
+    }
+
+    #[test]
+    fn summarize_full_read_returns_tail_and_last_seq() {
+        let events: Vec<_> = (1..=25)
+            .map(|i| event(i * 10, &format!("fictional-{i}")))
+            .collect();
+        let out = summarize(session(), &[history(&events)], 0, true).unwrap();
+        assert_eq!(out["last_seq"], 250);
+        assert_eq!(out["last_ai_message"], "fictional-25");
+        assert_eq!(
+            out["events"].as_array().unwrap().len(),
+            GET_EVENT_TAIL_COUNT
+        );
+        assert_eq!(out["events_omitted"], 5);
+        assert_eq!(out["events_from_seq"], 60);
+        assert!(out["events_note"]
+            .as_str()
+            .unwrap()
+            .contains("since/last_seq"));
+        assert_eq!(
+            out["events"].as_array().unwrap()[0]["message"],
+            "fictional-6"
+        );
+    }
+
+    #[test]
+    fn summarize_incremental_keeps_new_events_after_since() {
+        let events = vec![
+            event(10, "fictional-old"),
+            event(20, "fictional-mid"),
+            event(30, "fictional-new"),
+        ];
+        let out = summarize(session(), &[history(&events)], 10, true).unwrap();
+        assert_eq!(out["last_seq"], 30);
+        assert_eq!(out["events_omitted"], 0);
+        assert_eq!(out["events"].as_array().unwrap().len(), 2);
+        assert_eq!(out["events"][0]["message"], "fictional-mid");
+        assert_eq!(out["events"][1]["message"], "fictional-new");
+        assert!(out.get("events_note").is_none());
+    }
 }

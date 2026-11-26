@@ -24,6 +24,10 @@ pub(crate) async fn run(
     let agent = AgentBuilder::new(model)
         .preamble("你是 rumi 的执行助手。输出可读结论，必要时给出下一步。")
         .dynamic_tools(crate::agent::tools::advertised_rig())
+        .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
+            tx.clone(),
+            opts.rec.clone(),
+        ))
         .build();
     let run = agent.prompt(opts.prompt.as_str()).max_turns(RIG_MAX_TURNS);
     let response = tokio::select! {
