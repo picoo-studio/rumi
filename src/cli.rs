@@ -544,17 +544,23 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
     let mut explicit_host = false;
     let mut explicit_port = false;
     let mut explicit_token = false;
+    let mut explicit_token_file = false;
+    let mut host = None::<String>;
     let mut action = None;
     let mut it = raw.iter().skip(1);
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "-h" | "--help" => return Ok(raw),
-            "--host" | "--port" | "--token" | "--data" => {
+            "--host" | "--port" | "--token" | "--token-file" | "--data" => {
                 let value = it.next().ok_or_else(|| format!("缺少 {flag}"))?;
                 match flag.as_str() {
-                    "--host" => explicit_host = true,
+                    "--host" => {
+                        explicit_host = true;
+                        host = Some(value.to_string());
+                    }
                     "--port" => explicit_port = true,
                     "--token" => explicit_token = true,
+                    "--token-file" => explicit_token_file = true,
                     "--data" => data = Some(value.as_str()),
                     _ => unreachable!(),
                 }
@@ -571,25 +577,38 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
         }
     }
     // jobs/log and task/cron list/show/status read local records, not a Hub connection.
-    if explicit_host
-        || (command != "send"
-            && command != "fix"
-            && command != "aide"
-            && matches!(action, None | Some("list" | "show")))
+    if command != "send"
+        && command != "fix"
+        && command != "aide"
+        && matches!(action, None | Some("list" | "show"))
     {
         return Ok(raw);
     }
-    let hub = crate::client::device::load_preferred_hub(&data_dir(data))?;
-    if let Some(host) = hub.host {
-        raw.extend(["--host".into(), host]);
+    let data = data_dir(data);
+    let hub = crate::client::device::load_preferred_hub(&data)?;
+    let mut final_host = host.unwrap_or_else(|| "127.0.0.1".into());
+    if !explicit_host {
+        if let Some(host) = hub.host {
+            final_host = host.clone();
+            raw.extend(["--host".into(), host]);
+        }
     }
-    if !explicit_port {
+    if !explicit_host && !explicit_port {
         if let Some(port) = hub.port {
             raw.extend(["--port".into(), port.to_string()]);
         }
     }
-    if !explicit_token {
-        if let Some(token) = hub.token {
+    let preferred_token = normalized_token(hub.token);
+    if !explicit_token && !explicit_token_file {
+        if let Some(token) = preferred_token.clone() {
+            raw.extend(["--token".into(), token]);
+        } else if let Some(token) = auto_local_loopback_token(
+            &data,
+            &final_host,
+            explicit_token,
+            explicit_token_file,
+            preferred_token.as_deref(),
+        )? {
             raw.extend(["--token".into(), token]);
         }
     }
@@ -618,6 +637,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
     let mut explicit_host = false;
     let mut explicit_port = false;
     let mut explicit_token = false;
+    let mut explicit_token_file = false;
     while let Some(a) = it.next() {
         match a.as_str() {
             "serve" => args.serve = true,
@@ -643,7 +663,10 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                 args.token = next(&mut it, "--token")?;
                 explicit_token = true;
             }
-            "--token-file" => args.token_file = Some(PathBuf::from(next(&mut it, "--token-file")?)),
+            "--token-file" => {
+                args.token_file = Some(PathBuf::from(next(&mut it, "--token-file")?));
+                explicit_token_file = true;
+            }
             "--name" => args.name = Some(next(&mut it, "--name")?),
             "--allow-tools" => args.allow_tools = true,
             "--chat" => args.edit = false,
@@ -672,19 +695,32 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
     if args.service.is_some() && (explicit_host || explicit_port || explicit_token) {
         return Err("服务样例读取已保存的权威 Hub 配置，不接收临时连接参数".into());
     }
-    if !args.serve && !args.help && !explicit_host {
+    if !args.serve && !args.help {
         let hub = crate::client::device::load_preferred_hub(&data_dir(args.data.as_deref()))?;
-        if let Some(host) = hub.host {
-            args.host = host;
+        if !explicit_host {
+            if let Some(host) = hub.host {
+                args.host = host;
+                args.auto_spawn_hub = false;
+            }
+            if !explicit_port {
+                if let Some(port) = hub.port {
+                    args.port = port;
+                }
+            }
+        } else {
             args.auto_spawn_hub = false;
         }
-        if !explicit_port {
-            if let Some(port) = hub.port {
-                args.port = port;
-            }
-        }
-        if !explicit_token {
-            if let Some(token) = hub.token {
+        let preferred_token = normalized_token(hub.token);
+        if !explicit_token && !explicit_token_file {
+            if let Some(token) = preferred_token.clone() {
+                args.token = token;
+            } else if let Some(token) = auto_local_loopback_token(
+                &data_dir(args.data.as_deref()),
+                &args.host,
+                explicit_token,
+                explicit_token_file,
+                preferred_token.as_deref(),
+            )? {
                 args.token = token;
             }
         }
@@ -692,6 +728,50 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         args.auto_spawn_hub = false;
     }
     Ok(args)
+}
+
+fn normalized_token(token: Option<String>) -> Option<String> {
+    token.and_then(|token| {
+        let trimmed = token.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+fn auto_local_loopback_token(
+    data: &Path,
+    host: &str,
+    explicit_token: bool,
+    explicit_token_file: bool,
+    preferred_token: Option<&str>,
+) -> Result<Option<String>, String> {
+    if explicit_token || explicit_token_file {
+        return Ok(None);
+    }
+    if preferred_token.is_some_and(|token| !token.trim().is_empty()) {
+        return Ok(None);
+    }
+    if !is_loopback(host) {
+        return Ok(None);
+    }
+    let hub_token = read_trimmed_token_file(&data.join("hub.token"))?;
+    if hub_token.is_some() {
+        return Ok(hub_token);
+    }
+    read_trimmed_token_file(&data.join("token"))
+}
+
+fn read_trimmed_token_file(path: &Path) -> Result<Option<String>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("读取 {} 失败: {error}", path.display())),
+    };
+    let token = text.trim();
+    if token.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(token.to_string()))
+    }
 }
 
 fn next(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
@@ -1450,5 +1530,94 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         assert!(!can_connect("127.0.0.1", port).await);
+    }
+
+    #[test]
+    fn parse_args_reads_hub_token_for_loopback() {
+        let data = crate::test_util::scratch();
+        std::fs::write(data.join("hub.token"), "  fictional-hub-token \n").unwrap();
+        let args = parse_args_from(
+            [
+                "--data".to_string(),
+                data.display().to_string(),
+                "--host".to_string(),
+                "127.0.0.1".to_string(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(args.token, "fictional-hub-token");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn parse_args_prefers_hub_token_over_token_file() {
+        let data = crate::test_util::scratch();
+        std::fs::write(data.join("hub.token"), "fictional-hub-token").unwrap();
+        std::fs::write(data.join("token"), "fictional-fallback-token").unwrap();
+        let args = parse_args_from(
+            ["--data".to_string(), data.display().to_string()].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(args.token, "fictional-hub-token");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn parse_args_falls_back_to_token_file_when_hub_token_missing_or_blank() {
+        let data = crate::test_util::scratch();
+        std::fs::write(data.join("hub.token"), " \n\t ").unwrap();
+        std::fs::write(data.join("token"), " fictional-client-token ").unwrap();
+        let args = parse_args_from(
+            [
+                "--data".to_string(),
+                data.display().to_string(),
+                "--host".to_string(),
+                "localhost".to_string(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(args.token, "fictional-client-token");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn parse_args_skips_local_token_on_remote_host() {
+        let data = crate::test_util::scratch();
+        std::fs::write(data.join("hub.token"), "fictional-hub-token").unwrap();
+        let args = parse_args_from(
+            [
+                "--data".to_string(),
+                data.display().to_string(),
+                "--host".to_string(),
+                "192.0.2.1".to_string(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        assert!(args.token.is_empty());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn send_args_inherit_local_loopback_token_when_preferred_hub_has_no_token() {
+        let data = crate::test_util::scratch();
+        std::fs::write(
+            data.join("prefer-hub.json"),
+            r#"{"host":"127.0.0.1","port":8787}"#,
+        )
+        .unwrap();
+        std::fs::write(data.join("hub.token"), "fictional-hub-token").unwrap();
+        let raw = vec![
+            "send".to_string(),
+            "--data".to_string(),
+            data.display().to_string(),
+            "hello".to_string(),
+        ];
+        let merged = client_args_with_preferred_hub(raw).unwrap();
+        let token_pos = merged.iter().position(|v| v == "--token").unwrap();
+        assert_eq!(merged[token_pos + 1], "fictional-hub-token");
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

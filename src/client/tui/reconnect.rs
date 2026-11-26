@@ -91,8 +91,9 @@ pub(super) async fn dial(
         .await
         .map_err(|e| e.to_string())?;
     crate::wire::tune_socket(&sock);
-    let (r, mut w) = sock.into_split();
-    write_msg(
+    let (mut r, mut w) = sock.into_split();
+    crate::client::handshake::send_join_and_confirm(
+        &mut r,
         &mut w,
         &ClientMsg::Join {
             name,
@@ -105,10 +106,9 @@ pub(super) async fn dial(
             session,
         },
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
     let config = crate::client::device::prepare_mcp_config(data)?;
-    write_msg(&mut w, &ClientMsg::McpConfig { config })
+    crate::client::handshake::write_msg_with_timeout(&mut w, &ClientMsg::McpConfig { config })
         .await
         .map_err(|e| e.to_string())?;
     Ok((r, w))
