@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use reqwest::Url;
 use rig_agent::AgentBuilder;
@@ -62,7 +62,7 @@ fn base_url_from_chat_url(url: &str) -> Result<String, String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("llm.url 不支持内嵌用户名或密码".into());
     }
-    let path = parsed.path();
+    let path = parsed.path().to_string();
     let base_path = path
         .strip_suffix("/chat/completions")
         .ok_or("llm.url 必须指向 /chat/completions")?;
