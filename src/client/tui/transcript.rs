@@ -923,14 +923,7 @@ fn paint_markdown(ui: &UiState, text: &str, base: Style) -> Vec<Vec<Span<'static
                     ensure_line_start(&mut lines, &mut at_line_start);
                     quote_depth = quote_depth.saturating_add(1);
                 }
-                Tag::List(_) => {
-                    ensure_line_start(&mut lines, &mut at_line_start);
-                }
-                Tag::Item => {
-                    ensure_line_start(&mut lines, &mut at_line_start);
-                    append_prefix(ui, &mut lines, quote_depth, heading_mode);
-                    at_line_start = false;
-                }
+                Tag::List(_) | Tag::Item => {}
                 Tag::CodeBlock(_) => {
                     ensure_line_start(&mut lines, &mut at_line_start);
                     in_code_block = true;
@@ -965,12 +958,7 @@ fn paint_markdown(ui: &UiState, text: &str, base: Style) -> Vec<Vec<Span<'static
                     quote_depth = quote_depth.saturating_sub(1);
                     ensure_newline(&mut lines, &mut at_line_start);
                 }
-                TagEnd::Item => {
-                    ensure_newline(&mut lines, &mut at_line_start);
-                }
-                TagEnd::List(_) => {
-                    ensure_newline(&mut lines, &mut at_line_start);
-                }
+                TagEnd::Item | TagEnd::List(_) => {}
                 _ => {}
             },
             Event::Text(text) => {
