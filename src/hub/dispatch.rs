@@ -1104,8 +1104,8 @@ impl Inner {
                 id,
             } => {
                 let legacy_replay = crate::protocol::replayed_text(&text);
-                let text = legacy_replay.unwrap_or(&text).trim().to_string();
-                if text.is_empty() {
+                let text = legacy_replay.unwrap_or(&text).to_string();
+                if text.trim().is_empty() {
                     return name.to_string();
                 }
                 let id = accept_line_id(&id);
@@ -1224,6 +1224,8 @@ impl Inner {
                     let mut flags = AskFlags::task(None);
                     flags.images = images;
                     flags.submission_id = id;
+                    flags.chat = true;
+                    flags.loop_on = false;
                     self.assign(&runner, Scope::Room, &who, None, text, flags)
                 } else {
                     None
@@ -1234,11 +1236,8 @@ impl Inner {
             }
             ClientMsg::Dm { to, text, ask, id } => {
                 let to = to.trim().to_string();
-                let text = crate::protocol::replayed_text(&text)
-                    .unwrap_or(&text)
-                    .trim()
-                    .to_string();
-                if to.is_empty() || text.is_empty() {
+                let text = crate::protocol::replayed_text(&text).unwrap_or(&text).to_string();
+                if to.is_empty() || text.trim().is_empty() {
                     self.send_to(
                         name,
                         &ServerMsg::Err {
@@ -1308,6 +1307,8 @@ impl Inner {
                     let mut flags = AskFlags::task(None);
                     flags.images = images;
                     flags.submission_id = id;
+                    flags.chat = true;
+                    flags.loop_on = false;
                     self.assign(&to, Scope::Dm, &who, Some(to.clone()), text, flags);
                 }
             }

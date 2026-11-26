@@ -128,31 +128,10 @@ pub(super) async fn run_plain(
         return;
     }
     if job.chat {
-        let identity = crate::agent::prompt::voice_lead(&job.voice, &job.duty)
-            + crate::agent::prompt::SAFETY_CONTRACT
-            + crate::agent::prompt::NO_TOOLS_CONTRACT
-            + crate::agent::prompt::CHAT_CONTRACT;
-        let recent: Vec<_> = job
-            .transcript
-            .iter()
-            .map(|line| (line.from.as_str(), line.text.as_str()))
-            .collect();
-        let prompt = crate::agent::prompt::assemble(
-            &identity,
-            if job.scope == Scope::Room {
-                crate::agent::prompt::CHAN_ROOM
-            } else {
-                crate::agent::prompt::CHAN_DM
-            },
-            &recent,
-            "",
-            &job.asker,
-            &job.text,
-        );
         let mut opts = packed(
             bin,
             cwd,
-            prompt,
+            job.text.clone(),
             "chat",
             turn_rec_with_relay(&job, relay.clone()),
         );
@@ -453,7 +432,7 @@ pub(super) async fn bot_turn(
         }
     };
     let prompt = match if chat {
-        crate::agent::prompt::chat_prompt(agent, job.scope, &job.asker, asked, &job.transcript)
+        Ok::<String, String>(asked.to_string())
     } else {
         bot_prompt(agent, job, asked)
     } {
@@ -578,6 +557,9 @@ pub(super) async fn chat_route(
     cancel: &watch::Receiver<bool>,
     rec: Option<&crate::agent::archive::Rec>,
 ) -> Result<bool, String> {
+    if job.chat {
+        return Ok(true);
+    }
     if job.task || job.context_state.is_some() {
         return Ok(false);
     }

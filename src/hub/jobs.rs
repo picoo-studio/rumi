@@ -2653,7 +2653,11 @@ impl Inner {
                 .inject_for(cwd, &shown_runner(job), task_id, text.clone())
                 .map_err(|error| format!("任务 {id} 证据索引读取失败：{error}"))?;
         }
-        let mut transcript = self.transcript(scope, &asker, &runner);
+        let mut transcript = if chat {
+            Vec::new()
+        } else {
+            self.transcript(scope, &asker, &runner)
+        };
         if !chat && !foreground && !progress_query {
             let rows = crate::jobs::query(
                 &self.data,
@@ -2674,7 +2678,7 @@ impl Inner {
                     .map_err(|error| format!("任务 {id} 偏好序列化失败：{error}"))?,
             });
         }
-        if scope == Scope::Room {
+        if scope == Scope::Room && !chat {
             let rows = crate::jobs::query(
                 &self.data,
                 &crate::jobs::JobQuery {
