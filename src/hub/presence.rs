@@ -163,16 +163,8 @@ impl Inner {
                     kind: s.kind,
                     roles: linked.roles.get(&s.device).cloned().unwrap_or_default(),
                     sha: status.sha.clone(),
-                    update_state: self
-                        .freshness_ci
-                        .get(&s.device)
-                        .cloned()
-                        .unwrap_or_else(|| status.update_state.clone()),
-                    update_error: self
-                        .freshness_ci
-                        .get(&s.device)
-                        .cloned()
-                        .unwrap_or_else(|| status.update_error.clone()),
+                    update_state: status.update_state.clone(),
+                    update_error: status.update_error.clone(),
                     deployment: self.deployment_for_device(&s.device),
                 }
             })

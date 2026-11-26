@@ -274,7 +274,7 @@ pub(crate) fn run_origin_update(
     }
     let fetched = origin_main_sha(&repo)?;
     if fetched != target_sha {
-        return Err("主线已变化，等待新 SHA 的 CI 结果".into());
+        return Err("主线已变化".into());
     }
     let snapshot = apply_origin_update(&repo, target_sha);
     if snapshot.update_state == "failed" {

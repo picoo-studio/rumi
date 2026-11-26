@@ -13,15 +13,14 @@ pub(super) fn spawn_freshness(inner: &Arc<Mutex<Inner>>, cwd: PathBuf) {
             tick.tick().await;
             let Some(hub) = weak.upgrade() else { break };
             let repo = cwd.clone();
-            let data = hub.lock().await.data.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let repo = crate::client::device::resolved_update_repo(&repo);
-                crate::update::latest_ci(&repo, &data)
+                crate::client::device::origin_main_sha(&repo)
             })
             .await;
             let mut hub = hub.lock().await;
             match result {
-                Ok(Ok((sha, ci))) => hub.apply_freshness(&sha, ci),
+                Ok(Ok(sha)) => hub.apply_freshness(&sha),
                 error => {
                     let error = match error {
                         Ok(Err(error)) => error,
@@ -29,13 +28,6 @@ pub(super) fn spawn_freshness(inner: &Arc<Mutex<Inner>>, cwd: PathBuf) {
                         Ok(Ok(_)) => unreachable!(),
                     };
                     crate::log_err(&hub.data, &format!("自动保鲜：{error}"));
-                    let state = crate::update::CiState::Blocked(format!("ci_pending：{error}"));
-                    if let Err(error) =
-                        crate::device_state::record_ci(&hub.data, "", Err(state.clone()))
-                    {
-                        crate::log_err(&hub.data, &error);
-                    }
-                    hub.apply_freshness("", state);
                 }
             }
         }

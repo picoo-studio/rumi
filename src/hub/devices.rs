@@ -17,8 +17,10 @@ pub(super) struct Probe {
 }
 
 impl Inner {
-    pub(super) fn apply_freshness(&mut self, sha: &str, ci: crate::update::CiState) {
-        self.freshness_ci.clear();
+    pub(super) fn apply_freshness(&mut self, sha: &str) {
+        if sha.is_empty() {
+            return;
+        }
         let mut routed: HashMap<String, (String, bool, u64)> = HashMap::new();
         for (key, seat) in self.seats.iter().filter(|(key, seat)| {
             self.clients.contains_key(*key)
@@ -53,21 +55,8 @@ impl Inner {
             if !behind {
                 continue;
             }
-            match &ci {
-                crate::update::CiState::Red => {
-                    self.freshness_ci.insert(device, "ci_red".into());
-                }
-                crate::update::CiState::Pending => {
-                    self.freshness_ci.insert(device, "ci_pending".into());
-                }
-                crate::update::CiState::Blocked(reason) => {
-                    self.freshness_ci.insert(device, reason.clone());
-                }
-                crate::update::CiState::Green => {
-                    if self.freshness_sent.insert((device, sha.into())) {
-                        self.send_to(&host, &ServerMsg::DeviceUpdate { sha: sha.into() });
-                    }
-                }
+            if self.freshness_sent.insert((device, sha.into())) {
+                self.send_to(&host, &ServerMsg::DeviceUpdate { sha: sha.into() });
             }
         }
         self.fanout(&self.presence(), None);
@@ -269,6 +258,41 @@ mod tests {
                 .unwrap();
             inner.device_pong(&chat, &nonce);
             assert_eq!(reply(&out, "chat").unwrap()["acknowledged"], true);
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_freshness_sends_update_when_device_behind_without_ci_gate() {
+        let (hub, dir) = hub().await;
+        {
+            let mut inner = hub.inner.lock().await;
+            let (runner, out_runner) =
+                join(&mut inner, "desk-a", true, crate::client::runner::SESSION);
+            crate::client::device::set_device_roles(&dir, "desk-a", vec!["rumi-dev".into()])
+                .expect("set device roles");
+            let seat = inner.seats.get_mut(&runner).expect("runner seat exists");
+            seat.deployment = Some(crate::protocol::DeploymentState {
+                repository: crate::protocol::RepositoryState {
+                    head: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                    ..Default::default()
+                },
+                release: crate::protocol::BinaryState {
+                    sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                    ..Default::default()
+                },
+                processes: vec![crate::protocol::ProcessState {
+                    role: "runner".into(),
+                    sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            inner.apply_freshness("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+            assert!(frames(&out_runner).iter().any(|msg| matches!(msg,
+                ServerMsg::DeviceUpdate { sha } if sha == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            )));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(dir).unwrap();
@@ -495,8 +519,7 @@ impl Inner {
                     merged.push(row);
                 }
             }
-            let result = crate::device_state::read_ci_gate(&self.data)
-                .map(|gate| json!({"devices":merged,"ci_gate":gate}));
+            let result = Ok(json!({"devices":merged}));
             self.devices_reply(who, id, result);
             return;
         }

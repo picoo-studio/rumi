@@ -1,338 +1,11 @@
 //! Shared CLI/TUI update and deferred activation.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const RUMI_BIN_NAME: &str = "rumi";
-const HUB_ADDRESS_MISSING_ERROR: &str = "未配置 Hub 地址，不能验证目标 Hub";
-const HUB_CI_SKIPPED_NOTE: &str = "跳过 Hub 校验：未配置 Hub 地址，改为直连 CI 校验";
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum CiState {
-    Green,
-    Red,
-    Pending,
-    Blocked(String),
-}
-
-fn ci_state(sha: &str, run: &serde_json::Value) -> CiState {
-    if run["head_sha"] != sha || run["head_branch"] != "main" || run["event"] != "push" {
-        return CiState::Pending;
-    }
-    if run["status"] != "completed" {
-        CiState::Pending
-    } else if run["conclusion"] == "success" {
-        CiState::Green
-    } else if run["conclusion"].as_str().is_some_and(|conclusion| {
-        matches!(
-            conclusion,
-            "failure" | "cancelled" | "timed_out" | "action_required" | "startup_failure" | "stale"
-        )
-    }) {
-        CiState::Red
-    } else {
-        CiState::Pending
-    }
-}
-
-fn gh_output(repo: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    ci_output(Command::new("gh").args(args).current_dir(repo), timeout)
-}
-
-fn ci_output(command: &mut Command, timeout: Duration) -> Result<String, String> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("CI 查询启动失败：{error}"))?;
-    // Drain while waiting: job logs can exceed the OS pipe buffer.
-    let stdout = child.stdout.take().ok_or("CI 查询缺少输出管道")?;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.take(32 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-        Ok::<_, std::io::Error>(bytes)
-    });
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            break status;
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().map_err(|error| error.to_string())?;
-            child.wait().map_err(|error| error.to_string())?;
-            let _ = reader.join();
-            return Err(format!("CI 查询超时（上限 {} 秒）", timeout.as_secs()));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let bytes = reader
-        .join()
-        .map_err(|_| "CI 输出读取线程异常")?
-        .map_err(|_| "CI 输出读取失败")?;
-    if bytes.len() > 32 * 1024 * 1024 {
-        return Err("CI 输出超出 32 MiB 限制".into());
-    }
-    if !status.success() {
-        return Err(format!("CI 查询失败：{status}"));
-    }
-    String::from_utf8(bytes).map_err(|_| "CI 响应不是 UTF-8".into())
-}
-
-fn gh_json(repo: &Path, endpoint: &str, query: &str) -> Result<serde_json::Value, String> {
-    let text = gh_output(
-        repo,
-        &["api", "--hostname", "github.com", endpoint, "--jq", query],
-        Duration::from_secs(20),
-    )?;
-    serde_json::from_str(&text).map_err(|_| "CI 响应无效".into())
-}
-
-fn main_head(repo: &Path) -> Result<(String, String), String> {
-    let remote = Command::new("git")
-        .args(["remote", "get-url", "origin"])
-        .current_dir(repo)
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !remote.status.success() {
-        return Err("无法读取 origin".into());
-    }
-    let origin = github_origin(String::from_utf8_lossy(&remote.stdout).trim())?;
-    let head = gh_json(repo, &format!("repos/{origin}/commits/main"), "{sha: .sha}")?;
-    let sha = head["sha"]
-        .as_str()
-        .filter(|sha| valid_sha(sha))
-        .ok_or("CI 主线 SHA 无效")?;
-    Ok((origin, sha.into()))
-}
-
-pub(crate) fn latest_ci(repo: &Path, data: &Path) -> Result<(String, CiState), String> {
-    let (origin, sha) = main_head(repo)?;
-    let report = (|| {
-        let run = gh_json(repo, &format!(
-        "repos/{origin}/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha={sha}&per_page=1"
-        ), ".workflow_runs[0] | {id, head_sha, head_branch, event, status, conclusion}")?;
-        if ci_state(&sha, &run) == CiState::Pending {
-            return Err(CiState::Pending);
-        }
-        if !matches!(run["conclusion"].as_str(), Some("success" | "failure")) {
-            return Err(CiState::Blocked(format!(
-                "ci_test_incomplete：{}",
-                run["conclusion"].as_str().unwrap_or("unknown")
-            )));
-        }
-        let id = run["id"]
-            .as_u64()
-            .ok_or_else(|| CiState::Blocked("CI run id 无效".into()))?;
-        let jobs = gh_json(
-            repo,
-            &format!("repos/{origin}/actions/runs/{id}/jobs?per_page=100"),
-            "{total_count, jobs: [.jobs[] | {id, name, status, conclusion, steps}]}",
-        )?;
-        let rows = jobs["jobs"].as_array().ok_or("CI jobs 响应无效")?;
-        if jobs["total_count"].as_u64() != Some(rows.len() as u64) || rows.len() != 1 {
-            return Err(CiState::Blocked(
-                "ci_test_incomplete：CI job 结构已变化".into(),
-            ));
-        }
-        let job = &rows[0];
-        let endpoint = format!(
-            "repos/{origin}/actions/jobs/{}/logs",
-            job["id"].as_u64().ok_or("CI job id 无效")?
-        );
-        validate_ci_job(job)?;
-        let log = gh_output(
-            repo,
-            &[
-                "api",
-                "--hostname",
-                "github.com",
-                "--allow-escape-sequences",
-                &endpoint,
-            ],
-            // Log downloads redirect to blob storage and can be much slower than metadata.
-            Duration::from_secs(120),
-        )?;
-        let report = ci_report_from_log(&log)?;
-        let test_succeeded = job["steps"].as_array().is_some_and(|steps| {
-            let tests: Vec<_> = steps
-                .iter()
-                .filter(|step| {
-                    step["name"]
-                        .as_str()
-                        .is_some_and(|name| name.starts_with("Test"))
-                })
-                .collect();
-            !tests.is_empty()
-                && !tests.iter().any(|step| step["conclusion"] == "failure")
-                && tests
-                    .iter()
-                    .all(|step| matches!(step["conclusion"].as_str(), Some("success" | "skipped")))
-        });
-        if test_succeeded != report.failures.is_empty() {
-            return Err(CiState::Blocked(
-                "ci_test_incomplete：测试结论与失败集合不一致".into(),
-            ));
-        }
-        Ok(report)
-    })();
-    let ci = crate::device_state::record_ci(data, &sha, report)?;
-    Ok((sha, ci))
-}
-
-impl From<&str> for CiState {
-    fn from(error: &str) -> Self {
-        Self::Blocked(format!("ci_pending：{error}"))
-    }
-}
-
-impl From<String> for CiState {
-    fn from(error: String) -> Self {
-        Self::from(error.as_str())
-    }
-}
-
-fn validate_ci_job(job: &serde_json::Value) -> Result<(), CiState> {
-    if job["status"] != "completed" {
-        return Err(CiState::Pending);
-    }
-    let steps = job["steps"].as_array().ok_or("CI steps 响应无效")?;
-    let build = steps.iter().find(|step| step["name"] == "Build");
-    if !build.is_some_and(|step| step["status"] == "completed" && step["conclusion"] == "success") {
-        return Err(CiState::Blocked("ci_build_failed：编译未通过".into()));
-    }
-    let is_test_step = |step: &&serde_json::Value| {
-        step["name"]
-            .as_str()
-            .is_some_and(|name| name.starts_with("Test"))
-    };
-    let tests: Vec<_> = steps.iter().filter(is_test_step).collect();
-    if tests.is_empty()
-        || tests.iter().any(|step| {
-            step["status"] != "completed"
-                || !matches!(
-                    step["conclusion"].as_str(),
-                    Some("success" | "failure" | "skipped")
-                )
-        })
-        || !matches!(job["conclusion"].as_str(), Some("success" | "failure"))
-    {
-        return Err(CiState::Blocked(
-            "ci_test_incomplete：测试步骤未正常结束".into(),
-        ));
-    }
-    if steps.iter().any(|step| {
-        !step["name"]
-            .as_str()
-            .is_some_and(|name| name.starts_with("Test"))
-            && step["conclusion"] == "failure"
-    }) {
-        return Err(CiState::Blocked("ci_job_failed：非测试步骤失败".into()));
-    }
-    Ok(())
-}
-
-fn ci_report_from_log(log: &str) -> Result<crate::device_state::CiReport, CiState> {
-    let mut failures = std::collections::BTreeSet::new();
-    let mut block = std::collections::BTreeSet::new();
-    let mut summaries = 0;
-    let mut in_failures = false;
-    let mut incomplete = false;
-    let mut compile_failed = false;
-    for line in log.lines() {
-        // Actions job logs prefix each line with an RFC3339 timestamp.
-        let text = line
-            .split_once(' ')
-            .map(|(_, text)| text)
-            .unwrap_or(line)
-            .trim();
-        if text == "failures:" {
-            block.clear();
-            in_failures = true;
-        } else if let Some(summary) = text.strip_prefix("test result: ") {
-            let (outcome, counts) = summary.split_once(". ").ok_or("CI 测试摘要无效")?;
-            let count = |suffix: &str| {
-                counts.split(';').find_map(|part| {
-                    part.trim()
-                        .strip_suffix(suffix)
-                        .and_then(|value| value.parse::<usize>().ok())
-                })
-            };
-            let failed = count(" failed").ok_or("CI 缺少失败计数")?;
-            if !matches!(outcome, "ok" | "FAILED")
-                || !counts.contains("finished in ")
-                || (outcome == "ok") != (failed == 0)
-                || block.len() != failed
-            {
-                return Err(CiState::Blocked(
-                    "ci_test_incomplete：测试失败集合不完整".into(),
-                ));
-            }
-            summaries += 1;
-            failures.append(&mut block);
-            in_failures = false;
-            incomplete = false;
-        } else if in_failures && !text.is_empty() && !text.chars().any(char::is_control) {
-            block.insert(text.to_string());
-        } else if text.starts_with("Running ") || text.starts_with("Doc-tests ") {
-            // A later test binary or compiler failure must not reuse an earlier summary.
-            incomplete = true;
-        } else if (text.starts_with("error:") || text.starts_with("error["))
-            && !text.starts_with("error: test failed, to rerun pass")
-        {
-            compile_failed = true;
-        }
-    }
-    if summaries == 0 || incomplete || compile_failed || !block.is_empty() || in_failures {
-        return Err(CiState::Blocked(
-            "ci_test_incomplete：缺少正常测试结束摘要".into(),
-        ));
-    }
-    Ok(crate::device_state::CiReport { failures })
-}
-
-fn latest_hub_ci(data: &Path, repo: &Path) -> Result<(String, CiState), String> {
-    let (_, sha) = main_head(repo)?;
-    hub_ci_for_sha(data, &sha)
-}
-
-fn hub_ci_for_sha(data: &Path, sha: &str) -> Result<(String, CiState), String> {
-    let status = crate::agent::tools::devices::device_status(data, "")?;
-    let gate: crate::device_state::CiGate = serde_json::from_value(status["ci_gate"].clone())
-        .map_err(|_| "Hub 尚未提供 CI 门禁结果".to_string())?;
-    if gate.sha != sha {
-        return Err("Hub 尚未核对最新主线 CI".into());
-    }
-    Ok((sha.into(), gate.state))
-}
-
-fn github_origin(url: &str) -> Result<String, String> {
-    let path = if let Some(path) = url.strip_prefix("git@github.com:") {
-        path.to_owned()
-    } else {
-        let url = reqwest::Url::parse(url).map_err(|_| "origin 不是 GitHub 仓库")?;
-        if url.host_str() != Some("github.com") || !matches!(url.scheme(), "https" | "ssh") {
-            return Err("origin 不是受支持的 GitHub 仓库".into());
-        }
-        url.path().trim_start_matches('/').to_owned()
-    };
-    let path = path.trim_end_matches('/').trim_end_matches(".git");
-    let parts: Vec<_> = path.split('/').collect();
-    if parts.len() != 2
-        || parts.iter().any(|part| {
-            part.is_empty()
-                || !part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        })
-    {
-        return Err("origin 仓库路径无效".into());
-    }
-    Ok(path.into())
-}
-
 fn valid_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -465,36 +138,16 @@ pub(crate) fn run_target(
         data,
         cwd,
         expected,
-        |repo| ci_with_hub_fallback(data, repo, latest_hub_ci, latest_ci),
+        crate::client::device::origin_main_sha,
         build_and_activate,
     )
-}
-
-fn should_skip_hub_ci(error: &str) -> bool {
-    error.trim() == HUB_ADDRESS_MISSING_ERROR
-}
-
-fn ci_with_hub_fallback(
-    data: &Path,
-    repo: &Path,
-    hub_ci: impl FnOnce(&Path, &Path) -> Result<(String, CiState), String>,
-    direct_ci: impl FnOnce(&Path, &Path) -> Result<(String, CiState), String>,
-) -> Result<(String, CiState, Option<String>), String> {
-    match hub_ci(data, repo) {
-        Ok((sha, state)) => Ok((sha, state, None)),
-        Err(error) if should_skip_hub_ci(&error) => {
-            let (sha, state) = direct_ci(repo, data)?;
-            Ok((sha, state, Some(HUB_CI_SKIPPED_NOTE.into())))
-        }
-        Err(error) => Err(error),
-    }
 }
 
 fn run_checked_target(
     data: &Path,
     cwd: &Path,
     expected: Option<&str>,
-    ci_query: impl FnOnce(&Path) -> Result<(String, CiState, Option<String>), String>,
+    sha_query: impl FnOnce(&Path) -> Result<String, String>,
     action: impl FnOnce(&Path, &Path, &str) -> Result<String, String>,
 ) -> Result<String, String> {
     if protected_data_dir(data)
@@ -508,22 +161,11 @@ fn run_checked_target(
         return Err("activation_pending：等待上一版本启用".into());
     }
     let repo = crate::client::device::primary_repo(cwd)?;
-    let (sha, ci, ci_note) = ci_query(&repo).map_err(|error| format!("ci_pending：{error}"))?;
+    let sha = sha_query(&repo)?;
     if expected.is_some_and(|expected| expected != sha) {
-        return Err("ci_pending：主线已变化".into());
+        return Err("主线已变化".into());
     }
-    match ci {
-        CiState::Red => return Err("ci_red".into()),
-        CiState::Pending => return Err("ci_pending".into()),
-        CiState::Blocked(reason) => return Err(reason),
-        CiState::Green => {}
-    }
-    let result = attempt_once(&storage(&repo)?, &sha, || action(data, &repo, &sha))?;
-    if let Some(note) = ci_note {
-        Ok(format!("{result}\n{note}"))
-    } else {
-        Ok(result)
-    }
+    attempt_once(&storage(&repo)?, &sha, || action(data, &repo, &sha))
 }
 
 fn build_and_activate(data: &Path, repo: &Path, sha: &str) -> Result<String, String> {
@@ -1219,69 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_ci_job_accepts_split_test_steps() {
-        let job = serde_json::json!({
-            "status": "completed",
-            "conclusion": "success",
-            "steps": [
-                {"name": "Build", "status": "completed", "conclusion": "success"},
-                {"name": "Detect reporting-related changes", "status": "completed", "conclusion": "success"},
-                {"name": "Test (default)", "status": "completed", "conclusion": "success"},
-                {"name": "Test reporting short cases", "status": "completed", "conclusion": "skipped"}
-            ]
-        });
-        assert!(validate_ci_job(&job).is_ok());
-    }
-
-    #[test]
-    fn validate_ci_job_treats_prefixed_test_failure_as_test_failure() {
-        let job = serde_json::json!({
-            "status": "completed",
-            "conclusion": "failure",
-            "steps": [
-                {"name": "Build", "status": "completed", "conclusion": "success"},
-                {"name": "Test (default)", "status": "completed", "conclusion": "failure"}
-            ]
-        });
-        assert!(validate_ci_job(&job).is_ok());
-    }
-
-    #[test]
-    fn ci_with_hub_fallback_uses_hub_when_available() {
-        let repo = setup_repo();
-        let data = repo.join(".rumi-data");
-        std::fs::create_dir_all(&data).expect("create data dir");
-        let result = ci_with_hub_fallback(
-            &data,
-            &repo,
-            |_data, _repo| Ok(("abc123".into(), CiState::Green)),
-            |_repo, _data| panic!("direct CI should not run when hub CI is available"),
-        )
-        .expect("hub ci fallback result");
-        assert_eq!(result.0, "abc123");
-        assert_eq!(result.1, CiState::Green);
-        assert_eq!(result.2, None);
-    }
-
-    #[test]
-    fn ci_with_hub_fallback_degrades_when_hub_missing() {
-        let repo = setup_repo();
-        let data = repo.join(".rumi-data");
-        std::fs::create_dir_all(&data).expect("create data dir");
-        let result = ci_with_hub_fallback(
-            &data,
-            &repo,
-            |_data, _repo| Err(HUB_ADDRESS_MISSING_ERROR.into()),
-            |_repo, _data| Ok(("def456".into(), CiState::Green)),
-        )
-        .expect("fallback ci result");
-        assert_eq!(result.0, "def456");
-        assert_eq!(result.1, CiState::Green);
-        assert_eq!(result.2.as_deref(), Some(HUB_CI_SKIPPED_NOTE));
-    }
-
-    #[test]
-    fn run_checked_target_appends_ci_skip_note() {
+    fn run_checked_target_updates_without_ci_gate() {
         let repo = setup_repo();
         let data = repo.join(".rumi-data");
         std::fs::create_dir_all(&data).expect("create data dir");
@@ -1289,16 +869,62 @@ mod tests {
             &data,
             &repo,
             None,
-            |_repo| {
-                Ok((
-                    "1234567890abcdef1234567890abcdef12345678".into(),
-                    CiState::Green,
-                    Some(HUB_CI_SKIPPED_NOTE.into()),
-                ))
-            },
+            |_repo| Ok("1234567890abcdef1234567890abcdef12345678".into()),
             |_data, _repo, _sha| Ok("updated".into()),
         )
         .expect("run checked target");
-        assert_eq!(output, format!("updated\n{}", HUB_CI_SKIPPED_NOTE));
+        assert_eq!(output, "updated");
+    }
+
+    #[test]
+    fn run_checked_target_rejects_expected_sha_mismatch_without_ci_prefix() {
+        let repo = setup_repo();
+        let data = repo.join(".rumi-data");
+        std::fs::create_dir_all(&data).expect("create data dir");
+        let error = run_checked_target(
+            &data,
+            &repo,
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            |_repo| Ok("1234567890abcdef1234567890abcdef12345678".into()),
+            |_data, _repo, _sha| Ok("updated".into()),
+        )
+        .expect_err("expected sha mismatch should fail");
+        assert_eq!(error, "主线已变化");
+        assert!(!error.contains("ci_"));
+    }
+
+    #[test]
+    fn run_checked_target_keeps_18787_protection() {
+        let repo = setup_repo();
+        let data = repo.join("18787").join("data");
+        std::fs::create_dir_all(&data).expect("create data dir");
+        let error = run_checked_target(
+            &data,
+            &repo,
+            None,
+            |_repo| panic!("protected dir should return before querying origin sha"),
+            |_data, _repo, _sha| panic!("protected dir should return before update action"),
+        )
+        .expect_err("18787 protection should block update");
+        assert_eq!(error, "18787 本地 hub 受保护，已跳过");
+    }
+
+    #[test]
+    fn run_checked_target_keeps_activation_pending_protection() {
+        let repo = setup_repo();
+        let data = repo.join(".rumi-data");
+        std::fs::create_dir_all(&data).expect("create data dir");
+        let pending_target = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        write_json(&data.join("update-activate.json"), &pending_target)
+            .expect("write pending activation");
+        let error = run_checked_target(
+            &data,
+            &repo,
+            None,
+            |_repo| panic!("activation pending should return before querying origin sha"),
+            |_data, _repo, _sha| panic!("activation pending should return before update action"),
+        )
+        .expect_err("activation pending should block update");
+        assert_eq!(error, "activation_pending：等待上一版本启用");
     }
 }

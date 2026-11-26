@@ -499,22 +499,11 @@ On the Mac that should run Copilot and apply edits, join with `--edit` (the defa
 rumi --host 127.0.0.1 --port 8787 --token secret --edit
 ```
 
-The hub checks online `rumi-dev` devices every 60 seconds against GitHub's
-latest `main` SHA and the `CI` workflow (`ci.yml`, push to main). An update is
-allowed when Build succeeds, Test finishes normally, and its failed-test set
-contains no additions to the last allowed version. The first complete result
-seeds the baseline, including historical failures. The hub atomically persists
-the baseline and current verdict in `ci-gate.json` in its data directory.
-New failures, failed builds, cancelled/timed-out tests and incomplete logs block
-updates; device status includes the reason and any newly failing test names,
-without posting chat. Unknown/running CI remains pending.
-This requires authenticated `gh` access to the origin repository; missing
-credentials or failed queries block updates.
-
-Automatic updates, `rumi update` and TUI `/update` share the hub's persisted CI
-verdict for the exact latest SHA (an unavailable or not-yet-updated hub blocks
-manual updates), fetch,
-`merge --ff-only origin/main`, release build and atomic installation. Only the
+The hub checks online `rumi-dev` devices every 60 seconds against the latest
+`origin/main` SHA. Devices behind that SHA receive a `DeviceUpdate` signal;
+there is no CI gate for automatic updates, `rumi update`, or TUI `/update`.
+Update flow is fetch `origin/main`, `merge --ff-only origin/main`, release
+build, and atomic installation. Only the
 primary worktree on branch `main` is modified; task worktrees are untouched.
 Dirty/non-fast-forward/build failures leave running binaries unchanged.
 An attempt is recorded before modifying the repository, under its Git common

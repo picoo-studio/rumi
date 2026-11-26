@@ -812,8 +812,6 @@ async fn update_status(
                 .ok()
                 .filter(|state| !state.is_empty())
                 .unwrap_or("waiting"),
-            Err(error) if error.starts_with("ci_red") => "ci_red",
-            Err(error) if error.starts_with("ci_pending") => "ci_pending",
             Err(error) if error.starts_with("activation_pending") => "activation_pending",
             Err(_) => "failed",
         }
