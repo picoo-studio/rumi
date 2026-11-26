@@ -338,6 +338,7 @@ pub(crate) fn tool_action_name(name: &str) -> String {
         "edit" => "修改文件".into(),
         "search" => "检索代码".into(),
         "list" => "列出文件".into(),
+        "shell" => "执行命令".into(),
         _ => {
             let shown = one_line_tool_name(name);
             if shown.is_empty() {
@@ -361,6 +362,7 @@ pub(crate) fn tool_display_name(name: &str) -> String {
         "edit" => "修改文件".into(),
         "search" => "检索代码".into(),
         "list" => "列出文件".into(),
+        "shell" => "执行命令".into(),
         _ => {
             let shown = one_line_tool_name(name);
             if shown.is_empty() {

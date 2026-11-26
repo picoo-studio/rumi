@@ -2,15 +2,15 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use reqwest::Url;
-use rig_agent::AgentBuilder;
 use rig_agent::completion::PromptError;
+use rig_agent::AgentBuilder;
 use rig_core::providers::openai::OpenAIConfig;
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
 use crate::agent::llm::{Ev, Opts};
-use crate::agent::perm::PermissionPolicy;
 use crate::agent::local_model::{chat_completion, ChatConfig};
+use crate::agent::perm::PermissionPolicy;
 use crate::agent::rig_memory::{
     apply_compact, checkpoint_dir, is_context_overflow, load_checkpoint, load_turns, log_memory,
     plan_context, summary_prompts, MemorySettings,
@@ -46,11 +46,7 @@ pub(crate) async fn run(
     }
     let rmcp_tools = rmcp.tools;
     let _rmcp_connections = rmcp.connections;
-    let base_tools_blob = if crate::agent::tools::should_load_integrations(opts.kind, &opts.prompt) {
-        crate::agent::tools::advertised_with_integrations().to_string()
-    } else {
-        crate::agent::tools::advertised().to_string()
-    };
+    let base_tools_blob = crate::agent::tools::advertised().to_string();
     let settings = MemorySettings::from_config(config);
     let data = crate::data_dir();
     let turns = match data {
@@ -85,8 +81,12 @@ pub(crate) async fn run(
 
     let mut overflowed = false;
     loop {
-        let mut tools =
-            crate::agent::tools::advertised_rig_for_session(opts.kind, &opts.prompt, &session_tools);
+        let mut tools = crate::agent::tools::advertised_rig_for_session(
+            opts.kind,
+            opts.allow_tools,
+            &opts.cwd,
+            &session_tools,
+        );
         tools.extend(rmcp_tools.iter().cloned());
         let agent = AgentBuilder::new(model.clone())
             .preamble(RIG_PREAMBLE)
@@ -159,14 +159,9 @@ pub(crate) async fn run(
                     overflowed = true;
                     continue;
                 }
-                if let Some(next) = handle_unknown_tool_call(
-                    &error,
-                    opts,
-                    cancel,
-                    &history_key,
-                    &mut session_tools,
-                )
-                .await
+                if let Some(next) =
+                    handle_unknown_tool_call(&error, opts, cancel, &history_key, &mut session_tools)
+                        .await
                 {
                     unknown_retries = unknown_retries.saturating_add(1);
                     if unknown_retries > 4 {
@@ -213,7 +208,9 @@ fn classify_unknown_tool(
         return UnknownToolState::Missing;
     }
     match session {
-        Some(crate::agent::tool_auth::SessionDecision::Allow) => UnknownToolState::AlreadyAuthorized,
+        Some(crate::agent::tool_auth::SessionDecision::Allow) => {
+            UnknownToolState::AlreadyAuthorized
+        }
         Some(crate::agent::tool_auth::SessionDecision::Deny) => UnknownToolState::DeniedBySession,
         None => UnknownToolState::NeedAuthorization,
     }
@@ -229,6 +226,13 @@ async fn handle_unknown_tool_call(
     let PromptError::UnknownToolCall { tool_name, .. } = error else {
         return None;
     };
+    if tool_name == "shell"
+        && (!opts.allow_tools || matches!(opts.kind, "chat" | "compact" | "steer"))
+    {
+        return Some(UnknownToolNext::RetryWithFeedback(
+            "当前模式不允许使用 shell，请不要调用它。".into(),
+        ));
+    }
     let policy = crate::agent::perm::load(crate::data_dir());
     let state = classify_unknown_tool(
         policy.allow(tool_name),

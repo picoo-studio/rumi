@@ -2846,7 +2846,7 @@ fn prompt_token_breakdown(prompt: &str) -> PromptTokenBreakdown {
 
 fn turn_params(sid: &str, opts: &Opts) -> Value {
     let allow_tools = opts.allow_tools && !matches!(opts.kind, "chat" | "compact" | "steer");
-    let mut params = create_params(sid, &opts.cwd, allow_tools, opts.kind, &opts.prompt);
+    let mut params = create_params(sid, &opts.cwd, allow_tools);
     let (identity, _) = crate::agent::prompt::split_turn(&opts.prompt);
     if !identity.is_empty() {
         params["systemMessage"] = if opts.kind == "chat" {
@@ -2928,13 +2928,8 @@ fn worker_params(
     Ok(params)
 }
 
-fn create_params(sid: &str, cwd: &Path, allow_tools: bool, kind: &str, prompt: &str) -> Value {
-    let tools = if crate::agent::tools::should_load_integrations(kind, prompt) {
-        crate::agent::tools::advertised_with_integrations()
-    } else {
-        crate::agent::tools::advertised()
-    };
-    with_local_tools(sid, cwd, allow_tools, tools)
+fn create_params(sid: &str, cwd: &Path, allow_tools: bool) -> Value {
+    with_local_tools(sid, cwd, allow_tools, crate::agent::tools::advertised())
 }
 
 fn with_local_tools(sid: &str, cwd: &Path, allow_tools: bool, tools: Value) -> Value {
