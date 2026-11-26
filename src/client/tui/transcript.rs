@@ -886,9 +886,7 @@ fn paint_body(ui: &UiState, text: &str, base: Style, width: usize) -> Vec<Vec<Sp
 fn paint_markdown(ui: &UiState, text: &str, base: Style) -> Vec<Vec<Span<'static>>> {
     let mut lines: Vec<Vec<Span<'static>>> = vec![Vec::new()];
     let mut styles = vec![base];
-    let mut list_stack: Vec<ListState> = Vec::new();
     let mut quote_depth = 0usize;
-    let mut in_item = false;
     let mut in_code_block = false;
     let mut at_line_start = true;
     let mut heading_level = 0usize;
@@ -925,23 +923,12 @@ fn paint_markdown(ui: &UiState, text: &str, base: Style) -> Vec<Vec<Span<'static
                     ensure_line_start(&mut lines, &mut at_line_start);
                     quote_depth = quote_depth.saturating_add(1);
                 }
-                Tag::List(start) => {
-                    list_stack.push(ListState {
-                        ordered: start,
-                        next: start.unwrap_or(1),
-                    });
+                Tag::List(_) => {
                     ensure_line_start(&mut lines, &mut at_line_start);
                 }
                 Tag::Item => {
                     ensure_line_start(&mut lines, &mut at_line_start);
-                    append_prefix(
-                        ui,
-                        &mut lines,
-                        quote_depth,
-                        list_stack.last_mut(),
-                        heading_mode,
-                    );
-                    in_item = true;
+                    append_prefix(ui, &mut lines, quote_depth, heading_mode);
                     at_line_start = false;
                 }
                 Tag::CodeBlock(_) => {
@@ -979,24 +966,16 @@ fn paint_markdown(ui: &UiState, text: &str, base: Style) -> Vec<Vec<Span<'static
                     ensure_newline(&mut lines, &mut at_line_start);
                 }
                 TagEnd::Item => {
-                    in_item = false;
                     ensure_newline(&mut lines, &mut at_line_start);
                 }
                 TagEnd::List(_) => {
-                    list_stack.pop();
                     ensure_newline(&mut lines, &mut at_line_start);
                 }
                 _ => {}
             },
             Event::Text(text) => {
                 if at_line_start {
-                    append_prefix(
-                        ui,
-                        &mut lines,
-                        quote_depth,
-                        in_item.then_some(list_stack.last_mut()).flatten(),
-                        heading_mode,
-                    );
+                    append_prefix(ui, &mut lines, quote_depth, heading_mode);
                     at_line_start = false;
                 }
                 let style = current_style(&styles);
@@ -1004,13 +983,7 @@ fn paint_markdown(ui: &UiState, text: &str, base: Style) -> Vec<Vec<Span<'static
             }
             Event::Code(code) => {
                 if at_line_start {
-                    append_prefix(
-                        ui,
-                        &mut lines,
-                        quote_depth,
-                        in_item.then_some(list_stack.last_mut()).flatten(),
-                        heading_mode,
-                    );
+                    append_prefix(ui, &mut lines, quote_depth, heading_mode);
                     at_line_start = false;
                 }
                 let style = current_style(&styles).fg(ui.palette.summary);
@@ -1021,13 +994,7 @@ fn paint_markdown(ui: &UiState, text: &str, base: Style) -> Vec<Vec<Span<'static
                     ensure_newline(&mut lines, &mut at_line_start);
                 } else {
                     if at_line_start {
-                        append_prefix(
-                            ui,
-                            &mut lines,
-                            quote_depth,
-                            in_item.then_some(list_stack.last_mut()).flatten(),
-                            heading_mode,
-                        );
+                        append_prefix(ui, &mut lines, quote_depth, heading_mode);
                     }
                     append_mentions(ui, &mut lines, " ", current_style(&styles));
                     at_line_start = false;
@@ -1044,26 +1011,14 @@ fn paint_markdown(ui: &UiState, text: &str, base: Style) -> Vec<Vec<Span<'static
             }
             Event::Html(raw) => {
                 if at_line_start {
-                    append_prefix(
-                        ui,
-                        &mut lines,
-                        quote_depth,
-                        in_item.then_some(list_stack.last_mut()).flatten(),
-                        heading_mode,
-                    );
+                    append_prefix(ui, &mut lines, quote_depth, heading_mode);
                     at_line_start = false;
                 }
                 append_mentions(ui, &mut lines, raw.as_ref(), current_style(&styles));
             }
             Event::InlineMath(math) | Event::DisplayMath(math) => {
                 if at_line_start {
-                    append_prefix(
-                        ui,
-                        &mut lines,
-                        quote_depth,
-                        in_item.then_some(list_stack.last_mut()).flatten(),
-                        heading_mode,
-                    );
+                    append_prefix(ui, &mut lines, quote_depth, heading_mode);
                     at_line_start = false;
                 }
                 let style = current_style(&styles).fg(ui.palette.summary);
@@ -1109,7 +1064,6 @@ fn append_prefix(
     ui: &UiState,
     lines: &mut Vec<Vec<Span<'static>>>,
     quote_depth: usize,
-    list: Option<&mut ListState>,
     heading_mode: bool,
 ) {
     let Some(line) = lines.last_mut() else {
@@ -1126,18 +1080,6 @@ fn append_prefix(
         line.push(Span::styled(
             "▎ ".to_string(),
             Style::default().fg(ui.palette.dim),
-        ));
-    }
-    if let Some(list) = list {
-        let marker = if let Some(next) = list.ordered {
-            list.next += 1;
-            format!("{}. ", next)
-        } else {
-            "• ".to_string()
-        };
-        line.push(Span::styled(
-            marker,
-            Style::default().fg(ui.palette.summary),
         ));
     }
 }
@@ -1174,12 +1116,6 @@ fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
         spans.push(Span::styled(String::new(), base));
     }
     spans
-}
-
-#[derive(Clone, Copy)]
-struct ListState {
-    ordered: Option<u64>,
-    next: u64,
 }
 
 fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
@@ -1255,7 +1191,7 @@ mod tests {
             })
             .collect();
         assert!(rendered.iter().any(|line| line.contains("▎ 标题")));
-        assert!(rendered.iter().any(|line| line.contains("• 重点 与 代码")));
+        assert!(rendered.iter().any(|line| line.contains("重点 与 代码")));
         assert!(rendered.iter().any(|line| line.contains("│ 引用")));
     }
 
