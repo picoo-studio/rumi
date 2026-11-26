@@ -22,6 +22,37 @@ use crate::protocol::{ExecutionState, STOPPED};
 const RIG_MAX_TURNS: usize = usize::MAX;
 pub(crate) const RIG_PREAMBLE: &str = "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。";
 
+fn chat_additional_params(config: &ChatConfig) -> serde_json::Value {
+    json!({
+        "chat_template_kwargs": {
+            "enable_thinking": config.enable_thinking
+        }
+    })
+}
+
+fn strip_think_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(start) = rest.find("<think>") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + "<think>".len()..];
+        let Some(end) = after_start.find("</think>") else {
+            out.push_str(&rest[start..]);
+            break;
+        };
+        rest = &after_start[end + "</think>".len()..];
+    }
+    out
+}
+
+fn cleaned_answer_text(raw: &str) -> String {
+    strip_think_blocks(raw).trim().to_string()
+}
+
 pub(crate) async fn run(
     opts: &Opts,
     tx: &mpsc::Sender<Ev>,
@@ -90,6 +121,7 @@ pub(crate) async fn run(
         tools.extend(rmcp_tools.iter().cloned());
         let agent = AgentBuilder::new(model.clone())
             .preamble(RIG_PREAMBLE)
+            .additional_params(chat_additional_params(config))
             .dynamic_tools(tools)
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
                 tx.clone(),
@@ -146,7 +178,7 @@ pub(crate) async fn run(
         };
         match result {
             Ok(response) => {
-                let answer = response.output().trim().to_string();
+                let answer = cleaned_answer_text(&response.output());
                 if answer.is_empty() {
                     return Err("Rig loop 返回空回复".into());
                 }
@@ -418,6 +450,47 @@ mod tests {
     fn rig_loop_turn_limit_is_effectively_unbounded() {
         assert_eq!(RIG_MAX_TURNS, usize::MAX);
         assert!(RIG_MAX_TURNS > 6);
+    }
+
+    #[test]
+    fn chat_additional_params_includes_enable_thinking_true() {
+        let config = ChatConfig {
+            enable_thinking: true,
+            ..ChatConfig::default()
+        };
+        let params = chat_additional_params(&config);
+        assert_eq!(
+            params
+                .get("chat_template_kwargs")
+                .and_then(|v| v.get("enable_thinking"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn chat_additional_params_includes_enable_thinking_false_by_default() {
+        let config = ChatConfig::default();
+        let params = chat_additional_params(&config);
+        assert_eq!(
+            params
+                .get("chat_template_kwargs")
+                .and_then(|v| v.get("enable_thinking"))
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn cleaned_answer_text_strips_think_block_and_keeps_body() {
+        let raw = "  <think>fictional chain</think>\n\nfictional final answer  ";
+        assert_eq!(cleaned_answer_text(raw), "fictional final answer");
+    }
+
+    #[test]
+    fn cleaned_answer_text_keeps_plain_body() {
+        let raw = "  fictional plain answer  ";
+        assert_eq!(cleaned_answer_text(raw), "fictional plain answer");
     }
 
     #[test]
