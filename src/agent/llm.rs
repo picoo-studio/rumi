@@ -349,6 +349,9 @@ pub fn prompt_for(
     let mut identity = identity;
     if allow_tools {
         identity.push_str(crate::agent::prompt::TOOL_ACCESS_CONTRACT);
+        if card == crate::agent::prompt::TaskCardKind::Aide {
+            identity.push_str(crate::agent::prompt::AIDE_ACCESS_CONTRACT);
+        }
     } else if !edit {
         identity.push_str(crate::agent::prompt::NO_TOOLS_CONTRACT);
     }

@@ -108,7 +108,7 @@ pub(crate) fn should_load_integrations(kind: &str, prompt: &str) -> bool {
     }
     prompt.contains("【AIDE卡】")
         || prompt.contains("\"aide_wait\"")
-        || prompt.contains("rumi_aide")
+        || prompt.contains("提示分层：aide\n")
 }
 
 /// `session.create` 用的 `tools` 数组。空数组表示策略一个都没放行。
@@ -551,7 +551,19 @@ mod tests {
     fn integration_hook_only_enables_aide_contexts() {
         assert!(!should_load_integrations("chat", "【AIDE卡】"));
         assert!(!should_load_integrations("task", "普通执行"));
+        assert!(!should_load_integrations(
+            "task",
+            &format!(
+                "{}提示分层：generic\n普通执行",
+                crate::agent::prompt::TOOL_ACCESS_CONTRACT
+            )
+        ));
+        assert!(!should_load_integrations(
+            "task",
+            crate::agent::prompt::AIDE_ACCESS_CONTRACT
+        ));
         assert!(should_load_integrations("task", "【AIDE卡】修复"));
+        assert!(should_load_integrations("task", "提示分层：aide\n继续"));
         assert!(should_load_integrations("task", r#"{"aide_wait":{}}"#));
     }
 }
