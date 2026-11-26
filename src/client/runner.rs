@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use super::execution::{finish, job_in_clear, run_plain, run_rumi, JobReq};
+use super::handshake::{send_join_and_confirm, write_msg_with_timeout, CONNECT_TIMEOUT};
 use super::run_log::RunLog;
 use super::ClientOpts;
 use crate::agent::{backends, llm};
@@ -22,20 +23,10 @@ pub(crate) const SESSION: &str = "headless-runner";
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
 const JOB_HEARTBEAT_ACTION: &str = "job_heartbeat";
 const TURN_CHUNK_BYTES: usize = 8192;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 type UpdateFn = fn(&Path, &Path, &str) -> Result<String, String>;
 
 fn shared_update(data: &Path, cwd: &Path, sha: &str) -> Result<String, String> {
     crate::update::run_target(data, cwd, Some(sha))
-}
-
-async fn write_msg(
-    write: &mut (impl tokio::io::AsyncWrite + Unpin),
-    msg: &ClientMsg,
-) -> io::Result<()> {
-    timeout(CONNECT_TIMEOUT, crate::wire::write_msg(write, msg))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hub 写入超时"))?
 }
 
 fn instance_lock(data: &Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
@@ -407,7 +398,8 @@ async fn connection_once(
     crate::wire::tune_socket(&sock);
     let (mut read, mut write) = sock.into_split();
     let device = super::device::stable_device(&opts.data);
-    write_msg(
+    let rows = send_join_and_confirm(
+        &mut read,
         &mut write,
         &ClientMsg::Join {
             name: name.clone(),
@@ -420,26 +412,14 @@ async fn connection_once(
             session: SESSION.into(),
         },
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
     let config = crate::client::device::prepare_mcp_config(&opts.data)?;
-    write_msg(&mut write, &ClientMsg::McpConfig { config })
+    write_msg_with_timeout(&mut write, &ClientMsg::McpConfig { config })
         .await
         .map_err(|e| e.to_string())?;
-    let hello = tokio::select! {
-        _ = stopped.changed() => return Ok(()),
-        result = timeout(CONNECT_TIMEOUT, read_msg::<ServerMsg>(&mut read)) =>
-            result.map_err(|_| "hub 登录超时".to_string())?.map_err(|e| e.to_string())?,
-    };
-    let ServerMsg::Ok { backends: rows, .. } = hello else {
-        return Err(match hello {
-            ServerMsg::Err { message } => message,
-            _ => "hub 未确认登录".into(),
-        });
-    };
     *connected_at = Some(std::time::Instant::now());
     let snapshot = super::device::local_update_snapshot();
-    write_msg(
+    write_msg_with_timeout(
         &mut write,
         &ClientMsg::DeviceStatus {
             sha: snapshot.sha,
@@ -481,7 +461,7 @@ async fn connection_once(
         backends::save(&opts.data, &mounts);
     }
     for (agent, cwd, context) in sync_rows {
-        write_msg(
+        write_msg_with_timeout(
             &mut write,
             &ClientMsg::Mount {
                 name: agent,
@@ -538,7 +518,7 @@ async fn connection_once(
                     break 'connection Err("hub 保活超时".into()),
                 msg = outgoing.recv() => {
                     if let Some(msg) = msg {
-                        if let Err(error) = write_msg(&mut write, &msg).await {
+                        if let Err(error) = write_msg_with_timeout(&mut write, &msg).await {
                             break 'connection Err(error.to_string());
                         }
                     }
@@ -554,7 +534,7 @@ async fn connection_once(
                     if changed.is_ok() {
                         let pulse = pulses.borrow().clone();
                         if local_agents.contains(&pulse.name) {
-                            if let Err(error) = write_msg(&mut write, &ClientMsg::Ready {
+                            if let Err(error) = write_msg_with_timeout(&mut write, &ClientMsg::Ready {
                                 name: pulse.name, on: pulse.ready,
                             }).await {
                                 break 'connection Err(error.to_string());
@@ -566,7 +546,7 @@ async fn connection_once(
                     let pending = crate::update::activation_pending(&opts.data)?;
                     if pending && drain_request.is_none() {
                         let id = crate::protocol::nid();
-                        write_msg(&mut write, &ClientMsg::RunnerDrain { id: id.clone() })
+                        write_msg_with_timeout(&mut write, &ClientMsg::RunnerDrain { id: id.clone() })
                             .await.map_err(|error| error.to_string())?;
                         drain_request = Some(id);
                     }
@@ -596,7 +576,7 @@ async fn connection_once(
                 }
                 _ = heartbeat_tick.tick() => {
                     let id = crate::protocol::nid();
-                    if let Err(error) = write_msg(&mut write, &ClientMsg::Devices {
+                    if let Err(error) = write_msg_with_timeout(&mut write, &ClientMsg::Devices {
                         id: id.clone(),
                         action: crate::protocol::DeviceAction::List,
                         target: String::new(),
@@ -609,7 +589,7 @@ async fn connection_once(
                     probe_deadline.as_mut().reset(tokio::time::Instant::now() + CONNECT_TIMEOUT);
                     let jobs: Vec<String> = running.jobs.keys().cloned().collect();
                     for job_id in jobs {
-                        if let Err(error) = write_msg(&mut write, &ClientMsg::TaskEvent {
+                        if let Err(error) = write_msg_with_timeout(&mut write, &ClientMsg::TaskEvent {
                             job_id,
                             action: JOB_HEARTBEAT_ACTION.into(),
                             target: String::new(),
@@ -753,7 +733,7 @@ async fn connection_once(
                             }
                         }
                         ServerMsg::DevicePing { id } => {
-                            if let Err(error) = write_msg(&mut write, &ClientMsg::DevicePong { id }).await {
+                            if let Err(error) = write_msg_with_timeout(&mut write, &ClientMsg::DevicePong { id }).await {
                                 break 'connection Err(error.to_string());
                             }
                         }
@@ -960,10 +940,6 @@ mod tests {
             name, device, session, editor: true, ..
         } if name == "fiction-runner-owner"
             && device == "fiction-runner-device" && session == SESSION));
-        assert!(matches!(
-            read_msg::<ClientMsg>(&mut socket).await.unwrap(),
-            ClientMsg::McpConfig { .. }
-        ));
         socket
     }
 
@@ -1018,10 +994,13 @@ mod tests {
         let join = read_msg::<ClientMsg>(&mut recovered).await.unwrap();
         assert!(matches!(join, ClientMsg::Join { name, device, session, .. }
             if name == "fiction-runner-owner" && device == "fiction-runner-device" && session == SESSION));
-        read_msg::<ClientMsg>(&mut recovered).await.unwrap();
         crate::wire::write_msg(&mut recovered, &hello())
             .await
             .unwrap();
+        assert!(matches!(
+            read_msg::<ClientMsg>(&mut recovered).await.unwrap(),
+            ClientMsg::McpConfig { .. }
+        ));
         assert!(matches!(
             read_msg::<ClientMsg>(&mut recovered).await.unwrap(),
             ClientMsg::DeviceStatus { .. }
@@ -1094,10 +1073,13 @@ mod tests {
             ClientMsg::Join { name, device, session, .. }
                 if name == "fiction-runner-owner" && device == "fiction-runner-device" && session == SESSION)
         );
-        read_msg::<ClientMsg>(&mut recovered).await.unwrap();
         crate::wire::write_msg(&mut recovered, &hello())
             .await
             .unwrap();
+        assert!(matches!(
+            read_msg::<ClientMsg>(&mut recovered).await.unwrap(),
+            ClientMsg::McpConfig { .. }
+        ));
         assert!(matches!(
             read_msg::<ClientMsg>(&mut recovered).await.unwrap(),
             ClientMsg::DeviceStatus { .. }
@@ -1111,5 +1093,38 @@ mod tests {
             .unwrap()
             .contains("hub 保活超时"));
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn runner_bad_token_returns_hub_error_message() {
+        let data = crate::test_util::scratch();
+        std::fs::write(data.join("device"), "fiction-runner-device").unwrap();
+        let hub_data = crate::test_util::scratch();
+        let hub = crate::hub::start_hub(
+            "127.0.0.1",
+            0,
+            "fictional-hub-token".into(),
+            hub_data.clone(),
+        )
+        .await
+        .unwrap();
+        let mut opts = options(&data, hub.addr.port());
+        opts.token = "fictional-client-token".into();
+        let (_stop, mut stopped) = watch::channel(false);
+        let error = connection(
+            &mut opts,
+            Path::new("/fiction/unused"),
+            Path::new("/fiction/unused"),
+            &mut stopped,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains("token 不对"),
+            "expected hub error, got: {error}"
+        );
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+        std::fs::remove_dir_all(hub_data).unwrap();
     }
 }

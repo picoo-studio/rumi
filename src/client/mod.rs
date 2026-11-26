@@ -4,6 +4,7 @@
 pub(crate) mod core_client;
 pub(crate) mod device;
 mod execution;
+pub(crate) mod handshake;
 pub(crate) mod http;
 mod identity;
 mod mention;
