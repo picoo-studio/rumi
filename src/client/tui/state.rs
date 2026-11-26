@@ -67,7 +67,6 @@ pub(super) enum Note {
     SideIdle(u64),
     VoiceIdle(String, u64),
     Update(Result<String, String>),
-    ReleaseCheck(String),
 }
 
 pub(super) struct UiState {

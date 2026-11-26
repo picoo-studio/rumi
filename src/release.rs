@@ -109,32 +109,6 @@ async fn check() -> Result<Option<String>, Error> {
     )
 }
 
-pub(crate) fn spawn_check(
-    data: PathBuf,
-    report: impl FnOnce(String) + Send + 'static,
-) -> tokio::task::JoinHandle<()> {
-    spawn_check_with(data, check(), report)
-}
-
-fn spawn_check_with(
-    data: PathBuf,
-    check: impl std::future::Future<Output = Result<Option<String>, Error>> + Send + 'static,
-    report: impl FnOnce(String) + Send + 'static,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        match check.await {
-            Ok(Some(text)) => report(text),
-            Ok(None) => {}
-            Err(error) => {
-                let text =
-                    format!("版本检查失败: {error}；不影响启动，可用 rumi upgrade check 重试");
-                crate::log_err(&data, &text);
-                report(text);
-            }
-        }
-    })
-}
-
 pub(crate) async fn entry(args: &[String]) -> Result<(), Error> {
     match args.first().map(String::as_str) {
         Some("check") if args.len() == 1 => match check().await? {
