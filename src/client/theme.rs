@@ -38,6 +38,8 @@ pub struct Palette {
     pub err: Color,
     pub online: Color,
     pub ink: Color,
+    /// 行内代码的淡色背景；无色主题为 Reset。
+    pub code_bg: Color,
     pub rule: Color,
     pub mention: Color,
     pub reply: Color,
@@ -61,6 +63,9 @@ const RULE: (u8, u8, u8) = (189, 147, 249);
 const MENTION: (u8, u8, u8) = (90, 170, 255);
 /// 168。灰阶 248 = 8 + 16×10。
 const REPLY: (u8, u8, u8) = (168, 168, 168);
+/// 行内代码底：略亮于黑底，保证浅色字可读。
+const CODE_BG: (u8, u8, u8) = (48, 48, 58);
+const CODE_BG_RAMP: u8 = 237;
 const REPLY_RAMP: u8 = 248;
 
 pub struct ColorEnv {
@@ -195,6 +200,7 @@ impl Palette {
             err: Color::Reset,
             online: Color::Reset,
             ink: Color::Reset,
+            code_bg: Color::Reset,
             rule: Color::Reset,
             mention: Color::Reset,
             reply: Color::Reset,
@@ -215,6 +221,7 @@ impl Palette {
                 err: rgb(ERR),
                 online: rgb(ONLINE),
                 ink: Color::Black,
+                code_bg: rgb(CODE_BG),
                 rule: rgb(RULE),
                 mention: rgb(MENTION),
                 reply: rgb(REPLY),
@@ -231,6 +238,7 @@ impl Palette {
                 err: idx(ERR),
                 online: idx(ONLINE),
                 ink: Color::Black,
+                code_bg: Color::Indexed(CODE_BG_RAMP),
                 rule: idx(RULE),
                 mention: idx(MENTION),
                 reply: Color::Indexed(REPLY_RAMP),
@@ -247,6 +255,7 @@ impl Palette {
                 err: Color::Red,
                 online: Color::LightGreen,
                 ink: Color::Black,
+                code_bg: Color::DarkGray,
                 rule: Color::LightMagenta,
                 mention: Color::LightBlue,
                 reply: Color::Gray,
@@ -270,6 +279,7 @@ impl Palette {
                 summary: Color::Indexed(((241u16 + 255) / 2) as u8),
                 dim: Color::Indexed(238),
                 ink: Color::Black,
+                code_bg: Color::Indexed(236),
                 rule: Color::Indexed(238),
                 mention: Color::Indexed(253),
                 reply: Color::Indexed(REPLY_RAMP),
@@ -286,6 +296,7 @@ impl Palette {
                 summary: Color::Gray,
                 dim: Color::DarkGray,
                 ink: Color::Black,
+                code_bg: Color::DarkGray,
                 rule: Color::DarkGray,
                 mention: Color::White,
                 reply: Color::Gray,

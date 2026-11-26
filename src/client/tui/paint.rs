@@ -38,9 +38,18 @@ pub(super) fn scrollbar(
 }
 
 pub(super) fn wrap_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
+    wrap_spans_hanging(spans, width, 0)
+}
+
+pub(super) fn wrap_spans_hanging(
+    spans: Vec<Span<'static>>,
+    width: usize,
+    hang: usize,
+) -> Vec<Vec<Span<'static>>> {
     if width == 0 {
         return vec![spans];
     }
+    let hang = hang.min(width.saturating_sub(1));
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut buf = String::new();
@@ -53,6 +62,10 @@ pub(super) fn wrap_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Spa
                 flush_span(&mut row, &mut buf, buf_style);
                 rows.push(std::mem::take(&mut row));
                 used = 0;
+                if hang > 0 {
+                    row.push(Span::raw(" ".repeat(hang)));
+                    used = hang;
+                }
             }
             if !buf.is_empty() && span.style != buf_style {
                 flush_span(&mut row, &mut buf, buf_style);

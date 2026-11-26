@@ -50,6 +50,7 @@ mod suggest;
 mod task_view;
 mod tasks;
 mod term_links;
+mod markdown;
 mod transcript;
 
 use frame::draw;
