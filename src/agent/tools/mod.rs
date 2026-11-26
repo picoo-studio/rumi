@@ -9,9 +9,10 @@
 //! GitHub、Teambition、DingTalk 以后在 [`builtin`] 里再 `register` 一个工具。
 
 pub(crate) mod aide;
+pub(crate) mod assign;
 pub(crate) mod devices;
-mod echo;
 pub(crate) mod plan;
+pub(crate) mod reach;
 pub(crate) mod tailscale;
 
 use std::sync::Arc;
@@ -74,14 +75,12 @@ impl Registry {
     }
 }
 
-/// 内置工具。新工具在这里注册一行。
-pub fn builtin() -> Registry {
+fn core_builtin() -> Registry {
     let mut reg = Registry::new();
-    reg.register(echo::Echo);
-    reg.register(aide::Aide);
     reg.register(devices::Devices);
+    reg.register(assign::Assign);
+    reg.register(reach::Reach);
     reg.register(plan::Plan);
-    reg.register(tailscale::Tailscale);
     reg
 }
 
@@ -89,9 +88,36 @@ fn current_policy() -> crate::agent::perm::Policy {
     crate::agent::perm::load(crate::data_dir())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolCatalog {
+    Core,
+    CoreWithIntegrations,
+}
+
+fn builtin(catalog: ToolCatalog) -> Registry {
+    let mut reg = core_builtin();
+    if matches!(catalog, ToolCatalog::CoreWithIntegrations) {
+        reg.register(aide::Aide);
+    }
+    reg
+}
+
+pub(crate) fn should_load_integrations(kind: &str, prompt: &str) -> bool {
+    if matches!(kind, "chat" | "compact" | "steer") {
+        return false;
+    }
+    prompt.contains("【AIDE卡】")
+        || prompt.contains("\"aide_wait\"")
+        || prompt.contains("rumi_aide")
+}
+
 /// `session.create` 用的 `tools` 数组。空数组表示策略一个都没放行。
 pub fn advertised() -> Value {
     advertised_for(&current_policy())
+}
+
+pub fn advertised_with_integrations() -> Value {
+    advertised_with_integrations_for(&current_policy())
 }
 
 /// 当前策略放行的工具（MCP Tool 结构）。
@@ -101,12 +127,16 @@ pub fn advertised_rmcp() -> Vec<McpTool> {
 
 /// 用给定策略生成 `session.create` 的 `tools` 数组。
 pub fn advertised_for(policy: &dyn PermissionPolicy) -> Value {
-    Value::Array(builtin().definitions(policy))
+    Value::Array(builtin(ToolCatalog::Core).definitions(policy))
+}
+
+pub fn advertised_with_integrations_for(policy: &dyn PermissionPolicy) -> Value {
+    Value::Array(builtin(ToolCatalog::CoreWithIntegrations).definitions(policy))
 }
 
 /// 用给定策略生成 MCP Tool 列表，供后续接入 rmcp client/server 循环。
 pub fn advertised_rmcp_for(policy: &dyn PermissionPolicy) -> Vec<McpTool> {
-    rmcp_tools_for(&builtin().tools, policy)
+    rmcp_tools_for(&builtin(ToolCatalog::Core).tools, policy)
 }
 
 /// 当前策略放行的工具（Rig DynamicTool 结构）。
@@ -114,9 +144,19 @@ pub fn advertised_rig() -> Vec<DynamicTool> {
     advertised_rig_for(&current_policy())
 }
 
+pub fn advertised_rig_with_integrations() -> Vec<DynamicTool> {
+    advertised_rig_with_integrations_for(&current_policy())
+}
+
 /// 用给定策略生成 Rig DynamicTool 列表，供 rig loop 使用。
 pub fn advertised_rig_for(policy: &dyn PermissionPolicy) -> Vec<DynamicTool> {
-    let mut tools = rig_tools_for(&builtin().tools, policy);
+    let mut tools = rig_tools_for(&builtin(ToolCatalog::Core).tools, policy);
+    tools.extend(coding_tools_for(policy));
+    tools
+}
+
+pub fn advertised_rig_with_integrations_for(policy: &dyn PermissionPolicy) -> Vec<DynamicTool> {
+    let mut tools = rig_tools_for(&builtin(ToolCatalog::CoreWithIntegrations).tools, policy);
     tools.extend(coding_tools_for(policy));
     tools
 }
@@ -220,11 +260,12 @@ where
     let description = adapter.tool().description();
     let parameters = adapter.tool().parameters();
     let annotations = adapter.tool().annotations();
-    let tool = DynamicTool::new_with_context(name, description, parameters, move |context, args| {
-        let adapter = Arc::clone(&adapter);
-        Box::pin(async move { adapter.run_with(context, args).await })
-    })
-    .with_annotations(annotations);
+    let tool =
+        DynamicTool::new_with_context(name, description, parameters, move |context, args| {
+            let adapter = Arc::clone(&adapter);
+            Box::pin(async move { adapter.run_with(context, args).await })
+        })
+        .with_annotations(annotations);
     dst.push(tool);
 }
 
@@ -304,7 +345,12 @@ pub fn invoke(
 }
 
 fn invoke_builtin(name: &str, args: &Value) -> ToolReply {
-    invoke(&builtin(), &current_policy(), name, args)
+    invoke(
+        &builtin(ToolCatalog::CoreWithIntegrations),
+        &current_policy(),
+        name,
+        args,
+    )
 }
 
 fn text_of(value: Value) -> String {
@@ -423,4 +469,89 @@ mod tests {
         assert!(!names.contains("list"));
     }
 
+    #[test]
+    fn advertised_core_tools_match_single_responsibility_set() {
+        let advertised = advertised_for(&crate::agent::perm::Policy::AllowAll);
+        let names: HashSet<_> = advertised
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+            .collect();
+        let expected = HashSet::from(["rumi_devices", "rumi_assign", "rumi_reach", "rumi_plan"]);
+        assert_eq!(names, expected);
+        assert!(!names.contains("rumi_aide"));
+        assert!(!names.contains("rumi_tailscale"));
+        assert!(!names.contains("rumi_echo"));
+    }
+
+    #[test]
+    fn advertised_with_integrations_adds_aide() {
+        let advertised = advertised_with_integrations_for(&crate::agent::perm::Policy::AllowAll);
+        let names: HashSet<_> = advertised
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains("rumi_aide"));
+        assert!(names.contains("rumi_reach"));
+    }
+
+    #[test]
+    fn advertised_core_tools_are_invokable_in_same_path() {
+        let registry = builtin(ToolCatalog::Core);
+        let advertised = advertised_for(&crate::agent::perm::Policy::AllowAll);
+        let names: Vec<_> = advertised
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(!names.is_empty());
+        for name in names {
+            assert!(registry.get(name).is_some(), "{name} not registered");
+            let reply = invoke(
+                &registry,
+                &crate::agent::perm::Policy::AllowAll,
+                name,
+                &Value::Object(Default::default()),
+            );
+            assert!(
+                !reply.text.contains("未知工具"),
+                "advertised tool is not invokable: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn advertised_rig_defaults_exclude_aide() {
+        let names: HashSet<_> = advertised_rig_for(&crate::agent::perm::Policy::AllowAll)
+            .into_iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        assert!(names.contains("rumi_devices"));
+        assert!(names.contains("rumi_assign"));
+        assert!(names.contains("rumi_reach"));
+        assert!(names.contains("rumi_plan"));
+        assert!(!names.contains("rumi_aide"));
+    }
+
+    #[test]
+    fn advertised_rig_with_integrations_includes_aide() {
+        let names: HashSet<_> =
+            advertised_rig_with_integrations_for(&crate::agent::perm::Policy::AllowAll)
+                .into_iter()
+                .map(|tool| tool.name().to_string())
+                .collect();
+        assert!(names.contains("rumi_aide"));
+    }
+
+    #[test]
+    fn integration_hook_only_enables_aide_contexts() {
+        assert!(!should_load_integrations("chat", "【AIDE卡】"));
+        assert!(!should_load_integrations("task", "普通执行"));
+        assert!(should_load_integrations("task", "【AIDE卡】修复"));
+        assert!(should_load_integrations("task", r#"{"aide_wait":{}}"#));
+    }
 }

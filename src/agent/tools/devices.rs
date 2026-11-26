@@ -44,7 +44,7 @@ pub(crate) fn set_owner(name: &str) {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Args {
+pub(crate) struct DeviceArgs {
     action: DeviceAction,
     #[serde(default)]
     target: String,
@@ -58,96 +58,91 @@ impl Tool for Devices {
     }
 
     fn description(&self) -> &'static str {
-        "Manage devices on the current Rumi hub. list returns exact agent targets; ping and connection_status wait for a receipt; assign only queues work. tunnel_connect creates a temporary local SSH tunnel to a uniquely resolved Tailscale device, without switching or starting a runner. tunnel_status only checks that tunnel; it does not prove Hub authentication."
+        "List devices and probe connectivity on the current Rumi hub. list returns exact targets; ping waits for a receipt."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type":"object","additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["list","ping","assign","connection_status","tunnel_connect","tunnel_status"]},
-                "target":{"type":"string","description":"Copy an exact device or agent target from list for ping; assign requires an agent target"},
-                "text":{"type":"string","description":"Task text; required only for assign"},
-                "local_port":{"type":"integer","minimum":1,"maximum":65535},
-                "remote_port":{"type":"integer","minimum":1,"maximum":65535}
+                "action":{"type":"string","enum":["list","ping"]},
+                "target":{"type":"string","description":"Copy an exact target from list for ping"}
             },
             "required":["action"]
         })
     }
 
     fn call(&self, args: &Value) -> Result<Value, String> {
-        let action = args.get("action").and_then(Value::as_str);
-        if matches!(action, Some("tunnel_connect" | "tunnel_status")) {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct TunnelArgs {
-                action: String,
-                #[serde(default)]
-                target: String,
-                local_port: Option<u16>,
-                remote_port: Option<u16>,
-            }
-            let opts: TunnelArgs = serde_json::from_value(args.clone())
-                .map_err(|error| format!("隧道参数无效：{error}"))?;
-            let data = crate::data_dir().ok_or("当前进程没有数据目录")?;
-            return if opts.action == "tunnel_status" {
-                if !opts.target.is_empty()
-                    || opts.local_port.is_some()
-                    || opts.remote_port.is_some()
-                {
-                    return Err("tunnel_status 不接受其他参数".into());
+        let args: DeviceArgs = serde_json::from_value(args.clone())
+            .map_err(|error| format!("设备工具参数无效：{error}"))?;
+        match args.action {
+            DeviceAction::List => {
+                if !args.target.is_empty() || !args.text.is_empty() {
+                    return Err("list 不接受 target/text 参数".into());
                 }
-                crate::hub_tunnel::status(data)
-            } else {
-                if opts.target.trim().is_empty() {
-                    return Err("tunnel_connect 需要 Tailscale 目标设备".into());
-                }
-                crate::hub_tunnel::connect(
-                    data,
-                    &opts.target,
-                    opts.local_port.ok_or("tunnel_connect 需要 local_port")?,
-                    opts.remote_port.ok_or("tunnel_connect 需要 remote_port")?,
-                )
-            };
-        }
-        let mut args = args.clone();
-        let status = args.get("action").and_then(Value::as_str) == Some("connection_status");
-        if status {
-            args["action"] = json!("ping");
-        }
-        let args: Args =
-            serde_json::from_value(args).map_err(|error| format!("设备工具参数无效：{error}"))?;
-        if args.action != DeviceAction::List && args.target.trim().is_empty() {
-            return Err("设备工具缺少 target；请从 list 复制精确目标".into());
-        }
-        if args.action == DeviceAction::Assign && args.text.trim().is_empty() {
-            return Err("设备派发缺少 text".into());
-        }
-        if args.action == DeviceAction::List && (!args.target.is_empty() || !args.text.is_empty())
-            || args.action == DeviceAction::Ping && !args.text.is_empty()
-        {
-            return Err("此设备操作不接受 target/text 等多余参数".into());
-        }
-        let route = resolve_device_route(
-            CONNECTION.get().is_some(),
-            crate::data_dir(),
-            crate::client::saved_name(),
-            || crate::cli::data_dir(None),
-        );
-        let result = match route {
-            DeviceRoute::InProcess => {
-                let connection = CONNECTION
-                    .get()
-                    .ok_or("当前进程没有 Rumi 连接，设备工具不可用")?;
-                request(connection, args)?
+                list_devices()
             }
-            DeviceRoute::PreferredHub { data, owner } => request_from_data(&data, args, owner)?,
-        };
-        if status {
-            Ok(json!({"hub_authenticated":true,"device":result}))
-        } else {
-            Ok(result)
+            DeviceAction::Ping => {
+                if args.target.trim().is_empty() {
+                    return Err("ping 缺少 target；请从 list 复制精确目标".into());
+                }
+                if !args.text.is_empty() {
+                    return Err("ping 不接受 text 参数".into());
+                }
+                ping_device(&args.target)
+            }
+            DeviceAction::Assign => Err("派发请改用 rumi_assign".into()),
         }
+    }
+}
+
+pub(crate) fn list_devices() -> Result<Value, String> {
+    request_with_route(DeviceArgs {
+        action: DeviceAction::List,
+        target: String::new(),
+        text: String::new(),
+    })
+}
+
+pub(crate) fn ping_device(target: &str) -> Result<Value, String> {
+    request_with_route(DeviceArgs {
+        action: DeviceAction::Ping,
+        target: target.trim().to_string(),
+        text: String::new(),
+    })
+}
+
+pub(crate) fn assign_device(target: &str, text: &str) -> Result<Value, String> {
+    request_with_route(DeviceArgs {
+        action: DeviceAction::Assign,
+        target: target.trim().to_string(),
+        text: text.trim().to_string(),
+    })
+}
+
+pub(crate) fn reach_connection_status(target: &str) -> Result<Value, String> {
+    if target.trim().is_empty() {
+        return Err("连接状态需要从设备列表取得精确 target".into());
+    }
+    let result = ping_device(target)?;
+    Ok(json!({"hub_authenticated":true,"device":result}))
+}
+
+fn request_with_route(args: DeviceArgs) -> Result<Value, String> {
+    let route = resolve_device_route(
+        CONNECTION.get().is_some(),
+        crate::data_dir(),
+        crate::client::saved_name(),
+        || crate::cli::data_dir(None),
+    );
+    match route {
+        DeviceRoute::InProcess => {
+            let connection = CONNECTION
+                .get()
+                .ok_or("当前进程没有 Rumi 连接，设备工具不可用")?;
+            request(connection, args)
+        }
+        DeviceRoute::PreferredHub { data, owner } => request_from_data(&data, args, owner),
     }
 }
 
@@ -157,7 +152,7 @@ pub(crate) fn connection_status(data: &std::path::Path, target: &str) -> Result<
     }
     let result = request_from_data(
         data,
-        Args {
+        DeviceArgs {
             action: DeviceAction::Ping,
             target: target.into(),
             text: String::new(),
@@ -170,7 +165,7 @@ pub(crate) fn connection_status(data: &std::path::Path, target: &str) -> Result<
 pub(crate) fn device_status(data: &std::path::Path, target: &str) -> Result<Value, String> {
     let mut result = request_from_data(
         data,
-        Args {
+        DeviceArgs {
             action: DeviceAction::List,
             target: String::new(),
             text: String::new(),
@@ -206,7 +201,7 @@ where
     DeviceRoute::PreferredHub { data, owner }
 }
 
-fn request_from_data(data: &Path, args: Args, owner: String) -> Result<Value, String> {
+fn request_from_data(data: &Path, args: DeviceArgs, owner: String) -> Result<Value, String> {
     let hub = crate::client::device::load_preferred_hub(data)?;
     let host = hub
         .host
@@ -223,7 +218,7 @@ fn request_from_data(data: &Path, args: Args, owner: String) -> Result<Value, St
     Ok(result)
 }
 
-fn request(connection: &Connection, args: Args) -> Result<Value, String> {
+fn request(connection: &Connection, args: DeviceArgs) -> Result<Value, String> {
     let from = connection
         .owner
         .lock()
@@ -283,8 +278,10 @@ fn request(connection: &Connection, args: Args) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{request_from_data, resolve_device_route, Args, DeviceRoute};
+    use super::{request_from_data, resolve_device_route, DeviceArgs, DeviceRoute, Devices};
+    use crate::agent::tools::Tool;
     use crate::protocol::DeviceAction;
+    use serde_json::json;
     use std::path::PathBuf;
 
     #[test]
@@ -341,7 +338,7 @@ mod tests {
         let data = crate::test_util::scratch();
         let err = request_from_data(
             &data,
-            Args {
+            DeviceArgs {
                 action: DeviceAction::List,
                 target: String::new(),
                 text: String::new(),
@@ -353,5 +350,18 @@ mod tests {
             err,
             "未配置 Hub 地址（prefer-hub.json 缺少 host），设备工具不可用"
         );
+    }
+
+    #[test]
+    fn devices_rejects_assign_and_tunnel_actions() {
+        let tool = Devices;
+        let assign = tool
+            .call(&json!({"action":"assign","target":"fictional","text":"do"}))
+            .unwrap_err();
+        assert_eq!(assign, "派发请改用 rumi_assign");
+        let tunnel = tool
+            .call(&json!({"action":"tunnel_connect","target":"fictional","local_port":22,"remote_port":22}))
+            .unwrap_err();
+        assert!(tunnel.contains("设备工具参数无效"));
     }
 }

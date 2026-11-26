@@ -1,0 +1,118 @@
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::Tool;
+
+pub struct Reach;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Args {
+    target: String,
+}
+
+impl Tool for Reach {
+    fn name(&self) -> &'static str {
+        "rumi_reach"
+    }
+
+    fn description(&self) -> &'static str {
+        "Reach one machine target with a single entry. It tries hub route first and falls back internally when needed; callers do not choose routing."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type":"object","additionalProperties":false,
+            "properties":{
+                "target":{"type":"string","description":"Exact machine or agent target"}
+            },
+            "required":["target"]
+        })
+    }
+
+    fn call(&self, args: &Value) -> Result<Value, String> {
+        let args: Args = serde_json::from_value(args.clone())
+            .map_err(|error| format!("到机参数无效：{error}"))?;
+        if args.target.trim().is_empty() {
+            return Err("到机缺少 target".into());
+        }
+        reach_target(&args.target)
+    }
+}
+
+fn reach_target(target: &str) -> Result<Value, String> {
+    reach_with(
+        target,
+        crate::agent::tools::devices::reach_connection_status,
+        crate::agent::tools::tailscale::reach_probe,
+    )
+}
+
+fn reach_with<FH, FS>(target: &str, hub: FH, ssh: FS) -> Result<Value, String>
+where
+    FH: FnOnce(&str) -> Result<Value, String>,
+    FS: FnOnce(&str) -> Result<Value, String>,
+{
+    match hub(target) {
+        Ok(result) => Ok(json!({"route":"hub","result":result})),
+        Err(error) if error.contains("未配置 Hub 地址（prefer-hub.json 缺少 host）") => {
+            Err(error)
+        }
+        Err(hub_error) => Ok(json!({
+            "route":"ssh_fallback",
+            "hub_error":hub_error,
+            "result":ssh(target)?
+        })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reach_schema_does_not_expose_route_selection() {
+        let params = Reach.parameters();
+        let json = params.to_string();
+        assert!(!json.contains("\"action\""));
+        assert!(!json.contains("hub 或 SSH"));
+        assert!(!Reach.description().contains("请选择"));
+    }
+
+    #[test]
+    fn reach_uses_hub_when_available() {
+        let result = reach_with(
+            "fictional-target",
+            |_| Ok(json!({"hub_authenticated":true})),
+            |_| Err("should not run".into()),
+        )
+        .unwrap();
+        assert_eq!(result["route"], "hub");
+    }
+
+    #[test]
+    fn reach_falls_back_to_ssh_when_hub_route_fails() {
+        let result = reach_with(
+            "fictional-target",
+            |_| Err("Hub 已断开".into()),
+            |_| Ok(json!({"target":"u@fictional","exit_code":0})),
+        )
+        .unwrap();
+        assert_eq!(result["route"], "ssh_fallback");
+        assert_eq!(result["result"]["exit_code"], 0);
+    }
+
+    #[test]
+    fn reach_keeps_missing_hub_config_error() {
+        let err = reach_with(
+            "fictional-target",
+            |_| Err("未配置 Hub 地址（prefer-hub.json 缺少 host），设备工具不可用".into()),
+            |_| Ok(json!({"target":"u@fictional","exit_code":0})),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "未配置 Hub 地址（prefer-hub.json 缺少 host），设备工具不可用"
+        );
+    }
+}

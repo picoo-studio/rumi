@@ -371,7 +371,7 @@ pub fn prompt_for(
     if allow_tools || edit {
         identity.push_str(&crate::agent::prompt::execution_contract(agent));
         identity.push_str(&crate::agent::prompt::tool_efficiency(agent));
-        identity.push_str("rumi_plan 可用时用它记任务卡：简单任务只填 goal+acceptance；多阶段才列步骤并随执行更新状态；不要另建重复的 SQL todos。每次只展开当前验收点。计划全部完成不等于整体任务已验收。\n");
+        identity.push_str("rumi_plan 只用于当前会话计划，不是持久记忆，也不是 /task。简单任务只填 goal+acceptance；多阶段才列步骤并随执行更新状态；不要另建重复的 SQL todos。每次只展开当前验收点。计划全部完成不等于整体任务已验收。\n");
     }
     let channel = if scope == Scope::Room {
         crate::agent::prompt::CHAN_ROOM
@@ -2841,7 +2841,7 @@ fn prompt_token_breakdown(prompt: &str) -> PromptTokenBreakdown {
 
 fn turn_params(sid: &str, opts: &Opts) -> Value {
     let allow_tools = opts.allow_tools && !matches!(opts.kind, "chat" | "compact" | "steer");
-    let mut params = create_params(sid, &opts.cwd, allow_tools);
+    let mut params = create_params(sid, &opts.cwd, allow_tools, opts.kind, &opts.prompt);
     let (identity, _) = crate::agent::prompt::split_turn(&opts.prompt);
     if !identity.is_empty() {
         params["systemMessage"] = if opts.kind == "chat" {
@@ -2923,8 +2923,13 @@ fn worker_params(
     Ok(params)
 }
 
-fn create_params(sid: &str, cwd: &Path, allow_tools: bool) -> Value {
-    with_local_tools(sid, cwd, allow_tools, crate::agent::tools::advertised())
+fn create_params(sid: &str, cwd: &Path, allow_tools: bool, kind: &str, prompt: &str) -> Value {
+    let tools = if crate::agent::tools::should_load_integrations(kind, prompt) {
+        crate::agent::tools::advertised_with_integrations()
+    } else {
+        crate::agent::tools::advertised()
+    };
+    with_local_tools(sid, cwd, allow_tools, tools)
 }
 
 fn with_local_tools(sid: &str, cwd: &Path, allow_tools: bool, tools: Value) -> Value {

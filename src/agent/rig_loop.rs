@@ -30,7 +30,13 @@ pub(crate) async fn run(
     let base_url = base_url_from_chat_url(&config.url)?;
     let openai = OpenAIConfig::new(key).with_base_url(base_url).client();
     let model = openai.chat(config.model.clone());
-    let mut tools = crate::agent::tools::advertised_rig();
+    let include_integrations =
+        crate::agent::tools::should_load_integrations(opts.kind, &opts.prompt);
+    let mut tools = if include_integrations {
+        crate::agent::tools::advertised_rig_with_integrations()
+    } else {
+        crate::agent::tools::advertised_rig()
+    };
     let rmcp = crate::agent::rig_rmcp::load(opts.mcp_config.as_deref()).await;
     for warning in rmcp.warnings {
         crate::log_err_here(&warning);
@@ -45,7 +51,11 @@ pub(crate) async fn run(
             opts.rec.clone(),
         ))
         .build();
-    let tools_blob = crate::agent::tools::advertised().to_string();
+    let tools_blob = if include_integrations {
+        crate::agent::tools::advertised_with_integrations().to_string()
+    } else {
+        crate::agent::tools::advertised().to_string()
+    };
     let settings = MemorySettings::from_config(config);
     let data = crate::data_dir();
     let turns = match data {

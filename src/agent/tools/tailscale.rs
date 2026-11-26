@@ -8,79 +8,6 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use super::Tool;
-
-pub struct Tailscale;
-
-impl Tool for Tailscale {
-    fn name(&self) -> &'static str {
-        "rumi_tailscale"
-    }
-
-    fn description(&self) -> &'static str {
-        "Operate devices in the current tailnet. action=status lists devices; action=ssh resolves a unique peer dynamically and runs a command via tailscale ssh. Never guess an SSH user: require explicit user@host or ~/.rumi/tailscale.json."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["status", "ssh"],
-                    "description": "status: list devices in tailnet; ssh: run command on target"
-                },
-                "include_offline": {
-                    "type": "boolean",
-                    "description": "Only for action=status. true returns offline peers as well."
-                },
-                "target": {
-                    "type": "string",
-                    "description": "Only for action=ssh. Include user@host, user@MagicDNS, or user@IP only when the user explicitly supplied the SSH username; never infer it from local login or tailnet ownership. Otherwise pass host-only and let ~/.rumi/tailscale.json resolve the user or fail. Names match case-insensitive prefixes, ignoring .local; ambiguous or missing peers fail with candidates."
-                },
-                "command": {
-                    "type": "string",
-                    "description": "Only for action=ssh. Shell command executed on target with `sh -lc`."
-                }
-            }
-        })
-    }
-
-    fn call(&self, args: &Value) -> Result<Value, String> {
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("status");
-        match action {
-            "status" => {
-                let include_offline = args
-                    .get("include_offline")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let raw = run_status()?;
-                summarize_status(&raw, include_offline)
-            }
-            "ssh" => {
-                let target = required_str(args, "target")?;
-                let command = required_str(args, "command")?;
-                run_ssh(target, command)
-            }
-            other => Err(format!(
-                "rumi_tailscale 不支持 action={other}，可选: status | ssh"
-            )),
-        }
-    }
-}
-
-fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("rumi_tailscale 缺少字符串参数 {key}"))
-}
-
 fn run_status() -> Result<Value, String> {
     let output = Command::new("tailscale")
         .args(["status", "--json"])
@@ -139,6 +66,16 @@ fn run_ssh(target: &str, command: &str) -> Result<Value, String> {
     let output = execute_ssh(&mut ssh_command(&destination, command))
         .map_err(|e| format!("[ssh_failed] 执行 tailscale ssh 失败: {e}"))?;
     ssh_result(&destination, output)
+}
+
+pub(crate) fn reach_probe(target: &str) -> Result<Value, String> {
+    let result = run_ssh(target, "true")?;
+    Ok(json!({
+        "target": result["target"],
+        "exit_code": result["exit_code"],
+        "stdout": result["stdout"],
+        "stderr": result["stderr"]
+    }))
 }
 
 pub(crate) fn resolve_destination(target: &str) -> Result<String, String> {

@@ -329,9 +329,10 @@ pub(crate) fn completion_status_text(turn: usize) -> String {
 pub(crate) fn tool_action_name(name: &str) -> String {
     match normalized_tool_name(name).as_str() {
         "rumi_aide" => "查询/操作 AIDE".into(),
-        "rumi_devices" => "查询设备状态".into(),
+        "rumi_devices" => "查询设备".into(),
+        "rumi_assign" => "派发任务".into(),
+        "rumi_reach" => "到达设备".into(),
         "rumi_plan" => "更新计划".into(),
-        "rumi_tailscale" => "远端设备执行".into(),
         "read" => "读取文件".into(),
         "write" => "写入文件".into(),
         "edit" => "修改文件".into(),
@@ -351,9 +352,10 @@ pub(crate) fn tool_action_name(name: &str) -> String {
 pub(crate) fn tool_display_name(name: &str) -> String {
     match normalized_tool_name(name).as_str() {
         "rumi_aide" => "查询/操作 AIDE".into(),
-        "rumi_devices" => "查询设备状态".into(),
+        "rumi_devices" => "查询设备".into(),
+        "rumi_assign" => "派发任务".into(),
+        "rumi_reach" => "到达设备".into(),
         "rumi_plan" => "更新计划".into(),
-        "rumi_tailscale" => "远端设备执行".into(),
         "read" => "读取文件".into(),
         "write" => "写入文件".into(),
         "edit" => "修改文件".into(),
@@ -555,9 +557,10 @@ mod tests {
     #[test]
     fn tool_display_name_maps_builtin_rumi_tools() {
         assert_eq!(tool_display_name("rumi_aide"), "查询/操作 AIDE");
-        assert_eq!(tool_display_name("rumi_devices"), "查询设备状态");
+        assert_eq!(tool_display_name("rumi_devices"), "查询设备");
+        assert_eq!(tool_display_name("rumi_assign"), "派发任务");
+        assert_eq!(tool_display_name("rumi_reach"), "到达设备");
         assert_eq!(tool_display_name("rumi_plan"), "更新计划");
-        assert_eq!(tool_display_name("rumi_tailscale"), "远端设备执行");
         assert_eq!(tool_display_name("custom_tool"), "调用工具 custom_tool");
         assert_eq!(tool_display_name("read"), "读取文件");
         assert_eq!(tool_display_name("search"), "检索代码");
