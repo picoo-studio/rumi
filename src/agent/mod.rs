@@ -13,4 +13,5 @@ pub(crate) mod local_intent;
 pub(crate) mod local_model;
 pub(crate) mod perm;
 pub(crate) mod prompt;
+pub(crate) mod rig_loop;
 pub(crate) mod tools;

@@ -1735,6 +1735,37 @@ async fn run_gateway_turn(
         let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
         rec_section_safe(rec, &format!("prompt {}", opts.kind), shown);
     }
+    if config.enable_rig_loop {
+        let _ = tx.send(Ev::Status("正在循环执行中".into())).await;
+        let result = crate::agent::rig_loop::run(opts, tx, cancel, config).await;
+        if let Some(rec) = &opts.rec {
+            match &result {
+                Ok(answer) => rec_section_safe(rec, "result", answer),
+                Err(error) => rec_section_safe(rec, "error", error),
+            }
+            rec.section(
+                "timing",
+                &json!({
+                    "kind": opts.kind,
+                    "prompt_bytes": opts.prompt.len(),
+                    "response_ms": started.elapsed().as_millis(),
+                    "total_ms": started.elapsed().as_millis(),
+                    "success": result.is_ok(),
+                    "loop_runtime": "rig",
+                })
+                .to_string(),
+            );
+            let _ = crate::agent::archive::enforce_turn_log_cap(
+                &opts.cwd,
+                Some(rec.turn_path()),
+                crate::agent::archive::TurnLogCap {
+                    active_max_bytes: config.turn_log_active_max_bytes,
+                    archive_max_bytes: config.turn_log_archive_max_bytes,
+                },
+            );
+        }
+        return result;
+    }
     let request_time = crate::protocol::stamp();
     let messages = json!([
         {"role":"system","content":"你是 rumi 的执行助手。输出可读结论，必要时给出下一步。"},

@@ -14,6 +14,8 @@ mod echo;
 pub(crate) mod plan;
 pub(crate) mod tailscale;
 
+use rig_core::message::ToolName;
+use rig_core::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use rmcp::model::{CallToolResult, ContentBlock, Tool as McpTool};
 use serde_json::{json, Value};
 
@@ -104,6 +106,16 @@ pub fn advertised_rmcp_for(policy: &dyn PermissionPolicy) -> Vec<McpTool> {
     rmcp_tools_for(&builtin().tools, policy)
 }
 
+/// 当前策略放行的工具（Rig DynamicTool 结构）。
+pub fn advertised_rig() -> Vec<DynamicTool> {
+    advertised_rig_for(&current_policy())
+}
+
+/// 用给定策略生成 Rig DynamicTool 列表，供 rig loop 使用。
+pub fn advertised_rig_for(policy: &dyn PermissionPolicy) -> Vec<DynamicTool> {
+    rig_tools_for(&builtin().tools, policy)
+}
+
 fn rmcp_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec<McpTool> {
     tools
         .iter()
@@ -114,6 +126,35 @@ fn rmcp_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec
                 _ => serde_json::Map::new(),
             };
             McpTool::new_with_raw(tool.name(), Some(tool.description().into()), schema)
+        })
+        .collect()
+}
+
+fn rig_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec<DynamicTool> {
+    tools
+        .iter()
+        .filter(|tool| cli_name_ok(tool.name()) && policy.allow(tool.name()))
+        .filter_map(|tool| {
+            let name = ToolName::new(tool.name()).ok()?;
+            let description = tool.description().to_string();
+            let parameters = tool.parameters();
+            let tool_name = tool.name().to_string();
+            Some(DynamicTool::new_with_context(
+                name,
+                description,
+                parameters,
+                move |_context, arguments| {
+                    let name = tool_name.clone();
+                    Box::pin(async move {
+                        let reply = invoke_builtin(&name, &arguments);
+                        if reply.result_type == "failure" {
+                            Err(ToolExecutionError::other(reply.text))
+                        } else {
+                            Ok(ToolOutput::text(reply.text))
+                        }
+                    })
+                },
+            ))
         })
         .collect()
 }
@@ -278,5 +319,14 @@ mod tests {
         let err = ToolReply::failure("no").wire();
         assert_eq!(err["isError"], Value::Bool(true));
         assert!(err["content"].is_array());
+    }
+
+    #[test]
+    fn advertised_rig_uses_allowed_tool_name() {
+        let mut reg = Registry::new();
+        assert!(reg.register(Dummy));
+        let tools = rig_tools_for(&reg.tools, &crate::agent::perm::Policy::AllowAll);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name(), "rumi_dummy");
     }
 }

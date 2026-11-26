@@ -187,6 +187,8 @@ pub(crate) struct ChatConfig {
     pub key_file: String,
     /// Optional llm.json override; thinking is disabled by default.
     pub enable_thinking: bool,
+    #[serde(default)]
+    pub enable_rig_loop: bool,
     pub timeout_ms: u64,
     #[serde(default = "default_turn_log_active_max_bytes")]
     pub turn_log_active_max_bytes: u64,
@@ -229,6 +231,7 @@ impl Default for ChatConfig {
             model: "sh-Qwen3.8-Flash-Next-FP8".into(),
             key_file: "~/.rumi/llm.key".into(),
             enable_thinking: false,
+            enable_rig_loop: false,
             timeout_ms: default_gateway_timeout_ms(),
             turn_log_active_max_bytes: default_turn_log_active_max_bytes(),
             turn_log_archive_max_bytes: default_turn_log_archive_max_bytes(),
