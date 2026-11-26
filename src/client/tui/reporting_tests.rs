@@ -25,12 +25,16 @@ async fn recv(client: &mut Client) -> ServerMsg {
 
 #[tokio::test]
 async fn short_chat_has_no_intermediate_reports() {
-    reporting_case("short").await;
+    tokio::time::timeout(Duration::from_secs(20), reporting_case("short"))
+        .await
+        .expect("short_chat 测试超时");
 }
 
 #[tokio::test]
 async fn short_tool_task_has_changes_but_no_intermediate_reports() {
-    reporting_case("short-tools").await;
+    tokio::time::timeout(Duration::from_secs(20), reporting_case("short-tools"))
+        .await
+        .expect("short_tool_task 测试超时");
 }
 
 async fn reporting_case(entry: &str) {
@@ -140,33 +144,15 @@ process.stdin.on("end", () => process.exit(0));
         .await
         .unwrap();
     while !matches!(recv(&mut room).await, ServerMsg::Ok { .. }) {}
-    room.say_to("核对本地输入", true, Some("mac".into()))
+    // 普通对话已改为 hub 本机执行，不再向 runner 派发 Job。
+    // 本测试检验的是客户端 drive/finish 的汇报行为，因此改为显式任务。
+    room.assign("核对本地输入", "observer", Some("mac".into()), None)
         .await
         .unwrap();
-    let job = loop {
-        if let ServerMsg::Job {
-            job_id,
-            scope,
-            asker,
-            to,
-            text,
-            mcp_config,
-            images,
-            transcript,
-            edit,
-            rumi,
-            review,
-            voice,
-            prior,
-            duty,
-            chat,
-            task,
-            foreground,
-        } = recv(&mut runner).await
-        {
-            break JobReq {
+    let job = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let ServerMsg::Job {
                 job_id,
-                runner: "mac".into(),
                 scope,
                 asker,
                 to,
@@ -183,13 +169,37 @@ process.stdin.on("end", () => process.exit(0));
                 chat,
                 task,
                 foreground,
-                reissue: false,
-                context_state: None,
-                execution_device: "fictional-studio".into(),
-                execution_role: "tui".into(),
-            };
+            } = recv(&mut runner).await
+            {
+                break JobReq {
+                    job_id,
+                    runner: "mac".into(),
+                    scope,
+                    asker,
+                    to,
+                    text,
+                    mcp_config,
+                    images,
+                    transcript,
+                    edit,
+                    rumi,
+                    review,
+                    voice,
+                    prior,
+                    duty,
+                    chat,
+                    task,
+                    foreground,
+                    reissue: false,
+                    context_state: None,
+                    execution_device: "fictional-studio".into(),
+                    execution_role: "tui".into(),
+                };
+            }
         }
-    };
+    })
+    .await
+    .expect("runner 未在时限内收到 Job");
     loop {
         match recv(&mut room).await {
             ServerMsg::Prog {
@@ -224,7 +234,8 @@ process.stdin.on("end", () => process.exit(0));
     let voice = fixture.voice.clone();
     let (_cancel, cancel) = watch::channel(false);
     let work = tokio::spawn(async move {
-        let (result, gateway_diag) = drive(&net, &job, opts, cancel, true, false, &voice, None).await;
+        let (result, gateway_diag) =
+            drive(&net, &job, opts, cancel, true, false, &voice, None).await;
         finish_with_diag(&net, &job, result, gateway_diag).await;
     });
     loop {
