@@ -950,7 +950,7 @@ mod tests {
                     .collect::<String>()
             })
             .collect();
-        assert!(rendered.iter().any(|line| line.contains("▎ 标题")));
+        assert!(rendered.iter().any(|line| line == "标题"));
         assert!(rendered
             .iter()
             .any(|line| line.contains("• 重点 与") && line.contains("代码")));
