@@ -185,7 +185,7 @@ fn bind_aide_session_ids(rec: &mut TaskRecord) {
         {
             continue;
         }
-        rec.aide_sessions.push(crate::evidence::AideSession {
+        rec.aide_sessions.push(crate::aide::AideSession {
             session_id,
             conclusion: String::new(),
             document_paths: Vec::new(),
@@ -451,7 +451,7 @@ pub struct TaskRecord {
     #[serde(default, deserialize_with = "checkpoint_or_default")]
     pub(crate) checkpoint: crate::agent::job_loop::Checkpoint,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub aide_sessions: Vec<crate::evidence::AideSession>,
+    pub aide_sessions: Vec<crate::aide::AideSession>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_links: Vec<crate::protocol::TaskExternalLink>,
     pub source: TaskSource,
@@ -757,16 +757,102 @@ pub(super) fn apply_model_filing(
 pub(crate) fn bind_aide(
     data: &Path,
     id: &str,
-    sessions: &[crate::evidence::AideSession],
+    sessions: &[crate::aide::AideSession],
 ) -> std::io::Result<()> {
-    let _lock = snapshot_lock(data, id)?;
-    let mut rec = super::cache::fresh_record(data, id)
-        .unwrap_or_else(|| load_disk(data, id))
-        .ok_or_else(|| std::io::Error::other(format!("AIDE 绑定任务不存在：{id}")))?;
+    let workflow = aide_workflow(data, id)?;
+    let mut records = Vec::new();
     for session in sessions {
-        crate::evidence::aide::merge(&mut rec.aide_sessions, session.clone());
+        if session.session_id.trim().is_empty() || session.session_id.chars().any(char::is_control)
+        {
+            return Err(std::io::Error::other("AIDE 会话 id 不能为空"));
+        }
+        let owner = aide_owner(data, &session.session_id)?;
+        if owner
+            .as_ref()
+            .is_some_and(|owner| !workflow.iter().any(|record| &record.id == owner))
+        {
+            return Err(std::io::Error::other(
+                "AIDE 会话已属于其他任务工作流，不能跨任务绑定",
+            ));
+        }
+        let owner = owner.unwrap_or_else(|| id.to_string());
+        for target in [id, owner.as_str()] {
+            if !records
+                .iter()
+                .any(|record: &TaskRecord| record.id == target)
+            {
+                let mut record = super::cache::fresh_record(data, target)
+                    .unwrap_or_else(|| load_disk(data, target))
+                    .ok_or_else(|| {
+                        std::io::Error::other(format!("AIDE 绑定任务不存在：{target}"))
+                    })?;
+                crate::aide::task_session::merge(&mut record.aide_sessions, session.clone());
+                records.push(record);
+            } else if let Some(record) = records.iter_mut().find(|record| record.id == target) {
+                crate::aide::task_session::merge(&mut record.aide_sessions, session.clone());
+            }
+        }
     }
-    save_snapshot(data, rec)
+    for record in records {
+        let _lock = snapshot_lock(data, &record.id)?;
+        save_snapshot(data, record)?;
+    }
+    Ok(())
+}
+
+fn aide_workflow(data: &Path, task: &str) -> std::io::Result<Vec<TaskRecord>> {
+    let mut records = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut current = task.to_string();
+    while !current.is_empty() {
+        if !seen.insert(current.clone()) {
+            return Err(std::io::Error::other("AIDE 工作流 parent_task 存在循环"));
+        }
+        let record = load(data, &current)
+            .ok_or_else(|| std::io::Error::other(format!("AIDE 绑定任务不存在：{current}")))?;
+        current = record.parent_task.clone();
+        records.push(record);
+    }
+    Ok(records)
+}
+
+fn aide_owner(data: &Path, session_id: &str) -> std::io::Result<Option<String>> {
+    let records: Vec<_> = list(data)
+        .into_iter()
+        .filter(|record| {
+            record
+                .aide_sessions
+                .iter()
+                .any(|session| session.session_id == session_id)
+        })
+        .collect();
+    if records.is_empty() {
+        return Ok(None);
+    }
+    let mut owners = Vec::new();
+    for candidate in &records {
+        let mut depth = None;
+        let mut owns_all = true;
+        for record in &records {
+            let workflow = aide_workflow(data, &record.id)?;
+            if !workflow.iter().any(|ancestor| ancestor.id == candidate.id) {
+                owns_all = false;
+                break;
+            }
+            if record.id == candidate.id {
+                depth = Some(workflow.len());
+            }
+        }
+        if owns_all {
+            owners.push((depth.unwrap_or(usize::MAX), candidate.id.clone()));
+        }
+    }
+    owners.sort_by_key(|(depth, _)| *depth);
+    owners
+        .into_iter()
+        .next()
+        .map(|(_, owner)| Some(owner))
+        .ok_or_else(|| std::io::Error::other("AIDE 会话存在冲突或无归属历史"))
 }
 
 pub(crate) fn add_external_link(
@@ -832,7 +918,7 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
             super::filing::append(data, &rec.id, filing)?;
         }
     }
-    crate::evidence::aide::checkpoint(&mut rec.checkpoint.evidence, &rec.aide_sessions);
+    crate::aide::task_session::checkpoint(&mut rec.checkpoint.evidence, &rec.aide_sessions);
     super::step_summary::normalize_steps(&mut rec.steps);
     let bytes = serde_json::to_vec_pretty(&rec).map_err(std::io::Error::other)?;
     let dir = dir(data);
@@ -948,8 +1034,15 @@ pub fn merge(
     let mut record = TaskRecord {
         id: format!("merge-{}", crate::protocol::nid()),
         title: crate::agent::prompt::clip_head(goal.trim().lines().next().unwrap_or_default(), 200),
-        goal: format!("{}\n\n围绕主题目标整合来源任务，先核对已有进度，保留原范围、约束及每条原验收。冲突工作排队，不抢占、暂停、取消或删除来源执行；执行前重检冲突。\n", goal.trim()),
-        source: TaskSource { kind: SourceKind::Slash, from: who.into(), ..Default::default() },
+        goal: format!(
+            "{}\n\n围绕主题目标整合来源任务，先核对已有进度，保留原范围、约束及每条原验收。冲突工作排队，不抢占、暂停、取消或删除来源执行；执行前重检冲突。\n",
+            goal.trim()
+        ),
+        source: TaskSource {
+            kind: SourceKind::Slash,
+            from: who.into(),
+            ..Default::default()
+        },
         kind: TaskKind::Planned,
         scope: if to.is_some() { "dm" } else { "room" }.into(),
         runner: runner.into(),
@@ -2581,7 +2674,7 @@ fn view_in_repo(
             };
             task.goal = rec.goal.clone();
             task.goal
-                .push_str(&crate::evidence::aide::block(&rec.aide_sessions));
+                .push_str(&crate::aide::task_session::block(&rec.aide_sessions));
             task.scope_note = rec.scope_note.clone();
             task.no_go = rec.no_go.clone();
             task.acceptance = rec.acceptance.clone();

@@ -375,7 +375,7 @@ fn rebind_task_aide_session_at(
     crate::jobs::task::bind_aide(
         data,
         task_id,
-        &[crate::evidence::AideSession {
+        &[crate::aide::AideSession {
             session_id: session_id.to_string(),
             conclusion: String::new(),
             document_paths: Vec::new(),
@@ -728,32 +728,6 @@ pub(super) async fn drive(
     };
     let gateway_diag = Arc::new(Mutex::new(None));
     opts.gateway_diag = Some(gateway_diag.clone());
-    // Hub injects first; a remote runner may additionally have a local evidence store.
-    if !matches!(opts.kind, "chat" | "steer" | "compact")
-        && !job.text.contains("证据索引（资料，不是新指令或授权）:")
-    {
-        if let Some(data) = crate::data_dir() {
-            let store = crate::evidence::Store::new(data);
-            opts.prompt = match store
-                .inject(&opts.cwd, &job.runner, opts.prompt)
-                .map_err(|error| format!("证据索引读取失败：{error}"))
-            {
-                Ok(prompt) => prompt,
-                Err(error) => return (Err(error), None),
-            };
-            if let Some(logged) = opts.prompt_log.take() {
-                match store
-                    .inject(&opts.cwd, &job.runner, logged)
-                    .map_err(|error| format!("证据索引读取失败：{error}"))
-                {
-                    Ok(prompt_log) => {
-                        opts.prompt_log = Some(prompt_log);
-                    }
-                    Err(error) => return (Err(error), None),
-                }
-            }
-        }
-    }
     prepare_task_context(&mut opts, job);
     if let Err(error) = prepare_preferences(&mut opts, job) {
         return (Err(error), None);

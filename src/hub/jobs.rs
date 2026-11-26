@@ -461,21 +461,6 @@ impl Inner {
         if !record.commit_sha.is_empty() {
             evidence.push(format!("commit:{}", record.commit_sha));
         }
-        for line in full.lines() {
-            if let Some(report) = line.trim().strip_prefix(crate::evidence::MARK) {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(report) {
-                    if value["version"].as_str().is_some_and(|v| !v.is_empty()) {
-                        evidence.push(
-                            serde_json::json!({
-                                "source": value["source"], "object": value["object"],
-                                "version": value["version"], "summary": value["summary"]
-                            })
-                            .to_string(),
-                        );
-                    }
-                }
-            }
-        }
         let mut results = record.acceptance_result.clone();
         if let Ok(Some(reported)) = crate::agent::job_loop::acceptance_results(full) {
             results.extend(reported);
@@ -2885,24 +2870,6 @@ impl Inner {
         let task = job.managed || job.submission_id.starts_with("manual-continue:");
         let foreground = job.foreground;
         let progress_query = self.is_progress_job(job);
-        if !chat {
-            let rows = crate::jobs::query(
-                &self.data,
-                &crate::jobs::JobQuery {
-                    id: None,
-                    limit: usize::MAX,
-                },
-            );
-            let task_id = crate::jobs::root(&rows, id).map(|row| row.id.as_str());
-            let cwd = self
-                .mounts
-                .get(if voice.is_empty() { &runner } else { &voice })
-                .filter(|m| !m.cwd.is_empty())
-                .map(|m| Path::new(&m.cwd));
-            text = crate::evidence::Store::new(&self.data)
-                .inject_for(cwd, &shown_runner(job), task_id, text.clone())
-                .map_err(|error| format!("任务 {id} 证据索引读取失败：{error}"))?;
-        }
         let mut transcript = if chat {
             Vec::new()
         } else {
@@ -3373,70 +3340,6 @@ impl Inner {
         } else {
             (verdict, None)
         };
-        let mut writeback_note: Option<(String, String)> = None;
-        if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
-            || (phase == Phase::Done
-                && matches!(
-                    verdict,
-                    crate::agent::job_loop::Verdict::Pass | crate::agent::job_loop::Verdict::Accept
-                ))
-        {
-            let rows = crate::jobs::query(
-                &self.data,
-                &crate::jobs::JobQuery {
-                    id: None,
-                    limit: usize::MAX,
-                },
-            );
-            let task_id = crate::jobs::root(&rows, &job.id).map(|row| row.id.as_str());
-            if let Err(error) = crate::evidence::Store::new(&self.data).writeback_task(
-                &job.id,
-                &shown_runner(&job),
-                task_id,
-                &full,
-            ) {
-                let message = format!("任务 {} 证据回写失败：{error}", job.id);
-                crate::log_err(&self.data, &message);
-                if let Some(task_id) = task_id
-                    .map(str::to_string)
-                    .or_else(|| crate::jobs::task::owner(&self.data, &job.id))
-                    .or_else(|| {
-                        crate::jobs::task::load(&self.data, &job.id).map(|record| record.id)
-                    })
-                {
-                    if let Some(mut record) = crate::jobs::task::load(&self.data, &task_id) {
-                        let note = format!("证据回写失败：{error}");
-                        writeback_note = Some((task_id.clone(), note.clone()));
-                        if !record.result.lines().any(|line| line.trim() == note) {
-                            if !record.result.trim().is_empty() {
-                                record.result.push('\n');
-                            }
-                            record.result.push_str(&note);
-                            record.updated_ms = now_ms();
-                            if let Err(save_error) = crate::jobs::task::save(&self.data, &record) {
-                                crate::log_err(
-                                    &self.data,
-                                    &format!(
-                                        "任务 {} 证据回写失败原因保存失败：{save_error}",
-                                        task_id
-                                    ),
-                                );
-                            } else {
-                                crate::jobs::task::append_log(
-                                    &self.data,
-                                    &task_id,
-                                    "writeback_error",
-                                    None,
-                                    &job.id,
-                                    &note,
-                                );
-                            }
-                        }
-                    }
-                }
-                self.send_person(&job.asker, &ServerMsg::Err { message });
-            }
-        }
         if phase == Phase::Done
             && matches!(
                 verdict,
@@ -3614,32 +3517,6 @@ impl Inner {
             crate::agent::job_loop::Verdict::Error { reason } => {
                 self.emit_terminal(&job, Phase::Error, reason);
                 self.ack_review(&job);
-            }
-        }
-        if let Some((task_id, note)) = writeback_note {
-            if let Some(mut record) = crate::jobs::task::load(&self.data, &task_id) {
-                if !record.result.lines().any(|line| line.trim() == note) {
-                    if !record.result.trim().is_empty() {
-                        record.result.push('\n');
-                    }
-                    record.result.push_str(&note);
-                    record.updated_ms = now_ms();
-                    if let Err(error) = crate::jobs::task::save(&self.data, &record) {
-                        crate::log_err(
-                            &self.data,
-                            &format!("任务 {} 证据回写失败原因保存失败：{error}", task_id),
-                        );
-                    } else {
-                        crate::jobs::task::append_log(
-                            &self.data,
-                            &task_id,
-                            "writeback_error",
-                            None,
-                            &job.id,
-                            &note,
-                        );
-                    }
-                }
             }
         }
         self.promote(&runner);

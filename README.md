@@ -9,8 +9,9 @@ HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow
 ## 原生 AIDE HTTP/WS 路径
 
 `rumi_aide` 是唯一的 AIDE 会话工具，直接调用本机 AIDE HTTP/WebSocket API，
-不依赖 max-bridge MCP。它集中提供 `list`、`create`、`get`、`history`、
-`send`、`answer`、`stop`：`get` 读状态及增量事件，`history` 分页返回原始嵌套消息。
+不依赖 max-bridge MCP。它集中提供 `list`、`create`、`get`、`bind`、`history`、
+`send`、`answer`、`stop`：`get` 读状态及增量事件，`history` 分页返回原始嵌套消息，
+`bind` 将会话安全关联到任务。
 删除会话不进入默认自动流程。
 
 `rumi aide sessions [--page N] [--size N]` 输出会话 JSON；
@@ -183,7 +184,7 @@ systemctl --user enable --now rumi-runner.service
 保留聊天、Copilot 任务执行与控制、多设备 runner、AIDE 和业务定时任务。
 移除本地 workflow / 离线模型工作流实验，以及独立的 `rumi audit` / `/audit`
 审核校准功能及其协议入口；旧客户端的审核请求不再受支持。
-已有任务、日志和证据缓存不删除，任务验收、确认、暂停续跑及现有可选本地意图路由保持不变。
+已有任务和日志不删除；遗留证据缓存文件不主动清理。任务验收、确认、暂停续跑及现有可选本地意图路由保持不变。
 
 ## Context the agent sees
 
@@ -942,8 +943,8 @@ isolated project-local directories and ephemeral ports, never the running hub.
 
 The retained regression suite covers hub connections, multi-device task pools,
 dispatch, external links, workspace board, lightweight progress, manual
-`continue`, and native AIDE session create/send/read/answer/stop.
-Removed-contract tests (completion gates, exclusive evidence binding, automatic
+`continue`, and native AIDE session create/bind/send/read/answer/stop.
+Removed-contract tests (completion gates, automatic
 review/continuation, full process feedback, and long agent-rule wording) and
 pixel-level layout assertions are removed. Tests use local mocks rather than
 live services. The one ignored AIDE child entry is executed by its parent test

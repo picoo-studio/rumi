@@ -187,7 +187,7 @@ fn delivery_frame(msg: &ServerMsg) -> std::io::Result<(Bytes, Option<String>)> {
     }
 
     // send_tasks orders newest first. Only the wire snapshot is shortened;
-    // persisted tasks and their evidence are never changed.
+    // persisted tasks and their verification details are never changed.
     let mut kept: Vec<_> = tasks.iter().filter(|task| frame_of(task).is_ok()).collect();
     loop {
         match frame_of(&Snapshot::Tasks { tasks: &kept, pool }) {

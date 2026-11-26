@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::Tool;
 use crate::aide::Client;
@@ -19,6 +19,14 @@ pub(crate) enum Action {
     Get {
         session_id: String,
         since: u64,
+    },
+    Bind {
+        task_id: String,
+        session_id: String,
+        #[serde(default)]
+        conclusion: String,
+        #[serde(default)]
+        document_paths: Vec<String>,
     },
     History {
         session_id: String,
@@ -44,19 +52,22 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "The only AIDE session tool: list/create/get/history/send/answer/stop using local aide.json, never MCP. get returns state and incremental events with last_seq; history returns one raw paginated history page. Bind each new session to the current task with rumi evidence put before sending. For waiting, yield aide_wait to the existing Hub polling loop; do not use watch/unwatch."
+        "The only AIDE session tool: list/create/get/bind/history/send/answer/stop using local aide.json, never MCP. get returns state and incremental events with last_seq; history returns one raw paginated history page. Use bind to associate a session with the current task. For waiting, yield aide_wait to the existing Hub polling loop; do not use watch/unwatch."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type":"object",
             "properties":{
-                "action":{"type":"string","enum":["list","create","get","history","send","answer","stop"]},
+                "action":{"type":"string","enum":["list","create","get","bind","history","send","answer","stop"]},
                 "page":{"type":"integer","minimum":1},
                 "size":{"type":"integer","minimum":1,"maximum":200},
                 "title":{"type":"string"},
                 "session_id":{"type":"string"},
                 "since":{"type":"integer","minimum":0},
+                "task_id":{"type":"string"},
+                "conclusion":{"type":"string"},
+                "document_paths":{"type":"array","items":{"type":"string"}},
                 "magic_link":{"type":"string","description":"Use the exact magic_link returned by create; do not print it in chat."},
                 "text":{"type":"string"}
             },
@@ -66,6 +77,7 @@ impl Tool for Aide {
                 {"properties":{"action":{"const":"list"},"size":{"maximum":100}},"required":["page","size"]},
                 {"properties":{"action":{"const":"create"}},"required":["title"]},
                 {"properties":{"action":{"const":"get"}},"required":["session_id","since"]},
+                {"properties":{"action":{"const":"bind"}},"required":["task_id","session_id"]},
                 {"properties":{"action":{"const":"history"}},"required":["session_id","page","size"]},
                 {"properties":{"action":{"const":"send"}},"required":["magic_link","text"]},
                 {"properties":{"action":{"const":"answer"}},"required":["magic_link","text"]},
@@ -77,20 +89,28 @@ impl Tool for Aide {
     fn call(&self, args: &Value) -> Result<Value, String> {
         let action: Action = serde_json::from_value(args.clone())
             .map_err(|error| format!("rumi_aide 参数无效：{error}"))?;
-        std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| format!("AIDE 工具运行时创建失败：{error}"))?
-                .block_on(async {
-                    let client = Client::configured().map_err(|error| error.to_string())?;
-                    execute(&client, action)
-                        .await
-                        .map_err(|error| error.to_string())
-                })
-        })
-        .join()
-        .map_err(|_| "AIDE 工具线程异常退出".to_string())?
+        match action {
+            Action::Bind {
+                task_id,
+                session_id,
+                conclusion,
+                document_paths,
+            } => bind_session(&task_id, &session_id, &conclusion, &document_paths),
+            action => std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| format!("AIDE 工具运行时创建失败：{error}"))?
+                    .block_on(async {
+                        let client = Client::configured().map_err(|error| error.to_string())?;
+                        execute(&client, action)
+                            .await
+                            .map_err(|error| error.to_string())
+                    })
+            })
+            .join()
+            .map_err(|_| "AIDE 工具线程异常退出".to_string())?,
+        }
     }
 }
 
@@ -105,6 +125,9 @@ pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, cr
             Ok(json!({"session_id":session.session_id,"magic_link":session.magic_link}))
         }
         Action::Get { session_id, since } => client.get_aide_session(&session_id, since).await,
+        Action::Bind { .. } => Err(crate::aide::Error::InvalidRequest(
+            "bind is a local task action",
+        )),
         Action::History {
             session_id,
             page,
@@ -130,6 +153,23 @@ pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, cr
     }
 }
 
+fn bind_session(
+    task_id: &str,
+    session_id: &str,
+    conclusion: &str,
+    document_paths: &[String],
+) -> Result<Value, String> {
+    let data = crate::data_dir().ok_or("缺少数据目录，无法绑定 AIDE 会话")?;
+    let session = crate::aide::AideSession {
+        session_id: session_id.to_string(),
+        conclusion: conclusion.to_string(),
+        document_paths: document_paths.to_vec(),
+    };
+    crate::jobs::task::bind_aide(data, task_id, &[session])
+        .map_err(|error| format!("AIDE 会话绑定失败：{error}"))?;
+    Ok(json!({"bound":true,"task_id":task_id,"session_id":session_id}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,9 +188,11 @@ mod tests {
                 ..
             }
         ));
-        assert!(serde_json::from_value::<Action>(json!({
-            "action":"history","session_id":"fictional-session","page":1
-        }))
-        .is_err());
+        assert!(
+            serde_json::from_value::<Action>(json!({
+                "action":"history","session_id":"fictional-session","page":1
+            }))
+            .is_err()
+        );
     }
 }

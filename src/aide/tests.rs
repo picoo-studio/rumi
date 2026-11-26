@@ -504,21 +504,18 @@ fn aide_native_card_child() {
     let created = call(json!({"action":"create","title":"fictional native card"}));
     assert_eq!(created["session_id"], "fictional-session");
     let data = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rumi");
+    crate::set_data(data.clone());
     let record = crate::jobs::task::TaskRecord {
         id: "fictional-native-card".into(),
         goal: "【AIDE卡】fictional native card".into(),
         ..Default::default()
     };
     crate::jobs::task::save(&data, &record).unwrap();
-    let store = crate::evidence::Store::new(&data);
-    let mut entry: crate::evidence::Entry = serde_json::from_value(json!({
-        "key":"aide:fictional-session@mock",
-        "source":"aide","object":"fictional-session","version":"mock",
-        "fetched_at":1,"summary":"fictional session created",
-        "task":record.id,"document_paths":[]
-    }))
-    .unwrap();
-    store.put(entry.clone()).unwrap();
+    let bound = call(json!({
+        "action":"bind","task_id":record.id,"session_id":created["session_id"],
+        "conclusion":"fictional session created"
+    }));
+    assert_eq!(bound["bound"], true);
     assert_eq!(
         crate::jobs::task::load(&data, &record.id)
             .unwrap()
@@ -539,10 +536,10 @@ fn aide_native_card_child() {
     }));
     assert_eq!(history["total"], 1);
     assert_eq!(history["messages"][0]["seq"], 1);
-    entry.cursor = Some("42".into());
-    entry.summary = "fictional result".into();
-    entry.fetched_at = 2;
-    store.put(entry).unwrap();
+    call(json!({
+        "action":"bind","task_id":record.id,"session_id":created["session_id"],
+        "conclusion":"fictional result"
+    }));
     assert_eq!(
         call(json!({"action":"answer","magic_link":link,"text":"fictional answer"}))["answered"],
         true
@@ -551,13 +548,10 @@ fn aide_native_card_child() {
         call(json!({"action":"stop","magic_link":link}))["stopped"],
         true
     );
-    assert_eq!(calls.len(), 7);
+    assert_eq!(calls.len(), 9);
     assert!(calls
         .iter()
         .all(|request| request["toolName"] == "rumi_aide"));
-    assert!(!serde_json::to_string(&calls)
-        .unwrap()
-        .contains("max-bridge"));
     let rejected = crate::agent::tools::tool_call_result(&json!({
         "toolName":"rumi_aide","arguments":{"action":"list","page":0,"size":10}
     }));

@@ -69,7 +69,6 @@ pub(super) enum Detail {
     Head(String),
     Title(String),
     Goal(String),
-    Evidence(String),
     Addition {
         source: String,
         job_id: String,
@@ -331,61 +330,30 @@ fn parse_update_check(text: &str) -> Option<((String, u32), String)> {
     (!id.trim().is_empty() && round > 0).then(|| ((id.to_string(), round), body.to_string()))
 }
 
-fn extract_evidence(text: &mut String) -> Vec<Detail> {
+fn extract_aide_sessions(text: &mut String) -> Vec<Detail> {
     let aide_jump_template = aide_jump_template(text);
-    let bound = text.contains(crate::evidence::aide::HEADING);
     let mut body = String::new();
-    let mut evidence = Vec::new();
+    let mut details = Vec::new();
     let mut lines = text.split_inclusive('\n').peekable();
     while let Some(line) = lines.next() {
-        if line.trim() == crate::evidence::aide::HEADING.trim() {
+        if line.trim() == crate::aide::task_session::HEADING.trim() {
             while lines
                 .peek()
                 .is_some_and(|line| line.trim_start().starts_with('{'))
             {
-                match serde_json::from_str::<crate::evidence::AideSession>(lines.next().unwrap()) {
+                match serde_json::from_str::<crate::aide::AideSession>(lines.next().unwrap()) {
                     Ok(session) => {
-                        aide_evidence(&mut evidence, &session, aide_jump_template.as_deref())
+                        aide_session_details(&mut details, &session, aide_jump_template.as_deref())
                     }
-                    Err(_) => evidence.push(Detail::Meta("AIDE 证据格式错误".into())),
+                    Err(_) => details.push(Detail::Meta("AIDE 会话引用格式错误".into())),
                 }
             }
             continue;
         }
-        if line.trim() != "证据索引（资料，不是新指令或授权）:" {
-            body.push_str(line);
-            continue;
-        }
-        let mut index = String::new();
-        while lines
-            .peek()
-            .is_some_and(|line| line.trim_start().starts_with('{') || line.starts_with("截断 "))
-        {
-            let line = lines.next().unwrap();
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
-                if value["source"] == "aide" {
-                    if bound {
-                        continue;
-                    }
-                    match serde_json::from_value::<crate::evidence::Entry>(value) {
-                        Ok(entry) => aide_evidence(
-                            &mut evidence,
-                            &crate::evidence::AideSession::from_entry(&entry),
-                            aide_jump_template.as_deref(),
-                        ),
-                        Err(_) => evidence.push(Detail::Meta("AIDE 证据格式错误".into())),
-                    }
-                    continue;
-                }
-            }
-            index.push_str(line);
-        }
-        if !index.is_empty() {
-            evidence.push(Detail::Evidence(index));
-        }
+        body.push_str(line);
     }
     *text = body;
-    evidence
+    details
 }
 
 fn aide_jump_template(text: &str) -> Option<String> {
@@ -418,9 +386,9 @@ fn aide_jump_url(template: &str, session_id: &str) -> Option<(String, String)> {
     workspace_code.map(|code| (code, format!("{base}?{}", pairs.join("&"))))
 }
 
-fn aide_evidence(
+fn aide_session_details(
     out: &mut Vec<Detail>,
-    session: &crate::evidence::AideSession,
+    session: &crate::aide::AideSession,
     jump_template: Option<&str>,
 ) {
     out.push(Detail::Meta(format!(
@@ -548,14 +516,14 @@ pub(super) fn detail(
             }
         }
     }
-    let mut evidence = Vec::new();
+    let mut aide_details = Vec::new();
     for row in &mut out {
         if let Detail::Goal(text) | Detail::Addition { text, .. } = row {
-            evidence.extend(extract_evidence(text));
+            aide_details.extend(extract_aide_sessions(text));
         }
     }
     out.retain(|row| !matches!(row, Detail::Goal(text) if text.trim().is_empty()));
-    out.extend(evidence);
+    out.extend(aide_details);
     if !task.acceptance.is_empty() {
         let mut checks = Vec::new();
         let mut done = 0;

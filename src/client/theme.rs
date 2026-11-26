@@ -33,7 +33,7 @@ pub struct Palette {
     pub dim: Color,
     pub gold: Color,
     pub mist: Color,
-    /// Model progress sits between system/evidence gray and body white.
+    /// Model progress sits between system gray and body white.
     pub summary: Color,
     pub err: Color,
     pub online: Color,

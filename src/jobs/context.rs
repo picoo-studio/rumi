@@ -172,7 +172,7 @@ fn task_state_with_event_limit(rec: &TaskRecord, limit: usize) -> String {
     .to_string()
 }
 
-/// `base` is the fully assembled executor prompt, including role/prior/evidence.
+/// `base` is the fully assembled executor prompt, including role, prior context and task state.
 pub fn assemble(base: &str, state: &str) -> String {
     let mut prompt = String::with_capacity(base.len() + HEADING.len() + state.len() + 1);
     prompt.push_str(base);

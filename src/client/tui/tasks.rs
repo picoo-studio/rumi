@@ -37,7 +37,6 @@ pub(super) struct State {
     detail_max: usize,
     expanded_goal: Option<String>,
     goal_toggle: bool,
-    expanded_evidence: Option<String>,
     tabs: [Rect; 3],
     page_area: Rect,
     list: Rect,
@@ -147,7 +146,6 @@ struct DetailLayoutKey {
     height: usize,
     palette: crate::client::theme::Palette,
     expanded_goal: bool,
-    expanded_evidence: bool,
     focus: Option<usize>,
     draft_choice: Option<String>,
     draft_text: String,
@@ -168,7 +166,6 @@ struct DetailLayoutCache {
     body_lines: Vec<Line<'static>>,
     answer_hits: Vec<(usize, usize, Action)>,
     focused_row: Option<usize>,
-    has_evidence: bool,
     goal_toggle: bool,
 }
 
@@ -182,7 +179,6 @@ enum Action {
     AnswerInput,
     AnswerSubmit,
     ToggleGoal,
-    ToggleEvidence,
     MergeGoal(usize),
     MergeSubmit,
     MergeCancel,
@@ -268,7 +264,6 @@ impl State {
         self.offset = 0;
         self.detail_scroll = 0;
         self.expanded_goal = None;
-        self.expanded_evidence = None;
         self.goal_toggle = false;
         self.hits.clear();
         self.answer_focus = None;
@@ -1907,9 +1902,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     if ui.tasks.expanded_goal.as_ref() != Some(&task.id) {
         ui.tasks.expanded_goal = None;
     }
-    if ui.tasks.expanded_evidence.as_ref() != Some(&task.id) {
-        ui.tasks.expanded_evidence = None;
-    }
     let updated = crate::jobs::format_ts(task.updated_ms);
     let live = task_live_status(ui, &task.job_id).or_else(|| {
         (task.status == "queued"
@@ -1986,7 +1978,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .confirmation
         .as_ref()
         .map(|confirmation| &confirmation.question);
-    let evidence_expanded = ui.tasks.expanded_evidence.as_ref() == Some(&task.id);
     let expanded = ui.tasks.expanded_goal.as_ref() == Some(&task.id);
     let focus = ui
         .tasks
@@ -2001,7 +1992,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         height: detail_area.height as usize,
         palette: ui.palette,
         expanded_goal: expanded,
-        expanded_evidence: evidence_expanded,
         focus,
         draft_choice: draft.choice.clone(),
         draft_text: draft.text.clone(),
@@ -2019,7 +2009,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut answer_hits: Vec<(usize, usize, Action)> = Vec::new();
     let mut focused_row: Option<usize> = None;
-    let mut has_evidence = false;
     let mut goal_toggle = false;
     let mut cache_used = false;
     if let Some(cache) = ui.tasks.detail_cache.as_mut() {
@@ -2029,7 +2018,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             lines = cache.body_lines.clone();
             answer_hits = cache.answer_hits.clone();
             focused_row = cache.focused_row;
-            has_evidence = cache.has_evidence;
             goal_toggle = cache.goal_toggle;
             cache_used = true;
         } else if cache.key == key {
@@ -2052,7 +2040,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 lines = cache.body_lines.clone();
                 answer_hits = cache.answer_hits.clone();
                 focused_row = cache.focused_row;
-                has_evidence = cache.has_evidence;
                 goal_toggle = cache.goal_toggle;
                 cache_used = true;
             }
@@ -2118,46 +2105,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         let dot_column = 4 + number_width;
         let mut in_steps = false;
         let mut current_step_last = false;
-        has_evidence = detail
-            .iter()
-            .any(|row| matches!(row, super::task_view::Detail::Evidence(_)));
         for (index, line) in detail.iter().enumerate() {
             use super::task_view::Detail;
-            if let Detail::Evidence(text) = line {
-                let start = all_lines.len();
-                all_lines.extend(
-                    paint::wrap_spans(
-                        vec![Span::styled(
-                            if evidence_expanded {
-                                "[-] 证据索引（收起 v）"
-                            } else {
-                                "[+] 证据索引（展开 v）"
-                            },
-                            Style::default().fg(ui.palette.dim),
-                        )],
-                        width,
-                    )
-                    .into_iter()
-                    .map(Line::from),
-                );
-                all_answer_hits.push((start, all_lines.len(), Action::ToggleEvidence));
-                if evidence_expanded {
-                    for line in text.lines() {
-                        all_lines.extend(
-                            paint::wrap_spans(
-                                vec![Span::styled(
-                                    line.to_string(),
-                                    Style::default().fg(ui.palette.dim),
-                                )],
-                                width,
-                            )
-                            .into_iter()
-                            .map(Line::from),
-                        );
-                    }
-                }
-                continue;
-            }
             if matches!(line, Detail::Head(_))
                 && matches!(detail.get(index + 1), Some(Detail::Title(_)))
             {
@@ -2230,7 +2179,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     (&rendered, Style::default().add_modifier(Modifier::BOLD))
                 }
                 Detail::Goal(t) => (t, Style::default().fg(ui.palette.mist)),
-                Detail::Addition { .. } | Detail::Evidence(_) | Detail::ExternalLink { .. } => {
+                Detail::Addition { .. } | Detail::ExternalLink { .. } => {
                     unreachable!()
                 }
                 Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),
@@ -2524,7 +2473,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             body_lines: built_body,
             answer_hits: built_hits,
             focused_row: built_focus,
-            has_evidence,
             goal_toggle,
         };
         title_lines = cache.title_lines.clone();
@@ -2547,16 +2495,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .iter()
         .find(|link| !super::term_links::is_external_url(&link.open))
         .map(|link| link.open.clone());
-    if has_evidence {
-        controls.push((
-            Action::ToggleEvidence,
-            if evidence_expanded {
-                "收起证据 v"
-            } else {
-                "展开证据 v"
-            },
-        ));
-    }
     if ui.tasks.goal_toggle && expanded {
         controls.push((Action::ToggleGoal, "收起目标 e"));
     }
@@ -3171,7 +3109,6 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
     ui.tasks.selected = next;
     ui.tasks.detail_scroll = 0;
     ui.tasks.expanded_goal = None;
-    ui.tasks.expanded_evidence = None;
     ui.tasks.goal_toggle = false;
     ui.toast = "已删除任务".into();
 }
@@ -3241,23 +3178,6 @@ pub(super) fn toggle_goal(ui: &mut UiState) {
     ui.tasks.hits.clear();
 }
 
-pub(super) fn toggle_evidence(ui: &mut UiState) {
-    if !ui
-        .tasks
-        .hits
-        .iter()
-        .any(|(_, action)| matches!(action, Action::ToggleEvidence))
-    {
-        return;
-    }
-    ui.tasks.expanded_evidence = if ui.tasks.expanded_evidence == ui.tasks.selected {
-        None
-    } else {
-        ui.tasks.selected.clone()
-    };
-    ui.tasks.hits.clear();
-}
-
 fn set_pending_filter(ui: &mut UiState, index: usize) {
     if ui.tasks.pending_filter == index {
         return;
@@ -3286,7 +3206,6 @@ fn set_pending_filter(ui: &mut UiState, index: usize) {
     ui.tasks.delete_confirm = None;
     ui.tasks.detail_scroll = 0;
     ui.tasks.expanded_goal = None;
-    ui.tasks.expanded_evidence = None;
     ui.tasks.goal_toggle = false;
     ui.tasks.answer_focus = None;
     ui.tasks.hits.clear();
@@ -3383,11 +3302,9 @@ pub(super) fn click_modified(
             ui.tasks.delete_confirm = None;
             ui.tasks.detail_scroll = 0;
             ui.tasks.expanded_goal = None;
-            ui.tasks.expanded_evidence = None;
             ui.tasks.goal_toggle = false;
         }
         Some(Action::ToggleGoal) => toggle_goal(ui),
-        Some(Action::ToggleEvidence) => toggle_evidence(ui),
         Some(Action::AnswerChoice(index)) => {
             focus_answer(ui, index);
             choose_answer(ui, index);
@@ -3526,7 +3443,6 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     let (task_index, next_index) = at[next as usize];
     ui.tasks.selected = Some(records[task_index].id.clone());
     ui.tasks.expanded_goal = None;
-    ui.tasks.expanded_evidence = None;
     ui.tasks.goal_toggle = false;
     ui.tasks.delete_confirm = None;
     let visible = ui.tasks.list.height.max(1) as usize;

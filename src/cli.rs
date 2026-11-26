@@ -76,9 +76,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .map_err(|error| error as Box<dyn std::error::Error>);
     }
-    if raw.first().map(String::as_str) == Some("evidence") {
-        return crate::evidence_cli::entry(&raw[1..]);
-    }
     if raw.first().map(String::as_str) == Some("worktree") {
         return crate::repo_policy::worktree_entry(&raw[1..]);
     }
@@ -864,7 +861,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi device tunnel-status [--data DIR]
   rumi device role ...  设置设备通用职能标签
   rumi service ...      安装/卸载/查看本机 launchd 守护（hub/runner）
-  rumi evidence         管理证据（get/put/list/expire）；--help 查看参数
   rumi worktree prune   只读盘点登记任务 worktree；--apply 安全移除
   rumi upgrade check    检查公网桌面版本
   rumi upgrade install [--target PATH]

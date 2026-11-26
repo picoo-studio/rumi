@@ -12,6 +12,8 @@ use tokio::net::TcpStream;
 
 pub(crate) mod cli;
 mod read;
+pub(crate) mod task_session;
+pub use task_session::AideSession;
 
 pub(crate) const NO_USABLE_LOCAL_SENDING_LINK: &str =
     "original session has no usable local sending link; no session was created";

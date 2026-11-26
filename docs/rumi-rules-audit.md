@@ -33,7 +33,7 @@
 | A | `src/jobs/task.rs::completion_error`；`src/hub/jobs.rs::enforce_completion_gate`；`src/agent/job_loop.rs` | 原验收逐条核验、完成态门禁、结构恢复；证据真假仍需取证 |
 | Q | `crates/rumi-core/src/protocol.rs::TaskQuestion::validate`；`src/jobs/task.rs` | 问题/选项结构、版本绑定与回答续接 |
 | S | `src/hub/scheduler.rs`；`src/agent/tools/plan.rs::validate` | 节点执行位/资源冲突、计划结构与至多一个 running |
-| E | `src/evidence.rs`；`src/agent/prompt.rs::loop_contract` | 证据索引、版本及框架证据格式；AIDE 绑定格式不在职责文件复制 |
+| E | `src/aide/task_session.rs`；`src/jobs/task.rs::bind_aide` | AIDE 会话任务关联、工作流归属及任务快照 |
 
 ## 逐条盘点
 
