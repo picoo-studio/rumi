@@ -124,10 +124,6 @@ pub(super) async fn run_plain(
     context: Option<String>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
-    if job.task && !job.chat && !job.foreground && !allow_tools {
-        finish(&net, &job, Err(llm::EXECUTION_TOOLS_REQUIRED.into())).await;
-        return;
-    }
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }
@@ -242,10 +238,6 @@ pub(super) async fn run_rumi(
     log: Arc<Mutex<RunLog>>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
-    if job.task && !job.chat && !job.foreground && (side || !seat_tools_enabled) {
-        finish(&net, &job, Err(llm::EXECUTION_TOOLS_REQUIRED.into())).await;
-        return;
-    }
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }
@@ -449,10 +441,6 @@ pub(super) async fn bot_turn(
     log: &Arc<Mutex<RunLog>>,
     rec: Option<Arc<crate::agent::archive::Rec>>,
 ) {
-    if job.task && !job.chat && !job.foreground && (side || !seat_tools_enabled) {
-        finish(net, job, Err(llm::EXECUTION_TOOLS_REQUIRED.into())).await;
-        return;
-    }
     let _ = net
         .send(prog(job, Phase::Thinking, "正在接通中".into()))
         .await;
@@ -536,7 +524,7 @@ fn resolve_rumi_tool_access(
         return Err("任务已授权代码执行，但目标执行席位未授权编辑能力".into());
     }
     if !seat_tools_enabled {
-        return Err(llm::EXECUTION_TOOLS_REQUIRED.into());
+        return Ok(false);
     }
     Ok(true)
 }
