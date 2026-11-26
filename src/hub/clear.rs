@@ -19,6 +19,13 @@ impl Inner {
             self.dms.remove(&pair(name, &peer));
             self.clear_context(&pair(name, &peer));
             self.drop_cleared_jobs(Scope::Dm, name, &peer);
+            crate::agent::tool_auth::clear_session(&crate::agent::rig_memory::history_key(
+                Scope::Dm,
+                name,
+                Some(&peer),
+                RUMI,
+            ));
+            self.pending_tool_auth.remove(name);
             self.save();
             self.fanout(
                 &ServerMsg::Cleared {
@@ -46,6 +53,8 @@ impl Inner {
         self.reviews.retain(|id, _| managed.contains(id));
         self.clear_context("");
         self.drop_cleared_jobs(Scope::Room, "", "");
+        crate::agent::tool_auth::clear_session("room");
+        self.pending_tool_auth.remove(name);
         self.save();
         self.fanout(
             &ServerMsg::Cleared {

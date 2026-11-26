@@ -102,6 +102,30 @@ fn builtin(catalog: ToolCatalog) -> Registry {
     reg
 }
 
+const CODING_TOOL_NAMES: [&str; 5] = ["read", "write", "edit", "search", "list"];
+
+pub(crate) fn tool_exists_in_system(name: &str) -> bool {
+    if CODING_TOOL_NAMES.contains(&name) {
+        return true;
+    }
+    let reg = builtin(ToolCatalog::CoreWithIntegrations);
+    reg.get(name).is_some()
+}
+
+pub(crate) fn advertised_rig_for_session(
+    kind: &str,
+    prompt: &str,
+    session_tools: &std::collections::HashSet<String>,
+) -> Vec<DynamicTool> {
+    let include_integrations =
+        should_load_integrations(kind, prompt) || session_tools.contains("rumi_aide");
+    if include_integrations {
+        advertised_rig_with_integrations()
+    } else {
+        advertised_rig()
+    }
+}
+
 pub(crate) fn should_load_integrations(kind: &str, prompt: &str) -> bool {
     if matches!(kind, "chat" | "compact" | "steer") {
         return false;
@@ -565,5 +589,33 @@ mod tests {
         assert!(should_load_integrations("task", "【AIDE卡】修复"));
         assert!(should_load_integrations("task", "提示分层：aide\n继续"));
         assert!(should_load_integrations("task", r#"{"aide_wait":{}}"#));
+    }
+
+    #[test]
+    fn tool_exists_distinguishes_known_and_removed_tools() {
+        assert!(tool_exists_in_system("rumi_aide"));
+        assert!(tool_exists_in_system("rumi_plan"));
+        assert!(tool_exists_in_system("read"));
+        assert!(!tool_exists_in_system("rumi_echo"));
+        assert!(!tool_exists_in_system("fictional_tool"));
+    }
+
+    #[test]
+    fn session_authorization_can_load_aide_in_chat_scope() {
+        let empty = std::collections::HashSet::new();
+        let chat_names: std::collections::HashSet<_> = advertised_rig_for_session("chat", "", &empty)
+            .into_iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        assert!(!chat_names.contains("rumi_aide"));
+
+        let mut granted = std::collections::HashSet::new();
+        granted.insert("rumi_aide".to_string());
+        let authed_names: std::collections::HashSet<_> =
+            advertised_rig_for_session("chat", "", &granted)
+                .into_iter()
+                .map(|tool| tool.name().to_string())
+                .collect();
+        assert!(authed_names.contains("rumi_aide"));
     }
 }

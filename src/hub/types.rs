@@ -77,6 +77,15 @@ pub(super) enum LocalJobEvent {
         target: String,
         result: String,
     },
+    ToolAuthRequest {
+        request: crate::agent::tool_auth::Request,
+        reply: tokio::sync::oneshot::Sender<crate::agent::tool_auth::UserDecision>,
+    },
+}
+
+pub(super) struct PendingToolAuth {
+    pub(super) tool_name: String,
+    pub(super) reply: Option<tokio::sync::oneshot::Sender<crate::agent::tool_auth::UserDecision>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

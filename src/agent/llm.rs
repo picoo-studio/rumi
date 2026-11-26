@@ -290,6 +290,7 @@ pub struct Opts {
     pub asker: String,
     pub runner: String,
     pub gateway_diag: Option<Arc<Mutex<Option<crate::protocol::GatewayDiag>>>>,
+    pub tool_auth: Option<crate::agent::tool_auth::Runtime>,
 }
 
 /// One warm `llm --headless --stdio`. Chat and full stay on separate processes.
@@ -1527,6 +1528,7 @@ pub(crate) async fn compact(bin: PathBuf, cwd: PathBuf, prompt: String) -> Resul
         asker: String::new(),
         runner: String::new(),
         gateway_diag: None,
+        tool_auth: None,
     };
     if let Some(config) = load_gateway_config_if_present()? {
         let (tx, _rx) = mpsc::channel(1);
@@ -3694,6 +3696,7 @@ process.stdin.on("data", c => {
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
+            tool_auth: None,
         };
         let (tx, mut rx) = mpsc::channel(32);
         let (_cancel, mut cancelled) = watch::channel(false);
@@ -3792,6 +3795,7 @@ process.stdin.on("data", c => {
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
+            tool_auth: None,
         };
         let (tx, mut rx) = mpsc::channel(64);
         let (_cancel, mut cancelled) = watch::channel(false);
@@ -3994,6 +3998,7 @@ process.stdin.on("end", () => process.exit(0));
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
+            tool_auth: None,
         };
         let run = tokio::spawn(async move { run(opts, tx, crx).await });
         let saw = tokio::time::timeout(Duration::from_secs(8), async {
@@ -4138,6 +4143,7 @@ process.stdin.on("end", () => process.exit(0));
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
+            tool_auth: None,
         }
     }
 
@@ -4251,6 +4257,7 @@ process.stdin.on("end", () => process.exit(0));
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
+            tool_auth: None,
         };
         let (tx, _rx) = mpsc::channel(4);
         let (_cancel, mut cancel) = watch::channel(false);
@@ -4309,6 +4316,7 @@ process.stdin.on("end", () => process.exit(0));
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
+            tool_auth: None,
         };
         let err = run_gateway_turn(&fail_opts, &tx, &mut cancel, &fail_config)
             .await
@@ -4402,6 +4410,7 @@ process.stdin.on("end", () => process.exit(0));
             asker: String::new(),
             runner: String::new(),
             gateway_diag: Some(slot.clone()),
+            tool_auth: None,
         };
         let (tx, _rx) = mpsc::channel(4);
         let (_cancel, mut cancel) = watch::channel(false);
@@ -4479,6 +4488,7 @@ process.stdin.on("end", () => process.exit(0));
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
+            tool_auth: None,
         };
         let (tx, _rx) = mpsc::channel(4);
         let (_cancel, mut cancel) = watch::channel(false);
@@ -4535,6 +4545,7 @@ process.stdin.on("end", () => process.exit(0));
             asker: String::new(),
             runner: String::new(),
             gateway_diag: None,
+            tool_auth: None,
         };
         let (tx, _rx) = mpsc::channel(4);
         let (_cancel, mut cancel) = watch::channel(false);
