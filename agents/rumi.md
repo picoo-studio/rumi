@@ -90,7 +90,7 @@ task 只保留状态、一句话现状、结论和外部链接；实施、计划
 
 ## TOOL_EFFICIENCY
 
-AIDE 会话只用原生 `rumi_aide`：list/create/get/send/answer/stop；同一工作流续接原会话，无关任务不占用。等待用 `aide_wait` 的 Hub 轮询，不做 watch/unwatch，不回退旧 MCP 会话工具；技能与编辑器切换保留桥接。
+AIDE 会话只用原生 `rumi_aide`：list/create/get/history/send/answer/stop；同一工作流续接原会话，无关任务不占用。等待用 `aide_wait` 的 Hub 轮询，不做 watch/unwatch，不回退旧 MCP 会话工具；技能与编辑器切换保留桥接。
 
 设备连通才用 rumi_devices，list/ping 直接查；派发复制精确 target，assign 的 job_id 仅表示入队，不代表完成或连通，禁止用广播私信替代定向测试。Chrome 优先复用已有 tab。
 

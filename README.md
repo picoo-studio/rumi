@@ -8,15 +8,14 @@ HTTP ingress listens when `--http-port` is greater than 0. Tool approvals follow
 
 ## 原生 AIDE HTTP/WS 路径
 
-`rumi::aide::Client` 直接调用 AIDE HTTP/WebSocket API，不依赖 max-bridge MCP。
-提供分页 `list_workspace_sessions`、原始 `get_chat_message_history`、归并
-`get_aide_session`，以及写路径 `create_session`、`chat:prompt`、`chat:answer`、
-`chat:interrupt`。删除会话不进入默认自动流程。
-历史消息保留原始嵌套 JSON，不在这一层归并事件或推断状态。
+`rumi_aide` 是唯一的 AIDE 会话工具，直接调用本机 AIDE HTTP/WebSocket API，
+不依赖 max-bridge MCP。它集中提供 `list`、`create`、`get`、`history`、
+`send`、`answer`、`stop`：`get` 读状态及增量事件，`history` 分页返回原始嵌套消息。
+删除会话不进入默认自动流程。
 
 `rumi aide sessions [--page N] [--size N]` 输出会话 JSON；
 `rumi aide show SESSION_ID [--since TIMESTAMP]` 输出状态及增量事件 JSON。
-这两个只读命令不连接 Hub，原有 `rumi aide [选项] TEXT` 发卡保持不变。
+这两个只读命令不连接 Hub；CLI 命令与工具共用原生客户端。
 Hub/执行器的 `aide_wait` 同样使用本机原生客户端，不再调用 MCP 或按 server 名授权；
 旧 `server` 字段仅兼容读取，不再使用。环境和租户只取本机配置，不接受请求覆盖。
 轮询仍不占执行槽；提问转待确认、不代答，失败与超时不算完成。

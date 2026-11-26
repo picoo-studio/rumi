@@ -200,7 +200,7 @@ impl TurnClock {
         match self.active.values().min_by_key(|(started, _)| *started) {
             Some((started, label)) => {
                 let name = label.trim();
-                if name.ends_with("send_aide_message") {
+                if name.ends_with("rumi_aide send") {
                     return "正在发送 AIDE 消息".into();
                 }
                 let elapsed = started.elapsed().as_secs();
@@ -709,11 +709,14 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
     } else {
         None
     };
-    let keyword = if name.ends_with("send_aide_message") {
-        Some("send_aide_message".into())
+    let keyword = if name == "rumi_aide" && arg_str(data, "action").as_deref() == Some("send") {
+        Some("rumi_aide send".into())
     } else {
         arg_str(data, "session_id")
-            .and_then(|session| crate::agent::aide_poll::target(name, &session))
+            .and_then(|session| {
+                let action = arg_str(data, "action");
+                crate::agent::aide_poll::target(name, action.as_deref(), &session)
+            })
             .or_else(|| tool_keyword(data, name, &command))
     };
     ToolRun {
@@ -726,7 +729,7 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
 }
 
 fn tool_status(run: &ToolRun, elapsed: Option<Duration>, fallback: &'static str) -> String {
-    if run.keyword.as_deref() == Some("send_aide_message") {
+    if run.keyword.as_deref() == Some("rumi_aide send") {
         return if elapsed.is_some() {
             "正在等模型（inflight）"
         } else {
@@ -1267,6 +1270,11 @@ fn step_for_tool(name: &str) -> &'static str {
 const ACT_W: usize = 32;
 
 fn tool_wait_name(data: Option<&Value>) -> String {
+    if tool_name(data).eq_ignore_ascii_case("rumi_aide")
+        && arg_str(data, "action").as_deref() == Some("send")
+    {
+        return "rumi_aide send".into();
+    }
     let name = tool_name(data).trim().to_string();
     if name.is_empty() {
         "工具".to_string()

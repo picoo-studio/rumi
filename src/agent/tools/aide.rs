@@ -9,12 +9,33 @@ pub struct Aide;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
-    List { page: u32, size: u32 },
-    Create { title: String },
-    Get { session_id: String, since: u64 },
-    Send { magic_link: String, text: String },
-    Answer { magic_link: String, text: String },
-    Stop { magic_link: String },
+    List {
+        page: u32,
+        size: u32,
+    },
+    Create {
+        title: String,
+    },
+    Get {
+        session_id: String,
+        since: u64,
+    },
+    History {
+        session_id: String,
+        page: u32,
+        size: u32,
+    },
+    Send {
+        magic_link: String,
+        text: String,
+    },
+    Answer {
+        magic_link: String,
+        text: String,
+    },
+    Stop {
+        magic_link: String,
+    },
 }
 
 impl Tool for Aide {
@@ -23,16 +44,16 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "Native AIDE list/create/get/send/answer/stop using local aide.json, never MCP. Bind each new session to the current task with rumi evidence put before sending; get returns last_seq for incremental reads. For waiting, yield aide_wait to the existing Hub polling loop. No watch/unwatch; skill and editor tools remain on the bridge."
+        "The only AIDE session tool: list/create/get/history/send/answer/stop using local aide.json, never MCP. get returns state and incremental events with last_seq; history returns one raw paginated history page. Bind each new session to the current task with rumi evidence put before sending. For waiting, yield aide_wait to the existing Hub polling loop; do not use watch/unwatch."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type":"object",
             "properties":{
-                "action":{"type":"string","enum":["list","create","get","send","answer","stop"]},
+                "action":{"type":"string","enum":["list","create","get","history","send","answer","stop"]},
                 "page":{"type":"integer","minimum":1},
-                "size":{"type":"integer","minimum":1,"maximum":100},
+                "size":{"type":"integer","minimum":1,"maximum":200},
                 "title":{"type":"string"},
                 "session_id":{"type":"string"},
                 "since":{"type":"integer","minimum":0},
@@ -42,9 +63,10 @@ impl Tool for Aide {
             "required":["action"],
             "additionalProperties":false,
             "oneOf":[
-                {"properties":{"action":{"const":"list"}},"required":["page","size"]},
+                {"properties":{"action":{"const":"list"},"size":{"maximum":100}},"required":["page","size"]},
                 {"properties":{"action":{"const":"create"}},"required":["title"]},
                 {"properties":{"action":{"const":"get"}},"required":["session_id","since"]},
+                {"properties":{"action":{"const":"history"}},"required":["session_id","page","size"]},
                 {"properties":{"action":{"const":"send"}},"required":["magic_link","text"]},
                 {"properties":{"action":{"const":"answer"}},"required":["magic_link","text"]},
                 {"properties":{"action":{"const":"stop"}},"required":["magic_link"]}
@@ -83,6 +105,16 @@ pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, cr
             Ok(json!({"session_id":session.session_id,"magic_link":session.magic_link}))
         }
         Action::Get { session_id, since } => client.get_aide_session(&session_id, since).await,
+        Action::History {
+            session_id,
+            page,
+            size,
+        } => {
+            let history = client
+                .get_chat_message_history(&session_id, page, size)
+                .await?;
+            Ok(json!({"messages":history.messages,"total":history.total}))
+        }
         Action::Send { magic_link, text } => {
             client.send_prompt(&magic_link, &text).await?;
             Ok(json!({"sent":true}))
@@ -95,5 +127,30 @@ pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, cr
             client.interrupt(&magic_link).await?;
             Ok(json!({"stopped":true}))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_action_requires_paginated_session_arguments() {
+        let action: Action = serde_json::from_value(json!({
+            "action":"history","session_id":"fictional-session","page":1,"size":200
+        }))
+        .unwrap();
+        assert!(matches!(
+            action,
+            Action::History {
+                page: 1,
+                size: 200,
+                ..
+            }
+        ));
+        assert!(serde_json::from_value::<Action>(json!({
+            "action":"history","session_id":"fictional-session","page":1
+        }))
+        .is_err());
     }
 }

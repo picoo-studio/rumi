@@ -408,12 +408,13 @@ async fn aide_native_card_mocks_registered_create_send_read_answer_stop_without_
                     json!({"sessionId":"fictional-session","magicLink":magic_link})
                 } else if path.ends_with("/listWorkspaceSessions") {
                     json!({"sessions":[{"sessionId":"fictional-session","status":"IDLE"}],"total":1})
+                        } else if path.ends_with("/getChatMessageHistory") {
+                            json!({"messages":[{"seq":1,"content":{"type":"chat:msg","payload":[
+                                {"event":{"type":"state","state":"IDLE","timestamp":42}},
+                                {"event":{"type":"ai_message","message":"fictional result","timestamp":42}}
+                            ]}}],"total":1})
                 } else {
-                    assert!(path.ends_with("/getChatMessageHistory"));
-                    json!({"messages":[{"seq":1,"content":{"type":"chat:msg","payload":[
-                        {"event":{"type":"state","state":"IDLE","timestamp":42}},
-                        {"event":{"type":"ai_message","message":"fictional result","timestamp":42}}
-                    ]}}],"total":1})
+                            panic!("unexpected AIDE endpoint: {path}");
                 };
                 axum::Json(json!({"code":1,"data":data}))
             }
@@ -470,6 +471,7 @@ async fn aide_native_card_mocks_registered_create_send_read_answer_stop_without_
             "listWorkspaceSessions",
             "createSession",
             "listWorkspaceSessions",
+            "getChatMessageHistory",
             "getChatMessageHistory"
         ]
     );
@@ -532,6 +534,11 @@ fn aide_native_card_child() {
     let read = call(json!({"action":"get","session_id":created["session_id"],"since":0}));
     assert_eq!(read["last_ai_message"], "fictional result");
     assert_eq!(read["last_seq"], 42);
+    let history = call(json!({
+        "action":"history","session_id":created["session_id"],"page":1,"size":200
+    }));
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["messages"][0]["seq"], 1);
     entry.cursor = Some("42".into());
     entry.summary = "fictional result".into();
     entry.fetched_at = 2;
@@ -544,7 +551,7 @@ fn aide_native_card_child() {
         call(json!({"action":"stop","magic_link":link}))["stopped"],
         true
     );
-    assert_eq!(calls.len(), 6);
+    assert_eq!(calls.len(), 7);
     assert!(calls
         .iter()
         .all(|request| request["toolName"] == "rumi_aide"));

@@ -187,7 +187,7 @@ fn legacy_aide_mcp_denial(request: &Value) -> Option<String> {
             .find_map(legacy_aide_mcp_tool)
     })?;
     Some(format!(
-        "已拒绝 MCP 工具 {legacy}：AIDE 已切流到 rumi 原生工具（rumi aide create/send/show/answer/stop）"
+        "已拒绝 MCP 工具 {legacy}：AIDE 会话操作统一使用 rumi_aide（list/create/get/history/send/answer/stop）"
     ))
 }
 

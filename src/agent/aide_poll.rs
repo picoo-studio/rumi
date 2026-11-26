@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use crate::jobs::task;
 use crate::protocol::{StepStatus, TaskStep};
 
-const PREFIX: &str = "get_aide_session ";
+const PREFIX: &str = "rumi_aide get ";
 
 #[derive(Deserialize, Serialize)]
 struct Receipt {
@@ -406,8 +406,8 @@ async fn emit(tx: &mpsc::Sender<super::llm::Ev>, receipt: &Receipt) -> Result<()
     .map_err(|_| "AIDE 等待事件接收端已关闭".into())
 }
 
-pub(crate) fn target(name: &str, session: &str) -> Option<String> {
-    (name.ends_with("get_aide_session") && valid_session(session))
+pub(crate) fn target(name: &str, action: Option<&str>, session: &str) -> Option<String> {
+    ((name == "rumi_aide" && action == Some("get")) && valid_session(session))
         .then(|| format!("{PREFIX}{session}"))
 }
 
@@ -417,6 +417,24 @@ fn valid_session(session: &str) -> bool {
         && session
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::target;
+
+    #[test]
+    fn target_tracks_only_native_incremental_reads() {
+        assert_eq!(
+            target("rumi_aide", Some("get"), "fictional-session"),
+            Some("rumi_aide get fictional-session".into())
+        );
+        assert_eq!(
+            target("rumi_aide", Some("history"), "fictional-session"),
+            None
+        );
+        assert_eq!(target("get_aide_session", None, "fictional-session"), None);
+    }
 }
 
 pub(crate) fn record(

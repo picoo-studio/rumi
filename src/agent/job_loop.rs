@@ -293,7 +293,7 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
         Ok(Some(decision)) => {
             if let Some(tool) = legacy_aide_tool_in_decision(&decision) {
                 return recover(&format!(
-                    "已拒绝 MCP 工具 {tool}；AIDE 已切流到 rumi 原生工具（rumi aide create/send/show/answer/stop）"
+                    "已拒绝 MCP 工具 {tool}；AIDE 会话操作统一使用 rumi_aide（list/create/get/history/send/answer/stop）"
                 ));
             }
             // 跑失败却写 done：不可当验收，走技术恢复（外部环境除外）。
