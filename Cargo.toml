@@ -37,6 +37,8 @@ rig-core = { version = "0.47.1", default-features = false, features = ["reqwest"
 rig-agent = { version = "0.47.1", default-features = false }
 rig-memory = { version = "0.47.1", default-features = false }
 rig-tools = { version = "0.47.1", default-features = false }
+rig-rmcp = { version = "0.47.1", default-features = false }
+rmcp3 = { package = "rmcp", version = "3.11", default-features = false, features = ["client", "transport-child-process", "which-command", "transport-streamable-http-client-reqwest"] }
 
 [profile.release]
 lto = "thin"

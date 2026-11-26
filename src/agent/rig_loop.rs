@@ -28,9 +28,16 @@ pub(crate) async fn run(
     let base_url = base_url_from_chat_url(&config.url)?;
     let openai = OpenAIConfig::new(key).with_base_url(base_url).client();
     let model = openai.chat(config.model.clone());
+    let mut tools = crate::agent::tools::advertised_rig();
+    let rmcp = crate::agent::rig_rmcp::load(opts.mcp_config.as_deref()).await;
+    for warning in rmcp.warnings {
+        crate::log_err_here(&warning);
+    }
+    tools.extend(rmcp.tools);
+    let _rmcp_connections = rmcp.connections;
     let agent = AgentBuilder::new(model)
         .preamble(RIG_PREAMBLE)
-        .dynamic_tools(crate::agent::tools::advertised_rig())
+        .dynamic_tools(tools)
         .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
             tx.clone(),
             opts.rec.clone(),
