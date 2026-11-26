@@ -89,6 +89,78 @@ pub(crate) fn update_snapshot(repo: &Path) -> Result<Attempts, String> {
     read_attempts(&storage(repo)?)
 }
 
+fn short_sha(sha: &str) -> &str {
+    let end = sha.len().min(7);
+    &sha[..end]
+}
+
+fn interrupted_error() -> &'static str {
+    "更新中断"
+}
+
+fn is_retryable_interrupt(state: &Attempts, sha: &str) -> bool {
+    state.sha == sha
+        && (state.state == "updating"
+            || (state.state == "failed" && state.error == interrupted_error()))
+}
+
+fn skip_failed_attempt(sha: &str, state: &Attempts) -> String {
+    let reason = if state.error.trim().is_empty() {
+        "原因未记录".to_string()
+    } else {
+        state.error.clone()
+    };
+    let status = if state.state.trim().is_empty() {
+        "unknown"
+    } else {
+        state.state.as_str()
+    };
+    format!(
+        "同 SHA ({}) 已尝试失败，跳过：状态 {status}，{reason}",
+        short_sha(sha)
+    )
+}
+
+struct UpdateInterruptGuard<'a> {
+    dir: &'a Path,
+    sha: &'a str,
+    armed: bool,
+}
+
+impl UpdateInterruptGuard<'_> {
+    fn arm<'a>(dir: &'a Path, sha: &'a str) -> UpdateInterruptGuard<'a> {
+        UpdateInterruptGuard {
+            dir,
+            sha,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UpdateInterruptGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let Ok(mut state) = read_attempts(self.dir) else {
+            return;
+        };
+        if state.sha != self.sha || state.state != "updating" {
+            return;
+        }
+        state.state = "failed".into();
+        state.error = interrupted_error().into();
+        if let Err(error) = write_json(&self.dir.join("rumi-update.json"), &state) {
+            crate::log_err_here(&format!("记录更新中断失败：{error}"));
+        }
+    }
+}
+
 fn attempt_once(
     dir: &Path,
     sha: &str,
@@ -103,16 +175,20 @@ fn attempt_once(
         if state.sha == sha && matches!(state.state.as_str(), "waiting" | "updated") {
             return Ok(format!("同 SHA 已构建：{}", state.state));
         }
-        return Err(format!("同 SHA 已尝试，跳过：{}", state.error));
+        if !is_retryable_interrupt(&state, sha) {
+            return Err(skip_failed_attempt(sha, &state));
+        }
     }
     state.sha = sha.into();
     state.state = "updating".into();
     state.error.clear();
     write_json(&dir.join("rumi-update.json"), &state)?;
+    let mut guard = UpdateInterruptGuard::arm(dir, sha);
     let result = action();
     state.state = if result.is_ok() { "waiting" } else { "failed" }.into();
     state.error = result.as_ref().err().cloned().unwrap_or_default();
     write_json(&dir.join("rumi-update.json"), &state)?;
+    guard.disarm();
     result
 }
 
@@ -926,5 +1002,118 @@ mod tests {
         )
         .expect_err("activation pending should block update");
         assert_eq!(error, "activation_pending：等待上一版本启用");
+    }
+
+    fn sample_sha(seed: u8) -> String {
+        format!("{seed:x}").repeat(40)[..40].to_string()
+    }
+
+    fn write_attempts(dir: &Path, sha: &str, status: &str, error: &str) {
+        let mut state = Attempts::default();
+        state.attempted.insert(sha.to_string());
+        state.sha = sha.to_string();
+        state.state = status.to_string();
+        state.error = error.to_string();
+        write_json(&dir.join("rumi-update.json"), &state).expect("write attempts");
+    }
+
+    #[test]
+    fn attempt_once_retries_same_sha_left_updating() {
+        let dir = crate::test_util::scratch();
+        let sha = sample_sha(0xb);
+        write_attempts(&dir, &sha, "updating", "");
+        let output =
+            attempt_once(&dir, &sha, || Ok("retried".into())).expect("retry stale updating");
+        assert_eq!(output, "retried");
+        let state = read_attempts(&dir).expect("read attempts");
+        assert_eq!(state.sha, sha);
+        assert_eq!(state.state, "waiting");
+        assert!(state.error.is_empty());
+    }
+
+    #[test]
+    fn attempt_once_retries_same_sha_recorded_as_interrupted() {
+        let dir = crate::test_util::scratch();
+        let sha = sample_sha(0xc);
+        write_attempts(&dir, &sha, "failed", interrupted_error());
+        let output =
+            attempt_once(&dir, &sha, || Ok("resumed".into())).expect("retry interrupted failure");
+        assert_eq!(output, "resumed");
+        let state = read_attempts(&dir).expect("read attempts");
+        assert_eq!(state.state, "waiting");
+        assert!(state.error.is_empty());
+    }
+
+    #[test]
+    fn attempt_once_records_interrupt_when_action_unwinds() {
+        let dir = crate::test_util::scratch();
+        let sha = sample_sha(0xd);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = attempt_once(&dir, &sha, || panic!("simulated unwind"));
+        }));
+        assert!(panicked.is_err(), "action should unwind");
+        let state = read_attempts(&dir).expect("read attempts");
+        assert_eq!(state.sha, sha);
+        assert_eq!(state.state, "failed");
+        assert_eq!(state.error, interrupted_error());
+        assert!(state.attempted.contains(&sha));
+    }
+
+    #[test]
+    fn attempt_once_skips_real_failure_with_sha_state_and_reason() {
+        let dir = crate::test_util::scratch();
+        let sha = sample_sha(0xe);
+        let reason = "工作区不干净，跳过更新";
+        let first =
+            attempt_once(&dir, &sha, || Err(reason.into())).expect_err("first attempt fails");
+        assert_eq!(first, reason);
+        let skipped = attempt_once(&dir, &sha, || {
+            panic!("real failure should be skipped, not retried")
+        })
+        .expect_err("second attempt skips");
+        assert_eq!(
+            skipped,
+            format!(
+                "同 SHA ({}) 已尝试失败，跳过：状态 failed，{reason}",
+                short_sha(&sha)
+            )
+        );
+    }
+
+    #[test]
+    fn attempt_once_skip_message_uses_placeholder_when_reason_missing() {
+        let dir = crate::test_util::scratch();
+        let sha = sample_sha(0xf);
+        write_attempts(&dir, &sha, "failed", "   ");
+        let skipped = attempt_once(&dir, &sha, || {
+            panic!("empty failure reason should still skip")
+        })
+        .expect_err("skip empty reason");
+        assert_eq!(
+            skipped,
+            format!(
+                "同 SHA ({}) 已尝试失败，跳过：状态 failed，原因未记录",
+                short_sha(&sha)
+            )
+        );
+        assert!(!skipped.ends_with('：'));
+    }
+
+    #[test]
+    fn attempt_once_reports_existing_build_for_waiting_or_updated() {
+        let dir = crate::test_util::scratch();
+        let sha = sample_sha(0xa);
+        write_attempts(&dir, &sha, "waiting", "");
+        let waiting = attempt_once(&dir, &sha, || {
+            panic!("successful waiting state should not rebuild")
+        })
+        .expect("already built waiting");
+        assert_eq!(waiting, "同 SHA 已构建：waiting");
+        write_attempts(&dir, &sha, "updated", "");
+        let updated = attempt_once(&dir, &sha, || {
+            panic!("successful updated state should not rebuild")
+        })
+        .expect("already built updated");
+        assert_eq!(updated, "同 SHA 已构建：updated");
     }
 }
