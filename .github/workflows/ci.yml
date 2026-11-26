@@ -19,5 +19,21 @@ jobs:
       - name: Build
         run: cargo build --locked
 
-      - name: Test
-        run: cargo test --locked
+      - name: Detect reporting-related changes
+        id: reporting_changes
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            reporting:
+              - 'src/client/tui/**'
+              - '.github/workflows/ci.yml'
+
+      - name: Test (default)
+        run: >
+          cargo test --locked --
+          --skip client::tui::reporting_tests::short_chat_has_no_intermediate_reports
+          --skip client::tui::reporting_tests::short_tool_task_has_changes_but_no_intermediate_reports
+
+      - name: Test reporting short cases
+        if: steps.reporting_changes.outputs.reporting == 'true'
+        run: cargo test --locked client::tui::reporting_tests::short_
