@@ -339,6 +339,20 @@ pub(crate) fn plan_context(
 ) -> PreparedContext {
     let started = Instant::now();
     let (selected, raw_messages) = turns_as_messages(turns, asker, runner, current_prompt);
+    if selected.is_empty() {
+        let tokens = estimate_request(preamble, tools, &raw_messages, current_prompt);
+        return PreparedContext {
+            history: raw_messages,
+            pending: None,
+            history_messages: 0,
+            checkpoint_hit: false,
+            compacted: false,
+            checkpoint_updated: false,
+            tokens_before: tokens,
+            tokens_after: tokens,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        };
+    }
     let tokens_before = estimate_request(preamble, tools, &raw_messages, current_prompt);
     let compaction = settings.compaction();
     let under_budget =
@@ -432,16 +446,16 @@ fn split_after_checkpoint(
     let Some(checkpoint) = checkpoint.filter(|item| !item.summary.trim().is_empty()) else {
         return (turns.to_vec(), messages.to_vec(), None, false);
     };
-    let state = SummaryState {
-        summary: checkpoint.summary.clone(),
-        read_files: Vec::new(),
-        modified_files: Vec::new(),
-    };
     if let Some(index) = turns
         .iter()
         .position(|turn| turn.id == checkpoint.covered_id)
     {
         let next = index + 1;
+        let state = SummaryState {
+            summary: checkpoint.summary.clone(),
+            read_files: Vec::new(),
+            modified_files: Vec::new(),
+        };
         return (
             turns[next..].to_vec(),
             messages[next..].to_vec(),
@@ -449,7 +463,7 @@ fn split_after_checkpoint(
             true,
         );
     }
-    (turns.to_vec(), messages.to_vec(), Some(state), true)
+    (turns.to_vec(), messages.to_vec(), None, false)
 }
 
 fn messages_of(conversation: &Conversation) -> Vec<Message> {
@@ -914,6 +928,95 @@ mod tests {
         let dm = load_turns(&path, "dm-x", "陈思远", "林秋白", "rumi-bot");
         assert_eq!(dm.len(), 2);
         assert_eq!(dm[0].text, "私聊提问");
+    }
+
+    #[test]
+    fn empty_history_never_uses_checkpoint_under_budget() {
+        let checkpoint = Checkpoint {
+            version: 1,
+            history_key: "room".into(),
+            covered_id: "m1".into(),
+            covered_ts: 1,
+            summary: "旧摘要".into(),
+            updated_at_ms: 10,
+        };
+        let prepared = plan_context(
+            settings(128_000, 16_384, 20_000),
+            "你是助手",
+            "",
+            &[],
+            "继续",
+            "陈思远",
+            "rumi-bot",
+            "room",
+            Some(checkpoint),
+            false,
+        );
+        assert_eq!(prepared.history_messages, 0);
+        assert!(!prepared.checkpoint_hit);
+        assert!(prepared.history.is_empty());
+        assert!(prepared.pending.is_none());
+    }
+
+    #[test]
+    fn empty_history_never_uses_checkpoint_when_overflow_retry() {
+        let checkpoint = Checkpoint {
+            version: 1,
+            history_key: "room".into(),
+            covered_id: "m1".into(),
+            covered_ts: 1,
+            summary: "旧摘要".into(),
+            updated_at_ms: 10,
+        };
+        let prepared = plan_context(
+            settings(2_000, 200, 400),
+            "你是助手",
+            "",
+            &[],
+            "继续",
+            "陈思远",
+            "rumi-bot",
+            "room",
+            Some(checkpoint),
+            true,
+        );
+        assert_eq!(prepared.history_messages, 0);
+        assert!(!prepared.checkpoint_hit);
+        assert!(prepared.history.is_empty());
+        assert!(prepared.pending.is_none());
+    }
+
+    #[test]
+    fn checkpoint_is_ignored_when_covered_id_missing() {
+        let turns = vec![
+            turn("m1", 1, "陈思远", "先看日程"),
+            turn("m2", 2, "rumi-bot", "日程已列出"),
+        ];
+        let checkpoint = Checkpoint {
+            version: 1,
+            history_key: "room".into(),
+            covered_id: "missing-id".into(),
+            covered_ts: 1,
+            summary: "旧摘要".into(),
+            updated_at_ms: 10,
+        };
+        let prepared = plan_context(
+            settings(2_000, 200, 400),
+            "你是助手",
+            "",
+            &turns,
+            "继续",
+            "陈思远",
+            "rumi-bot",
+            "room",
+            Some(checkpoint),
+            true,
+        );
+        assert!(!prepared.checkpoint_hit);
+        assert!(!prepared
+            .history
+            .iter()
+            .any(|message| message_text(message).contains("旧摘要")));
     }
 
     #[test]
