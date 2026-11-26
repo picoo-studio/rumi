@@ -101,7 +101,9 @@ pub(super) fn pump_job(
     }
 }
 
-fn attach_tui_identity(mut job: crate::client::execution::JobReq) -> crate::client::execution::JobReq {
+fn attach_tui_identity(
+    mut job: crate::client::execution::JobReq,
+) -> crate::client::execution::JobReq {
     if job.execution_device.is_empty() {
         if let Some(data) = crate::data_dir() {
             job.execution_device = crate::client::device::stable_device(data);

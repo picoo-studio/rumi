@@ -15,8 +15,8 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::agent::local_model::{
     chat_completion_with_http, clip_reason, extract_failure_reason, probe_public_ip, ChatConfig,
-    GatewayHttpError, HttpErrorKind, HttpRecord, ModelError,
-    GATEWAY_REASON_HUB_CHARS, GATEWAY_REASON_USER_CHARS, UNKNOWN_PUBLIC_IP,
+    GatewayHttpError, HttpErrorKind, HttpRecord, ModelError, GATEWAY_REASON_HUB_CHARS,
+    GATEWAY_REASON_USER_CHARS, UNKNOWN_PUBLIC_IP,
 };
 use crate::protocol::{validate_images, Image, Line, Scope, STOPPED};
 
@@ -1705,7 +1705,6 @@ fn format_gateway_user_error(device: &str, http: &HttpRecord, reason: &str) -> S
     }
 }
 
-
 async fn run_gateway_turn(
     opts: &Opts,
     tx: &mpsc::Sender<Ev>,
@@ -1761,7 +1760,11 @@ async fn run_gateway_turn(
             http.public_ip = Some(probe_public_ip(&config.failure_public_ip_probe_url).await);
             let _ = error;
             (
-                Err(format_gateway_user_error(&opts.source_device, &http, &reason)),
+                Err(format_gateway_user_error(
+                    &opts.source_device,
+                    &http,
+                    &reason,
+                )),
                 Some(http),
             )
         }
@@ -4249,7 +4252,6 @@ process.stdin.on("end", () => process.exit(0));
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(fail_dir).unwrap();
     }
-
 
     async fn serve_plain_once(body: &str) -> String {
         use tokio::io::AsyncWriteExt;

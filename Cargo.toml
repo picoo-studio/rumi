@@ -31,6 +31,7 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-
 # hyper-util 0.1.21 要 rustc 1.85，Cargo.lock 钉在 0.1.20。
 axum = "0.7"
 unicode-width = "0.2"
+pulldown-cmark = "0.13"
 
 [profile.release]
 lto = "thin"

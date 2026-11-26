@@ -159,13 +159,17 @@ pub(crate) fn latest_ci(repo: &Path, data: &Path) -> Result<(String, CiState), S
         let test_succeeded = job["steps"].as_array().is_some_and(|steps| {
             let tests: Vec<_> = steps
                 .iter()
-                .filter(|step| step["name"].as_str().is_some_and(|name| name.starts_with("Test")))
+                .filter(|step| {
+                    step["name"]
+                        .as_str()
+                        .is_some_and(|name| name.starts_with("Test"))
+                })
                 .collect();
             !tests.is_empty()
                 && !tests.iter().any(|step| step["conclusion"] == "failure")
-                && tests.iter().all(|step| {
-                    matches!(step["conclusion"].as_str(), Some("success" | "skipped"))
-                })
+                && tests
+                    .iter()
+                    .all(|step| matches!(step["conclusion"].as_str(), Some("success" | "skipped")))
         });
         if test_succeeded != report.failures.is_empty() {
             return Err(CiState::Blocked(
@@ -199,8 +203,11 @@ fn validate_ci_job(job: &serde_json::Value) -> Result<(), CiState> {
     if !build.is_some_and(|step| step["status"] == "completed" && step["conclusion"] == "success") {
         return Err(CiState::Blocked("ci_build_failed：编译未通过".into()));
     }
-    let is_test_step =
-        |step: &&serde_json::Value| step["name"].as_str().is_some_and(|name| name.starts_with("Test"));
+    let is_test_step = |step: &&serde_json::Value| {
+        step["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("Test"))
+    };
     let tests: Vec<_> = steps.iter().filter(is_test_step).collect();
     if tests.is_empty()
         || tests.iter().any(|step| {
@@ -216,10 +223,12 @@ fn validate_ci_job(job: &serde_json::Value) -> Result<(), CiState> {
             "ci_test_incomplete：测试步骤未正常结束".into(),
         ));
     }
-    if steps
-        .iter()
-        .any(|step| !step["name"].as_str().is_some_and(|name| name.starts_with("Test")) && step["conclusion"] == "failure")
-    {
+    if steps.iter().any(|step| {
+        !step["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("Test"))
+            && step["conclusion"] == "failure"
+    }) {
         return Err(CiState::Blocked("ci_job_failed：非测试步骤失败".into()));
     }
     Ok(())

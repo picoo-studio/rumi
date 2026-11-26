@@ -265,10 +265,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
                 if c.enabled { "●  " } else { "○  " },
                 style.patch(status_style(c, &ui.palette)),
             ),
-            Span::styled(
-                format!(" {}", crate::agent::llm::one_line(&c.name)),
-                style,
-            ),
+            Span::styled(format!(" {}", crate::agent::llm::one_line(&c.name)), style),
             Span::styled(
                 format!(" · {}", crate::agent::llm::one_line(&c.human)),
                 if selected {

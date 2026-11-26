@@ -205,9 +205,10 @@ async fn classify(config: &ChatConfig, rec: &TaskRecord) -> Result<Filing, Strin
     if content.trim().lines().count() != 1 {
         return Err("invalid JSON".into());
     }
-    let output: Output = serde_json::from_str(content.trim()).map_err(|_| "invalid JSON".to_string())?;
-    let confidence =
-        confidence_to_percent(&output.confidence).ok_or_else(|| "invalid classification".to_string())?;
+    let output: Output =
+        serde_json::from_str(content.trim()).map_err(|_| "invalid JSON".to_string())?;
+    let confidence = confidence_to_percent(&output.confidence)
+        .ok_or_else(|| "invalid classification".to_string())?;
     if confidence > 100
         || output.bucket.len() > 200
         || output.bucket.chars().any(char::is_control)

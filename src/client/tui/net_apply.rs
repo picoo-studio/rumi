@@ -324,9 +324,11 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             {
                 note_unread(ui, scope, peer.as_deref());
             }
-            if let Some(i) = ui.bubbles.iter().rposition(|b| {
-                b.kind == Kind::Llm && b.job_id.as_deref() == Some(job_id.as_str())
-            }) {
+            if let Some(i) = ui
+                .bubbles
+                .iter()
+                .rposition(|b| b.kind == Kind::Llm && b.job_id.as_deref() == Some(job_id.as_str()))
+            {
                 let mut settled = false;
                 let b = &mut ui.bubbles[i];
                 match phase {

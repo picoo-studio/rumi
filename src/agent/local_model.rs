@@ -452,26 +452,24 @@ pub(crate) async fn chat_completion_with_http(
     if no_proxy {
         client_builder = client_builder.no_proxy();
     }
-    let client = client_builder
-        .build()
-        .map_err(|_| GatewayHttpError {
-            error: ModelError::InvalidResponse,
-            http: HttpRecord {
-                host: real_host.clone(),
-                path: path.clone(),
-                model: model.clone(),
-                status: None,
-                request_id: None,
-                duration_ms: 0,
-                error_kind: None,
-                failure_body: None,
-                source_ip: None,
-                remote_addr: None,
-                dns_ips: dns_ips.clone(),
-                no_proxy,
-                public_ip: None,
-            },
-        })?;
+    let client = client_builder.build().map_err(|_| GatewayHttpError {
+        error: ModelError::InvalidResponse,
+        http: HttpRecord {
+            host: real_host.clone(),
+            path: path.clone(),
+            model: model.clone(),
+            status: None,
+            request_id: None,
+            duration_ms: 0,
+            error_kind: None,
+            failure_body: None,
+            source_ip: None,
+            remote_addr: None,
+            dns_ips: dns_ips.clone(),
+            no_proxy,
+            public_ip: None,
+        },
+    })?;
     let started = tokio::time::Instant::now();
     let mut response = tokio::time::timeout(
         gateway_timeout,
@@ -782,7 +780,6 @@ async fn read_failure_body_preview(
     }
 }
 
-
 pub(crate) const UNKNOWN_PUBLIC_IP: &str = "未知";
 pub(crate) const DEFAULT_FAILURE_PUBLIC_IP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const DEFAULT_FAILURE_PUBLIC_IP_PROBE_CACHE: Duration = Duration::from_secs(600);
@@ -790,7 +787,8 @@ pub(crate) const GATEWAY_REASON_HUB_CHARS: usize = 200;
 pub(crate) const GATEWAY_REASON_USER_CHARS: usize = 80;
 
 fn public_ip_cache() -> &'static Mutex<HashMap<String, (tokio::time::Instant, String)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (tokio::time::Instant, String)>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<String, (tokio::time::Instant, String)>>> =
+        OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1030,4 +1028,3 @@ mod tests {
         assert!(default_failure_public_ip_probe_url().is_empty());
     }
 }
-

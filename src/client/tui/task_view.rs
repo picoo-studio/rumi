@@ -79,7 +79,10 @@ pub(super) enum Detail {
     },
     Progress(String),
     Body(String),
-    ExternalLink { label: String, open: String },
+    ExternalLink {
+        label: String,
+        open: String,
+    },
     Meta(String),
     StepsStart,
     Step(StepStatus, String),
@@ -814,7 +817,10 @@ old fictional note"
             .iter()
             .filter_map(|row| match row {
                 Detail::Addition {
-                    source, job_id, text, ..
+                    source,
+                    job_id,
+                    text,
+                    ..
                 } => Some((source.as_str(), job_id.as_str(), text.as_str())),
                 _ => None,
             })
@@ -845,7 +851,13 @@ old fictional note"
                 _ => None,
             })
             .collect();
-        assert_eq!(links, vec![("PR #12".into(), "https://fictional.example/project/pull/12".into())]);
+        assert_eq!(
+            links,
+            vec![(
+                "PR #12".into(),
+                "https://fictional.example/project/pull/12".into()
+            )]
+        );
     }
 }
 

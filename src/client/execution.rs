@@ -6,8 +6,8 @@ use tokio::sync::{mpsc, watch};
 
 use super::mention::prompt_text;
 use super::run_log::*;
-use crate::agent::llm::{self, Ev, Opts};
 use crate::agent::intent::{self, Intent};
+use crate::agent::llm::{self, Ev, Opts};
 use crate::protocol::{ClientMsg, Image, Phase, Scope, ServerMsg, RUMI, STOPPED};
 
 #[derive(Clone)]
@@ -877,7 +877,9 @@ pub(super) async fn finish_with_diag(
         Ok(text) => (Phase::Done, text),
         Err(e) => (Phase::Error, e),
     };
-    let _ = net.send(prog_with_diag(job, phase, text, gateway_diag)).await;
+    let _ = net
+        .send(prog_with_diag(job, phase, text, gateway_diag))
+        .await;
 }
 
 pub(super) fn prog(job: &JobReq, phase: Phase, text: String) -> ClientMsg {

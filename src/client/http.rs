@@ -82,9 +82,7 @@ pub async fn serve(
 
 async fn bind_listener(addr: SocketAddr, local_only: bool) -> io::Result<TcpListener> {
     let bind = bind_addr(addr, local_only);
-    TcpListener::bind(bind)
-        .await
-        .map_err(|e| bind_err(bind, e))
+    TcpListener::bind(bind).await.map_err(|e| bind_err(bind, e))
 }
 
 async fn serve_listener(

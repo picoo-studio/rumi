@@ -1,5 +1,6 @@
 //! 对话气泡：名字、时间、思考态、空态、正文里的 @。
 
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -865,22 +866,287 @@ fn speaker_color(palette: &Palette) -> Color {
 
 fn paint_body(ui: &UiState, text: &str, base: Style, width: usize) -> Vec<Vec<Span<'static>>> {
     let mut rows = Vec::new();
-    for para in text.split('\n') {
-        if para.is_empty() {
-            rows.push(vec![Span::styled(String::new(), base)]);
-            continue;
+    for mut line in paint_markdown(ui, text, base) {
+        if line.is_empty() {
+            line.push(Span::styled(String::new(), base));
         }
-        let line_style = if para.starts_with("↩ ") {
-            Style::default().fg(ui.palette.dim)
-        } else {
-            base
-        };
-        rows.extend(wrap_spans(paint_mentions(ui, para, line_style), width));
+        if line_plain(&line).starts_with("↩ ") {
+            for span in &mut line {
+                span.style = Style::default().fg(ui.palette.dim);
+            }
+        }
+        rows.extend(wrap_spans(line, width));
     }
     if rows.is_empty() {
         rows.push(vec![Span::styled(String::new(), base)]);
     }
     rows
+}
+
+fn paint_markdown(ui: &UiState, text: &str, base: Style) -> Vec<Vec<Span<'static>>> {
+    let mut lines: Vec<Vec<Span<'static>>> = vec![Vec::new()];
+    let mut styles = vec![base];
+    let mut list_stack: Vec<ListState> = Vec::new();
+    let mut quote_depth = 0usize;
+    let mut in_item = false;
+    let mut in_code_block = false;
+    let mut at_line_start = true;
+    let mut heading_level = 0usize;
+    let mut heading_mode = false;
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+
+    for event in Parser::new_ext(text, options) {
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::Strong => styles.push(current_style(&styles).add_modifier(Modifier::BOLD)),
+                Tag::Emphasis => styles.push(current_style(&styles).add_modifier(Modifier::ITALIC)),
+                Tag::Strikethrough => {
+                    styles.push(current_style(&styles).add_modifier(Modifier::CROSSED_OUT));
+                }
+                Tag::Link { .. } => styles.push(
+                    current_style(&styles)
+                        .fg(ui.palette.mention)
+                        .add_modifier(Modifier::UNDERLINED),
+                ),
+                Tag::Heading { level, .. } => {
+                    ensure_line_start(&mut lines, &mut at_line_start);
+                    heading_level = heading_level.saturating_add(1);
+                    heading_mode = true;
+                    let mut style = current_style(&styles)
+                        .fg(ui.palette.summary)
+                        .add_modifier(Modifier::BOLD);
+                    if level as u8 <= 2 {
+                        style = style.add_modifier(Modifier::UNDERLINED);
+                    }
+                    styles.push(style);
+                }
+                Tag::BlockQuote(_) => {
+                    ensure_line_start(&mut lines, &mut at_line_start);
+                    quote_depth = quote_depth.saturating_add(1);
+                }
+                Tag::List(start) => {
+                    list_stack.push(ListState {
+                        ordered: start,
+                        next: start.unwrap_or(1),
+                    });
+                    ensure_line_start(&mut lines, &mut at_line_start);
+                }
+                Tag::Item => {
+                    ensure_line_start(&mut lines, &mut at_line_start);
+                    append_prefix(
+                        ui,
+                        &mut lines,
+                        quote_depth,
+                        list_stack.last_mut(),
+                        heading_mode,
+                    );
+                    in_item = true;
+                    at_line_start = false;
+                }
+                Tag::CodeBlock(_) => {
+                    ensure_line_start(&mut lines, &mut at_line_start);
+                    in_code_block = true;
+                    styles.push(current_style(&styles).fg(ui.palette.summary));
+                }
+                _ => {}
+            },
+            Event::End(tag) => match tag {
+                TagEnd::Strong
+                | TagEnd::Emphasis
+                | TagEnd::Strikethrough
+                | TagEnd::Link
+                | TagEnd::CodeBlock => {
+                    if styles.len() > 1 {
+                        styles.pop();
+                    }
+                    if matches!(tag, TagEnd::CodeBlock) {
+                        in_code_block = false;
+                        ensure_newline(&mut lines, &mut at_line_start);
+                    }
+                }
+                TagEnd::Heading(_) => {
+                    if styles.len() > 1 {
+                        styles.pop();
+                    }
+                    heading_level = heading_level.saturating_sub(1);
+                    heading_mode = heading_level > 0;
+                    ensure_newline(&mut lines, &mut at_line_start);
+                }
+                TagEnd::Paragraph => ensure_newline(&mut lines, &mut at_line_start),
+                TagEnd::BlockQuote(_) => {
+                    quote_depth = quote_depth.saturating_sub(1);
+                    ensure_newline(&mut lines, &mut at_line_start);
+                }
+                TagEnd::Item => {
+                    in_item = false;
+                    ensure_newline(&mut lines, &mut at_line_start);
+                }
+                TagEnd::List(_) => {
+                    list_stack.pop();
+                    ensure_newline(&mut lines, &mut at_line_start);
+                }
+                _ => {}
+            },
+            Event::Text(text) => {
+                if at_line_start {
+                    append_prefix(
+                        ui,
+                        &mut lines,
+                        quote_depth,
+                        in_item.then_some(list_stack.last_mut()).flatten(),
+                        heading_mode,
+                    );
+                    at_line_start = false;
+                }
+                let style = current_style(&styles);
+                append_mentions(ui, &mut lines, text.as_ref(), style);
+            }
+            Event::Code(code) => {
+                if at_line_start {
+                    append_prefix(
+                        ui,
+                        &mut lines,
+                        quote_depth,
+                        in_item.then_some(list_stack.last_mut()).flatten(),
+                        heading_mode,
+                    );
+                    at_line_start = false;
+                }
+                let style = current_style(&styles).fg(ui.palette.summary);
+                append_mentions(ui, &mut lines, code.as_ref(), style);
+            }
+            Event::SoftBreak => {
+                if in_code_block {
+                    ensure_newline(&mut lines, &mut at_line_start);
+                } else {
+                    if at_line_start {
+                        append_prefix(
+                            ui,
+                            &mut lines,
+                            quote_depth,
+                            in_item.then_some(list_stack.last_mut()).flatten(),
+                            heading_mode,
+                        );
+                    }
+                    append_mentions(ui, &mut lines, " ", current_style(&styles));
+                    at_line_start = false;
+                }
+            }
+            Event::HardBreak => ensure_newline(&mut lines, &mut at_line_start),
+            Event::Rule => {
+                ensure_line_start(&mut lines, &mut at_line_start);
+                let style = Style::default().fg(ui.palette.dim);
+                if let Some(line) = lines.last_mut() {
+                    line.push(Span::styled("─".repeat(12), style));
+                }
+                ensure_newline(&mut lines, &mut at_line_start);
+            }
+            Event::Html(raw) => {
+                if at_line_start {
+                    append_prefix(
+                        ui,
+                        &mut lines,
+                        quote_depth,
+                        in_item.then_some(list_stack.last_mut()).flatten(),
+                        heading_mode,
+                    );
+                    at_line_start = false;
+                }
+                append_mentions(ui, &mut lines, raw.as_ref(), current_style(&styles));
+            }
+            Event::InlineMath(math) | Event::DisplayMath(math) => {
+                if at_line_start {
+                    append_prefix(
+                        ui,
+                        &mut lines,
+                        quote_depth,
+                        in_item.then_some(list_stack.last_mut()).flatten(),
+                        heading_mode,
+                    );
+                    at_line_start = false;
+                }
+                let style = current_style(&styles).fg(ui.palette.summary);
+                append_mentions(ui, &mut lines, math.as_ref(), style);
+            }
+            _ => {}
+        }
+    }
+
+    while lines.last().is_some_and(|line| line.is_empty()) && lines.len() > 1 {
+        lines.pop();
+    }
+    lines
+}
+
+fn line_plain(spans: &[Span<'static>]) -> String {
+    let mut text = String::new();
+    for span in spans {
+        text.push_str(span.content.as_ref());
+    }
+    text
+}
+
+fn current_style(styles: &[Style]) -> Style {
+    *styles.last().unwrap_or(&Style::default())
+}
+
+fn ensure_line_start(lines: &mut Vec<Vec<Span<'static>>>, at_line_start: &mut bool) {
+    if !*at_line_start || lines.last().is_none_or(|line| !line.is_empty()) {
+        lines.push(Vec::new());
+    }
+    *at_line_start = true;
+}
+
+fn ensure_newline(lines: &mut Vec<Vec<Span<'static>>>, at_line_start: &mut bool) {
+    if lines.last().is_none_or(|line| !line.is_empty()) {
+        lines.push(Vec::new());
+    }
+    *at_line_start = true;
+}
+
+fn append_prefix(
+    ui: &UiState,
+    lines: &mut Vec<Vec<Span<'static>>>,
+    quote_depth: usize,
+    list: Option<&mut ListState>,
+    heading_mode: bool,
+) {
+    let Some(line) = lines.last_mut() else {
+        return;
+    };
+    if !line.is_empty() {
+        return;
+    }
+    if quote_depth > 0 {
+        let quote_style = Style::default().fg(ui.palette.dim);
+        line.push(Span::styled("│ ".repeat(quote_depth), quote_style));
+    }
+    if heading_mode {
+        line.push(Span::styled(
+            "▎ ".to_string(),
+            Style::default().fg(ui.palette.dim),
+        ));
+    }
+    if let Some(list) = list {
+        let marker = if let Some(next) = list.ordered {
+            list.next += 1;
+            format!("{}. ", next)
+        } else {
+            "• ".to_string()
+        };
+        line.push(Span::styled(
+            marker,
+            Style::default().fg(ui.palette.summary),
+        ));
+    }
+}
+
+fn append_mentions(ui: &UiState, lines: &mut Vec<Vec<Span<'static>>>, text: &str, base: Style) {
+    let spans = paint_mentions(ui, text, base);
+    if let Some(line) = lines.last_mut() {
+        line.extend(spans);
+    }
 }
 
 fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
@@ -893,10 +1159,7 @@ fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
                 if plain < i {
                     spans.push(Span::styled(text[plain..i].to_string(), base));
                 }
-                spans.push(Span::styled(
-                    text[i..end].to_string(),
-                    Style::default().fg(color),
-                ));
+                spans.push(Span::styled(text[i..end].to_string(), base.fg(color)));
                 i = end;
                 plain = end;
                 continue;
@@ -911,6 +1174,12 @@ fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
         spans.push(Span::styled(String::new(), base));
     }
     spans
+}
+
+#[derive(Clone, Copy)]
+struct ListState {
+    ordered: Option<u64>,
+    next: u64,
 }
 
 fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
@@ -962,4 +1231,49 @@ pub(super) fn working_line(ui: &UiState, status: &str) -> String {
     };
     let spin = SPIN[ui.spin % SPIN.len()];
     format!("{spin} {text}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_formats_basic_blocks_and_inline() {
+        let ui = crate::client::tui::tests::sample();
+        let lines = paint_body(
+            &ui,
+            "# 标题\n- **重点** 与 `代码`\n> 引用",
+            Style::default().fg(ui.palette.self_corner),
+            120,
+        );
+        let rendered: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                line.iter()
+                    .map(|s| s.content.to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(rendered.iter().any(|line| line.contains("▎ 标题")));
+        assert!(rendered.iter().any(|line| line.contains("• 重点 与 代码")));
+        assert!(rendered.iter().any(|line| line.contains("│ 引用")));
+    }
+
+    #[test]
+    fn markdown_preserves_mention_highlight_inside_bold() {
+        let ui = crate::client::tui::tests::sample();
+        let lines = paint_body(
+            &ui,
+            "**@bob**",
+            Style::default().fg(ui.palette.self_corner),
+            120,
+        );
+        let mention = lines
+            .iter()
+            .flat_map(|line| line.iter())
+            .find(|span| span.content.as_ref() == "@bob")
+            .expect("mention span");
+        assert_eq!(mention.style.fg, Some(ui.palette.mention));
+        assert!(mention.style.add_modifier.contains(Modifier::BOLD));
+    }
 }

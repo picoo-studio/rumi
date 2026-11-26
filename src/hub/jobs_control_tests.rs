@@ -67,10 +67,7 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
                 .continue_task("fiction-owner", &id, "fictional input")
                 .is_err());
             assert!(inner.jobs.is_empty());
-            assert_eq!(
-                task::list(&data).len(),
-                if kind == "llm" { 1 } else { 2 }
-            );
+            assert_eq!(task::list(&data).len(), if kind == "llm" { 1 } else { 2 });
             let mut record = task::load(&data, &id).unwrap();
             record.result = "fictional previous".into();
             record
@@ -132,10 +129,7 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
             let logs = task::read_log(&data, &id);
             assert!(logs.iter().any(|event| event["event"] == "continue_result"
                 && event["note"].as_str().unwrap().contains("fictional input")));
-            assert_eq!(
-                task::list(&data).len(),
-                if kind == "llm" { 1 } else { 2 }
-            );
+            assert_eq!(task::list(&data).len(), if kind == "llm" { 1 } else { 2 });
         }
     }
     hub.shutdown().await;

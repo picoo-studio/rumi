@@ -274,9 +274,8 @@ impl Client {
                     Err(error) => return Err(error),
                 }
             }
-            Err(Error::InvalidRequest("missing session_id in create response")) | Err(Error::Response) => {
-                parse_created_session(envelope)?
-            }
+            Err(Error::InvalidRequest("missing session_id in create response"))
+            | Err(Error::Response) => parse_created_session(envelope)?,
             Err(error) => return Err(error),
         };
         self.remember_transport(&session.session_id, &session.magic_link)?;
@@ -334,9 +333,8 @@ impl Client {
             parse_magic_link(open)?;
             open.to_string()
         } else {
-            std::fs::read_to_string(self.transport_path(session_id)).map_err(|_| {
-                Error::InvalidRequest(NO_USABLE_LOCAL_SENDING_LINK)
-            })?
+            std::fs::read_to_string(self.transport_path(session_id))
+                .map_err(|_| Error::InvalidRequest(NO_USABLE_LOCAL_SENDING_LINK))?
         };
         let before = self.get_aide_session(session_id, 0).await?;
         if before["effective_state"] != "IDLE" || before["history_pending"] != false {
@@ -499,10 +497,14 @@ fn parse_created_session(data: Value) -> Result<CreatedSession, Error> {
             continue;
         };
         if session.session_id.trim().is_empty() {
-            return Err(Error::InvalidRequest("missing session_id in create response"));
+            return Err(Error::InvalidRequest(
+                "missing session_id in create response",
+            ));
         }
         if session.magic_link.trim().is_empty() {
-            return Err(Error::InvalidRequest("missing magic_link in create response"));
+            return Err(Error::InvalidRequest(
+                "missing magic_link in create response",
+            ));
         }
         return Ok(session);
     }
@@ -528,7 +530,9 @@ fn parse_created_session(data: Value) -> Result<CreatedSession, Error> {
         });
     }
     if contains_any_key(&data, &["sessionId", "session_id"]) {
-        return Err(Error::InvalidRequest("missing magic_link in create response"));
+        return Err(Error::InvalidRequest(
+            "missing magic_link in create response",
+        ));
     }
     if contains_any_key(
         &data,
@@ -542,7 +546,9 @@ fn parse_created_session(data: Value) -> Result<CreatedSession, Error> {
             "ws_url",
         ],
     ) {
-        return Err(Error::InvalidRequest("missing session_id in create response"));
+        return Err(Error::InvalidRequest(
+            "missing session_id in create response",
+        ));
     }
     Err(Error::Response)
 }
