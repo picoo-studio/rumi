@@ -146,6 +146,13 @@ pub(crate) struct ChatConfig {
     pub key_file: String,
     /// Optional llm.json override; thinking is disabled by default.
     pub enable_thinking: bool,
+    pub timeout_ms: u64,
+}
+
+const DEFAULT_GATEWAY_TIMEOUT_MS: u64 = 120_000;
+
+fn default_gateway_timeout_ms() -> u64 {
+    DEFAULT_GATEWAY_TIMEOUT_MS
 }
 
 impl Default for ChatConfig {
@@ -155,8 +162,18 @@ impl Default for ChatConfig {
             model: "sh-Qwen3.8-Flash-Next-FP8".into(),
             key_file: "~/.rumi/llm.key".into(),
             enable_thinking: false,
+            timeout_ms: default_gateway_timeout_ms(),
         }
     }
+}
+
+fn gateway_timeout(config: &ChatConfig) -> Result<Duration, ModelError> {
+    if !(100..=120_000).contains(&config.timeout_ms) {
+        return Err(ModelError::InvalidConfiguration(
+            "gateway timeout must be within 100–120000 ms".into(),
+        ));
+    }
+    Ok(Duration::from_millis(config.timeout_ms))
 }
 
 /// OpenAI-compatible transport. Errors deliberately exclude URLs, bodies and credentials.
@@ -164,7 +181,7 @@ pub(crate) async fn chat_completion(
     config: &ChatConfig,
     messages: Value,
 ) -> Result<String, ModelError> {
-    const GATEWAY_TIMEOUT: Duration = Duration::from_secs(3);
+    let gateway_timeout = gateway_timeout(config)?;
     let url = reqwest::Url::parse(&config.url).map_err(|_| ModelError::InvalidResponse)?;
     let host = redact_host(url.host_str());
     let loopback = url.host_str().is_some_and(|host| {
@@ -211,7 +228,7 @@ pub(crate) async fn chat_completion(
         .map_err(|_| ModelError::InvalidResponse)?;
     let started = tokio::time::Instant::now();
     let mut response = tokio::time::timeout(
-        GATEWAY_TIMEOUT,
+        gateway_timeout,
         client.post(url).bearer_auth(key.trim()).json(&payload).send(),
     )
     .await
@@ -229,7 +246,7 @@ pub(crate) async fn chat_completion(
     }
     let mut body = Vec::new();
     let mut first_byte_ms = None;
-    while let Some(chunk) = tokio::time::timeout(GATEWAY_TIMEOUT, response.chunk())
+    while let Some(chunk) = tokio::time::timeout(gateway_timeout, response.chunk())
     .await
     .map_err(|_| ModelError::GatewayTimedOut {
         phase: if first_byte_ms.is_none() {
@@ -294,7 +311,8 @@ fn redact_host(host: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::redact_host;
+    use super::{default_gateway_timeout_ms, gateway_timeout, redact_host, ChatConfig, ModelError};
+    use std::time::Duration;
 
     #[test]
     fn redacts_domain_host() {
@@ -304,5 +322,44 @@ mod tests {
     #[test]
     fn redacts_ipv4_host() {
         assert_eq!(redact_host(Some("10.2.3.4")), "10.2.3.x");
+    }
+
+    #[test]
+    fn gateway_timeout_default_is_120_seconds() {
+        let config: ChatConfig = serde_json::from_str(
+            r#"{
+                "url":"https://example.invalid/v1/chat/completions",
+                "model":"test-model",
+                "key_file":"./llm.key"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.timeout_ms, default_gateway_timeout_ms());
+        assert_eq!(gateway_timeout(&config).unwrap(), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn gateway_timeout_explicit_config_overrides_default() {
+        let config: ChatConfig = serde_json::from_str(
+            r#"{
+                "url":"https://example.invalid/v1/chat/completions",
+                "model":"test-model",
+                "key_file":"./llm.key",
+                "timeout_ms":1500
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.timeout_ms, 1500);
+        assert_eq!(gateway_timeout(&config).unwrap(), Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn gateway_timeout_rejects_out_of_range() {
+        let mut config = ChatConfig::default();
+        config.timeout_ms = 99;
+        assert!(matches!(
+            gateway_timeout(&config),
+            Err(ModelError::InvalidConfiguration(_))
+        ));
     }
 }

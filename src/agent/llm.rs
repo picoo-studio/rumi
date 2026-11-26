@@ -3960,7 +3960,7 @@ process.stdin.on("end", () => process.exit(0));
             url,
             model: "fictional-model".into(),
             key_file: key_file.to_string_lossy().into_owned(),
-            enable_thinking: false,
+            ..ChatConfig::default()
         };
         let rec = crate::agent::archive::open_turn(&dir, "gw-success", "alice", "虚构用户提问")
             .unwrap();
@@ -3999,7 +3999,7 @@ process.stdin.on("end", () => process.exit(0));
             url: fail_url,
             model: "fictional-model".into(),
             key_file: fail_key.to_string_lossy().into_owned(),
-            enable_thinking: false,
+            ..ChatConfig::default()
         };
         let fail_opts = Opts {
             bin: fail_dir.join("fictional"),

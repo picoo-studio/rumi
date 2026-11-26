@@ -238,7 +238,7 @@ Tab 优先补全，Shift-Tab 反向选择候选；没有候选时切页，也可
   最后用已知 rumi 路径（`src/hub/`、`crates/rumi-core/`、`agents/rumi.md`）映射项目。
   不确定时先落 Inbox，后台快模型在 3 秒内补分类；超时、配置/解析失败保留 Inbox，不阻塞收卡。
   默认配置 `~/.rumi/llm.json`：
-  `{"url":"https://llm-gw.maxiot-inc.com/v1/chat/completions","model":"sh-Qwen3.8-Flash-Next-FP8","key_file":"~/.rumi/llm.key"}`。
+  `{"url":"https://llm-gw.maxiot-inc.com/v1/chat/completions","model":"sh-Qwen3.8-Flash-Next-FP8","key_file":"~/.rumi/llm.key","timeout_ms":120000}`。
   配置不存在时使用这些默认值；密钥只从文件读取，不写正文、日志或提示词。
   自定义 `--data DIR` 时配置从 `DIR/llm.json` 读取；`key_file` 支持 `~/`，不会从环境变量读取密钥。
   OpenAI 兼容接口仅接收标题、最多 1000 字符摘要、仓库、最多 100 个改动文件；

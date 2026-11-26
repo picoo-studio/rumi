@@ -331,7 +331,7 @@ mod tests {
             url: format!("http://{addr}/v1/chat/completions"),
             model: "test-model".into(),
             key_file: key_file.to_string_lossy().to_string(),
-            enable_thinking: false,
+            ..ChatConfig::default()
         };
         let mut rec = TaskRecord::default();
         rec.title = "fix para timeout".into();
