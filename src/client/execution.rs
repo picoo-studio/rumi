@@ -705,6 +705,7 @@ pub(super) fn packed(
         asker: String::new(),
         runner: String::new(),
         gateway_diag: None,
+        tool_auth: None,
     }
 }
 

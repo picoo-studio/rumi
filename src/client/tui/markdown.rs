@@ -26,8 +26,6 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
     let mut item_depth = 0usize;
     let mut in_code_block = false;
     let mut at_line_start = true;
-    let mut heading_level = 0usize;
-    let mut heading_mode = false;
     let mut table: Option<TableBuild> = None;
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -49,8 +47,9 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                 ),
                 Tag::Heading { level, .. } => {
                     ensure_line_start(&mut lines, &mut at_line_start, 0);
-                    heading_level = heading_level.saturating_add(1);
-                    heading_mode = true;
+                    if lines.iter().any(|line| !line.spans.is_empty()) {
+                        ensure_heading_gap(&mut lines);
+                    }
                     let mut style = current_style(&styles)
                         .fg(ui.palette.summary)
                         .add_modifier(Modifier::BOLD);
@@ -64,6 +63,12 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                     quote_depth = quote_depth.saturating_add(1);
                 }
                 Tag::List(start) => {
+                    if list_stack.is_empty() {
+                        ensure_line_start(&mut lines, &mut at_line_start, 0);
+                        if lines.iter().any(|line| !line.spans.is_empty()) {
+                            ensure_heading_gap(&mut lines);
+                        }
+                    }
                     list_stack.push(ListState {
                         ordered: start,
                         next: start.unwrap_or(1),
@@ -78,7 +83,6 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                         ui,
                         &mut lines,
                         quote_depth,
-                        false,
                         &mut list_stack,
                         item_depth,
                         true,
@@ -133,9 +137,8 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                     if styles.len() > 1 {
                         styles.pop();
                     }
-                    heading_level = heading_level.saturating_sub(1);
-                    heading_mode = heading_level > 0;
                     ensure_newline(&mut lines, &mut at_line_start, 0);
+                    ensure_heading_gap(&mut lines);
                 }
                 TagEnd::Paragraph => {
                     if table.is_none() {
@@ -153,6 +156,9 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                 TagEnd::List(_) => {
                     list_stack.pop();
                     ensure_newline(&mut lines, &mut at_line_start, current_hang(&list_stack));
+                    if list_stack.is_empty() {
+                        ensure_heading_gap(&mut lines);
+                    }
                 }
                 TagEnd::TableCell => {
                     if let Some(table) = table.as_mut() {
@@ -189,7 +195,6 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                     table.as_mut(),
                     &mut list_stack,
                     quote_depth,
-                    heading_mode,
                     item_depth,
                     &mut at_line_start,
                     text.as_ref(),
@@ -204,7 +209,6 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                     table.as_mut(),
                     &mut list_stack,
                     quote_depth,
-                    heading_mode,
                     item_depth,
                     &mut at_line_start,
                     code.as_ref(),
@@ -225,7 +229,6 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                         table.as_mut(),
                         &mut list_stack,
                         quote_depth,
-                        heading_mode,
                         item_depth,
                         &mut at_line_start,
                         " ",
@@ -260,7 +263,6 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                     table.as_mut(),
                     &mut list_stack,
                     quote_depth,
-                    heading_mode,
                     item_depth,
                     &mut at_line_start,
                     raw.as_ref(),
@@ -275,7 +277,6 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                     table.as_mut(),
                     &mut list_stack,
                     quote_depth,
-                    heading_mode,
                     item_depth,
                     &mut at_line_start,
                     math.as_ref(),
@@ -291,7 +292,6 @@ pub(super) fn paint_markdown(ui: &UiState, text: &str, base: Style, width: usize
                     table.as_mut(),
                     &mut list_stack,
                     quote_depth,
-                    heading_mode,
                     item_depth,
                     &mut at_line_start,
                     mark,
@@ -349,11 +349,25 @@ fn ensure_newline(lines: &mut Vec<MdLine>, at_line_start: &mut bool, hang: usize
     *at_line_start = true;
 }
 
+fn ensure_heading_gap(lines: &mut Vec<MdLine>) {
+    while lines
+        .iter()
+        .rev()
+        .take_while(|line| line.spans.is_empty())
+        .count()
+        < 2
+    {
+        lines.push(MdLine {
+            spans: Vec::new(),
+            hang: 0,
+        });
+    }
+}
+
 fn write_line_prefix(
     ui: &UiState,
     lines: &mut Vec<MdLine>,
     quote_depth: usize,
-    heading_mode: bool,
     list_stack: &mut [ListState],
     item_depth: usize,
     emit_marker: bool,
@@ -370,13 +384,6 @@ fn write_line_prefix(
         hang += UnicodeWidthStr::width(text.as_str());
         line.spans
             .push(Span::styled(text, Style::default().fg(ui.palette.dim)));
-    }
-    if heading_mode && item_depth == 0 {
-        line.spans.push(Span::styled(
-            "▎ ".to_string(),
-            Style::default().fg(ui.palette.dim),
-        ));
-        hang += UnicodeWidthStr::width("▎ ");
     }
     if emit_marker {
         let depth = list_stack.len().saturating_sub(1);
@@ -419,7 +426,6 @@ fn append_text(
     table: Option<&mut TableBuild>,
     list_stack: &mut [ListState],
     quote_depth: usize,
-    heading_mode: bool,
     item_depth: usize,
     at_line_start: &mut bool,
     text: &str,
@@ -445,7 +451,6 @@ fn append_text(
                 lines,
                 list_stack,
                 quote_depth,
-                heading_mode,
                 item_depth,
                 at_line_start,
                 part,
@@ -462,7 +467,6 @@ fn append_text(
         lines,
         list_stack,
         quote_depth,
-        heading_mode,
         item_depth,
         at_line_start,
         &text,
@@ -475,22 +479,13 @@ fn append_text_line(
     lines: &mut Vec<MdLine>,
     list_stack: &mut [ListState],
     quote_depth: usize,
-    heading_mode: bool,
     item_depth: usize,
     at_line_start: &mut bool,
     text: &str,
     style: Style,
 ) {
     if *at_line_start {
-        write_line_prefix(
-            ui,
-            lines,
-            quote_depth,
-            heading_mode,
-            list_stack,
-            item_depth,
-            false,
-        );
+        write_line_prefix(ui, lines, quote_depth, list_stack, item_depth, false);
         *at_line_start = false;
     }
     if let Some(line) = lines.last_mut() {
@@ -504,7 +499,6 @@ fn append_inline_code(
     table: Option<&mut TableBuild>,
     list_stack: &mut [ListState],
     quote_depth: usize,
-    heading_mode: bool,
     item_depth: usize,
     at_line_start: &mut bool,
     text: &str,
@@ -532,15 +526,7 @@ fn append_inline_code(
         return;
     }
     if *at_line_start {
-        write_line_prefix(
-            ui,
-            lines,
-            quote_depth,
-            heading_mode,
-            list_stack,
-            item_depth,
-            false,
-        );
+        write_line_prefix(ui, lines, quote_depth, list_stack, item_depth, false);
         *at_line_start = false;
     }
     if let Some(line) = lines.last_mut() {
@@ -986,11 +972,35 @@ mod tests {
     #[test]
     fn markdown_formats_basic_blocks_and_inline() {
         let (lines, _, _) = render("# 标题\n- **重点** 与 `代码`\n> 引用", 120);
-        assert!(lines.iter().any(|line| line.contains("▎ 标题")));
+        assert!(lines.iter().any(|line| line == "标题"));
         assert!(lines
             .iter()
             .any(|line| line.contains("• 重点 与") && line.contains("代码")));
         assert!(lines.iter().any(|line| line.contains("│ 引用")));
+    }
+
+    #[test]
+    fn markdown_headings_have_blank_lines_and_no_prefix_or_indent() {
+        let (lines, _, _) = render("前文\n\n# 标题\n\n后文", 80);
+        let heading = lines
+            .iter()
+            .position(|line| line == "标题")
+            .expect("unindented heading");
+
+        assert_eq!(lines[heading - 1], "");
+        assert_eq!(lines[heading + 1], "");
+    }
+
+    #[test]
+    fn markdown_lists_have_blank_lines_around_outer_list() {
+        let (lines, _, _) = render("前文\n\n- 列表项\n\n后文", 80);
+        let list_item = lines
+            .iter()
+            .position(|line| line == "• 列表项")
+            .expect("list item");
+
+        assert_eq!(lines[list_item - 1], "");
+        assert_eq!(lines[list_item + 1], "");
     }
 
     #[test]
