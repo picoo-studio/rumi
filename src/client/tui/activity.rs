@@ -5,7 +5,7 @@ use std::hash::BuildHasher;
 
 use crate::protocol::{Phase, Scope, TaskPoolSlot};
 
-use super::{paint, visible, Bubble, Kind, UiState};
+use super::{Bubble, Kind, UiState, paint, visible};
 
 pub(super) struct Submission {
     scope: Scope,
@@ -307,6 +307,29 @@ mod tests {
         settle_submission(&mut ui, "job-2", Scope::Room, None, Phase::Done);
         assert!(ui.progress.submission.is_none());
     }
+
+    #[test]
+    fn in_progress_line_omits_person_name_and_separator_dot() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.task_pool = Some(crate::protocol::TaskPool {
+            slots: vec![Some(crate::protocol::ExecutionState::Running)],
+            devices: Vec::new(),
+            queued: 0,
+            turns: vec![crate::protocol::LiveTurn {
+                job_id: "j".into(),
+                submission_id: "submission-1".into(),
+            }],
+        });
+
+        let line = pool_line(&ui, 80)
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+
+        assert_eq!(line, " ● ◓ 正在思考中");
+        assert!(!line.contains("bob"));
+    }
 }
 
 pub(super) fn pool_bubble(ui: &UiState) -> Option<&Bubble> {
@@ -358,7 +381,7 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
     ));
     if submission.is_some() || active {
         let bubble = pool_bubble(ui);
-        spans.push(Span::styled(" · ", Style::default().fg(ui.palette.dim)));
+        spans.push(Span::raw(" "));
         spans.push(Span::styled(
             super::transcript::working_line(
                 ui,
@@ -366,14 +389,6 @@ pub(super) fn pool_line(ui: &UiState, width: u16) -> Line<'static> {
             ),
             Style::default().fg(ui.palette.self_corner),
         ));
-        if let Some(bubble) =
-            bubble.filter(|b| submission.is_none() && !crate::protocol::is_rumi(&b.from))
-        {
-            spans.push(Span::styled(
-                format!(" · {}", bubble.from),
-                Style::default().fg(ui.palette.self_corner),
-            ));
-        }
     }
     Line::from(paint::clip_spans(spans, cols)).left_aligned()
 }
