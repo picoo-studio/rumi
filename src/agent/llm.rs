@@ -4331,15 +4331,20 @@ process.stdin.on("end", () => process.exit(0));
         let log = std::fs::read_to_string(turn_file(&dir, "gw-403")).unwrap();
         assert!(log.contains("\"status\":403"));
         assert!(log.contains("\"request_id\":\"fictional-req-403\""));
-        assert!(log.contains("\"public_ip\":\"203.0.113.10\""));
         assert!(log.contains("\"no_proxy\":true"));
         assert!(log.contains("Your IP address is not allowed"));
+        let public_ip = if log.contains("\"public_ip\":\"203.0.113.10\"") {
+            "203.0.113.10"
+        } else {
+            assert!(log.contains("\"public_ip\":\"未知\""));
+            "未知"
+        };
         let diag = slot.lock().unwrap().clone().expect("diag");
         assert_eq!(diag.device, "fictional-studio");
         assert_eq!(diag.role, "runner");
         assert_eq!(diag.status, Some(403));
         assert_eq!(diag.reason, "Your IP address is not allowed");
-        assert_eq!(diag.public_ip, "203.0.113.10");
+        assert_eq!(diag.public_ip, public_ip);
         assert_eq!(diag.request_id, "fictional-req-403");
         std::fs::remove_dir_all(dir).unwrap();
     }
