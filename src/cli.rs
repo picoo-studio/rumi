@@ -1290,8 +1290,19 @@ pub(crate) fn is_loopback(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
+const LOOPBACK_HUB_DETECT_TIMEOUT: Duration = Duration::from_millis(200);
+const REMOTE_HUB_DETECT_TIMEOUT: Duration = Duration::from_millis(3000);
+
+fn hub_detect_timeout(host: &str) -> Duration {
+    if is_loopback(host) {
+        LOOPBACK_HUB_DETECT_TIMEOUT
+    } else {
+        REMOTE_HUB_DETECT_TIMEOUT
+    }
+}
+
 async fn can_connect(host: &str, port: u16) -> bool {
-    timeout(Duration::from_millis(200), TcpStream::connect((host, port)))
+    timeout(hub_detect_timeout(host), TcpStream::connect((host, port)))
         .await
         .ok()
         .and_then(|r| r.ok())
@@ -1392,4 +1403,52 @@ fn serve_command(
         }
     }
     Ok(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hub_detect_timeout_is_short_on_loopback() {
+        for host in ["127.0.0.1", "localhost", "::1"] {
+            assert_eq!(
+                hub_detect_timeout(host),
+                LOOPBACK_HUB_DETECT_TIMEOUT,
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn hub_detect_timeout_is_longer_off_loopback() {
+        for host in ["100.112.144.127", "example.com", "0.0.0.0"] {
+            assert_eq!(
+                hub_detect_timeout(host),
+                REMOTE_HUB_DETECT_TIMEOUT,
+                "{host}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn can_connect_detects_open_loopback_port() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        assert!(can_connect("127.0.0.1", port).await);
+        accept.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn can_connect_rejects_closed_loopback_port() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert!(!can_connect("127.0.0.1", port).await);
+    }
 }
