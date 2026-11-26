@@ -14,6 +14,7 @@ mod echo;
 pub(crate) mod plan;
 pub(crate) mod tailscale;
 
+use rmcp::model::{CallToolResult, ContentBlock, Tool as McpTool};
 use serde_json::{json, Value};
 
 use crate::agent::perm::PermissionPolicy;
@@ -55,14 +56,13 @@ impl Registry {
 
     /// 当前策略放行、且名字能过 CLI 校验的工具。形状与 `session.create` 的 `tools` 项一致。
     pub fn definitions(&self, policy: &dyn PermissionPolicy) -> Vec<Value> {
-        self.tools
-            .iter()
-            .filter(|tool| cli_name_ok(tool.name()) && policy.allow(tool.name()))
+        rmcp_tools_for(&self.tools, policy)
+            .into_iter()
             .map(|tool| {
                 json!({
-                    "name": tool.name(),
-                    "description": tool.description(),
-                    "parameters": tool.parameters(),
+                    "name": tool.name,
+                    "description": tool.description.unwrap_or_default(),
+                    "parameters": tool.input_schema,
                 })
             })
             .collect()
@@ -89,9 +89,33 @@ pub fn advertised() -> Value {
     advertised_for(&current_policy())
 }
 
+/// 当前策略放行的工具（MCP Tool 结构）。
+pub fn advertised_rmcp() -> Vec<McpTool> {
+    advertised_rmcp_for(&current_policy())
+}
+
 /// 用给定策略生成 `session.create` 的 `tools` 数组。
 pub fn advertised_for(policy: &dyn PermissionPolicy) -> Value {
     Value::Array(builtin().definitions(policy))
+}
+
+/// 用给定策略生成 MCP Tool 列表，供后续接入 rmcp client/server 循环。
+pub fn advertised_rmcp_for(policy: &dyn PermissionPolicy) -> Vec<McpTool> {
+    rmcp_tools_for(&builtin().tools, policy)
+}
+
+fn rmcp_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec<McpTool> {
+    tools
+        .iter()
+        .filter(|tool| cli_name_ok(tool.name()) && policy.allow(tool.name()))
+        .map(|tool| {
+            let schema = match tool.parameters() {
+                Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            };
+            McpTool::new_with_raw(tool.name(), Some(tool.description().into()), schema)
+        })
+        .collect()
 }
 
 /// 一次调用的结果。`result_type` 是 `"success"` 或 `"failure"`。
@@ -120,14 +144,25 @@ impl ToolReply {
     }
 
     fn wire(&self) -> Value {
+        let rmcp = self.rmcp_result();
         let mut result = json!({
             "textResultForLlm": self.text,
             "resultType": self.result_type,
+            "isError": rmcp.is_error.unwrap_or(false),
+            "content": rmcp.content,
         });
         if let Some(err) = &self.error {
             result["error"] = Value::String(err.clone());
         }
         result
+    }
+
+    fn rmcp_result(&self) -> CallToolResult {
+        if self.result_type == "failure" {
+            CallToolResult::error(vec![ContentBlock::text(self.text.clone())])
+        } else {
+            CallToolResult::success(vec![ContentBlock::text(self.text.clone())])
+        }
     }
 }
 
@@ -202,4 +237,46 @@ pub fn tool_call_result(params: &Value) -> Value {
     let name = params.get("toolName").and_then(Value::as_str).unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or(Value::Null);
     json!({ "result": invoke_builtin(name, &args).wire() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dummy;
+
+    impl Tool for Dummy {
+        fn name(&self) -> &'static str {
+            "rumi_dummy"
+        }
+        fn description(&self) -> &'static str {
+            "dummy tool"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object","properties":{"name":{"type":"string"}}})
+        }
+        fn call(&self, _args: &Value) -> Result<Value, String> {
+            Ok(Value::String("ok".into()))
+        }
+    }
+
+    #[test]
+    fn advertised_rmcp_uses_mcp_tool_shape() {
+        let mut reg = Registry::new();
+        assert!(reg.register(Dummy));
+        let tools = rmcp_tools_for(&reg.tools, &crate::agent::perm::Policy::AllowAll);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "rumi_dummy");
+        assert_eq!(tools[0].description.as_deref(), Some("dummy tool"));
+        assert!(tools[0].input_schema.contains_key("type"));
+    }
+
+    #[test]
+    fn wire_carries_rmcp_error_flag() {
+        let ok = ToolReply::success("ok").wire();
+        assert_eq!(ok["isError"], Value::Bool(false));
+        let err = ToolReply::failure("no").wire();
+        assert_eq!(err["isError"], Value::Bool(true));
+        assert!(err["content"].is_array());
+    }
 }

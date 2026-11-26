@@ -32,6 +32,7 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-
 axum = "0.7"
 unicode-width = "0.2"
 pulldown-cmark = "0.13"
+rmcp = { version = "2.2", default-features = false }
 
 [profile.release]
 lto = "thin"

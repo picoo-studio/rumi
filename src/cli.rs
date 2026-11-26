@@ -1563,10 +1563,8 @@ mod tests {
         let data = crate::test_util::scratch();
         std::fs::write(data.join("hub.token"), "fictional-hub-token").unwrap();
         std::fs::write(data.join("token"), "fictional-fallback-token").unwrap();
-        let args = parse_args_from(
-            ["--data".to_string(), data.display().to_string()].into_iter(),
-        )
-        .unwrap();
+        let args = parse_args_from(["--data".to_string(), data.display().to_string()].into_iter())
+            .unwrap();
         assert_eq!(args.token, "fictional-hub-token");
         std::fs::remove_dir_all(data).unwrap();
     }
