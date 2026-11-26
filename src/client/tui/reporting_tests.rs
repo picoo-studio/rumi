@@ -23,14 +23,14 @@ async fn recv(client: &mut Client) -> ServerMsg {
         .expect("协议错误")
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn short_chat_has_no_intermediate_reports() {
     tokio::time::timeout(Duration::from_secs(20), reporting_case("short"))
         .await
         .expect("short_chat 测试超时");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn short_tool_task_has_changes_but_no_intermediate_reports() {
     tokio::time::timeout(Duration::from_secs(20), reporting_case("short-tools"))
         .await
