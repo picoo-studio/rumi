@@ -598,7 +598,11 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
             raw.extend(["--port".into(), port.to_string()]);
         }
     }
-    let preferred_token = normalized_token(hub.token);
+    let preferred_token = if explicit_host {
+        None
+    } else {
+        normalized_token(hub.token)
+    };
     if !explicit_token && !explicit_token_file {
         if let Some(token) = preferred_token.clone() {
             raw.extend(["--token".into(), token]);
@@ -710,7 +714,11 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         } else {
             args.auto_spawn_hub = false;
         }
-        let preferred_token = normalized_token(hub.token);
+        let preferred_token = if explicit_host {
+            None
+        } else {
+            normalized_token(hub.token)
+        };
         if !explicit_token && !explicit_token_file {
             if let Some(token) = preferred_token.clone() {
                 args.token = token;
@@ -1618,6 +1626,39 @@ mod tests {
         let merged = client_args_with_preferred_hub(raw).unwrap();
         let token_pos = merged.iter().position(|v| v == "--token").unwrap();
         assert_eq!(merged[token_pos + 1], "fictional-hub-token");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn explicit_remote_host_does_not_inherit_prefer_hub_token() {
+        let data = crate::test_util::scratch();
+        std::fs::write(
+            data.join("prefer-hub.json"),
+            r#"{"host":"127.0.0.1","port":8787,"token":"fictional-prefer-token"}"#,
+        )
+        .unwrap();
+        std::fs::write(data.join("hub.token"), "fictional-hub-token").unwrap();
+        let args = parse_args_from(
+            [
+                "--data".to_string(),
+                data.display().to_string(),
+                "--host".to_string(),
+                "192.0.2.1".to_string(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        assert!(args.token.is_empty());
+        let raw = vec![
+            "send".to_string(),
+            "--data".to_string(),
+            data.display().to_string(),
+            "--host".to_string(),
+            "192.0.2.1".to_string(),
+            "hello".to_string(),
+        ];
+        let merged = client_args_with_preferred_hub(raw).unwrap();
+        assert!(!merged.iter().any(|v| v == "--token"));
         std::fs::remove_dir_all(data).unwrap();
     }
 }
