@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use rig_core::message::ToolName;
 use rig_core::tool::DynamicTool;
@@ -10,6 +12,11 @@ use serde::Deserialize;
 
 use crate::agent::perm::PermissionPolicy;
 
+static CACHE: OnceLock<tokio::sync::Mutex<BTreeMap<String, Loaded>>> = OnceLock::new();
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
+const LIST_TOOLS_TIMEOUT: Duration = Duration::from_millis(1200);
+
+#[derive(Clone)]
 pub(crate) struct Loaded {
     pub(crate) tools: Vec<DynamicTool>,
     pub(crate) connections: Vec<rig_rmcp::McpConnection>,
@@ -35,13 +42,29 @@ struct ServerConfig {
 }
 
 pub(crate) async fn load(config: Option<&str>) -> Loaded {
+    let Some(config) = config.filter(|value| !value.trim().is_empty()) else {
+        return Loaded {
+            tools: Vec::new(),
+            connections: Vec::new(),
+            warnings: Vec::new(),
+        };
+    };
+    let policy = crate::agent::perm::load(crate::data_dir());
+    let key = format!("{config}\n{:?}", policy);
+    let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(BTreeMap::new()));
+    {
+        let mut guard = cache.lock().await;
+        if let Some(cached) = guard.get(&key) {
+            if cached.connections.iter().all(|connection| !connection.is_closed()) {
+                return cached.clone();
+            }
+            guard.remove(&key);
+        }
+    }
     let mut loaded = Loaded {
         tools: Vec::new(),
         connections: Vec::new(),
         warnings: Vec::new(),
-    };
-    let Some(config) = config.filter(|value| !value.trim().is_empty()) else {
-        return loaded;
     };
     let parsed: McpConfig = match serde_json::from_str(config) {
         Ok(value) => value,
@@ -55,7 +78,6 @@ pub(crate) async fn load(config: Option<&str>) -> Loaded {
     if parsed.servers.is_empty() {
         return loaded;
     }
-    let policy = crate::agent::perm::load(crate::data_dir());
     let mut used_names = HashSet::new();
     for (server, cfg) in parsed.servers {
         if cfg.disabled {
@@ -71,6 +93,7 @@ pub(crate) async fn load(config: Option<&str>) -> Loaded {
                 .push(format!("rig-rmcp 连接 {server} 失败：{error}")),
         }
     }
+    cache.lock().await.insert(key, loaded.clone());
     loaded
 }
 
@@ -82,9 +105,9 @@ async fn load_one(
 ) -> Result<(Vec<DynamicTool>, rig_rmcp::McpConnection), String> {
     let connection = connect(cfg).await?;
     let mut out = Vec::new();
-    let tools = connection
-        .tools()
+    let tools = tokio::time::timeout(LIST_TOOLS_TIMEOUT, connection.tools())
         .await
+        .map_err(|_| format!("获取工具列表超时（{}ms）", LIST_TOOLS_TIMEOUT.as_millis()))?
         .map_err(|error| format!("获取工具列表失败：{error}"))?;
     for tool in tools {
         let mcp_name = tool.definition().name.clone();
@@ -137,19 +160,25 @@ async fn connect_stdio(
         }
     }))
     .map_err(|error| format!("启动 stdio MCP 进程失败：{error}"))?;
-    let service = rig_rmcp::client_config("rumi-rig", env!("CARGO_PKG_VERSION"))
-        .serve(transport)
-        .await
-        .map_err(|error| format!("stdio MCP 握手失败：{error}"))?;
+    let service = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        rig_rmcp::client_config("rumi-rig", env!("CARGO_PKG_VERSION")).serve(transport),
+    )
+    .await
+    .map_err(|_| format!("stdio MCP 握手超时（{}ms）", CONNECT_TIMEOUT.as_millis()))?
+    .map_err(|error| format!("stdio MCP 握手失败：{error}"))?;
     Ok(rig_rmcp::McpConnection::new(service))
 }
 
 async fn connect_streamable_http(url: &str) -> Result<rig_rmcp::McpConnection, String> {
     let transport = StreamableHttpClientTransport::from_uri(url.to_string());
-    let service = rig_rmcp::client_config("rumi-rig", env!("CARGO_PKG_VERSION"))
-        .serve(transport)
-        .await
-        .map_err(|error| format!("streamable HTTP MCP 握手失败：{error}"))?;
+    let service = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        rig_rmcp::client_config("rumi-rig", env!("CARGO_PKG_VERSION")).serve(transport),
+    )
+    .await
+    .map_err(|_| format!("streamable HTTP MCP 握手超时（{}ms）", CONNECT_TIMEOUT.as_millis()))?
+    .map_err(|error| format!("streamable HTTP MCP 握手失败：{error}"))?;
     Ok(rig_rmcp::McpConnection::new(service))
 }
 
