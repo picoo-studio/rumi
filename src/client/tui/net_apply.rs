@@ -290,7 +290,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }),
             };
             let _ = to;
-            super::activity::settle_submission(ui, &job_id, phase);
+            super::activity::settle_submission(ui, &job_id, scope, peer.as_deref(), phase);
             if matches!(
                 phase,
                 Phase::Other
@@ -469,20 +469,59 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
         return previous.to_string();
     }
     let mut lines = text.lines().map(str::trim).filter(|s| !s.is_empty());
-    let current = lines.next().unwrap_or("");
-    let current = if current.starts_with("接下来：") {
-        previous.lines().next().unwrap_or("准备执行")
+    let incoming = lines.next().unwrap_or("");
+    let incoming = if incoming.starts_with("接下来：") {
+        previous
+            .lines()
+            .map(str::trim)
+            .find(|line| {
+                !line.is_empty() && !line.starts_with("接下来：") && !is_step_result_line(line)
+            })
+            .unwrap_or("准备执行")
     } else {
-        current
+        incoming
     };
-    let current = current.strip_prefix("当前：").unwrap_or(current);
-    let normalized_current = normalize_step_progress_text(current);
-    let current = if normalized_current.is_empty() {
-        current.to_string()
+    let incoming = incoming.strip_prefix("当前：").unwrap_or(incoming);
+    let normalized_incoming = normalize_step_progress_text(incoming);
+    let incoming = if normalized_incoming.is_empty() {
+        incoming.to_string()
     } else {
-        normalized_current
+        normalized_incoming
+    };
+
+    let mut trail: Vec<String> = previous
+        .lines()
+        .map(str::trim)
+        .filter(|line| is_step_result_line(line))
+        .map(|line| line.trim_start_matches("当前：").trim().to_string())
+        .collect();
+    if is_step_result_line(&incoming) {
+        if !trail.last().is_some_and(|last| last == &incoming) {
+            trail.push(incoming.clone());
+        }
+        if trail.len() > 6 {
+            trail = trail[trail.len() - 6..].to_vec();
+        }
+    }
+
+    let current = if is_step_result_line(&incoming) {
+        previous
+            .lines()
+            .map(str::trim)
+            .find(|line| {
+                !line.is_empty() && !line.starts_with("接下来：") && !is_step_result_line(line)
+            })
+            .map(|line| line.trim_start_matches("当前：").trim().to_string())
+            .filter(|line| !line.is_empty())
+            .unwrap_or_else(|| incoming.clone())
+    } else {
+        incoming
     };
     let mut result = format!("当前：{current}");
+    for step in &trail {
+        result.push('\n');
+        result.push_str(step);
+    }
     let next: Vec<_> = text
         .lines()
         .map(str::trim)
@@ -491,7 +530,8 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
     let next = if next.is_empty() {
         previous
             .lines()
-            .filter(|s| s.starts_with("接下来："))
+            .filter(|s| s.trim().starts_with("接下来："))
+            .map(str::trim)
             .collect::<Vec<_>>()
     } else {
         next
@@ -503,6 +543,19 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
         }
     }
     result
+}
+
+pub(super) fn is_step_result_line(text: &str) -> bool {
+    let line = text.trim().trim_start_matches("当前：").trim();
+    let Some((name, rest)) = line.split_once(" · ") else {
+        return false;
+    };
+    !name.is_empty()
+        && (rest.starts_with("完成")
+            || rest.starts_with("失败")
+            || rest.starts_with("过")
+            || rest == "未确认"
+            || rest.starts_with("未确认"))
 }
 
 pub(super) fn normalize_step_progress_text(text: &str) -> String {
@@ -614,5 +667,20 @@ pub(super) fn visible(b: &Bubble, ui: &UiState) -> bool {
     match &ui.view {
         View::Room => b.scope == Scope::Room,
         View::Dm(peer) => b.scope == Scope::Dm && b.peer.as_deref() == Some(peer.as_str()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_status_keeps_completed_tool_steps() {
+        let mid = work_status("当前：正在查询设备状态", "查询设备状态 · 完成（12ms）");
+        assert!(mid.contains("当前：正在查询设备状态"), "{mid}");
+        assert!(mid.contains("查询设备状态 · 完成（12ms）"), "{mid}");
+        let later = work_status(&mid, "正在整理结果中");
+        assert!(later.starts_with("当前：正在整理结果中"), "{later}");
+        assert!(later.contains("查询设备状态 · 完成（12ms）"), "{later}");
     }
 }

@@ -71,6 +71,12 @@ pub(super) enum LocalJobEvent {
         text: String,
         gateway_diag: Option<crate::protocol::GatewayDiag>,
     },
+    TaskEvent {
+        job_id: String,
+        action: String,
+        target: String,
+        result: String,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]

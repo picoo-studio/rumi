@@ -446,7 +446,7 @@ impl Inner {
         );
     }
 
-    fn on_task_event(
+    pub(super) fn on_task_event(
         &mut self,
         name: &str,
         job_id: &str,

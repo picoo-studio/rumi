@@ -883,20 +883,50 @@ fn paint_body(ui: &UiState, text: &str, base: Style, width: usize) -> Vec<Vec<Sp
 }
 
 pub(super) fn working_line(ui: &UiState, status: &str) -> String {
-    let text = status
+    let current = status
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with("接下来："))
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with("接下来：")
+                && !super::net_apply::is_step_result_line(line)
+        })
         .unwrap_or("")
         .trim()
         .trim_start_matches("当前：");
-    let text = if text.is_empty() {
+    let current = if current.is_empty() {
         "正在思考中"
     } else {
-        text
+        current
     };
+    let next = status
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("接下来："))
+        .map(|line| line.trim_start_matches("接下来：").trim())
+        .filter(|line| !line.is_empty());
+    let trail: Vec<&str> = status
+        .lines()
+        .map(str::trim)
+        .filter(|line| super::net_apply::is_step_result_line(line))
+        .map(|line| line.trim_start_matches("当前：").trim())
+        .collect();
     let spin = SPIN[ui.spin % SPIN.len()];
-    format!("{spin} {text}")
+    let mut line = format!("{spin} {current}");
+    if let Some(next) = next {
+        line.push_str(" · 下一步：");
+        line.push_str(next);
+    } else if !trail.is_empty() {
+        let shown = trail.iter().rev().take(2).rev();
+        for step in shown {
+            line.push_str(" · ");
+            line.push_str(step);
+        }
+        if trail.len() > 2 {
+            line.push_str(&format!(" 等{}步", trail.len()));
+        }
+    }
+    line
 }
 
 #[cfg(test)]
@@ -943,5 +973,27 @@ mod tests {
             .expect("mention span");
         assert_eq!(mention.style.fg, Some(ui.palette.mention));
         assert!(mention.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn working_line_shows_current_and_next_step() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.spin = 1;
+        let line = working_line(&ui, "当前：正在调用 查询设备状态\n接下来：整理结果");
+        assert!(line.contains("正在调用 查询设备状态"));
+        assert!(line.contains("下一步：整理结果"));
+    }
+
+    #[test]
+    fn working_line_keeps_recent_completed_steps() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.spin = 1;
+        let line = working_line(
+            &ui,
+            "当前：正在整理结果中\n查询设备状态 · 完成（12ms）\n查询/操作 AIDE · 完成（80ms）",
+        );
+        assert!(line.contains("正在整理结果中"));
+        assert!(line.contains("查询设备状态 · 完成（12ms）"));
+        assert!(line.contains("查询/操作 AIDE · 完成（80ms）"));
     }
 }

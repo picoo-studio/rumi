@@ -12,6 +12,7 @@ pub(super) struct Submission {
     peer: Option<String>,
     local_id: String,
     id: Option<String>,
+    active_job: Option<String>,
     settled_jobs: Vec<String>,
 }
 
@@ -54,6 +55,7 @@ pub(super) fn sending(ui: &mut UiState, text: &str, room: bool, id: &str) {
         peer,
         local_id: id.into(),
         id: None,
+        active_job: None,
         settled_jobs: Vec::new(),
     });
 }
@@ -62,10 +64,6 @@ pub(super) fn acknowledged(ui: &mut UiState, id: &str, scope: Scope) {
     if let Some(submission) = &mut ui.progress.submission {
         if submission.local_id == id && submission.scope == scope {
             submission.id = Some(id.into());
-            // 普通私信没有启动执行者；回音只确认发送，不伪造任务。
-            if scope == Scope::Dm {
-                ui.progress.submission = None;
-            }
         }
     }
 }
@@ -90,7 +88,23 @@ pub(super) fn sync_submission(ui: &mut UiState) {
             })
         })
     });
+    let active_terminal = ui.progress.submission.as_ref().and_then(|submission| {
+        submission.active_job.as_deref().and_then(|job_id| {
+            ui.bubbles.iter().rev().find(|bubble| {
+                bubble.kind != Kind::Human
+                    && bubble.scope == submission.scope
+                    && bubble.peer == submission.peer
+                    && bubble.job_id.as_deref() == Some(job_id)
+            })
+        })
+    });
     if settled
+        || active_terminal.is_some_and(|bubble| {
+            matches!(
+                bubble.phase,
+                Phase::Done | Phase::Error | Phase::Accepted | Phase::Blocked
+            )
+        })
         || submission_bubble(ui).is_some_and(|bubble| {
             matches!(
                 bubble.phase,
@@ -102,19 +116,50 @@ pub(super) fn sync_submission(ui: &mut UiState) {
     }
 }
 
-pub(super) fn settle_submission(ui: &mut UiState, id: &str, phase: Phase) {
+pub(super) fn settle_submission(
+    ui: &mut UiState,
+    id: &str,
+    scope: Scope,
+    peer: Option<&str>,
+    phase: Phase,
+) {
     if !matches!(
         phase,
-        Phase::Done | Phase::Error | Phase::Accepted | Phase::Blocked
+        Phase::Thinking
+            | Phase::Note
+            | Phase::Streaming
+            | Phase::Replace
+            | Phase::Done
+            | Phase::Error
+            | Phase::Accepted
+            | Phase::Blocked
     ) {
         return;
     }
+    let terminal = matches!(
+        phase,
+        Phase::Done | Phase::Error | Phase::Accepted | Phase::Blocked
+    );
     if let Some(submission) = &mut ui.progress.submission {
         if submission.local_id == id {
             ui.progress.submission = None;
             return;
         }
-        if !submission.settled_jobs.iter().any(|job| job == id) {
+        let same_thread = submission.scope == scope && submission.peer.as_deref() == peer;
+        if same_thread
+            && submission.active_job.is_none()
+            && matches!(
+                phase,
+                Phase::Thinking | Phase::Note | Phase::Streaming | Phase::Replace | Phase::Done
+            )
+        {
+            submission.active_job = Some(id.into());
+        }
+        if terminal && same_thread && submission.active_job.as_deref() == Some(id) {
+            ui.progress.submission = None;
+            return;
+        }
+        if terminal && !submission.settled_jobs.iter().any(|job| job == id) {
             submission.settled_jobs.push(id.into());
         }
     }
@@ -123,6 +168,20 @@ pub(super) fn settle_submission(ui: &mut UiState, id: &str, phase: Phase) {
 
 fn submission_bubble(ui: &UiState) -> Option<&Bubble> {
     let submission = ui.progress.submission.as_ref()?;
+    if let Some(job_id) = submission.active_job.as_deref() {
+        if let Some(bubble) = ui.bubbles.iter().rev().find(|bubble| {
+            bubble.kind != Kind::Human
+                && bubble.scope == submission.scope
+                && bubble.peer == submission.peer
+                && bubble.job_id.as_deref() == Some(job_id)
+                && matches!(
+                    bubble.phase,
+                    Phase::Thinking | Phase::Streaming | Phase::Replace | Phase::Note
+                )
+        }) {
+            return Some(bubble);
+        }
+    }
     ui.bubbles
         .iter()
         .enumerate()
@@ -157,7 +216,7 @@ fn submission_status(ui: &UiState) -> Option<&str> {
                 Some(bubble.status.as_str())
             }
         } else if submission.id.is_some() {
-            None
+            Some("处理中")
         } else {
             Some("发送中")
         }
@@ -194,6 +253,12 @@ pub(super) fn show_process(ui: &UiState, bubble: &Bubble, latest: Option<&Bubble
     let Some(submission_id) = latest.job_id.as_deref() else {
         return bubble.ts >= latest.ts;
     };
+    if ui.progress.submission.as_ref().is_some_and(|submission| {
+        submission.local_id == submission_id
+            && submission.active_job.as_deref() == bubble.job_id.as_deref()
+    }) {
+        return true;
+    }
     // Unknown correlation (including old hubs) must not resurrect historical work.
     ui.task_pool.as_ref().is_some_and(|pool| {
         pool.turns.iter().any(|turn| {
@@ -201,6 +266,47 @@ pub(super) fn show_process(ui: &UiState, bubble: &Bubble, latest: Option<&Bubble
                 && turn.submission_id == submission_id
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dm_ack_keeps_submission_visible_until_terminal() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.view = crate::client::tui::View::Dm("bob".into());
+        sending(&mut ui, "fictional ask", false, "local-1");
+        acknowledged(&mut ui, "local-1", Scope::Dm);
+        assert!(ui.progress.submission.is_some());
+        settle_submission(&mut ui, "job-1", Scope::Dm, Some("bob"), Phase::Thinking);
+        assert_eq!(
+            ui.progress
+                .submission
+                .as_ref()
+                .and_then(|submission| submission.active_job.as_deref()),
+            Some("job-1")
+        );
+        settle_submission(&mut ui, "job-1", Scope::Dm, Some("bob"), Phase::Done);
+        assert!(ui.progress.submission.is_none());
+    }
+
+    #[test]
+    fn room_submission_keeps_visible_until_terminal() {
+        let mut ui = crate::client::tui::tests::sample();
+        sending(&mut ui, "fictional ask", true, "local-2");
+        acknowledged(&mut ui, "local-2", Scope::Room);
+        settle_submission(&mut ui, "job-2", Scope::Room, None, Phase::Thinking);
+        assert_eq!(
+            ui.progress
+                .submission
+                .as_ref()
+                .and_then(|submission| submission.active_job.as_deref()),
+            Some("job-2")
+        );
+        settle_submission(&mut ui, "job-2", Scope::Room, None, Phase::Done);
+        assert!(ui.progress.submission.is_none());
+    }
 }
 
 pub(super) fn pool_bubble(ui: &UiState) -> Option<&Bubble> {

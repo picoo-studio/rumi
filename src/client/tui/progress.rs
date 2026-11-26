@@ -57,7 +57,13 @@ pub(super) fn sync(ui: &mut UiState) {
 }
 
 pub(super) fn quiet(ui: &UiState, bubble: &Bubble) -> bool {
+    let chat_live = bubble
+        .job_id
+        .as_deref()
+        .and_then(|job_id| ui.tasks.records().iter().find(|task| task.job_id == job_id))
+        .is_some_and(|task| task.source == "chat");
     managed(ui, bubble)
+        && !chat_live
         && matches!(
             bubble.phase,
             Phase::Thinking | Phase::Note | Phase::Streaming | Phase::Replace
