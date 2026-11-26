@@ -15,7 +15,9 @@ use crate::agent::rig_memory::{
 };
 use crate::protocol::{ExecutionState, STOPPED};
 
-const RIG_MAX_TURNS: usize = 6;
+// rig API 强制要求传入 usize；产品决策是不设用户可见轮次上限，因此使用 usize::MAX。
+// 若工具持续调用会持续运行，停止依赖现有 cancel 路径。
+const RIG_MAX_TURNS: usize = usize::MAX;
 pub(crate) const RIG_PREAMBLE: &str = "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。";
 
 pub(crate) async fn run(
@@ -264,5 +266,11 @@ mod tests {
     #[test]
     fn rejects_non_chat_completion_url() {
         assert!(base_url_from_chat_url("https://example.com/v1/responses").is_err());
+    }
+
+    #[test]
+    fn rig_loop_turn_limit_is_effectively_unbounded() {
+        assert_eq!(RIG_MAX_TURNS, usize::MAX);
+        assert!(RIG_MAX_TURNS > 6);
     }
 }
