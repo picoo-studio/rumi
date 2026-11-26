@@ -58,7 +58,7 @@ impl Inner {
             "routing",
             None,
             host,
-            crate::agent::copilot::EXECUTION_TOOLS_REQUIRED,
+            crate::agent::llm::EXECUTION_TOOLS_REQUIRED,
         );
         self.archive(&job, "queued", &job.status);
         self.promote(&job.runner);
@@ -354,7 +354,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        crate::agent::copilot::drop_voice(&agent);
+        crate::agent::llm::drop_voice(&agent);
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
     }
@@ -495,7 +495,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        crate::agent::copilot::drop_voice(&agent);
+        crate::agent::llm::drop_voice(&agent);
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
     }
@@ -546,7 +546,7 @@ mod tests {
             .unwrap()
             .unwrap();
         wait_for(&hub, |inner| inner.runner_host(&agent).is_none()).await;
-        crate::agent::copilot::drop_voice(&agent);
+        crate::agent::llm::drop_voice(&agent);
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
     }

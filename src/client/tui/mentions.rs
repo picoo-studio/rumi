@@ -51,7 +51,7 @@ pub(super) fn agent_route(ui: &UiState, text: &str) -> Option<AgentRoute> {
 
 pub(super) fn find_mention(ui: &UiState, text: &str) -> Option<Mention> {
     let mut names = vec![
-        "copilot".to_string(),
+        "llm".to_string(),
         "rumi".to_string(),
         RUMI.to_string(),
         ui.name.clone(),

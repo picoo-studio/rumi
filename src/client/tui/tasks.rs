@@ -934,7 +934,7 @@ fn task_live_status(ui: &UiState, job_id: &str) -> Option<String> {
         .iter()
         .rev()
         .find(|bubble| {
-            bubble.kind == Kind::Copilot
+            bubble.kind == Kind::Llm
                 && bubble.job_id.as_deref() == Some(job_id)
                 && matches!(
                     bubble.phase,
@@ -1084,7 +1084,7 @@ fn task_one_line_status(task: &Task) -> String {
     if task.result.trim().is_empty() {
         task.status.clone()
     } else {
-        crate::agent::copilot::one_line(task.result.trim())
+        crate::agent::llm::one_line(task.result.trim())
     }
 }
 
@@ -1535,7 +1535,7 @@ fn draw_merge(frame: &mut Frame, ui: &mut UiState, area: Rect) {
                 "{} #{} {}",
                 if form.choice == index { "›" } else { " " },
                 index + 1,
-                crate::agent::copilot::one_line(title)
+                crate::agent::llm::one_line(title)
             ),
             row_style(&ui.palette, form.choice == index, ""),
         ));
@@ -1829,11 +1829,11 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 suffix.push(super::task_view::external_link_label(link));
             }
             let row_body = if suffix.is_empty() {
-                crate::agent::copilot::one_line(&task.title)
+                crate::agent::llm::one_line(&task.title)
             } else {
                 format!(
                     "{} · {}",
-                    crate::agent::copilot::one_line(&task.title),
+                    crate::agent::llm::one_line(&task.title),
                     suffix.join(" · ")
                 )
             };
@@ -3881,7 +3881,7 @@ mod tests {
             let mut ui = super::super::tests::sample();
             let mut card = task("fictional-command", "done");
             card.external_links.push(crate::protocol::TaskExternalLink {
-                kind: "copilot".into(),
+                kind: "llm".into(),
                 label: "Fictional command".into(),
                 r#ref: "fictional-session".into(),
                 open: command.into(),
@@ -3978,7 +3978,7 @@ mod tests {
         let mut card = task("fictional-gui-command", "done");
         card.title = "Fictional click verification".into();
         card.external_links.push(crate::protocol::TaskExternalLink {
-            kind: "copilot".into(),
+            kind: "llm".into(),
             label: "Fictional command".into(),
             r#ref: "fictional-session".into(),
             open: format!(
@@ -4135,10 +4135,10 @@ mod tests {
                 open: "https://fictional.example/12".into(),
             },
             crate::protocol::TaskExternalLink {
-                kind: "copilot".into(),
+                kind: "llm".into(),
                 label: "fictional command".into(),
                 r#ref: "fictional-session".into(),
-                open: "copilot --resume fictional-session".into(),
+                open: "llm --resume fictional-session".into(),
             },
         ];
         ui.tasks.records = vec![card];
@@ -4181,9 +4181,9 @@ mod tests {
         let mut ui = super::super::tests::sample();
         let mut card = task("fictional-continue-card", "done");
         card.external_links.push(crate::protocol::TaskExternalLink {
-            kind: "copilot".into(),
+            kind: "llm".into(),
             r#ref: "fictional-session".into(),
-            open: "copilot --resume fictional-session".into(),
+            open: "llm --resume fictional-session".into(),
             label: "fictional session".into(),
         });
         ui.tasks.records = vec![card];

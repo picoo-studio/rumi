@@ -769,7 +769,7 @@ impl Inner {
             .and_then(|message| message.as_str())
             .map(str::trim)
             .filter(|message| !message.is_empty())
-            .map(crate::agent::copilot::one_line)
+            .map(crate::agent::llm::one_line)
             .unwrap_or_else(|| "已取得有效回复".into())
     }
 

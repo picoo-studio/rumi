@@ -744,7 +744,7 @@ fn agent_entry(args: &[String]) -> i32 {
 pub(crate) fn print_help() {
     println!(
         "\
-rumi — 多客户端聊天室，驱动本机 Copilot
+rumi — 多客户端聊天室，驱动本机 LLM
 
 用法
   rumi [选项]           进入房间
@@ -804,7 +804,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
   --edit                作为 rumi 工作空间（默认）
   --chat                只聊天，不占 rumi 工作空间
   --allow-tools         允许改文件、跑命令（默认开启，仍受权限控制）
-  --no-accept-dm        不接受私信触发本机 Copilot
+  --no-accept-dm        不接受私信触发本机 LLM
   -h, --help            显示帮助
 
 服务端选项（rumi serve）
@@ -822,7 +822,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
 
 房间：聊天与会话
   Enter                发送；房间消息未写 @ 时交给 rumi-bot
-  @名字 内容           发给指定对象；@rumi、@copilot 为 @rumi-bot 的别名
+  @名字 内容           发给指定对象；@rumi、@llm 为 @rumi-bot 的别名
   Tab                  补全 /命令、@名字；未起名时补全本机名
   /name [名字]         起名或改名，记住后下次直接进入
   /stop                停止当前执行并清空待执行队列
@@ -834,7 +834,7 @@ rumi — 多客户端聊天室，驱动本机 Copilot
 
 房间：agent
   /agent               列出挂载
-  /agent 名字          在本机挂载独立 Copilot
+  /agent 名字          在本机挂载独立 LLM
   /agent 名字 --cwd 目录 --context 文件
                         指定工作目录和角色文件；均须存在，支持 ~
   /agent -名字         卸载 agent
@@ -893,7 +893,7 @@ HTTP 派发
   rumi jobs [ID]       默认最近 20 条；ID 可用唯一前缀，rumi log 相同
   log/jobs             派发记录，不改 log/chat 或 hist.json
   log/chat             对话记录
-  log/t/               每轮 Copilot 全文
+  log/t/               每轮 LLM 全文
   error.log            断线原因，房间也会留一行提示
 
   断线后自动重连，未完成任务重新向 hub 申请；已提交未入账的消息重连后补发，

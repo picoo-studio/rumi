@@ -1,4 +1,4 @@
-//! 会话事件循环：键盘、网络、任务完成都是 Note。主循环不 sync 等 Copilot。
+//! 会话事件循环：键盘、网络、任务完成都是 Note。主循环不 sync 等 LLM。
 //! Job：hub 调度三槽后台池，独立前台槽只回答和派发，不中断后台。
 //! 不要对旧 job_id 发 Prog。完成回推：Prog 发回 hub，由房间汇合。/stop 才清队列。
 //! /clear 清空当前这列。hub 丢掉这段历史，下一句没有最近。
@@ -25,7 +25,7 @@ use ratatui::Terminal;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
-use crate::agent::copilot;
+use crate::agent::llm;
 use crate::cli::ensure_hub;
 use crate::client::execution::*;
 use crate::client::identity::*;
@@ -184,12 +184,12 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let mut side_gen = 0u64;
     let mut voices: HashMap<String, (u64, JobReq, watch::Sender<bool>)> = HashMap::new();
     let mut voice_gen = 0u64;
-    let mut voice_rx = copilot::subscribe_voices();
-    let bin = copilot::which_bin();
-    let cwd = copilot::cwd();
+    let mut voice_rx = llm::subscribe_voices();
+    let bin = llm::which_bin();
+    let cwd = llm::cwd();
     let warm_bin = bin.clone();
     tokio::spawn(async move {
-        let _ = copilot::warm(warm_bin, true).await;
+        let _ = llm::warm(warm_bin, true).await;
     });
     let mut input_hist = InputHist::default();
     input_hist.one_shot.track_releases = term.iterm_key_releases;
@@ -325,7 +325,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     if let Some((_, _, cancel)) = voices.remove(&name) {
                         let _ = cancel.send(true);
                     }
-                    copilot::drop_voice(&name);
+                    llm::drop_voice(&name);
                     if ui.rewarm.as_deref() == Some(name.as_str()) {
                         ui.rewarm = None;
                         let dir = voice_dir(&ui, &name, &cwd);
@@ -498,7 +498,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         let cwd = cwd.clone();
                         ui.toast = "正在压缩上下文".into();
                         tokio::spawn(async move {
-                            let (summary, error) = match copilot::compact(bin, cwd, prompt).await {
+                            let (summary, error) = match llm::compact(bin, cwd, prompt).await {
                                 Ok(summary) => (summary, String::new()),
                                 Err(error) => (String::new(), error),
                             };

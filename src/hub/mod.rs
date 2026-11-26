@@ -1,4 +1,4 @@
-//! 会话事件循环：读帧、改房间、回推，不等人把 Copilot 跑完。
+//! 会话事件循环：读帧、改房间、回推，不等人把 LLM 跑完。
 //! Job：对话独占一槽；后台共享三槽，按优先级非抢占调度，冲突工作持久排队。
 //! 客户端重连后重新 Say，等新 Job 再跑。旧 id 的 Prog 无效。
 //! 完成回推：Done / Error 经 Outbox 进房间或私信。Thinking 只是转圈上的实时状态。
@@ -64,7 +64,7 @@ pub(super) struct Inner {
     compacting: HashMap<String, CompactPending>,
     reviews: HashMap<String, ReviewEvent>,
     jobs: HashMap<String, Job>,
-    /// Per-login Copilot MCP config. Never included in chat, task, or progress records.
+    /// Per-login LLM MCP config. Never included in chat, task, or progress records.
     mcp_configs: HashMap<String, String>,
     scheduling: bool,
     task_subscribers: HashSet<String>,

@@ -30,7 +30,7 @@ pub(super) fn sample() -> UiState {
                 job_id: Some("j".into()),
                 scope: Scope::Room,
                 peer: None,
-                kind: Kind::Copilot,
+                kind: Kind::Llm,
                 from: "bob".into(),
                 text: String::new(),
                 status: "正在思考中".into(),

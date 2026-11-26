@@ -12,7 +12,7 @@ pub(super) enum View {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Human,
-    Copilot,
+    Llm,
     Sys,
 }
 

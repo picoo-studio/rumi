@@ -175,20 +175,20 @@ pub(super) fn latest_dialogue(ui: &UiState) -> Option<&Bubble> {
             ui.bubbles
                 .iter()
                 .enumerate()
-                .filter(|(_, b)| b.kind == Kind::Copilot && visible(b, ui))
+                .filter(|(_, b)| b.kind == Kind::Llm && visible(b, ui))
                 .max_by_key(|(i, b)| (b.ts, *i))
                 .map(|(_, b)| b)
         })
 }
 
 pub(super) fn show_process(ui: &UiState, bubble: &Bubble, latest: Option<&Bubble>) -> bool {
-    if bubble.kind != Kind::Copilot || !matches!(bubble.phase, Phase::Thinking | Phase::Streaming) {
+    if bubble.kind != Kind::Llm || !matches!(bubble.phase, Phase::Thinking | Phase::Streaming) {
         return true;
     }
     let Some(latest) = latest else {
         return false;
     };
-    if latest.kind == Kind::Copilot {
+    if latest.kind == Kind::Llm {
         return bubble.job_id == latest.job_id;
     }
     let Some(submission_id) = latest.job_id.as_deref() else {
@@ -207,7 +207,7 @@ pub(super) fn pool_bubble(ui: &UiState) -> Option<&Bubble> {
     ui.bubbles
         .iter()
         .filter(|bubble| {
-            bubble.kind == Kind::Copilot
+            bubble.kind == Kind::Llm
                 && visible(bubble, ui)
                 && matches!(
                     bubble.phase,

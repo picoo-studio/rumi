@@ -59,7 +59,7 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
                 },
             )
             .unwrap();
-        for kind in ["copilot", "aide"] {
+        for kind in ["llm", "aide"] {
             let id = format!("fictional-manual-{kind}");
             snapshot(&data, &id, task::TaskStatus::Done, "room");
             row(&data, &id, "", "done", "task", 1);
@@ -69,7 +69,7 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
             assert!(inner.jobs.is_empty());
             assert_eq!(
                 task::list(&data).len(),
-                if kind == "copilot" { 1 } else { 2 }
+                if kind == "llm" { 1 } else { 2 }
             );
             let mut record = task::load(&data, &id).unwrap();
             record.result = "fictional previous".into();
@@ -78,8 +78,8 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
                 .push(crate::protocol::TaskExternalLink {
                     kind: kind.into(),
                     r#ref: "fictional-session".into(),
-                    open: if kind == "copilot" {
-                        "copilot --resume fictional-session".into()
+                    open: if kind == "llm" {
+                        "llm --resume fictional-session".into()
                     } else {
                         "rumi aide show fictional-session --since 0".into()
                     },
@@ -134,7 +134,7 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
                 && event["note"].as_str().unwrap().contains("fictional input")));
             assert_eq!(
                 task::list(&data).len(),
-                if kind == "copilot" { 1 } else { 2 }
+                if kind == "llm" { 1 } else { 2 }
             );
         }
     }

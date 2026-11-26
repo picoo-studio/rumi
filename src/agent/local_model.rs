@@ -195,8 +195,7 @@ pub(crate) async fn chat_completion(
         "messages": messages,
         "stream": false,
         "temperature": 0,
-        "chat_template_kwargs": {"enable_thinking": config.enable_thinking},
-        "response_format": {"type": "json_object"}
+        "chat_template_kwargs": {"enable_thinking": config.enable_thinking}
     });
     if serde_json::to_vec(&payload)
         .map_err(|_| ModelError::InvalidResponse)?

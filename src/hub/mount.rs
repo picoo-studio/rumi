@@ -48,7 +48,7 @@ impl Inner {
             self.fanout(&self.presence(), None);
             return who.to_string();
         }
-        if name == "copilot" || !valid_name(name) {
+        if name == "llm" || !valid_name(name) {
             self.send_to(
                 who,
                 &ServerMsg::Err {

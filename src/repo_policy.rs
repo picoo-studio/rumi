@@ -272,7 +272,7 @@ pub(crate) fn cargo_target_dir(
     Ok(home.join(".rumi/cargo-target").join(hash))
 }
 
-pub(crate) fn copilot_cargo_target(repo: &Path) -> Result<Option<PathBuf>, String> {
+pub(crate) fn llm_cargo_target(repo: &Path) -> Result<Option<PathBuf>, String> {
     if let Some(value) = std::env::var_os("CARGO_TARGET_DIR") {
         return Ok(Some(value.into()));
     }

@@ -72,12 +72,12 @@ pub(super) fn warm_mounted(name: &str, cwd: &std::path::Path) {
             return;
         }
     };
-    let bin = copilot::which_bin();
+    let bin = llm::which_bin();
     let voice = name.to_string();
     let cwd = resolved;
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
-            if let Err(e) = copilot::warm_voice(&voice, bin, &cwd).await {
+            if let Err(e) = llm::warm_voice(&voice, bin, &cwd).await {
                 crate::log_err_here(&format!("{voice} 挂进程失败（{shown}）: {e}"));
             }
         });
@@ -163,7 +163,7 @@ pub(super) fn agent_list(ui: &UiState) -> String {
                 row.context = place.context.clone();
             }
         }
-        if ui.mounts.iter().any(|name| name == &row.name) && copilot::voice_ready(&row.name) {
+        if ui.mounts.iter().any(|name| name == &row.name) && llm::voice_ready(&row.name) {
             row.state = crate::agent::backends::READY.into();
         }
     }
@@ -239,7 +239,7 @@ pub(super) fn mount_agent(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientM
                 context: context.clone(),
             });
             if fresh {
-                let dir = voice_dir(ui, &name, &copilot::cwd());
+                let dir = voice_dir(ui, &name, &llm::cwd());
                 warm_mounted(&name, &dir);
             } else if cwd.is_some() {
                 ui.drop_voice = Some(name.clone());

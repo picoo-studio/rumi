@@ -1,6 +1,6 @@
 //! run log responsibility extracted from the event loop.
 
-use crate::agent::copilot;
+use crate::agent::llm;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -12,7 +12,7 @@ pub(super) struct RunLog {
 
 impl RunLog {
     pub(super) fn push(&mut self, line: &str) {
-        let line = copilot::one_line(line);
+        let line = llm::one_line(line);
         if !worth_log(&line) {
             return;
         }

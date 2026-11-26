@@ -206,7 +206,7 @@ fn same_turn(a: &Bubble, b: &Bubble) -> bool {
     }
     a.from == b.from
         && a.kind == b.kind
-        && (a.kind != Kind::Copilot || a.job_id == b.job_id)
+        && (a.kind != Kind::Llm || a.job_id == b.job_id)
         && a.scope == b.scope
         && a.peer == b.peer
         && a.ts.abs_diff(b.ts) <= CLUSTER
@@ -324,10 +324,10 @@ fn push_bubble(
     let own = head.from == ui.name;
     let name = if crate::protocol::is_rumi(&head.from) {
         RUMI.to_string()
-    } else if head.kind == Kind::Copilot && own {
-        "copilot".into()
-    } else if head.kind == Kind::Copilot {
-        format!("{}{AGENT_SEP}copilot", head.from)
+    } else if head.kind == Kind::Llm && own {
+        "llm".into()
+    } else if head.kind == Kind::Llm {
+        format!("{}{AGENT_SEP}llm", head.from)
     } else if own {
         String::new()
     } else {
@@ -384,7 +384,7 @@ fn push_bubble(
             super::attachments::display(&b.text, 0).0
         } else if b.phase == Phase::Error && b.text == STOPPED {
             if let Some(task) = bubble_task(ui, b) {
-                let title = crate::agent::copilot::one_line(&task.title);
+                let title = crate::agent::llm::one_line(&task.title);
                 format!("{STOPPED} · {title} [{}]", task.id)
             } else if let Some(job) = b.job_id.as_deref().filter(|job| !job.is_empty()) {
                 format!("{STOPPED} [{job}]")
@@ -777,11 +777,11 @@ fn quote_name(b: &Bubble) -> String {
     if b.kind == Kind::Sys || crate::protocol::is_rumi(&b.from) {
         return RUMI.to_string();
     }
-    if b.kind == Kind::Copilot {
+    if b.kind == Kind::Llm {
         return if b.from.is_empty() {
-            "copilot".into()
+            "llm".into()
         } else {
-            format!("{}{AGENT_SEP}copilot", b.from)
+            format!("{}{AGENT_SEP}llm", b.from)
         };
     }
     b.from.clone()
@@ -919,7 +919,7 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
         return None;
     }
     let mut names = Vec::with_capacity(ui.peers.len() + 3);
-    names.push("copilot".to_string());
+    names.push("llm".to_string());
     names.push("rumi".to_string());
     names.push(RUMI.to_string());
     if !ui.name.is_empty() {

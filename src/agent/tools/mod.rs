@@ -1,4 +1,4 @@
-//! 本地自定义工具。工作台在这里加工具，不必分叉 Copilot CLI。
+//! 本地自定义工具。工作台在这里加工具，不必分叉 LLM CLI。
 //!
 //! `session.create` 带上 [`advertised`]。CLI 回调 `external_tool.requested`
 //! （或旧协议 `tool.call`）时在这里执行，再由 copilot 模块回
@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::agent::perm::PermissionPolicy;
 
-/// 一个本地工具。`name` 用 `rumi_` 前缀，避免和 Copilot 内置工具撞名。
+/// 一个本地工具。`name` 用 `rumi_` 前缀，避免和 LLM 内置工具撞名。
 /// CLI 只接受 `^[a-zA-Z0-9_-]+$`；点号会让整次 `session.create` 失败。
 pub trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
@@ -131,7 +131,7 @@ impl ToolReply {
     }
 }
 
-/// Copilot CLI: `/^[a-zA-Z0-9_-]+$/`. Anything else fails the whole `session.create`.
+/// LLM CLI: `/^[a-zA-Z0-9_-]+$/`. Anything else fails the whole `session.create`.
 fn cli_name_ok(name: &str) -> bool {
     !name.is_empty()
         && name

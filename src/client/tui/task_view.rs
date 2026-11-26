@@ -96,7 +96,7 @@ pub(super) fn external_link_label(link: &crate::protocol::TaskExternalLink) -> S
         return label.to_string();
     }
     match link.kind.as_str() {
-        "copilot" => "Copilot 会话".into(),
+        "llm" => "LLM 会话".into(),
         "aide" => "AIDE 会话".into(),
         "pr" => {
             let id = link.r#ref.trim();

@@ -434,12 +434,12 @@ struct Board {
 
 fn board_row(record: &task::TaskRecord) -> BoardRow {
     let headline = if !record.progress_headline.trim().is_empty() {
-        crate::agent::copilot::one_line(record.progress_headline.trim())
+        crate::agent::llm::one_line(record.progress_headline.trim())
     } else {
         String::new()
     };
     let conclusion = if !record.progress_conclusion.trim().is_empty() {
-        crate::agent::copilot::one_line(record.progress_conclusion.trim())
+        crate::agent::llm::one_line(record.progress_conclusion.trim())
     } else {
         String::new()
     };
@@ -448,13 +448,13 @@ fn board_row(record: &task::TaskRecord) -> BoardRow {
     } else if !headline.is_empty() {
         headline.clone()
     } else if !record.result.trim().is_empty() {
-        crate::agent::copilot::one_line(record.result.trim())
+        crate::agent::llm::one_line(record.result.trim())
     } else {
         record.status.as_str().to_string()
     };
     BoardRow {
         id: record.id.clone(),
-        title: crate::agent::copilot::one_line(record.title.trim()),
+        title: crate::agent::llm::one_line(record.title.trim()),
         executor: execution_label(record),
         status: progress_status(record),
         headline,
@@ -628,7 +628,7 @@ pub(crate) fn continue_request(
             !id.is_empty()
                 && !id.contains(char::is_whitespace)
                 && match link.kind.as_str() {
-                    "copilot" => link.open == format!("copilot --resume {id}"),
+                    "llm" => link.open == format!("llm --resume {id}"),
                     "aide" => !id.contains("://"),
                     _ => false,
                 }
@@ -911,20 +911,20 @@ mod tests {
         record
             .external_links
             .push(crate::protocol::TaskExternalLink {
-                kind: "copilot".into(),
+                kind: "llm".into(),
                 r#ref: "fictional-job".into(),
                 open: "rumi jobs show fictional-job".into(),
-                label: "Copilot 续看".into(),
+                label: "LLM 续看".into(),
             });
         assert!(continue_request(&record, Some("fictional input")).is_err());
-        for kind in ["copilot", "aide"] {
+        for kind in ["llm", "aide"] {
             record
                 .external_links
                 .push(crate::protocol::TaskExternalLink {
                     kind: kind.into(),
                     r#ref: "fictional-session".into(),
-                    open: if kind == "copilot" {
-                        "copilot --resume fictional-session".into()
+                    open: if kind == "llm" {
+                        "llm --resume fictional-session".into()
                     } else {
                         "rumi aide show fictional-session --since 0".into()
                     },

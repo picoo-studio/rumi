@@ -7,7 +7,7 @@
 //! [`client::Client`] joins a hub that is already running (`rumi serve`).
 //! Phone clients use [`client::Join::chat`]: `agent = false`,
 //! `editor = false`, and `client_kind = phone`. Set [`client::Join::device`]
-//! to a stable label so a reconnect is the same client. Copilot and
+//! to a stable label so a reconnect is the same client. LLM and
 //! workspace edit stay on the desktop `rumi --edit` process.
 
 pub mod client;

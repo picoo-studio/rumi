@@ -6,7 +6,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::mention::prompt_text;
 use super::run_log::*;
-use crate::agent::copilot::{self, Ev, Opts};
+use crate::agent::llm::{self, Ev, Opts};
 use crate::agent::intent::{self, Intent};
 use crate::protocol::{ClientMsg, Image, Phase, Scope, ServerMsg, RUMI, STOPPED};
 
@@ -125,7 +125,7 @@ pub(super) async fn run_plain(
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
     if job.task && !job.chat && !job.foreground && !allow_tools {
-        finish(&net, &job, Err(copilot::EXECUTION_TOOLS_REQUIRED.into())).await;
+        finish(&net, &job, Err(llm::EXECUTION_TOOLS_REQUIRED.into())).await;
         return;
     }
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
@@ -180,7 +180,7 @@ pub(super) async fn run_plain(
             return;
         }
     };
-    let mut prompt = match copilot::prompt_for(
+    let mut prompt = match llm::prompt_for(
         &agent,
         job.scope,
         &job.asker,
@@ -243,7 +243,7 @@ pub(super) async fn run_rumi(
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
     if job.task && !job.chat && !job.foreground && (side || !seat_tools_enabled) {
-        finish(&net, &job, Err(copilot::EXECUTION_TOOLS_REQUIRED.into())).await;
+        finish(&net, &job, Err(llm::EXECUTION_TOOLS_REQUIRED.into())).await;
         return;
     }
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
@@ -347,7 +347,7 @@ async fn run_manual_continue(
     };
     let work = async {
         match request.kind.as_str() {
-            "copilot" => copilot::resume(&job.voice, &request.session_id, opts, tx, cancel).await,
+            "llm" => llm::resume(&job.voice, &request.session_id, opts, tx, cancel).await,
             "aide" => {
                 let client = match crate::aide::Client::configured() {
                     Ok(client) => client,
@@ -450,7 +450,7 @@ pub(super) async fn bot_turn(
     rec: Option<Arc<crate::agent::archive::Rec>>,
 ) {
     if job.task && !job.chat && !job.foreground && (side || !seat_tools_enabled) {
-        finish(net, job, Err(copilot::EXECUTION_TOOLS_REQUIRED.into())).await;
+        finish(net, job, Err(llm::EXECUTION_TOOLS_REQUIRED.into())).await;
         return;
     }
     let _ = net
@@ -536,7 +536,7 @@ fn resolve_rumi_tool_access(
         return Err("任务已授权代码执行，但目标执行席位未授权编辑能力".into());
     }
     if !seat_tools_enabled {
-        return Err(copilot::EXECUTION_TOOLS_REQUIRED.into());
+        return Err(llm::EXECUTION_TOOLS_REQUIRED.into());
     }
     Ok(true)
 }
@@ -648,7 +648,7 @@ pub(super) fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<Strin
             })?,
         );
     }
-    let prompt = copilot::prompt_for(
+    let prompt = llm::prompt_for(
         agent,
         job.scope,
         &job.asker,
@@ -818,11 +818,11 @@ pub(super) async fn drive(
     let voice = voice.to_string();
     let work = async move {
         if !voice.is_empty() {
-            copilot::run_voice(&voice, opts, ev_tx, cancel).await
+            llm::run_voice(&voice, opts, ev_tx, cancel).await
         } else if side {
-            copilot::run_side(opts, ev_tx, cancel).await
+            llm::run_side(opts, ev_tx, cancel).await
         } else {
-            copilot::run(opts, ev_tx, cancel).await
+            llm::run(opts, ev_tx, cancel).await
         }
     };
     let (res, _) = tokio::join!(work, forward);

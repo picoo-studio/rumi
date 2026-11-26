@@ -2386,14 +2386,14 @@ pub(super) mod tests {
         };
         let error = open_task_external_with(
             &mut ui,
-            "copilot --resume fictional-thread",
+            "llm --resume fictional-thread",
             ExternalOpenMode::Default,
             &ops,
         )
         .unwrap_err();
         assert_eq!(
             take_events(),
-            vec!["terminal_fail:copilot --resume fictional-thread".to_string()]
+            vec!["terminal_fail:llm --resume fictional-thread".to_string()]
         );
         assert_eq!(error, "fictional terminal missing");
     }

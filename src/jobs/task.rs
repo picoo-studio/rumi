@@ -319,10 +319,10 @@ fn auto_register_external_links(rec: &mut TaskRecord, ev: &JobEvent) {
         maybe_push_external_link(
             &mut rec.external_links,
             crate::protocol::TaskExternalLink {
-                kind: "copilot".into(),
+                kind: "llm".into(),
                 r#ref: reference,
                 open: format!("rumi jobs show {}", ev.id),
-                label: "Copilot 续看".into(),
+                label: "LLM 续看".into(),
             },
         );
     }
@@ -806,8 +806,8 @@ pub(crate) fn update_progress_brief(
     let mut rec = super::cache::fresh_record(data, id)
         .unwrap_or_else(|| load_disk(data, id))
         .ok_or_else(|| std::io::Error::other("任务不存在"))?;
-    let headline = crate::agent::copilot::one_line(headline.trim());
-    let conclusion = crate::agent::copilot::one_line(conclusion.trim());
+    let headline = crate::agent::llm::one_line(headline.trim());
+    let conclusion = crate::agent::llm::one_line(conclusion.trim());
     let changed = rec.progress_status != status
         || rec.progress_headline != headline
         || rec.progress_conclusion != conclusion;

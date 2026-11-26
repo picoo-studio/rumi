@@ -4,7 +4,7 @@ pub(crate) mod aide_poll;
 pub(crate) mod archive;
 pub(crate) mod backends;
 pub(crate) mod compact;
-pub(crate) mod copilot;
+pub(crate) mod llm;
 pub(crate) mod cron_wizard;
 pub(crate) mod intent;
 pub(crate) mod job_loop;

@@ -9,8 +9,8 @@ struct Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        copilot::drop_voice(&self.voice);
-        copilot::stop_bin(&self.dir.join("copilot.js"));
+        llm::drop_voice(&self.voice);
+        llm::stop_bin(&self.dir.join("copilot.js"));
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }

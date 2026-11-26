@@ -488,16 +488,16 @@ impl Inner {
             }
             return name.to_string();
         }
-        if action == "copilot_session" {
+        if action == "llm_session" {
             if let Some(id) = crate::jobs::task::owner(&self.data, job_id) {
                 if let Err(error) = crate::jobs::task::add_external_link(
                     &self.data,
                     &id,
                     crate::protocol::TaskExternalLink {
-                        kind: "copilot".into(),
+                        kind: "llm".into(),
                         r#ref: target.into(),
-                        open: format!("copilot --resume {target}"),
-                        label: "Copilot 会话".into(),
+                        open: format!("llm --resume {target}"),
+                        label: "LLM 会话".into(),
                     },
                 ) {
                     crate::log_err(&self.data, &error.to_string());

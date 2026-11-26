@@ -2548,7 +2548,7 @@ impl Inner {
                     self.settle(
                         job,
                         Phase::Error,
-                        format!("{}{message}", crate::agent::copilot::STARTUP_FAILED),
+                        format!("{}{message}", crate::agent::llm::STARTUP_FAILED),
                     );
                 }
                 return;
@@ -2594,7 +2594,7 @@ impl Inner {
                 format!(
                     "{} 正在处理（准备处理 {}；等待接通）",
                     shown_runner(self.jobs.get(id).unwrap()),
-                    crate::agent::copilot::one_line(text),
+                    crate::agent::llm::one_line(text),
                 ),
             );
         }
@@ -2842,7 +2842,7 @@ impl Inner {
             text = STOPPED.into();
         }
         if phase == Phase::Error
-            && text == crate::agent::copilot::EXECUTION_TOOLS_REQUIRED
+            && text == crate::agent::llm::EXECUTION_TOOLS_REQUIRED
             && !job.chat
             && !job.foreground
         {
@@ -2962,7 +2962,7 @@ impl Inner {
             self.promote(&job.runner);
             return;
         }
-        if phase == Phase::Error && full.starts_with(crate::agent::copilot::STARTUP_FAILED) {
+        if phase == Phase::Error && full.starts_with(crate::agent::llm::STARTUP_FAILED) {
             self.emit_terminal(&job, phase, full.clone());
             self.queue_review(&job, phase, &full);
             self.ack_review(&job);
@@ -4003,7 +4003,7 @@ impl Inner {
             return false;
         };
         let mut names = self.agents();
-        names.extend(["rumi".to_string(), "copilot".to_string()]);
+        names.extend(["rumi".to_string(), "llm".to_string()]);
         names.extend(self.mounts.keys().cloned());
         names.sort_by_key(|name| std::cmp::Reverse(name.len()));
         names.dedup();

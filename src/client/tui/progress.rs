@@ -39,7 +39,7 @@ fn visible(task: &Task, ui: &UiState) -> bool {
 }
 
 pub(super) fn managed(ui: &UiState, bubble: &Bubble) -> bool {
-    bubble.kind == Kind::Copilot
+    bubble.kind == Kind::Llm
         && bubble
             .job_id
             .as_deref()
@@ -66,7 +66,7 @@ pub(super) fn quiet(ui: &UiState, bubble: &Bubble) -> bool {
 
 fn current<'a>(ui: &'a UiState, task: &Task) -> Option<&'a Bubble> {
     ui.bubbles.iter().rev().find(|bubble| {
-        bubble.kind == Kind::Copilot
+        bubble.kind == Kind::Llm
             && bubble.job_id.as_deref() == Some(task.job_id.as_str())
             && bubble.scope == task.scope
             && bubble.peer == task.peer

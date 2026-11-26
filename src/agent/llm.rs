@@ -13,9 +13,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
+use crate::agent::local_model::{chat_completion, ChatConfig, ModelError};
 use crate::protocol::{validate_images, Image, Line, Scope, STOPPED};
 
-pub(crate) const STARTUP_FAILED: &str = "copilot 未就绪，任务未发送：";
+pub(crate) const STARTUP_FAILED: &str = "llm 未就绪，任务未发送：";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ev {
@@ -277,7 +278,7 @@ pub struct Opts {
     pub rec: Option<std::sync::Arc<crate::agent::archive::Rec>>,
 }
 
-/// One warm `copilot --headless --stdio`. Chat and full stay on separate processes.
+/// One warm `llm --headless --stdio`. Chat and full stay on separate processes.
 /// `--no-remote` was removed; passing it exits the process and closes stdout.
 pub fn server_args(full: bool) -> Vec<String> {
     let mut args = vec![
@@ -285,7 +286,7 @@ pub fn server_args(full: bool) -> Vec<String> {
         "--stdio".into(),
         "--no-auto-update".into(),
         "--model".into(),
-        "auto".into(), // Copilot Fusion 路由
+        "auto".into(), // LLM 路由
         "--log-level".into(),
         "none".into(),
     ];
@@ -618,13 +619,13 @@ pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
             let msg = data
                 .and_then(|d| d.get("message"))
                 .and_then(|x| x.as_str())
-                .unwrap_or("copilot 出错");
+                .unwrap_or("llm 出错");
             acc.err = Some(msg.to_string());
         }
         "result" => {
             if let Some(code) = v.get("exitCode").and_then(|x| x.as_i64()) {
                 if code != 0 && acc.err.is_none() {
-                    acc.err = Some(format!("copilot 退出 {code}"));
+                    acc.err = Some(format!("llm 退出 {code}"));
                 }
             }
         }
@@ -1362,6 +1363,9 @@ pub fn finish(acc: &Acc) -> Result<String, String> {
 }
 
 pub async fn warm(bin: PathBuf, full: bool) -> Result<(), String> {
+    if load_gateway_config_if_present()?.is_some() {
+        return Ok(());
+    }
     engine_for(&bin, full, None).await.map(|_| ())
 }
 
@@ -1394,6 +1398,9 @@ pub async fn run(
         return Err(STOPPED.into());
     }
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
+    if let Some(config) = load_gateway_config_if_present()? {
+        return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
+    }
     let started = Instant::now();
     let engine = engine_for(&opts.bin, opts.kind != "chat", opts.mcp_config.as_deref())
         .await
@@ -1409,7 +1416,11 @@ pub(crate) async fn resume(
     mut cancel: watch::Receiver<bool>,
 ) -> Result<String, String> {
     if session.trim().is_empty() {
-        return Err("Copilot 原会话 ID 为空；未新建会话".into());
+        return Err("LLM 原会话 ID 为空；未新建会话".into());
+    }
+    if let Some(config) = load_gateway_config_if_present()? {
+        let _ = voice;
+        return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
     }
     let started = Instant::now();
     let engine = if voice.is_empty() {
@@ -1447,6 +1458,9 @@ pub async fn run_side(
     }
     opts.allow_tools = false;
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
+    if let Some(config) = load_gateway_config_if_present()? {
+        return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
+    }
     let started = Instant::now();
     let key = side_key(&opts.bin, opts.mcp_config.as_deref());
     let engine = engine_for_key(&key, &opts.bin, false, None, opts.mcp_config.as_deref())
@@ -1467,6 +1481,11 @@ pub(crate) async fn compact(bin: PathBuf, cwd: PathBuf, prompt: String) -> Resul
         mcp_config: None,
         rec: None,
     };
+    if let Some(config) = load_gateway_config_if_present()? {
+        let (tx, _rx) = mpsc::channel(1);
+        let (_cancel, mut cancelled) = watch::channel(false);
+        return run_gateway_turn(&opts, &tx, &mut cancelled, &config).await;
+    }
     let (tx, mut rx) = mpsc::channel(32);
     let (_cancel, mut cancelled) = watch::channel(false);
     let run = async {
@@ -1486,7 +1505,7 @@ fn side_key(bin: &Path, mcp_config: Option<&str>) -> String {
     format!("side\0{}\0{}", bin.display(), mcp_fingerprint(mcp_config))
 }
 
-/// One copilot process per mounted agent. Does not share the chat engine.
+/// One llm process per mounted agent. Does not share the chat engine.
 pub async fn run_voice(
     voice: &str,
     opts: Opts,
@@ -1497,6 +1516,10 @@ pub async fn run_voice(
         return Err(STOPPED.into());
     }
     let _ = tx.send(Ev::Status("正在接通中".into())).await;
+    if let Some(config) = load_gateway_config_if_present()? {
+        let _ = voice;
+        return run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
+    }
     let started = Instant::now();
     let key = voice_key(voice, &opts.bin, &opts.cwd, opts.mcp_config.as_deref());
     let key = if opts.kind == "chat" {
@@ -1522,6 +1545,9 @@ pub async fn run_voice(
 }
 
 pub async fn warm_voice(voice: &str, bin: PathBuf, cwd: &Path) -> Result<(), String> {
+    if load_gateway_config_if_present()?.is_some() {
+        return Ok(());
+    }
     engine_for_key(
         &voice_key(voice, &bin, cwd, None),
         &bin,
@@ -1531,6 +1557,67 @@ pub async fn warm_voice(voice: &str, bin: PathBuf, cwd: &Path) -> Result<(), Str
     )
     .await
     .map(|_| ())
+}
+
+fn gateway_error(error: ModelError) -> String {
+    match error {
+        ModelError::TimedOut => "LLM 网关超时".into(),
+        ModelError::GatewayTimedOut { .. } => "LLM 网关超时".into(),
+        ModelError::HttpStatus(code) => format!("LLM 网关返回 HTTP {code}"),
+        ModelError::InvalidConfiguration(reason) => format!("LLM 配置无效：{reason}"),
+        ModelError::Unavailable(reason) => format!("LLM 不可用：{reason}"),
+        ModelError::InvalidResponse => "LLM 响应格式无效".into(),
+        ModelError::ResponseTooLarge => "LLM 响应过大".into(),
+    }
+}
+
+fn normalize_reply(content: &str) -> String {
+    let trimmed = content.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(text) = ["answer", "content", "text", "response", "result"]
+            .iter()
+            .find_map(|key| value.get(*key).and_then(Value::as_str))
+        {
+            let text = text.trim();
+            if !text.is_empty() {
+                return text.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn load_gateway_config_if_present() -> Result<Option<ChatConfig>, String> {
+    let Some(data) = crate::data_dir() else {
+        return Ok(None);
+    };
+    let path = data.join("llm.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&path).map_err(|error| format!("llm.json 读不了：{error}"))?;
+    let config = serde_json::from_slice::<ChatConfig>(&bytes)
+        .map_err(|error| format!("llm.json 格式不对：{error}"))?;
+    Ok(Some(config))
+}
+
+async fn run_gateway_turn(
+    opts: &Opts,
+    tx: &mpsc::Sender<Ev>,
+    cancel: &mut watch::Receiver<bool>,
+    config: &ChatConfig,
+) -> Result<String, String> {
+    if *cancel.borrow() {
+        return Err(STOPPED.into());
+    }
+    let messages = json!([
+        {"role":"system","content":"你是 rumi 的执行助手。输出可读结论，必要时给出下一步。"},
+        {"role":"user","content":opts.prompt}
+    ]);
+    let content = chat_completion(&config, messages).await.map_err(gateway_error)?;
+    let answer = normalize_reply(&content);
+    let _ = tx.send(Ev::Replace(answer.clone())).await;
+    Ok(answer)
 }
 
 pub fn drop_voice(voice: &str) {
@@ -1727,7 +1814,7 @@ async fn engine_for_key(
         } else {
             pool().lock().unwrap().remove(key);
             engine.kill();
-            return Err("copilot 已退出".into());
+            return Err("llm 已退出".into());
         }
     }
     Ok(engine)
@@ -1801,7 +1888,7 @@ fn fallback_token() -> Option<String> {
         }
     }
     let dir = crate::data_dir()?;
-    let t = std::fs::read_to_string(dir.join("copilot.token")).ok()?;
+    let t = std::fs::read_to_string(dir.join("llm.token")).ok()?;
     let t = t.trim();
     (!t.is_empty()).then(|| t.to_string())
 }
@@ -1845,12 +1932,12 @@ fn spawn_error_message(bin: &Path, cwd: Option<&Path>, error: &std::io::Error) -
         }
         if !is_executable_file(bin) {
             return format!(
-                "拉不起 copilot：找不到可执行文件 `{}`。请检查路径是否存在且可执行。",
+                "拉不起 llm：找不到可执行文件 `{}`。请检查路径是否存在且可执行。",
                 bin.display()
             );
         }
     }
-    format!("拉不起 copilot（{}）: {error}", bin.display())
+    format!("拉不起 llm（{}）: {error}", bin.display())
 }
 
 impl Engine {
@@ -1877,12 +1964,12 @@ impl Engine {
         if let Some(dir) = cwd {
             validate_spawn_cwd(dir)?;
             cmd.current_dir(dir);
-            if let Some(target) = crate::repo_policy::copilot_cargo_target(dir)? {
+            if let Some(target) = crate::repo_policy::llm_cargo_target(dir)? {
                 cmd.env("CARGO_TARGET_DIR", target);
             }
         }
-        // SSH 等拿不到钥匙串的会话里，copilot 读不到登录态。没设令牌变量时，
-        // 用数据目录里的 copilot.token（权限 600，只读不写日志）补上。
+        // SSH 等拿不到钥匙串的会话里，llm 读不到登录态。没设令牌变量时，
+        // 用数据目录里的 llm.token（权限 600，只读不写日志）补上。
         if let Some(tok) = fallback_token() {
             cmd.env("COPILOT_GITHUB_TOKEN", tok);
         }
@@ -1892,9 +1979,9 @@ impl Engine {
         }
         let mut child = cmd.spawn().map_err(|e| spawn_error_message(bin, cwd, &e))?;
         let pid = child.id();
-        let stdout = child.stdout.take().ok_or("copilot 没有 stdout")?;
-        let stderr = child.stderr.take().ok_or("copilot 没有 stderr")?;
-        let stdin = child.stdin.take().ok_or("copilot 没有 stdin")?;
+        let stdout = child.stdout.take().ok_or("llm 没有 stdout")?;
+        let stderr = child.stderr.take().ok_or("llm 没有 stderr")?;
+        let stdin = child.stdin.take().ok_or("llm 没有 stdin")?;
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let tail = stderr_buf.clone();
         tokio::spawn(async move { tail_stderr(stderr, tail).await });
@@ -1920,7 +2007,7 @@ impl Engine {
         tokio::spawn(async move {
             if let Err(e) = reader.clone().pump(stdout).await {
                 let err = watcher.annotate(e.clone());
-                crate::log_err_here(&format!("copilot: {err}"));
+                crate::log_err_here(&format!("llm: {err}"));
                 reader.fail_all(&e);
                 watcher.kill();
             }
@@ -1951,7 +2038,7 @@ impl Engine {
                 Err(err)
             }
             Err(_) => {
-                let err = engine.annotate("copilot 启动超时".into());
+                let err = engine.annotate("llm 启动超时".into());
                 engine.kill();
                 Err(err)
             }
@@ -1999,7 +2086,7 @@ impl Engine {
     }
 
     fn kill(&self) {
-        self.rpc.fail_all("copilot 已退出");
+        self.rpc.fail_all("llm 已退出");
         self.note_down();
         kill_pid(self.pid);
         if let Ok(mut child) = self.child.lock() {
@@ -2113,10 +2200,10 @@ impl Engine {
             }
             if !matches!(opts.kind, "chat" | "steer" | "compact") {
                 tx.send(Ev::ToolEvent {
-                    action: "copilot_session".into(),
+                    action: "llm_session".into(),
                     target: sid.clone(),
                     result: "已登记".into(),
-                }).await.map_err(|_| "Copilot 会话登记通道已断开；请求未发送")?;
+                }).await.map_err(|_| "LLM 会话登记通道已断开；请求未发送")?;
             }
             let _ = tx.send(Ev::Status("正在发送中".into())).await;
             self.session_request(
@@ -2518,7 +2605,7 @@ impl Rpc {
         }
         match rx.await {
             Ok(result) => result,
-            Err(_) => Err("copilot 没有回应".into()),
+            Err(_) => Err("llm 没有回应".into()),
         }
     }
 
@@ -2541,7 +2628,7 @@ impl Rpc {
             result
         })
         .await
-        .map_err(|error| format!("copilot 请求写入失败：{error}"))?
+        .map_err(|error| format!("llm 请求写入失败：{error}"))?
     }
 
     async fn pump(self: Arc<Self>, mut stdout: ChildStdout) -> Result<(), String> {
@@ -2583,7 +2670,7 @@ impl Rpc {
             let text = err
                 .get("message")
                 .and_then(|m| m.as_str())
-                .unwrap_or("copilot 出错");
+                .unwrap_or("llm 出错");
             let _ = tx.send(Err(text.to_string()));
         } else {
             let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
@@ -2726,7 +2813,7 @@ impl Rpc {
     }
 
     fn bridge_error(&self, sid: &str, error: &str) {
-        let reason = format!("Copilot tool bridge 错误（sessionId={sid}）：{error}");
+        let reason = format!("LLM tool bridge 错误（sessionId={sid}）：{error}");
         crate::log_err_here(&reason);
         if let Some(tx) = self.events.lock().unwrap().get(sid) {
             let _ = tx.send(json!({"type":"session.error",
@@ -2781,7 +2868,7 @@ impl Rpc {
     fn cause(&self) -> String {
         let c = self.cause.lock().unwrap().clone();
         if c.is_empty() {
-            "copilot 连接断了".into()
+            "llm 连接断了".into()
         } else {
             c
         }
@@ -2811,7 +2898,7 @@ async fn read_frame(r: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) -> Resu
         }
         buf.extend_from_slice(&tmp[..n]);
         if buf.len() > 8 * 1024 * 1024 {
-            return Err("copilot 帧过大".into());
+            return Err("llm 帧过大".into());
         }
     }
 }
@@ -2879,20 +2966,20 @@ fn kill_pid(pid: Option<u32>) {
 }
 
 pub fn which_bin() -> PathBuf {
-    std::env::var_os("RUMI_COPILOT_BIN")
+    std::env::var_os("RUMI_LLM_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("copilot"))
+        .unwrap_or_else(|| PathBuf::from("llm"))
 }
 
 fn resolve_spawn_bin(bin: &Path) -> Result<PathBuf, String> {
-    let configured = std::env::var_os("RUMI_COPILOT_BIN").map(PathBuf::from);
+    let configured = std::env::var_os("RUMI_LLM_BIN").map(PathBuf::from);
     if configured.as_deref() == Some(bin) {
         return resolve_configured_bin(bin);
     }
     if is_single_name(bin) {
         return resolve_single_name_with_fallback(bin).ok_or_else(|| {
             format!(
-                "拉不起 copilot：在 PATH、登录 shell 与常见安装位置中未找到 `{}`。已尝试：{}。请检查 PATH，或设置 RUMI_COPILOT_BIN 指向可执行文件。",
+                "拉不起 llm：在 PATH、登录 shell 与常见安装位置中未找到 `{}`。已尝试：{}。请检查 PATH，或设置 RUMI_LLM_BIN 指向可执行文件。",
                 bin.display(),
                 attempted_locations(bin).join("；")
             )
@@ -2902,7 +2989,7 @@ fn resolve_spawn_bin(bin: &Path) -> Result<PathBuf, String> {
         return Ok(bin.to_path_buf());
     }
     Err(format!(
-        "拉不起 copilot：找不到可执行文件 `{}`。请检查路径是否存在且可执行。",
+        "拉不起 llm：找不到可执行文件 `{}`。请检查路径是否存在且可执行。",
         bin.display()
     ))
 }
@@ -2911,7 +2998,7 @@ fn resolve_configured_bin(bin: &Path) -> Result<PathBuf, String> {
     if is_single_name(bin) {
         return resolve_single_name_with_fallback(bin).ok_or_else(|| {
             format!(
-                "拉不起 copilot：RUMI_COPILOT_BIN=`{}` 在 PATH、登录 shell 与常见安装位置中未找到可执行文件。已尝试：{}。请检查该变量或 PATH。",
+                "拉不起 llm：RUMI_LLM_BIN=`{}` 在 PATH、登录 shell 与常见安装位置中未找到可执行文件。已尝试：{}。请检查该变量或 PATH。",
                 bin.display(),
                 attempted_locations(bin).join("；")
             )
@@ -2921,7 +3008,7 @@ fn resolve_configured_bin(bin: &Path) -> Result<PathBuf, String> {
         return Ok(bin.to_path_buf());
     }
     Err(format!(
-        "拉不起 copilot：RUMI_COPILOT_BIN 指向的可执行文件不存在或不可执行：`{}`。请检查该路径，或移除该变量后使用 PATH 中的 copilot。",
+        "拉不起 llm：RUMI_LLM_BIN 指向的可执行文件不存在或不可执行：`{}`。请检查该路径，或移除该变量后使用 PATH 中的 llm。",
         bin.display()
     ))
 }
@@ -3152,9 +3239,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_continue_copilot_resumes_exact_session_never_creates_or_deletes() {
+    async fn manual_continue_llm_resumes_exact_session_never_creates_or_deletes() {
         let dir = crate::test_util::scratch();
-        let path = dir.join("fictional-copilot.js");
+        let path = dir.join("fictional-llm.js");
         let script = format!(
             "{}{}",
             test_node_shebang(),
@@ -3234,7 +3321,7 @@ process.stdin.on("data", c => {
         .unwrap();
         assert!(result.contains("fictional conclusion"));
         assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(event,
-            Ev::ToolEvent { action, target, .. } if action == "copilot_session" && target == "fictional-original-session")));
+            Ev::ToolEvent { action, target, .. } if action == "llm_session" && target == "fictional-original-session")));
         engine.kill();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3242,7 +3329,7 @@ process.stdin.on("data", c => {
     #[tokio::test]
     async fn many_tool_steps_finish_in_one_execution() {
         let dir = crate::test_util::scratch();
-        let path = dir.join("fictional-copilot.js");
+        let path = dir.join("fictional-llm.js");
         let script = format!(
             "{}{}",
             test_node_shebang(),

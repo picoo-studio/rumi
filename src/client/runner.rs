@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use super::execution::{finish, job_in_clear, run_plain, run_rumi, JobReq};
 use super::run_log::RunLog;
 use super::ClientOpts;
-use crate::agent::{backends, copilot};
+use crate::agent::{backends, llm};
 use crate::protocol::{ClientKind, ClientMsg, Scope, ServerMsg, RUMI};
 use crate::wire::{read_msg, skippable_frame};
 
@@ -138,8 +138,8 @@ pub(crate) async fn run(mut opts: ClientOpts) -> Result<(), Box<dyn std::error::
     let lock = instance_lock(&opts.data)?;
     let _runtime = crate::device_state::Registration::new(&opts.data, "runner")?;
     crate::agent::tools::devices::configure(&opts.host, opts.port, &opts.token);
-    let bin = copilot::which_bin();
-    let cwd = copilot::cwd();
+    let bin = llm::which_bin();
+    let cwd = llm::cwd();
     let (stop, mut stopped) = watch::channel(false);
     let signals = tokio::spawn(async move {
         let result = wait_stop().await;
@@ -512,7 +512,7 @@ async fn connection_once(
     let (net, mut outgoing) = mpsc::channel(64);
     let _reporter = crate::device_state::report(opts.data.clone(), cwd.to_path_buf(), net.clone());
     let mut running = Running::new();
-    let mut pulses = copilot::subscribe_voices();
+    let mut pulses = llm::subscribe_voices();
     let mut activation_tick = tokio::time::interval(Duration::from_secs(1));
     let _drain_receipt = crate::update::DrainReceipt::new(&opts.data)?;
     let mut drain_request = None;
@@ -759,7 +759,7 @@ async fn connection_once(
                             let bin = bin.to_path_buf();
                             let cwd = cwd.to_path_buf();
                             running.tasks.spawn(async move {
-                                let (summary, error) = match copilot::compact(bin, cwd, prompt).await {
+                                let (summary, error) = match llm::compact(bin, cwd, prompt).await {
                                     Ok(summary) => (summary, String::new()),
                                     Err(error) => (String::new(), error),
                                 };

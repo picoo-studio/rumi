@@ -161,7 +161,7 @@ fn blocked(
 pub(crate) async fn wait(
     request: &Request,
     marker: &Value,
-    tx: &mpsc::Sender<super::copilot::Ev>,
+    tx: &mpsc::Sender<super::llm::Ev>,
 ) -> Result<WaitResult, String> {
     let bridge = crate::aide::Client::configured().map_err(|error| error.to_string())?;
     wait_with_bridge(request, marker, tx, bridge).await
@@ -290,7 +290,7 @@ async fn hub_poll_with_client(
 async fn wait_with_bridge(
     request: &Request,
     marker: &Value,
-    tx: &mpsc::Sender<super::copilot::Ev>,
+    tx: &mpsc::Sender<super::llm::Ev>,
     bridge: crate::aide::Client,
 ) -> Result<WaitResult, String> {
     let started = Instant::now();
@@ -380,7 +380,7 @@ async fn expired(
     marker: &Value,
     request: &Request,
     receipt: &mut Receipt,
-    tx: &mpsc::Sender<super::copilot::Ev>,
+    tx: &mpsc::Sender<super::llm::Ev>,
 ) -> Result<WaitResult, String> {
     receipt.outcome = "timeout".into();
     emit(tx, receipt).await?;
@@ -396,8 +396,8 @@ async fn expired(
     )?))
 }
 
-async fn emit(tx: &mpsc::Sender<super::copilot::Ev>, receipt: &Receipt) -> Result<(), String> {
-    tx.send(super::copilot::Ev::ToolEvent {
+async fn emit(tx: &mpsc::Sender<super::llm::Ev>, receipt: &Receipt) -> Result<(), String> {
+    tx.send(super::llm::Ev::ToolEvent {
         action: "AIDE等待".into(),
         target: receipt.session_id.clone(),
         result: serde_json::to_string(receipt).map_err(|error| error.to_string())?,

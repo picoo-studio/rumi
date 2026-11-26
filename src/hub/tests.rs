@@ -554,16 +554,16 @@ async fn progress_updates_live_task_and_only_result_reaches_history() {
     })
     .await;
     assert!(matches!(thinking, ServerMsg::Prog { text, .. } if text == "正在读文件中"));
-    let mut acc = crate::agent::copilot::Acc::default();
+    let mut acc = crate::agent::llm::Acc::default();
     let mut events = Vec::new();
     for line in [
         r#"{"type":"assistant.message","data":{"content":"已定位输入框问题，保留现有协议"}}"#,
         r#"{"type":"tool.execution_start","data":{"toolName":"edit"}}"#,
     ] {
-        crate::agent::copilot::feed(&mut acc, line, &mut events);
+        crate::agent::llm::feed(&mut acc, line, &mut events);
     }
     for event in events {
-        if let crate::agent::copilot::Ev::Milestone(text) = event {
+        if let crate::agent::llm::Ev::Milestone(text) = event {
             a.send(&ClientMsg::Prog {
                 job_id: job_id.clone(),
                 scope: Scope::Room,

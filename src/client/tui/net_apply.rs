@@ -303,7 +303,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             }
             if phase == Phase::Error && text == "断线取消" {
                 if let Some(i) = ui.bubbles.iter().rposition(|b| {
-                    b.kind == Kind::Copilot && b.job_id.as_deref() == Some(job_id.as_str())
+                    b.kind == Kind::Llm && b.job_id.as_deref() == Some(job_id.as_str())
                 }) {
                     let mut bubble = ui.bubbles.remove(i);
                     if !bubble.text.is_empty() {
@@ -324,7 +324,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 note_unread(ui, scope, peer.as_deref());
             }
             if let Some(i) = ui.bubbles.iter().rposition(|b| {
-                b.kind == Kind::Copilot && b.job_id.as_deref() == Some(job_id.as_str())
+                b.kind == Kind::Llm && b.job_id.as_deref() == Some(job_id.as_str())
             }) {
                 let mut settled = false;
                 let b = &mut ui.bubbles[i];
@@ -377,7 +377,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                     job_id: Some(job_id),
                     scope,
                     peer,
-                    kind: Kind::Copilot,
+                    kind: Kind::Llm,
                     from: runner,
                     text: if matches!(phase, Phase::Thinking | Phase::Note) {
                         String::new()

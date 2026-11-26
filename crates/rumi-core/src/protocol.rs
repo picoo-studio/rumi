@@ -14,7 +14,7 @@ pub fn is_rumi(name: &str) -> bool {
     } else {
         name
     };
-    matches!(name, RUMI | "rumi" | "copilot")
+    matches!(name, RUMI | "rumi" | "llm")
 }
 
 /// Old desktop retry captions are presentation, not a new task body.
@@ -372,7 +372,7 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         session: String,
     },
-    /// Sync the login user's Copilot MCP configuration with the hub.
+    /// Sync the login user's LLM MCP configuration with the hub.
     /// The config is never written to chat or task logs.
     McpConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]

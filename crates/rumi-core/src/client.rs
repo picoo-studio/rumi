@@ -2,7 +2,7 @@
 //!
 //! Chat-only callers join with [`Join::chat`]. That sets `agent` and `editor`
 //! to false, so the phone does not register a copilot and does not take the
-//! workspace. The desktop `rumi --edit` client still owns Copilot.
+//! workspace. The desktop `rumi --edit` client still owns LLM.
 
 use std::io::{self, ErrorKind};
 
@@ -16,7 +16,7 @@ use crate::wire::{read_msg, skippable_frame, write_msg};
 
 const OUT_CAP: usize = 32;
 
-/// Who is joining, and whether this process may run Copilot or edit.
+/// Who is joining, and whether this process may run LLM or edit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Join {
     pub name: String,
@@ -230,7 +230,7 @@ impl Client {
     }
 
     /// Any client message, including `Prog`, `Grant`, `Mount`, and `Rumi`.
-    /// Phone UIs should not send those. Copilot stays on the desktop client.
+    /// Phone UIs should not send those. LLM stays on the desktop client.
     pub async fn send(&self, msg: ClientMsg) -> io::Result<()> {
         self.tx.send(msg).await.map_err(|_| closed())
     }
