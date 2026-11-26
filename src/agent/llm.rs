@@ -2141,7 +2141,7 @@ impl Drop for Unlisten<'_> {
 }
 
 fn fallback_token() -> Option<String> {
-    for k in ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
+    for k in ["RUMI_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
         if std::env::var_os(k).is_some_and(|v| !v.is_empty()) {
             return None;
         }
@@ -2230,7 +2230,7 @@ impl Engine {
         // SSH 等拿不到钥匙串的会话里，llm 读不到登录态。没设令牌变量时，
         // 用数据目录里的 llm.token（权限 600，只读不写日志）补上。
         if let Some(tok) = fallback_token() {
-            cmd.env("COPILOT_GITHUB_TOKEN", tok);
+            cmd.env("RUMI_GITHUB_TOKEN", tok);
         }
         #[cfg(unix)]
         {

@@ -848,7 +848,7 @@ pub(crate) fn mcp_config_path(data: &Path) -> PathBuf {
 
 pub(crate) fn prepare_mcp_config(data: &Path) -> Result<Option<String>, String> {
     let target = mcp_config_path(data);
-    let source = std::env::var_os("COPILOT_MCP_CONFIG")
+    let source = std::env::var_os("RUMI_MCP_CONFIG")
         .map(PathBuf::from)
         .filter(|path| path.is_file())
         .or_else(|| {
@@ -927,7 +927,7 @@ fn validate_mcp_config(config: &str) -> Result<(), String> {
 }
 
 pub(crate) fn managed_mcp_config_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("COPILOT_MCP_CONFIG").map(PathBuf::from) {
+    if let Some(path) = std::env::var_os("RUMI_MCP_CONFIG").map(PathBuf::from) {
         return Some(path);
     }
     if let Some(data) = crate::data_dir() {

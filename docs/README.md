@@ -1,6 +1,6 @@
 # 项目范围与设计
 
-当前范围：聊天、Copilot 任务执行与控制、多设备 runner、AIDE 和业务定时任务。
+当前范围：聊天、agent 任务执行与控制、多设备 runner、AIDE 和业务定时任务。
 本地 workflow / 离线模型工作流实验和独立 audit 审核校准已移除；历史数据保留。
 
 - [任务卡](plan/task-card.md)
@@ -28,5 +28,5 @@ rumi prefs add fiction-pilot "图标与文字保持对齐" --when "月影界面"
 匹配结果作为独立动态偏好块保留全文，不占房间最近消息预算，也不进入固定身份前缀。
 执行日志 `log/t/` 的 `preferences` 节记录实际注入的 `ids`、`tokens` 和
 `token_method=chars_div_ceil_4`（含整个偏好块的估算，非模型计费值）；空选择记录零。
-Copilot 的 `prompt_token_sections.preferences` 另记录该动态分节的内容估算。
+agent 的 `prompt_token_sections.preferences` 另记录该动态分节的内容估算。
 档案损坏会明确报错，不静默跳过。

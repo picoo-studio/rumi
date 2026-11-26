@@ -7,7 +7,7 @@ name = "rumi"
 version = "0.1.1"
 edition = "2021"
 publish = false
-description = "Multi-client chat room that drives a persistent local Copilot server"
+description = "Multi-client chat room that drives a persistent local agent (LLM + rig + built-in tools)"
 
 [[bin]]
 name = "rumi"
