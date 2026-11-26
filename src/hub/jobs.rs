@@ -817,7 +817,8 @@ impl Inner {
         let id = job.id.clone();
         let local_device = job.execution_device.clone();
         let event_tx = self.local_job_tx.clone();
-        let session_key = crate::agent::rig_memory::history_key(scope, &asker, to.as_deref(), &runner);
+        let session_key =
+            crate::agent::rig_memory::history_key(scope, &asker, to.as_deref(), &runner);
         let tool_auth = crate::agent::tool_auth::Runtime::new({
             let event_tx = event_tx.clone();
             let asker = asker.clone();
@@ -852,7 +853,7 @@ impl Inner {
                 images,
                 prompt_log: None,
                 kind: "chat",
-                allow_tools: false,
+                allow_tools: true,
                 mcp_config,
                 rec,
                 source_device,

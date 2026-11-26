@@ -101,19 +101,18 @@ pub(crate) fn tool_exists_in_system(name: &str) -> bool {
 }
 
 pub(crate) fn advertised_rig_for_session(
-    kind: &str,
+    _kind: &str,
     allow_tools: bool,
     cwd: &Path,
     session_tools: &std::collections::HashSet<String>,
 ) -> Vec<DynamicTool> {
-    let mut tools = advertised_rig_for_at(&current_policy(), Some(cwd));
-    if !allow_tools || matches!(kind, "chat" | "compact" | "steer") {
-        tools.retain(|tool| {
-            tool.name().as_str() != "shell"
-                && (tool.name().as_str() != "rumi_aide" || session_tools.contains("rumi_aide"))
-        });
-    }
-    tools
+    advertised_rig_for_session_with_policy(
+        &current_policy(),
+        _kind,
+        allow_tools,
+        cwd,
+        session_tools,
+    )
 }
 
 /// `session.create` 用的 `tools` 数组。空数组表示策略一个都没放行。
@@ -149,6 +148,20 @@ pub fn advertised_rig_for(policy: &dyn PermissionPolicy) -> Vec<DynamicTool> {
 fn advertised_rig_for_at(policy: &dyn PermissionPolicy, cwd: Option<&Path>) -> Vec<DynamicTool> {
     let mut tools = rig_tools_for(&core_builtin().tools, policy);
     tools.extend(coding_tools_for(policy, cwd));
+    tools
+}
+
+fn advertised_rig_for_session_with_policy(
+    policy: &dyn PermissionPolicy,
+    _kind: &str,
+    allow_tools: bool,
+    cwd: &Path,
+    session_tools: &std::collections::HashSet<String>,
+) -> Vec<DynamicTool> {
+    let mut tools = advertised_rig_for_at(policy, Some(cwd));
+    if !allow_tools {
+        tools.retain(|tool| session_tools.contains(tool.name().as_str()));
+    }
     tools
 }
 
@@ -553,28 +566,58 @@ mod tests {
     }
 
     #[test]
-    fn session_modes_do_not_expose_new_tools_when_disabled() {
+    fn session_modes_follow_allow_tools_and_session_authorization() {
         let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let enabled: HashSet<_> = advertised_rig_for_session("bot", true, cwd, &HashSet::new())
-            .into_iter()
-            .map(|tool| tool.name().to_string())
-            .collect();
+        let enabled: HashSet<_> = advertised_rig_for_session_with_policy(
+            &crate::agent::perm::Policy::AllowAll,
+            "chat",
+            true,
+            cwd,
+            &HashSet::new(),
+        )
+        .into_iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
         assert!(enabled.contains("rumi_aide"));
         assert!(enabled.contains("shell"));
-        for (kind, allowed) in [
-            ("chat", true),
-            ("compact", true),
-            ("steer", true),
-            ("bot", false),
-        ] {
-            let names: HashSet<_> = advertised_rig_for_session(kind, allowed, cwd, &HashSet::new())
-                .into_iter()
-                .map(|tool| tool.name().to_string())
-                .collect();
-            assert!(!names.contains("rumi_aide"));
-            assert!(!names.contains("shell"));
-        }
-        let names: HashSet<_> = advertised_rig_for_session(
+        let chat: HashSet<_> = advertised_rig_for_session_with_policy(
+            &crate::agent::perm::Policy::AllowAll,
+            "chat",
+            true,
+            cwd,
+            &HashSet::new(),
+        )
+        .into_iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+        assert!(chat.contains("rumi_aide"));
+        assert!(chat.contains("shell"));
+        let bot: HashSet<_> = advertised_rig_for_session_with_policy(
+            &crate::agent::perm::Policy::AllowAll,
+            "bot",
+            true,
+            cwd,
+            &HashSet::new(),
+        )
+        .into_iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+        assert!(bot.contains("rumi_aide"));
+        assert!(bot.contains("shell"));
+        let disabled: HashSet<_> = advertised_rig_for_session_with_policy(
+            &crate::agent::perm::Policy::AllowAll,
+            "chat",
+            false,
+            cwd,
+            &HashSet::new(),
+        )
+        .into_iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+        assert!(!disabled.contains("rumi_aide"));
+        assert!(!disabled.contains("shell"));
+        let session_only: HashSet<_> = advertised_rig_for_session_with_policy(
+            &crate::agent::perm::Policy::AllowAll,
             "chat",
             false,
             cwd,
@@ -583,7 +626,23 @@ mod tests {
         .into_iter()
         .map(|tool| tool.name().to_string())
         .collect();
+        assert!(session_only.contains("rumi_aide"));
+        assert!(!session_only.contains("shell"));
+    }
+
+    #[test]
+    fn session_listing_respects_explicit_policy_allowlist() {
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let policy = crate::agent::perm::Policy::AllowList {
+            patterns: vec!["read".into(), "rumi_aide".into()],
+        };
+        let names: HashSet<_> =
+            advertised_rig_for_session_with_policy(&policy, "chat", true, cwd, &HashSet::new())
+                .into_iter()
+                .map(|tool| tool.name().to_string())
+                .collect();
         assert!(names.contains("rumi_aide"));
+        assert!(names.contains("read"));
         assert!(!names.contains("shell"));
     }
 

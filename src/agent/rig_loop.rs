@@ -226,13 +226,6 @@ async fn handle_unknown_tool_call(
     let PromptError::UnknownToolCall { tool_name, .. } = error else {
         return None;
     };
-    if tool_name == "shell"
-        && (!opts.allow_tools || matches!(opts.kind, "chat" | "compact" | "steer"))
-    {
-        return Some(UnknownToolNext::RetryWithFeedback(
-            "当前模式不允许使用 shell，请不要调用它。".into(),
-        ));
-    }
     let policy = crate::agent::perm::load(crate::data_dir());
     let state = classify_unknown_tool(
         policy.allow(tool_name),
@@ -571,5 +564,25 @@ mod tests {
         };
         assert!(missing_feedback.contains("当前系统没有工具"));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn shell_unknown_call_uses_unified_classification_feedback() {
+        crate::agent::tool_auth::clear_all();
+        let opts = test_opts();
+        let (_tx, mut cancel) = watch::channel(false);
+        let mut session_tools = HashSet::new();
+        let next = handle_unknown_tool_call(
+            &unknown_error("shell"),
+            &opts,
+            &mut cancel,
+            "room",
+            &mut session_tools,
+        )
+        .await;
+        let Some(UnknownToolNext::RetryWithFeedback(feedback)) = next else {
+            panic!("expected retry feedback for shell");
+        };
+        assert!(!feedback.contains("当前模式不允许使用 shell"));
     }
 }

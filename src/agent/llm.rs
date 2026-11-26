@@ -2845,8 +2845,7 @@ fn prompt_token_breakdown(prompt: &str) -> PromptTokenBreakdown {
 }
 
 fn turn_params(sid: &str, opts: &Opts) -> Value {
-    let allow_tools = opts.allow_tools && !matches!(opts.kind, "chat" | "compact" | "steer");
-    let mut params = create_params(sid, &opts.cwd, allow_tools);
+    let mut params = create_params(sid, &opts.cwd, opts.allow_tools);
     let (identity, _) = crate::agent::prompt::split_turn(&opts.prompt);
     if !identity.is_empty() {
         params["systemMessage"] = if opts.kind == "chat" {
@@ -3617,6 +3616,36 @@ mod tests {
     #[tokio::test]
     async fn mock_bin_returns_pong() {
         mock_turn(false, false).await;
+    }
+
+    #[test]
+    fn turn_params_chat_respects_allow_tools_flag() {
+        let cwd = std::env::current_dir().unwrap();
+        let mut opts = Opts {
+            bin: PathBuf::from("fictional"),
+            cwd,
+            prompt: "hello".into(),
+            images: Vec::new(),
+            prompt_log: None,
+            kind: "chat",
+            allow_tools: true,
+            mcp_config: None,
+            rec: None,
+            source_device: String::new(),
+            source_role: String::new(),
+            source_job_id: None,
+            history_key: String::new(),
+            history_peer: String::new(),
+            asker: String::new(),
+            runner: String::new(),
+            gateway_diag: None,
+            tool_auth: None,
+        };
+        let enabled = turn_params("fictional-session", &opts);
+        assert!(enabled.get("availableTools").is_none());
+        opts.allow_tools = false;
+        let disabled = turn_params("fictional-session", &opts);
+        assert_eq!(disabled["availableTools"], json!([]));
     }
 
     #[tokio::test]

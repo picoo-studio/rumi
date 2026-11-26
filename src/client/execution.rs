@@ -498,7 +498,13 @@ fn resolve_rumi_tool_access(
     seat_can_edit: bool,
     seat_tools_enabled: bool,
 ) -> Result<bool, String> {
-    if chat || job.foreground || !(job.edit || job.task) {
+    if job.foreground {
+        return Ok(false);
+    }
+    if chat {
+        return Ok(seat_tools_enabled);
+    }
+    if !(job.edit || job.task) {
         return Ok(false);
     }
     if job.edit && !seat_can_edit {
@@ -694,7 +700,7 @@ pub(super) fn packed(
         prompt_log: None,
         images: Vec::new(),
         kind,
-        allow_tools: !matches!(kind, "steer" | "compact" | "chat"),
+        allow_tools: !matches!(kind, "steer" | "compact"),
         mcp_config: None,
         rec,
         source_device: String::new(),
@@ -900,6 +906,35 @@ pub(super) fn prog_with_diag(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn sample_job() -> JobReq {
+        JobReq {
+            job_id: "fictional-job".into(),
+            runner: "rumi".into(),
+            scope: Scope::Room,
+            asker: "fictional-user".into(),
+            to: None,
+            text: "hello".into(),
+            mcp_config: None,
+            images: Vec::new(),
+            transcript: Vec::new(),
+            edit: false,
+            rumi: false,
+            review: false,
+            reissue: false,
+            voice: String::new(),
+            prior: String::new(),
+            duty: String::new(),
+            chat: false,
+            task: false,
+            foreground: false,
+            context_state: None,
+            execution_device: String::new(),
+            execution_role: String::new(),
+        }
+    }
+
     #[test]
     fn rebind_task_aide_session_updates_task_record() {
         let data = crate::test_util::scratch();
@@ -920,5 +955,57 @@ mod tests {
                 && link.open == "rumi aide show fictional-session --since 0"
         }));
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn packed_chat_defaults_to_tool_enabled() {
+        let opts = packed(
+            std::path::PathBuf::from("fictional-bin"),
+            std::path::PathBuf::from("."),
+            "hello".into(),
+            "chat",
+            None,
+        );
+        assert!(opts.allow_tools);
+        assert!(
+            packed(
+                std::path::PathBuf::from("fictional-bin"),
+                std::path::PathBuf::from("."),
+                "hello".into(),
+                "compact",
+                None,
+            )
+            .allow_tools
+                == false
+        );
+        assert!(
+            packed(
+                std::path::PathBuf::from("fictional-bin"),
+                std::path::PathBuf::from("."),
+                "hello".into(),
+                "steer",
+                None,
+            )
+            .allow_tools
+                == false
+        );
+    }
+
+    #[test]
+    fn resolve_rumi_tool_access_keeps_chat_and_guards_foreground() {
+        let mut job = sample_job();
+        assert_eq!(
+            resolve_rumi_tool_access(&job, true, true, true).unwrap(),
+            true
+        );
+        assert_eq!(
+            resolve_rumi_tool_access(&job, true, true, false).unwrap(),
+            false
+        );
+        job.foreground = true;
+        assert_eq!(
+            resolve_rumi_tool_access(&job, true, true, true).unwrap(),
+            false
+        );
     }
 }
