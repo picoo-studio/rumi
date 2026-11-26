@@ -12,7 +12,7 @@ pub(super) fn name_file() -> Option<PathBuf> {
     Some(base.join("rumi").join("name"))
 }
 
-pub(super) fn saved_name() -> Option<String> {
+pub(crate) fn saved_name() -> Option<String> {
     let text = std::fs::read_to_string(name_file()?).ok()?;
     let name = text.trim();
     valid_name(name).then(|| name.to_string())

@@ -15,6 +15,10 @@ pub(crate) mod term_uri;
 pub(crate) mod theme;
 pub(crate) mod tui;
 
+pub(crate) fn saved_name() -> Option<String> {
+    identity::saved_name()
+}
+
 pub struct ClientOpts {
     pub host: String,
     pub port: u16,
