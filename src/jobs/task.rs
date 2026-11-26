@@ -1566,31 +1566,10 @@ pub fn record_tool_event(
     let target = target.trim();
     let result = result.trim();
     if !safe(job_id)
-        || !matches!(
-            action,
-            "待办同步"
-                | "数据操作"
-                | "子代理派发"
-                | "子代理状态核对"
-                | "子代理协调"
-                | "网络取证"
-                | "界面检查"
-                | "浏览器检查"
-                | "测试"
-                | "检查/测试"
-                | "读取文件"
-                | "检索"
-                | "修改"
-                | "修改文件"
-                | "执行"
-                | "执行命令"
-                | "查询资料"
-                | "调用"
-                | "工具执行"
-        )
+        || !tool_event_action_valid(action)
         || target.chars().count() > 96
         || target.chars().any(char::is_control)
-        || !matches!(result, "过" | "失败" | "未确认")
+        || tool_event_result_kind(result).is_none()
     {
         return Err("任务工具事件字段不合法".into());
     }
@@ -1630,13 +1609,20 @@ pub fn record_tool_event(
         return Ok(());
     }
     let n = rec.events.last().map_or(1, |step| step.n.saturating_add(1));
-    let success = matches!(event.result.as_str(), "过" | "完成");
+    let success = matches!(
+        tool_event_result_kind(&event.result),
+        Some(ToolEventResultKind::Success)
+    );
+    let failed = matches!(
+        tool_event_result_kind(&event.result),
+        Some(ToolEventResultKind::Failed)
+    );
     rec.events.push(TaskStep {
         n,
         title: event_title(&event),
         status: if success {
             StepStatus::Done
-        } else if event.result == "失败" {
+        } else if failed {
             StepStatus::Failed
         } else {
             StepStatus::Pending
@@ -1666,6 +1652,73 @@ fn event_title(event: &ToolEvent) -> String {
 
 fn event_summary(event: &ToolEvent) -> String {
     event.result.clone()
+}
+
+fn tool_event_action_valid(action: &str) -> bool {
+    if action.is_empty() || action.chars().count() > 48 || action.chars().any(char::is_control) {
+        return false;
+    }
+    if matches!(
+        action,
+        "待办同步"
+            | "数据操作"
+            | "子代理派发"
+            | "子代理状态核对"
+            | "子代理协调"
+            | "网络取证"
+            | "界面检查"
+            | "浏览器检查"
+            | "测试"
+            | "检查/测试"
+            | "读取文件"
+            | "检索"
+            | "修改"
+            | "修改文件"
+            | "执行"
+            | "执行命令"
+            | "查询资料"
+            | "调用"
+            | "工具执行"
+    ) {
+        return true;
+    }
+    action.chars().all(|ch| {
+        ch.is_ascii_alphanumeric()
+            || ch.is_ascii_punctuation()
+            || ('\u{4e00}'..='\u{9fff}').contains(&ch)
+            || ch == ' '
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolEventResultKind {
+    Success,
+    Failed,
+    Pending,
+}
+
+fn tool_event_result_kind(result: &str) -> Option<ToolEventResultKind> {
+    match result {
+        "过" | "过，已截断" | "完成" => Some(ToolEventResultKind::Success),
+        "失败" => Some(ToolEventResultKind::Failed),
+        "未确认" => Some(ToolEventResultKind::Pending),
+        _ => {
+            let has_ms = result
+                .strip_suffix("）")
+                .and_then(|text| text.rsplit_once('（'))
+                .is_some_and(|(_, suffix)| suffix.ends_with("ms"));
+            if !has_ms {
+                return None;
+            }
+            if result.starts_with("完成（") {
+                Some(ToolEventResultKind::Success)
+            } else if result.starts_with("失败（") {
+                Some(ToolEventResultKind::Failed)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn read_tool_events(data: &Path, job_id: &str) -> Vec<ToolEvent> {

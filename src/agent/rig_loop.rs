@@ -13,7 +13,7 @@ use crate::agent::rig_memory::{
     apply_compact, checkpoint_dir, is_context_overflow, load_checkpoint, load_turns, log_memory,
     plan_context, summary_prompts, MemorySettings,
 };
-use crate::protocol::STOPPED;
+use crate::protocol::{ExecutionState, STOPPED};
 
 const RIG_MAX_TURNS: usize = 6;
 pub(crate) const RIG_PREAMBLE: &str = "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。";
@@ -24,6 +24,8 @@ pub(crate) async fn run(
     cancel: &mut watch::Receiver<bool>,
     config: &ChatConfig,
 ) -> Result<String, String> {
+    let _ = tx.send(Ev::Status("正在准备上下文".into())).await;
+    let _ = tx.send(Ev::Execution(ExecutionState::Running)).await;
     let key = load_key(&config.key_file)?;
     let base_url = base_url_from_chat_url(&config.url)?;
     let openai = OpenAIConfig::new(key).with_base_url(base_url).client();
@@ -88,6 +90,7 @@ pub(crate) async fn run(
             overflowed,
         );
         if prepared.pending.is_some() {
+            let _ = tx.send(Ev::Milestone("正在压缩会话上下文".into())).await;
             match compact_with_gateway(config, cancel, &mut prepared, ckpt_dir.as_deref()).await {
                 Ok(()) => {}
                 Err(_) => {

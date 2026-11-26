@@ -207,6 +207,56 @@ fn fix_card_auto_finalize_prompt(task_id: &str, error: &str) -> String {
     )
 }
 
+fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobEvent> {
+    match ev {
+        crate::agent::llm::Ev::Status(text) => Some(LocalJobEvent::Prog {
+            job_id: job_id.into(),
+            phase: Phase::Thinking,
+            text,
+            gateway_diag: None,
+        }),
+        crate::agent::llm::Ev::Milestone(text) => Some(LocalJobEvent::Prog {
+            job_id: job_id.into(),
+            phase: Phase::Note,
+            text,
+            gateway_diag: None,
+        }),
+        crate::agent::llm::Ev::Delta(text) => Some(LocalJobEvent::Prog {
+            job_id: job_id.into(),
+            phase: Phase::Streaming,
+            text,
+            gateway_diag: None,
+        }),
+        crate::agent::llm::Ev::Replace(text) => Some(LocalJobEvent::Prog {
+            job_id: job_id.into(),
+            phase: Phase::Replace,
+            text,
+            gateway_diag: None,
+        }),
+        crate::agent::llm::Ev::Execution(state) => {
+            serde_json::to_string(&state)
+                .ok()
+                .map(|text| LocalJobEvent::Prog {
+                    job_id: job_id.into(),
+                    phase: Phase::Pulse,
+                    text,
+                    gateway_diag: None,
+                })
+        }
+        crate::agent::llm::Ev::ToolEvent {
+            action,
+            target,
+            result,
+        } => Some(LocalJobEvent::TaskEvent {
+            job_id: job_id.into(),
+            action,
+            target,
+            result,
+        }),
+        _ => None,
+    }
+}
+
 fn is_fix_card_closeout(job: &Job) -> bool {
     job.edit
         && job.rumi
@@ -814,41 +864,7 @@ impl Inner {
             };
             let forward = async {
                 while let Some(ev) = ev_rx.recv().await {
-                    let event = match ev {
-                        crate::agent::llm::Ev::Status(text) => Some(LocalJobEvent::Prog {
-                            job_id: id.clone(),
-                            phase: Phase::Thinking,
-                            text,
-                            gateway_diag: None,
-                        }),
-                        crate::agent::llm::Ev::Milestone(text) => Some(LocalJobEvent::Prog {
-                            job_id: id.clone(),
-                            phase: Phase::Note,
-                            text,
-                            gateway_diag: None,
-                        }),
-                        crate::agent::llm::Ev::Delta(text) => Some(LocalJobEvent::Prog {
-                            job_id: id.clone(),
-                            phase: Phase::Streaming,
-                            text,
-                            gateway_diag: None,
-                        }),
-                        crate::agent::llm::Ev::Replace(text) => Some(LocalJobEvent::Prog {
-                            job_id: id.clone(),
-                            phase: Phase::Replace,
-                            text,
-                            gateway_diag: None,
-                        }),
-                        crate::agent::llm::Ev::Execution(state) => serde_json::to_string(&state)
-                            .ok()
-                            .map(|text| LocalJobEvent::Prog {
-                                job_id: id.clone(),
-                                phase: Phase::Pulse,
-                                text,
-                                gateway_diag: None,
-                            }),
-                        _ => None,
-                    };
+                    let event = local_chat_event(&id, ev);
                     if let Some(event) = event {
                         let _ = event_tx.send(event);
                     }
@@ -878,6 +894,14 @@ impl Inner {
                 text,
                 gateway_diag,
             } => self.on_job_prog(HUB_CHAT_HOST, job_id, phase, text, gateway_diag),
+            LocalJobEvent::TaskEvent {
+                job_id,
+                action,
+                target,
+                result,
+            } => {
+                self.on_task_event(HUB_CHAT_HOST, &job_id, &action, &target, &result);
+            }
         }
     }
 
@@ -4640,5 +4664,60 @@ mod progress_query_tests {
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_chat_task_event_is_forwarded_to_task_timeline() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let id = task(&mut inner);
+            if let Some(job) = inner.jobs.get_mut(&id) {
+                job.life = Life::Inflight;
+                job.host = HUB_CHAT_HOST.into();
+            }
+            inner.on_local_job_event(LocalJobEvent::TaskEvent {
+                job_id: id.clone(),
+                action: "调用".into(),
+                target: "fictional-tool".into(),
+                result: "完成（12ms）".into(),
+            });
+            let rec = crate::jobs::task::load(&data, &id).expect("task record must exist");
+            assert!(
+                rec.events
+                    .iter()
+                    .any(|step| step.title == "调用 fictional-tool"
+                        && step.summary == "完成（12ms）"),
+                "tool event not recorded into task timeline"
+            );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn local_chat_event_maps_tool_event_to_task_event() {
+        let mapped = local_chat_event(
+            "fiction-job",
+            crate::agent::llm::Ev::ToolEvent {
+                action: "调用".into(),
+                target: "fiction-target".into(),
+                result: "完成（11ms）".into(),
+            },
+        );
+        assert!(matches!(
+            mapped,
+            Some(LocalJobEvent::TaskEvent {
+                job_id,
+                action,
+                target,
+                result
+            }) if job_id == "fiction-job"
+                && action == "调用"
+                && target == "fiction-target"
+                && result == "完成（11ms）"
+        ));
     }
 }

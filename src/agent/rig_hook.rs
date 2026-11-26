@@ -118,7 +118,8 @@ impl AgentHook for ObservabilityHook {
                     "turn": event.turn,
                     "input_bytes": input_bytes,
                 }));
-                self.emit(Ev::Status("正在思考中".into())).await;
+                self.emit(Ev::Status(completion_status_text(event.turn)))
+                    .await;
                 self.emit(Ev::Execution(ExecutionState::Running)).await;
             }
             EffectKind::ToolCall { name, args } => {
@@ -145,7 +146,8 @@ impl AgentHook for ObservabilityHook {
                     "tool": name,
                     "arg_bytes": arg_bytes,
                 }));
-                self.emit(Ev::Status(format!("正在调用 {name}"))).await;
+                self.emit(Ev::Status(format!("正在{}", tool_display_name(&name))))
+                    .await;
                 self.emit(Ev::Execution(ExecutionState::ToolWait {
                     tool: name.clone(),
                     started_ms: now_ms(),
@@ -203,13 +205,16 @@ impl AgentHook for ObservabilityHook {
                     "success": !failed,
                 }));
 
-                let result = tool_event_result(failed, truncated);
+                let result = tool_event_result(failed, truncated, elapsed_ms);
+                let action = tool_action_name(&name);
                 self.emit(Ev::ToolEvent {
-                    action: name.clone(),
+                    action: action.clone(),
                     target: String::new(),
-                    result,
+                    result: result.clone(),
                 })
                 .await;
+                self.emit(Ev::Status(tool_completion_status(&action, &result)))
+                    .await;
                 let tools_idle = self.inflight_tools.lock().unwrap().is_empty();
                 if tools_idle {
                     self.emit(Ev::Execution(ExecutionState::Running)).await;
@@ -305,12 +310,81 @@ pub(crate) fn clip_tool_result(text: &str, max_chars: usize) -> (String, bool) {
     (format!("{kept}{notice}"), true)
 }
 
-pub(crate) fn tool_event_result(failed: bool, truncated: bool) -> String {
+pub(crate) fn tool_event_result(failed: bool, truncated: bool, elapsed_ms: u64) -> String {
     match (failed, truncated) {
-        (true, _) => "失败".into(),
-        (false, true) => "过，已截断".into(),
-        (false, false) => "过".into(),
+        (true, _) => format!("失败（{}ms）", elapsed_ms.max(1)),
+        (false, true) => format!("完成（已截断，{}ms）", elapsed_ms.max(1)),
+        (false, false) => format!("完成（{}ms）", elapsed_ms.max(1)),
     }
+}
+
+pub(crate) fn completion_status_text(turn: usize) -> String {
+    if turn <= 1 {
+        "正在思考中".into()
+    } else {
+        format!("第 {turn} 轮思考中")
+    }
+}
+
+pub(crate) fn tool_action_name(name: &str) -> String {
+    match normalized_tool_name(name).as_str() {
+        "rumi_aide" => "查询/操作 AIDE".into(),
+        "rumi_devices" => "查询设备状态".into(),
+        "rumi_plan" => "更新计划".into(),
+        "rumi_tailscale" => "远端设备执行".into(),
+        "read" => "读取文件".into(),
+        "write" => "写入文件".into(),
+        "edit" => "修改文件".into(),
+        "search" => "检索代码".into(),
+        "list" => "列出文件".into(),
+        _ => {
+            let shown = one_line_tool_name(name);
+            if shown.is_empty() {
+                "调用".into()
+            } else {
+                shown
+            }
+        }
+    }
+}
+
+pub(crate) fn tool_display_name(name: &str) -> String {
+    match normalized_tool_name(name).as_str() {
+        "rumi_aide" => "查询/操作 AIDE".into(),
+        "rumi_devices" => "查询设备状态".into(),
+        "rumi_plan" => "更新计划".into(),
+        "rumi_tailscale" => "远端设备执行".into(),
+        "read" => "读取文件".into(),
+        "write" => "写入文件".into(),
+        "edit" => "修改文件".into(),
+        "search" => "检索代码".into(),
+        "list" => "列出文件".into(),
+        _ => {
+            let shown = one_line_tool_name(name);
+            if shown.is_empty() {
+                "调用工具".into()
+            } else {
+                format!("调用工具 {shown}")
+            }
+        }
+    }
+}
+
+pub(crate) fn tool_completion_status(action: &str, result: &str) -> String {
+    format!("{action} · {result}")
+}
+
+fn one_line_tool_name(name: &str) -> String {
+    name.lines().next().unwrap_or("").trim().to_string()
+}
+
+fn normalized_tool_name(name: &str) -> String {
+    let trimmed = one_line_tool_name(name);
+    trimmed
+        .rsplit(['/', '.'])
+        .next()
+        .unwrap_or(trimmed.as_str())
+        .to_ascii_lowercase()
 }
 
 fn clip_chars(text: &str, max_chars: usize) -> String {
@@ -473,9 +547,30 @@ mod tests {
 
     #[test]
     fn tool_event_result_is_short_status() {
-        assert_eq!(tool_event_result(false, false), "过");
-        assert_eq!(tool_event_result(false, true), "过，已截断");
-        assert_eq!(tool_event_result(true, true), "失败");
+        assert_eq!(tool_event_result(false, false, 12), "完成（12ms）");
+        assert_eq!(tool_event_result(false, true, 9), "完成（已截断，9ms）");
+        assert_eq!(tool_event_result(true, true, 0), "失败（1ms）");
+    }
+
+    #[test]
+    fn tool_display_name_maps_builtin_rumi_tools() {
+        assert_eq!(tool_display_name("rumi_aide"), "查询/操作 AIDE");
+        assert_eq!(tool_display_name("rumi_devices"), "查询设备状态");
+        assert_eq!(tool_display_name("rumi_plan"), "更新计划");
+        assert_eq!(tool_display_name("rumi_tailscale"), "远端设备执行");
+        assert_eq!(tool_display_name("custom_tool"), "调用工具 custom_tool");
+        assert_eq!(tool_display_name("read"), "读取文件");
+        assert_eq!(tool_display_name("search"), "检索代码");
+        assert_eq!(
+            tool_completion_status("查询设备状态", "完成（12ms）"),
+            "查询设备状态 · 完成（12ms）"
+        );
+    }
+
+    #[test]
+    fn completion_status_text_shows_round_number_after_first_round() {
+        assert_eq!(completion_status_text(1), "正在思考中");
+        assert_eq!(completion_status_text(2), "第 2 轮思考中");
     }
 
     #[test]
