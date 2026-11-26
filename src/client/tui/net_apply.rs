@@ -279,6 +279,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             phase,
             text,
             ts,
+            gateway_diag: _,
         } => {
             let peer = match scope {
                 Scope::Room => None,
@@ -566,6 +567,7 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
             phase,
             text,
             ts,
+            gateway_diag,
         } => apply_server(
             ui,
             ServerMsg::Prog {
@@ -577,6 +579,7 @@ pub(super) fn apply_hist(ui: &mut UiState, item: Hist) {
                 phase,
                 text,
                 ts,
+                gateway_diag,
             },
         ),
     }

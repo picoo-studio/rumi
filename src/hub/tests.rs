@@ -135,6 +135,7 @@ async fn result(conn: &mut Conn, id: &str, text: &str) {
         to: None,
         phase: Phase::Done,
         text: text.into(),
+        gateway_diag: None,
     })
     .await;
 }
@@ -621,6 +622,7 @@ async fn progress_updates_live_task_and_only_result_reaches_history() {
         to: None,
         phase: Phase::Thinking,
         text: "正在读文件中".into(),
+        gateway_diag: None,
     })
     .await;
     let thinking = until(&mut b, |m| {
@@ -651,6 +653,7 @@ async fn progress_updates_live_task_and_only_result_reaches_history() {
                 to: None,
                 phase: Phase::Note,
                 text,
+                gateway_diag: None,
             })
             .await;
         }
@@ -668,6 +671,7 @@ async fn progress_updates_live_task_and_only_result_reaches_history() {
         to: None,
         phase: Phase::Pulse,
         text: "5 分钟 · 仍在进行".into(),
+        gateway_diag: None,
     })
     .await;
     let stray = timeout(Duration::from_millis(200), b.recv()).await;
@@ -680,6 +684,7 @@ async fn progress_updates_live_task_and_only_result_reaches_history() {
         to: None,
         phase: Phase::Done,
         text: final_text.clone(),
+        gateway_diag: None,
     })
     .await;
     let done = until(&mut b, |m| {

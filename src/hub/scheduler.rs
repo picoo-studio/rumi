@@ -862,7 +862,7 @@ impl Inner {
                         text.lines().next().map(str::to_string),
                     );
                     if let Some(job) = self.jobs.remove(&id) {
-                        self.settle(job, Phase::Done, text);
+                        self.settle(job, Phase::Done, text, None);
                     }
                     changed = true;
                 }
@@ -887,6 +887,7 @@ impl Inner {
                                     "reason":reason
                                 })
                             ),
+                            None,
                         );
                     }
                     changed = true;

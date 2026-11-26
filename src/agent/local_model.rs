@@ -1,6 +1,8 @@
 //! Bounded Ollama and OpenAI-compatible chat transports.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use reqwest::header::HeaderMap;
@@ -50,6 +52,11 @@ pub(crate) struct HttpRecord {
     pub duration_ms: u128,
     pub error_kind: Option<HttpErrorKind>,
     pub failure_body: Option<HttpFailureBody>,
+    pub source_ip: Option<String>,
+    pub remote_addr: Option<String>,
+    pub dns_ips: Vec<String>,
+    pub no_proxy: bool,
+    pub public_ip: Option<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -185,11 +192,15 @@ pub(crate) struct ChatConfig {
     pub turn_log_active_max_bytes: u64,
     #[serde(default = "default_turn_log_archive_max_bytes")]
     pub turn_log_archive_max_bytes: u64,
+    #[serde(default = "default_failure_public_ip_probe_url")]
+    pub failure_public_ip_probe_url: String,
 }
 
 const DEFAULT_GATEWAY_TIMEOUT_MS: u64 = 120_000;
 const DEFAULT_TURN_LOG_ACTIVE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const DEFAULT_TURN_LOG_ARCHIVE_MAX_BYTES: u64 = 200 * 1024 * 1024;
+const DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL: &str = "https://api64.ipify.org";
+pub(crate) const GATEWAY_NO_PROXY: bool = true;
 
 fn default_gateway_timeout_ms() -> u64 {
     DEFAULT_GATEWAY_TIMEOUT_MS
@@ -203,6 +214,14 @@ fn default_turn_log_archive_max_bytes() -> u64 {
     DEFAULT_TURN_LOG_ARCHIVE_MAX_BYTES
 }
 
+fn default_failure_public_ip_probe_url() -> String {
+    if cfg!(test) {
+        String::new()
+    } else {
+        DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL.into()
+    }
+}
+
 impl Default for ChatConfig {
     fn default() -> Self {
         Self {
@@ -213,6 +232,7 @@ impl Default for ChatConfig {
             timeout_ms: default_gateway_timeout_ms(),
             turn_log_active_max_bytes: default_turn_log_active_max_bytes(),
             turn_log_archive_max_bytes: default_turn_log_archive_max_bytes(),
+            failure_public_ip_probe_url: default_failure_public_ip_probe_url(),
         }
     }
 }
@@ -247,6 +267,7 @@ pub(crate) async fn chat_completion_with_http(
     config: &ChatConfig,
     messages: Value,
 ) -> Result<(String, HttpRecord), GatewayHttpError> {
+    let no_proxy = GATEWAY_NO_PROXY;
     let gateway_timeout = gateway_timeout(config).map_err(|error| GatewayHttpError {
         error,
         http: HttpRecord {
@@ -258,6 +279,11 @@ pub(crate) async fn chat_completion_with_http(
             duration_ms: 0,
             error_kind: None,
             failure_body: None,
+            source_ip: None,
+            remote_addr: None,
+            dns_ips: Vec::new(),
+            no_proxy,
+            public_ip: None,
         },
     })?;
     let url = reqwest::Url::parse(&config.url).map_err(|_| GatewayHttpError {
@@ -271,12 +297,18 @@ pub(crate) async fn chat_completion_with_http(
             duration_ms: 0,
             error_kind: None,
             failure_body: None,
+            source_ip: None,
+            remote_addr: None,
+            dns_ips: Vec::new(),
+            no_proxy,
+            public_ip: None,
         },
     })?;
     let host = redact_host(url.host_str());
     let real_host = url.host_str().unwrap_or("<unknown>").to_string();
     let path = url.path().to_string();
     let model = config.model.clone();
+    let dns_ips = resolve_dns_ips(&url).await;
     let loopback = url.host_str().is_some_and(|host| {
         host == "localhost"
             || host
@@ -299,6 +331,11 @@ pub(crate) async fn chat_completion_with_http(
                 duration_ms: 0,
                 error_kind: None,
                 failure_body: None,
+                source_ip: None,
+                remote_addr: None,
+                dns_ips: dns_ips.clone(),
+                no_proxy,
+                public_ip: None,
             },
         });
     }
@@ -314,6 +351,11 @@ pub(crate) async fn chat_completion_with_http(
                 duration_ms: 0,
                 error_kind: None,
                 failure_body: None,
+                source_ip: None,
+                remote_addr: None,
+                dns_ips: dns_ips.clone(),
+                no_proxy,
+                public_ip: None,
             },
         })?)
         .join(home_relative)
@@ -331,6 +373,11 @@ pub(crate) async fn chat_completion_with_http(
             duration_ms: 0,
             error_kind: None,
             failure_body: None,
+            source_ip: None,
+            remote_addr: None,
+            dns_ips: dns_ips.clone(),
+            no_proxy,
+            public_ip: None,
         },
     })?;
     if key.trim().is_empty() {
@@ -345,6 +392,11 @@ pub(crate) async fn chat_completion_with_http(
                 duration_ms: 0,
                 error_kind: None,
                 failure_body: None,
+                source_ip: None,
+                remote_addr: None,
+                dns_ips: dns_ips.clone(),
+                no_proxy,
+                public_ip: None,
             },
         });
     }
@@ -367,6 +419,11 @@ pub(crate) async fn chat_completion_with_http(
                 duration_ms: 0,
                 error_kind: None,
                 failure_body: None,
+                source_ip: None,
+                remote_addr: None,
+                dns_ips: dns_ips.clone(),
+                no_proxy,
+                public_ip: None,
             },
         })?
         .len()
@@ -383,12 +440,19 @@ pub(crate) async fn chat_completion_with_http(
                 duration_ms: 0,
                 error_kind: None,
                 failure_body: None,
+                source_ip: None,
+                remote_addr: None,
+                dns_ips: dns_ips.clone(),
+                no_proxy,
+                public_ip: None,
             },
         });
     }
-    let client = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+    let mut client_builder = Client::builder().redirect(reqwest::redirect::Policy::none());
+    if no_proxy {
+        client_builder = client_builder.no_proxy();
+    }
+    let client = client_builder
         .build()
         .map_err(|_| GatewayHttpError {
             error: ModelError::InvalidResponse,
@@ -401,6 +465,11 @@ pub(crate) async fn chat_completion_with_http(
                 duration_ms: 0,
                 error_kind: None,
                 failure_body: None,
+                source_ip: None,
+                remote_addr: None,
+                dns_ips: dns_ips.clone(),
+                no_proxy,
+                public_ip: None,
             },
         })?;
     let started = tokio::time::Instant::now();
@@ -430,6 +499,11 @@ pub(crate) async fn chat_completion_with_http(
             duration_ms: started.elapsed().as_millis(),
             error_kind: Some(HttpErrorKind::Timeout),
             failure_body: None,
+            source_ip: None,
+            remote_addr: None,
+            dns_ips: dns_ips.clone(),
+            no_proxy,
+            public_ip: None,
         },
     })?
     .map_err(|_| GatewayHttpError {
@@ -443,10 +517,20 @@ pub(crate) async fn chat_completion_with_http(
             duration_ms: started.elapsed().as_millis(),
             error_kind: Some(HttpErrorKind::Network),
             failure_body: None,
+            source_ip: None,
+            remote_addr: None,
+            dns_ips: dns_ips.clone(),
+            no_proxy,
+            public_ip: None,
         },
     })?;
     let connect_ms = started.elapsed().as_millis();
     let status = response.status().as_u16();
+    let remote_addr = response.remote_addr().map(|addr| addr.to_string());
+    let source_ip = response
+        .remote_addr()
+        .and_then(resolve_source_ip_for_remote)
+        .map(|ip| ip.to_string());
     let request_id = response_request_id(response.headers());
     if !response.status().is_success() {
         let failure_body = read_failure_body_preview(
@@ -466,6 +550,11 @@ pub(crate) async fn chat_completion_with_http(
                 duration_ms: started.elapsed().as_millis(),
                 error_kind: Some(HttpErrorKind::HttpStatus),
                 failure_body,
+                source_ip,
+                remote_addr,
+                dns_ips: dns_ips.clone(),
+                no_proxy,
+                public_ip: None,
             },
         });
     }
@@ -494,6 +583,11 @@ pub(crate) async fn chat_completion_with_http(
                 duration_ms: started.elapsed().as_millis(),
                 error_kind: Some(HttpErrorKind::Timeout),
                 failure_body: None,
+                source_ip: None,
+                remote_addr: remote_addr.clone(),
+                dns_ips: dns_ips.clone(),
+                no_proxy,
+                public_ip: None,
             },
         })?
         .map_err(|_| GatewayHttpError {
@@ -507,6 +601,11 @@ pub(crate) async fn chat_completion_with_http(
                 duration_ms: started.elapsed().as_millis(),
                 error_kind: Some(HttpErrorKind::Network),
                 failure_body: None,
+                source_ip: None,
+                remote_addr: remote_addr.clone(),
+                dns_ips: dns_ips.clone(),
+                no_proxy,
+                public_ip: None,
             },
         })?
     {
@@ -525,6 +624,11 @@ pub(crate) async fn chat_completion_with_http(
                     duration_ms: started.elapsed().as_millis(),
                     error_kind: None,
                     failure_body: None,
+                    source_ip: None,
+                    remote_addr: remote_addr.clone(),
+                    dns_ips: dns_ips.clone(),
+                    no_proxy,
+                    public_ip: None,
                 },
             });
         }
@@ -541,6 +645,11 @@ pub(crate) async fn chat_completion_with_http(
             duration_ms: started.elapsed().as_millis(),
             error_kind: None,
             failure_body: None,
+            source_ip: None,
+            remote_addr: remote_addr.clone(),
+            dns_ips: dns_ips.clone(),
+            no_proxy,
+            public_ip: None,
         },
     })?;
     let content = response["choices"][0]["message"]["content"]
@@ -557,6 +666,11 @@ pub(crate) async fn chat_completion_with_http(
                 duration_ms: started.elapsed().as_millis(),
                 error_kind: None,
                 failure_body: None,
+                source_ip: None,
+                remote_addr: remote_addr.clone(),
+                dns_ips: dns_ips.clone(),
+                no_proxy,
+                public_ip: None,
             },
         })?;
     Ok((
@@ -570,8 +684,47 @@ pub(crate) async fn chat_completion_with_http(
             duration_ms: started.elapsed().as_millis(),
             error_kind: None,
             failure_body: None,
+            source_ip,
+            remote_addr,
+            dns_ips,
+            no_proxy,
+            public_ip: None,
         },
     ))
+}
+
+async fn resolve_dns_ips(url: &reqwest::Url) -> Vec<String> {
+    let Some(host) = url.host_str() else {
+        return Vec::new();
+    };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return vec![ip.to_string()];
+    }
+    let Some(port) = url.port_or_known_default() else {
+        return Vec::new();
+    };
+    let Ok(iter) = tokio::net::lookup_host((host, port)).await else {
+        return Vec::new();
+    };
+    let mut ips = Vec::new();
+    for socket in iter {
+        let value = socket.ip().to_string();
+        if !ips.iter().any(|existing| existing == &value) {
+            ips.push(value);
+        }
+    }
+    ips
+}
+
+fn resolve_source_ip_for_remote(remote: SocketAddr) -> Option<IpAddr> {
+    let bind_addr = if remote.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = std::net::UdpSocket::bind(bind_addr).ok()?;
+    socket.connect(remote).ok()?;
+    Some(socket.local_addr().ok()?.ip())
 }
 
 fn response_request_id(headers: &HeaderMap) -> Option<String> {
@@ -629,6 +782,138 @@ async fn read_failure_body_preview(
     }
 }
 
+
+pub(crate) const UNKNOWN_PUBLIC_IP: &str = "未知";
+pub(crate) const DEFAULT_FAILURE_PUBLIC_IP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const DEFAULT_FAILURE_PUBLIC_IP_PROBE_CACHE: Duration = Duration::from_secs(600);
+pub(crate) const GATEWAY_REASON_HUB_CHARS: usize = 200;
+pub(crate) const GATEWAY_REASON_USER_CHARS: usize = 80;
+
+fn public_ip_cache() -> &'static Mutex<HashMap<String, (tokio::time::Instant, String)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (tokio::time::Instant, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn clear_public_ip_probe_cache() {
+    if let Ok(mut cache) = public_ip_cache().lock() {
+        cache.clear();
+    }
+}
+
+pub(crate) fn extract_failure_reason(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(text) = failure_reason_from_value(&value) {
+            return text;
+        }
+    }
+    one_line_reason(trimmed)
+}
+
+fn failure_reason_from_value(value: &Value) -> Option<String> {
+    for key in ["message", "error", "msg", "reason", "detail"] {
+        match value.get(key) {
+            Some(Value::String(text)) if !text.trim().is_empty() => {
+                return Some(one_line_reason(text));
+            }
+            Some(nested) if nested.is_object() => {
+                if let Some(text) = failure_reason_from_value(nested) {
+                    return Some(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn one_line_reason(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+pub(crate) fn clip_reason(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if out.chars().count() >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) async fn probe_public_ip(url: &str) -> String {
+    probe_public_ip_with_timeout(url, DEFAULT_FAILURE_PUBLIC_IP_PROBE_TIMEOUT).await
+}
+
+pub(crate) async fn probe_public_ip_with_timeout(url: &str, timeout: Duration) -> String {
+    let url = url.trim();
+    if url.is_empty() {
+        return UNKNOWN_PUBLIC_IP.into();
+    }
+    if let Ok(cache) = public_ip_cache().lock() {
+        if let Some((at, ip)) = cache.get(url) {
+            if tokio::time::Instant::now().saturating_duration_since(*at)
+                < DEFAULT_FAILURE_PUBLIC_IP_PROBE_CACHE
+            {
+                return ip.clone();
+            }
+        }
+    }
+    let ip = match tokio::time::timeout(timeout, fetch_public_ip(url)).await {
+        Ok(Ok(ip)) if !ip.is_empty() => ip,
+        _ => UNKNOWN_PUBLIC_IP.into(),
+    };
+    if let Ok(mut cache) = public_ip_cache().lock() {
+        cache.insert(url.to_string(), (tokio::time::Instant::now(), ip.clone()));
+    }
+    ip
+}
+
+async fn fetch_public_ip(url: &str) -> Result<String, ()> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| ())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(());
+    }
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| ())?;
+    let response = client.get(parsed).send().await.map_err(|_| ())?;
+    if !response.status().is_success() {
+        return Err(());
+    }
+    let body = response.text().await.map_err(|_| ())?;
+    let candidate = body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_string();
+    if candidate.parse::<std::net::IpAddr>().is_ok() {
+        Ok(candidate)
+    } else if let Ok(value) = serde_json::from_str::<Value>(&candidate) {
+        ["ip", "origin", "query"]
+            .iter()
+            .find_map(|key| value.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|ip| ip.parse::<std::net::IpAddr>().is_ok())
+            .map(str::to_string)
+            .ok_or(())
+    } else {
+        Err(())
+    }
+}
+
 fn redact_host(host: Option<&str>) -> String {
     let Some(host) = host else {
         return "<unknown>".into();
@@ -664,7 +949,11 @@ fn redact_host(host: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_gateway_timeout_ms, gateway_timeout, redact_host, ChatConfig, ModelError};
+    use super::{
+        clip_reason, default_failure_public_ip_probe_url, default_gateway_timeout_ms,
+        extract_failure_reason, gateway_timeout, redact_host, ChatConfig, ModelError,
+        DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL,
+    };
     use std::time::Duration;
 
     #[test]
@@ -718,4 +1007,27 @@ mod tests {
             Err(ModelError::InvalidConfiguration(_))
         ));
     }
+
+    #[test]
+    fn extracts_gateway_message_from_json_body() {
+        assert_eq!(
+            extract_failure_reason(r#"{"message":"Your IP address is not allowed"}"#),
+            "Your IP address is not allowed"
+        );
+        assert_eq!(
+            extract_failure_reason(r#"{"error":{"message":"fictional upstream denied"}}"#),
+            "fictional upstream denied"
+        );
+        assert_eq!(clip_reason("abcd", 3), "abc…");
+    }
+
+    #[test]
+    fn production_public_ip_probe_default_is_named_constant() {
+        assert_eq!(
+            DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL,
+            "https://api64.ipify.org"
+        );
+        assert!(default_failure_public_ip_probe_url().is_empty());
+    }
 }
+

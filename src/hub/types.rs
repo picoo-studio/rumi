@@ -69,6 +69,7 @@ pub(super) enum LocalJobEvent {
         job_id: String,
         phase: Phase,
         text: String,
+        gateway_diag: Option<crate::protocol::GatewayDiag>,
     },
 }
 

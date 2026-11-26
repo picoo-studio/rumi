@@ -122,7 +122,7 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
             assert_eq!(request.session_id, "fictional-session");
             assert_eq!(request.previous, "fictional previous");
             inner.jobs.remove(&job.id);
-            inner.settle(job.clone(), Phase::Done, "fictional next conclusion\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"must not run\"}".into());
+            inner.settle(job.clone(), Phase::Done, "fictional next conclusion\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"must not run\"}".into(), None);
             assert!(inner.jobs.is_empty());
             let result = task::load(&data, &id).unwrap();
             assert_eq!(result.result, "fictional next conclusion");

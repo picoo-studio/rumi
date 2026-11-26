@@ -101,6 +101,18 @@ pub(super) fn pump_job(
     }
 }
 
+fn attach_tui_identity(mut job: crate::client::execution::JobReq) -> crate::client::execution::JobReq {
+    if job.execution_device.is_empty() {
+        if let Some(data) = crate::data_dir() {
+            job.execution_device = crate::client::device::stable_device(data);
+        }
+    }
+    if job.execution_role.is_empty() {
+        job.execution_role = "tui".into();
+    }
+    job
+}
+
 pub(super) fn start_job(
     job: JobReq,
     net: mpsc::Sender<ClientMsg>,
@@ -110,6 +122,8 @@ pub(super) fn start_job(
     allow_tools: bool,
     gen: u64,
 ) -> Inflight {
+    let job = attach_tui_identity(job);
+
     let (cancel, cancel_rx) = watch::channel(false);
     let bin = bin.to_path_buf();
     let cwd = cwd.to_path_buf();
@@ -153,6 +167,8 @@ pub(super) fn start_side(
     log: Arc<Mutex<RunLog>>,
     gen: u64,
 ) -> Inflight {
+    let job = attach_tui_identity(job);
+
     let (cancel, cancel_rx) = watch::channel(false);
     let bin = bin.to_path_buf();
     let cwd = cwd.to_path_buf();
@@ -180,6 +196,8 @@ pub(super) fn start_voice(
     allow_tools: bool,
     gen: u64,
 ) -> watch::Sender<bool> {
+    let job = attach_tui_identity(job);
+
     let (cancel, cancel_rx) = watch::channel(false);
     let bin = bin.to_path_buf();
     let cwd = cwd.to_path_buf();

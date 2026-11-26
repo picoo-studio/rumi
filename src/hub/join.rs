@@ -300,6 +300,7 @@ impl Inner {
                 phase: Phase::Thinking,
                 text: job.status.clone(),
                 ts: now_ms(),
+                gateway_diag: None,
             };
             if job.scope == Scope::Room {
                 room.push(event);

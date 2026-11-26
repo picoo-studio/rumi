@@ -980,6 +980,7 @@ mod tests {
                 to: to.clone(),
                 phase,
                 text: text.to_string(),
+                gateway_diag: None,
             })
             .await
             .unwrap();

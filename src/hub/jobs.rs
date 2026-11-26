@@ -739,6 +739,7 @@ impl Inner {
             phase: Phase::Thinking,
             text: job.status.clone(),
             ts: now_ms(),
+            gateway_diag: None,
         }
     }
 
@@ -776,11 +777,14 @@ impl Inner {
         self.local_job_cancels.insert(job.id.clone(), cancel_tx);
         let asker = job.asker.clone();
         let id = job.id.clone();
+        let local_device = job.execution_device.clone();
         let event_tx = self.local_job_tx.clone();
         let data = self.data.clone();
         tokio::spawn(async move {
             let (ev_tx, mut ev_rx) = mpsc::channel(32);
             let rec = crate::agent::archive::open_turn(&data, &id, &asker, &text);
+            let source_device = local_device;
+            let gateway_diag = std::sync::Arc::new(std::sync::Mutex::new(None));
             let opts = crate::agent::llm::Opts {
                 bin: crate::agent::llm::which_bin(),
                 cwd: crate::agent::llm::cwd(),
@@ -791,6 +795,10 @@ impl Inner {
                 allow_tools: false,
                 mcp_config,
                 rec,
+                source_device,
+                source_role: "hub".into(),
+                source_job_id: Some(id.clone()),
+                gateway_diag: Some(gateway_diag.clone()),
             };
             let forward = async {
                 while let Some(ev) = ev_rx.recv().await {
@@ -799,21 +807,25 @@ impl Inner {
                             job_id: id.clone(),
                             phase: Phase::Thinking,
                             text,
+                            gateway_diag: None,
                         }),
                         crate::agent::llm::Ev::Milestone(text) => Some(LocalJobEvent::Prog {
                             job_id: id.clone(),
                             phase: Phase::Note,
                             text,
+                            gateway_diag: None,
                         }),
                         crate::agent::llm::Ev::Delta(text) => Some(LocalJobEvent::Prog {
                             job_id: id.clone(),
                             phase: Phase::Streaming,
                             text,
+                            gateway_diag: None,
                         }),
                         crate::agent::llm::Ev::Replace(text) => Some(LocalJobEvent::Prog {
                             job_id: id.clone(),
                             phase: Phase::Replace,
                             text,
+                            gateway_diag: None,
                         }),
                         crate::agent::llm::Ev::Execution(state) => serde_json::to_string(&state)
                             .ok()
@@ -821,6 +833,7 @@ impl Inner {
                                 job_id: id.clone(),
                                 phase: Phase::Pulse,
                                 text,
+                                gateway_diag: None,
                             }),
                         _ => None,
                     };
@@ -835,10 +848,12 @@ impl Inner {
                 Ok(text) => (Phase::Done, text),
                 Err(error) => (Phase::Error, error),
             };
+            let gateway_diag = gateway_diag.lock().ok().and_then(|mut slot| slot.take());
             let _ = event_tx.send(LocalJobEvent::Prog {
                 job_id: id,
                 phase,
                 text,
+                gateway_diag,
             });
         });
     }
@@ -849,11 +864,19 @@ impl Inner {
                 job_id,
                 phase,
                 text,
-            } => self.on_job_prog(HUB_CHAT_HOST, job_id, phase, text),
+                gateway_diag,
+            } => self.on_job_prog(HUB_CHAT_HOST, job_id, phase, text, gateway_diag),
         }
     }
 
-    pub(super) fn on_job_prog(&mut self, host: &str, job_id: String, phase: Phase, text: String) {
+    pub(super) fn on_job_prog(
+        &mut self,
+        host: &str,
+        job_id: String,
+        phase: Phase,
+        text: String,
+        gateway_diag: Option<crate::protocol::GatewayDiag>,
+    ) {
         let Some(job) = self.jobs.get(&job_id) else {
             return;
         };
@@ -908,12 +931,13 @@ impl Inner {
                     phase,
                     text,
                     ts,
+                    gateway_diag: None,
                 };
                 self.relay_prog(&msg, watch.as_deref());
             }
             Phase::Other | Phase::Accepted | Phase::Blocked | Phase::Handoff | Phase::Continue => {}
             Phase::Done | Phase::Error => {
-                self.finish_inflight(host, &job_id, phase, text);
+                self.finish_inflight(host, &job_id, phase, text, gateway_diag);
             }
         }
     }
@@ -951,6 +975,7 @@ impl Inner {
                     phase: Phase::Done,
                     text: format!("{runner} 已有相同任务在处理（本句未派发）"),
                     ts: now_ms(),
+                    gateway_diag: None,
                 },
                 None,
             );
@@ -969,6 +994,7 @@ impl Inner {
             asker,
             runner,
             to,
+            gateway_diag: _,
             ..
         } = msg
         else {
@@ -2682,6 +2708,7 @@ impl Inner {
                         phase: Phase::Continue,
                         text: job_id.clone(),
                         ts: now_ms(),
+                        gateway_diag: None,
                     },
                 );
             }
@@ -2715,6 +2742,7 @@ impl Inner {
                         job,
                         Phase::Error,
                         format!("{}{message}", crate::agent::llm::STARTUP_FAILED),
+                        None,
                     );
                 }
                 return;
@@ -2731,7 +2759,7 @@ impl Inner {
                         return;
                     };
                     self.main_repo_guards.remove(id);
-                    self.settle(job, Phase::Error, message);
+                    self.settle(job, Phase::Error, message, None);
                     return;
                 }
             }
@@ -2966,7 +2994,22 @@ impl Inner {
     }
 
     pub(super) fn emit_terminal(&mut self, job: &Job, phase: Phase, text: String) {
-        self.archive(job, crate::jobs::phase_name(phase), &text);
+        self.emit_terminal_with_archive_detail(job, phase, text, None, None);
+    }
+
+    fn emit_terminal_with_archive_detail(
+        &mut self,
+        job: &Job,
+        phase: Phase,
+        text: String,
+        archive_detail: Option<&str>,
+        gateway_diag: Option<crate::protocol::GatewayDiag>,
+    ) {
+        self.archive(
+            job,
+            crate::jobs::phase_name(phase),
+            archive_detail.unwrap_or(&text),
+        );
         if !job.review_of.is_empty() && text.is_empty() {
             return;
         }
@@ -2981,6 +3024,7 @@ impl Inner {
                 phase,
                 text,
                 ts: now_ms(),
+                gateway_diag,
             },
             watch.as_deref(),
         );
@@ -3007,6 +3051,7 @@ impl Inner {
                 phase: Phase::Error,
                 text: DISCONNECTED.into(),
                 ts,
+                gateway_diag: None,
             },
             job.watch.as_deref(),
         );
@@ -3020,6 +3065,7 @@ impl Inner {
         job_id: &str,
         mut phase: Phase,
         mut text: String,
+        gateway_diag: Option<crate::protocol::GatewayDiag>,
     ) {
         self.local_job_cancels.remove(job_id);
         let Some(job) = self.jobs.get(job_id) else {
@@ -3062,17 +3108,33 @@ impl Inner {
             self.promote(&runner);
             return;
         }
-        self.settle(job, phase, text);
+        self.settle(job, phase, text, gateway_diag);
     }
 
-    pub(super) fn settle(&mut self, mut job: Job, phase: Phase, mut full: String) {
+    pub(super) fn settle(
+        &mut self,
+        mut job: Job,
+        phase: Phase,
+        mut full: String,
+        gateway_diag: Option<crate::protocol::GatewayDiag>,
+    ) {
+        let gateway_archive_detail = gateway_diag
+            .as_ref()
+            .filter(|_| phase == Phase::Error)
+            .map(|diag| gateway_diag_archive_detail(&full, diag));
         let repo_guard = self.main_repo_guards.remove(&job.id);
         if job.submission_id.starts_with("manual-continue:") {
             let request = crate::task_cli::ContinueRequest::decode(&job.text);
             match request {
                 Ok(Some(request)) => {
                     let conclusion = crate::agent::job_loop::public_text(&full);
-                    self.emit_terminal(&job, phase, conclusion.clone());
+                    self.emit_terminal_with_archive_detail(
+                        &job,
+                        phase,
+                        conclusion.clone(),
+                        gateway_archive_detail.as_deref(),
+                        gateway_diag.clone(),
+                    );
                     if let Some(mut record) = crate::jobs::task::load(&self.data, &request.task_id)
                     {
                         let note = format!(
@@ -3123,7 +3185,13 @@ impl Inner {
                     self.publish_tasks();
                 }
                 _ => {
-                    self.emit_terminal(&job, Phase::Error, "手动继续请求损坏，未自动续跑".into());
+                    self.emit_terminal_with_archive_detail(
+                        &job,
+                        Phase::Error,
+                        "手动继续请求损坏，未自动续跑".into(),
+                        gateway_archive_detail.as_deref(),
+                        gateway_diag.clone(),
+                    );
                 }
             }
             self.promote(&job.runner);
@@ -3144,17 +3212,35 @@ impl Inner {
             job.managed = false;
             job.loop_on = false;
             job.parent.clear();
-            self.emit_terminal(&job, phase, crate::agent::job_loop::public_text(&full));
+            self.emit_terminal_with_archive_detail(
+                &job,
+                phase,
+                crate::agent::job_loop::public_text(&full),
+                gateway_archive_detail.as_deref(),
+                gateway_diag.clone(),
+            );
             self.promote(&job.runner);
             return;
         }
         if job.chat {
-            self.emit_terminal(&job, phase, crate::agent::job_loop::public_text(&full));
+            self.emit_terminal_with_archive_detail(
+                &job,
+                phase,
+                crate::agent::job_loop::public_text(&full),
+                gateway_archive_detail.as_deref(),
+                gateway_diag.clone(),
+            );
             self.promote(&job.runner);
             return;
         }
         if phase == Phase::Error && full.starts_with(crate::agent::llm::STARTUP_FAILED) {
-            self.emit_terminal(&job, phase, full.clone());
+            self.emit_terminal_with_archive_detail(
+                &job,
+                phase,
+                full.clone(),
+                gateway_archive_detail.as_deref(),
+                gateway_diag.clone(),
+            );
             self.queue_review(&job, phase, &full);
             self.ack_review(&job);
             self.promote(&job.runner);
@@ -3337,7 +3423,13 @@ impl Inner {
         match verdict {
             crate::agent::job_loop::Verdict::Pass => {
                 let shown = terminal_line(&job, &full, "已完成");
-                self.emit_terminal(&job, phase, shown);
+                self.emit_terminal_with_archive_detail(
+                    &job,
+                    phase,
+                    shown,
+                    gateway_archive_detail.as_deref(),
+                    gateway_diag.clone(),
+                );
                 let relayed = phase == Phase::Done
                     && job.scope == Scope::Room
                     && self.relay_answer(&job, &full);
@@ -3348,7 +3440,13 @@ impl Inner {
             }
             crate::agent::job_loop::Verdict::Accept => {
                 let shown = terminal_line(&job, &full, "已验收");
-                self.emit_terminal(&job, phase, shown.clone());
+                self.emit_terminal_with_archive_detail(
+                    &job,
+                    phase,
+                    shown.clone(),
+                    gateway_archive_detail.as_deref(),
+                    gateway_diag.clone(),
+                );
                 if job.loop_on || job.task {
                     self.archive(&job, "accepted", "");
                     self.tell(&job, Phase::Accepted, &shown);
@@ -3367,7 +3465,13 @@ impl Inner {
             }
             crate::agent::job_loop::Verdict::Handoff { to, task } => {
                 let shown = room_line(&full, &task);
-                self.emit_terminal(&job, phase, shown);
+                self.emit_terminal_with_archive_detail(
+                    &job,
+                    phase,
+                    shown,
+                    gateway_archive_detail.as_deref(),
+                    gateway_diag.clone(),
+                );
                 self.handoff(&job, &to, &task, &full);
                 self.ack_review(&job);
             }
@@ -4185,6 +4289,7 @@ impl Inner {
                 phase,
                 text: text.to_string(),
                 ts: now_ms(),
+                gateway_diag: None,
             },
         );
     }
@@ -4259,6 +4364,7 @@ impl Inner {
             phase,
             text,
             ts,
+            gateway_diag,
         } = msg
         else {
             return;
@@ -4272,6 +4378,7 @@ impl Inner {
             phase: *phase,
             text: text.clone(),
             ts: *ts,
+            gateway_diag: gateway_diag.clone(),
         };
         if *scope == Scope::Room {
             self.push_room(hist);
@@ -4299,6 +4406,41 @@ pub(super) fn handoff_prompt(
         out.push_str(original);
     }
     out
+}
+
+fn gateway_diag_archive_detail(result: &str, diag: &crate::protocol::GatewayDiag) -> String {
+    let status = diag
+        .status
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "未知".into());
+    let device = if diag.device.trim().is_empty() {
+        "未知设备"
+    } else {
+        diag.device.trim()
+    };
+    let role = if diag.role.trim().is_empty() {
+        "unknown"
+    } else {
+        diag.role.trim()
+    };
+    let reason = if diag.reason.trim().is_empty() {
+        "未知"
+    } else {
+        diag.reason.trim()
+    };
+    let public_ip = if diag.public_ip.trim().is_empty() {
+        "未知"
+    } else {
+        diag.public_ip.trim()
+    };
+    let request_id = if diag.request_id.trim().is_empty() {
+        "无"
+    } else {
+        diag.request_id.trim()
+    };
+    format!(
+        "{result}\n\n--- gateway_diag\n设备: {device}\n角色: {role}\n状态码: {status}\n原因摘要: {reason}\n公网出口: {public_ip}\n请求编号: {request_id}"
+    )
 }
 
 #[cfg(test)]
@@ -4375,6 +4517,48 @@ mod progress_query_tests {
         record.title = "merge-fiction-1".into();
         crate::jobs::task::save(&inner.data, &record).unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn gateway_diag_is_written_to_hub_job_log() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let id = task(&mut inner);
+            if let Some(job) = inner.jobs.get_mut(&id) {
+                job.life = Life::Inflight;
+                job.host = "fiction-executor".into();
+                job.chat = true;
+                job.task = false;
+                job.managed = false;
+                job.loop_on = false;
+            }
+            inner.finish_inflight(
+                "fiction-executor",
+                &id,
+                Phase::Error,
+                "LLM 网关返回 HTTP 403（设备 fictional-studio）：Your IP address is not allowed"
+                    .into(),
+                Some(crate::protocol::GatewayDiag {
+                    device: "fictional-studio".into(),
+                    role: "runner".into(),
+                    status: Some(403),
+                    reason: "Your IP address is not allowed".into(),
+                    public_ip: "203.0.113.10".into(),
+                    request_id: "fictional-req-403".into(),
+                }),
+            );
+        }
+        hub.shutdown().await;
+        let jobs = std::fs::read_to_string(data.join("log/jobs")).unwrap();
+        assert!(jobs.contains("设备: fictional-studio"), "{jobs}");
+        assert!(jobs.contains("状态码: 403"), "{jobs}");
+        assert!(jobs.contains("Your IP address is not allowed"), "{jobs}");
+        assert!(jobs.contains("公网出口: 203.0.113.10"), "{jobs}");
+        assert!(jobs.contains("请求编号: fictional-req-403"), "{jobs}");
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]

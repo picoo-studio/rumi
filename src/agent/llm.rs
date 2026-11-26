@@ -14,7 +14,9 @@ use tokio::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
 use crate::agent::local_model::{
-    chat_completion_with_http, ChatConfig, GatewayHttpError, HttpErrorKind, HttpRecord, ModelError,
+    chat_completion_with_http, clip_reason, extract_failure_reason, probe_public_ip, ChatConfig,
+    GatewayHttpError, HttpErrorKind, HttpRecord, ModelError,
+    GATEWAY_REASON_HUB_CHARS, GATEWAY_REASON_USER_CHARS, UNKNOWN_PUBLIC_IP,
 };
 use crate::protocol::{validate_images, Image, Line, Scope, STOPPED};
 
@@ -278,6 +280,10 @@ pub struct Opts {
     pub allow_tools: bool,
     pub mcp_config: Option<String>,
     pub rec: Option<std::sync::Arc<crate::agent::archive::Rec>>,
+    pub source_device: String,
+    pub source_role: String,
+    pub source_job_id: Option<String>,
+    pub gateway_diag: Option<Arc<Mutex<Option<crate::protocol::GatewayDiag>>>>,
 }
 
 /// One warm `llm --headless --stdio`. Chat and full stay on separate processes.
@@ -1496,6 +1502,10 @@ pub(crate) async fn compact(bin: PathBuf, cwd: PathBuf, prompt: String) -> Resul
         allow_tools: false,
         mcp_config: None,
         rec: None,
+        source_device: String::new(),
+        source_role: String::new(),
+        source_job_id: None,
+        gateway_diag: None,
     };
     if let Some(config) = load_gateway_config_if_present()? {
         let (tx, _rx) = mpsc::channel(1);
@@ -1621,6 +1631,9 @@ fn gateway_http_section(
     requested_at: &str,
     http: &HttpRecord,
     failure: Option<&crate::agent::local_model::HttpFailureBody>,
+    device: &str,
+    role: &str,
+    job_id: Option<&str>,
 ) -> String {
     let status = match http.status {
         Some(code) => json!(code),
@@ -1641,7 +1654,18 @@ fn gateway_http_section(
         "model": http.model,
         "duration_ms": http.duration_ms,
         "request_id": request_id,
+        "device": device,
+        "role": role,
+        "version": crate::BUILD_TITLE,
+        "job_id": job_id.filter(|id| !id.is_empty()).unwrap_or("无"),
+        "source_ip": http.source_ip.clone().unwrap_or_default(),
+        "remote_addr": http.remote_addr.clone().unwrap_or_default(),
+        "dns_ips": http.dns_ips,
+        "no_proxy": http.no_proxy,
     });
+    if let Some(ip) = &http.public_ip {
+        payload["public_ip"] = json!(ip);
+    }
     if let Some(body) = failure {
         payload["failure_body"] = json!({
             "preview": body.preview,
@@ -1650,6 +1674,37 @@ fn gateway_http_section(
     }
     payload.to_string()
 }
+
+fn format_gateway_user_error(device: &str, http: &HttpRecord, reason: &str) -> String {
+    let device = if device.trim().is_empty() {
+        "未知"
+    } else {
+        device.trim()
+    };
+    let reason = clip_reason(reason, GATEWAY_REASON_USER_CHARS);
+    match (http.status, http.error_kind.as_ref()) {
+        (Some(code), _) => {
+            if reason.is_empty() {
+                format!("LLM 网关返回 HTTP {code}（设备 {device}）")
+            } else {
+                format!("LLM 网关返回 HTTP {code}（设备 {device}）：{reason}")
+            }
+        }
+        (_, Some(HttpErrorKind::Timeout)) => format!("LLM 网关超时（设备 {device}）"),
+        (_, Some(HttpErrorKind::Network)) => {
+            if reason.is_empty() {
+                format!("LLM 网关网络错误（设备 {device}）")
+            } else {
+                format!("LLM 网关网络错误（设备 {device}）：{reason}")
+            }
+        }
+        _ => {
+            let base = gateway_error(ModelError::InvalidResponse);
+            format!("{base}（设备 {device}）")
+        }
+    }
+}
+
 
 async fn run_gateway_turn(
     opts: &Opts,
@@ -1695,8 +1750,32 @@ async fn run_gateway_turn(
                 (Ok(answer), Some(http))
             }
         }
-        Err(GatewayHttpError { error, http }) => (Err(gateway_error(error)), Some(http)),
+        Err(GatewayHttpError { error, mut http }) => {
+            let reason = redact_sensitive_log_text(
+                &http
+                    .failure_body
+                    .as_ref()
+                    .map(|body| extract_failure_reason(&body.preview))
+                    .unwrap_or_default(),
+            );
+            http.public_ip = Some(probe_public_ip(&config.failure_public_ip_probe_url).await);
+            let _ = error;
+            (
+                Err(format_gateway_user_error(&opts.source_device, &http, &reason)),
+                Some(http),
+            )
+        }
     };
+    if let Some(http) = &http {
+        if result.is_err() {
+            let reason = http
+                .failure_body
+                .as_ref()
+                .map(|body| extract_failure_reason(&body.preview))
+                .unwrap_or_default();
+            store_gateway_diag(opts, http, &reason);
+        }
+    }
     if let Some(rec) = &opts.rec {
         if let Some(http) = &http {
             let failure = if result.is_err() {
@@ -1706,7 +1785,14 @@ async fn run_gateway_turn(
             };
             rec.section(
                 "http",
-                &redact_sensitive_log_text(&gateway_http_section(&request_time, http, failure)),
+                &redact_sensitive_log_text(&gateway_http_section(
+                    &request_time,
+                    http,
+                    failure,
+                    &opts.source_device,
+                    &opts.source_role,
+                    opts.source_job_id.as_deref(),
+                )),
             );
         }
         match &result {
@@ -2513,6 +2599,27 @@ impl Engine {
         let _ = tx.send(Ev::Trace(format!("turn_timing {timing}"))).await;
         result
     }
+}
+
+fn store_gateway_diag(opts: &Opts, http: &HttpRecord, reason: &str) {
+    let Some(slot) = &opts.gateway_diag else {
+        return;
+    };
+    let Ok(mut slot) = slot.lock() else {
+        return;
+    };
+    *slot = Some(crate::protocol::GatewayDiag {
+        device: opts.source_device.clone(),
+        role: opts.source_role.clone(),
+        status: http.status,
+        reason: clip_reason(reason, GATEWAY_REASON_HUB_CHARS),
+        public_ip: http
+            .public_ip
+            .clone()
+            .filter(|ip| !ip.is_empty())
+            .unwrap_or_else(|| UNKNOWN_PUBLIC_IP.into()),
+        request_id: http.request_id.clone().unwrap_or_default(),
+    });
 }
 
 fn rec_section_safe(rec: &crate::agent::archive::Rec, name: &str, body: &str) {
@@ -3520,6 +3627,10 @@ process.stdin.on("data", c => {
             allow_tools: true,
             mcp_config: None,
             rec: None,
+            source_device: String::new(),
+            source_role: String::new(),
+            source_job_id: None,
+            gateway_diag: None,
         };
         let (tx, mut rx) = mpsc::channel(32);
         let (_cancel, mut cancelled) = watch::channel(false);
@@ -3610,6 +3721,10 @@ process.stdin.on("data", c => {
             allow_tools: true,
             mcp_config: None,
             rec: None,
+            source_device: String::new(),
+            source_role: String::new(),
+            source_job_id: None,
+            gateway_diag: None,
         };
         let (tx, mut rx) = mpsc::channel(64);
         let (_cancel, mut cancelled) = watch::channel(false);
@@ -3804,6 +3919,10 @@ process.stdin.on("end", () => process.exit(0));
             allow_tools: true,
             mcp_config: None,
             rec: crate::agent::archive::open_turn(&dir, "mock-turn", "alice", "task"),
+            source_device: String::new(),
+            source_role: String::new(),
+            source_job_id: None,
+            gateway_diag: None,
         };
         let run = tokio::spawn(async move { run(opts, tx, crx).await });
         let saw = tokio::time::timeout(Duration::from_secs(8), async {
@@ -3940,6 +4059,10 @@ process.stdin.on("end", () => process.exit(0));
             allow_tools: true,
             mcp_config: None,
             rec: None,
+            source_device: String::new(),
+            source_role: String::new(),
+            source_job_id: None,
+            gateway_diag: None,
         }
     }
 
@@ -4045,6 +4168,10 @@ process.stdin.on("end", () => process.exit(0));
             allow_tools: false,
             mcp_config: None,
             rec: Some(rec),
+            source_device: "fictional-studio".into(),
+            source_role: "runner".into(),
+            source_job_id: Some("fictional-job-1".into()),
+            gateway_diag: None,
         };
         let (tx, _rx) = mpsc::channel(4);
         let (_cancel, mut cancel) = watch::channel(false);
@@ -4095,11 +4222,16 @@ process.stdin.on("end", () => process.exit(0));
             allow_tools: false,
             mcp_config: None,
             rec: crate::agent::archive::open_turn(&fail_dir, "gw-fail", "alice", "失败问题"),
+            source_device: "fictional-studio".into(),
+            source_role: "runner".into(),
+            source_job_id: Some("fictional-job-fail".into()),
+            gateway_diag: None,
         };
         let err = run_gateway_turn(&fail_opts, &tx, &mut cancel, &fail_config)
             .await
             .unwrap_err();
         assert!(err.contains("HTTP 500"), "{err}");
+        assert!(err.contains("（设备 fictional-studio）"), "{err}");
         let fail_log = std::fs::read_to_string(turn_file(&fail_dir, "gw-fail")).unwrap();
         assert!(fail_log.contains("--- prompt chat"));
         assert!(fail_log.contains("--- http"));
@@ -4116,6 +4248,152 @@ process.stdin.on("end", () => process.exit(0));
         assert!(fail_log.contains("Cookie: [REDACTED]"));
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(fail_dir).unwrap();
+    }
+
+
+    async fn serve_plain_once(body: &str) -> String {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = body.to_string();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn gateway_turn_reports_device_reason_and_public_ip() {
+        fn turn_file(dir: &Path, id: &str) -> PathBuf {
+            std::fs::read_dir(dir.join("log/t"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name == id || name.ends_with(&format!("-{id}")))
+                })
+                .unwrap()
+        }
+        crate::agent::local_model::clear_public_ip_probe_cache();
+        let dir = crate::test_util::scratch();
+        let key_file = dir.join("llm.key");
+        std::fs::write(&key_file, "fictional-key").unwrap();
+        let probe = serve_plain_once("203.0.113.10").await;
+        let url = serve_gateway_once_with_headers(
+            403,
+            r#"{"message":"Your IP address is not allowed"}"#,
+            &[("x-request-id", "fictional-req-403")],
+        )
+        .await;
+        let config = ChatConfig {
+            url,
+            model: "fictional-model".into(),
+            key_file: key_file.to_string_lossy().into_owned(),
+            failure_public_ip_probe_url: probe,
+            ..ChatConfig::default()
+        };
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let rec = crate::agent::archive::open_turn(&dir, "gw-403", "alice", "提问").unwrap();
+        let opts = Opts {
+            bin: dir.join("fictional"),
+            cwd: dir.clone(),
+            prompt: "你好".into(),
+            images: Vec::new(),
+            prompt_log: None,
+            kind: "chat",
+            allow_tools: false,
+            mcp_config: None,
+            rec: Some(rec),
+            source_device: "fictional-studio".into(),
+            source_role: "runner".into(),
+            source_job_id: Some("fictional-job-403".into()),
+            gateway_diag: Some(slot.clone()),
+        };
+        let (tx, _rx) = mpsc::channel(4);
+        let (_cancel, mut cancel) = watch::channel(false);
+        let err = run_gateway_turn(&opts, &tx, &mut cancel, &config)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "LLM 网关返回 HTTP 403（设备 fictional-studio）：Your IP address is not allowed"
+        );
+        assert!(!err.contains("http://"));
+        assert!(!err.contains("fictional-key"));
+        let log = std::fs::read_to_string(turn_file(&dir, "gw-403")).unwrap();
+        assert!(log.contains("\"status\":403"));
+        assert!(log.contains("\"request_id\":\"fictional-req-403\""));
+        assert!(log.contains("\"public_ip\":\"203.0.113.10\""));
+        assert!(log.contains("\"no_proxy\":true"));
+        assert!(log.contains("Your IP address is not allowed"));
+        let diag = slot.lock().unwrap().clone().expect("diag");
+        assert_eq!(diag.device, "fictional-studio");
+        assert_eq!(diag.role, "runner");
+        assert_eq!(diag.status, Some(403));
+        assert_eq!(diag.reason, "Your IP address is not allowed");
+        assert_eq!(diag.public_ip, "203.0.113.10");
+        assert_eq!(diag.request_id, "fictional-req-403");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn gateway_turn_disabled_public_ip_probe_records_unknown() {
+        fn turn_file(dir: &Path, id: &str) -> PathBuf {
+            std::fs::read_dir(dir.join("log/t"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name == id || name.ends_with(&format!("-{id}")))
+                })
+                .unwrap()
+        }
+        let dir = crate::test_util::scratch();
+        let key_file = dir.join("llm.key");
+        std::fs::write(&key_file, "fictional-key").unwrap();
+        let url = serve_gateway_once(403, r#"{"message":"denied"}"#).await;
+        let config = ChatConfig {
+            url,
+            model: "fictional-model".into(),
+            key_file: key_file.to_string_lossy().into_owned(),
+            failure_public_ip_probe_url: String::new(),
+            ..ChatConfig::default()
+        };
+        let rec = crate::agent::archive::open_turn(&dir, "gw-off", "alice", "提问").unwrap();
+        let opts = Opts {
+            bin: dir.join("fictional"),
+            cwd: dir.clone(),
+            prompt: "你好".into(),
+            images: Vec::new(),
+            prompt_log: None,
+            kind: "chat",
+            allow_tools: false,
+            mcp_config: None,
+            rec: Some(rec),
+            source_device: "fictional-studio".into(),
+            source_role: "hub".into(),
+            source_job_id: None,
+            gateway_diag: None,
+        };
+        let (tx, _rx) = mpsc::channel(4);
+        let (_cancel, mut cancel) = watch::channel(false);
+        let err = run_gateway_turn(&opts, &tx, &mut cancel, &config)
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 403"), "{err}");
+        let log = std::fs::read_to_string(turn_file(&dir, "gw-off")).unwrap();
+        assert!(log.contains("\"public_ip\":\"未知\""));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -4154,6 +4432,10 @@ process.stdin.on("end", () => process.exit(0));
             allow_tools: false,
             mcp_config: None,
             rec: crate::agent::archive::open_turn(&dir, "gw-trunc", "alice", "失败问题"),
+            source_device: String::new(),
+            source_role: String::new(),
+            source_job_id: None,
+            gateway_diag: None,
         };
         let (tx, _rx) = mpsc::channel(4);
         let (_cancel, mut cancel) = watch::channel(false);

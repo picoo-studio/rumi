@@ -445,6 +445,8 @@ pub enum ClientMsg {
         to: Option<String>,
         phase: Phase,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway_diag: Option<GatewayDiag>,
     },
     Rename {
         name: String,
@@ -510,6 +512,17 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct GatewayDiag {
+    pub device: String,
+    pub role: String,
+    pub status: Option<u16>,
+    pub reason: String,
+    pub public_ip: String,
+    pub request_id: String,
 }
 
 /// One named copilot in the room. `state` is `mounted`, `online`, or `ready`.
@@ -756,6 +769,8 @@ pub enum ServerMsg {
         phase: Phase,
         text: String,
         ts: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway_diag: Option<GatewayDiag>,
     },
     /// Current column is gone. Room: `a` and `b` empty. DM: the two names.
     Cleared {
@@ -1384,6 +1399,8 @@ pub enum Hist {
         phase: Phase,
         text: String,
         ts: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway_diag: Option<GatewayDiag>,
     },
 }
 

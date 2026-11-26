@@ -1319,11 +1319,12 @@ impl Inner {
                 to,
                 phase,
                 text,
+                gateway_diag,
             } => {
                 let _ = scope;
                 let _ = asker;
                 let _ = to;
-                self.on_job_prog(name, job_id, phase, text);
+                self.on_job_prog(name, job_id, phase, text, gateway_diag);
             }
         }
         name.to_string()

@@ -185,6 +185,8 @@ process.stdin.on("end", () => process.exit(0));
                 foreground,
                 reissue: false,
                 context_state: None,
+                execution_device: "fictional-studio".into(),
+                execution_role: "tui".into(),
             };
         }
     };
@@ -222,8 +224,8 @@ process.stdin.on("end", () => process.exit(0));
     let voice = fixture.voice.clone();
     let (_cancel, cancel) = watch::channel(false);
     let work = tokio::spawn(async move {
-        let result = drive(&net, &job, opts, cancel, true, false, &voice, None).await;
-        finish(&net, &job, result).await;
+        let (result, gateway_diag) = drive(&net, &job, opts, cancel, true, false, &voice, None).await;
+        finish_with_diag(&net, &job, result, gateway_diag).await;
     });
     loop {
         match recv(&mut room).await {

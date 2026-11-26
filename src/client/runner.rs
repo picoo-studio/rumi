@@ -258,6 +258,9 @@ impl Running {
             return;
         }
         let (cancel, rx) = watch::channel(false);
+        let mut job = job;
+        job.execution_device = source_device.to_string();
+        job.execution_role = "runner".into();
         self.jobs.insert(job.job_id.clone(), (cancel, job.clone()));
         let bin = bin.to_path_buf();
         let cwd = cwd.to_path_buf();
