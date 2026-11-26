@@ -1318,6 +1318,7 @@ dependencies = [
  "axum",
  "bytes",
  "crossterm",
+ "flate2",
  "png 0.17.16",
  "ratatui",
  "reqwest",

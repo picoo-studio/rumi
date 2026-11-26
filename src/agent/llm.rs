@@ -13,7 +13,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
-use crate::agent::local_model::{chat_completion, ChatConfig, ModelError};
+use crate::agent::local_model::{
+    chat_completion_with_http, ChatConfig, GatewayHttpError, HttpErrorKind, HttpRecord, ModelError,
+};
 use crate::protocol::{validate_images, Image, Line, Scope, STOPPED};
 
 pub(crate) const STARTUP_FAILED: &str = "llm 未就绪，任务未发送：";
@@ -1615,6 +1617,40 @@ fn load_gateway_config_if_present() -> Result<Option<ChatConfig>, String> {
     Ok(Some(config))
 }
 
+fn gateway_http_section(
+    requested_at: &str,
+    http: &HttpRecord,
+    failure: Option<&crate::agent::local_model::HttpFailureBody>,
+) -> String {
+    let status = match http.status {
+        Some(code) => json!(code),
+        None => Value::Null,
+    };
+    let request_id = http.request_id.clone().unwrap_or_default();
+    let transport = match http.error_kind {
+        Some(HttpErrorKind::Timeout) => "timeout",
+        Some(HttpErrorKind::Network) => "network_error",
+        Some(HttpErrorKind::HttpStatus) | None => "response",
+    };
+    let mut payload = json!({
+        "time": requested_at,
+        "status": status,
+        "transport": transport,
+        "host": http.host,
+        "path": http.path,
+        "model": http.model,
+        "duration_ms": http.duration_ms,
+        "request_id": request_id,
+    });
+    if let Some(body) = failure {
+        payload["failure_body"] = json!({
+            "preview": body.preview,
+            "truncated": body.truncated,
+        });
+    }
+    payload.to_string()
+}
+
 async fn run_gateway_turn(
     opts: &Opts,
     tx: &mpsc::Sender<Ev>,
@@ -1645,22 +1681,34 @@ async fn run_gateway_turn(
         let shown = opts.prompt_log.as_deref().unwrap_or(opts.prompt.as_str());
         rec_section_safe(rec, &format!("prompt {}", opts.kind), shown);
     }
+    let request_time = crate::protocol::stamp();
     let messages = json!([
         {"role":"system","content":"你是 rumi 的执行助手。输出可读结论，必要时给出下一步。"},
         {"role":"user","content":opts.prompt}
     ]);
-    let result = chat_completion(&config, messages)
-        .await
-        .map_err(gateway_error)
-        .and_then(|content| {
+    let (result, http) = match chat_completion_with_http(&config, messages).await {
+        Ok((content, http)) => {
             let answer = normalize_reply(&content);
             if answer.trim().is_empty() {
-                Err("LLM 网关返回空回复".to_string())
+                (Err("LLM 网关返回空回复".to_string()), Some(http))
             } else {
-                Ok(answer)
+                (Ok(answer), Some(http))
             }
-        });
+        }
+        Err(GatewayHttpError { error, http }) => (Err(gateway_error(error)), Some(http)),
+    };
     if let Some(rec) = &opts.rec {
+        if let Some(http) = &http {
+            let failure = if result.is_err() {
+                http.failure_body.as_ref()
+            } else {
+                None
+            };
+            rec.section(
+                "http",
+                &redact_sensitive_log_text(&gateway_http_section(&request_time, http, failure)),
+            );
+        }
         match &result {
             Ok(answer) => rec_section_safe(rec, "result", answer),
             Err(error) => rec_section_safe(rec, "error", error),
@@ -1675,6 +1723,14 @@ async fn run_gateway_turn(
                 "success": result.is_ok(),
             })
             .to_string(),
+        );
+        let _ = crate::agent::archive::enforce_turn_log_cap(
+            &opts.cwd,
+            Some(rec.turn_path()),
+            crate::agent::archive::TurnLogCap {
+                active_max_bytes: config.turn_log_active_max_bytes,
+                archive_max_bytes: config.turn_log_archive_max_bytes,
+            },
         );
     }
     let answer = result?;
@@ -2482,7 +2538,10 @@ fn redact_sensitive_log_line(line: &str) -> String {
         "api-key:",
         "x-rumi-token:",
     ];
-    if header_prefixes.iter().any(|prefix| lower.starts_with(prefix)) {
+    if header_prefixes
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
         let name = line.split(':').next().unwrap_or("header");
         return format!("{name}: [REDACTED]");
     }
@@ -3885,12 +3944,22 @@ process.stdin.on("end", () => process.exit(0));
     }
 
     async fn serve_gateway_once(status: u16, body: &str) -> String {
+        serve_gateway_once_with_headers(status, body, &[]).await
+    }
+
+    async fn serve_gateway_once_with_headers(
+        status: u16,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let body = body.to_string();
+        let response_headers = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect::<String>();
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 32 * 1024];
@@ -3925,8 +3994,9 @@ process.stdin.on("end", () => process.exit(0));
             }
             let reason = if status == 200 { "OK" } else { "ERR" };
             let reply = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{response_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+                response_headers = response_headers,
             );
             let _ = stream.write_all(reply.as_bytes()).await;
             let _ = stream.shutdown().await;
@@ -3951,9 +4021,10 @@ process.stdin.on("end", () => process.exit(0));
         let dir = crate::test_util::scratch();
         let key_file = dir.join("llm.key");
         std::fs::write(&key_file, "fictional-key").unwrap();
-        let url = serve_gateway_once(
+        let url = serve_gateway_once_with_headers(
             200,
             r#"{"choices":[{"message":{"content":"回复 token=fictional123\nAuthorization: Bearer fictional"}}]}"#,
+            &[("x-request-id", "fictional-req-1")],
         )
         .await;
         let config = ChatConfig {
@@ -3962,8 +4033,8 @@ process.stdin.on("end", () => process.exit(0));
             key_file: key_file.to_string_lossy().into_owned(),
             ..ChatConfig::default()
         };
-        let rec = crate::agent::archive::open_turn(&dir, "gw-success", "alice", "虚构用户提问")
-            .unwrap();
+        let rec =
+            crate::agent::archive::open_turn(&dir, "gw-success", "alice", "虚构用户提问").unwrap();
         let opts = Opts {
             bin: dir.join("fictional"),
             cwd: dir.clone(),
@@ -3980,12 +4051,20 @@ process.stdin.on("end", () => process.exit(0));
         let answer = run_gateway_turn(&opts, &tx, &mut cancel, &config)
             .await
             .unwrap();
-        assert_eq!(answer, "回复 token=fictional123\nAuthorization: Bearer fictional");
+        assert_eq!(
+            answer,
+            "回复 token=fictional123\nAuthorization: Bearer fictional"
+        );
         let log = std::fs::read_to_string(turn_file(&dir, "gw-success")).unwrap();
         assert!(log.contains("虚构用户提问"));
         assert!(log.contains("--- prompt chat"));
+        assert!(log.contains("--- http"));
         assert!(log.contains("--- result"));
         assert!(log.contains("--- timing"));
+        assert!(log.contains("\"status\":200"));
+        assert!(log.contains("\"request_id\":\"fictional-req-1\""));
+        assert!(log.contains("\"host\":\"127.0.0.1\""));
+        assert!(log.contains("\"path\":\"/v1/chat/completions\""));
         assert!(log.contains("Authorization: [REDACTED]"));
         assert!(!log.contains("fictional-key"));
         assert!(!log.contains("Bearer fictional"));
@@ -3994,7 +4073,12 @@ process.stdin.on("end", () => process.exit(0));
         let fail_dir = crate::test_util::scratch();
         let fail_key = fail_dir.join("llm.key");
         std::fs::write(&fail_key, "fictional-key").unwrap();
-        let fail_url = serve_gateway_once(500, r#"{"error":"boom"}"#).await;
+        let fail_url = serve_gateway_once_with_headers(
+            500,
+            r#"{"error":"boom\ntoken=fictional-token\napi_key=fictional-key\nAuthorization: Bearer fictional\nCookie: fictional-cookie"}"#,
+            &[("request-id", "fictional-fail-req")],
+        )
+        .await;
         let fail_config = ChatConfig {
             url: fail_url,
             model: "fictional-model".into(),
@@ -4004,7 +4088,7 @@ process.stdin.on("end", () => process.exit(0));
         let fail_opts = Opts {
             bin: fail_dir.join("fictional"),
             cwd: fail_dir.clone(),
-            prompt: "失败测试 token=fictional".into(),
+            prompt: "失败测试 token=fictional\nCookie: fictional-cookie".into(),
             images: Vec::new(),
             prompt_log: None,
             kind: "chat",
@@ -4018,12 +4102,120 @@ process.stdin.on("end", () => process.exit(0));
         assert!(err.contains("HTTP 500"), "{err}");
         let fail_log = std::fs::read_to_string(turn_file(&fail_dir, "gw-fail")).unwrap();
         assert!(fail_log.contains("--- prompt chat"));
+        assert!(fail_log.contains("--- http"));
         assert!(fail_log.contains("--- error"));
         assert!(fail_log.contains("--- timing"));
         assert!(fail_log.contains("\"success\":false"));
+        assert!(fail_log.contains("\"status\":500"));
+        assert!(fail_log.contains("\"request_id\":\"fictional-fail-req\""));
+        assert!(fail_log.contains("\"truncated\":false"));
         assert!(!fail_log.contains("token=fictional"));
+        assert!(!fail_log.contains("token=fictional-token"));
+        assert!(!fail_log.contains("Bearer fictional"));
+        assert!(!fail_log.contains("api_key=fictional-key"));
+        assert!(fail_log.contains("Cookie: [REDACTED]"));
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(fail_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn gateway_turn_failure_body_is_capped_to_2kb_and_marked_truncated() {
+        fn turn_file(dir: &Path, id: &str) -> PathBuf {
+            std::fs::read_dir(dir.join("log/t"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name == id || name.ends_with(&format!("-{id}")))
+                })
+                .unwrap()
+        }
+        let dir = crate::test_util::scratch();
+        let key_file = dir.join("llm.key");
+        std::fs::write(&key_file, "fictional-key").unwrap();
+        let long = "x".repeat(crate::agent::local_model::HTTP_FAILURE_BODY_PREVIEW_BYTES + 300);
+        let body = format!(r#"{{"error":"{long}"}}"#);
+        let url = serve_gateway_once(500, &body).await;
+        let config = ChatConfig {
+            url,
+            model: "fictional-model".into(),
+            key_file: key_file.to_string_lossy().into_owned(),
+            ..ChatConfig::default()
+        };
+        let opts = Opts {
+            bin: dir.join("fictional"),
+            cwd: dir.clone(),
+            prompt: "失败问题".into(),
+            images: Vec::new(),
+            prompt_log: None,
+            kind: "chat",
+            allow_tools: false,
+            mcp_config: None,
+            rec: crate::agent::archive::open_turn(&dir, "gw-trunc", "alice", "失败问题"),
+        };
+        let (tx, _rx) = mpsc::channel(4);
+        let (_cancel, mut cancel) = watch::channel(false);
+        let _ = run_gateway_turn(&opts, &tx, &mut cancel, &config).await;
+        let log = std::fs::read_to_string(turn_file(&dir, "gw-trunc")).unwrap();
+        assert!(log.contains("\"truncated\":true"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn gateway_turn_caps_active_and_archive_logs() {
+        fn write_file(path: &Path, size: usize) {
+            std::fs::write(path, "z".repeat(size)).unwrap();
+        }
+        fn total_size(dir: &Path) -> u64 {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.metadata().ok())
+                .filter(|meta| meta.is_file())
+                .map(|meta| meta.len())
+                .sum()
+        }
+        let dir = crate::test_util::scratch();
+        let active_dir = dir.join("log/t");
+        let archive_dir = dir.join("log/t-archive");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        write_file(&active_dir.join("00000000000000000001-old-1"), 80);
+        write_file(&active_dir.join("00000000000000000002-old-2"), 80);
+        write_file(&archive_dir.join("00000000000000000000-archive.gz"), 80);
+        let rec = crate::agent::archive::open_turn(&dir, "gw-cap", "alice", "问题").unwrap();
+
+        crate::agent::archive::enforce_turn_log_cap(
+            &dir,
+            Some(rec.turn_path()),
+            crate::agent::archive::TurnLogCap {
+                active_max_bytes: 120,
+                archive_max_bytes: 120,
+            },
+        )
+        .unwrap();
+
+        let archived: Vec<PathBuf> = std::fs::read_dir(&archive_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        assert!(!archived.is_empty());
+        assert!(archived.iter().any(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains("old-1") || name.contains("old-2"))
+        }));
+        let active_files: Vec<PathBuf> = std::fs::read_dir(&active_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        assert!(active_files.iter().any(|path| path == rec.turn_path()));
+        assert!(total_size(&archive_dir) <= 120);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

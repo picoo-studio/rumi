@@ -25,6 +25,7 @@ pub struct Rec {
     file: Mutex<BufWriter<File>>,
     headed: AtomicBool,
     n: AtomicUsize,
+    turn_path: PathBuf,
     /// 大输出落盘目录 `log/out` 与本轮 id。
     out_dir: std::path::PathBuf,
     id: String,
@@ -35,6 +36,12 @@ pub struct Rec {
 /// 单条输出超过这么多字节就整段落盘，日志/上下文只留头尾。
 pub const SPILL_BYTES: usize = 256 * 1024;
 const SPILL_KEEP: usize = 2048;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) struct TurnLogCap {
+    pub active_max_bytes: u64,
+    pub archive_max_bytes: u64,
+}
 
 fn floor_char(s: &str, mut i: usize) -> usize {
     while i > 0 && !s.is_char_boundary(i) {
@@ -74,6 +81,10 @@ impl Drop for Rec {
 }
 
 impl Rec {
+    pub fn turn_path(&self) -> &Path {
+        &self.turn_path
+    }
+
     fn relay(&self, text: String) {
         if let Some(relay) = &self.relay {
             let _ = relay.send(text);
@@ -229,6 +240,7 @@ pub fn open_turn_with_relay(
         file: Mutex::new(w),
         headed: AtomicBool::new(false),
         n: AtomicUsize::new(0),
+        turn_path: path,
         out_dir: root.join("out"),
         id: id.to_string(),
         spills: AtomicUsize::new(0),
@@ -560,6 +572,113 @@ fn clip_store(s: &str, n: usize) -> String {
         out.push('…');
     }
     out
+}
+
+pub(crate) fn enforce_turn_log_cap(
+    dir: &Path,
+    keep_active: Option<&Path>,
+    cap: TurnLogCap,
+) -> std::io::Result<()> {
+    let active_dir = dir.join("log/t");
+    if !active_dir.exists() {
+        return Ok(());
+    }
+    let archive_dir = dir.join("log/t-archive");
+    std::fs::create_dir_all(&archive_dir)?;
+
+    while total_size(&active_dir)? > cap.active_max_bytes {
+        let Some(oldest) = oldest_file_except(&active_dir, keep_active)? else {
+            break;
+        };
+        archive_turn_file(&oldest, &archive_dir)?;
+    }
+
+    while total_size(&archive_dir)? > cap.archive_max_bytes {
+        let Some(oldest_archive) = oldest_file_except(&archive_dir, None)? else {
+            break;
+        };
+        std::fs::remove_file(oldest_archive)?;
+    }
+    Ok(())
+}
+
+fn archive_turn_file(path: &Path, archive_dir: &Path) -> std::io::Result<()> {
+    let base_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "turn".to_string());
+    let archived = archive_dir.join(format!("{base_name}.gz"));
+    let archived = unique_archive_path(archived);
+
+    let mut input = File::open(path)?;
+    let output = File::create(&archived)?;
+    let mut encoder = flate2::write::GzEncoder::new(output, flate2::Compression::default());
+    std::io::copy(&mut input, &mut encoder)?;
+    encoder.finish()?;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+fn unique_archive_path(path: PathBuf) -> PathBuf {
+    if !path.exists() {
+        return path;
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "turn.gz".to_string());
+    let mut i = 1u32;
+    loop {
+        let candidate = path.with_file_name(format!("{file_name}.{i}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        i += 1;
+    }
+}
+
+fn total_size(dir: &Path) -> std::io::Result<u64> {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        if metadata.is_file() {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    Ok(total)
+}
+
+fn oldest_file_except(dir: &Path, skip: Option<&Path>) -> std::io::Result<Option<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        if !metadata.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if skip.is_some_and(|skip| same_file_path(&path, skip)) {
+            continue;
+        }
+        let key = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        files.push((key, path));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files.into_iter().map(|(_, path)| path).next())
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    let Ok(a) = std::fs::canonicalize(a) else {
+        return false;
+    };
+    let Ok(b) = std::fs::canonicalize(b) else {
+        return false;
+    };
+    a == b
 }
 
 fn append_chat(dir: &Path, ts: u64, scope: &str, from: &str, text: &str) {
