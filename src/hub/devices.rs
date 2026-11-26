@@ -17,6 +17,103 @@ pub(super) struct Probe {
 }
 
 impl Inner {
+    fn devices_list_payload(&self) -> Value {
+        let endpoints = self.device_endpoints();
+        let mut devices: Vec<_> = self
+            .device_list()
+            .into_iter()
+            .map(|seat| {
+                let agents: Vec<_> = endpoints
+                    .iter()
+                    .filter(|e| {
+                        self.seats
+                            .get(&e.host)
+                            .is_some_and(|s| s.person == seat.name && s.device == seat.device)
+                    })
+                    .map(|e| json!({"name":e.agent,"target":e.target}))
+                    .collect();
+                json!({"owner":seat.name,"device":seat.device,"kind":seat.kind,
+                    "roles": seat.roles,
+                    "sha": seat.sha.clone(),
+                    "update_state": seat.update_state.clone(),
+                    "update_error": seat.update_error.clone(),
+                    "deployment":seat.deployment,
+                    "summary":seat.deployment.as_ref().map(|state| state.summary())
+                        .unwrap_or_else(|| "状态未上报".into()),
+                    "target":device_agent_target(&seat.name,&seat.device,""),
+                    "online":true,"agents":agents})
+            })
+            .collect();
+        devices.sort_by_key(|row| row["target"].as_str().unwrap_or("").to_string());
+        let mut merged: Vec<Value> = Vec::with_capacity(devices.len());
+        for row in devices {
+            if let Some(existing) = merged
+                .iter_mut()
+                .find(|existing| existing["target"] == row["target"])
+            {
+                let Some(existing_agents) = existing["agents"].as_array_mut() else {
+                    continue;
+                };
+                if let Some(row_agents) = row["agents"].as_array() {
+                    for agent in row_agents {
+                        if !existing_agents.contains(agent) {
+                            existing_agents.push(agent.clone());
+                        }
+                    }
+                }
+            } else {
+                merged.push(row);
+            }
+        }
+        json!({"devices":merged})
+    }
+
+    pub(super) fn devices_tool_local(
+        &mut self,
+        action: DeviceAction,
+        target: String,
+        text: String,
+        from: String,
+    ) -> Result<Value, String> {
+        match action {
+            DeviceAction::List => Ok(self.devices_list_payload()),
+            DeviceAction::Ping => {
+                let target = target.trim().to_string();
+                if target.is_empty() {
+                    return Err("连接状态需要从设备列表取得精确 target".into());
+                }
+                self.device_endpoint(&target)?;
+                Ok(json!({
+                    "target": target,
+                    "acknowledged": true,
+                    "elapsed_ms": 0
+                }))
+            }
+            DeviceAction::Assign => {
+                let target = target.trim().to_string();
+                let text = text.trim().to_string();
+                if target.is_empty() {
+                    return Err("设备不存在或不唯一；请使用设备列表中的精确 target".into());
+                }
+                if let Err(error) = self.device_endpoint(&target) {
+                    return Err(error);
+                }
+                if text.is_empty() {
+                    return Err("任务不能为空".into());
+                }
+                if !valid_source(&from) {
+                    return Err("设备派发缺少有效的连接用户名".into());
+                }
+                let mut flags = AskFlags::task(None);
+                flags.task = true;
+                flags.managed = true;
+                self.assign(&target, Scope::Room, &from, None, text, flags)
+                    .map(|job_id| json!({"target":target,"job_id":job_id,"status":"queued"}))
+                    .ok_or_else(|| "设备任务未入队".to_string())
+            }
+        }
+    }
+
     pub(super) fn apply_freshness(&mut self, sha: &str) {
         if sha.is_empty() {
             return;
@@ -472,55 +569,7 @@ impl Inner {
             return;
         }
         if action == DeviceAction::List {
-            let endpoints = self.device_endpoints();
-            let mut devices: Vec<_> = self
-                .device_list()
-                .into_iter()
-                .map(|seat| {
-                    let agents: Vec<_> = endpoints
-                        .iter()
-                        .filter(|e| {
-                            self.seats
-                                .get(&e.host)
-                                .is_some_and(|s| s.person == seat.name && s.device == seat.device)
-                        })
-                        .map(|e| json!({"name":e.agent,"target":e.target}))
-                        .collect();
-                    json!({"owner":seat.name,"device":seat.device,"kind":seat.kind,
-                        "roles": seat.roles,
-                        "sha": seat.sha.clone(),
-                        "update_state": seat.update_state.clone(),
-                        "update_error": seat.update_error.clone(),
-                        "deployment":seat.deployment,
-                        "summary":seat.deployment.as_ref().map(|state| state.summary())
-                            .unwrap_or_else(|| "状态未上报".into()),
-                        "target":device_agent_target(&seat.name,&seat.device,""),
-                        "online":true,"agents":agents})
-                })
-                .collect();
-            devices.sort_by_key(|row| row["target"].as_str().unwrap_or("").to_string());
-            let mut merged: Vec<Value> = Vec::with_capacity(devices.len());
-            for row in devices {
-                if let Some(existing) = merged
-                    .iter_mut()
-                    .find(|existing| existing["target"] == row["target"])
-                {
-                    let Some(existing_agents) = existing["agents"].as_array_mut() else {
-                        continue;
-                    };
-                    if let Some(row_agents) = row["agents"].as_array() {
-                        for agent in row_agents {
-                            if !existing_agents.contains(agent) {
-                                existing_agents.push(agent.clone());
-                            }
-                        }
-                    }
-                } else {
-                    merged.push(row);
-                }
-            }
-            let result = Ok(json!({"devices":merged}));
-            self.devices_reply(who, id, result);
+            self.devices_reply(who, id, Ok(self.devices_list_payload()));
             return;
         }
         match action {

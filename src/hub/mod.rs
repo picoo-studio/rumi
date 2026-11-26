@@ -91,6 +91,7 @@ pub struct Hub {
 
 impl Hub {
     pub async fn shutdown(mut self) {
+        crate::agent::tools::devices::clear_hub_dispatch();
         let _ = self.shutdown.send(true);
         self.task.abort();
         self._notify.shutdown().await;
@@ -308,6 +309,23 @@ pub async fn start_hub(
     tokio::task::spawn_blocking(move || jobs::project_paused_task_jobs(&data))
         .await
         .map_err(std::io::Error::other)?;
+    {
+        let local = Arc::clone(&inner);
+        crate::agent::tools::devices::install_hub_dispatch(Arc::new(
+            move |action, target, text, from| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    if let Ok(mut hub) = local.try_lock() {
+                        return hub.devices_tool_local(action, target, text, from);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err("本机 Hub 正忙，设备工具稍后重试".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            },
+        ));
+    }
     Ok(Hub {
         addr,
         #[cfg(test)]

@@ -55,9 +55,7 @@ where
 {
     match hub(target) {
         Ok(result) => Ok(json!({"route":"hub","result":result})),
-        Err(error) if error.contains("未配置 Hub 地址（prefer-hub.json 缺少 host）") => {
-            Err(error)
-        }
+        Err(error) if crate::agent::tools::devices::is_hub_unconfigured_error(&error) => Err(error),
         Err(hub_error) => Ok(json!({
             "route":"ssh_fallback",
             "hub_error":hub_error,
@@ -106,13 +104,13 @@ mod tests {
     fn reach_keeps_missing_hub_config_error() {
         let err = reach_with(
             "fictional-target",
-            |_| Err("未配置 Hub 地址（prefer-hub.json 缺少 host），设备工具不可用".into()),
+            |_| Err("未配置 Hub 地址（未发现 prefer-hub host，且本机没有可用的 hub 地址），设备工具不可用".into()),
             |_| Ok(json!({"target":"u@fictional","exit_code":0})),
         )
         .unwrap_err();
         assert_eq!(
             err,
-            "未配置 Hub 地址（prefer-hub.json 缺少 host），设备工具不可用"
+            "未配置 Hub 地址（未发现 prefer-hub host，且本机没有可用的 hub 地址），设备工具不可用"
         );
     }
 }
