@@ -36,6 +36,7 @@ rmcp = { version = "2.2", default-features = false }
 rig-core = { version = "0.47.1", default-features = false, features = ["reqwest", "rustls"] }
 rig-agent = { version = "0.47.1", default-features = false }
 rig-memory = { version = "0.47.1", default-features = false }
+rig-tools = { version = "0.47.1", default-features = false }
 
 [profile.release]
 lto = "thin"

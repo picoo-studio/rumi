@@ -14,8 +14,11 @@ mod echo;
 pub(crate) mod plan;
 pub(crate) mod tailscale;
 
+use std::sync::Arc;
+
 use rig_core::message::ToolName;
-use rig_core::tool::{DynamicTool, ToolExecutionError, ToolOutput};
+use rig_core::serve::adapters::ToolAdapter;
+use rig_core::tool::{DynamicTool, Tool as RigTool, ToolExecutionError, ToolOutput};
 use rmcp::model::{CallToolResult, ContentBlock, Tool as McpTool};
 use serde_json::{json, Value};
 
@@ -113,7 +116,9 @@ pub fn advertised_rig() -> Vec<DynamicTool> {
 
 /// 用给定策略生成 Rig DynamicTool 列表，供 rig loop 使用。
 pub fn advertised_rig_for(policy: &dyn PermissionPolicy) -> Vec<DynamicTool> {
-    rig_tools_for(&builtin().tools, policy)
+    let mut tools = rig_tools_for(&builtin().tools, policy);
+    tools.extend(coding_tools_for(policy));
+    tools
 }
 
 fn rmcp_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec<McpTool> {
@@ -157,6 +162,70 @@ fn rig_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec<
             ))
         })
         .collect()
+}
+
+fn coding_tools_for(policy: &dyn PermissionPolicy) -> Vec<DynamicTool> {
+    let mut tools = Vec::new();
+    let root = coding_root();
+    let seen = rig_tools::Seen::default();
+    push_coding_tool(
+        &mut tools,
+        rig_tools::Read {
+            root: root.clone(),
+            seen: seen.clone(),
+        },
+        policy,
+    );
+    push_coding_tool(
+        &mut tools,
+        rig_tools::Write {
+            root: root.clone(),
+            seen: seen.clone(),
+        },
+        policy,
+    );
+    push_coding_tool(
+        &mut tools,
+        rig_tools::Edit {
+            root: root.clone(),
+            seen,
+        },
+        policy,
+    );
+    push_coding_tool(&mut tools, rig_tools::Search { root: root.clone() }, policy);
+    push_coding_tool(&mut tools, rig_tools::List { root }, policy);
+    tools
+}
+
+fn coding_root() -> rig_tools::workspace::Root {
+    let mut root = rig_tools::workspace::Root::default();
+    if let Ok(cwd) = std::env::current_dir() {
+        root.base = Some(cwd);
+        root.confine = true;
+    }
+    root
+}
+
+fn push_coding_tool<T>(dst: &mut Vec<DynamicTool>, tool: T, policy: &dyn PermissionPolicy)
+where
+    T: RigTool + Send + Sync + 'static,
+{
+    if !cli_name_ok(T::NAME) || !policy.allow(T::NAME) {
+        return;
+    }
+    let Ok(name) = ToolName::new(T::NAME) else {
+        return;
+    };
+    let adapter = Arc::new(ToolAdapter::new(tool));
+    let description = adapter.tool().description();
+    let parameters = adapter.tool().parameters();
+    let annotations = adapter.tool().annotations();
+    let tool = DynamicTool::new_with_context(name, description, parameters, move |context, args| {
+        let adapter = Arc::clone(&adapter);
+        Box::pin(async move { adapter.run_with(context, args).await })
+    })
+    .with_annotations(annotations);
+    dst.push(tool);
 }
 
 /// 一次调用的结果。`result_type` 是 `"success"` 或 `"failure"`。
@@ -283,6 +352,7 @@ pub fn tool_call_result(params: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     struct Dummy;
 
@@ -328,5 +398,28 @@ mod tests {
         let tools = rig_tools_for(&reg.tools, &crate::agent::perm::Policy::AllowAll);
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name(), "rumi_dummy");
+    }
+
+    #[test]
+    fn advertised_rig_includes_official_coding_tools() {
+        let tools = advertised_rig_for(&crate::agent::perm::Policy::AllowAll);
+        let names: HashSet<_> = tools.iter().map(|tool| tool.name().to_string()).collect();
+        for name in ["read", "write", "edit", "search", "list"] {
+            assert!(names.contains(name), "missing tool: {name}");
+        }
+    }
+
+    #[test]
+    fn coding_tools_follow_allowlist() {
+        let policy = crate::agent::perm::Policy::AllowList {
+            patterns: vec!["read".into(), "search".into()],
+        };
+        let tools = coding_tools_for(&policy);
+        let names: HashSet<_> = tools.iter().map(|tool| tool.name().to_string()).collect();
+        assert!(names.contains("read"));
+        assert!(names.contains("search"));
+        assert!(!names.contains("write"));
+        assert!(!names.contains("edit"));
+        assert!(!names.contains("list"));
     }
 }
