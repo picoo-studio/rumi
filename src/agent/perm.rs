@@ -361,7 +361,6 @@ fn launches_rumi_tui(tokens: &[String]) -> bool {
             "serve"
                 | "runner"
                 | "update"
-                | "upgrade"
                 | "worktree"
                 | "open"
                 | "send"

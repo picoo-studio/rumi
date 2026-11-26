@@ -297,3 +297,15 @@ pub(super) fn send_ask(
     })
     .is_ok()
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn update_command_keeps_tui_flag_behavior() {
+        let mut ui = crate::client::tui::tests::sample();
+        let mut inflight = None;
+        let quit = super::handle_cmd(&mut ui, "/update", None, &mut inflight);
+        assert!(!quit);
+        assert!(ui.want_update);
+    }
+}

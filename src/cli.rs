@@ -72,9 +72,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(Into::into);
     }
     if raw.first().map(String::as_str) == Some("upgrade") {
-        return crate::release::entry(&raw[1..])
-            .await
-            .map_err(|error| error as Box<dyn std::error::Error>);
+        return upgrade_entry(&raw[1..]).map_err(Into::into);
     }
     if raw.first().map(String::as_str) == Some("worktree") {
         return crate::repo_policy::worktree_entry(&raw[1..]);
@@ -505,6 +503,10 @@ fn update_entry(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn upgrade_entry(_args: &[String]) -> Result<(), String> {
+    Err("已移除，请用 rumi update".into())
+}
+
 fn restart_self() -> Result<(), Box<dyn std::error::Error>> {
     let exe = crate::update::path_binary().ok_or("PATH 中找不到 rumi 二进制")?;
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -862,9 +864,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi device role ...  设置设备通用职能标签
   rumi service ...      安装/卸载/查看本机 launchd 守护（hub/runner）
   rumi worktree prune   只读盘点登记任务 worktree；--apply 安全移除
-  rumi upgrade check    检查公网桌面版本
-  rumi upgrade install [--target PATH]
-                        校验后原子安装；不重启，不调用 /update
   rumi update
                         拉取 origin/main 并 build；默认仅在检测到旧 runner 时重启
   rumi --version        显示版本
@@ -1651,5 +1650,21 @@ mod tests {
         let merged = client_args_with_preferred_hub(raw).unwrap();
         assert!(!merged.iter().any(|v| v == "--token"));
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn upgrade_entry_is_removed_for_any_args() {
+        let cases = [
+            vec![],
+            vec!["check".to_string()],
+            vec!["install".to_string()],
+            vec!["install".to_string(), "--target".to_string(), "/tmp/fake".to_string()],
+            vec!["--help".to_string()],
+            vec!["anything".to_string(), "else".to_string()],
+        ];
+        for args in cases {
+            let err = upgrade_entry(&args).unwrap_err();
+            assert_eq!(err, "已移除，请用 rumi update");
+        }
     }
 }
