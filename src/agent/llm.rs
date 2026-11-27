@@ -67,6 +67,7 @@ pub struct Acc {
 #[derive(Debug)]
 struct ToolRun {
     label: &'static str,
+    name: Option<String>,
     keyword: Option<String>,
     path: Option<String>,
     check: Option<&'static str>,
@@ -201,7 +202,7 @@ impl TurnClock {
             Some((started, label)) => {
                 let name = label.trim();
                 if name.ends_with("rumi_aide send") {
-                    return "正在发送 AIDE 消息".into();
+                    return "正在发送 AIDE 消息（rumi_aide）".into();
                 }
                 let elapsed = started.elapsed().as_secs();
                 if name.is_empty() {
@@ -670,7 +671,8 @@ fn flush_note(acc: &mut Acc, out: &mut Vec<Ev>) {
 }
 
 fn tool_run(data: Option<&Value>) -> ToolRun {
-    let name = tool_name(data).to_ascii_lowercase();
+    let raw_name = tool_name(data);
+    let name = raw_name.to_ascii_lowercase();
     let name = name.rsplit(['/', '.']).next().unwrap_or(&name);
     let command = arg_str(data, "command").unwrap_or_default();
     let check = if matches!(name, "bash" | "shell" | "powershell") {
@@ -720,6 +722,7 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
     };
     ToolRun {
         label,
+        name: safe_tool_name(&raw_name),
         keyword,
         path,
         check,
@@ -732,7 +735,7 @@ fn tool_status(run: &ToolRun, elapsed: Option<Duration>, fallback: &'static str)
         return if elapsed.is_some() {
             "正在等模型（inflight）"
         } else {
-            "正在发送 AIDE 消息"
+            "正在发送 AIDE 消息（rumi_aide）"
         }
         .into();
     }
@@ -741,8 +744,11 @@ fn tool_status(run: &ToolRun, elapsed: Option<Duration>, fallback: &'static str)
     if matches!(action, "检索" | "执行" | "调用") && (target.is_empty() || target == action) {
         target = fallback_target(run.label, fallback);
     }
-    let mut status = action.to_string();
-    if !target.is_empty() {
+    let mut status = match &run.name {
+        Some(name) => format!("{name}：{action}"),
+        None => action.to_string(),
+    };
+    if !target.is_empty() && run.name.as_deref() != Some(target) {
         status.push(' ');
         status.push_str(target);
     }
@@ -1070,6 +1076,16 @@ fn safe_keyword(text: &str) -> Option<String> {
     .then(|| text.to_string())
 }
 
+pub(crate) fn safe_tool_name(name: &str) -> Option<String> {
+    (!name.is_empty()
+        && name.len() <= 96
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-/".contains(&b))
+        && !secretish(name))
+    .then(|| name.to_string())
+}
+
 fn safe_report_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 96
@@ -1274,12 +1290,7 @@ fn tool_wait_name(data: Option<&Value>) -> String {
     {
         return "rumi_aide send".into();
     }
-    let name = tool_name(data).trim().to_string();
-    if name.is_empty() {
-        "工具".to_string()
-    } else {
-        name
-    }
+    safe_tool_name(&tool_name(data)).unwrap_or_else(|| "工具".to_string())
 }
 
 fn tool_name(data: Option<&Value>) -> String {
@@ -3598,6 +3609,27 @@ pub fn session_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_status_includes_safe_name_without_exposing_arguments() {
+        let data = json!({
+            "toolName":"view",
+            "arguments":{"path":"src/main.rs","description":"PRIVATE_ARGUMENT"}
+        });
+        let run = tool_run(Some(&data));
+        let status = tool_status(&run, None, tool_step(Some(&data)));
+        assert!(status.contains("view"), "{status}");
+        assert!(!status.contains("PRIVATE_ARGUMENT"));
+        assert_eq!(tool_wait_name(Some(&data)), "view");
+        let unsafe_name = json!({"toolName":"bad\nPRIVATE_ARGUMENT"});
+        assert_eq!(tool_wait_name(Some(&unsafe_name)), "工具");
+        assert!(!tool_status(
+            &tool_run(Some(&unsafe_name)),
+            None,
+            tool_step(Some(&unsafe_name))
+        )
+        .contains("PRIVATE_ARGUMENT"));
+    }
 
     struct Stop(PathBuf);
 

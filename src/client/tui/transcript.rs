@@ -899,34 +899,8 @@ pub(super) fn working_line(ui: &UiState, status: &str) -> String {
     } else {
         current
     };
-    let next = status
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("接下来："))
-        .map(|line| line.trim_start_matches("接下来：").trim())
-        .filter(|line| !line.is_empty());
-    let trail: Vec<&str> = status
-        .lines()
-        .map(str::trim)
-        .filter(|line| super::net_apply::is_step_result_line(line))
-        .map(|line| line.trim_start_matches("当前：").trim())
-        .collect();
     let spin = SPIN[ui.spin % SPIN.len()];
-    let mut line = format!("{spin} {current}");
-    if let Some(next) = next {
-        line.push_str(" · 下一步：");
-        line.push_str(next);
-    } else if !trail.is_empty() {
-        let shown = trail.iter().rev().take(2).rev();
-        for step in shown {
-            line.push_str(" · ");
-            line.push_str(step);
-        }
-        if trail.len() > 2 {
-            line.push_str(&format!(" 等{}步", trail.len()));
-        }
-    }
-    line
+    format!("{spin} {current}")
 }
 
 #[cfg(test)]
@@ -976,24 +950,35 @@ mod tests {
     }
 
     #[test]
-    fn working_line_shows_current_and_next_step() {
+    fn working_line_shows_only_current_step() {
         let mut ui = crate::client::tui::tests::sample();
         ui.spin = 1;
         let line = working_line(&ui, "当前：正在调用 查询设备状态\n接下来：整理结果");
-        assert!(line.contains("正在调用 查询设备状态"));
-        assert!(line.contains("下一步：整理结果"));
+        assert_eq!(line, "◓ 正在调用 查询设备状态");
     }
 
     #[test]
-    fn working_line_keeps_recent_completed_steps() {
+    fn working_line_omits_recent_completed_steps() {
         let mut ui = crate::client::tui::tests::sample();
         ui.spin = 1;
         let line = working_line(
             &ui,
             "当前：正在整理结果中\n查询设备状态 · 完成（12ms）\n查询/操作 AIDE · 完成（80ms）",
         );
-        assert!(line.contains("正在整理结果中"));
-        assert!(line.contains("查询设备状态 · 完成（12ms）"));
-        assert!(line.contains("查询/操作 AIDE · 完成（80ms）"));
+        assert_eq!(line, "◓ 正在整理结果中");
+    }
+
+    #[test]
+    fn working_line_keeps_tool_name_and_handles_missing_current() {
+        let ui = crate::client::tui::tests::sample();
+        let spin = SPIN[ui.spin % SPIN.len()];
+        assert_eq!(
+            working_line(&ui, "当前：正在读取文件（read）\n接下来：整理"),
+            format!("{spin} 正在读取文件（read）")
+        );
+        assert_eq!(
+            working_line(&ui, "接下来：整理\n读取文件 · 完成（12ms）"),
+            format!("{spin} 正在思考中")
+        );
     }
 }

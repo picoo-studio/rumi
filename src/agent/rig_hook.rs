@@ -215,8 +215,11 @@ impl AgentHook for ObservabilityHook {
                 .await;
                 self.emit(Ev::Status(tool_completion_status(&action, &result)))
                     .await;
-                let tools_idle = self.inflight_tools.lock().unwrap().is_empty();
-                if tools_idle {
+                let active_tool = self.inflight_tools.lock().unwrap().values().min().cloned();
+                if let Some(name) = active_tool {
+                    self.emit(Ev::Status(format!("正在{}", tool_display_name(&name))))
+                        .await;
+                } else {
                     self.emit(Ev::Execution(ExecutionState::Running)).await;
                     self.emit(Ev::Status("正在整理结果中".into())).await;
                 }
@@ -351,7 +354,7 @@ pub(crate) fn tool_action_name(name: &str) -> String {
 }
 
 pub(crate) fn tool_display_name(name: &str) -> String {
-    match normalized_tool_name(name).as_str() {
+    let action: String = match normalized_tool_name(name).as_str() {
         "rumi_aide" => "查询/操作 AIDE".into(),
         "rumi_devices" => "查询设备".into(),
         "rumi_assign" => "派发任务".into(),
@@ -364,13 +367,13 @@ pub(crate) fn tool_display_name(name: &str) -> String {
         "list" => "列出文件".into(),
         "shell" => "执行命令".into(),
         _ => {
-            let shown = one_line_tool_name(name);
-            if shown.is_empty() {
-                "调用工具".into()
-            } else {
-                format!("调用工具 {shown}")
-            }
+            return crate::agent::llm::safe_tool_name(name)
+                .map_or_else(|| "调用工具".into(), |shown| format!("调用工具 {shown}"));
         }
+    };
+    match crate::agent::llm::safe_tool_name(name) {
+        Some(name) => format!("{action}（{name}）"),
+        None => action,
     }
 }
 
@@ -558,14 +561,21 @@ mod tests {
 
     #[test]
     fn tool_display_name_maps_builtin_rumi_tools() {
-        assert_eq!(tool_display_name("rumi_aide"), "查询/操作 AIDE");
-        assert_eq!(tool_display_name("rumi_devices"), "查询设备");
-        assert_eq!(tool_display_name("rumi_assign"), "派发任务");
-        assert_eq!(tool_display_name("rumi_reach"), "到达设备");
-        assert_eq!(tool_display_name("rumi_plan"), "更新计划");
+        assert_eq!(
+            tool_display_name("rumi_aide"),
+            "查询/操作 AIDE（rumi_aide）"
+        );
+        assert_eq!(
+            tool_display_name("rumi_devices"),
+            "查询设备（rumi_devices）"
+        );
+        assert_eq!(tool_display_name("rumi_assign"), "派发任务（rumi_assign）");
+        assert_eq!(tool_display_name("rumi_reach"), "到达设备（rumi_reach）");
+        assert_eq!(tool_display_name("rumi_plan"), "更新计划（rumi_plan）");
         assert_eq!(tool_display_name("custom_tool"), "调用工具 custom_tool");
-        assert_eq!(tool_display_name("read"), "读取文件");
-        assert_eq!(tool_display_name("search"), "检索代码");
+        assert_eq!(tool_display_name("read"), "读取文件（read）");
+        assert_eq!(tool_display_name("search"), "检索代码（search）");
+        assert_eq!(tool_display_name("bad\nsecret"), "调用工具");
         assert_eq!(
             tool_completion_status("查询设备状态", "完成（12ms）"),
             "查询设备状态 · 完成（12ms）"

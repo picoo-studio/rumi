@@ -28,6 +28,7 @@ fn transient(text: &str) -> bool {
         text,
         "正在等模型（inflight）"
             | "正在发送 AIDE 消息"
+            | "正在发送 AIDE 消息（rumi_aide）"
             | "正在授权中"
             | "正在整理结果中"
             | "调用 rumi_plan"
