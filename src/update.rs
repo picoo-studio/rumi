@@ -817,4 +817,23 @@ mod tests {
             assert!(!storage.join("rumi-update.json").exists());
         }
     }
+
+    #[test]
+    fn newer_binary_is_a_read_only_mtime_check() {
+        let dir = crate::test_util::scratch();
+        let path = dir.join("rumi-bin");
+        std::fs::write(&path, b"bin").expect("write binary");
+        let modified = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .expect("mtime");
+        let older = modified
+            .checked_sub(std::time::Duration::from_secs(10))
+            .expect("older timestamp");
+        let newer = modified
+            .checked_add(std::time::Duration::from_secs(10))
+            .expect("newer timestamp");
+        assert!(newer_binary(&path, older), "older start should see a newer binary");
+        assert!(!newer_binary(&path, newer), "newer start should not treat the file as newer");
+        assert!(!newer_binary(&path, modified), "equal mtime is not newer");
+    }
 }
