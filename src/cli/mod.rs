@@ -13,7 +13,6 @@ use crate::client::tui::{self, ClientOpts};
 use crate::hub::start_hub;
 use rumi_core::protocol::valid_name;
 
-pub(crate) mod cron;
 pub(crate) mod device;
 pub(crate) mod prefs;
 pub(crate) mod service;
@@ -94,8 +93,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("rumi aide 已移除；请改用 rumi_aide 工具".into());
     }
     if raw.first().map(String::as_str) == Some("cron") {
-        let code = crate::cli::cron::entry(&raw[1..]).await;
-        std::process::exit(code);
+        return Err("rumi cron 已移除；请改用 rumi_cron 工具".into());
     }
     if raw.first().map(String::as_str) == Some("task") {
         return Err("rumi task 已移除；请改用 rumi_task 工具".into());
@@ -510,7 +508,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, String> {
-    let Some(command @ ("send" | "cron")) = raw.first().map(String::as_str) else {
+    let Some("send") = raw.first().map(String::as_str) else {
         return Ok(raw);
     };
     let mut data = None;
@@ -519,7 +517,6 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
     let mut explicit_token = false;
     let mut explicit_token_file = false;
     let mut host = None::<String>;
-    let mut action = None;
     let mut it = raw.iter().skip(1);
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -538,20 +535,13 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
                     _ => unreachable!(),
                 }
             }
-            "--json" if command == "task" => {}
-            "--no-wait" | "--loop" | "--no-loop" | "--clear-resources" | "--clear-depends-on" => {}
+            "--no-wait" | "--loop" | "--no-loop" => {}
             flag if flag.starts_with("--") => {
                 // Skip option values so a literal "--host" or "--help" is not a flag.
                 it.next();
             }
-            word => {
-                action.get_or_insert(word);
-            }
+            _ => {}
         }
-    }
-    // cron list/show/status read local records, not a Hub connection.
-    if command != "send" && matches!(action, None | Some("list" | "show")) {
-        return Ok(raw);
     }
     let data = data_dir(data);
     let hub = crate::client::device::load_preferred_hub(&data)?;
@@ -809,7 +799,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi send [选项] TEXT 派发任务，默认等待执行完成
 
 命令
-  rumi cron             查看、管理定时任务；--help 查看参数
   rumi prefs ...        偏好档案（list/add/forget/import）
   rumi notify test [--name NAME]
                         测试本机出站 webhook；status 查看最近投递结果
@@ -836,7 +825,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
   --token-file FILE     serve/runner 从文件读取口令，不在进程参数中暴露口令
   --data DIR            数据目录，默认 ~/.rumi，也可用 RUMI_DATA
                         客户端未传 --host 时读取其 prefer-hub.json；
-                        含 send/cron 联网动作；cron 的 list/show 等本地读取不连 hub。
+                        含 send 联网动作。
                         未配置 host 时默认 127.0.0.1，serve 不读取偏好
 
 客户端选项
@@ -920,7 +909,7 @@ HTTP 派发
   不等待时返回 202，有 job id 则带上；wait=true 等到完成、失败或超时（600 秒）。
 
 记录与恢复
-  task 统一入口由 rumi_task 工具承接
+  task/cron 统一入口由 rumi_task / rumi_cron 工具承接
   log/jobs               内部执行留档
   log/chat             对话记录
   log/t/               每轮 LLM 全文

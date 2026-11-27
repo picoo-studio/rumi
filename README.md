@@ -69,14 +69,13 @@ rumi serve              # 启动 Hub
 rumi --edit             # 连接桌面端（可编辑）
 rumi runner             # 无界面执行端
 rumi send               # 向 agent 派发任务
-rumi cron list/show     # 定时任务管理
 rumi notify test/status # 测试/查看 webhook
 rumi device list/sync   # 设备列表与同步
 rumi service status     # 守护状态
 ```
 
-已移除的 CLI 壳：`rumi task`、`rumi jobs`、`rumi log`、`rumi aide`、`rumi fix`。  
-任务与 AIDE 操作由工具面承接（`rumi_task` / `rumi_aide`）。
+已移除的 CLI 壳：`rumi task`、`rumi cron`、`rumi jobs`、`rumi log`、`rumi aide`、`rumi fix`。  
+任务、定时任务与 AIDE 操作由工具面承接（`rumi_task` / `rumi_cron` / `rumi_aide`）。
 
 ## 开发
 

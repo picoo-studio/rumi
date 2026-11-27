@@ -9,6 +9,7 @@
 //! GitHub、Teambition、DingTalk 以后在 [`builtin`] 里再 `register` 一个工具。
 
 pub(crate) mod aide;
+pub(crate) mod cron;
 pub(crate) mod devices;
 pub(crate) mod list;
 pub(crate) mod plan;
@@ -84,6 +85,7 @@ fn core_builtin() -> Registry {
     reg.register(devices::Devices);
     reg.register(reach::Reach);
     reg.register(task::Task);
+    reg.register(cron::Cron);
     reg.register(plan::Plan);
     reg.register(aide::Aide);
     reg
@@ -425,6 +427,7 @@ async fn invoke_builtin_async(name: &str, args: &Value) -> ToolReply {
         "rumi_aide" => aide::call_async(args).await,
         "rumi_devices" => devices::call_async(args).await,
         "rumi_task" => task::call_async(args).await,
+        "rumi_cron" => cron::call_async(args).await,
         "rumi_reach" => reach::call_async(args).await,
         _ => return invoke_builtin(name, args),
     };
@@ -564,6 +567,7 @@ mod tests {
             "list",
             "shell",
             "rumi_aide",
+            "rumi_cron",
         ] {
             assert!(names.contains(name), "missing tool: {name}");
         }
@@ -597,6 +601,7 @@ mod tests {
             "rumi_devices",
             "rumi_reach",
             "rumi_task",
+            "rumi_cron",
             "rumi_plan",
             "rumi_aide",
         ]);
@@ -645,6 +650,7 @@ mod tests {
         assert!(names.contains("rumi_reach"));
         assert!(names.contains("rumi_task"));
         assert!(names.contains("rumi_task"));
+        assert!(names.contains("rumi_cron"));
         assert!(names.contains("rumi_plan"));
         assert!(names.contains("rumi_aide"));
     }
@@ -653,6 +659,7 @@ mod tests {
     fn tool_exists_distinguishes_known_and_removed_tools() {
         assert!(tool_exists_in_system("rumi_aide"));
         assert!(tool_exists_in_system("rumi_task"));
+        assert!(tool_exists_in_system("rumi_cron"));
         assert!(tool_exists_in_system("rumi_plan"));
         assert!(tool_exists_in_system("read"));
         assert!(tool_exists_in_system("shell"));
