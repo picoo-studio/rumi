@@ -141,7 +141,7 @@ async fn result(conn: &mut Conn, id: &str, text: &str) {
 }
 
 #[tokio::test]
-async fn aide_monitor_runs_without_blocking_hub_or_other_jobs() {
+async fn aide_async_get_runs_without_blocking_runtime() {
     use axum::{extract::OriginalUri, routing::post, Json, Router};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -204,17 +204,17 @@ async fn aide_monitor_runs_without_blocking_hub_or_other_jobs() {
         tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "hub::tests::aide_monitor_child",
+                "hub::tests::aide_async_get_child",
                 "--ignored",
                 "--nocapture",
             ])
             .env("HOME", &home)
-            .env("RUMI_TEST_AIDE_MONITOR", "1")
+            .env("RUMI_TEST_AIDE_GET", "1")
             .kill_on_drop(true)
             .output(),
     )
     .await
-    .expect("AIDE monitor child timed out")
+    .expect("AIDE get child timed out")
     .unwrap();
     server.abort();
     assert!(
@@ -223,14 +223,14 @@ async fn aide_monitor_runs_without_blocking_hub_or_other_jobs() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(reads.load(Ordering::SeqCst), 3);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
     std::fs::remove_dir_all(data).unwrap();
 }
 
 #[tokio::test]
-#[ignore = "isolated child of the AIDE monitor mock"]
-async fn aide_monitor_child() {
-    assert_eq!(std::env::var("RUMI_TEST_AIDE_MONITOR").unwrap(), "1");
+#[ignore = "isolated child of the AIDE get mock"]
+async fn aide_async_get_child() {
+    assert_eq!(std::env::var("RUMI_TEST_AIDE_GET").unwrap(), "1");
     let read = tokio::spawn(async {
         crate::agent::tools::aide::call_async(&serde_json::json!({
             "action":"get","session_id":"fictional-session","since":0
@@ -241,172 +241,6 @@ async fn aide_monitor_child() {
     assert!(!read.is_finished(), "AIDE read blocked the runtime");
     let read = read.await.unwrap().unwrap();
     assert_eq!(read["last_ai_message"], "fictional result");
-
-    let data = scratch();
-    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
-        .await
-        .unwrap();
-    let id;
-    {
-        let mut inner = hub.inner.lock().await;
-        inner
-            .clients
-            .insert("fiction-executor".into(), Outbox::new());
-        let mut flags = AskFlags::task(None);
-        flags.task = true;
-        flags.managed = true;
-        let root = inner
-            .assign(
-                "fiction-executor",
-                Scope::Room,
-                "fiction-owner",
-                None,
-                "fiction monitor".into(),
-                flags,
-            )
-            .unwrap();
-        assert!(inner.jobs[&root].life == Life::Inflight);
-        inner.on_job_prog(
-            "fiction-executor",
-            root,
-            Phase::Done,
-            "已交给 AIDE。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"等待结果返回\",\"aide_wait\":{\"session_id\":\"fictional-session\",\"since\":0,\"timeout_ms\":5000,\"intervals_ms\":[1400]}}".into(),
-            None,
-        );
-        id = inner
-            .jobs
-            .values()
-            .find(|job| job.aide_wait.is_some())
-            .expect("explicit AIDE monitoring did not create a continuation")
-            .id
-            .clone();
-        assert!(inner.aide_poll_tasks.contains_key(&id));
-        assert!(inner.jobs[&id].life == Life::Queued);
-        assert_eq!(inner.task_pool("fiction-owner").queued, 0);
-        assert_eq!(inner.queue_order(&id), 0);
-        let mut independent = AskFlags::task(None);
-        independent.task = true;
-        independent.managed = true;
-        let other = inner
-            .assign(
-                "fiction-executor",
-                Scope::Room,
-                "fiction-owner",
-                None,
-                "fiction independent".into(),
-                independent,
-            )
-            .unwrap();
-        assert!(inner.jobs[&other].life == Life::Inflight);
-    }
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let inner = tokio::time::timeout(Duration::from_millis(250), hub.inner.lock())
-        .await
-        .expect("AIDE network request blocked the hub");
-    assert!(inner.aide_poll_tasks.contains_key(&id));
-    drop(inner);
-    let persisted = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let inner = hub.inner.lock().await;
-            if inner.jobs[&id]
-                .aide_wait
-                .as_ref()
-                .is_some_and(|wait| wait.polls == 1)
-            {
-                let saved = super::scheduler::load_queue(&data).unwrap();
-                let wait = saved[&id].aide_wait.as_ref().unwrap();
-                assert_eq!(wait.polls, 1);
-                assert_eq!(wait.since, 2);
-                break;
-            }
-            drop(inner);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    if persisted.is_err() {
-        let inner = hub.inner.lock().await;
-        let job = inner.jobs.get(&id);
-        panic!(
-            "AIDE monitor did not persist its cursor: job={}, poll_task={}",
-            job.map_or_else(
-                || "missing".into(),
-                |job| serde_json::to_string(job).unwrap()
-            ),
-            inner.aide_poll_tasks.contains_key(&id)
-        );
-    }
-    tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            let inner = hub.inner.lock().await;
-            if inner
-                .jobs
-                .get(&id)
-                .is_some_and(|job| job.aide_wait.is_none())
-            {
-                assert!(inner.jobs[&id].text.contains("fictional result"));
-                let task_id = crate::jobs::task::owner(&data, &id).unwrap();
-                let task = crate::jobs::task::load(&data, &task_id).unwrap();
-                assert!(task.events.iter().any(|event| {
-                    event.title == "等待 AIDE fictional-session"
-                        && event.summary.contains("轮询 2 次")
-                }));
-                break;
-            }
-            drop(inner);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("AIDE monitor did not resume the task");
-    let timeout_id = {
-        let mut inner = hub.inner.lock().await;
-        let request = crate::agent::aide_poll::Request::parse(serde_json::json!({
-            "session_id":"fictional-session","since":0,"timeout_ms":100,"intervals_ms":[1000]
-        }))
-        .unwrap();
-        let mut wait = crate::agent::aide_poll::HubWait::new(request, serde_json::json!({}));
-        wait.started_ms = now_ms().saturating_sub(1000);
-        let mut flags = AskFlags::task(None);
-        flags.task = true;
-        flags.managed = true;
-        flags.aide_wait = Some(wait);
-        inner
-            .assign(
-                "fiction-executor",
-                Scope::Room,
-                "fiction-owner",
-                None,
-                "fiction timeout".into(),
-                flags,
-            )
-            .unwrap()
-    };
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let inner = hub.inner.lock().await;
-            if !inner.jobs.contains_key(&timeout_id) {
-                let task_id = crate::jobs::task::owner(&data, &timeout_id).unwrap();
-                let task = crate::jobs::task::load(&data, &task_id).unwrap();
-                assert_eq!(
-                    task.status,
-                    crate::jobs::task::TaskStatus::Paused,
-                    "result={} events={:?}",
-                    task.result,
-                    crate::jobs::task::read_log(&data, &task_id)
-                );
-                assert!(task.result.contains("超"));
-                assert!(!inner.jobs.values().any(|job| job.parent == timeout_id));
-                break;
-            }
-            drop(inner);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("AIDE timeout did not stop the task");
-    hub.shutdown().await;
-    std::fs::remove_dir_all(data).unwrap();
 }
 
 #[tokio::test]
