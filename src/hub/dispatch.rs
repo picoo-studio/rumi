@@ -629,6 +629,77 @@ impl Inner {
         Ok(())
     }
 
+    pub(super) fn task_tool_local(
+        &mut self,
+        request: crate::agent::tools::task::TaskToolRequest,
+    ) -> Result<serde_json::Value, String> {
+        match request {
+            crate::agent::tools::task::TaskToolRequest::Create {
+                text,
+                runner,
+                to,
+                priority,
+                resources,
+                depends_on,
+                from,
+            } => {
+                let from = from.trim();
+                if !from.is_empty() && !valid_source(from) {
+                    return Err("任务工具 from 非法".into());
+                }
+                let who = if from.is_empty() {
+                    rumi_core::protocol::DEFAULT_SOURCE
+                } else {
+                    from
+                };
+                let (task_id, _) = self
+                    .start_independent(
+                        super::types::HUB_CHAT_HOST,
+                        who,
+                        text,
+                        runner,
+                        to,
+                        false,
+                        priority,
+                        resources,
+                        depends_on,
+                        None,
+                    )?
+                    .ok_or("任务已并入现有任务，未新建任务")?;
+                Ok(serde_json::json!({
+                    "task_id": task_id,
+                    "phase": "created",
+                    "status": "queued",
+                    "note": "已创建后台任务并开始排队/执行，尚未完成"
+                }))
+            }
+            crate::agent::tools::task::TaskToolRequest::Continue {
+                task_id,
+                text,
+                from,
+            } => {
+                self.continue_task(&from, &task_id, &text)?;
+                Ok(serde_json::json!({
+                    "task_id": task_id,
+                    "phase": "continue",
+                    "note": "已向该任务追加指令，尚未完成"
+                }))
+            }
+            crate::agent::tools::task::TaskToolRequest::Control {
+                task_id,
+                action,
+                from,
+            } => {
+                self.control_task(&from, &task_id, action)?;
+                Ok(serde_json::json!({
+                    "task_id": task_id,
+                    "phase": crate::jobs::control::verb(action),
+                    "action": format!("{action:?}").to_ascii_lowercase()
+                }))
+            }
+        }
+    }
+
     fn on_turn_chunk(&mut self, job: &Job, target: &str, result: &str) -> Result<(), String> {
         let meta: TurnChunkMeta =
             serde_json::from_str(target).map_err(|error| format!("全文块元数据不合法：{error}"))?;
@@ -944,7 +1015,7 @@ impl Inner {
                     self.send_to(name, &ServerMsg::Err { message });
                     return name.to_string();
                 }
-                self.start_independent(
+                let _ = self.start_independent(
                     name,
                     &who,
                     text,
@@ -958,7 +1029,7 @@ impl Inner {
                 );
             }
             ClientMsg::Talk { text, runner, to } => {
-                self.start_independent(
+                let _ = self.start_independent(
                     name,
                     &who,
                     text,

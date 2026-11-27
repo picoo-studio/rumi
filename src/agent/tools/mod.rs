@@ -14,6 +14,7 @@ pub(crate) mod devices;
 pub(crate) mod list;
 pub(crate) mod plan;
 pub(crate) mod reach;
+pub(crate) mod task;
 pub(crate) mod tailscale;
 
 use std::path::Path;
@@ -83,6 +84,7 @@ fn core_builtin() -> Registry {
     reg.register(devices::Devices);
     reg.register(assign::Assign);
     reg.register(reach::Reach);
+    reg.register(task::Task);
     reg.register(plan::Plan);
     reg.register(aide::Aide);
     reg
@@ -141,13 +143,16 @@ fn advertised_rig_for_at(
 
 fn advertised_rig_for_session_with_policy(
     policy: &dyn PermissionPolicy,
-    _kind: &str,
+    kind: &str,
     allow_tools: bool,
     cwd: &Path,
     session_tools: &std::collections::HashSet<String>,
     shell_timeout: ShellTimeoutSettings,
 ) -> Vec<DynamicTool> {
     let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout);
+    if kind == "foreground" {
+        tools.retain(|tool| tool.name().as_str() == "rumi_task");
+    }
     if !allow_tools {
         tools.retain(|tool| session_tools.contains(tool.name().as_str()));
     }
@@ -566,6 +571,7 @@ mod tests {
             "rumi_devices",
             "rumi_assign",
             "rumi_reach",
+            "rumi_task",
             "rumi_plan",
             "rumi_aide",
         ]);
@@ -613,6 +619,8 @@ mod tests {
         assert!(names.contains("rumi_devices"));
         assert!(names.contains("rumi_assign"));
         assert!(names.contains("rumi_reach"));
+        assert!(names.contains("rumi_task"));
+        assert!(names.contains("rumi_task"));
         assert!(names.contains("rumi_plan"));
         assert!(names.contains("rumi_aide"));
     }
@@ -620,6 +628,7 @@ mod tests {
     #[test]
     fn tool_exists_distinguishes_known_and_removed_tools() {
         assert!(tool_exists_in_system("rumi_aide"));
+        assert!(tool_exists_in_system("rumi_task"));
         assert!(tool_exists_in_system("rumi_plan"));
         assert!(tool_exists_in_system("read"));
         assert!(tool_exists_in_system("shell"));
@@ -669,9 +678,26 @@ mod tests {
         .collect();
         assert!(bot.contains("rumi_aide"));
         assert!(bot.contains("shell"));
+        assert!(bot.contains("rumi_plan"));
+        let foreground: HashSet<_> = advertised_rig_for_session_with_policy(
+            &crate::agent::perm::Policy::AllowAll,
+            "foreground",
+            true,
+            cwd,
+            &HashSet::new(),
+            default_shell_timeout(),
+        )
+        .into_iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+        assert!(foreground.contains("rumi_task"));
+        assert!(!foreground.contains("shell"));
+        assert!(!foreground.contains("write"));
+        assert!(!foreground.contains("edit"));
+        assert!(!foreground.contains("rumi_plan"));
         let disabled: HashSet<_> = advertised_rig_for_session_with_policy(
             &crate::agent::perm::Policy::AllowAll,
-            "chat",
+            "foreground",
             false,
             cwd,
             &HashSet::new(),
@@ -716,6 +742,7 @@ mod tests {
         .collect();
         assert!(names.contains("rumi_aide"));
         assert!(names.contains("read"));
+        assert!(!names.contains("rumi_task"));
         assert!(!names.contains("shell"));
     }
 

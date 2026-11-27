@@ -907,7 +907,7 @@ fn print_help() {
     );
 }
 
-fn resolve_task_id(data: &Path, id: &str) -> Option<String> {
+pub(crate) fn resolve_task_id(data: &Path, id: &str) -> Option<String> {
     if task::load(data, id).is_some() {
         return Some(id.to_string());
     }

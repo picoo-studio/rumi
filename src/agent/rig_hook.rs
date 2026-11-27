@@ -333,6 +333,7 @@ pub(crate) fn tool_action_name(name: &str) -> String {
         "rumi_devices" => "查询设备".into(),
         "rumi_assign" => "派发任务".into(),
         "rumi_reach" => "到达设备".into(),
+        "rumi_task" => "管理任务".into(),
         "rumi_plan" => "更新计划".into(),
         "read" => "读取文件".into(),
         "write" => "写入文件".into(),
@@ -357,6 +358,7 @@ pub(crate) fn tool_display_name(name: &str) -> String {
         "rumi_devices" => "查询设备".into(),
         "rumi_assign" => "派发任务".into(),
         "rumi_reach" => "到达设备".into(),
+        "rumi_task" => "管理任务".into(),
         "rumi_plan" => "更新计划".into(),
         "read" => "读取文件".into(),
         "write" => "写入文件".into(),
@@ -569,6 +571,7 @@ mod tests {
         );
         assert_eq!(tool_display_name("rumi_assign"), "派发任务（rumi_assign）");
         assert_eq!(tool_display_name("rumi_reach"), "到达设备（rumi_reach）");
+        assert_eq!(tool_display_name("rumi_task"), "管理任务（rumi_task）");
         assert_eq!(tool_display_name("rumi_plan"), "更新计划（rumi_plan）");
         assert_eq!(tool_display_name("custom_tool"), "调用工具 custom_tool");
         assert_eq!(tool_display_name("read"), "读取文件（read）");

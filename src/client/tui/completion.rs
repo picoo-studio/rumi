@@ -422,3 +422,27 @@ pub(super) fn name_cmd_before(chars: &[char], word_start: usize) -> bool {
 pub(super) fn is_name_cmd(word: &str) -> bool {
     matches!(word, "/name" | "/名称")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slash_completion_excludes_task_and_chat_commands() {
+        let shows = |input: &str| {
+            let mut ui = crate::client::tui::tests::sample();
+            ui.input = input.into();
+            ui.cursor = input.chars().count();
+            cmd_hits(&ui, input.trim_start_matches('/'), 0, ui.cursor)
+                .into_iter()
+                .map(|hit| hit.show)
+                .collect::<Vec<_>>()
+        };
+        let ta = shows("/ta");
+        assert!(!ta.iter().any(|show| show == "/task"));
+        let task = shows("/task");
+        assert!(!task.iter().any(|show| show == "/task"));
+        let ch = shows("/ch");
+        assert!(!ch.iter().any(|show| show == "/chat"));
+    }
+}

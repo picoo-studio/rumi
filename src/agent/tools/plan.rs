@@ -114,7 +114,7 @@ impl super::Tool for Plan {
     }
 
     fn description(&self) -> &'static str {
-        "Current-session plan only. Not persistent memory and not /task. Simple task: set goal + acceptance, no items. Multi-stage task: send items as steps 1..N (complete list) and update statuses; at most one running. Done steps only reset with redo. Report acceptance_result as a complete verification snapshot: exact acceptance text, pass/fail/unverified, evidence, optional corresponding step number. Only evidence-backed pass checks an item; completing a step does not. Omit results to preserve them; [] clears them."
+        "Current-session steps/progress only. It never creates/schedules/closes tasks or sessions. Use rumi_task for task lifecycle (create/list/show/continue/pause/stop). Simple task: set goal + acceptance, no items. Multi-stage task: send items as steps 1..N (complete list) and update statuses; at most one running. Done steps only reset with redo. Report acceptance_result as a complete verification snapshot: exact acceptance text, pass/fail/unverified, evidence, optional corresponding step number. Only evidence-backed pass checks an item; completing a step does not. Omit results to preserve them; [] clears them."
     }
 
     fn parameters(&self) -> Value {

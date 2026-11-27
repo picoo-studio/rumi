@@ -1229,14 +1229,14 @@ impl Inner {
         resources: Vec<String>,
         depends_on: Vec<String>,
         fallback_reason: Option<String>,
-    ) {
+    ) -> Result<Option<(String, String)>, String> {
         let text = text.trim().to_string();
         let runner = runner.trim();
         let resources = match super::scheduler::normalize_resources(resources) {
             Ok(resources) => resources,
             Err(message) => {
                 self.send_to(name, &ServerMsg::Err { message });
-                return;
+                return Err("任务资源参数无效".into());
             }
         };
         let error = if text.is_empty() {
@@ -1257,19 +1257,19 @@ impl Inner {
                     message: message.into(),
                 },
             );
-            return;
+            return Err(message.into());
         }
         let depends_on = match self.validate_dependencies(who, "", depends_on) {
             Ok(dependencies) => dependencies,
             Err(message) => {
                 self.send_to(name, &ServerMsg::Err { message });
-                return;
+                return Err("任务依赖参数无效".into());
             }
         };
         if !chat {
             if let Some(message) = self.orphan_followup_rejection(name, runner) {
                 self.send_to(name, &ServerMsg::Err { message });
-                return;
+                return Err("任务续跑校验失败".into());
             }
         }
         let mut flags = AskFlags::task(None);
@@ -1326,7 +1326,7 @@ impl Inner {
             &[],
             &flags.submission_id,
         ) {
-            return;
+            return Ok(None);
         }
         let merge_runner = if runner.contains('/') {
             runner
@@ -1346,13 +1346,36 @@ impl Inner {
                 &flags.submission_id,
             )
         {
-            return;
+            return Ok(None);
         }
         if let Some(job_id) = self.assign(runner, scope, who, to, text, flags) {
             if let Some(reason) = fallback_reason.as_deref() {
                 self.note_fallback_reason(&job_id, reason);
             }
+            let task_id = crate::jobs::task::owner(&self.data, &job_id).unwrap_or(job_id.clone());
+            if self.silent.contains(name) {
+                let payload = serde_json::json!({
+                    "task_id": task_id,
+                    "job_id": job_id,
+                    "phase": "created",
+                    "status": "queued",
+                    "note": "已创建后台任务并开始排队/执行，尚未完成"
+                });
+                self.send_to(
+                    name,
+                    &ServerMsg::Sys {
+                        text: format!(
+                            "{}{}",
+                            crate::agent::tools::task::CREATE_RECEIPT_PREFIX,
+                            payload
+                        ),
+                        ts: now_ms(),
+                    },
+                );
+            }
+            return Ok(Some((task_id, job_id)));
         }
+        Err("任务未入队".into())
     }
 
     fn merge_similar_task(

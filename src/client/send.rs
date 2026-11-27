@@ -120,7 +120,7 @@ where
             "--type" => {
                 let ty = next_flag(&mut it, "--type")?;
                 return Err(format!(
-                    "send --type {ty} 已移除；请改用 rumi task 或 TUI /task"
+                    "send --type {ty} 已移除；请改用 rumi task"
                 ));
             }
             "--phenomenon" | "--rule" | "--targeted-test" | "--file" => {

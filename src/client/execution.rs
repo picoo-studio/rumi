@@ -475,7 +475,9 @@ pub(super) async fn bot_turn(
                 job,
             )
         },
-        if chat {
+        if job.foreground {
+            "foreground"
+        } else if chat {
             "chat"
         } else if job.review {
             "review"
@@ -499,7 +501,7 @@ fn resolve_rumi_tool_access(
     seat_tools_enabled: bool,
 ) -> Result<bool, String> {
     if job.foreground {
-        return Ok(false);
+        return Ok(seat_tools_enabled);
     }
     if chat {
         return Ok(seat_tools_enabled);
@@ -637,7 +639,7 @@ pub(super) fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<Strin
     )?;
     if job.foreground {
         dispatch.push_str(
-            "\n当前是独立前台对话槽。只答复、解释进度和下发任务，禁止调用工具、修改文件或直接执行需求。普通追问不得暂停、取消、改向或宣称验收在途任务。需要执行时用 RUMI_LOOP continue 将完整需求和验收交给自己的后台任务池，或 handoff 给明确的已挂载执行者；冲突需求只排队，不抢占。条件更新仅在唯一关联明确时，在 continue 中填写精确 task_id，后台排队后重检冲突；不明确先问，不能猜。暂停/停止/继续/启动由用户发送 /task pause|stop|resume|start 完整任务id；本槽不能代为执行控制，也不能声称已控制。优先级用 /task priority 完整任务id 整数，资源用 /task resources 完整任务id 资源1,资源2。\n",
+            "\n当前是独立前台对话槽。几秒能答完的问题直接答复。需要多步执行、后台长跑、查进度、续跑、暂停或停止时，使用 rumi_task；不要要求用户输入 /task。前台只负责自然语言沟通与任务管理，不直接改文件或执行编码工具。任务内部步骤清单与进度展示由任务子会话里的 rumi_plan 维护，前台不调用 rumi_plan。\n",
         );
     }
     Ok(crate::agent::prompt::voice_lead(RUMI, &dispatch) + &prompt)
@@ -988,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_rumi_tool_access_keeps_chat_and_guards_foreground() {
+    fn resolve_rumi_tool_access_keeps_chat_and_allows_foreground_task_tool() {
         let mut job = sample_job();
         assert_eq!(
             resolve_rumi_tool_access(&job, true, true, true).unwrap(),
@@ -1001,7 +1003,7 @@ mod tests {
         job.foreground = true;
         assert_eq!(
             resolve_rumi_tool_access(&job, true, true, true).unwrap(),
-            false
+            true
         );
     }
 }

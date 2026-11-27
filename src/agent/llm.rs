@@ -374,7 +374,7 @@ pub fn prompt_for(
     if allow_tools || edit {
         identity.push_str(&crate::agent::prompt::execution_contract(agent));
         identity.push_str(&crate::agent::prompt::tool_efficiency(agent));
-        identity.push_str("rumi_plan 只用于当前会话计划，不是持久记忆，也不是 /task。简单任务只填 goal+acceptance；多阶段才列步骤并随执行更新状态；不要另建重复的 SQL todos。每次只展开当前验收点。计划全部完成不等于整体任务已验收。\n");
+        identity.push_str("rumi_plan 只用于当前这一个任务子会话内部的步骤清单与进度展示，不创建任务/会话，不做调度或结案判定；跨会话任务生命周期请用 rumi_task。简单任务只填 goal+acceptance；多阶段才列步骤并随执行更新状态；不要另建重复的 SQL todos。每次只展开当前验收点。计划全部完成不等于整体任务已验收。\n");
     }
     let channel = if scope == Scope::Room {
         crate::agent::prompt::CHAN_ROOM

@@ -1268,14 +1268,11 @@ pub(super) fn begin_compose(ui: &mut UiState, runner: String) {
             rumi_core::protocol::device_agent_target("*", device, &agent)
         })
         .unwrap_or(runner);
-    ui.input = format!(
-        "/task {}",
-        if runner.is_empty() {
-            String::new()
-        } else {
-            format!("@{runner} ")
-        }
-    );
+    ui.input = if runner.is_empty() {
+        String::new()
+    } else {
+        format!("@{runner} ")
+    };
     ui.cursor = ui.input.chars().count();
     set_page(ui, Page::Current);
 }
@@ -3005,10 +3002,11 @@ pub(super) fn continue_key(ui: &mut UiState) {
         ui.toast = "任务没有执行器会话外部链接".into();
         return;
     }
-    ui.input = format!("/task continue {} --text ", task.id);
+    ui.manual_continue_task_id = Some(task.id.clone());
+    ui.input = "继续".into();
     ui.cursor = ui.input.chars().count();
     set_page(ui, Page::Current);
-    ui.toast = "继续原会话：填写这句话后 Enter；不自动续跑".into();
+    ui.toast = "继续原会话：可直接改写这句话，回车发送；不自动续跑".into();
 }
 
 /// d：第一次提示，第二次删除。运行中/排队中不删；要先发给 hub，发不出去就不删。
@@ -3443,233 +3441,6 @@ pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
     }
 }
 
-pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
-    let result = (|| {
-        if ui.name.is_empty() {
-            return Err("先起名，再添加任务");
-        }
-        if !ui.images.is_empty() {
-            return Err("/task 暂不接图片，请使用原来的 @ 图片输入");
-        }
-        if let Some(msg) = task_command(arg)? {
-            net.ok_or("没有发出去，请检查连接")?
-                .try_send(msg)
-                .map_err(|_| "没有发出去，请检查连接")?;
-            return Ok(());
-        }
-        let (arg, device) = task_device_option(arg)?;
-        let (arg, options) = submission_options(arg)?;
-        let (runner, text, to) = match &ui.view {
-            View::Room => {
-                if let Some(rest) = arg.strip_prefix('@') {
-                    let (runner, text) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-                    (runner.to_string(), text.trim().to_string(), None)
-                } else {
-                    (RUMI.to_string(), arg.trim().to_string(), None)
-                }
-            }
-            View::Dm(peer) => {
-                let prefix = format!("@{peer} ");
-                (
-                    peer.clone(),
-                    arg.strip_prefix(&prefix).unwrap_or(arg).trim().to_string(),
-                    Some(peer.clone()),
-                )
-            }
-        };
-        if runner.is_empty() || text.is_empty() {
-            return Err("用法 /task [@agent] 内容");
-        }
-        let runner = if let Some(device) = device {
-            if to.is_some() || runner.contains('/') {
-                return Err("--device 仅用于房间任务，不能与设备限定的 @agent 同用");
-            }
-            rumi_core::protocol::device_agent_target("*", device, &runner)
-        } else {
-            runner
-        };
-        let msg = ClientMsg::Task {
-            text,
-            runner,
-            to,
-            priority: options.priority.unwrap_or(crate::jobs::task::AUTO_PRIORITY),
-            resources: options.resources,
-            depends_on: options.depends_on,
-        };
-        net.ok_or("没有发出去，请检查连接")?
-            .try_send(msg)
-            .map_err(|_| "没有发出去，请检查连接")?;
-        Ok(())
-    })();
-    ui.toast = match result {
-        Ok(()) => "已提交任务请求".into(),
-        Err(message) => {
-            ui.input = format!("/task {arg}");
-            ui.cursor = ui.input.chars().count();
-            message.into()
-        }
-    };
-}
-
-fn task_device_option(arg: &str) -> Result<(&str, Option<&str>), &'static str> {
-    let arg = arg.trim_start();
-    let Some(rest) = arg
-        .strip_prefix("--device")
-        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    else {
-        return Ok((arg, None));
-    };
-    let rest = rest.trim_start();
-    let (device, text) = if let Some(rest) = rest.strip_prefix('"') {
-        rest.split_once('"').ok_or("--device 设备名缺少结束引号")?
-    } else {
-        rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
-    };
-    if device.trim().is_empty() {
-        return Err("--device 缺少设备名");
-    }
-    Ok((text.trim_start(), Some(device)))
-}
-
-fn task_command(arg: &str) -> Result<Option<ClientMsg>, &'static str> {
-    if let Some(rest) = arg.trim().strip_prefix("continue ") {
-        let (id, text) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        if text.trim() == "--text" {
-            return Err("继续文本不能为空");
-        }
-        let text = text
-            .trim()
-            .strip_prefix("--text ")
-            .unwrap_or(text.trim())
-            .trim();
-        if id.is_empty() {
-            return Err("用法 /task continue 完整任务id [--text 文本]");
-        }
-        return Ok(Some(crate::task_cli::continue_message(
-            id,
-            "",
-            if text.is_empty() { "继续" } else { text },
-        )));
-    }
-    let words: Vec<_> = arg.split_whitespace().collect();
-    let Some(verb) = words.first().copied() else {
-        return Ok(None);
-    };
-    let action = match verb {
-        "pause" => Some(TaskAction::Pause),
-        "stop" => Some(TaskAction::Stop),
-        "resume" => Some(TaskAction::Resume),
-        "start" => Some(TaskAction::Start),
-        "delete" => Some(TaskAction::Delete),
-        _ => None,
-    };
-    if let Some(action) = action {
-        let [_, id] = words.as_slice() else {
-            return Err("用法 /task pause|stop|resume|start|delete 完整任务id");
-        };
-        return Ok(Some(ClientMsg::TaskControl {
-            id: (*id).into(),
-            action,
-            from: None,
-        }));
-    }
-    match verb {
-        "priority" => {
-            let [_, id, value] = words.as_slice() else {
-                return Err("用法 /task priority 完整任务id 数值");
-            };
-            let code = value
-                .parse()
-                .map_err(|_| "优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
-            let priority = crate::jobs::task::priority_from_code(code)
-                .ok_or("优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
-            Ok(Some(ClientMsg::TaskUpdate {
-                id: (*id).into(),
-                priority: Some(priority),
-                resources: None,
-                depends_on: None,
-                from: None,
-            }))
-        }
-        "resources" => {
-            let [_, id, value] = words.as_slice() else {
-                return Err("用法 /task resources 完整任务id 资源1,资源2（- 清空）");
-            };
-            let resources = if *value == "-" {
-                Vec::new()
-            } else {
-                value.split(',').map(str::to_string).collect()
-            };
-            Ok(Some(ClientMsg::TaskUpdate {
-                id: (*id).into(),
-                priority: None,
-                resources: Some(resources),
-                depends_on: None,
-                from: None,
-            }))
-        }
-        "depends_on" => {
-            let [_, id, value] = words.as_slice() else {
-                return Err("用法 /task depends_on 完整任务id 依赖id1,依赖id2（- 清空）");
-            };
-            Ok(Some(ClientMsg::TaskUpdate {
-                id: (*id).into(),
-                priority: None,
-                resources: None,
-                depends_on: Some(if *value == "-" {
-                    Vec::new()
-                } else {
-                    value.split(',').map(str::to_string).collect()
-                }),
-                from: None,
-            }))
-        }
-        _ => Ok(None),
-    }
-}
-
-#[derive(Default)]
-struct SubmissionOpts {
-    priority: Option<i32>,
-    resources: Vec<String>,
-    depends_on: Vec<String>,
-}
-
-fn submission_options(mut arg: &str) -> Result<(&str, SubmissionOpts), &'static str> {
-    let mut options = SubmissionOpts::default();
-    arg = arg.trim_start();
-    while arg.starts_with("--") {
-        let (flag, rest) = arg
-            .split_once(char::is_whitespace)
-            .ok_or("任务选项缺少值")?;
-        let rest = rest.trim_start();
-        let (value, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        match flag {
-            "--priority" => {
-                let code = value
-                    .parse()
-                    .map_err(|_| "优先级仅支持 P0/P1/P2（输入 0/1/2）")?;
-                options.priority = Some(
-                    crate::jobs::task::priority_from_code(code)
-                        .ok_or("优先级仅支持 P0/P1/P2（输入 0/1/2）")?,
-                );
-            }
-            "--resource" if !value.is_empty() => options.resources.push(value.into()),
-            "--depends-on" if !value.is_empty() => options.depends_on.push(value.into()),
-            "--type" | "--phenomenon" | "--rule" | "--targeted-test" | "--file" => {
-                return Err("修复卡参数已移除，请直接提交 /task 内容")
-            }
-            _ => {
-                return Err(
-                    "任务选项仅支持 --priority、--resource、--depends-on",
-                )
-            }
-        }
-        arg = rest.trim_start();
-    }
-    Ok((arg, options))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3998,22 +3769,17 @@ mod tests {
             None,
         );
         assert!(ui.tasks.page == Page::Current);
-        assert_eq!(ui.input, "/task continue fictional-continue-card --text ");
+        assert_eq!(ui.input, "继续");
+        assert_eq!(
+            ui.manual_continue_task_id.as_deref(),
+            Some("fictional-continue-card")
+        );
         merge_press(
             &mut ui,
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
             None,
         );
-        assert!(ui.input.ends_with("--text c"));
-        assert!(task_command("continue fictional-continue-card --text").is_err());
-    }
-
-    #[test]
-    fn task_submission_rejects_removed_fix_card_options() {
-        match submission_options("--type fix fictional") {
-            Ok(_) => panic!("fix options removed"),
-            Err(error) => assert!(error.contains("修复卡参数已移除")),
-        }
+        assert!(ui.input.ends_with("续c"));
     }
 
     fn merge_press(ui: &mut UiState, key: KeyEvent, tx: Option<&mpsc::Sender<ClientMsg>>) {
@@ -4065,12 +3831,19 @@ mod tests {
 
 #[test]
 fn manual_continue_tui_command_preserves_input_and_task_id() {
-    let message = task_command("continue fictional-card --text fictional multi word input")
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(message, ClientMsg::TaskEvent { job_id, action, result, .. }
-            if job_id == "fictional-card" && action == crate::task_cli::CONTINUE_ACTION
-            && result == "fictional multi word input")
-    );
+    let mut ui = crate::client::tui::tests::sample();
+    ui.manual_continue_task_id = Some("fictional-card".into());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let mut inflight = None;
+    assert!(!super::commands::handle_cmd(
+        &mut ui,
+        "fictional multi word input",
+        Some(&tx),
+        &mut inflight
+    ));
+    let message = rx.try_recv().unwrap();
+    assert!(matches!(message, ClientMsg::TaskEvent { job_id, action, result, .. }
+        if job_id == "fictional-card" && action == crate::task_cli::CONTINUE_ACTION
+        && result == "fictional multi word input"));
+    assert!(ui.manual_continue_task_id.is_none());
 }

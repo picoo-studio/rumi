@@ -200,7 +200,7 @@ pub(crate) const LOOP_FALLBACK: &str = "\
 RUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue|handoff|done|blocked\",\"task\":\"\",\"to\":\"\",\"reason\":\"\"}\n\
 一次执行：在当前执行里连续使用工具，直到任务完成、被阻塞，或确实需要人。不要把工作拆成多次续跑，也不要停下来等待下一次。continue 只在当前会话无法把剩余工作做完时使用，task 写尚未完成的部分。超过总体续跑上限、人工停止、超时或重复失败会停下；未完成须保留检查点，不能标 done。cron 每次调度单独执行，同一次触发去重，内部重试不另开调度。\n\
 decision 只能是 continue、handoff、done、blocked。done 表示已经验收。continue 表示还没完成，task 写下一步。handoff 把 task 交给 to，to 是已挂载的 agent 名字。handoff/continue 的 task 用一段写全，依次含：动作与目标；沿用的决定、约束与落点；先从来源任务记录恢复完整上下文、不猜截断内容；依据（需求、设计或证据）；产出；验收（写入后回读核验覆盖范围、内容与落点）。明确指派且目标已挂载时框架直派优先；handoff 留给目标不清、编排/多人或评审，以及「它/他」需上下文；禁止先自答再 handoff或用角色说明代答。blocked 表示需要人，reason 写清卡点。不要把密钥写进这一行。没验收不能写 done。答复已完成、上下文已清空、或仅在等待用户给出新目标时必须 done；禁止 continue 且 task/reason 写成“等待新目标/无待办”，也禁止无下一步的空 continue 复读同一答复。\n\
-任务卡：rumi_plan 只记当前会话计划，不是持久记忆，也不是 /task。建任务或接手 handoff/continue 先记 goal、scope、no_go、acceptance；简单任务可无步骤，多阶段才列实际步骤 1..N，随真实事件更新状态和证据，同一时刻最多一个 running，需重做标 redo。\n";
+任务卡：rumi_plan 只用于当前这一个任务子会话内部的步骤清单与进度展示，不是持久记忆，不创建任务/会话，也不做调度或结案判定。任务生命周期（创建/列表/详情/追加/暂停/停止）用 rumi_task。建任务或接手 handoff/continue 先记 goal、scope、no_go、acceptance；简单任务可无步骤，多阶段才列实际步骤 1..N，随真实事件更新状态和证据，同一时刻最多一个 running，需重做标 redo。\n";
 
 const ACCEPTANCE_CONTRACT_FALLBACK: &str = "\
 Todos 和验收使用同一份核对数据，每项固定为原文、通过/未通过/未验证、一句证据；房间由编排层以“核对：”展示。任务在 RUMI_LOOP 提供 \"acceptance_result\":[{\"text\":\"约定验收项原文\",\"result\":\"pass|fail|unverified\",\"evidence\":\"一句实际验证证据\"}]，也可复用 rumi_plan 已保存的同一结果，覆盖每条非空原验收项且不得重复、增删或替换原标准。停止由编排层当次判定，不依赖收尾措辞：全部通过立即完成，即使这次有新证据或实质改动；当存在非空验收项时，未通过、未验证或缺证据则 blocked。新证据及复用有效性在同一次执行里收口，不生成“核对新增证据的影响”待办或续派。继续提示原样回传不算新证据，只复用有效核对，不覆盖失败或未验证。缺失或错误格式只补一次结构并在同一次执行里收口，不重跑业务任务；仅当存在非空验收项且仍无完整结构化结果时 blocked，禁止因此无限 continue。不设置人工验收关口仅禁止等待人点完成，不禁止结构验收。检查点不是验收结果；未处理的新要求或待决问题仍须保留。\n";

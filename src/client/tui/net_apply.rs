@@ -161,6 +161,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             ui.task_pool = None;
             ui.name = name;
             crate::agent::tools::devices::set_owner(&ui.name);
+            crate::agent::tools::task::set_owner(&ui.name);
             ui.peers = peers;
             ui.devices = devices;
             ui.agents = agents;
@@ -197,6 +198,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
         }
         ServerMsg::Name { name } => {
             crate::agent::tools::devices::set_owner(&name);
+            crate::agent::tools::task::set_owner(&name);
             let old = std::mem::replace(&mut ui.name, name.clone());
             if !old.is_empty() {
                 for b in &mut ui.bubbles {

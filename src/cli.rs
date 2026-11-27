@@ -82,7 +82,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(code);
     }
     if raw.first().map(String::as_str) == Some("fix") {
-        return Err("rumi fix 已移除；请改用 rumi task 或 TUI /task".into());
+        return Err("rumi fix 已移除；请改用 rumi task".into());
     }
     if raw.first().map(String::as_str) == Some("aide") {
         if crate::aide::cli::is_read(&raw[1..]) {
