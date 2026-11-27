@@ -1,7 +1,7 @@
 //! Device directory, end-to-end probes, and exact agent routing.
 
 use super::*;
-use crate::protocol::{device_agent_target, DeviceAction};
+use rumi_core::protocol::{device_agent_target, DeviceAction};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -370,16 +370,16 @@ mod tests {
             crate::client::device::set_device_roles(&dir, "desk-a", vec!["rumi-dev".into()])
                 .expect("set device roles");
             let seat = inner.seats.get_mut(&runner).expect("runner seat exists");
-            seat.deployment = Some(crate::protocol::DeploymentState {
-                repository: crate::protocol::RepositoryState {
+            seat.deployment = Some(rumi_core::protocol::DeploymentState {
+                repository: rumi_core::protocol::RepositoryState {
                     head: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
                     ..Default::default()
                 },
-                release: crate::protocol::BinaryState {
+                release: rumi_core::protocol::BinaryState {
                     sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
                     ..Default::default()
                 },
-                processes: vec![crate::protocol::ProcessState {
+                processes: vec![rumi_core::protocol::ProcessState {
                     role: "runner".into(),
                     sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                     ..Default::default()
@@ -469,16 +469,16 @@ impl Inner {
 
     fn device_endpoint(&self, target: &str) -> Result<Endpoint, String> {
         let selected =
-            crate::protocol::device_agent_parts(target).filter(|(owner, _, _)| owner == "*");
+            rumi_core::protocol::device_agent_parts(target).filter(|(owner, _, _)| owner == "*");
         let mut endpoints = self.device_endpoints().into_iter().filter(|e| {
             e.target == target
                 || selected.as_ref().is_some_and(|(_, device, agent)| {
-                    crate::protocol::device_agent_parts(&e.target).is_some_and(
+                    rumi_core::protocol::device_agent_parts(&e.target).is_some_and(
                         |(_, candidate, name)| {
                             candidate == *device
                                 && (name == *agent
-                                    || crate::protocol::is_rumi(&name)
-                                        && crate::protocol::is_rumi(agent))
+                                    || rumi_core::protocol::is_rumi(&name)
+                                        && rumi_core::protocol::is_rumi(agent))
                         },
                     )
                 })
@@ -526,7 +526,7 @@ impl Inner {
         })
     }
 
-    pub(super) fn device_backends(&self) -> Vec<crate::protocol::Backend> {
+    pub(super) fn device_backends(&self) -> Vec<rumi_core::protocol::Backend> {
         self.device_endpoints()
             .into_iter()
             .map(|endpoint| {
@@ -536,7 +536,7 @@ impl Inner {
                     seat.person.clone(),
                     seat.device.clone(),
                 ));
-                crate::protocol::Backend {
+                rumi_core::protocol::Backend {
                     name: endpoint.target,
                     owner: seat.person.clone(),
                     state: crate::agent::backends::ONLINE.into(),

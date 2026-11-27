@@ -15,7 +15,7 @@ use crate::agent::rig_memory::{
     apply_compact, checkpoint_dir, is_context_overflow, load_checkpoint, load_turns, log_memory,
     plan_context, summary_prompts, MemorySettings,
 };
-use crate::protocol::{ExecutionState, STOPPED};
+use rumi_core::protocol::{ExecutionState, STOPPED};
 
 // rig API 强制要求传入 usize；产品决策是不设用户可见轮次上限，因此使用 usize::MAX。
 // 若工具持续调用会持续运行，停止依赖现有 cancel 路径。

@@ -3,7 +3,7 @@ use ratatui::text::{Line, Span};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 
-use crate::protocol::{Phase, Scope, TaskPoolSlot};
+use rumi_core::protocol::{Phase, Scope, TaskPoolSlot};
 
 use super::{Bubble, Kind, UiState, paint, visible};
 
@@ -17,7 +17,7 @@ pub(super) struct Submission {
 }
 
 pub(super) fn message_id() -> String {
-    let id = crate::protocol::nid();
+    let id = rumi_core::protocol::nid();
     let random = std::collections::hash_map::RandomState::new().hash_one(&id);
     format!("{id}-{random:x}")
 }
@@ -47,7 +47,7 @@ pub(super) fn sending(ui: &mut UiState, text: &str, room: bool, id: &str) {
             text: text.into(),
             status: String::new(),
             phase: Phase::Done,
-            ts: crate::protocol::now_ms(),
+            ts: rumi_core::protocol::now_ms(),
         },
     );
     ui.progress.submission = Some(Submission {
@@ -311,11 +311,11 @@ mod tests {
     #[test]
     fn in_progress_line_omits_person_name_and_separator_dot() {
         let mut ui = crate::client::tui::tests::sample();
-        ui.task_pool = Some(crate::protocol::TaskPool {
-            slots: vec![Some(crate::protocol::ExecutionState::Running)],
+        ui.task_pool = Some(rumi_core::protocol::TaskPool {
+            slots: vec![Some(rumi_core::protocol::ExecutionState::Running)],
             devices: Vec::new(),
             queued: 0,
-            turns: vec![crate::protocol::LiveTurn {
+            turns: vec![rumi_core::protocol::LiveTurn {
                 job_id: "j".into(),
                 submission_id: "submission-1".into(),
             }],
@@ -353,7 +353,7 @@ pub(super) fn pool_bubble(ui: &UiState) -> Option<&Bubble> {
         .max_by_key(|bubble| bubble.ts)
 }
 
-fn pool_active(pool: &crate::protocol::TaskPool) -> bool {
+fn pool_active(pool: &rumi_core::protocol::TaskPool) -> bool {
     if pool.devices.is_empty() {
         pool.slots.iter().any(Option::is_some)
     } else {

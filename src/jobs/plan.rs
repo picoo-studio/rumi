@@ -5,7 +5,7 @@ use std::path::Path;
 pub(crate) fn save_plan(
     data: &Path,
     job_id: &str,
-    items: &[crate::protocol::Todo],
+    items: &[rumi_core::protocol::Todo],
 ) -> std::io::Result<()> {
     let dir = data.join("log/plan");
     std::fs::create_dir_all(&dir)?;
@@ -17,7 +17,7 @@ pub(crate) fn save_plan(
     Ok(())
 }
 
-pub(crate) fn load_plan(data: &Path, job_id: &str) -> Vec<crate::protocol::Todo> {
+pub(crate) fn load_plan(data: &Path, job_id: &str) -> Vec<rumi_core::protocol::Todo> {
     if let Some(items) = super::cache::with(data, |state| {
         state.plans.get(job_id).cloned().unwrap_or_default()
     }) {
@@ -26,7 +26,7 @@ pub(crate) fn load_plan(data: &Path, job_id: &str) -> Vec<crate::protocol::Todo>
     load_plan_disk(data, job_id)
 }
 
-pub(super) fn load_plan_disk(data: &Path, job_id: &str) -> Vec<crate::protocol::Todo> {
+pub(super) fn load_plan_disk(data: &Path, job_id: &str) -> Vec<rumi_core::protocol::Todo> {
     let path = data.join("log/plan").join(format!("{job_id}.json"));
     let result = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),

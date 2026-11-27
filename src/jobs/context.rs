@@ -1,7 +1,7 @@
 //! Task context rendering and static task-text size projections.
 
 use super::task::TaskRecord;
-use crate::protocol::TaskStep;
+use rumi_core::protocol::TaskStep;
 
 pub const BYTES_PER_KB: u64 = 1024;
 pub const BYTES_PER_MB: u64 = BYTES_PER_KB * BYTES_PER_KB;

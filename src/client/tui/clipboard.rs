@@ -1,6 +1,6 @@
 use arboard::{Clipboard, ImageData};
 
-use crate::protocol::Image;
+use rumi_core::protocol::Image;
 
 pub(super) enum Content {
     Image(Image),

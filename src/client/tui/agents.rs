@@ -53,7 +53,7 @@ pub(super) fn extra_agents(ui: &UiState) -> Vec<String> {
     );
     names.extend(ui.mounts.iter().filter(|n| local_agent(n)).cloned());
     names.retain(|n| {
-        n != &ui.name && !crate::protocol::is_rumi(n) && !ui.peers.iter().any(|p| p == n)
+        n != &ui.name && !rumi_core::protocol::is_rumi(n) && !ui.peers.iter().any(|p| p == n)
     });
     names.sort();
     names.dedup();

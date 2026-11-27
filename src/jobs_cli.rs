@@ -20,7 +20,7 @@ pub(crate) async fn cancel(args: &[String]) -> i32 {
 }
 
 async fn cancel_job(args: &[String]) -> Result<String, String> {
-    use crate::protocol::{ClientMsg, ServerMsg};
+    use rumi_core::protocol::{ClientMsg, ServerMsg};
     use rumi_core::client::Client;
     use std::time::Duration;
 

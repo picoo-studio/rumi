@@ -1,7 +1,7 @@
 //! Hub integration and behavior regression tests.
 
 use super::*;
-use crate::wire::{read_msg, write_msg};
+use rumi_core::wire::{read_msg, write_msg};
 use std::path::PathBuf;
 use tokio::net::TcpStream;
 use tokio::time::{timeout, Duration};
@@ -1128,7 +1128,7 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
     alice
         .send(&ClientMsg::TaskControl {
             id: first.clone(),
-            action: crate::protocol::TaskAction::Resume,
+            action: rumi_core::protocol::TaskAction::Resume,
             from: None,
         })
         .await;

@@ -135,7 +135,7 @@ impl Inner {
                     })
                     .map(|(host, _)| host.clone())
                     .collect(),
-                crate::protocol::is_rumi(name),
+                rumi_core::protocol::is_rumi(name),
             ),
         )
     }
@@ -331,7 +331,7 @@ mod tests {
         let cwd = data.clone();
         let process =
             tokio::spawn(
-                async move { runner::connection(&mut opts, &bin, &cwd, &mut stopped).await },
+                async move { runner::connection_once(&mut opts, &bin, &cwd, &mut stopped, &mut None, runner::shared_update).await },
             );
         wait_for(&hub, |inner| {
             inner.registered_mount_host(&agent).flatten().is_some()
@@ -393,7 +393,7 @@ mod tests {
                 assert_eq!(inner.seats.len(), 2);
                 let winner = if runner_first { &runner_key } else { &tui_key };
                 let loser = if runner_first { &tui_key } else { &runner_key };
-                let target = crate::protocol::device_agent_target("fiction-owner", device, &agent);
+                let target = rumi_core::protocol::device_agent_target("fiction-owner", device, &agent);
                 for name in [&agent, RUMI, &target] {
                     assert_eq!(inner.runner_host(name).as_ref(), Some(winner));
                 }
@@ -443,7 +443,7 @@ mod tests {
         let cwd = data.clone();
         let process =
             tokio::spawn(
-                async move { runner::connection(&mut opts, &bin, &cwd, &mut stopped).await },
+                async move { runner::connection_once(&mut opts, &bin, &cwd, &mut stopped, &mut None, runner::shared_update).await },
             );
         wait_for(&hub, |inner| {
             inner.registered_mount_host(&agent).flatten().is_some()
@@ -482,7 +482,7 @@ mod tests {
         let cwd = data.clone();
         let process =
             tokio::spawn(
-                async move { runner::connection(&mut opts, &bin, &cwd, &mut stopped).await },
+                async move { runner::connection_once(&mut opts, &bin, &cwd, &mut stopped, &mut None, runner::shared_update).await },
             );
         wait_for(&hub, |inner| !inner.jobs.contains_key(&id)).await;
         assert_eq!(
@@ -515,7 +515,7 @@ mod tests {
         let cwd = data.clone();
         let process =
             tokio::spawn(
-                async move { runner::connection(&mut opts, &bin, &cwd, &mut stopped).await },
+                async move { runner::connection_once(&mut opts, &bin, &cwd, &mut stopped, &mut None, runner::shared_update).await },
             );
         wait_for(&hub, |inner| {
             inner.registered_mount_host(&agent).flatten().is_some()
@@ -526,7 +526,7 @@ mod tests {
             let host = inner.runner_host(&agent).unwrap();
             assert_eq!(inner.seats[&host].device, device);
             assert_eq!(inner.seats[&host].session, SESSION);
-            let target = crate::protocol::device_agent_target("fiction-owner", &device, &agent);
+            let target = rumi_core::protocol::device_agent_target("fiction-owner", &device, &agent);
             assert_eq!(inner.runner_host(&target), Some(host));
             let row = inner
                 .backend_rows()

@@ -5,7 +5,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
 
-use crate::protocol::{valid_name, RUMI};
+use rumi_core::protocol::{valid_name, RUMI};
 
 use super::paint::{span_width, wrap_spans, wrap_spans_hanging};
 use super::{lead_boundary, token_start, trail_boundary, UiState};
@@ -598,7 +598,7 @@ fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
     if token.is_empty() || token.contains('/') || token.contains('@') {
         return None;
     }
-    if !crate::protocol::is_rumi(token) && !valid_name(token) {
+    if !rumi_core::protocol::is_rumi(token) && !valid_name(token) {
         return None;
     }
     Some((at + 1 + token.len(), ui.palette.mention))

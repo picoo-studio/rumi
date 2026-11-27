@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{Hist, Line};
+use rumi_core::protocol::{Hist, Line};
 
 pub(crate) const FROM: &str = "[rumi compact]";
 

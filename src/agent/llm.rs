@@ -18,7 +18,7 @@ use crate::agent::local_model::{
     GatewayHttpError, HttpErrorKind, HttpRecord, ModelError, GATEWAY_REASON_HUB_CHARS,
     GATEWAY_REASON_USER_CHARS, UNKNOWN_PUBLIC_IP,
 };
-use crate::protocol::{validate_images, Image, Line, Scope, STOPPED};
+use rumi_core::protocol::{validate_images, Image, Line, Scope, STOPPED};
 
 pub(crate) const STARTUP_FAILED: &str = "llm 未就绪，任务未发送：";
 
@@ -40,7 +40,7 @@ pub enum Ev {
         result: String,
     },
     /// Structured tool lifecycle, separate from model-authored status text.
-    Execution(crate::protocol::ExecutionState),
+    Execution(rumi_core::protocol::ExecutionState),
     /// Hidden run log. Never a chat line, never sent to the room.
     Trace(String),
     Plan(crate::agent::tools::plan::PlanUpdate),
@@ -215,14 +215,14 @@ impl TurnClock {
         }
     }
 
-    fn execution(&self) -> crate::protocol::ExecutionState {
+    fn execution(&self) -> rumi_core::protocol::ExecutionState {
         match self.active.values().min_by_key(|(started, _)| *started) {
-            Some((started, tool)) => crate::protocol::ExecutionState::ToolWait {
+            Some((started, tool)) => rumi_core::protocol::ExecutionState::ToolWait {
                 tool: tool.clone(),
-                started_ms: crate::protocol::now_ms()
+                started_ms: rumi_core::protocol::now_ms()
                     .saturating_sub(started.elapsed().as_millis() as u64),
             },
-            None => crate::protocol::ExecutionState::Running,
+            None => rumi_core::protocol::ExecutionState::Running,
         }
     }
 
@@ -290,7 +290,7 @@ pub struct Opts {
     pub history_peer: String,
     pub asker: String,
     pub runner: String,
-    pub gateway_diag: Option<Arc<Mutex<Option<crate::protocol::GatewayDiag>>>>,
+    pub gateway_diag: Option<Arc<Mutex<Option<rumi_core::protocol::GatewayDiag>>>>,
     pub tool_auth: Option<crate::agent::tool_auth::Runtime>,
 }
 
@@ -1795,7 +1795,7 @@ async fn run_gateway_turn(
         }
         return result;
     }
-    let request_time = crate::protocol::stamp();
+    let request_time = rumi_core::protocol::stamp();
     let messages = json!([
         {"role":"system","content":"你是 rumi 的执行助手。输出可读结论，必要时给出下一步。"},
         {"role":"user","content":opts.prompt}
@@ -2671,7 +2671,7 @@ fn store_gateway_diag(opts: &Opts, http: &HttpRecord, reason: &str) {
     let Ok(mut slot) = slot.lock() else {
         return;
     };
-    *slot = Some(crate::protocol::GatewayDiag {
+    *slot = Some(rumi_core::protocol::GatewayDiag {
         device: opts.source_device.clone(),
         role: opts.source_role.clone(),
         status: http.status,
@@ -3595,7 +3595,7 @@ pub fn session_id() -> String {
         use std::io::Read;
         let _ = f.read_exact(&mut b);
     } else {
-        let n = crate::protocol::now_ms();
+        let n = rumi_core::protocol::now_ms();
         b[..8].copy_from_slice(&n.to_le_bytes());
     }
     b[6] = (b[6] & 0x0f) | 0x40;

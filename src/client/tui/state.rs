@@ -86,7 +86,7 @@ pub(super) struct UiState {
     pub(super) rewarm: Option<String>,
     pub(super) view: View,
     pub(super) bubbles: Vec<Bubble>,
-    pub(super) task_pool: Option<crate::protocol::TaskPool>,
+    pub(super) task_pool: Option<rumi_core::protocol::TaskPool>,
     pub(super) input: String,
     pub(super) images: Vec<Image>,
     pub(super) cursor: usize,

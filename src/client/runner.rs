@@ -16,8 +16,8 @@ use super::handshake::{send_join_and_confirm, write_msg_with_timeout, CONNECT_TI
 use super::run_log::RunLog;
 use super::ClientOpts;
 use crate::agent::{backends, llm};
-use crate::protocol::{ClientKind, ClientMsg, Scope, ServerMsg, RUMI};
-use crate::wire::{read_msg, skippable_frame};
+use rumi_core::protocol::{ClientKind, ClientMsg, Scope, ServerMsg, RUMI};
+use rumi_core::wire::{read_msg, skippable_frame};
 
 pub(crate) const SESSION: &str = "headless-runner";
 const TURN_CHUNK_ACTION: &str = "turn_chunk";
@@ -25,7 +25,7 @@ const JOB_HEARTBEAT_ACTION: &str = "job_heartbeat";
 const TURN_CHUNK_BYTES: usize = 8192;
 type UpdateFn = fn(&Path, &Path, &str) -> Result<String, String>;
 
-fn shared_update(data: &Path, cwd: &Path, sha: &str) -> Result<String, String> {
+pub(crate) fn shared_update(data: &Path, cwd: &Path, sha: &str) -> Result<String, String> {
     crate::update::run_target(data, cwd, Some(sha))
 }
 
@@ -117,7 +117,7 @@ pub(crate) fn login(opts: &ClientOpts) -> Result<String, String> {
         .clone()
         .or_else(super::identity::saved_name)
         .ok_or("runner 需要 --name，或先在 TUI 保存登录名")?;
-    if !crate::protocol::valid_name(&name) || crate::protocol::is_rumi(&name) {
+    if !rumi_core::protocol::valid_name(&name) || rumi_core::protocol::is_rumi(&name) {
         return Err("runner 登录名无效".into());
     }
     Ok(name)
@@ -372,16 +372,7 @@ impl Running {
     }
 }
 
-pub(crate) async fn connection(
-    opts: &mut ClientOpts,
-    bin: &Path,
-    cwd: &Path,
-    stopped: &mut watch::Receiver<bool>,
-) -> Result<(), String> {
-    connection_once(opts, bin, cwd, stopped, &mut None, shared_update).await
-}
-
-async fn connection_once(
+pub(crate) async fn connection_once(
     opts: &mut ClientOpts,
     bin: &Path,
     cwd: &Path,
@@ -395,7 +386,7 @@ async fn connection_once(
         result = timeout(CONNECT_TIMEOUT, TcpStream::connect((opts.host.as_str(), opts.port))) =>
             result.map_err(|_| "连接 hub 超时".to_string())?.map_err(|e| e.to_string())?,
     };
-    crate::wire::tune_socket(&sock);
+    rumi_core::tcp::tune_socket(&sock);
     let (mut read, mut write) = sock.into_split();
     let device = super::device::stable_device(&opts.data);
     let rows = send_join_and_confirm(
@@ -487,7 +478,7 @@ async fn connection_once(
         .iter()
         .map(|agent| {
             (
-                crate::protocol::device_agent_target(&name, &device, agent),
+                rumi_core::protocol::device_agent_target(&name, &device, agent),
                 agent.clone(),
             )
         })
@@ -545,7 +536,7 @@ async fn connection_once(
                 _ = activation_tick.tick(), if opts.port != 18787 => {
                     let pending = crate::update::activation_pending(&opts.data)?;
                     if pending && drain_request.is_none() {
-                        let id = crate::protocol::nid();
+                        let id = rumi_core::protocol::nid();
                         write_msg_with_timeout(&mut write, &ClientMsg::RunnerDrain { id: id.clone() })
                             .await.map_err(|error| error.to_string())?;
                         drain_request = Some(id);
@@ -575,10 +566,10 @@ async fn connection_once(
                     }
                 }
                 _ = heartbeat_tick.tick() => {
-                    let id = crate::protocol::nid();
+                    let id = rumi_core::protocol::nid();
                     if let Err(error) = write_msg_with_timeout(&mut write, &ClientMsg::Devices {
                         id: id.clone(),
-                        action: crate::protocol::DeviceAction::List,
+                        action: rumi_core::protocol::DeviceAction::List,
                         target: String::new(),
                         text: String::new(),
                         from: String::new(),
@@ -632,8 +623,8 @@ async fn connection_once(
                             probe = None;
                         }
                         ServerMsg::Name { name: renamed } => {
-                            if !crate::protocol::valid_name(&renamed)
-                                || crate::protocol::is_rumi(&renamed)
+                            if !rumi_core::protocol::valid_name(&renamed)
+                                || rumi_core::protocol::is_rumi(&renamed)
                             {
                                 break 'connection Err("hub 返回了无效 runner 登录名".into());
                             }
@@ -653,7 +644,7 @@ async fn connection_once(
                             local_targets = local_agents
                                 .iter()
                                 .map(|agent| (
-                                    crate::protocol::device_agent_target(&name, &device, agent),
+                                    rumi_core::protocol::device_agent_target(&name, &device, agent),
                                     agent.clone(),
                                 ))
                                 .collect();
@@ -992,7 +983,7 @@ mod tests {
         let join = read_msg::<ClientMsg>(&mut recovered).await.unwrap();
         assert!(matches!(join, ClientMsg::Join { name, device, session, .. }
             if name == "fiction-runner-owner" && device == "fiction-runner-device" && session == SESSION));
-        crate::wire::write_msg(&mut recovered, &hello())
+        rumi_core::wire::write_msg(&mut recovered, &hello())
             .await
             .unwrap();
         assert!(matches!(
@@ -1003,7 +994,7 @@ mod tests {
             read_msg::<ClientMsg>(&mut recovered).await.unwrap(),
             ClientMsg::DeviceStatus { .. }
         ));
-        crate::wire::write_msg(
+        rumi_core::wire::write_msg(
             &mut recovered,
             &ServerMsg::DevicePing {
                 id: "fiction-recovered".into(),
@@ -1045,7 +1036,7 @@ mod tests {
             reconnect(&mut opts, Path::new("/fiction/unused"), &cwd, &mut stopped).await;
         });
         let mut stalled = accept_join(&listener).await;
-        crate::wire::write_msg(&mut stalled, &hello())
+        rumi_core::wire::write_msg(&mut stalled, &hello())
             .await
             .unwrap();
         read_msg::<ClientMsg>(&mut stalled).await.unwrap();
@@ -1071,7 +1062,7 @@ mod tests {
             ClientMsg::Join { name, device, session, .. }
                 if name == "fiction-runner-owner" && device == "fiction-runner-device" && session == SESSION)
         );
-        crate::wire::write_msg(&mut recovered, &hello())
+        rumi_core::wire::write_msg(&mut recovered, &hello())
             .await
             .unwrap();
         assert!(matches!(
@@ -1109,11 +1100,13 @@ mod tests {
         let mut opts = options(&data, hub.addr.port());
         opts.token = "fictional-client-token".into();
         let (_stop, mut stopped) = watch::channel(false);
-        let error = connection(
+        let error = connection_once(
             &mut opts,
             Path::new("/fiction/unused"),
             Path::new("/fiction/unused"),
             &mut stopped,
+            &mut None,
+            shared_update,
         )
         .await
         .unwrap_err();

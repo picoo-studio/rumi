@@ -12,11 +12,11 @@ use tokio::sync::mpsc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::client::term_uri::{LinkKind, TermUri};
-use crate::protocol::{
+use rumi_core::protocol::{
     ClientMsg, TaskExplanation, TaskExplanationKind, TaskQuestion, TaskReferenceTarget,
 };
 #[cfg(test)]
-use crate::protocol::{Task, TaskOption};
+use rumi_core::protocol::{Task, TaskOption};
 
 use super::paint::fit;
 use super::UiState;
@@ -1597,7 +1597,7 @@ fn draw_pending_list(frame: &mut Frame, ui: &mut UiState) {
         list.reveal_focus = true;
     }
     let focus = list.focus.clone();
-    let now = crate::protocol::now_ms();
+    let now = rumi_core::protocol::now_ms();
     let mut rows = Vec::new();
     let mut marks = Vec::new();
     for (position, card) in ui.term_links.pending_cards().enumerate() {
@@ -1848,10 +1848,10 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
     let mut links = Vec::new();
     for (index, related) in page.explanation.related.iter().enumerate() {
         let detail = match &related.target {
-            crate::protocol::TaskReferenceTarget::Explanation { id } => format!("说明:{id}"),
-            crate::protocol::TaskReferenceTarget::File { path } => path.clone(),
-            crate::protocol::TaskReferenceTarget::Command { command } => command.clone(),
-            crate::protocol::TaskReferenceTarget::Message { job_id } => format!("消息:{job_id}"),
+            rumi_core::protocol::TaskReferenceTarget::Explanation { id } => format!("说明:{id}"),
+            rumi_core::protocol::TaskReferenceTarget::File { path } => path.clone(),
+            rumi_core::protocol::TaskReferenceTarget::Command { command } => command.clone(),
+            rumi_core::protocol::TaskReferenceTarget::Message { job_id } => format!("消息:{job_id}"),
         };
         let style = if page.focus == Some(index) {
             Style::default().fg(ui.palette.ink).bg(ui.palette.gold)
@@ -2144,9 +2144,9 @@ pub(super) fn sample_question() -> TaskQuestion {
                 what: "三个入口共用调度器。".into(),
                 why: "本次需要隔离修改范围。".into(),
                 impact: "拆分可减小回归范围。".into(),
-                related: vec![crate::protocol::TaskReference {
+                related: vec![rumi_core::protocol::TaskReference {
                     label: "调度入口".into(),
-                    target: crate::protocol::TaskReferenceTarget::File {
+                    target: rumi_core::protocol::TaskReferenceTarget::File {
                         path: "src/hub/scheduler.rs".into(),
                     },
                 }],
@@ -2158,9 +2158,9 @@ pub(super) fn sample_question() -> TaskQuestion {
                 what: "之前的改造出现回归。".into(),
                 why: "这次修改相同入口。".into(),
                 impact: "先隔离模块可减少受影响范围。".into(),
-                related: vec![crate::protocol::TaskReference {
+                related: vec![rumi_core::protocol::TaskReference {
                     label: "失败位置".into(),
-                    target: crate::protocol::TaskReferenceTarget::File {
+                    target: rumi_core::protocol::TaskReferenceTarget::File {
                         path: "src/hub/tests.rs".into(),
                     },
                 }],
@@ -2184,7 +2184,7 @@ pub(super) fn sample_task(id: &str, from: &str, question: TaskQuestion) -> Task 
         "updated_ms": 1
     }))
     .unwrap();
-    task.confirmation = Some(crate::protocol::TaskConfirmation {
+    task.confirmation = Some(rumi_core::protocol::TaskConfirmation {
         withdrawn: false,
         step: 1,
         question,

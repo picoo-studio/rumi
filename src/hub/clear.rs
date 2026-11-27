@@ -330,7 +330,7 @@ impl Inner {
 mod tests {
     use super::*;
     use crate::agent::rig_memory::{checkpoint_dir, checkpoint_path, save_checkpoint, Checkpoint};
-    use crate::protocol::Hist;
+    use rumi_core::protocol::Hist;
     use std::collections::{HashMap, VecDeque};
 
     fn msg(id: &str, scope: Scope, from: &str, to: Option<&str>, text: &str, ts: u64) -> Hist {

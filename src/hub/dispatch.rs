@@ -82,13 +82,13 @@ impl Inner {
     }
 
     fn runner_workdir_issue(&self, runner: &str) -> Option<String> {
-        let (_, device, agent) = crate::protocol::device_agent_parts(runner)?;
+        let (_, device, agent) = rumi_core::protocol::device_agent_parts(runner)?;
         if agent.trim().is_empty() {
             return None;
         }
         // rumi 随工作空间自动挂载：由该设备上的 runner/TUI 在自身仓库目录执行，
         // 不登记 device_mounts，且目录按设备各自解析，hub 无需（也不能）预检。
-        if crate::protocol::is_rumi(&agent) {
+        if rumi_core::protocol::is_rumi(&agent) {
             return None;
         }
         let mount = self
@@ -98,7 +98,7 @@ impl Inner {
                 if mounted_device != &device || !name.eq_ignore_ascii_case(&agent) {
                     return None;
                 }
-                let Some((target_owner, _, _)) = crate::protocol::device_agent_parts(runner) else {
+                let Some((target_owner, _, _)) = rumi_core::protocol::device_agent_parts(runner) else {
                     return None;
                 };
                 if target_owner != "*" && !owner.eq_ignore_ascii_case(&target_owner) {
@@ -126,7 +126,7 @@ impl Inner {
                 .split(|c: char| c.is_whitespace() || "，。！？、,.!?:：;；".contains(c))
                 .any(|token| {
                     token.strip_prefix('@').is_some_and(|target| {
-                        valid_name(target) || crate::protocol::is_device_agent_target(target)
+                        valid_name(target) || rumi_core::protocol::is_device_agent_target(target)
                     })
                 })
             {
@@ -186,7 +186,7 @@ impl Inner {
             }
         };
         let now = now_ms();
-        let task_id = format!("pref-{}", crate::protocol::nid());
+        let task_id = format!("pref-{}", rumi_core::protocol::nid());
         let mut record = crate::jobs::task::TaskRecord {
             id: task_id.clone(),
             title: crate::agent::prompt::clip_head(&format!("偏好候选确认：{}", content), 80),
@@ -206,18 +206,18 @@ impl Inner {
             updated_ms: now,
             ..Default::default()
         };
-        let question = crate::protocol::TaskQuestion {
+        let question = rumi_core::protocol::TaskQuestion {
             id: task_id.clone(),
             version: format!("{task_id}:{now}"),
             prompt: format!("是否将以下偏好设为生效？\n{}", candidate.content),
             options: vec![
-                crate::protocol::TaskOption {
+                rumi_core::protocol::TaskOption {
                     id: "confirm".to_string(),
                     label: "确认生效".to_string(),
                     cost: "会取代该用户当前已生效偏好（保留历史）".to_string(),
                     explanation: None,
                 },
-                crate::protocol::TaskOption {
+                rumi_core::protocol::TaskOption {
                     id: "ignore".to_string(),
                     label: "忽略候选".to_string(),
                     cost: "保留为候选，不生效".to_string(),
@@ -228,7 +228,7 @@ impl Inner {
             allow_input: false,
             ..Default::default()
         };
-        record.confirmation = Some(crate::protocol::TaskConfirmation {
+        record.confirmation = Some(rumi_core::protocol::TaskConfirmation {
             withdrawn: false,
             step: 1,
             question,
@@ -247,7 +247,7 @@ impl Inner {
         job_id: &str,
         reason: &str,
         title: &str,
-        options: Vec<crate::protocol::TaskOption>,
+        options: Vec<rumi_core::protocol::TaskOption>,
     ) {
         let Some(job) = self.jobs.get(job_id).cloned() else {
             return;
@@ -280,10 +280,10 @@ impl Inner {
         if let Some(task_id) = crate::jobs::task::owner(&self.data, job_id) {
             if let Some(mut record) = crate::jobs::task::load(&self.data, &task_id) {
                 crate::jobs::task::archive_confirmation(&mut record);
-                record.confirmation = Some(crate::protocol::TaskConfirmation {
+                record.confirmation = Some(rumi_core::protocol::TaskConfirmation {
                     withdrawn: false,
                     step: 0,
-                    question: crate::protocol::TaskQuestion {
+                    question: rumi_core::protocol::TaskQuestion {
                         id: job_id.to_string(),
                         version: format!("{task_id}:{}", now_ms()),
                         title: title.to_string(),
@@ -323,7 +323,7 @@ impl Inner {
                     && !job.chat
                     && !job.held
                     && job.aide_wait.is_none()
-                    && crate::protocol::is_device_agent_target(&shown_runner(job))
+                    && rumi_core::protocol::is_device_agent_target(&shown_runner(job))
                     && self.runner_host(&shown_runner(job)).is_none();
                 (
                     job.id.clone(),
@@ -371,7 +371,7 @@ impl Inner {
             }
             let window = Self::format_wait_window(self.offline_queue_wait_remind_ms());
             let runner = shown_runner(&job);
-            let Some((_, device, _)) = crate::protocol::device_agent_parts(&runner) else {
+            let Some((_, device, _)) = rumi_core::protocol::device_agent_parts(&runner) else {
                 continue;
             };
             let reason =
@@ -381,13 +381,13 @@ impl Inner {
                 &reason,
                 "离线排队超时",
                 vec![
-                    crate::protocol::TaskOption {
+                    rumi_core::protocol::TaskOption {
                         id: "continue_wait".into(),
                         label: "继续等待".into(),
                         cost: "保持原设备排队，不改派".into(),
                         explanation: None,
                     },
-                    crate::protocol::TaskOption {
+                    rumi_core::protocol::TaskOption {
                         id: "cancel".into(),
                         label: "取消任务".into(),
                         cost: "终止当前任务链，不再自动续跑".into(),
@@ -399,7 +399,7 @@ impl Inner {
     }
 
     fn reroute_offline_repository_job(&mut self, job: &Job, timeout_ms: u64) {
-        let Some((_, original_device, agent)) = crate::protocol::device_agent_parts(&job.runner)
+        let Some((_, original_device, agent)) = rumi_core::protocol::device_agent_parts(&job.runner)
         else {
             return;
         };
@@ -409,10 +409,10 @@ impl Inner {
             .device_backends()
             .into_iter()
             .filter_map(|row| {
-                let (owner, device, name) = crate::protocol::device_agent_parts(&row.name)?;
+                let (owner, device, name) = rumi_core::protocol::device_agent_parts(&row.name)?;
                 if device == original_device
                     || !(name == agent
-                        || crate::protocol::is_rumi(&name) && crate::protocol::is_rumi(&agent))
+                        || rumi_core::protocol::is_rumi(&name) && rumi_core::protocol::is_rumi(&agent))
                 {
                     return None;
                 }
@@ -471,7 +471,7 @@ impl Inner {
         self.note_fallback_reason(&job.id, &reason);
     }
 
-    fn submit_task_answer(&mut self, name: &str, who: &str, answer: crate::protocol::TaskAnswer) {
+    fn submit_task_answer(&mut self, name: &str, who: &str, answer: rumi_core::protocol::TaskAnswer) {
         let reply = self.answer_task(who, &answer);
         self.send_to(
             name,
@@ -533,7 +533,7 @@ impl Inner {
                 if let Err(error) = crate::jobs::task::add_external_link(
                     &self.data,
                     &id,
-                    crate::protocol::TaskExternalLink {
+                    rumi_core::protocol::TaskExternalLink {
                         kind: "llm".into(),
                         r#ref: target.into(),
                         open: format!("llm --resume {target}"),
@@ -1143,7 +1143,7 @@ impl Inner {
                 runner,
                 id,
             } => {
-                let legacy_replay = crate::protocol::replayed_text(&text);
+                let legacy_replay = rumi_core::protocol::replayed_text(&text);
                 let text = legacy_replay.unwrap_or(&text).to_string();
                 if text.trim().is_empty() {
                     return name.to_string();
@@ -1208,11 +1208,11 @@ impl Inner {
                     );
                     return name.to_string();
                 }
-                let runner_is_rumi = ask && crate::protocol::is_rumi(&runner);
+                let runner_is_rumi = ask && rumi_core::protocol::is_rumi(&runner);
                 if ask
                     && !runner_is_rumi
                     && self.runner_host(&runner).is_none()
-                    && !(unqualified && crate::protocol::is_device_agent_target(&runner))
+                    && !(unqualified && rumi_core::protocol::is_device_agent_target(&runner))
                 {
                     self.send_to(
                         name,
@@ -1277,7 +1277,7 @@ impl Inner {
             }
             ClientMsg::Dm { to, text, ask, id } => {
                 let to = to.trim().to_string();
-                let text = crate::protocol::replayed_text(&text)
+                let text = rumi_core::protocol::replayed_text(&text)
                     .unwrap_or(&text)
                     .to_string();
                 if to.is_empty() || text.trim().is_empty() {
@@ -1471,7 +1471,7 @@ impl Inner {
         } else {
             Scope::Dm
         };
-        let mut text = crate::protocol::replayed_text(&origin.task)
+        let mut text = rumi_core::protocol::replayed_text(&origin.task)
             .unwrap_or(&origin.task)
             .to_string();
         let mut flags = AskFlags::task(None);
@@ -1479,8 +1479,8 @@ impl Inner {
         flags.goal = Some(origin.task.clone());
         flags.iter = source.iter.max(1);
         flags.images = images;
-        flags.edit = crate::protocol::is_rumi(&source.runner) && self.editors.contains(who);
-        flags.rumi = crate::protocol::is_rumi(&source.runner);
+        flags.edit = rumi_core::protocol::is_rumi(&source.runner) && self.editors.contains(who);
+        flags.rumi = rumi_core::protocol::is_rumi(&source.runner);
         flags.submission_id = origin.submission_id.clone();
         if let Some(record) = crate::jobs::task::load(&self.data, &origin.id) {
             if record.checkpoint != Default::default() {
@@ -1499,7 +1499,7 @@ impl Inner {
                 .as_ref()
                 .map(|record| record.execution_device.as_str())
                 .unwrap_or(""),
-            crate::protocol::is_rumi(&source.runner),
+            rumi_core::protocol::is_rumi(&source.runner),
         );
         self.assign(
             &runner,
@@ -1737,7 +1737,7 @@ impl Inner {
             flags.task = true;
             flags.managed = true;
             flags.loop_on = loop_on.unwrap_or(false);
-            flags.rumi = crate::protocol::is_rumi(&peer);
+            flags.rumi = rumi_core::protocol::is_rumi(&peer);
             flags.edit = flags.rumi && self.editors.contains(&from);
             flags.priority = priority;
             flags.resources = resources.clone();
@@ -1774,7 +1774,7 @@ impl Inner {
         flags.task = true;
         flags.managed = true;
         flags.loop_on = loop_on.unwrap_or(false);
-        flags.rumi = crate::protocol::is_rumi(&runner);
+        flags.rumi = rumi_core::protocol::is_rumi(&runner);
         flags.edit = flags.rumi && self.editors.contains(&from);
         flags.priority = priority;
         flags.resources = resources;
@@ -1822,9 +1822,9 @@ impl Inner {
     }
 
     fn sender_device_fallback_reason(&self, runner: &str) -> Option<String> {
-        let host = crate::protocol::device_agent_parts(runner)
+        let host = rumi_core::protocol::device_agent_parts(runner)
             .and_then(|(_, device, agent)| {
-                let editor = crate::protocol::is_rumi(&agent);
+                let editor = rumi_core::protocol::is_rumi(&agent);
                 let hosts: Vec<_> = self
                     .seats
                     .iter()
@@ -1868,13 +1868,13 @@ impl Inner {
         }
         if let Some(device) = self.link_device_hint(host, text)? {
             return Ok((
-                Some(crate::protocol::device_agent_target("*", &device, RUMI)),
+                Some(rumi_core::protocol::device_agent_target("*", &device, RUMI)),
                 false,
             ));
         }
         if let Some(device) = self.identity_device_hint(host, text)? {
             return Ok((
-                Some(crate::protocol::device_agent_target("*", &device, RUMI)),
+                Some(rumi_core::protocol::device_agent_target("*", &device, RUMI)),
                 false,
             ));
         }
@@ -1885,7 +1885,7 @@ impl Inner {
             return Ok((None, false));
         }
         Ok((
-            Some(crate::protocol::device_agent_target(
+            Some(rumi_core::protocol::device_agent_target(
                 "*",
                 &seat.device,
                 RUMI,
@@ -1915,7 +1915,7 @@ impl Inner {
             self.qualified_host(token)?;
             return Ok(Some(token.to_string()));
         }
-        let candidate = if crate::protocol::is_rumi(token) {
+        let candidate = if rumi_core::protocol::is_rumi(token) {
             RUMI.to_string()
         } else {
             token.to_string()
@@ -2010,7 +2010,7 @@ impl Inner {
                     &self.data, None, &binding,
                 ));
             }
-            if let Some((_, device, _)) = crate::protocol::device_agent_parts(runner) {
+            if let Some((_, device, _)) = rumi_core::protocol::device_agent_parts(runner) {
                 if !super::link_mcp::device_supports_binding(&self.data, &device, &binding) {
                     return Some(format!(
                         "设备 {device} 未配置链接 {} 所需 MCP 能力 {}；请派到具备该能力的设备",
@@ -2021,7 +2021,7 @@ impl Inner {
             }
         }
         let server = self.identity_server_hint(text)?;
-        let (_, device, _) = crate::protocol::device_agent_parts(runner)?;
+        let (_, device, _) = rumi_core::protocol::device_agent_parts(runner)?;
         if crate::client::device::device_has_mcp_server(&self.data, &device, &server) {
             return None;
         }
@@ -2038,7 +2038,7 @@ impl Inner {
         if let Some(mounted) = self.resolve_explicit_mount_runner(explicit, None)? {
             return Ok(mounted);
         }
-        if let Some((owner, device, agent)) = explicit.and_then(crate::protocol::device_agent_parts)
+        if let Some((owner, device, agent)) = explicit.and_then(rumi_core::protocol::device_agent_parts)
         {
             if owner == "*" {
                 return self.resolve_device_runner(&device, &agent);
@@ -2053,7 +2053,7 @@ impl Inner {
         }
         let explicit = explicit.map(|name| {
             let name = name.trim();
-            if crate::protocol::is_rumi(name) {
+            if rumi_core::protocol::is_rumi(name) {
                 RUMI
             } else {
                 name
@@ -2068,7 +2068,7 @@ impl Inner {
             names.retain(|name| !name.contains('/'));
         }
         if let Some(name) = explicit.as_deref() {
-            if !crate::protocol::is_rumi(name) {
+            if !rumi_core::protocol::is_rumi(name) {
                 let _ = crate::agent::backends::duty(&self.data, name);
             }
         }
@@ -2110,7 +2110,7 @@ impl Inner {
     ) -> Result<String, String> {
         let explicit = explicit.map(str::trim);
         if explicit.is_some_and(|name| {
-            !name.contains('/') && !crate::protocol::is_rumi(name) && self.mounts.contains_key(name)
+            !name.contains('/') && !rumi_core::protocol::is_rumi(name) && self.mounts.contains_key(name)
         }) {
             let identity = match self.link_device_hint(host, text)? {
                 Some(device) => Some(device),
@@ -2137,7 +2137,7 @@ impl Inner {
         else {
             return Ok(None);
         };
-        if crate::protocol::is_rumi(name) || !self.mounts.contains_key(name) {
+        if rumi_core::protocol::is_rumi(name) || !self.mounts.contains_key(name) {
             return Ok(None);
         }
         let mut devices: Vec<String> = self
@@ -2157,7 +2157,7 @@ impl Inner {
             .iter()
             .filter(|device| {
                 backends.iter().any(|backend| {
-                    crate::protocol::device_agent_parts(&backend.name)
+                    rumi_core::protocol::device_agent_parts(&backend.name)
                         .is_some_and(|(_, candidate, agent)| candidate == **device && agent == name)
                 })
             })
@@ -2174,7 +2174,7 @@ impl Inner {
                     .iter()
                     .map(|device| format!(
                         "@{}",
-                        crate::protocol::device_agent_target("*", device, name)
+                        rumi_core::protocol::device_agent_target("*", device, name)
                     ))
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -2199,7 +2199,7 @@ impl Inner {
                 .map(|(_, _, device)| device.clone()),
         );
         known.extend(self.jobs.values().filter_map(|job| {
-            crate::protocol::device_agent_parts(&job.runner).map(|(_, device, _)| device)
+            rumi_core::protocol::device_agent_parts(&job.runner).map(|(_, device, _)| device)
         }));
         known.sort();
         known.dedup();
@@ -2234,15 +2234,15 @@ impl Inner {
                 ))
             }
         };
-        let agent = if crate::protocol::is_rumi(agent) {
+        let agent = if rumi_core::protocol::is_rumi(agent) {
             RUMI
         } else {
             agent
         };
-        let target = crate::protocol::device_agent_target("*", device, agent);
+        let target = rumi_core::protocol::device_agent_target("*", device, agent);
         // Reject ambiguous live seats, but retain an offline target in the queue.
         if self.device_backends().iter().any(|row| {
-            crate::protocol::device_agent_parts(&row.name)
+            rumi_core::protocol::device_agent_parts(&row.name)
                 .is_some_and(|(_, name, runner)| name == *device && runner == agent)
         }) {
             self.qualified_host(&target)?;

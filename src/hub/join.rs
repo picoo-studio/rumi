@@ -767,10 +767,10 @@ impl Inner {
 }
 
 fn rename_device_target(value: &str, old: &str, new: &str) -> String {
-    let Some((owner, device, agent)) = crate::protocol::device_agent_parts(value) else {
+    let Some((owner, device, agent)) = rumi_core::protocol::device_agent_parts(value) else {
         return value.to_string();
     };
-    crate::protocol::device_agent_target(
+    rumi_core::protocol::device_agent_target(
         if owner == old { new } else { &owner },
         &device,
         if agent == old { new } else { &agent },

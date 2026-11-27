@@ -91,17 +91,17 @@ pub(super) fn canon_agent(name: &str) -> Option<String> {
     if name.is_empty() {
         return None;
     }
-    if crate::protocol::is_device_agent_target(name) {
+    if rumi_core::protocol::is_device_agent_target(name) {
         return Some(name.to_string());
     }
-    if crate::protocol::is_rumi(name) {
+    if rumi_core::protocol::is_rumi(name) {
         return Some(RUMI.to_string());
     }
     valid_name(name).then(|| name.to_string())
 }
 
 pub(super) fn shown_runner(job: &Job) -> String {
-    if job.rumi && !crate::protocol::is_device_agent_target(&job.runner) {
+    if job.rumi && !rumi_core::protocol::is_device_agent_target(&job.runner) {
         RUMI.to_string()
     } else {
         job.runner.clone()
@@ -114,7 +114,7 @@ pub(super) fn pinned_runner(job: &Job) -> String {
 }
 
 pub(super) fn pinned_runner_parts(runner: &str, execution_device: &str, rumi: bool) -> String {
-    if crate::protocol::is_device_agent_target(runner) {
+    if rumi_core::protocol::is_device_agent_target(runner) {
         return runner.to_string();
     }
     let device = execution_device.trim();
@@ -125,7 +125,7 @@ pub(super) fn pinned_runner_parts(runner: &str, execution_device: &str, rumi: bo
             runner.trim().to_string()
         };
     }
-    let agent = if rumi && (runner.trim().is_empty() || crate::protocol::is_rumi(runner)) {
+    let agent = if rumi && (runner.trim().is_empty() || rumi_core::protocol::is_rumi(runner)) {
         RUMI
     } else {
         let name = runner.trim();
@@ -134,7 +134,7 @@ pub(super) fn pinned_runner_parts(runner: &str, execution_device: &str, rumi: bo
         }
         name
     };
-    crate::protocol::device_agent_target("*", device, agent)
+    rumi_core::protocol::device_agent_target("*", device, agent)
 }
 
 pub(super) fn job_host(job: &Job) -> &str {

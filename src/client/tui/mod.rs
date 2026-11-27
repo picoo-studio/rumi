@@ -32,11 +32,11 @@ use crate::client::identity::*;
 use crate::client::mention::*;
 use crate::client::run_log::*;
 use crate::client::theme::{self, Palette};
-use crate::protocol::{
+use rumi_core::protocol::{
     valid_name, validate_images, Backend, ClientKind, ClientMsg, Device, Hist, Image, Phase, Scope,
     ServerMsg, RUMI, STOPPED,
 };
-use crate::wire::{read_msg, skippable_frame, write_msg};
+use rumi_core::wire::{read_msg, skippable_frame, write_msg};
 
 mod activity;
 mod attachments;
@@ -105,7 +105,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     };
     let mut ui = UiState {
         name: String::new(),
-        session: format!("tui-{}-{}", std::process::id(), crate::protocol::nid()),
+        session: format!("tui-{}-{}", std::process::id(), rumi_core::protocol::nid()),
         peers: Vec::new(),
         devices: Vec::new(),
         agents: Vec::new(),
@@ -545,7 +545,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             continue;
                         }
                         if background_count(&inflight, &backgrounds)
-                            < crate::protocol::BACKGROUND_SLOTS
+                            < rumi_core::protocol::BACKGROUND_SLOTS
                         {
                             if let Some(net) = net_tx.clone() {
                                 reissue_wait = reissue_wait.saturating_sub(1);
@@ -723,7 +723,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     text: format!("{shown} · {path}"),
                     status: String::new(),
                     phase: Phase::Done,
-                    ts: crate::protocol::now_ms(),
+                    ts: rumi_core::protocol::now_ms(),
                 });
                 ui.toast = format!("{shown} · {path}");
                 net_tx = None;
@@ -940,7 +940,7 @@ fn handle_aide_cmd(
         ),
         status: String::new(),
         phase: Phase::Done,
-        ts: crate::protocol::now_ms(),
+        ts: rumi_core::protocol::now_ms(),
     });
     ui.follow = true;
     ui.scroll = 0;
@@ -1001,7 +1001,7 @@ fn runner_declares_aide(runner: &str) -> bool {
     let Some(dir) = crate::data_dir() else {
         return false;
     };
-    let agent = crate::protocol::device_agent_parts(runner)
+    let agent = rumi_core::protocol::device_agent_parts(runner)
         .map(|(_, _, agent)| agent)
         .unwrap_or_else(|| runner.to_string());
     let Some(duty) = crate::agent::backends::duty(dir, &agent) else {

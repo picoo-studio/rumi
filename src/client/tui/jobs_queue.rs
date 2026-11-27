@@ -231,7 +231,7 @@ pub(super) fn note_retry_fail(ui: &mut UiState, why: &str) {
         text,
         status: String::new(),
         phase: Phase::Done,
-        ts: crate::protocol::now_ms(),
+        ts: rumi_core::protocol::now_ms(),
     });
 }
 
@@ -252,7 +252,7 @@ pub(super) fn note_pump(ui: &mut UiState, pump: &Pump, again: bool, always: bool
             text: ui.toast.clone(),
             status: String::new(),
             phase: Phase::Done,
-            ts: crate::protocol::now_ms(),
+            ts: rumi_core::protocol::now_ms(),
         });
         return;
     }

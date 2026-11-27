@@ -185,7 +185,7 @@ pub(super) fn submit_images(
         images: ui.images.clone(),
         id: id.clone(),
     };
-    if let Err(e) = crate::wire::frame_of(&msg) {
+    if let Err(e) = rumi_core::wire::frame_of(&msg) {
         ui.toast = format!("图片消息无法发送: {e}");
         return false;
     }

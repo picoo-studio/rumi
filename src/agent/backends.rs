@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{is_rumi, valid_name, Backend, RUMI};
+use rumi_core::protocol::{is_rumi, valid_name, Backend, RUMI};
 
 pub const MOUNTED: &str = "mounted";
 pub const ONLINE: &str = "online";

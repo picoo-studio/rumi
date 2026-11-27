@@ -8,7 +8,7 @@ use std::time::Duration;
 use rumi_core::client::Client;
 
 use crate::jobs::task::{self, StepStatus};
-use crate::protocol::{ClientMsg, ServerMsg, TaskAction};
+use rumi_core::protocol::{ClientMsg, ServerMsg, TaskAction};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -240,7 +240,7 @@ pub(crate) fn render_list_record(rec: &task::TaskRecord) -> String {
 }
 
 fn execution_label(rec: &task::TaskRecord) -> String {
-    if let Some((_, device, agent)) = crate::protocol::device_agent_parts(&rec.runner) {
+    if let Some((_, device, agent)) = rumi_core::protocol::device_agent_parts(&rec.runner) {
         return format!(
             "{agent}@{}",
             if rec.execution_device.is_empty() {
@@ -421,7 +421,7 @@ struct BoardRow {
     headline: String,
     conclusion: String,
     summary: String,
-    links: Vec<crate::protocol::TaskExternalLink>,
+    links: Vec<rumi_core::protocol::TaskExternalLink>,
 }
 
 #[derive(serde::Serialize, Default)]
@@ -537,7 +537,7 @@ fn link(data: &Path, id: &str, opts: &Opts) -> i32 {
     let Some(reference) = opts.link_ref.as_ref() else {
         return fail("link 需要 --ref");
     };
-    let link = crate::protocol::TaskExternalLink {
+    let link = rumi_core::protocol::TaskExternalLink {
         kind: kind.clone(),
         r#ref: reference.clone(),
         open: sanitize_open(
@@ -808,14 +808,14 @@ async fn answer(data: &Path, opts: &Opts, id: &str) -> i32 {
     let (Some(question_id), Some(version)) = (question_id, version) else {
         return fail("找不到确认问题；远程回答需 --question-id 和 --version");
     };
-    let answer = crate::protocol::TaskAnswer {
+    let answer = rumi_core::protocol::TaskAnswer {
         task_id: id.into(),
         question_id,
         version,
         submission_id: opts
             .submission_id
             .clone()
-            .unwrap_or_else(|| format!("cli-answer:{}", crate::protocol::nid())),
+            .unwrap_or_else(|| format!("cli-answer:{}", rumi_core::protocol::nid())),
         choice: opts.choice.clone(),
         text: opts.text.clone().unwrap_or_default(),
     };
@@ -910,7 +910,7 @@ mod tests {
         assert!(task::load(&data, &record.id).unwrap().jobs.is_empty());
         record
             .external_links
-            .push(crate::protocol::TaskExternalLink {
+            .push(rumi_core::protocol::TaskExternalLink {
                 kind: "llm".into(),
                 r#ref: "fictional-job".into(),
                 open: "rumi jobs show fictional-job".into(),
@@ -920,7 +920,7 @@ mod tests {
         for kind in ["llm", "aide"] {
             record
                 .external_links
-                .push(crate::protocol::TaskExternalLink {
+                .push(rumi_core::protocol::TaskExternalLink {
                     kind: kind.into(),
                     r#ref: "fictional-session".into(),
                     open: if kind == "llm" {

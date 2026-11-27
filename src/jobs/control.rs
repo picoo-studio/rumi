@@ -11,12 +11,12 @@
 use std::path::Path;
 
 use super::task::{self, StepStatus, TaskRecord, TaskStatus};
-use crate::protocol::TaskAction;
+use rumi_core::protocol::TaskAction;
 
 pub const SYSTEM_FULFILL_PREFIX: &str = "system-fulfill:";
 
 /// 未回答且未撤回的确认才算待决；视图、门闩与完成校验共用。
-pub fn pending_confirmation(rec: &TaskRecord) -> Option<&crate::protocol::TaskConfirmation> {
+pub fn pending_confirmation(rec: &TaskRecord) -> Option<&rumi_core::protocol::TaskConfirmation> {
     rec.confirmation
         .as_ref()
         .filter(|confirmation| confirmation.answer.is_none() && !confirmation.withdrawn)
@@ -29,7 +29,7 @@ pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String
         let verified = completed
             && (rec.status == TaskStatus::Done
                 || rec.acceptance.iter().any(|check| !check.trim().is_empty()));
-        if (status == "cleared" || (status == "error" && result == crate::protocol::STOPPED))
+        if (status == "cleared" || (status == "error" && result == rumi_core::protocol::STOPPED))
             && verified
         {
             return "done".into();
@@ -80,7 +80,7 @@ pub fn effective(status: &str, result: &str, rec: Option<&TaskRecord>) -> String
         }
     }
     match (status, result) {
-        ("error", crate::protocol::STOPPED) => "cancelled".into(),
+        ("error", rumi_core::protocol::STOPPED) => "cancelled".into(),
         ("cleared" | "blocked" | "continue" | "handoff", _) => "paused".into(),
         _ => status.to_string(),
     }
@@ -96,12 +96,12 @@ pub fn same_requester_identity(expected: &str, actual: &str) -> bool {
     if expected == actual {
         return true;
     }
-    if crate::protocol::is_rumi(expected) && crate::protocol::is_rumi(actual) {
+    if rumi_core::protocol::is_rumi(expected) && rumi_core::protocol::is_rumi(actual) {
         return true;
     }
     match (
-        crate::protocol::device_agent_parts(expected),
-        crate::protocol::device_agent_parts(actual),
+        rumi_core::protocol::device_agent_parts(expected),
+        rumi_core::protocol::device_agent_parts(actual),
     ) {
         (Some((owner, device, agent)), Some((other_owner, other_device, other_agent))) => {
             owner.eq_ignore_ascii_case(&other_owner)
@@ -111,7 +111,7 @@ pub fn same_requester_identity(expected: &str, actual: &str) -> bool {
                     .unwrap_or(&device)
                     .eq_ignore_ascii_case(other_device.split('.').next().unwrap_or(&other_device))
                 && (agent == other_agent
-                    || crate::protocol::is_rumi(&agent) && crate::protocol::is_rumi(&other_agent))
+                    || rumi_core::protocol::is_rumi(&agent) && rumi_core::protocol::is_rumi(&other_agent))
         }
         _ => false,
     }
@@ -120,9 +120,9 @@ pub fn same_requester_identity(expected: &str, actual: &str) -> bool {
 pub fn check_answer(
     rec: &TaskRecord,
     who: &str,
-    answer: &crate::protocol::TaskAnswer,
-) -> Result<bool, crate::protocol::TaskAnswerError> {
-    use crate::protocol::{TaskAnswerError, TaskAnswerRejection};
+    answer: &rumi_core::protocol::TaskAnswer,
+) -> Result<bool, rumi_core::protocol::TaskAnswerError> {
+    use rumi_core::protocol::{TaskAnswerError, TaskAnswerRejection};
     if rec.id != answer.task_id || !same_requester_identity(&rec.source.from, who) {
         return Err("只能由原任务提出人回答".into());
     }
@@ -167,7 +167,7 @@ fn reconcile_blocked_pending(rec: &mut TaskRecord, rows: &[super::JobRecord]) ->
             return false;
         };
         let alive = super::is_live_phase(&row.phase)
-            && !matches!(row.result.as_str(), crate::protocol::STOPPED | "断线取消");
+            && !matches!(row.result.as_str(), rumi_core::protocol::STOPPED | "断线取消");
         if alive && blocker.is_none() {
             blocker = Some(row.id.clone());
         }
@@ -178,9 +178,9 @@ fn reconcile_blocked_pending(rec: &mut TaskRecord, rows: &[super::JobRecord]) ->
 
 fn open_confirmation<'a>(
     rec: &'a TaskRecord,
-    answer: &crate::protocol::TaskAnswer,
-) -> Result<&'a crate::protocol::TaskConfirmation, crate::protocol::TaskAnswerError> {
-    use crate::protocol::{TaskAnswerError, TaskAnswerRejection};
+    answer: &rumi_core::protocol::TaskAnswer,
+) -> Result<&'a rumi_core::protocol::TaskConfirmation, rumi_core::protocol::TaskAnswerError> {
+    use rumi_core::protocol::{TaskAnswerError, TaskAnswerRejection};
     let confirmation = rec.confirmation.as_ref().ok_or_else(|| TaskAnswerError {
         kind: TaskAnswerRejection::Processed,
         message: "该问题已处理，任务没有待决问题".into(),
@@ -197,9 +197,9 @@ fn open_confirmation<'a>(
 }
 
 fn validate_answer_payload(
-    confirmation: &crate::protocol::TaskConfirmation,
-    answer: &crate::protocol::TaskAnswer,
-) -> Result<(), crate::protocol::TaskAnswerError> {
+    confirmation: &rumi_core::protocol::TaskConfirmation,
+    answer: &rumi_core::protocol::TaskAnswer,
+) -> Result<(), rumi_core::protocol::TaskAnswerError> {
     if answer.submission_id.trim().is_empty() || answer.submission_id.len() > 128 {
         return Err("提交ID不能为空或过长".into());
     }
@@ -223,10 +223,10 @@ fn validate_answer_payload(
 pub fn answer(
     data: &Path,
     who: &str,
-    answer: &crate::protocol::TaskAnswer,
+    answer: &rumi_core::protocol::TaskAnswer,
     continuation: task::PendingContinuation,
-) -> Result<bool, crate::protocol::TaskAnswerError> {
-    use crate::protocol::{TaskAnswerError, TaskAnswerRejection};
+) -> Result<bool, rumi_core::protocol::TaskAnswerError> {
+    use rumi_core::protocol::{TaskAnswerError, TaskAnswerRejection};
     let mut rec = task::load(data, &answer.task_id).ok_or("任务不存在")?;
     if check_answer(&rec, who, answer)? {
         return Ok(false);
@@ -248,7 +248,7 @@ pub fn answer(
     task::archive_confirmation(&mut rec);
     rec.pending.push(continuation);
     rec.status = TaskStatus::Queued;
-    rec.updated_ms = crate::protocol::now_ms();
+    rec.updated_ms = rumi_core::protocol::now_ms();
     task::save(data, &rec).map_err(|error| {
         let message = format!("确认回答保存失败：{error}");
         crate::log_err(data, &message);
@@ -268,11 +268,11 @@ pub fn answer(
 /// 系统兑现待决确认：不走聊天回答权限校验，但必须匹配未撤回的问题与版本，并记录兑现证据。
 pub fn fulfill_confirmation(
     data: &Path,
-    answer: &crate::protocol::TaskAnswer,
+    answer: &rumi_core::protocol::TaskAnswer,
     fulfilling_task_id: &str,
     evidence: &str,
-) -> Result<bool, crate::protocol::TaskAnswerError> {
-    use crate::protocol::{TaskAnswerError, TaskAnswerRejection};
+) -> Result<bool, rumi_core::protocol::TaskAnswerError> {
+    use rumi_core::protocol::{TaskAnswerError, TaskAnswerRejection};
     if fulfilling_task_id.trim().is_empty() {
         return Err("兑现来源任务不能为空".into());
     }
@@ -331,7 +331,7 @@ pub fn fulfill_confirmation(
         },
     );
     settle_answered_confirmation(&mut rec, &rows)?;
-    rec.updated_ms = crate::protocol::now_ms();
+    rec.updated_ms = rumi_core::protocol::now_ms();
     task::save(data, &rec).map_err(|error| {
         let message = format!("系统兑现保存失败：{error}");
         crate::log_err(data, &message);
@@ -391,7 +391,7 @@ pub(crate) fn settle_answered_confirmation(
         rec.result =
             "待决已解除，已停止自动续跑；如需继续请在工作台手动点击「继续」或「启动」。".into();
     }
-    rec.updated_ms = crate::protocol::now_ms();
+    rec.updated_ms = rumi_core::protocol::now_ms();
     Ok(true)
 }
 
@@ -630,7 +630,7 @@ pub fn record(
                 rec.pending.clear();
             }
         }
-        rec.updated_ms = crate::protocol::now_ms();
+        rec.updated_ms = rumi_core::protocol::now_ms();
         if let Err(error) = task::save(data, rec) {
             crate::log_err(data, &format!("任务记录保存失败 {id}: {error}"));
             return Err(format!("任务记录保存失败 {id}: {error}"));

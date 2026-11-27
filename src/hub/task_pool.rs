@@ -1,5 +1,5 @@
 use super::*;
-use crate::protocol::{ExecutionState, LiveTurn, TaskPool, TaskPoolDevice, TaskPoolSlot};
+use rumi_core::protocol::{ExecutionState, LiveTurn, TaskPool, TaskPoolDevice, TaskPoolSlot};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,7 +15,7 @@ fn parse_host_node(host: &str) -> Option<String> {
     if owner.is_empty() || device.is_empty() {
         return None;
     }
-    Some(crate::protocol::device_agent_target(owner, device, ""))
+    Some(rumi_core::protocol::device_agent_target(owner, device, ""))
 }
 
 fn node_label(node: &str) -> String {
@@ -43,24 +43,24 @@ impl Inner {
             return node;
         }
         let runner_node =
-            crate::protocol::device_agent_parts(&job.runner).and_then(|(owner, device, _)| {
+            rumi_core::protocol::device_agent_parts(&job.runner).and_then(|(owner, device, _)| {
                 if device.trim().is_empty() {
                     None
                 } else {
-                    Some(crate::protocol::device_agent_target(&owner, &device, ""))
+                    Some(rumi_core::protocol::device_agent_target(&owner, &device, ""))
                 }
             });
         let device = job.execution_device.trim();
         if device.is_empty() {
             return runner_node.unwrap_or_default();
         }
-        if let Some((owner, _, _)) = crate::protocol::device_agent_parts(&job.runner) {
-            return crate::protocol::device_agent_target(&owner, device, "");
+        if let Some((owner, _, _)) = rumi_core::protocol::device_agent_parts(&job.runner) {
+            return rumi_core::protocol::device_agent_target(&owner, device, "");
         }
         self.seats
             .values()
             .find(|seat| seat.agent && seat.device == device)
-            .map(|seat| crate::protocol::device_agent_target(&seat.person, &seat.device, ""))
+            .map(|seat| rumi_core::protocol::device_agent_target(&seat.person, &seat.device, ""))
             .unwrap_or_default()
     }
 
@@ -78,7 +78,7 @@ impl Inner {
             .collect();
         active.sort_by_key(|job| job.seq);
         let mut node_limits = HashMap::new();
-        let mut default_limit = crate::protocol::BACKGROUND_SLOTS;
+        let mut default_limit = rumi_core::protocol::BACKGROUND_SLOTS;
         let path = self.data.join("execution-nodes.json");
         match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<NodeLimits>(&bytes) {
@@ -211,8 +211,8 @@ impl Inner {
             .iter()
             .flat_map(|device| device.slots.iter().map(|slot| slot.state.clone()))
             .collect();
-        slots.truncate(crate::protocol::BACKGROUND_SLOTS);
-        slots.resize(crate::protocol::BACKGROUND_SLOTS, None);
+        slots.truncate(rumi_core::protocol::BACKGROUND_SLOTS);
+        slots.resize(rumi_core::protocol::BACKGROUND_SLOTS, None);
         TaskPool {
             slots,
             devices,

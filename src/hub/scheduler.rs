@@ -91,7 +91,7 @@ impl Inner {
     pub(super) fn execution_node(&self, host: &str) -> String {
         self.seats
             .get(host)
-            .map(|seat| crate::protocol::device_agent_target(&seat.person, &seat.device, ""))
+            .map(|seat| rumi_core::protocol::device_agent_target(&seat.person, &seat.device, ""))
             // Legacy sockets have no device identity and share the legacy pool.
             .unwrap_or_default()
     }
@@ -115,7 +115,7 @@ impl Inner {
             Ok(bytes) => serde_json::from_slice::<NodeLimits>(&bytes)
                 .map_err(|error| format!("节点执行位配置无效：{error}"))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(crate::protocol::BACKGROUND_SLOTS);
+                return Ok(rumi_core::protocol::BACKGROUND_SLOTS);
             }
             Err(error) => return Err(format!("节点执行位配置无法读取：{error}")),
         };
@@ -127,7 +127,7 @@ impl Inner {
             .get(&self.execution_node(host))
             .copied()
             .or(limits.default)
-            .unwrap_or(crate::protocol::BACKGROUND_SLOTS))
+            .unwrap_or(rumi_core::protocol::BACKGROUND_SLOTS))
     }
 
     pub(super) fn validate_dependencies(
@@ -282,7 +282,7 @@ impl Inner {
                 pinned_runner_parts(&pending.runner, &record.execution_device, pending.rumi);
             if self.runner_host(&runner).is_none()
                 && !waiting_again
-                && !(crate::protocol::is_device_agent_target(&runner)
+                && !(rumi_core::protocol::is_device_agent_target(&runner)
                     && self.resolve_runner(Some(&runner)).is_ok())
             {
                 continue;
@@ -660,7 +660,7 @@ impl Inner {
             if self.runner_host(runner).is_some() && self.execution_job_host(job).is_none() {
                 return Some("等待同设备带工具执行席位（已排除无工具连接）".into());
             }
-            if let Some((_, device, _)) = crate::protocol::device_agent_parts(runner) {
+            if let Some((_, device, _)) = rumi_core::protocol::device_agent_parts(runner) {
                 let reason = self
                     .offline_queue_pin_reason(job)
                     .map(str::to_string)

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::protocol::{BinaryState, DeploymentState, ProcessState, RepositoryState};
+use rumi_core::protocol::{BinaryState, DeploymentState, ProcessState, RepositoryState};
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -252,7 +252,7 @@ pub(crate) async fn collect_async(data: PathBuf, cwd: PathBuf) -> Result<Deploym
         .map_err(|error| format!("设备状态采集退出：{error}"))
 }
 
-pub(crate) fn status_message(mut deployment: DeploymentState) -> crate::protocol::ClientMsg {
+pub(crate) fn status_message(mut deployment: DeploymentState) -> rumi_core::protocol::ClientMsg {
     let mut snapshot = crate::client::device::local_update_snapshot();
     if !deployment.repository.path.is_empty() {
         match crate::update::update_snapshot(Path::new(&deployment.repository.path)) {
@@ -268,7 +268,7 @@ pub(crate) fn status_message(mut deployment: DeploymentState) -> crate::protocol
             }
         }
     }
-    crate::protocol::ClientMsg::DeviceStatus {
+    rumi_core::protocol::ClientMsg::DeviceStatus {
         sha: snapshot.sha,
         update_state: snapshot.update_state,
         update_error: snapshot.update_error,
@@ -287,7 +287,7 @@ impl Drop for Reporter {
 pub(crate) fn report(
     data: PathBuf,
     cwd: PathBuf,
-    net: tokio::sync::mpsc::Sender<crate::protocol::ClientMsg>,
+    net: tokio::sync::mpsc::Sender<rumi_core::protocol::ClientMsg>,
 ) -> Reporter {
     Reporter(tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));

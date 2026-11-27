@@ -17,8 +17,8 @@ fn snapshot(data: &std::path::Path, id: &str, status: task::TaskStatus, scope: &
             runner: "fiction-worker".into(),
             jobs: vec![id.into()],
             confirmation: (status == task::TaskStatus::Blocked).then(|| {
-                crate::protocol::TaskConfirmation {
-                    question: crate::protocol::TaskQuestion {
+                rumi_core::protocol::TaskConfirmation {
+                    question: rumi_core::protocol::TaskQuestion {
                         id: id.into(),
                         version: "fiction-question-version".into(),
                         prompt: "fiction pending question".into(),
@@ -72,7 +72,7 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
             record.result = "fictional previous".into();
             record
                 .external_links
-                .push(crate::protocol::TaskExternalLink {
+                .push(rumi_core::protocol::TaskExternalLink {
                     kind: kind.into(),
                     r#ref: "fictional-session".into(),
                     open: if kind == "llm" {

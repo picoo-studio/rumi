@@ -17,7 +17,7 @@ impl Inner {
         else {
             return None;
         };
-        if !crate::protocol::is_rumi(runner)
+        if !rumi_core::protocol::is_rumi(runner)
             || self.silent.contains(name)
             || !self.seats.contains_key(name)
             || text.contains('@')
@@ -64,7 +64,7 @@ impl Inner {
         let mut agents = Vec::new();
         let mut hosts = Vec::new();
         for name in self.reachable_agents() {
-            if crate::protocol::is_rumi(&name) {
+            if rumi_core::protocol::is_rumi(&name) {
                 continue;
             }
             if let (Some(duty), Some(host)) = (
@@ -188,7 +188,7 @@ impl Inner {
     pub(super) fn deployment_for_device(
         &self,
         device: &str,
-    ) -> Option<crate::protocol::DeploymentState> {
+    ) -> Option<rumi_core::protocol::DeploymentState> {
         let reports: Vec<_> = self
             .seats
             .iter()
@@ -262,7 +262,7 @@ impl Inner {
         }
     }
 
-    pub(super) fn backend_rows(&self) -> Vec<crate::protocol::Backend> {
+    pub(super) fn backend_rows(&self) -> Vec<rumi_core::protocol::Backend> {
         let mut rows = crate::agent::backends::classify(
             &crate::agent::backends::paired(&self.data, &self.mounts),
             &self.agents,
@@ -288,7 +288,7 @@ impl Inner {
             return self.qualified_host(runner).ok();
         }
         self.runner_host_unselected(runner)
-            .map(|host| self.execution_host(host, crate::protocol::is_rumi(runner)))
+            .map(|host| self.execution_host(host, rumi_core::protocol::is_rumi(runner)))
     }
 
     fn runner_host_unselected(&self, runner: &str) -> Option<String> {

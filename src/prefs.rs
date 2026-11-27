@@ -297,10 +297,10 @@ pub fn import_jsonl(data: &Path, person: &str, path: &Path) -> Result<usize, Str
         }
         item.person = person.to_string();
         if item.id.trim().is_empty() {
-            item.id = crate::protocol::nid();
+            item.id = rumi_core::protocol::nid();
         }
         if item.ts_ms == 0 {
-            item.ts_ms = crate::protocol::now_ms();
+            item.ts_ms = rumi_core::protocol::now_ms();
         }
         entries.push(item);
         imported = imported.saturating_add(1);
@@ -393,10 +393,10 @@ fn new_entry(
     status: PrefStatus,
 ) -> PrefEntry {
     PrefEntry {
-        id: crate::protocol::nid(),
+        id: rumi_core::protocol::nid(),
         person: person.to_string(),
         content: content.trim().to_string(),
-        ts_ms: crate::protocol::now_ms(),
+        ts_ms: rumi_core::protocol::now_ms(),
         source_session_id: source_session_id.trim().to_string(),
         source_task_id: source_task_id.trim().to_string(),
         supersedes: Vec::new(),

@@ -1,7 +1,7 @@
 //! 任务页的控制动作（P3）与详情呈现（P5）。tasks.rs 只做布局和接线。
 
 use crate::jobs::step_summary::outcome;
-use crate::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo};
+use rumi_core::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo};
 
 /// 列表分组只影响展示，不改变任务状态及控制动作。
 pub(super) fn group(status: &str) -> usize {
@@ -92,7 +92,7 @@ pub(super) enum Detail {
     Blank,
 }
 
-pub(super) fn external_link_label(link: &crate::protocol::TaskExternalLink) -> String {
+pub(super) fn external_link_label(link: &rumi_core::protocol::TaskExternalLink) -> String {
     let label = link.label.trim();
     if !label.is_empty() {
         return label.to_string();
@@ -215,7 +215,7 @@ pub(super) fn steps_or_plan(task: &Task, _plan: Option<&[Todo]>) -> Vec<TaskStep
     task.steps.clone()
 }
 
-fn decision(out: &mut Vec<Detail>, confirmation: &crate::protocol::TaskConfirmation) {
+fn decision(out: &mut Vec<Detail>, confirmation: &rumi_core::protocol::TaskConfirmation) {
     if let Some(answer) = &confirmation.answer {
         out.push(Detail::Meta(
             if confirmation.withdrawn {
@@ -424,7 +424,7 @@ pub(super) fn detail(
         format!(
             "已暂停：{}",
             match task.result.trim() {
-                "" | crate::protocol::STOPPED => "原因未记录",
+                "" | rumi_core::protocol::STOPPED => "原因未记录",
                 reason => reason,
             }
         )
@@ -527,7 +527,7 @@ pub(super) fn detail(
     if !task.acceptance.is_empty() {
         let mut checks = Vec::new();
         let mut done = 0;
-        for result in crate::protocol::acceptance_checks(&task.acceptance, &task.acceptance_result)
+        for result in rumi_core::protocol::acceptance_checks(&task.acceptance, &task.acceptance_result)
             .iter()
             .filter(|result| visible_step_line(&result.text))
         {
@@ -590,7 +590,7 @@ pub(super) fn detail(
         out.push(Detail::Head(notice));
     }
     if !steps.is_empty() || live.is_some() || task.confirmation.is_some() {
-        let now = crate::protocol::now_ms();
+        let now = rumi_core::protocol::now_ms();
         out.push(Detail::Blank);
         out.push(Detail::StepsStart);
         for (index, s) in steps.iter().enumerate() {
@@ -605,7 +605,7 @@ pub(super) fn detail(
             } else {
                 s.agent.as_str()
             };
-            let agent = if agent.is_empty() || crate::protocol::is_rumi(agent) {
+            let agent = if agent.is_empty() || rumi_core::protocol::is_rumi(agent) {
                 String::new()
             } else {
                 format!("  {agent}")
@@ -805,7 +805,7 @@ old fictional note"
     #[test]
     fn external_link_label_uses_short_name() {
         let mut task = sample_task();
-        task.external_links.push(crate::protocol::TaskExternalLink {
+        task.external_links.push(rumi_core::protocol::TaskExternalLink {
             kind: "pr".into(),
             label: String::new(),
             r#ref: "12".into(),

@@ -180,9 +180,9 @@ fn delivery_frame(msg: &ServerMsg) -> std::io::Result<(Bytes, Option<String>)> {
     #[serde(tag = "t", rename_all = "snake_case")]
     enum Snapshot<'a> {
         Tasks {
-            tasks: &'a [&'a crate::protocol::Task],
+            tasks: &'a [&'a rumi_core::protocol::Task],
             #[serde(skip_serializing_if = "Option::is_none")]
-            pool: &'a Option<crate::protocol::TaskPool>,
+            pool: &'a Option<rumi_core::protocol::TaskPool>,
         },
     }
 
@@ -230,12 +230,3 @@ pub(super) fn deliver(out: &Outbox, msg: &ServerMsg) -> Option<String> {
     out.push(frame, job, droppable, slot).err()
 }
 
-pub(super) fn leave_text(data: &Path, name: &str, why: Option<&str>) -> String {
-    match why.map(str::trim).filter(|w| !w.is_empty()) {
-        Some(w) => {
-            let path = crate::log_err(data, &format!("{name} 离开: {w}"));
-            format!("{name} 离开: {w} · {path}")
-        }
-        None => format!("{name} 离开"),
-    }
-}

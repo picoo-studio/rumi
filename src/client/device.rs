@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::protocol::ClientKind;
+use rumi_core::protocol::ClientKind;
 use serde::{Deserialize, Serialize};
 
 const MAX_CHARS: usize = 32;
@@ -55,17 +55,6 @@ pub fn presence_label(kind: ClientKind, device: &str) -> String {
         format!("{kind} · {device}")
     }
 }
-
-/// Suffix for enter/leave lines. Empty when the client sent neither a label nor a kind,
-/// so old rows stay `{name} 进入`.
-pub fn presence_suffix(kind: ClientKind, device: &str) -> String {
-    if device.is_empty() && kind == ClientKind::Unknown {
-        String::new()
-    } else {
-        format!("（{}）", presence_label(kind, device))
-    }
-}
-
 /// Same limits as a device label. Session ids are generated, not displayed.
 pub fn normalize_session(raw: &str) -> String {
     normalize_device(raw)
@@ -661,7 +650,7 @@ pub(crate) fn save_linked_devices(data: &Path, devices: Vec<String>) -> Result<u
     let mcp_servers = normalize_mcp_servers(linked.mcp_servers, &list);
 
     let payload = LinkedDevices {
-        synced_ms: crate::protocol::now_ms(),
+        synced_ms: rumi_core::protocol::now_ms(),
         devices: list,
         roles,
         mcp_servers,
@@ -725,7 +714,7 @@ pub(crate) fn set_device_roles(
     linked.roles = normalize_roles(std::mem::take(&mut linked.roles), &linked.devices);
     linked.mcp_servers =
         normalize_mcp_servers(std::mem::take(&mut linked.mcp_servers), &linked.devices);
-    linked.synced_ms = crate::protocol::now_ms();
+    linked.synced_ms = rumi_core::protocol::now_ms();
     let bytes =
         serde_json::to_vec(&linked).map_err(|e| format!("序列化 linked-devices 失败: {e}"))?;
     std::fs::create_dir_all(data).map_err(|e| format!("创建数据目录失败: {e}"))?;
@@ -777,44 +766,6 @@ pub(crate) fn devices_with_mcp_server(data: &Path, server: &str) -> Vec<String> 
                 .is_some_and(|servers| servers.iter().any(|name| name == &server))
         })
         .collect()
-}
-
-pub(crate) fn set_device_mcp_servers(
-    data: &Path,
-    device: &str,
-    servers: Vec<String>,
-) -> Result<(), String> {
-    let device = normalize_device(device);
-    if device.is_empty() {
-        return Err("设备名不能为空".into());
-    }
-    let mut linked = load_linked_devices(data);
-    if !linked.devices.iter().any(|name| name == &device) {
-        linked.devices.push(device.clone());
-        linked.devices.sort();
-        linked.devices.dedup();
-    }
-    let servers = normalize_mcp_server_list(servers);
-    if servers.is_empty() {
-        linked.mcp_servers.remove(&device);
-    } else {
-        linked.mcp_servers.insert(device.clone(), servers);
-    }
-    linked.roles = normalize_roles(std::mem::take(&mut linked.roles), &linked.devices);
-    linked.mcp_servers =
-        normalize_mcp_servers(std::mem::take(&mut linked.mcp_servers), &linked.devices);
-    linked.synced_ms = crate::protocol::now_ms();
-    let bytes =
-        serde_json::to_vec(&linked).map_err(|e| format!("序列化 linked-devices 失败: {e}"))?;
-    std::fs::create_dir_all(data).map_err(|e| format!("创建数据目录失败: {e}"))?;
-    let path = linked_devices_path(data);
-    let tmp = data.join("linked-devices.json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("写入配置失败: {e}")
-    })?;
-    Ok(())
 }
 
 pub(crate) fn normalize_mcp_server(raw: &str) -> String {
@@ -1010,6 +961,7 @@ fn normalize_roles(
     }
     out
 }
+
 
 fn normalize_mcp_server_list(servers: Vec<String>) -> Vec<String> {
     let mut unique = BTreeSet::new();

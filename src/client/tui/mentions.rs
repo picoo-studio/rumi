@@ -11,7 +11,7 @@ pub(super) enum AgentRoute {
 
 pub(super) fn agent_route(ui: &UiState, text: &str) -> Option<AgentRoute> {
     let hit = find_mention(ui, text)?;
-    if crate::protocol::is_rumi(&hit.token) {
+    if rumi_core::protocol::is_rumi(&hit.token) {
         let body = mention_body(text, hit.start, hit.end);
         if body.is_empty() {
             return Some(AgentRoute::Bad(format!("用法 @{RUMI} 内容")));

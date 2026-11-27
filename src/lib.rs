@@ -13,7 +13,6 @@ mod jobs_cli;
 mod notify;
 mod prefs;
 mod prefs_cli;
-mod protocol;
 mod repo_policy;
 mod service_cli;
 mod stats_cli;
@@ -21,7 +20,6 @@ mod task_cli;
 #[cfg(test)]
 mod test_util;
 mod update;
-mod wire;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -47,7 +45,7 @@ pub(crate) fn data_dir() -> Option<&'static Path> {
 pub(crate) fn log_err(dir: &Path, text: &str) -> String {
     let _ = std::fs::create_dir_all(dir);
     let path = dir.join("error.log");
-    let line = format!("{} {text}\n", protocol::stamp());
+    let line = format!("{} {text}\n", rumi_core::protocol::stamp());
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

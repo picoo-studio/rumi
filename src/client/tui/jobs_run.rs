@@ -26,7 +26,7 @@ pub(super) fn pump_backgrounds(
     let Some(net) = net.cloned() else {
         return;
     };
-    while background_count(inflight, backgrounds) < crate::protocol::BACKGROUND_SLOTS {
+    while background_count(inflight, backgrounds) < rumi_core::protocol::BACKGROUND_SLOTS {
         let Some(index) = queue.iter().position(|job| !job.foreground && !job.reissue) else {
             return;
         };

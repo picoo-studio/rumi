@@ -11,7 +11,7 @@ use tokio::time::timeout;
 
 use crate::client::tui::{self, ClientOpts};
 use crate::hub::start_hub;
-use crate::protocol::valid_name;
+use rumi_core::protocol::valid_name;
 
 struct Args {
     serve: bool,
@@ -70,9 +70,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return crate::update::activation_worker(&raw[1..])
             .await
             .map_err(Into::into);
-    }
-    if raw.first().map(String::as_str) == Some("upgrade") {
-        return upgrade_entry(&raw[1..]).map_err(Into::into);
     }
     if raw.first().map(String::as_str) == Some("worktree") {
         return crate::repo_policy::worktree_entry(&raw[1..]);
@@ -337,7 +334,7 @@ pub(crate) fn update_runner_candidate(
 fn process_runner_restart_plan(
     process: &crate::client::device::RuntimeProcessInfo,
     release_binary: &Path,
-    deployment: &crate::protocol::DeploymentState,
+    deployment: &rumi_core::protocol::DeploymentState,
 ) -> Option<RunnerRestartPlan> {
     if process.role != "runner" {
         return None;
@@ -456,7 +453,7 @@ fn spawn_runner(exe: &Path, args: &[String], data: &Path) -> Result<u32, String>
 pub(crate) fn restart_outdated_runners(
     processes: &[crate::client::device::RuntimeProcessInfo],
     release_binary: &Path,
-    deployment: &crate::protocol::DeploymentState,
+    deployment: &rumi_core::protocol::DeploymentState,
 ) -> Result<Vec<String>, String> {
     let plans: Vec<RunnerRestartPlan> = processes
         .iter()
@@ -501,10 +498,6 @@ fn update_entry(args: &[String]) -> Result<(), String> {
     }
     println!("{}", crate::update::run()?);
     Ok(())
-}
-
-fn upgrade_entry(_args: &[String]) -> Result<(), String> {
-    Err("已移除，请用 rumi update".into())
 }
 
 fn restart_self() -> Result<(), Box<dyn std::error::Error>> {
@@ -1237,17 +1230,6 @@ fn note_stale_hub(data: &Path) {
         Some("本机 hub 版本较旧，未自动重启；请先 /update 再手动 /reload（或直接 /reload）".into());
 }
 
-pub(crate) async fn reload_hub(
-    host: &str,
-    port: u16,
-    token: &str,
-    data: &Path,
-) -> Result<(), String> {
-    reload_hub_ex(host, port, token, data, false)
-        .await
-        .map(|_| ())
-}
-
 /// true 表示已重启；false 表示有运行任务，调用方应继续延后等待。
 pub(crate) async fn reload_hub_force(
     host: &str,
@@ -1650,21 +1632,5 @@ mod tests {
         let merged = client_args_with_preferred_hub(raw).unwrap();
         assert!(!merged.iter().any(|v| v == "--token"));
         std::fs::remove_dir_all(data).unwrap();
-    }
-
-    #[test]
-    fn upgrade_entry_is_removed_for_any_args() {
-        let cases = [
-            vec![],
-            vec!["check".to_string()],
-            vec!["install".to_string()],
-            vec!["install".to_string(), "--target".to_string(), "/tmp/fake".to_string()],
-            vec!["--help".to_string()],
-            vec!["anything".to_string(), "else".to_string()],
-        ];
-        for args in cases {
-            let err = upgrade_entry(&args).unwrap_err();
-            assert_eq!(err, "已移除，请用 rumi update");
-        }
     }
 }

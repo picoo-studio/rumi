@@ -7,7 +7,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 use tokio::sync::mpsc;
 
-use crate::protocol::{ClientMsg, CronAction, CronItem, Scope, Task, RUMI};
+use rumi_core::protocol::{ClientMsg, CronAction, CronItem, Scope, Task, RUMI};
 
 use super::tasks::{set_page, Page};
 use super::UiState;
@@ -566,9 +566,9 @@ pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, a
     };
     super::apply_server(
         ui,
-        crate::protocol::ServerMsg::Sys {
+        rumi_core::protocol::ServerMsg::Sys {
             text: say,
-            ts: crate::protocol::now_ms(),
+            ts: rumi_core::protocol::now_ms(),
         },
     );
 }

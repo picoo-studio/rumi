@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
-use crate::protocol::{dispatch_notice, valid_source, Phase, Scope, ServerMsg};
+use rumi_core::protocol::{dispatch_notice, valid_source, Phase, Scope, ServerMsg};
 
 const DEFAULT_FROM: &str = "HTTP";
 const WEBHOOK_FROM: &str = "Webhook";
@@ -715,7 +715,7 @@ fn watch_step(watch: &mut Watch, msg: &ServerMsg) -> Step {
                 }
                 Phase::Done if watch.looping => Step::Update,
                 Phase::Error
-                    if watch.looping && text != crate::protocol::STOPPED && text != "断线取消" =>
+                    if watch.looping && text != rumi_core::protocol::STOPPED && text != "断线取消" =>
                 {
                     Step::Update
                 }
@@ -789,7 +789,7 @@ mod tests {
 
     use super::*;
     use crate::hub::start_hub;
-    use crate::protocol::ClientMsg;
+    use rumi_core::protocol::ClientMsg;
 
     #[tokio::test]
     async fn port_zero_returns_ok() {

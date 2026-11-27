@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::jobs::task::TaskRecord;
-use crate::protocol::now_ms;
+use rumi_core::protocol::now_ms;
 
 const MAX_ATTEMPTS: u32 = 6;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -542,7 +542,7 @@ pub(crate) async fn entry(args: &[String]) -> Result<(), Box<dyn std::error::Err
                 _ => return Err("用法：rumi notify test [--name NAME]".into()),
             };
             let config = config(&data)?;
-            let id = crate::protocol::nid();
+            let id = rumi_core::protocol::nid();
             let event = Event {
                 event: "confirmation".into(),
                 task_id: format!("notify-test-{id}"),

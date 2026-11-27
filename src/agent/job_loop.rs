@@ -207,14 +207,14 @@ pub(crate) fn aide_wait_request(
     )))
 }
 
-pub(crate) fn question(text: &str) -> Result<Option<crate::protocol::TaskQuestion>, String> {
+pub(crate) fn question(text: &str) -> Result<Option<rumi_core::protocol::TaskQuestion>, String> {
     let Some(value) = marked_value(text)? else {
         return Ok(None);
     };
     let Some(value) = value.get("question").filter(|value| !value.is_null()) else {
         return Ok(None);
     };
-    let question: crate::protocol::TaskQuestion = serde_json::from_value(value.clone())
+    let question: rumi_core::protocol::TaskQuestion = serde_json::from_value(value.clone())
         .map_err(|error| format!("确认问题解析失败：{error}"))?;
     question.validate().map_err(str::to_string)?;
     Ok(Some(question))
@@ -245,17 +245,17 @@ pub(crate) fn answers_confirmation(text: &str) -> Result<Option<ConfirmationFulf
 /// 完成标记里的 acceptance_result：兑现原确认前用来校验兑现方自身验收。
 pub(crate) fn acceptance_results(
     text: &str,
-) -> Result<Option<Vec<crate::protocol::AcceptanceResult>>, String> {
+) -> Result<Option<Vec<rumi_core::protocol::AcceptanceResult>>, String> {
     let Some(value) = marked_value(text)? else {
         return Ok(None);
     };
     let Some(results) = value.get("acceptance_result").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let results: Vec<crate::protocol::AcceptanceResult> =
+    let results: Vec<rumi_core::protocol::AcceptanceResult> =
         serde_json::from_value(results.clone())
             .map_err(|error| format!("验收回报解析失败：{error}"))?;
-    crate::protocol::validate_acceptance_results(&results)?;
+    rumi_core::protocol::validate_acceptance_results(&results)?;
     Ok(Some(results))
 }
 

@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::protocol::{now_ms, Phase, Scope, Task};
+use rumi_core::protocol::{now_ms, Phase, Scope, Task};
 
 use super::{paint, tasks, Bubble, Kind, UiState, View};
 
@@ -48,12 +48,6 @@ pub(super) fn managed(ui: &UiState, bubble: &Bubble) -> bool {
 
 pub(super) fn managed_job(ui: &UiState, id: &str) -> bool {
     ui.progress.jobs.contains(id) || ui.tasks.records().iter().any(|task| task.job_id == id)
-}
-
-pub(super) fn sync(ui: &mut UiState) {
-    ui.progress
-        .jobs
-        .extend(ui.tasks.records().iter().map(|task| task.job_id.clone()));
 }
 
 pub(super) fn quiet(ui: &UiState, bubble: &Bubble) -> bool {
@@ -293,7 +287,7 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
                 && !task
                     .steps
                     .iter()
-                    .any(|step| step.status == crate::protocol::StepStatus::Running)
+                    .any(|step| step.status == rumi_core::protocol::StepStatus::Running)
             {
                 contents.push((bubble.status.clone(), ui.palette.summary, false));
             }
@@ -315,7 +309,7 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
             let summary = crate::jobs::step_summary::with_progress(
                 &step.summary,
                 current(ui, task)
-                    .filter(|_| step.status == crate::protocol::StepStatus::Running)
+                    .filter(|_| step.status == rumi_core::protocol::StepStatus::Running)
                     .map(|bubble| bubble.status.as_str()),
                 step.status,
             );

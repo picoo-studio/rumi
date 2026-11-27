@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use tokio::time::timeout;
 
-use crate::protocol::{Backend, ClientMsg, ServerMsg};
-use crate::wire::{read_msg, write_msg};
+use rumi_core::protocol::{Backend, ClientMsg, ServerMsg};
+use rumi_core::wire::{read_msg, write_msg};
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 

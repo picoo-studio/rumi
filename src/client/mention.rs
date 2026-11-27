@@ -1,6 +1,6 @@
 //! Stateless routing-token parsing shared by execution and the TUI.
 
-use crate::protocol::{valid_name, RUMI};
+use rumi_core::protocol::{valid_name, RUMI};
 
 pub(super) struct Mention {
     pub(super) token: String,
@@ -33,7 +33,7 @@ pub(super) fn locate_mention(text: &str, names: &[String], me: &str) -> Option<M
         if token_start(text, at) {
             let raw = after.split(char::is_whitespace).next().unwrap_or("");
             let token = raw.trim_end_matches(|c: char| "，。！？、,.!?:：;；".contains(c));
-            let qualified = crate::protocol::is_device_agent_target(token);
+            let qualified = rumi_core::protocol::is_device_agent_target(token);
             if !token.is_empty() && (qualified || valid_name(token)) {
                 return Some(Mention {
                     end: skip_punct(text, at + 1 + token.len()),

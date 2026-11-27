@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use serde_json::{json, Value};
 
-use crate::protocol::{PlanMeta, Todo, TodoStatus};
+use rumi_core::protocol::{PlanMeta, Todo, TodoStatus};
 
 pub struct Plan;
 
@@ -44,10 +44,10 @@ pub(crate) fn parse(args: &Value) -> Result<PlanUpdate, String> {
             }
         }
         if let Some(value) = args.get("acceptance_result") {
-            let results: Vec<crate::protocol::AcceptanceResult> =
+            let results: Vec<rumi_core::protocol::AcceptanceResult> =
                 serde_json::from_value(value.clone())
                     .map_err(|error| format!("Invalid rumi_plan acceptance_result: {error}"))?;
-            crate::protocol::validate_acceptance_results(&results)?;
+            rumi_core::protocol::validate_acceptance_results(&results)?;
             m.acceptance_result = Some(results);
             any = true;
         }

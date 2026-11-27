@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::protocol::{StepStatus, TaskStep};
-use crate::protocol::{Todo, TodoStatus};
+pub use rumi_core::protocol::{StepStatus, TaskStep};
+use rumi_core::protocol::{Todo, TodoStatus};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,7 +58,7 @@ impl TaskStatus {
             "inflight" | "running" | "continue" | "handoff" => Self::Running,
             "blocked" => Self::Blocked,
             "done" | "accepted" => Self::Done,
-            "error" if result == crate::protocol::STOPPED => Self::Cancelled,
+            "error" if result == rumi_core::protocol::STOPPED => Self::Cancelled,
             "error" if result == "断线取消" => Self::Paused,
             "paused" | "cleared" => Self::Paused,
             "cancelled" => Self::Cancelled,
@@ -194,8 +194,8 @@ fn bind_aide_session_ids(rec: &mut TaskRecord) {
 }
 
 fn maybe_push_external_link(
-    links: &mut Vec<crate::protocol::TaskExternalLink>,
-    mut link: crate::protocol::TaskExternalLink,
+    links: &mut Vec<rumi_core::protocol::TaskExternalLink>,
+    mut link: rumi_core::protocol::TaskExternalLink,
 ) {
     link.kind = link.kind.trim().to_lowercase();
     link.r#ref = link.r#ref.trim().to_string();
@@ -237,7 +237,7 @@ fn aide_session_jump_links(text: &str) -> std::collections::HashMap<String, Stri
     links
 }
 
-fn detect_url_links(text: &str) -> Vec<crate::protocol::TaskExternalLink> {
+fn detect_url_links(text: &str) -> Vec<rumi_core::protocol::TaskExternalLink> {
     let mut links = Vec::new();
     for token in text.split_whitespace() {
         let url =
@@ -277,7 +277,7 @@ fn detect_url_links(text: &str) -> Vec<crate::protocol::TaskExternalLink> {
         };
         maybe_push_external_link(
             &mut links,
-            crate::protocol::TaskExternalLink {
+            rumi_core::protocol::TaskExternalLink {
                 kind,
                 r#ref,
                 open,
@@ -318,7 +318,7 @@ fn auto_register_external_links(rec: &mut TaskRecord, ev: &JobEvent) {
         };
         maybe_push_external_link(
             &mut rec.external_links,
-            crate::protocol::TaskExternalLink {
+            rumi_core::protocol::TaskExternalLink {
                 kind: "llm".into(),
                 r#ref: reference,
                 open: format!("rumi jobs show {}", ev.id),
@@ -334,7 +334,7 @@ fn auto_register_external_links(rec: &mut TaskRecord, ev: &JobEvent) {
             .unwrap_or_else(|| format!("rumi aide show {} --since 0", session.session_id));
         maybe_push_external_link(
             &mut rec.external_links,
-            crate::protocol::TaskExternalLink {
+            rumi_core::protocol::TaskExternalLink {
                 kind: "aide".into(),
                 r#ref: session.session_id.clone(),
                 open,
@@ -431,7 +431,7 @@ pub struct PendingContinuation {
     pub to: Option<String>,
 }
 
-pub use crate::protocol::AcceptanceResult;
+pub use rumi_core::protocol::AcceptanceResult;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -447,13 +447,13 @@ pub struct TaskRecord {
     pub original_request: String,
     pub requirement_updates: Vec<RequirementUpdate>,
     pub pending: Vec<PendingContinuation>,
-    pub confirmation: Option<crate::protocol::TaskConfirmation>,
+    pub confirmation: Option<rumi_core::protocol::TaskConfirmation>,
     #[serde(default, deserialize_with = "checkpoint_or_default")]
     pub(crate) checkpoint: crate::agent::job_loop::Checkpoint,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aide_sessions: Vec<crate::aide::AideSession>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub external_links: Vec<crate::protocol::TaskExternalLink>,
+    pub external_links: Vec<rumi_core::protocol::TaskExternalLink>,
     pub source: TaskSource,
     pub status: TaskStatus,
     pub kind: TaskKind,
@@ -718,7 +718,7 @@ pub fn file_manually(
         closed_at: rec.filing.as_ref().map_or_else(
             || {
                 if super::filing::terminal(&rec) {
-                    crate::protocol::now_ms()
+                    rumi_core::protocol::now_ms()
                 } else {
                     0
                 }
@@ -858,7 +858,7 @@ fn aide_owner(data: &Path, session_id: &str) -> std::io::Result<Option<String>> 
 pub(crate) fn add_external_link(
     data: &Path,
     id: &str,
-    link: crate::protocol::TaskExternalLink,
+    link: rumi_core::protocol::TaskExternalLink,
 ) -> std::io::Result<()> {
     let _lock = snapshot_lock(data, id)?;
     let mut rec = super::cache::fresh_record(data, id)
@@ -903,7 +903,7 @@ pub(crate) fn update_progress_brief(
     rec.progress_status = status.to_string();
     rec.progress_headline = headline;
     rec.progress_conclusion = conclusion;
-    rec.updated_ms = crate::protocol::now_ms();
+    rec.updated_ms = rumi_core::protocol::now_ms();
     save_snapshot(data, rec)?;
     Ok(true)
 }
@@ -955,15 +955,6 @@ pub(super) fn load_disk(data: &Path, id: &str) -> Option<TaskRecord> {
             None
         }
     }
-}
-
-/// 标了 deleted 的任务 id。
-fn deleted_ids(data: &Path) -> std::collections::HashSet<String> {
-    all(data)
-        .into_iter()
-        .filter(|r| r.deleted)
-        .map(|r| r.id)
-        .collect()
 }
 
 pub fn merged_ids(data: &Path) -> std::collections::HashSet<String> {
@@ -1021,18 +1012,18 @@ pub fn merge(
                         && task.from == who
                         && match to {
                             Some(peer) => {
-                                task.scope == crate::protocol::Scope::Dm
+                                task.scope == rumi_core::protocol::Scope::Dm
                                     && task.peer.as_deref() == Some(peer)
                             }
-                            None => task.scope == crate::protocol::Scope::Room,
+                            None => task.scope == rumi_core::protocol::Scope::Room,
                         }
                 })
                 .ok_or_else(|| format!("来源任务 {id} 不存在、已合并或不属于当前提出人和会话"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let ts = crate::protocol::now_ms();
+    let ts = rumi_core::protocol::now_ms();
     let mut record = TaskRecord {
-        id: format!("merge-{}", crate::protocol::nid()),
+        id: format!("merge-{}", rumi_core::protocol::nid()),
         title: crate::agent::prompt::clip_head(goal.trim().lines().next().unwrap_or_default(), 200),
         goal: format!(
             "{}\n\n围绕主题目标整合来源任务，先核对已有进度，保留原范围、约束及每条原验收。冲突工作排队，不抢占、暂停、取消或删除来源执行；执行前重检冲突。\n",
@@ -1345,7 +1336,7 @@ pub fn append_log(data: &Path, id: &str, event: &str, step: Option<u32>, job_id:
     let dir = dir(data);
     let _ = std::fs::create_dir_all(&dir);
     let line = LogLine {
-        ts: crate::protocol::now_ms(),
+        ts: rumi_core::protocol::now_ms(),
         event,
         step,
         job_id,
@@ -1606,7 +1597,7 @@ pub fn on_progress(data: &Path, job_id: &str, text: &str) {
     if is_aide_wait_tick(&text) {
         return;
     }
-    let now = crate::protocol::now_ms();
+    let now = rumi_core::protocol::now_ms();
     let step = append_step_note(&mut rec, &text);
     let event = append_progress_event(&mut rec, job_id, &text, now);
     if step.is_none() && event.is_none() {
@@ -1636,7 +1627,7 @@ fn event_dir(data: &Path) -> PathBuf {
 
 fn next_event_ts() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = crate::protocol::now_ms();
+    let now = rumi_core::protocol::now_ms();
     let mut last = LAST.load(Ordering::Relaxed);
     loop {
         let next = now.max(last.saturating_add(1));
@@ -1994,7 +1985,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         rec.verification_repair_attempted = false;
     }
     let pause_receipt = rec.status == TaskStatus::Paused
-        && (rec.pause_req || (ev.phase == "error" && ev.result == crate::protocol::STOPPED));
+        && (rec.pause_req || (ev.phase == "error" && ev.result == rumi_core::protocol::STOPPED));
     // 完成校验必须看到本次终态携带的提交回执，不能先落 paused 再被投影锁住。
     if !ev.result.is_empty() && !confirmation_review && !pause_receipt {
         rec.result = ev.result.to_string();
@@ -2107,7 +2098,7 @@ pub fn merge_requirement(
         rec.status = TaskStatus::Planned;
     }
     rec.requirement_updates.push(update);
-    rec.updated_ms = crate::protocol::now_ms();
+    rec.updated_ms = rumi_core::protocol::now_ms();
     save(data, &rec).map_err(|error| format!("续派要求保存失败：{error}"))?;
     Ok(rec)
 }
@@ -2340,20 +2331,16 @@ pub fn steps_from_plan(
     (steps, cursor, kept)
 }
 
-pub fn on_plan(data: &Path, job_id: &str, agent: &str, items: &[Todo]) -> Option<TaskRecord> {
-    on_plan_update(data, job_id, agent, Some(items), None)
-}
-
 pub fn validate_plan_results(
     data: &Path,
     job_id: &str,
     items: Option<&[Todo]>,
-    meta: Option<&crate::protocol::PlanMeta>,
+    meta: Option<&rumi_core::protocol::PlanMeta>,
 ) -> Result<(), String> {
     let Some(results) = meta.and_then(|meta| meta.acceptance_result.as_ref()) else {
         return Ok(());
     };
-    crate::protocol::validate_acceptance_results(results)?;
+    rumi_core::protocol::validate_acceptance_results(results)?;
     let rec = owner(data, job_id)
         .and_then(|id| load(data, &id))
         .ok_or("核对结果没有对应任务记录")?;
@@ -2393,7 +2380,7 @@ pub fn on_plan_update(
     job_id: &str,
     agent: &str,
     items: Option<&[Todo]>,
-    meta: Option<&crate::protocol::PlanMeta>,
+    meta: Option<&rumi_core::protocol::PlanMeta>,
 ) -> Option<TaskRecord> {
     if let Err(error) = validate_plan_results(data, job_id, items, meta) {
         crate::log_err(data, &format!("任务核对更新失败：{error}"));
@@ -2401,7 +2388,7 @@ pub fn on_plan_update(
     }
     let id = owner(data, job_id)?;
     let mut rec = load(data, &id)?;
-    let now = crate::protocol::now_ms();
+    let now = rumi_core::protocol::now_ms();
     if let Some(meta) = meta {
         if !meta.goal.trim().is_empty() {
             rec.title = crate::agent::prompt::clip_head(
@@ -2552,7 +2539,7 @@ fn kind_str(k: TaskKind) -> &'static str {
 
 /// tasks 页数据：旧链推导为底，叠上 `log/task` 记录的步骤等字段；
 /// 再补上 kind 为空、仍在排队或执行的普通派发，让进行中的任务可见。
-pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<crate::protocol::Task> {
+pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<rumi_core::protocol::Task> {
     view_in_repo(data, rows, person, None, None)
 }
 
@@ -2562,8 +2549,8 @@ fn view_in_repo(
     person: &str,
     repo: Option<&Path>,
     projected_records: Option<&std::collections::HashMap<String, TaskRecord>>,
-) -> Vec<crate::protocol::Task> {
-    use crate::protocol::{Scope, Task};
+) -> Vec<rumi_core::protocol::Task> {
+    use rumi_core::protocol::{Scope, Task};
     use std::collections::{HashMap, HashSet};
     let mut recs: HashMap<String, TaskRecord> =
         all(data).into_iter().map(|r| (r.id.clone(), r)).collect();
@@ -2794,7 +2781,7 @@ pub const EXECUTION_LOST_NOTE: &str = "执行端重启/断线，进程已不在"
 
 /// hub 内存里已没有的排队/执行任务（hub 重启或失联）显示为 paused，可续跑，不再算失败。
 /// 返回是否改了。
-pub fn pause_orphan(task: &mut crate::protocol::Task, alive: bool) -> bool {
+pub fn pause_orphan(task: &mut rumi_core::protocol::Task, alive: bool) -> bool {
     if alive
         || !matches!(
             task.status.as_str(),
@@ -2806,11 +2793,6 @@ pub fn pause_orphan(task: &mut crate::protocol::Task, alive: bool) -> bool {
     task.status = "paused".into();
     task.result = ORPHAN_NOTE.into();
     true
-}
-
-/// 把记录落成 paused（有记录才写）。
-pub fn mark_paused(data: &Path, id: &str) {
-    mark_paused_with_reason(data, id, ORPHAN_NOTE);
 }
 
 /// 把运行中的记录落成 paused（有记录才写），并记录给定原因。

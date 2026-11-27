@@ -4,11 +4,10 @@ use std::{path::Path, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::jobs::task;
-use crate::protocol::{StepStatus, TaskStep};
+use rumi_core::protocol::{StepStatus, TaskStep};
 
 const PREFIX: &str = "rumi_aide get ";
 
@@ -87,10 +86,6 @@ fn outcome(value: &Value) -> Outcome {
     }
 }
 
-pub(crate) enum WaitResult {
-    Ready(Value),
-    Blocked(String),
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct HubWait {
@@ -110,7 +105,7 @@ pub(crate) enum HubPollOutcome {
 
 impl HubWait {
     pub(crate) fn new(request: Request, marker: Value) -> Self {
-        let now = crate::protocol::now_ms();
+        let now = rumi_core::protocol::now_ms();
         let since = request.since;
         Self {
             request,
@@ -150,7 +145,7 @@ fn blocked(
     }
     if let Some(question) = question {
         // Keep the entire remote question (including all question IDs/options) without choosing an answer.
-        let question = crate::protocol::TaskQuestion {
+        let question = rumi_core::protocol::TaskQuestion {
             prompt: format!("AIDE 会话 {} 需要回答：\n{}", request.session_id, question),
             allow_input: true,
             ..Default::default()
@@ -163,17 +158,9 @@ fn blocked(
     Ok(format!("{reason}\nRUMI_LOOP {value}"))
 }
 
-pub(crate) async fn wait(
-    request: &Request,
-    marker: &Value,
-    tx: &mpsc::Sender<super::llm::Ev>,
-) -> Result<WaitResult, String> {
-    let bridge = crate::aide::Client::configured().map_err(|error| error.to_string())?;
-    wait_with_bridge(request, marker, tx, bridge).await
-}
 
 pub(crate) async fn hub_poll(wait: &mut HubWait) -> Result<HubPollOutcome, String> {
-    let elapsed = crate::protocol::now_ms().saturating_sub(wait.started_ms);
+    let elapsed = rumi_core::protocol::now_ms().saturating_sub(wait.started_ms);
     if elapsed >= wait.request.timeout_ms {
         return hub_timeout(wait, elapsed);
     }
@@ -210,7 +197,7 @@ async fn hub_poll_with_client(
     bridge: &crate::aide::Client,
 ) -> Result<HubPollOutcome, String> {
     let now = Instant::now();
-    let elapsed_ms = crate::protocol::now_ms().saturating_sub(wait.started_ms);
+    let elapsed_ms = rumi_core::protocol::now_ms().saturating_sub(wait.started_ms);
     if elapsed_ms >= wait.request.timeout_ms {
         return hub_timeout(wait, elapsed_ms);
     }
@@ -225,7 +212,7 @@ async fn hub_poll_with_client(
         Err(_) => {
             return hub_timeout(
                 wait,
-                crate::protocol::now_ms().saturating_sub(wait.started_ms),
+                rumi_core::protocol::now_ms().saturating_sub(wait.started_ms),
             );
         }
     };
@@ -236,7 +223,7 @@ async fn hub_poll_with_client(
             .filter(|cursor| *cursor >= wait.since)
             .ok_or("AIDE 游标无效或倒退")?;
     }
-    let elapsed_ms = crate::protocol::now_ms().saturating_sub(wait.started_ms);
+    let elapsed_ms = rumi_core::protocol::now_ms().saturating_sub(wait.started_ms);
     let state = outcome(&value);
     let outcome = match state {
         Outcome::Ready => "ready",
@@ -283,7 +270,7 @@ async fn hub_poll_with_client(
             let elapsed = now.elapsed().as_millis() as u64;
             let index =
                 (wait.polls.saturating_sub(1) as usize).min(wait.request.intervals_ms.len() - 1);
-            wait.next_poll_ms = crate::protocol::now_ms()
+            wait.next_poll_ms = rumi_core::protocol::now_ms()
                 .saturating_add(wait.request.intervals_ms[index].saturating_sub(elapsed));
             Ok(HubPollOutcome::Waiting {
                 receipt: receipt_value,
@@ -292,124 +279,6 @@ async fn hub_poll_with_client(
     }
 }
 
-async fn wait_with_bridge(
-    request: &Request,
-    marker: &Value,
-    tx: &mpsc::Sender<super::llm::Ev>,
-    bridge: crate::aide::Client,
-) -> Result<WaitResult, String> {
-    let started = Instant::now();
-    let deadline = started + Duration::from_millis(request.timeout_ms);
-    let mut receipt = Receipt {
-        session_id: request.session_id.clone(),
-        elapsed_ms: 0,
-        timeout_ms: request.timeout_ms,
-        polls: 0,
-        last_seq: request.since,
-        outcome: "waiting".into(),
-    };
-    let polling = async {
-        let mut since = request.since;
-        loop {
-            if Instant::now() >= deadline {
-                receipt.elapsed_ms = started.elapsed().as_millis() as u64;
-                return expired(marker, request, &mut receipt, tx).await;
-            }
-            let value = bridge
-                .get_aide_session(&request.session_id, since)
-                .await
-                .map_err(|error| error.to_string())?;
-            receipt.polls += 1;
-            if let Some(cursor) = value.get("last_seq") {
-                let cursor = cursor
-                    .as_u64()
-                    .filter(|cursor| *cursor >= since)
-                    .ok_or("AIDE 游标无效或倒退")?;
-                since = cursor;
-            }
-            receipt.elapsed_ms = started.elapsed().as_millis() as u64;
-            receipt.last_seq = since;
-            if Instant::now() >= deadline {
-                return expired(marker, request, &mut receipt, tx).await;
-            }
-            let state = outcome(&value);
-            receipt.outcome = match state {
-                Outcome::Ready => "ready",
-                Outcome::Question => "question",
-                Outcome::Failed => "failed",
-                Outcome::Waiting => "waiting",
-            }
-            .into();
-            emit(tx, &receipt).await?;
-            match state {
-                Outcome::Ready => return Ok(WaitResult::Ready(value)),
-                Outcome::Question => {
-                    return Ok(WaitResult::Blocked(blocked(
-                        marker,
-                        request,
-                        &receipt,
-                        "AIDE 提问已转为待确认，未代答",
-                        Some(&value["pending_question"]),
-                    )?))
-                }
-                Outcome::Failed => {
-                    return Ok(WaitResult::Blocked(blocked(
-                        marker,
-                        request,
-                        &receipt,
-                        "AIDE 会话错误或已停止，未完成；未重发或停止远端会话",
-                        None,
-                    )?))
-                }
-                Outcome::Waiting => {}
-            }
-            let index =
-                (receipt.polls.saturating_sub(1) as usize).min(request.intervals_ms.len() - 1);
-            tokio::time::sleep(
-                Duration::from_millis(request.intervals_ms[index])
-                    .min(deadline.saturating_duration_since(Instant::now())),
-            )
-            .await;
-        }
-    };
-    match tokio::time::timeout_at(deadline, polling).await {
-        Ok(result) => result,
-        Err(_) => {
-            receipt.elapsed_ms = started.elapsed().as_millis() as u64;
-            expired(marker, request, &mut receipt, tx).await
-        }
-    }
-}
-
-async fn expired(
-    marker: &Value,
-    request: &Request,
-    receipt: &mut Receipt,
-    tx: &mpsc::Sender<super::llm::Ev>,
-) -> Result<WaitResult, String> {
-    receipt.outcome = "timeout".into();
-    emit(tx, receipt).await?;
-    Ok(WaitResult::Blocked(blocked(
-        marker,
-        request,
-        receipt,
-        &format!(
-            "AIDE 等待超过配置上限 {}ms，仍无已确认有效回复；未重发或停止远端会话",
-            request.timeout_ms
-        ),
-        None,
-    )?))
-}
-
-async fn emit(tx: &mpsc::Sender<super::llm::Ev>, receipt: &Receipt) -> Result<(), String> {
-    tx.send(super::llm::Ev::ToolEvent {
-        action: "AIDE等待".into(),
-        target: receipt.session_id.clone(),
-        result: serde_json::to_string(receipt).map_err(|error| error.to_string())?,
-    })
-    .await
-    .map_err(|_| "AIDE 等待事件接收端已关闭".into())
-}
 
 fn valid_session(session: &str) -> bool {
     !session.is_empty()
@@ -442,7 +311,7 @@ pub(crate) fn record(
         }
         let id = task::owner(data, job_id).ok_or("AIDE 等待回执缺少关联任务")?;
         let mut rec = task::load(data, &id).ok_or("AIDE 等待关联任务不存在")?;
-        let now = crate::protocol::now_ms();
+        let now = rumi_core::protocol::now_ms();
         update(&mut rec, job_id, target, "未确认", runner, now)?;
         let step = rec
             .events
@@ -494,7 +363,7 @@ pub(crate) fn record(
         session,
         result,
         runner,
-        crate::protocol::now_ms(),
+        rumi_core::protocol::now_ms(),
     )?;
     task::save(data, &rec).map_err(|error| format!("AIDE 轮询步骤保存失败 {id}: {error}"))
 }

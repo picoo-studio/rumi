@@ -10,7 +10,7 @@ use rumi_core::client::Client;
 
 use crate::jobs::archive_clean;
 use crate::jobs::cron::{self, CronDef};
-use crate::protocol::{ClientMsg, CronAction, ServerMsg};
+use rumi_core::protocol::{ClientMsg, CronAction, ServerMsg};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -259,7 +259,7 @@ fn show(log: &Path, id: &str) -> i32 {
         def.tz,
         def.machine,
         if def.runner.is_empty() {
-            crate::protocol::RUMI
+            rumi_core::protocol::RUMI
         } else {
             &def.runner
         },
@@ -323,7 +323,7 @@ async fn builtin(opts: &Opts, name: &str) -> i32 {
     let Some(from) = opts.from.clone().filter(|s| !s.trim().is_empty()) else {
         return fail("缺少 --from（以谁的名义创建）");
     };
-    let def = archive_clean::builtin(&from, crate::protocol::now_ms() as i64);
+    let def = archive_clean::builtin(&from, rumi_core::protocol::now_ms() as i64);
     let def = match serde_json::to_string(&def) {
         Ok(d) => d,
         Err(e) => return fail(e),
@@ -340,7 +340,7 @@ async fn builtin(opts: &Opts, name: &str) -> i32 {
 
 /// `rumi cron clean plan|archive|verify|remove`：内置归档模板各步骤的确定性实现。
 async fn clean(data: &Path, opts: &Opts, rest: &[&str]) -> i32 {
-    let today = || archive_clean::date_of(crate::protocol::now_ms() as i64, "Asia/Shanghai");
+    let today = || archive_clean::date_of(rumi_core::protocol::now_ms() as i64, "Asia/Shanghai");
     let root = |date: &str| data.join("log/archive").join(date);
     match rest {
         ["plan"] => {
@@ -390,7 +390,7 @@ async fn clean(data: &Path, opts: &Opts, rest: &[&str]) -> i32 {
                 let from = opts.from.clone().unwrap_or_else(|| entry.from.clone());
                 let msg = ClientMsg::TaskControl {
                     id: entry.id.clone(),
-                    action: crate::protocol::TaskAction::Delete,
+                    action: rumi_core::protocol::TaskAction::Delete,
                     from: Some(from),
                 };
                 if request(opts, msg).await != 0 {

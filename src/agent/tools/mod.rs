@@ -120,30 +120,12 @@ pub fn advertised() -> Value {
     advertised_for(&current_policy())
 }
 
-/// 当前策略放行的工具（MCP Tool 结构）。
-pub fn advertised_rmcp() -> Vec<McpTool> {
-    advertised_rmcp_for(&current_policy())
-}
 
 /// 用给定策略生成 `session.create` 的 `tools` 数组。
 pub fn advertised_for(policy: &dyn PermissionPolicy) -> Value {
     Value::Array(core_builtin().definitions(policy))
 }
 
-/// 用给定策略生成 MCP Tool 列表，供后续接入 rmcp client/server 循环。
-pub fn advertised_rmcp_for(policy: &dyn PermissionPolicy) -> Vec<McpTool> {
-    rmcp_tools_for(&core_builtin().tools, policy)
-}
-
-/// 当前策略放行的工具（Rig DynamicTool 结构）。
-pub fn advertised_rig() -> Vec<DynamicTool> {
-    advertised_rig_for(&current_policy())
-}
-
-/// 用给定策略生成 Rig DynamicTool 列表，供 rig loop 使用。
-pub fn advertised_rig_for(policy: &dyn PermissionPolicy) -> Vec<DynamicTool> {
-    advertised_rig_for_at(policy, None)
-}
 
 fn advertised_rig_for_at(policy: &dyn PermissionPolicy, cwd: Option<&Path>) -> Vec<DynamicTool> {
     let mut tools = rig_tools_for(&core_builtin().tools, policy);
@@ -476,7 +458,7 @@ mod tests {
 
     #[test]
     fn advertised_rig_includes_official_coding_tools() {
-        let tools = advertised_rig_for(&crate::agent::perm::Policy::AllowAll);
+        let tools = advertised_rig_for_at(&crate::agent::perm::Policy::AllowAll, None);
         let names: HashSet<_> = tools.iter().map(|tool| tool.name().to_string()).collect();
         for name in [
             "read",
@@ -555,7 +537,7 @@ mod tests {
 
     #[test]
     fn advertised_rig_defaults_include_aide() {
-        let names: HashSet<_> = advertised_rig_for(&crate::agent::perm::Policy::AllowAll)
+        let names: HashSet<_> = advertised_rig_for_at(&crate::agent::perm::Policy::AllowAll, None)
             .into_iter()
             .map(|tool| tool.name().to_string())
             .collect();
@@ -678,7 +660,7 @@ mod tests {
         let policy = crate::agent::perm::Policy::AllowList {
             patterns: vec!["read".into()],
         };
-        let names: HashSet<_> = advertised_rig_for(&policy)
+        let names: HashSet<_> = advertised_rig_for_at(&policy, None)
             .into_iter()
             .map(|tool| tool.name().to_string())
             .collect();

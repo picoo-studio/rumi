@@ -19,7 +19,7 @@ pub(super) struct State {
     pub records: HashMap<String, TaskRecord>,
     pub bytes: HashMap<String, u64>,
     pub owners: HashMap<String, String>,
-    pub plans: HashMap<String, Vec<crate::protocol::Todo>>,
+    pub plans: HashMap<String, Vec<rumi_core::protocol::Todo>>,
     events: HashMap<String, Vec<Ev>>,
     rows: HashMap<String, JobRecord>,
     files: HashMap<PathBuf, Option<Stamp>>,
@@ -230,7 +230,7 @@ pub(super) fn linked(data: &Path, job: &str, task: &str) {
     });
 }
 
-pub(super) fn planned(data: &Path, job: &str, items: &[crate::protocol::Todo]) {
+pub(super) fn planned(data: &Path, job: &str, items: &[rumi_core::protocol::Todo]) {
     with(data, |state| {
         state.plans.insert(job.into(), items.to_vec());
         let path = data.join("log/plan").join(format!("{job}.json"));

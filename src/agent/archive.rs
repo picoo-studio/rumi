@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
-use crate::protocol::{Hist, Phase, Scope};
+use rumi_core::protocol::{Hist, Phase, Scope};
 
 const CAP: usize = 24 * 1024;
 
@@ -205,7 +205,7 @@ pub fn open_turn_with_relay(
         .ok()?;
     index_lock.lock().ok()?;
     let existing_ts = turn_ts_cache_lookup(dir, id).ok()?;
-    let ts = existing_ts.unwrap_or_else(crate::protocol::now_ms);
+    let ts = existing_ts.unwrap_or_else(rumi_core::protocol::now_ms);
     let legacy = tdir.join(id);
     let path = if legacy.try_exists().ok()? {
         legacy
@@ -221,7 +221,7 @@ pub fn open_turn_with_relay(
     let line = one_line(text);
     let mut w = BufWriter::new(file);
     if fresh {
-        let header = format!("{} {id} {asker} {line}\n", crate::protocol::stamp());
+        let header = format!("{} {id} {asker} {line}\n", rumi_core::protocol::stamp());
         let _ = w.write_all(header.as_bytes());
         let _ = w.flush();
     }
@@ -340,25 +340,6 @@ fn read_turn(dir: &Path, ts: u64, id: &str) -> Option<String> {
 /// 任务原文最多留这么多字。再长的结果仍在 log/t 和当时的 hist 里。
 pub(crate) const JOB_TEXT_CHARS: usize = 4000;
 
-/// Kind and channel are optional trailing columns; old seven/nine-column rows still load.
-pub(crate) fn append_job_context(
-    dir: &Path,
-    ts: u64,
-    id: &str,
-    from: &str,
-    runner: &str,
-    phase: &str,
-    task: &str,
-    result: &str,
-    parent: &str,
-    iter: u32,
-    kind: &str,
-    scope: &str,
-) {
-    append_job_submission(
-        dir, ts, id, from, runner, phase, task, result, parent, iter, kind, scope, "",
-    );
-}
 
 pub(crate) fn append_job_submission(
     dir: &Path,

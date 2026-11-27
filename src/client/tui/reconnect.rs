@@ -90,7 +90,7 @@ pub(super) async fn dial(
     let sock = TcpStream::connect((host, port))
         .await
         .map_err(|e| e.to_string())?;
-    crate::wire::tune_socket(&sock);
+    rumi_core::tcp::tune_socket(&sock);
     let (mut r, mut w) = sock.into_split();
     crate::client::handshake::send_join_and_confirm(
         &mut r,

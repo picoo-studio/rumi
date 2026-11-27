@@ -152,7 +152,7 @@ mod local {
     use tokio::net::{UnixListener, UnixStream};
     use tokio::time::timeout;
 
-    use crate::wire::{read_msg, write_msg};
+    use rumi_core::wire::{read_msg, write_msg};
 
     const WAIT: Duration = Duration::from_secs(3);
 

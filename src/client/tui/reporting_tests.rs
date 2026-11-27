@@ -41,8 +41,8 @@ async fn reporting_case(entry: &str) {
     let fixture = Fixture {
         dir: std::env::current_dir()
             .unwrap()
-            .join(format!(".rumi-reporting-test-{}", crate::protocol::nid())),
-        voice: format!("report-{}", crate::protocol::nid()),
+            .join(format!(".rumi-reporting-test-{}", rumi_core::protocol::nid())),
+        voice: format!("report-{}", rumi_core::protocol::nid()),
     };
     std::fs::create_dir_all(&fixture.dir).unwrap();
     std::fs::write(fixture.dir.join("input.txt"), "本地测试输入").unwrap();
@@ -268,7 +268,7 @@ process.stdin.on("end", () => process.exit(0));
     work.await.unwrap();
     let _runner = relay.await.unwrap();
     let sent = sent.lock().unwrap();
-    let execution: Vec<crate::protocol::ExecutionState> = sent
+    let execution: Vec<rumi_core::protocol::ExecutionState> = sent
         .iter()
         .filter_map(|msg| match msg {
             ClientMsg::Prog {
@@ -279,12 +279,12 @@ process.stdin.on("end", () => process.exit(0));
             _ => None,
         })
         .collect();
-    assert!(execution.contains(&crate::protocol::ExecutionState::Running));
+    assert!(execution.contains(&rumi_core::protocol::ExecutionState::Running));
     if entry != "short" {
         assert!(
             execution
                 .iter()
-                .any(|state| matches!(state, crate::protocol::ExecutionState::ToolWait { .. })),
+                .any(|state| matches!(state, rumi_core::protocol::ExecutionState::ToolWait { .. })),
             "real tool events did not reach the hub channel"
         );
     }

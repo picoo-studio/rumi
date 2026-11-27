@@ -172,12 +172,12 @@ pub(super) fn agent_hits(ui: &UiState, typed: &str, start: usize, end: usize) ->
             names.push(name);
             continue;
         }
-        if let Some((_, device, agent)) = crate::protocol::device_agent_parts(&name) {
+        if let Some((_, device, agent)) = rumi_core::protocol::device_agent_parts(&name) {
             let alias = agent.trim();
             if alias.is_empty()
                 || alias == ui.name
                 || ui.peers.iter().any(|peer| peer == alias)
-                || crate::protocol::is_rumi(alias)
+                || rumi_core::protocol::is_rumi(alias)
             {
                 continue;
             }
@@ -268,7 +268,7 @@ pub(super) fn already_complete(slot: &Slot, found: &[Hit]) -> bool {
             CMDS.iter().any(|(c, _, _)| *c == typed) || found[0].show == format!("/{typed}")
         }
         Slot::At { typed, .. } => {
-            crate::protocol::is_rumi(typed) || found[0].show.trim_start_matches('@') == typed
+            rumi_core::protocol::is_rumi(typed) || found[0].show.trim_start_matches('@') == typed
         }
         Slot::Name { typed, .. } => found[0].show == *typed,
     }

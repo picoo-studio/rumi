@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::Tool;
-use crate::protocol::{ClientMsg, DeviceAction, ServerMsg};
+use rumi_core::protocol::{ClientMsg, DeviceAction, ServerMsg};
 
 pub struct Devices;
 
@@ -210,7 +210,7 @@ where
     if has_in_process_connection {
         return DeviceRoute::InProcess;
     }
-    let owner = saved_name.unwrap_or_else(|| crate::protocol::DEFAULT_SOURCE.to_string());
+    let owner = saved_name.unwrap_or_else(|| rumi_core::protocol::DEFAULT_SOURCE.to_string());
     if has_hub_dispatch {
         return DeviceRoute::HubLocal { owner };
     }
@@ -332,7 +332,7 @@ fn request(connection: &Connection, args: DeviceArgs) -> Result<Value, String> {
                     ServerMsg::Err { message } => return Err(message),
                     _ => return Err("Hub 未确认设备工具登录".into()),
                 }
-                let request_id = crate::protocol::nid();
+                let request_id = rumi_core::protocol::nid();
                 client
                     .send(ClientMsg::Devices {
                         id: request_id.clone(),
@@ -366,7 +366,7 @@ mod tests {
     use super::{request_from_data, resolve_device_route, DeviceArgs, DeviceRoute, Devices};
     use crate::agent::tools::Tool;
     use crate::cli::{HubLaunch, HubMeta};
-    use crate::protocol::DeviceAction;
+    use rumi_core::protocol::DeviceAction;
     use serde_json::json;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -401,7 +401,7 @@ mod tests {
             route,
             DeviceRoute::PreferredHub {
                 data: PathBuf::from("/tmp/rumi-fallback"),
-                owner: crate::protocol::DEFAULT_SOURCE.to_string()
+                owner: rumi_core::protocol::DEFAULT_SOURCE.to_string()
             }
         );
     }

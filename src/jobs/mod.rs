@@ -27,7 +27,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::agent::archive::{self, JobLine};
-use crate::protocol::{Hist, Phase};
+use rumi_core::protocol::{Hist, Phase};
 
 /// 按 id 或最近若干条查 Job。`id` 有值时只做精确匹配，忽略 `limit`。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,8 +155,8 @@ pub(crate) fn root<'a>(rows: &'a [JobRecord], id: &str) -> Option<&'a JobRecord>
     Some(row)
 }
 
-pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<crate::protocol::Task> {
-    use crate::protocol::{Scope, Task};
+pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<rumi_core::protocol::Task> {
+    use rumi_core::protocol::{Scope, Task};
     let mut tasks: HashMap<&str, Task> = HashMap::new();
     for row in rows {
         if !matches!(row.kind.as_str(), "task" | "review" | "managed_task") {
@@ -648,8 +648,8 @@ fn push_hist(out: &mut Vec<Ev>, item: &Hist) {
         iter: 0,
         kind: String::new(),
         scope: match scope {
-            crate::protocol::Scope::Room => "room",
-            crate::protocol::Scope::Dm => "dm",
+            rumi_core::protocol::Scope::Room => "room",
+            rumi_core::protocol::Scope::Dm => "dm",
         }
         .into(),
     });

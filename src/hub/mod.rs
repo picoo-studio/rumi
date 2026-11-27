@@ -19,11 +19,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
-use crate::protocol::{
+use rumi_core::protocol::{
     dispatch_notice, nid, now_ms, valid_name, valid_source, validate_images, ClientKind, ClientMsg,
     Device, Hist, Image, Line, Phase, Scope, ServerMsg, RUMI, STOPPED,
 };
-use crate::wire::{frame_of, read_msg, skippable_frame, write_frame};
+use rumi_core::wire::{frame_of, read_msg, skippable_frame, write_frame};
 
 mod runner_seats;
 
@@ -44,7 +44,7 @@ pub(super) struct Inner {
     seats: HashMap<String, Seat>,
     seat_gen: u64,
     device_probes: HashMap<String, devices::Probe>,
-    local_device: Option<(String, crate::protocol::DeploymentState)>,
+    local_device: Option<(String, rumi_core::protocol::DeploymentState)>,
     freshness_sent: HashSet<(String, String)>,
     draining_runners: HashSet<String>,
     toolless_seats: HashMap<String, u64>,
@@ -138,7 +138,7 @@ fn load_mcp_configs(data: &Path) -> HashMap<String, String> {
     };
     values
         .into_iter()
-        .filter(|(name, config)| crate::protocol::valid_name(name) && config.len() <= 1024 * 1024)
+        .filter(|(name, config)| rumi_core::protocol::valid_name(name) && config.len() <= 1024 * 1024)
         .collect()
 }
 
@@ -347,7 +347,7 @@ pub async fn start_hub(
 }
 
 async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
-    crate::wire::tune_socket(&sock);
+    rumi_core::tcp::tune_socket(&sock);
     let (mut read, mut write) = sock.into_split();
     let out = Outbox::new();
     let writer = out.clone();
@@ -412,7 +412,7 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                             }
                         }
                         let probe = matches!(&m, ClientMsg::Devices {
-                            action: crate::protocol::DeviceAction::Ping, ..
+                            action: rumi_core::protocol::DeviceAction::Ping, ..
                         });
                         let next = h.on_client(&who, m);
                         h.deliver_reviews();

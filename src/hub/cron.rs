@@ -15,7 +15,7 @@ use std::sync::Weak;
 use crate::jobs::cron::{self, CronDef, CronRun, OnMiss, OnOverlap, RunStatus, Trigger};
 use crate::jobs::cron_expr;
 use crate::jobs::task::TaskStatus;
-use crate::protocol::CronAction;
+use rumi_core::protocol::CronAction;
 
 use super::*;
 
@@ -438,7 +438,7 @@ impl Inner {
             def.id,
             run.run_id
         );
-        flags.edit = crate::protocol::is_rumi(&runner) && self.editors.contains(&owner);
+        flags.edit = rumi_core::protocol::is_rumi(&runner) && self.editors.contains(&owner);
         match self.assign(&runner, Scope::Room, &owner, None, text, flags) {
             Some(job_id) => {
                 run.task_id = job_id;
@@ -611,8 +611,8 @@ fn snake<T: serde::Serialize>(v: &T) -> String {
 }
 
 /// 定义 → Cron 页一行。
-pub(super) fn item(def: &CronDef) -> crate::protocol::CronItem {
-    crate::protocol::CronItem {
+pub(super) fn item(def: &CronDef) -> rumi_core::protocol::CronItem {
+    rumi_core::protocol::CronItem {
         id: def.id.clone(),
         name: def.name.clone(),
         human: if def.schedule.human.is_empty() {
@@ -649,7 +649,7 @@ pub(super) fn item(def: &CronDef) -> crate::protocol::CronItem {
             .rev()
             .take(5)
             .rev()
-            .map(|run| crate::protocol::CronRunItem {
+            .map(|run| rumi_core::protocol::CronRunItem {
                 run_id: run.run_id.clone(),
                 status: snake(&run.status),
                 trigger: snake(&run.trigger),

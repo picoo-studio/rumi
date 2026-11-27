@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use rumi_core::client::Client;
 
-use crate::protocol::{
+use rumi_core::protocol::{
     received_prefix, valid_name, valid_source, Phase, Scope, ServerMsg, DEFAULT_SOURCE,
 };
 
@@ -562,8 +562,8 @@ fn same_runner(expected: &str, actual: &str) -> bool {
         return true;
     }
     match (
-        crate::protocol::device_agent_parts(expected),
-        crate::protocol::device_agent_parts(actual),
+        rumi_core::protocol::device_agent_parts(expected),
+        rumi_core::protocol::device_agent_parts(actual),
     ) {
         (Some((owner, device, agent)), Some((other_owner, other_device, other_agent))) => {
             (owner == "*" || owner == other_owner)
@@ -573,15 +573,15 @@ fn same_runner(expected: &str, actual: &str) -> bool {
                     .unwrap_or(&device)
                     .eq_ignore_ascii_case(other_device.split('.').next().unwrap_or(&other_device))
                 && (agent == other_agent
-                    || crate::protocol::is_rumi(&agent) && crate::protocol::is_rumi(&other_agent))
+                    || rumi_core::protocol::is_rumi(&agent) && rumi_core::protocol::is_rumi(&other_agent))
         }
-        (None, None) => crate::protocol::is_rumi(expected) && crate::protocol::is_rumi(actual),
+        (None, None) => rumi_core::protocol::is_rumi(expected) && rumi_core::protocol::is_rumi(actual),
         _ => false,
     }
 }
 
 fn hard_stop(text: &str) -> bool {
-    text == crate::protocol::STOPPED || text == "断线取消"
+    text == rumi_core::protocol::STOPPED || text == "断线取消"
 }
 
 fn same_column(watch: &Watch, scope: Scope, to: &Option<String>) -> bool {
@@ -622,14 +622,14 @@ async fn execute(opts: SendOpts) -> i32 {
         {
             return fail("--device 不能与设备限定的 --to 同用");
         }
-        crate::protocol::device_agent_target(
+        rumi_core::protocol::device_agent_target(
             "*",
             device.trim(),
             opts.runner
                 .as_deref()
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
-                .unwrap_or(crate::protocol::RUMI),
+                .unwrap_or(rumi_core::protocol::RUMI),
         )
     } else {
         match pick_runner(opts.runner.as_deref(), &agents) {

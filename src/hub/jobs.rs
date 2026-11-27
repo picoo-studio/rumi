@@ -26,7 +26,7 @@ struct TaskPublication {
     out: Outbox,
     jobs: HashMap<String, TaskJobView>,
     active: HashMap<String, String>,
-    pool: crate::protocol::TaskPool,
+    pool: rumi_core::protocol::TaskPool,
 }
 
 impl TaskPublication {
@@ -688,7 +688,7 @@ pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
     if records.is_empty() {
         return;
     }
-    let mut views: HashMap<String, Vec<crate::protocol::Task>> = HashMap::new();
+    let mut views: HashMap<String, Vec<rumi_core::protocol::Task>> = HashMap::new();
     for record in records {
         if record.status != crate::jobs::task::TaskStatus::Paused {
             continue;
@@ -941,7 +941,7 @@ impl Inner {
         job_id: String,
         phase: Phase,
         text: String,
-        gateway_diag: Option<crate::protocol::GatewayDiag>,
+        gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     ) {
         let Some(job) = self.jobs.get(&job_id) else {
             return;
@@ -1340,14 +1340,14 @@ impl Inner {
         }
     }
 
-    pub(super) fn relay_plan(&mut self, job_id: &str, items: Vec<crate::protocol::Todo>) {
+    pub(super) fn relay_plan(&mut self, job_id: &str, items: Vec<rumi_core::protocol::Todo>) {
         let Some(job) = self.jobs.get(job_id) else {
             return;
         };
         let (scope, asker, to) = (job.scope, job.asker.clone(), job.to.clone());
         let step = items
             .iter()
-            .find(|item| item.status == crate::protocol::TodoStatus::InProgress)
+            .find(|item| item.status == rumi_core::protocol::TodoStatus::InProgress)
             .map(|item| item.title.clone());
         let event = ServerMsg::Plan {
             job_id: job_id.into(),
@@ -1370,7 +1370,7 @@ impl Inner {
         }
     }
 
-    fn pinned_runner_for_resume(&self, task: &crate::protocol::Task) -> String {
+    fn pinned_runner_for_resume(&self, task: &rumi_core::protocol::Task) -> String {
         if let Some(job) = self.jobs.get(&task.job_id) {
             return pinned_runner(job);
         }
@@ -1382,7 +1382,7 @@ impl Inner {
         pinned_runner_parts(
             &task.runner,
             &task.execution_device,
-            crate::protocol::is_rumi(&task.runner),
+            rumi_core::protocol::is_rumi(&task.runner),
         )
     }
 
@@ -1393,10 +1393,10 @@ impl Inner {
                 && matches!(job.life, Life::Queued | Life::Inflight)
                 && job_host(job) == name
         })?;
-        let source_agent = crate::protocol::device_agent_parts(&source.runner)
+        let source_agent = rumi_core::protocol::device_agent_parts(&source.runner)
             .map(|(_, _, agent)| agent)
             .unwrap_or_else(|| source.runner.clone());
-        let new_agent = crate::protocol::device_agent_parts(runner)
+        let new_agent = rumi_core::protocol::device_agent_parts(runner)
             .map(|(_, _, agent)| agent)
             .unwrap_or_else(|| runner.trim().to_string());
         if source_agent.eq_ignore_ascii_case(&new_agent) {
@@ -1469,7 +1469,7 @@ impl Inner {
         flags.priority = priority;
         flags.resources = resources;
         flags.depends_on = depends_on;
-        flags.edit = crate::protocol::is_rumi(runner) && self.editors.contains(who) && !chat;
+        flags.edit = rumi_core::protocol::is_rumi(runner) && self.editors.contains(who) && !chat;
         let scope = if to.is_some() { Scope::Dm } else { Scope::Room };
         let line = ServerMsg::Msg {
             id: nid(),
@@ -1519,7 +1519,7 @@ impl Inner {
         }
         let merge_runner = if runner.contains('/') {
             runner
-        } else if flags.rumi || crate::protocol::is_rumi(runner) {
+        } else if flags.rumi || rumi_core::protocol::is_rumi(runner) {
             RUMI
         } else {
             runner
@@ -1691,8 +1691,8 @@ impl Inner {
     pub(super) fn answer_task(
         &mut self,
         who: &str,
-        answer: &crate::protocol::TaskAnswer,
-    ) -> Result<(), crate::protocol::TaskAnswerError> {
+        answer: &rumi_core::protocol::TaskAnswer,
+    ) -> Result<(), rumi_core::protocol::TaskAnswerError> {
         use crate::jobs::{control, task};
         let mut record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
         if let Some(binding) = crate::prefs::candidate_binding(&record) {
@@ -1708,7 +1708,7 @@ impl Inner {
             match answer.choice.as_deref() {
                 Some("confirm") => {
                     crate::prefs::activate_candidate(&self.data, who, &binding.entry_id)
-                        .map_err(crate::protocol::TaskAnswerError::from)?;
+                        .map_err(rumi_core::protocol::TaskAnswerError::from)?;
                     record.status = task::TaskStatus::Done;
                     record.result = "偏好已生效；旧生效偏好已标为已取代（历史保留）。".into();
                 }
@@ -1720,7 +1720,7 @@ impl Inner {
             }
             record.updated_ms = now_ms();
             task::save(&self.data, &record).map_err(|error| {
-                crate::protocol::TaskAnswerError::from(format!("偏好确认保存失败：{error}"))
+                rumi_core::protocol::TaskAnswerError::from(format!("偏好确认保存失败：{error}"))
             })?;
             task::append_log(
                 &self.data,
@@ -1746,12 +1746,12 @@ impl Inner {
         {
             let parent = record.confirmation.as_ref().unwrap().question.id.clone();
             self.cancel_job(who, &parent)
-                .map_err(crate::protocol::TaskAnswerError::from)?;
+                .map_err(rumi_core::protocol::TaskAnswerError::from)?;
             record = task::load(&self.data, &record.id).ok_or("任务不存在")?;
             record.confirmation.as_mut().unwrap().answer = Some(answer.clone());
             task::archive_confirmation(&mut record);
             task::save(&self.data, &record)
-                .map_err(|error| crate::protocol::TaskAnswerError::from(error.to_string()))?;
+                .map_err(|error| rumi_core::protocol::TaskAnswerError::from(error.to_string()))?;
             self.publish_tasks();
             return Ok(());
         }
@@ -1826,8 +1826,8 @@ impl Inner {
                 text,
                 iter: source.iter.max(1).saturating_add(1),
                 loop_on: true,
-                edit: crate::protocol::is_rumi(&runner) && self.editors.contains(who),
-                rumi: crate::protocol::is_rumi(&runner),
+                edit: rumi_core::protocol::is_rumi(&runner) && self.editors.contains(who),
+                rumi: rumi_core::protocol::is_rumi(&runner),
                 submission_id: answer.submission_id.clone(),
                 to: (record.scope == "dm").then(|| record.runner.clone()),
                 ..Default::default()
@@ -1854,7 +1854,7 @@ impl Inner {
             }
         }
         if let Some(results) = results {
-            let meta = crate::protocol::PlanMeta {
+            let meta = rumi_core::protocol::PlanMeta {
                 acceptance_result: Some(results),
                 ..Default::default()
             };
@@ -1868,7 +1868,7 @@ impl Inner {
             )
             .ok_or("兑现任务的验收回报保存失败")?;
         }
-        let answer = crate::protocol::TaskAnswer {
+        let answer = rumi_core::protocol::TaskAnswer {
             task_id: link.task_id,
             question_id: link.question_id,
             version: link.version,
@@ -1883,7 +1883,7 @@ impl Inner {
     pub(super) fn withdraw_task_answer(
         &mut self,
         who: &str,
-        answer: &crate::protocol::TaskAnswer,
+        answer: &rumi_core::protocol::TaskAnswer,
     ) -> Result<(), String> {
         use crate::jobs::task;
         let mut record = task::load(&self.data, &answer.task_id).ok_or("任务不存在")?;
@@ -2020,7 +2020,7 @@ impl Inner {
             if let Err(error) = crate::jobs::control::record(
                 &self.data,
                 owner.as_deref().unwrap(),
-                crate::protocol::TaskAction::Stop,
+                rumi_core::protocol::TaskAction::Stop,
                 who,
                 id,
             ) {
@@ -2064,9 +2064,9 @@ impl Inner {
         &mut self,
         who: &str,
         id: &str,
-        action: crate::protocol::TaskAction,
+        action: rumi_core::protocol::TaskAction,
     ) -> Result<(), String> {
-        use crate::protocol::TaskAction;
+        use rumi_core::protocol::TaskAction;
         let rows = crate::jobs::query(
             &self.data,
             &crate::jobs::JobQuery {
@@ -2243,7 +2243,7 @@ impl Inner {
                     flags.resources = record.resources.clone();
                     flags.depends_on = record.depends_on.clone();
                 }
-                flags.edit = crate::protocol::is_rumi(&task.runner) && self.editors.contains(who);
+                flags.edit = rumi_core::protocol::is_rumi(&task.runner) && self.editors.contains(who);
                 let text =
                     crate::jobs::control::resume_prompt(&task.id, goal, &task.result, rec.as_ref());
                 let mut text = text;
@@ -2318,7 +2318,6 @@ impl Inner {
         }
         crate::agent::job_loop::resume_task(&pending, &text)
     }
-
     pub(super) fn link_task(&self, job: &mut Job, id: &str) -> Result<(), String> {
         if job.scope != Scope::Room {
             return Err("私信不能关联房间任务".into());
@@ -2658,9 +2657,9 @@ impl Inner {
             flags.continue_of = None;
         }
         let runner = if runner.contains('/') {
-            flags.rumi = self.qualified_rumi(runner) || crate::protocol::is_rumi(runner);
+            flags.rumi = self.qualified_rumi(runner) || rumi_core::protocol::is_rumi(runner);
             runner.trim()
-        } else if flags.rumi || crate::protocol::is_rumi(runner) {
+        } else if flags.rumi || rumi_core::protocol::is_rumi(runner) {
             flags.rumi = true;
             RUMI
         } else {
@@ -2668,7 +2667,7 @@ impl Inner {
         };
         let host = match self.runner_host(runner) {
             Some(host) => host,
-            None if crate::protocol::device_agent_parts(runner)
+            None if rumi_core::protocol::device_agent_parts(runner)
                 .is_some_and(|(owner, _, _)| owner == "*")
                 && self.resolve_runner(Some(runner)).is_ok() =>
             {
@@ -2704,7 +2703,7 @@ impl Inner {
                 images: flags.images,
                 answer: String::new(),
                 status: String::new(),
-                execution: crate::protocol::ExecutionState::Running,
+                execution: rumi_core::protocol::ExecutionState::Running,
                 life: Life::Queued,
                 seq,
                 edit: flags.edit,
@@ -3051,7 +3050,7 @@ impl Inner {
         phase: Phase,
         text: String,
         archive_detail: Option<&str>,
-        gateway_diag: Option<crate::protocol::GatewayDiag>,
+        gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     ) {
         self.archive(
             job,
@@ -3113,7 +3112,7 @@ impl Inner {
         job_id: &str,
         mut phase: Phase,
         mut text: String,
-        gateway_diag: Option<crate::protocol::GatewayDiag>,
+        gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     ) {
         self.local_job_cancels.remove(job_id);
         let Some(job) = self.jobs.get(job_id) else {
@@ -3164,7 +3163,7 @@ impl Inner {
         mut job: Job,
         phase: Phase,
         mut full: String,
-        gateway_diag: Option<crate::protocol::GatewayDiag>,
+        gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
     ) {
         let gateway_archive_detail = gateway_diag
             .as_ref()
@@ -3509,7 +3508,7 @@ impl Inner {
                         question.id = job.id.clone();
                         question.version = job.id.clone();
                         crate::jobs::task::archive_confirmation(&mut record);
-                        record.confirmation = Some(crate::protocol::TaskConfirmation {
+                        record.confirmation = Some(rumi_core::protocol::TaskConfirmation {
                             question,
                             answer: None,
                             step: 0,
@@ -3762,7 +3761,7 @@ impl Inner {
         let job = &linked;
         let runner = pinned_runner(job);
         if self.runner_host(&runner).is_none()
-            && !(crate::protocol::is_device_agent_target(&runner)
+            && !(rumi_core::protocol::is_device_agent_target(&runner)
                 && self.resolve_runner(Some(&runner)).is_ok())
         {
             self.mark_blocked(job, "执行者不在，没法继续");
@@ -4139,7 +4138,7 @@ impl Inner {
         self.pending_task_question(task_id).is_some()
     }
 
-    fn pending_task_question(&self, task_id: &str) -> Option<crate::protocol::TaskQuestion> {
+    fn pending_task_question(&self, task_id: &str) -> Option<rumi_core::protocol::TaskQuestion> {
         let record = crate::jobs::task::load(&self.data, task_id)?;
         crate::jobs::control::pending_confirmation(&record).map(|c| c.question.clone())
     }
@@ -4148,7 +4147,7 @@ impl Inner {
         &mut self,
         job: &Job,
         task_id: &str,
-        question: &crate::protocol::TaskQuestion,
+        question: &rumi_core::protocol::TaskQuestion,
     ) {
         let reason = format!("{} 待确认", question.prompt);
         let key = format!("{}：{reason}", question.version);
@@ -4274,7 +4273,7 @@ impl Inner {
             if !rest.is_empty() && !rest.starts_with(separator) {
                 return None;
             }
-            let target = if crate::protocol::is_rumi(name) {
+            let target = if rumi_core::protocol::is_rumi(name) {
                 RUMI
             } else {
                 name
@@ -4373,7 +4372,7 @@ pub(super) fn handoff_prompt(
     out
 }
 
-fn gateway_diag_archive_detail(result: &str, diag: &crate::protocol::GatewayDiag) -> String {
+fn gateway_diag_archive_detail(result: &str, diag: &rumi_core::protocol::GatewayDiag) -> String {
     let status = diag
         .status
         .map(|code| code.to_string())
@@ -4422,7 +4421,7 @@ mod progress_query_tests {
             out: out.clone(),
             jobs: HashMap::new(),
             active: HashMap::new(),
-            pool: crate::protocol::TaskPool {
+            pool: rumi_core::protocol::TaskPool {
                 slots: vec![None; 3],
                 devices: Vec::new(),
                 queued,
@@ -4506,7 +4505,7 @@ mod progress_query_tests {
                 Phase::Error,
                 "LLM 网关返回 HTTP 403（设备 fictional-studio）：Your IP address is not allowed"
                     .into(),
-                Some(crate::protocol::GatewayDiag {
+                Some(rumi_core::protocol::GatewayDiag {
                     device: "fictional-studio".into(),
                     role: "runner".into(),
                     status: Some(403),

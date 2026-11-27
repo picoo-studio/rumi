@@ -170,7 +170,7 @@ pub(super) fn create(
             steps: card
                 .steps
                 .iter()
-                .map(|step| crate::protocol::TaskStep {
+                .map(|step| rumi_core::protocol::TaskStep {
                     n: step.n,
                     title: step.title.clone(),
                     summary: format!(

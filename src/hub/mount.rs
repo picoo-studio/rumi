@@ -17,7 +17,7 @@ impl Inner {
             who.to_string()
         };
         let name = raw.trim();
-        if crate::protocol::is_rumi(name) {
+        if rumi_core::protocol::is_rumi(name) {
             self.send_to(
                 who,
                 &ServerMsg::Err {

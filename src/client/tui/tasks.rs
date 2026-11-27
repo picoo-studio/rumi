@@ -7,7 +7,7 @@ use ratatui::Frame;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tokio::sync::mpsc;
 
-use crate::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, Todo, RUMI};
+use rumi_core::protocol::{ClientMsg, Phase, Scope, StepStatus, Task, TaskAction, Todo, RUMI};
 
 use super::{paint, Kind, UiState, View};
 
@@ -46,7 +46,7 @@ pub(super) struct State {
     external_links: Vec<(Rect, String)>,
     answers: HashMap<(String, String), AnswerDraft>,
     optimistic_deleted: HashMap<String, u64>,
-    last_answer: Option<crate::protocol::TaskAnswer>,
+    last_answer: Option<rumi_core::protocol::TaskAnswer>,
     withdrawing: bool,
     answer_focus: Option<(String, String, usize)>,
     detail_cache: Option<DetailLayoutCache>,
@@ -109,7 +109,7 @@ struct AnswerDraft {
     choice: Option<String>,
     text: String,
     cursor: usize,
-    submission: Option<crate::protocol::TaskAnswer>,
+    submission: Option<rumi_core::protocol::TaskAnswer>,
     sent_ms: Option<u64>,
     accepted: bool,
     error: String,
@@ -271,7 +271,7 @@ impl State {
     }
 
     pub fn sync(&mut self, records: Vec<Task>) {
-        let now = crate::protocol::now_ms();
+        let now = rumi_core::protocol::now_ms();
         let incoming_ids: HashSet<&str> = records.iter().map(|task| task.id.as_str()).collect();
         self.optimistic_deleted
             .retain(|id, until| *until > now && incoming_ids.contains(id.as_str()));
@@ -365,9 +365,9 @@ impl State {
             .find(|task| task.id == id)
     }
 
-    pub fn sync_crons(&mut self, items: Vec<crate::protocol::CronItem>) {
+    pub fn sync_crons(&mut self, items: Vec<rumi_core::protocol::CronItem>) {
         self.cron.sync(items);
-        self.refresh_bookings(crate::protocol::now_ms() as i64);
+        self.refresh_bookings(rumi_core::protocol::now_ms() as i64);
     }
 
     pub(super) fn refresh_bookings(&mut self, now: i64) {
@@ -414,7 +414,7 @@ impl State {
         question_id: &str,
         version: &str,
         option_id: &str,
-    ) -> Result<crate::protocol::TaskAnswer, String> {
+    ) -> Result<rumi_core::protocol::TaskAnswer, String> {
         let key = (task_id.to_string(), question_id.to_string());
         let draft = self.answers.entry(key).or_default();
         if draft.accepted {
@@ -422,7 +422,7 @@ impl State {
         }
         if draft
             .sent_ms
-            .is_some_and(|sent| crate::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS)
+            .is_some_and(|sent| rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS)
         {
             if let Some(answer) = draft.submission.clone() {
                 return Ok(answer);
@@ -438,11 +438,11 @@ impl State {
         }
         draft.choice = Some(option_id.to_string());
         draft.error.clear();
-        let answer = crate::protocol::TaskAnswer {
+        let answer = rumi_core::protocol::TaskAnswer {
             task_id: task_id.to_string(),
             question_id: question_id.to_string(),
             version: version.to_string(),
-            submission_id: crate::protocol::nid(),
+            submission_id: rumi_core::protocol::nid(),
             choice: Some(option_id.to_string()),
             text: String::new(),
         };
@@ -455,7 +455,7 @@ impl State {
             .answers
             .get_mut(&(task_id.to_string(), question_id.to_string()))
         {
-            draft.sent_ms = Some(crate::protocol::now_ms());
+            draft.sent_ms = Some(rumi_core::protocol::now_ms());
             draft.error.clear();
             self.last_answer = draft.submission.clone();
             self.withdrawing = false;
@@ -464,7 +464,7 @@ impl State {
 
     pub(super) fn withdraw_receipt(
         &mut self,
-        answer: &crate::protocol::TaskAnswer,
+        answer: &rumi_core::protocol::TaskAnswer,
         accepted: bool,
     ) -> bool {
         if self.last_answer.as_ref() != Some(answer) || !self.withdrawing {
@@ -623,7 +623,7 @@ fn submit_phase(draft: &AnswerDraft) -> u8 {
         1
     } else if draft
         .sent_ms
-        .is_some_and(|sent| crate::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS)
+        .is_some_and(|sent| rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS)
     {
         2
     } else if draft.submission.is_some() {
@@ -908,7 +908,7 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
     if ui.tasks.page == Page::Tasks {
         ui.transcript_size = (0, 0);
         ui.selectable_lines.clear();
-        ui.tasks.refresh_bookings(crate::protocol::now_ms() as i64);
+        ui.tasks.refresh_bookings(rumi_core::protocol::now_ms() as i64);
         let records: Vec<_> = ui
             .tasks
             .shown()
@@ -1013,7 +1013,7 @@ fn device_label_with_roles(ui: &UiState, device: &str) -> String {
 }
 
 fn task_execution_name_device(ui: &UiState, task: &Task) -> Option<(String, String)> {
-    let runner_parts = crate::protocol::device_agent_parts(&task.runner);
+    let runner_parts = rumi_core::protocol::device_agent_parts(&task.runner);
     let runner_owner = runner_parts
         .as_ref()
         .map(|(owner, _, _)| owner.trim().to_string());
@@ -1063,7 +1063,7 @@ fn task_execution_name_device(ui: &UiState, task: &Task) -> Option<(String, Stri
 }
 
 fn show_task_execution_label(ui: &UiState, task: &Task) -> bool {
-    crate::protocol::is_device_agent_target(&task.runner)
+    rumi_core::protocol::is_device_agent_target(&task.runner)
         || (device_dimension_enabled(ui) && !task.execution_device.is_empty())
 }
 
@@ -1084,7 +1084,7 @@ fn task_one_line_status(task: &Task) -> String {
 }
 
 fn task_runner_agent(task: &Task) -> String {
-    crate::protocol::device_agent_parts(&task.runner)
+    rumi_core::protocol::device_agent_parts(&task.runner)
         .map(|(_, _, agent)| agent.trim().to_string())
         .filter(|agent| !agent.is_empty())
         .unwrap_or_else(|| task.runner.clone())
@@ -1098,7 +1098,7 @@ fn matches_target(ui: &UiState, task: &Task) -> bool {
         && ui.tasks.device.as_deref().is_none_or(|device| {
             task.execution_device == device
                 || task.execution_device.is_empty()
-                    && crate::protocol::device_agent_parts(&task.runner)
+                    && rumi_core::protocol::device_agent_parts(&task.runner)
                         .is_some_and(|(_, selected, _)| selected == device)
         })
 }
@@ -1292,7 +1292,7 @@ pub(super) fn begin_compose(ui: &mut UiState, chat: bool, runner: String) {
             .device
             .as_deref()
             .map(|device| {
-                let agent = crate::protocol::device_agent_parts(&runner)
+                let agent = rumi_core::protocol::device_agent_parts(&runner)
                     .map(|(_, _, agent)| agent)
                     .unwrap_or_else(|| {
                         if runner.is_empty() {
@@ -1301,7 +1301,7 @@ pub(super) fn begin_compose(ui: &mut UiState, chat: bool, runner: String) {
                             runner.clone()
                         }
                     });
-                crate::protocol::device_agent_target("*", device, &agent)
+                rumi_core::protocol::device_agent_target("*", device, &agent)
             })
             .unwrap_or(runner)
     } else {
@@ -1395,7 +1395,7 @@ fn submit_merge(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>) {
             runner,
             to,
         };
-        crate::wire::frame_of(&msg).map_err(|error| format!("合并请求无法发送：{error}"))?;
+        rumi_core::wire::frame_of(&msg).map_err(|error| format!("合并请求无法发送：{error}"))?;
         net.ok_or("没有发出去，请检查连接")?
             .try_send(msg)
             .map_err(|_| "没有发出去，请检查连接".to_string())?;
@@ -1617,7 +1617,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 .map(|task| task.execution_device.trim().to_string()),
         )
         .chain(records.iter().filter_map(|task| {
-            crate::protocol::device_agent_parts(&task.runner).map(|(_, device, _)| device)
+            rumi_core::protocol::device_agent_parts(&task.runner).map(|(_, device, _)| device)
         }))
         .filter(|device| !device.is_empty())
         .collect::<BTreeSet<_>>()
@@ -1905,7 +1905,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let updated = crate::jobs::format_ts(task.updated_ms);
     let live = task_live_status(ui, &task.job_id).or_else(|| {
         (task.status == "queued"
-            && crate::protocol::is_device_agent_target(&task.runner)
+            && rumi_core::protocol::is_device_agent_target(&task.runner)
             && !task.result.is_empty())
         .then(|| task.result.clone())
     });
@@ -2217,7 +2217,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     rendered = if draft.accepted {
                         "已提交 · 回答已接收（不代表任务完成）".to_string()
                     } else if draft.sent_ms.is_some_and(|sent| {
-                        crate::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS
+                        rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS
                     }) {
                         "提交中 · 等待回执".to_string()
                     } else if draft.submission.is_some() {
@@ -2736,7 +2736,7 @@ fn submit_answer_inner(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, 
     if draft.accepted
         || draft
             .sent_ms
-            .is_some_and(|sent| crate::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS)
+            .is_some_and(|sent| rumi_core::protocol::now_ms().saturating_sub(sent) < ANSWER_WAIT_MS)
     {
         return;
     }
@@ -2761,11 +2761,11 @@ fn submit_answer_inner(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, 
     }
     let draft = ui.tasks.answers.entry(key.clone()).or_default();
     if draft.submission.is_none() {
-        draft.submission = Some(crate::protocol::TaskAnswer {
+        draft.submission = Some(rumi_core::protocol::TaskAnswer {
             task_id: key.0,
             question_id: key.1,
             version: question.version,
-            submission_id: crate::protocol::nid(),
+            submission_id: rumi_core::protocol::nid(),
             choice: draft.choice.clone(),
             text: draft.text.clone(),
         });
@@ -2780,7 +2780,7 @@ fn submit_answer_inner(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, 
                 })
                 .is_ok() =>
         {
-            draft.sent_ms = Some(crate::protocol::now_ms());
+            draft.sent_ms = Some(rumi_core::protocol::now_ms());
             draft.error.clear();
             ui.tasks.last_answer = Some(answer);
             ui.tasks.withdrawing = false;
@@ -3085,7 +3085,7 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
     }
     ui.tasks.optimistic_deleted.insert(
         id.clone(),
-        crate::protocol::now_ms().saturating_add(OPTIMISTIC_DELETE_HOLD_MS),
+        rumi_core::protocol::now_ms().saturating_add(OPTIMISTIC_DELETE_HOLD_MS),
     );
     let shown = ui.tasks.shown();
     let records: Vec<_> = shown
@@ -3539,7 +3539,7 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
             if to.is_some() || runner.contains('/') {
                 return Err("--device 仅用于房间任务，不能与设备限定的 @agent 同用");
             }
-            crate::protocol::device_agent_target("*", device, &runner)
+            rumi_core::protocol::device_agent_target("*", device, &runner)
         } else {
             runner
         };
@@ -3796,7 +3796,7 @@ mod tests {
         for mode in [PaneMode::ListOnly, PaneMode::DetailOnly, PaneMode::Split] {
             let mut ui = super::super::tests::sample();
             let mut card = task("fictional-command", "done");
-            card.external_links.push(crate::protocol::TaskExternalLink {
+            card.external_links.push(rumi_core::protocol::TaskExternalLink {
                 kind: "llm".into(),
                 label: "Fictional command".into(),
                 r#ref: "fictional-session".into(),
@@ -3893,7 +3893,7 @@ mod tests {
         let mut ui = super::super::tests::sample();
         let mut card = task("fictional-gui-command", "done");
         card.title = "Fictional click verification".into();
-        card.external_links.push(crate::protocol::TaskExternalLink {
+        card.external_links.push(rumi_core::protocol::TaskExternalLink {
             kind: "llm".into(),
             label: "Fictional command".into(),
             r#ref: "fictional-session".into(),
@@ -3978,7 +3978,7 @@ mod tests {
             let mut ui = super::super::tests::sample();
             let mut card = task("fictional-link", "done");
             card.title = "fictional".into();
-            card.external_links.push(crate::protocol::TaskExternalLink {
+            card.external_links.push(rumi_core::protocol::TaskExternalLink {
                 kind: "pr".into(),
                 label: "PR #12".into(),
                 r#ref: "12".into(),
@@ -4044,13 +4044,13 @@ mod tests {
         let mut card = task("fictional-wrap", "done");
         let label = "虚构链接abcdefghijklmnopqrstuvwx";
         card.external_links = vec![
-            crate::protocol::TaskExternalLink {
+            rumi_core::protocol::TaskExternalLink {
                 kind: "pr".into(),
                 label: label.into(),
                 r#ref: "12".into(),
                 open: "https://fictional.example/12".into(),
             },
-            crate::protocol::TaskExternalLink {
+            rumi_core::protocol::TaskExternalLink {
                 kind: "llm".into(),
                 label: "fictional command".into(),
                 r#ref: "fictional-session".into(),
@@ -4096,7 +4096,7 @@ mod tests {
     fn manual_continue_tui_entry_opens_editable_same_card_draft() {
         let mut ui = super::super::tests::sample();
         let mut card = task("fictional-continue-card", "done");
-        card.external_links.push(crate::protocol::TaskExternalLink {
+        card.external_links.push(rumi_core::protocol::TaskExternalLink {
             kind: "llm".into(),
             r#ref: "fictional-session".into(),
             open: "llm --resume fictional-session".into(),

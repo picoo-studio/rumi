@@ -28,39 +28,6 @@ fn run_status() -> Result<Value, String> {
         .map_err(|e| format!("[target_resolution_failed] tailscale status JSON 解析失败: {e}"))
 }
 
-fn summarize_status(status: &Value, include_offline: bool) -> Result<Value, String> {
-    let self_node = status
-        .get("Self")
-        .ok_or("tailscale status 缺少 Self 字段")?;
-    let peers_obj = status
-        .get("Peer")
-        .and_then(Value::as_object)
-        .ok_or("tailscale status 缺少 Peer 字段")?;
-
-    let mut peers: Vec<Value> = peers_obj.values().map(node_summary).collect();
-    peers.sort_by_key(|node| {
-        node.get("host")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_lowercase()
-    });
-    if !include_offline {
-        peers.retain(|node| node.get("online").and_then(Value::as_bool) == Some(true));
-    }
-
-    let total = peers_obj.len();
-    let online_total = peers_obj
-        .values()
-        .filter(|node| node.get("Online").and_then(Value::as_bool) == Some(true))
-        .count();
-    Ok(json!({
-        "self": node_summary(self_node),
-        "peers": peers,
-        "online_peers": online_total,
-        "total_peers": total
-    }))
-}
-
 fn run_ssh(target: &str, command: &str) -> Result<Value, String> {
     let destination = resolve_destination(target)?;
     let output = execute_ssh(&mut ssh_command(&destination, command))

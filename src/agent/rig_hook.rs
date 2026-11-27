@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::agent::archive::Rec;
 use crate::agent::llm::Ev;
-use crate::protocol::{now_ms, ExecutionState};
+use rumi_core::protocol::{now_ms, ExecutionState};
 
 /// 回给模型的工具输出上限（字符）。超过则截断，避免把整段结果送进下一次补全。
 pub(crate) const TOOL_RESULT_MAX_CHARS: usize = 48 * 1024;
@@ -33,7 +33,6 @@ enum PendingKind {
     },
     Tool {
         turn: usize,
-        name: String,
         arg_bytes: usize,
     },
 }
@@ -130,7 +129,6 @@ impl AgentHook for ObservabilityHook {
                         started: Instant::now(),
                         kind: PendingKind::Tool {
                             turn: event.turn,
-                            name: name.clone(),
                             arg_bytes,
                         },
                     },

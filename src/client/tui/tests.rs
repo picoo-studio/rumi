@@ -4,7 +4,7 @@ use super::*;
 pub(super) fn sample() -> UiState {
     UiState {
         name: "alice".into(),
-        session: format!("tui-{}-{}", std::process::id(), crate::protocol::nid()),
+        session: format!("tui-{}-{}", std::process::id(), rumi_core::protocol::nid()),
         peers: vec!["alice".into(), "bob".into()],
         devices: Vec::new(),
         agents: Vec::new(),

@@ -1,4 +1,4 @@
-use crate::protocol::valid_name;
+use rumi_core::protocol::valid_name;
 use std::path::PathBuf;
 
 pub(super) fn name_file() -> Option<PathBuf> {

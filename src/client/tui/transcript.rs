@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use crate::client::theme::Palette;
-use crate::protocol::{hhmm, Phase, RUMI, STOPPED};
+use rumi_core::protocol::{hhmm, Phase, RUMI, STOPPED};
 
 use super::paint::{fit, pad_spans, push_side, span_width, wrap_spans, wrap_spans_hanging, PROMPT};
 use super::{visible, Bubble, Kind, UiState, View};
@@ -112,8 +112,8 @@ pub(super) fn lines(
             && match (topics[j - 1], topics[j]) {
                 (Some(a), Some(b)) => a == b,
                 _ => {
-                    !crate::protocol::is_rumi(&shown[j - 1].from)
-                        && !crate::protocol::is_rumi(&shown[j].from)
+                    !rumi_core::protocol::is_rumi(&shown[j - 1].from)
+                        && !rumi_core::protocol::is_rumi(&shown[j].from)
                         && same_turn(shown[j - 1], shown[j])
                 }
             }
@@ -184,13 +184,13 @@ pub(super) fn lines(
 }
 
 fn task_topic<'a>(ui: &'a UiState, b: &Bubble) -> Option<&'a str> {
-    if b.kind == Kind::Human || !crate::protocol::is_rumi(&b.from) || is_record(b) {
+    if b.kind == Kind::Human || !rumi_core::protocol::is_rumi(&b.from) || is_record(b) {
         return None;
     }
     bubble_task(ui, b).map(|task| task.id.as_str())
 }
 
-fn bubble_task<'a>(ui: &'a UiState, b: &Bubble) -> Option<&'a crate::protocol::Task> {
+fn bubble_task<'a>(ui: &'a UiState, b: &Bubble) -> Option<&'a rumi_core::protocol::Task> {
     let job = b.job_id.as_deref().filter(|job| !job.is_empty())?;
     ui.tasks.records().iter().find(|task| {
         !task.id.is_empty()
@@ -226,7 +226,7 @@ fn system_action(text: &str) -> bool {
     }
     if t.strip_prefix("从 ")
         .and_then(|s| s.split_once(" 收到："))
-        .is_some_and(|(source, _)| crate::protocol::valid_source(source))
+        .is_some_and(|(source, _)| rumi_core::protocol::valid_source(source))
     {
         return true;
     }
@@ -284,7 +284,7 @@ fn push_record(
 /// 系统消息和后来的历史插在整段执行前面，保留会话顺序。
 pub(super) fn insert_at_before_live(
     bubbles: &[Bubble],
-    scope: crate::protocol::Scope,
+    scope: rumi_core::protocol::Scope,
 ) -> Option<usize> {
     let live = bubbles
         .iter()
@@ -322,7 +322,7 @@ fn push_bubble(
     };
     let color = speaker_color(&ui.palette);
     let own = head.from == ui.name;
-    let name = if crate::protocol::is_rumi(&head.from) {
+    let name = if rumi_core::protocol::is_rumi(&head.from) {
         RUMI.to_string()
     } else if head.kind == Kind::Llm && own {
         "llm".into()
@@ -774,7 +774,7 @@ fn reply_quote(group: &[&Bubble]) -> Option<String> {
 }
 
 fn quote_name(b: &Bubble) -> String {
-    if b.kind == Kind::Sys || crate::protocol::is_rumi(&b.from) {
+    if b.kind == Kind::Sys || rumi_core::protocol::is_rumi(&b.from) {
         return RUMI.to_string();
     }
     if b.kind == Kind::Llm {

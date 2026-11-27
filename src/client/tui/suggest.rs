@@ -62,13 +62,13 @@ pub(super) fn lines(ui: &UiState, width: u16) -> Vec<Line<'static>> {
 }
 
 fn device_target_label(ui: &UiState, target: &str) -> String {
-    if !crate::protocol::is_device_agent_target(target) {
+    if !rumi_core::protocol::is_device_agent_target(target) {
         return target.to_string();
     }
     for seat in &ui.devices {
         let prefix = format!(
             "{}/",
-            crate::protocol::device_agent_target(&seat.name, &seat.device, "")
+            rumi_core::protocol::device_agent_target(&seat.name, &seat.device, "")
         );
         if let Some(agent) = target.strip_prefix(&prefix) {
             let roles = if seat.roles.is_empty() {

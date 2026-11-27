@@ -4,7 +4,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use crate::protocol::{Scope, TaskAction};
+use rumi_core::protocol::{Scope, TaskAction};
 
 use super::paint::{align_right, fit};
 use super::{hits, online_label, UiState};
@@ -16,7 +16,7 @@ pub(super) fn visible_in_view(ui: &UiState, scope: Scope, peer: Option<&str>) ->
     }
 }
 
-pub(super) fn pending_tasks(ui: &UiState) -> impl Iterator<Item = &crate::protocol::Task> {
+pub(super) fn pending_tasks(ui: &UiState) -> impl Iterator<Item = &rumi_core::protocol::Task> {
     ui.tasks.records().iter().filter(|task| {
         visible_in_view(ui, task.scope, task.peer.as_deref())
             && (task.status == "blocked"

@@ -8,7 +8,7 @@ use super::mention::prompt_text;
 use super::run_log::*;
 use crate::agent::intent::{self, Intent};
 use crate::agent::llm::{self, Ev, Opts};
-use crate::protocol::{ClientMsg, Image, Phase, Scope, ServerMsg, RUMI, STOPPED};
+use rumi_core::protocol::{ClientMsg, Image, Phase, Scope, ServerMsg, RUMI, STOPPED};
 
 #[derive(Clone)]
 pub(super) struct JobReq {
@@ -20,7 +20,7 @@ pub(super) struct JobReq {
     pub(super) text: String,
     pub(super) mcp_config: Option<String>,
     pub(super) images: Vec<Image>,
-    pub(super) transcript: Vec<crate::protocol::Line>,
+    pub(super) transcript: Vec<rumi_core::protocol::Line>,
     pub(super) edit: bool,
     pub(super) rumi: bool,
     pub(super) review: bool,
@@ -385,7 +385,7 @@ fn rebind_task_aide_session_at(
     crate::jobs::task::add_external_link(
         data,
         task_id,
-        crate::protocol::TaskExternalLink {
+        rumi_core::protocol::TaskExternalLink {
             kind: "aide".into(),
             r#ref: session_id.to_string(),
             open: format!("rumi aide show {session_id} --since 0"),
@@ -643,10 +643,6 @@ pub(super) fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<Strin
     Ok(crate::agent::prompt::voice_lead(RUMI, &dispatch) + &prompt)
 }
 
-pub(super) fn turn_rec(job: &JobReq) -> Option<Arc<crate::agent::archive::Rec>> {
-    turn_rec_with_relay(job, None)
-}
-
 pub(super) fn turn_rec_with_relay(
     job: &JobReq,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
@@ -724,7 +720,7 @@ pub(super) async fn drive(
     side: bool,
     voice: &str,
     log: Option<Arc<Mutex<RunLog>>>,
-) -> (Result<String, String>, Option<crate::protocol::GatewayDiag>) {
+) -> (Result<String, String>, Option<rumi_core::protocol::GatewayDiag>) {
     opts.images = job.images.clone();
     opts.source_device = job.execution_device.clone();
     opts.source_role = job.execution_role.clone();
@@ -872,7 +868,7 @@ pub(super) async fn finish_with_diag(
     net: &mpsc::Sender<ClientMsg>,
     job: &JobReq,
     res: Result<String, String>,
-    gateway_diag: Option<crate::protocol::GatewayDiag>,
+    gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
 ) {
     let (phase, text) = match res {
         Ok(text) => (Phase::Done, text),
@@ -891,7 +887,7 @@ pub(super) fn prog_with_diag(
     job: &JobReq,
     phase: Phase,
     text: String,
-    gateway_diag: Option<crate::protocol::GatewayDiag>,
+    gateway_diag: Option<rumi_core::protocol::GatewayDiag>,
 ) -> ClientMsg {
     ClientMsg::Prog {
         job_id: job.job_id.clone(),

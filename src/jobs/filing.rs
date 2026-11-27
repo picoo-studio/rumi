@@ -132,12 +132,12 @@ pub(super) fn prepare(data: &Path, rec: &mut TaskRecord) -> bool {
     }
     if let Some(filing) = &mut rec.filing {
         if filing.closed_at == 0 {
-            filing.closed_at = rec.updated_ms.max(crate::protocol::now_ms());
+            filing.closed_at = rec.updated_ms.max(rumi_core::protocol::now_ms());
         }
         return false;
     }
     let closed_at = if rec.updated_ms == 0 {
-        crate::protocol::now_ms()
+        rumi_core::protocol::now_ms()
     } else {
         rec.updated_ms
     };

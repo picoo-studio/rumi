@@ -21,7 +21,7 @@ use crate::agent::archive::Rec;
 use crate::agent::local_model::{
     ChatConfig, DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS,
 };
-use crate::protocol::{now_ms, Hist, Phase, Scope, RUMI};
+use rumi_core::protocol::{now_ms, Hist, Phase, Scope, RUMI};
 
 const CHECKPOINT_VERSION: u32 = 1;
 
@@ -636,7 +636,7 @@ pub(crate) fn log_memory(rec: Option<&Arc<Rec>>, prepared: &PreparedContext, ove
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Hist, Phase, Scope};
+    use rumi_core::protocol::{Hist, Phase, Scope};
 
     fn turn(id: &str, ts: u64, from: &str, text: &str) -> HistoryTurn {
         HistoryTurn {
