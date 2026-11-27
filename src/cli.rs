@@ -66,11 +66,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if raw.first().map(String::as_str) == Some("__reload-hub") {
         return crate::update::worker(&raw[1..]).await.map_err(Into::into);
     }
-    if raw.first().map(String::as_str) == Some("__activate-update") {
-        return crate::update::activation_worker(&raw[1..])
-            .await
-            .map_err(Into::into);
-    }
     if raw.first().map(String::as_str) == Some("worktree") {
         return crate::repo_policy::worktree_entry(&raw[1..]);
     }
@@ -224,7 +219,7 @@ fn version_text() -> String {
 
 #[derive(Default)]
 struct UpdateArgs {
-    restart_runner_flag: bool,
+    restart: bool,
     help: bool,
 }
 
@@ -232,7 +227,7 @@ fn parse_update_args(args: &[String]) -> Result<UpdateArgs, String> {
     let mut parsed = UpdateArgs::default();
     for arg in args {
         match arg.as_str() {
-            "--restart-runner" => parsed.restart_runner_flag = true,
+            "--restart" | "--restart-runner" => parsed.restart = true,
             "-h" | "--help" => parsed.help = true,
             other if other.starts_with('-') => {
                 return Err(format!("update 不支持参数 {other}"));
@@ -245,12 +240,12 @@ fn parse_update_args(args: &[String]) -> Result<UpdateArgs, String> {
 
 fn print_update_help() {
     println!(
-        "用法: rumi update\n\
+        "用法: rumi update [--restart]\n\
          \n\
          在本机 rumi 仓库执行：fetch origin main、快进合并、cargo build --release。\n\
-         重启过期 runner；旧版本本机 hub 等运行任务完成后重启，queued 不阻塞。\n\
-         永不重启 18787 hub，不代开 TUI；TUI 检测新版后提示并在空闲时自行重载。\n\
-         兼容参数：--restart-runner（已默认启用，仅提示）。"
+         原子安装新二进制，默认仅提示“重启后生效”，不自动重启后台服务。\n\
+         --restart（别名 --restart-runner）才会立即重启本机过期 runner 和本机 hub。\n\
+         永不重启 18787 hub，不代开/不强杀当前 TUI。"
     );
 }
 
@@ -496,7 +491,12 @@ fn update_entry(args: &[String]) -> Result<(), String> {
         print_update_help();
         return Ok(());
     }
-    println!("{}", crate::update::run()?);
+    println!(
+        "{}",
+        crate::update::run_with_options(crate::update::UpdateOptions {
+            restart: parsed.restart,
+        })?
+    );
     Ok(())
 }
 
@@ -858,7 +858,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi service ...      安装/卸载/查看本机 launchd 守护（hub/runner）
   rumi worktree prune   只读盘点登记任务 worktree；--apply 安全移除
   rumi update
-                        拉取 origin/main 并 build；默认仅在检测到旧 runner 时重启
+                        拉取 origin/main、编译并原子安装；默认不重启后台服务
   rumi --version        显示版本
   rumi open URI         将终端词条链接交回来源窗口，不直接提交 hub
 
@@ -922,10 +922,11 @@ rumi — 多客户端聊天室，驱动本机 LLM
   /reconnect           手动重连
   /restart             只重启当前 TUI
   /reload              重启本机 hub 和当前 TUI，不编译
-  /update              编译、安装到 PATH/当前落点；不自动重启 hub 或 TUI
+  /update              拉取、编译、原子安装；默认不自动重启 hub 或 TUI
 
   注意：重启 hub 会中断执行中的任务，其他客户端会断线重连。
   /update 完成后需手动执行 /reload（hub+TUI）或 /restart（仅 TUI）使新版本生效。
+  CLI 可用 rumi update --restart（兼容 --restart-runner）立即重启本机后台服务。
   本机连不上 hub 时自动后台拉起；发现旧版 hub 仅提示，不自动替换或重启。
 
 派发选项（rumi send）
@@ -1470,6 +1471,28 @@ fn serve_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_update_args_supports_restart_and_alias() {
+        let parsed = parse_update_args(&["--restart".into()]).expect("parse --restart");
+        assert!(parsed.restart);
+        let parsed = parse_update_args(&["--restart-runner".into()]).expect("parse alias");
+        assert!(parsed.restart);
+    }
+
+    #[test]
+    fn parse_update_args_defaults_restart_false() {
+        let parsed = parse_update_args(&[]).expect("parse empty");
+        assert!(!parsed.restart);
+    }
+
+    #[test]
+    fn parse_update_args_rejects_unknown_flags() {
+        let error = parse_update_args(&["--unknown".into()])
+            .err()
+            .expect("unknown should fail");
+        assert!(error.contains("update 不支持参数 --unknown"), "{error}");
+    }
 
     #[test]
     fn hub_detect_timeout_is_short_on_loopback() {

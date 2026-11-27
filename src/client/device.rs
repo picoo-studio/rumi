@@ -409,8 +409,8 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(normalized.as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
-fn mark_built_pending_activation(snapshot: &mut UpdateSnapshot) {
-    snapshot.update_state = "已构建，待显式启用".into();
+fn mark_built_pending_restart(snapshot: &mut UpdateSnapshot) {
+    snapshot.update_state = "已安装，重启后生效".into();
     snapshot.update_error.clear();
 }
 
@@ -420,7 +420,7 @@ fn finalize_post_build_snapshot(mut snapshot: UpdateSnapshot, target_sha: &str) 
         snapshot.update_error.clear();
         return snapshot;
     }
-    mark_built_pending_activation(&mut snapshot);
+    mark_built_pending_restart(&mut snapshot);
     snapshot
 }
 

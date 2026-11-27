@@ -265,9 +265,6 @@ pub async fn start_hub(
             .await
             .map_err(std::io::Error::other)?;
         inner.lock().await.local_device = Some((device.clone(), state));
-        if addr.port() != 18787 && !crate::update::protected_data_dir(&data) {
-            scheduler::spawn_freshness(&inner, cwd.clone());
-        }
         let weak = Arc::downgrade(&inner);
         tokio::spawn(async move {
             loop {

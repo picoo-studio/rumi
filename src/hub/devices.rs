@@ -118,44 +118,7 @@ impl Inner {
         if sha.is_empty() {
             return;
         }
-        let mut routed: HashMap<String, (String, bool, u64)> = HashMap::new();
-        for (key, seat) in self.seats.iter().filter(|(key, seat)| {
-            self.clients.contains_key(*key)
-                && crate::client::device::device_has_role(&self.data, &seat.device, "rumi-dev")
-        }) {
-            let preferred = seat.agent && seat.session == crate::client::runner::SESSION;
-            let replace = match routed.get(&seat.device) {
-                None => true,
-                Some((_, existing_preferred, existing_gen)) => {
-                    (preferred && !existing_preferred)
-                        || (*existing_preferred == preferred && seat.gen > *existing_gen)
-                }
-            };
-            if replace {
-                routed.insert(seat.device.clone(), (key.clone(), preferred, seat.gen));
-            }
-        }
-        let mut devices: Vec<_> = routed
-            .into_iter()
-            .map(|(device, (host, _, _))| (device, host))
-            .collect();
-        devices.sort();
-        for (device, host) in devices {
-            let Some(state) = self.deployment_for_device(&device) else {
-                continue;
-            };
-            let matches = |value: &str| crate::client::device::runtime_matches_target(value, sha);
-            let behind = sha.is_empty()
-                || !state.repository.head.as_deref().is_some_and(matches)
-                || !state.release.sha.as_deref().is_some_and(matches)
-                || state.processes.iter().any(|process| !matches(&process.sha));
-            if !behind {
-                continue;
-            }
-            if self.freshness_sent.insert((device, sha.into())) {
-                self.send_to(&host, &ServerMsg::DeviceUpdate { sha: sha.into() });
-            }
-        }
+        let _ = sha;
         self.fanout(&self.presence(), None);
     }
 }
@@ -361,7 +324,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_freshness_sends_update_when_device_behind_without_ci_gate() {
+    async fn apply_freshness_does_not_send_device_update_when_device_behind() {
         let (hub, dir) = hub().await;
         {
             let mut inner = hub.inner.lock().await;
@@ -387,9 +350,9 @@ mod tests {
                 ..Default::default()
             });
             inner.apply_freshness("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
-            assert!(frames(&out_runner).iter().any(|msg| matches!(msg,
-                ServerMsg::DeviceUpdate { sha } if sha == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-            )));
+            assert!(!frames(&out_runner)
+                .iter()
+                .any(|msg| matches!(msg, ServerMsg::DeviceUpdate { .. })));
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(dir).unwrap();

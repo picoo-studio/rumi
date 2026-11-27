@@ -252,22 +252,8 @@ pub(crate) async fn collect_async(data: PathBuf, cwd: PathBuf) -> Result<Deploym
         .map_err(|error| format!("设备状态采集退出：{error}"))
 }
 
-pub(crate) fn status_message(mut deployment: DeploymentState) -> rumi_core::protocol::ClientMsg {
-    let mut snapshot = crate::client::device::local_update_snapshot();
-    if !deployment.repository.path.is_empty() {
-        match crate::update::update_snapshot(Path::new(&deployment.repository.path)) {
-            Ok(state) if !state.state.is_empty() => {
-                snapshot.update_state = state.state;
-                snapshot.update_error = state.error;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                snapshot.update_state = "failed".into();
-                snapshot.update_error = error.clone();
-                deployment.errors.push(error);
-            }
-        }
-    }
+pub(crate) fn status_message(deployment: DeploymentState) -> rumi_core::protocol::ClientMsg {
+    let snapshot = crate::client::device::local_update_snapshot();
     rumi_core::protocol::ClientMsg::DeviceStatus {
         sha: snapshot.sha,
         update_state: snapshot.update_state,

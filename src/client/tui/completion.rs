@@ -52,7 +52,7 @@ pub(super) const CMDS: &[(&str, &str, bool)] = &[
         "空闲后重载旧版本本机 hub 和当前 TUI，不编译",
         false,
     ),
-    ("update", "快进更新、release 构建并安全重载旧版本", false),
+    ("update", "拉取主线并原子安装新版本（默认不重启）", false),
     ("help", "查看命令提示", false),
     ("quit", "退出客户端", false),
 ];

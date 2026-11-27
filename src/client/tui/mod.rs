@@ -238,7 +238,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                 {
                     version_notified = true;
                     ui.toast = "已有新版本，/reload 生效".into();
-                    reload_pending = Some(tokio::time::Instant::now() + Duration::from_secs(3));
                 }
                 continue;
             }
@@ -507,16 +506,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                             }
                         });
                     }
-                } else if let ServerMsg::DeviceUpdate { sha } = msg {
-                    if opts.port != 18787 {
-                        if let Some(net) = net_tx.clone() {
-                            let data = opts.data.clone();
-                            let cwd = cwd.clone();
-                            tokio::spawn(async move {
-                                let _ = apply_freshness_update(net, data, cwd, sha).await;
-                            });
-                        }
-                    }
+                } else if let ServerMsg::DeviceUpdate { .. } = msg {
                 } else if matches!(msg, ServerMsg::Job { .. }) {
                     let req = JobReq::from_server(msg, &ui.name).expect("job frame");
                     let voiced = req.chat || (!req.voice.is_empty() && req.voice != ui.name);

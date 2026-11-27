@@ -331,7 +331,7 @@ mod tests {
         let cwd = data.clone();
         let process =
             tokio::spawn(
-                async move { runner::connection_once(&mut opts, &bin, &cwd, &mut stopped, &mut None, runner::shared_update).await },
+                async move { runner::connection_once(&mut opts, &bin, &cwd, &mut stopped, &mut None).await },
             );
         wait_for(&hub, |inner| {
             inner.registered_mount_host(&agent).flatten().is_some()
@@ -443,7 +443,7 @@ mod tests {
         let cwd = data.clone();
         let process =
             tokio::spawn(
-                async move { runner::connection_once(&mut opts, &bin, &cwd, &mut stopped, &mut None, runner::shared_update).await },
+                async move { runner::connection_once(&mut opts, &bin, &cwd, &mut stopped, &mut None).await },
             );
         wait_for(&hub, |inner| {
             inner.registered_mount_host(&agent).flatten().is_some()
@@ -482,7 +482,7 @@ mod tests {
         let cwd = data.clone();
         let process =
             tokio::spawn(
-                async move { runner::connection_once(&mut opts, &bin, &cwd, &mut stopped, &mut None, runner::shared_update).await },
+                async move { runner::connection_once(&mut opts, &bin, &cwd, &mut stopped, &mut None).await },
             );
         wait_for(&hub, |inner| !inner.jobs.contains_key(&id)).await;
         assert_eq!(
@@ -515,7 +515,7 @@ mod tests {
         let cwd = data.clone();
         let process =
             tokio::spawn(
-                async move { runner::connection_once(&mut opts, &bin, &cwd, &mut stopped, &mut None, runner::shared_update).await },
+                async move { runner::connection_once(&mut opts, &bin, &cwd, &mut stopped, &mut None).await },
             );
         wait_for(&hub, |inner| {
             inner.registered_mount_host(&agent).flatten().is_some()
