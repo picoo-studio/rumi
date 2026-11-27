@@ -49,6 +49,13 @@ pub(crate) enum TaskToolRequest {
         text: String,
         from: String,
     },
+    Update {
+        task_id: String,
+        priority: Option<i32>,
+        resources: Option<Vec<String>>,
+        depends_on: Option<Vec<String>>,
+        from: String,
+    },
     Control {
         task_id: String,
         action: TaskAction,
@@ -60,8 +67,11 @@ pub(crate) enum TaskToolRequest {
 enum Action {
     Create,
     List,
+    Board,
     Show,
     Continue,
+    Update,
+    Link,
     Stop,
     Pause,
     Cancel,
@@ -74,8 +84,11 @@ impl Action {
         match raw.trim().to_ascii_lowercase().as_str() {
             "create" => Ok(Self::Create),
             "list" => Ok(Self::List),
+            "board" => Ok(Self::Board),
             "show" => Ok(Self::Show),
             "continue" | "send" => Ok(Self::Continue),
+            "update" => Ok(Self::Update),
+            "link" => Ok(Self::Link),
             "stop" => Ok(Self::Stop),
             "pause" => Ok(Self::Pause),
             "cancel" => Ok(Self::Cancel),
@@ -107,6 +120,16 @@ struct TaskArgs {
     #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
+    done_limit: Option<usize>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    reference: Option<String>,
+    #[serde(default)]
+    open: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
     from: Option<String>,
 }
 
@@ -116,7 +139,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "Manage background task sessions from natural chat: create/list/show/continue/pause/stop. This manages cross-session task lifecycle only. It is not the current-session step checklist; use rumi_plan only for in-session steps/progress display."
+        "Manage background task sessions from natural chat: create/list/board/show/continue/update/link/pause/stop. This manages cross-session task lifecycle only. It is not the current-session step checklist; use rumi_plan only for in-session steps/progress display."
     }
 
     fn parameters(&self) -> Value {
@@ -124,7 +147,7 @@ impl Tool for Task {
             "type":"object",
             "additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["create","list","show","continue","send","pause","stop","cancel","resume","start"]},
+                "action":{"type":"string","enum":["create","list","board","show","continue","send","update","link","pause","stop","cancel","resume","start"]},
                 "task_id":{"type":"string","description":"Task ID or resolvable id (same behavior as `rumi task show`)"},
                 "text":{"type":"string","description":"Task text for create/continue"},
                 "runner":{"type":"string","description":"Optional runner; defaults to hub resolver"},
@@ -133,7 +156,12 @@ impl Tool for Task {
                 "resources":{"type":"array","items":{"type":"string"}},
                 "depends_on":{"type":"array","items":{"type":"string"}},
                 "limit":{"type":"integer","minimum":1},
-                "from":{"type":"string","description":"Optional requester identity for control/continue"}
+                "done_limit":{"type":"integer","minimum":1,"description":"Optional done rows limit for board"},
+                "kind":{"type":"string","description":"Link kind for action=link"},
+                "reference":{"type":"string","description":"Link reference for action=link"},
+                "open":{"type":"string","description":"Open command/url for action=link"},
+                "label":{"type":"string","description":"Link label for action=link"},
+                "from":{"type":"string","description":"Optional requester identity for continue/update/control"}
             },
             "required":["action"]
         })
@@ -176,6 +204,7 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
     let action = Action::parse(&args.action)?;
     match action {
         Action::List => list_tasks(data, args.limit),
+        Action::Board => board_tasks(data, args.done_limit),
         Action::Show => show_task(data, require_task_id(&args)?),
         Action::Create => {
             let text = require_create_text(&args)?;
@@ -206,6 +235,22 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
                 },
             )
         }
+        Action::Update => {
+            require_non_empty_update(&args)?;
+            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            let from = resolve_from(data, &task_id, args.from)?;
+            request_mutating(
+                data,
+                TaskToolRequest::Update {
+                    task_id,
+                    priority: args.priority,
+                    resources: args.resources,
+                    depends_on: args.depends_on,
+                    from,
+                },
+            )
+        }
+        Action::Link => link_task(data, &args),
         Action::Stop
         | Action::Pause
         | Action::Cancel
@@ -341,6 +386,59 @@ fn show_task(data: &Path, id: &str) -> Result<Value, String> {
     }))
 }
 
+fn board_tasks(data: &Path, done_limit: Option<usize>) -> Result<Value, String> {
+    if !data.exists() {
+        return Err(format!("数据目录不存在: {}", data.display()));
+    }
+    let board = crate::task_cli::board_data(data, done_limit.unwrap_or(10));
+    Ok(json!({"phase":"board","board":board}))
+}
+
+fn require_non_empty_update(args: &TaskArgs) -> Result<(), String> {
+    if args.priority.is_none() && args.resources.is_none() && args.depends_on.is_none() {
+        return Err(
+            "update 至少需要 priority/resources/depends_on 之一（可用空数组清空）".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
+    let id = require_task_id(args)?;
+    let kind = args
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("link 需要 kind")?;
+    let reference = args
+        .reference
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("link 需要 reference")?;
+    let task_id = crate::task_cli::link_task(
+        data,
+        id,
+        kind,
+        reference,
+        args.open.clone(),
+        args.label.clone(),
+    )?;
+    Ok(json!({
+        "phase":"linked",
+        "task_id": task_id,
+        "kind": kind,
+        "reference": reference,
+        "open": crate::task_cli::sanitize_open(
+            args.open
+                .clone()
+                .unwrap_or_else(|| format!("rumi task show {task_id}"))
+        ),
+        "label": args.label.clone().unwrap_or_else(|| format!("{kind}:{reference}")),
+    }))
+}
+
 fn request_mutating(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
     let route = resolve_task_route(
         CONNECTION.get().is_some(),
@@ -374,6 +472,7 @@ impl TaskToolRequest {
         match &mut self {
             TaskToolRequest::Create { from, .. }
             | TaskToolRequest::Continue { from, .. }
+            | TaskToolRequest::Update { from, .. }
             | TaskToolRequest::Control { from, .. } => {
                 if from.trim().is_empty() {
                     *from = owner;
@@ -559,6 +658,25 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
                 .map_err(|error| format!("续跑写出失败：{error}"))?;
             wait_simple_sys(client, &task_id, "continue").await
         }
+        TaskToolRequest::Update {
+            task_id,
+            priority,
+            resources,
+            depends_on,
+            from,
+        } => {
+            client
+                .send(ClientMsg::TaskUpdate {
+                    id: task_id.clone(),
+                    priority,
+                    resources,
+                    depends_on,
+                    from: Some(from),
+                })
+                .await
+                .map_err(|error| format!("更新调度写出失败：{error}"))?;
+            wait_simple_sys(client, &task_id, "update").await
+        }
         TaskToolRequest::Control {
             task_id,
             action,
@@ -606,6 +724,12 @@ mod tests {
     use crate::jobs::task::{self, StepStatus, TaskRecord, TaskStatus};
     use rumi_core::protocol::TaskAction;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    fn dispatch_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+    }
 
     fn sample_args(action: &str) -> Value {
         json!({ "action": action })
@@ -619,6 +743,7 @@ mod tests {
             (sample_args("fictional-action"), "未知 action"),
             (json!({"action":"create"}), "create 需要非空 text"),
             (json!({"action":"create","text":"   "}), "create 需要非空 text"),
+            (json!({"action":"update","task_id":"fictional-task"}), "update 至少需要"),
             (json!({"action":"show"}), "task_id 不能为空"),
             (json!({"action":"stop"}), "task_id 不能为空"),
             (
@@ -676,6 +801,7 @@ mod tests {
 
     #[test]
     fn create_and_control_route_to_dispatch_with_real_task_id() {
+        let _guard = dispatch_lock();
         let data = crate::test_util::scratch();
         let create_count = Arc::new(AtomicUsize::new(0));
         let control_count = Arc::new(AtomicUsize::new(0));
@@ -713,6 +839,7 @@ mod tests {
                 }))
             }
             TaskToolRequest::Continue { .. } => unreachable!(),
+            TaskToolRequest::Update { .. } => unreachable!(),
         }));
         let created = execute(
             &data,
@@ -739,6 +866,146 @@ mod tests {
         let _ = execute(&data, &json!({"action":"cancel","task_id":"fictional-task"})).unwrap();
         assert_eq!(control_count.load(Ordering::SeqCst), 2);
         clear_hub_dispatch();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn board_groups_rows_by_status_and_confirmation() {
+        let data = crate::test_util::scratch();
+        task::save(
+            &data,
+            &TaskRecord {
+                id: "fiction-ask".into(),
+                title: "need answer".into(),
+                status: TaskStatus::Blocked,
+                confirmation: Some(rumi_core::protocol::TaskConfirmation {
+                    withdrawn: false,
+                    step: 1,
+                    question: Default::default(),
+                    answer: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        task::save(
+            &data,
+            &TaskRecord {
+                id: "fiction-running".into(),
+                title: "running".into(),
+                status: TaskStatus::Running,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        task::save(
+            &data,
+            &TaskRecord {
+                id: "fiction-done-a".into(),
+                title: "done a".into(),
+                status: TaskStatus::Done,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        task::save(
+            &data,
+            &TaskRecord {
+                id: "fiction-done-b".into(),
+                title: "done b".into(),
+                status: TaskStatus::Done,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let value = execute(&data, &json!({"action":"board","done_limit":1})).unwrap();
+        assert_eq!(value["phase"], "board");
+        assert_eq!(value["board"]["need_answer"][0]["id"], "fiction-ask");
+        assert_eq!(value["board"]["running"][0]["id"], "fiction-running");
+        assert_eq!(value["board"]["done"].as_array().unwrap().len(), 1);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn update_routes_to_dispatch_and_rejects_empty_payload() {
+        let _guard = dispatch_lock();
+        let data = crate::test_util::scratch();
+        task::save(
+            &data,
+            &TaskRecord {
+                id: "fictional-task".into(),
+                source: task::TaskSource {
+                    from: "fiction-asker".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        install_hub_dispatch(Arc::new(move |request| match request {
+            TaskToolRequest::Update {
+                task_id,
+                priority,
+                resources,
+                depends_on,
+                from,
+            } => {
+                assert_eq!(task_id, "fictional-task");
+                assert_eq!(from, "fiction-asker");
+                assert_eq!(priority, Some(2));
+                assert_eq!(resources, Some(vec!["db".into()]));
+                assert_eq!(depends_on, Some(vec!["task-1".into()]));
+                Ok(json!({"task_id":"fictional-task","phase":"update"}))
+            }
+            _ => unreachable!(),
+        }));
+        let updated = execute(
+            &data,
+            &json!({
+                "action":"update",
+                "task_id":"fictional-task",
+                "priority":2,
+                "resources":["db"],
+                "depends_on":["task-1"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(updated["phase"], "update");
+        clear_hub_dispatch();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn link_persists_external_link() {
+        let data = crate::test_util::scratch();
+        task::save(
+            &data,
+            &TaskRecord {
+                id: "fictional-task".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let linked = execute(
+            &data,
+            &json!({
+                "action":"link",
+                "task_id":"fictional-task",
+                "kind":"pr",
+                "reference":"42",
+                "open":"https://github.com/example/repo/pull/42?token=secret",
+                "label":"PR-42"
+            }),
+        )
+        .unwrap();
+        assert_eq!(linked["phase"], "linked");
+        assert_eq!(
+            linked["open"],
+            "https://github.com/example/repo/pull/42"
+        );
+        let saved = task::load(&data, "fictional-task").unwrap();
+        assert_eq!(saved.external_links.len(), 1);
+        assert_eq!(saved.external_links[0].label, "PR-42");
         std::fs::remove_dir_all(data).unwrap();
     }
 }

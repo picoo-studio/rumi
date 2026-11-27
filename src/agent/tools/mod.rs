@@ -9,7 +9,6 @@
 //! GitHub、Teambition、DingTalk 以后在 [`builtin`] 里再 `register` 一个工具。
 
 pub(crate) mod aide;
-pub(crate) mod assign;
 pub(crate) mod devices;
 pub(crate) mod list;
 pub(crate) mod plan;
@@ -82,7 +81,6 @@ impl Registry {
 fn core_builtin() -> Registry {
     let mut reg = Registry::new();
     reg.register(devices::Devices);
-    reg.register(assign::Assign);
     reg.register(reach::Reach);
     reg.register(task::Task);
     reg.register(plan::Plan);
@@ -569,7 +567,6 @@ mod tests {
             .collect();
         let expected = HashSet::from([
             "rumi_devices",
-            "rumi_assign",
             "rumi_reach",
             "rumi_task",
             "rumi_plan",
@@ -617,7 +614,6 @@ mod tests {
         .map(|tool| tool.name().to_string())
         .collect();
         assert!(names.contains("rumi_devices"));
-        assert!(names.contains("rumi_assign"));
         assert!(names.contains("rumi_reach"));
         assert!(names.contains("rumi_task"));
         assert!(names.contains("rumi_task"));

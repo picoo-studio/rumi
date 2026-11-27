@@ -419,7 +419,7 @@ fn show(data: &Path, id: &str, json: bool) -> i32 {
 }
 
 #[derive(serde::Serialize)]
-struct BoardRow {
+pub(crate) struct BoardRow {
     id: String,
     title: String,
     executor: String,
@@ -431,14 +431,14 @@ struct BoardRow {
 }
 
 #[derive(serde::Serialize, Default)]
-struct Board {
+pub(crate) struct Board {
     need_answer: Vec<BoardRow>,
     running: Vec<BoardRow>,
     pending_acceptance: Vec<BoardRow>,
     done: Vec<BoardRow>,
 }
 
-fn board_row(record: &task::TaskRecord) -> BoardRow {
+pub(crate) fn board_row(record: &task::TaskRecord) -> BoardRow {
     let headline = if !record.progress_headline.trim().is_empty() {
         crate::agent::llm::one_line(record.progress_headline.trim())
     } else {
@@ -470,7 +470,7 @@ fn board_row(record: &task::TaskRecord) -> BoardRow {
     }
 }
 
-fn board(data: &Path, done_limit: usize, json: bool) -> i32 {
+pub(crate) fn board_data(data: &Path, done_limit: usize) -> Board {
     let mut recs = task::list(data);
     recs.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
     let mut board = Board::default();
@@ -494,6 +494,11 @@ fn board(data: &Path, done_limit: usize, json: bool) -> i32 {
             _ => board.pending_acceptance.push(row),
         }
     }
+    board
+}
+
+fn board(data: &Path, done_limit: usize, json: bool) -> i32 {
+    let board = board_data(data, done_limit);
     if json {
         return print_json(&board);
     }
@@ -536,36 +541,55 @@ fn board(data: &Path, done_limit: usize, json: bool) -> i32 {
     0
 }
 
-fn link(data: &Path, id: &str, opts: &Opts) -> i32 {
-    let Some(task_id) = resolve_task_id(data, id) else {
-        return fail(format!("没有任务 {id}"));
+pub(crate) fn link_task(
+    data: &Path,
+    id: &str,
+    kind: &str,
+    reference: &str,
+    open: Option<String>,
+    label: Option<String>,
+) -> Result<String, String> {
+    let task_id = resolve_task_id(data, id).ok_or_else(|| format!("没有任务 {id}"))?;
+    let kind = kind.trim();
+    if kind.is_empty() {
+        return Err("link 需要 kind".into());
+    }
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return Err("link 需要 ref".into());
+    }
+    let link = rumi_core::protocol::TaskExternalLink {
+        kind: kind.to_string(),
+        r#ref: reference.to_string(),
+        open: sanitize_open(open.unwrap_or_else(|| format!("rumi task show {task_id}"))),
+        label: label.unwrap_or_else(|| format!("{kind}:{reference}")),
     };
+    task::add_external_link(data, &task_id, link)
+        .map_err(|error| error.to_string())
+        .map(|_| task_id)
+}
+
+fn link(data: &Path, id: &str, opts: &Opts) -> i32 {
     let Some(kind) = opts.link_kind.as_ref() else {
         return fail("link 需要 --kind");
     };
     let Some(reference) = opts.link_ref.as_ref() else {
         return fail("link 需要 --ref");
     };
-    let link = rumi_core::protocol::TaskExternalLink {
-        kind: kind.clone(),
-        r#ref: reference.clone(),
-        open: sanitize_open(
-            opts.link_url
-                .clone()
-                .unwrap_or_else(|| format!("rumi task show {task_id}")),
-        ),
-        label: opts
-            .link_label
-            .clone()
-            .unwrap_or_else(|| format!("{}:{}", kind, reference)),
-    };
-    match task::add_external_link(data, &task_id, link) {
-        Ok(()) => show(data, id, opts.json),
+    match link_task(
+        data,
+        id,
+        kind,
+        reference,
+        opts.link_url.clone(),
+        opts.link_label.clone(),
+    ) {
+        Ok(_) => show(data, id, opts.json),
         Err(error) => fail(error),
     }
 }
 
-fn sanitize_open(open: String) -> String {
+pub(crate) fn sanitize_open(open: String) -> String {
     let Some((base, query)) = open.split_once('?') else {
         return open;
     };

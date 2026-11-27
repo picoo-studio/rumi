@@ -685,6 +685,20 @@ impl Inner {
                     "note": "已向该任务追加指令，尚未完成"
                 }))
             }
+            crate::agent::tools::task::TaskToolRequest::Update {
+                task_id,
+                priority,
+                resources,
+                depends_on,
+                from,
+            } => {
+                self.update_task(&from, &task_id, priority, resources, depends_on)?;
+                Ok(serde_json::json!({
+                    "task_id": task_id,
+                    "phase": "update",
+                    "note": "任务调度信息已更新"
+                }))
+            }
             crate::agent::tools::task::TaskToolRequest::Control {
                 task_id,
                 action,

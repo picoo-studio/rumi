@@ -71,15 +71,14 @@ impl Tool for Devices {
     }
 
     fn description(&self) -> &'static str {
-        "List devices and probe connectivity on the current Rumi hub. list returns exact targets; ping waits for a receipt."
+        "List exact device targets on the current Rumi hub. Use rumi_reach to probe connectivity."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type":"object","additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["list","ping"]},
-                "target":{"type":"string","description":"Copy an exact target from list for ping"}
+                "action":{"type":"string","enum":["list"]}
             },
             "required":["action"]
         })
@@ -88,24 +87,13 @@ impl Tool for Devices {
     fn call(&self, args: &Value) -> Result<Value, String> {
         let args: DeviceArgs = serde_json::from_value(args.clone())
             .map_err(|error| format!("设备工具参数无效：{error}"))?;
-        match args.action {
-            DeviceAction::List => {
-                if !args.target.is_empty() || !args.text.is_empty() {
-                    return Err("list 不接受 target/text 参数".into());
-                }
-                list_devices()
-            }
-            DeviceAction::Ping => {
-                if args.target.trim().is_empty() {
-                    return Err("ping 缺少 target；请从 list 复制精确目标".into());
-                }
-                if !args.text.is_empty() {
-                    return Err("ping 不接受 text 参数".into());
-                }
-                ping_device(&args.target)
-            }
-            DeviceAction::Assign => Err("派发请改用 rumi_assign".into()),
+        if args.action != DeviceAction::List {
+            return Err("rumi_devices 仅支持 list；探针请改用 rumi_reach".into());
         }
+        if !args.target.is_empty() || !args.text.is_empty() {
+            return Err("list 不接受 target/text 参数".into());
+        }
+        list_devices()
     }
 }
 
@@ -122,14 +110,6 @@ pub(crate) fn ping_device(target: &str) -> Result<Value, String> {
         action: DeviceAction::Ping,
         target: target.trim().to_string(),
         text: String::new(),
-    })
-}
-
-pub(crate) fn assign_device(target: &str, text: &str) -> Result<Value, String> {
-    request_with_route(DeviceArgs {
-        action: DeviceAction::Assign,
-        target: target.trim().to_string(),
-        text: text.trim().to_string(),
     })
 }
 
@@ -517,12 +497,16 @@ mod tests {
     }
 
     #[test]
-    fn devices_rejects_assign_and_tunnel_actions() {
+    fn devices_rejects_non_list_actions() {
         let tool = Devices;
+        let ping = tool
+            .call(&json!({"action":"ping","target":"fictional"}))
+            .unwrap_err();
+        assert_eq!(ping, "rumi_devices 仅支持 list；探针请改用 rumi_reach");
         let assign = tool
             .call(&json!({"action":"assign","target":"fictional","text":"do"}))
             .unwrap_err();
-        assert_eq!(assign, "派发请改用 rumi_assign");
+        assert_eq!(assign, "rumi_devices 仅支持 list；探针请改用 rumi_reach");
         let tunnel = tool
             .call(&json!({"action":"tunnel_connect","target":"fictional","local_port":22,"remote_port":22}))
             .unwrap_err();
