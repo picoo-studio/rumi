@@ -1,7 +1,9 @@
 use super::*;
 use axum::{body::Bytes, extract::OriginalUri, http::StatusCode, routing::post, Router};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{sync::mpsc, task::JoinHandle};
+use tokio_tungstenite::accept_async;
+use tokio_tungstenite::tungstenite::Message;
+use futures_util::StreamExt;
 
 struct Fixture(PathBuf);
 
@@ -22,7 +24,9 @@ impl Fixture {
             &path,
             json!({
                 "url": url, "workspace": "fictional-workspace", "tenant": "fictional-tenant",
-                "portfolio": "fictional-portfolio", "key_file": "key.json"
+                "portfolio": "fictional-portfolio",
+                "portfolio_version": "PVC_fictional_version",
+                "key_file": "key.json"
             })
             .to_string(),
         )
@@ -144,7 +148,7 @@ async fn manual_continue_aide_sends_to_original_transport_and_reads_only_new_con
         Err(Error::InvalidRequest(_))
     ));
     client
-        .remember_transport("fictional-session", &ws.url)
+        .remember_transport("fictional-session", Some(&ws.url))
         .unwrap();
     for open in [String::new(), ws.url.clone()] {
         sent.store(false, Ordering::SeqCst);
@@ -155,9 +159,9 @@ async fn manual_continue_aide_sends_to_original_transport_and_reads_only_new_con
         );
         let observe = async {
             let frame = ws.frame().await;
-            assert_eq!(frame["type"], "chat:prompt");
+            assert_eq!(frame["payload"]["type"], "chat:prompt");
             assert_eq!(
-                frame["payload"]["text"],
+                frame["payload"]["payload"]["message_content"][0]["displayText"],
                 "fictional previous → fictional input"
             );
             sent.store(true, Ordering::SeqCst);
@@ -187,40 +191,9 @@ impl WsGateway {
         let task = tokio::spawn(async move {
             for _ in 0..count {
                 let (stream, _) = listener.accept().await.unwrap();
-                let mut stream = stream;
-                let mut request = Vec::new();
-                let mut chunk = [0u8; 256];
-                while request.windows(4).all(|window| window != b"\r\n\r\n") {
-                    let read = stream.read(&mut chunk).await.unwrap();
-                    if read == 0 {
-                        return;
-                    }
-                    request.extend_from_slice(&chunk[..read]);
-                }
-                let text = std::str::from_utf8(&request).unwrap();
-                let key = text
-                    .lines()
-                    .find_map(|line| {
-                        line.split_once(':').and_then(|(name, value)| {
-                            (name.eq_ignore_ascii_case("Sec-WebSocket-Key")).then(|| value.trim())
-                        })
-                    })
-                    .unwrap();
-                let mut input = key.to_string();
-                input.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-                let accept = base64_encode(
-                    ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, input.as_bytes())
-                        .as_ref(),
-                );
-                let response = format!(
-                    "HTTP/1.1 101 Switching Protocols\r\n\
-Upgrade: websocket\r\n\
-Connection: Upgrade\r\n\
-Sec-WebSocket-Accept: {accept}\r\n\r\n"
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
-                if let Some(frame) = read_text_frame(&mut stream).await {
-                    let value: Value = serde_json::from_slice(&frame).unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                if let Some(Ok(Message::Text(frame))) = socket.next().await {
+                    let value: Value = serde_json::from_str(&frame).unwrap();
                     tx.send(value).await.unwrap();
                 }
             }
@@ -240,71 +213,6 @@ impl Drop for WsGateway {
     fn drop(&mut self) {
         self.task.abort();
     }
-}
-
-async fn read_text_frame(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
-    let mut head = [0u8; 2];
-    stream.read_exact(&mut head).await.ok()?;
-    if head[0] & 0x0f != 0x1 {
-        return None;
-    }
-    let masked = head[1] & 0x80 != 0;
-    let mut len = (head[1] & 0x7f) as usize;
-    if len == 126 {
-        let mut ext = [0u8; 2];
-        stream.read_exact(&mut ext).await.ok()?;
-        len = u16::from_be_bytes(ext) as usize;
-    } else if len == 127 {
-        let mut ext = [0u8; 8];
-        stream.read_exact(&mut ext).await.ok()?;
-        len = u64::from_be_bytes(ext) as usize;
-    }
-    let mut mask = [0u8; 4];
-    if masked {
-        stream.read_exact(&mut mask).await.ok()?;
-    }
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).await.ok()?;
-    if masked {
-        for (idx, byte) in payload.iter_mut().enumerate() {
-            *byte ^= mask[idx % 4];
-        }
-    }
-    Some(payload)
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut index = 0usize;
-    while index + 3 <= bytes.len() {
-        let chunk = ((bytes[index] as u32) << 16)
-            | ((bytes[index + 1] as u32) << 8)
-            | bytes[index + 2] as u32;
-        out.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
-        out.push(TABLE[((chunk >> 6) & 0x3f) as usize] as char);
-        out.push(TABLE[(chunk & 0x3f) as usize] as char);
-        index += 3;
-    }
-    match bytes.len() - index {
-        1 => {
-            let chunk = (bytes[index] as u32) << 16;
-            out.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
-            out.push('=');
-            out.push('=');
-        }
-        2 => {
-            let chunk = ((bytes[index] as u32) << 16) | ((bytes[index + 1] as u32) << 8);
-            out.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
-            out.push(TABLE[((chunk >> 6) & 0x3f) as usize] as char);
-            out.push('=');
-        }
-        _ => {}
-    }
-    out
 }
 
 #[tokio::test]
@@ -395,17 +303,15 @@ async fn aide_native_card_mocks_registered_create_send_read_answer_stop_without_
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (tx, mut requests) = mpsc::channel(10);
-    let magic_link = ws.url.clone();
     let router = Router::new().route(
         "/v3/max/orca/public/session/:method",
         post(move |uri: OriginalUri| {
             let tx = tx.clone();
-            let magic_link = magic_link.clone();
             async move {
                 let path = uri.0.path().to_string();
                 tx.send(path.clone()).await.unwrap();
                 let data = if path.ends_with("/createSession") {
-                    json!({"sessionId":"fictional-session","magicLink":magic_link})
+                    json!({"sessionId":"fictional-session","status":"IDLE"})
                 } else if path.ends_with("/listWorkspaceSessions") {
                     json!({"sessions":[{"sessionId":"fictional-session","status":"IDLE"}],"total":1})
                         } else if path.ends_with("/getChatMessageHistory") {
@@ -433,7 +339,9 @@ async fn aide_native_card_mocks_registered_create_send_read_answer_stop_without_
         config.join("aide.json"),
         json!({
             "url":url, "workspace":"fictional", "tenant":"fictional",
-            "portfolio":"fictional", "key_file":"key.json"
+            "portfolio":"fictional",
+            "portfolio_version":"PVC_fictional_version",
+            "key_file":"key.json"
         })
         .to_string(),
     )
@@ -449,6 +357,7 @@ async fn aide_native_card_mocks_registered_create_send_read_answer_stop_without_
             ])
             .env("HOME", &home)
             .env("RUMI_TEST_AIDE_NATIVE_CARD", "1")
+            .env("RUMI_TEST_AIDE_WS_URL", &ws.url)
             .kill_on_drop(true)
             .output(),
     )
@@ -475,19 +384,30 @@ async fn aide_native_card_mocks_registered_create_send_read_answer_stop_without_
             "getChatMessageHistory"
         ]
     );
-    for frame in [
-        json!({"type":"chat:prompt","payload":{"text":"fictional prompt"}}),
-        json!({"type":"chat:answer","payload":{"text":"fictional answer"}}),
-        json!({"type":"chat:interrupt","payload":{}}),
-    ] {
-        assert_eq!(ws.frame().await, frame);
-    }
+    let prompt = ws.frame().await;
+    assert_eq!(prompt["kind"], "request");
+    assert_eq!(prompt["payload"]["type"], "chat:prompt");
+    assert_eq!(
+        prompt["payload"]["payload"]["message_content"][0]["displayText"],
+        "fictional prompt"
+    );
+    let answer = ws.frame().await;
+    assert_eq!(answer["kind"], "request");
+    assert_eq!(answer["payload"]["type"], "chat:answer");
+    assert_eq!(
+        answer["payload"]["payload"]["message_content"][0]["answer"],
+        "fictional answer"
+    );
+    let interrupt = ws.frame().await;
+    assert_eq!(interrupt["kind"], "request");
+    assert_eq!(interrupt["payload"]["type"], "chat:interrupt");
 }
 
 #[test]
 #[ignore = "isolated child of the native AIDE card mock"]
 fn aide_native_card_child() {
     assert_eq!(std::env::var("RUMI_TEST_AIDE_NATIVE_CARD").unwrap(), "1");
+    let ws_url = std::env::var("RUMI_TEST_AIDE_WS_URL").unwrap();
     let mut calls = Vec::new();
     let mut call = |arguments: Value| {
         let request = json!({"toolName":"rumi_aide","arguments":arguments});
@@ -523,9 +443,8 @@ fn aide_native_card_child() {
             .session_id,
         "fictional-session"
     );
-    let link = created["magic_link"].as_str().unwrap();
     assert_eq!(
-        call(json!({"action":"send","magic_link":link,"text":"fictional prompt"}))["sent"],
+        call(json!({"action":"send","magic_link":ws_url.clone(),"text":"fictional prompt"}))["sent"],
         true
     );
     let read = call(json!({"action":"get","session_id":created["session_id"],"since":0}));
@@ -541,11 +460,11 @@ fn aide_native_card_child() {
         "conclusion":"fictional result"
     }));
     assert_eq!(
-        call(json!({"action":"answer","magic_link":link,"text":"fictional answer"}))["answered"],
+        call(json!({"action":"answer","magic_link":ws_url.clone(),"text":"fictional answer"}))["answered"],
         true
     );
     assert_eq!(
-        call(json!({"action":"stop","magic_link":link}))["stopped"],
+        call(json!({"action":"stop","magic_link":ws_url.clone()}))["stopped"],
         true
     );
     assert_eq!(calls.len(), 9);
@@ -563,7 +482,7 @@ fn aide_native_card_child() {
 }
 
 #[tokio::test]
-async fn aide_create_session_sends_portfolio_and_parses_magic_link() {
+async fn aide_create_session_sends_scenario_and_portfolio_version() {
     let fixture = Fixture::new();
     let mut gateway = Gateway::new(
         StatusCode::OK,
@@ -577,15 +496,23 @@ async fn aide_create_session_sends_portfolio_and_parses_magic_link() {
         .await
         .unwrap();
     assert_eq!(created.session_id, "fictional-session");
-    assert_eq!(created.magic_link, "ws://127.0.0.1:1/fictional");
+    assert_eq!(
+        created.magic_link.as_deref(),
+        Some("ws://127.0.0.1:1/fictional")
+    );
     assert_eq!(created.extra["status"], "CREATED");
     let (path, _, body) = gateway.request().await;
     assert_eq!(path, "/v3/max/orca/public/session/createSession");
     assert_eq!(
         serde_json::from_slice::<Value>(&body).unwrap(),
         json!({
-            "request": {"workspaceCode":"fictional-workspace","portfolioCode":"fictional-portfolio","title":"Fictional Session"},
-            "context": {"workspaceCode":"fictional-workspace","tenantCode":"fictional-tenant"}
+            "request": {
+                "workspaceCode":"fictional-workspace",
+                "scenario":"code",
+                "portfolioVersionCode":"PVC_fictional_version",
+                "title":"Fictional Session"
+            },
+            "context": {"tenantCode":"fictional-tenant"}
         })
     );
 }
@@ -605,7 +532,10 @@ async fn aide_create_session_accepts_nested_session_shape_and_wss_link() {
         .await
         .unwrap();
     assert_eq!(created.session_id, "fictional-session");
-    assert_eq!(created.magic_link, "wss://example.test/fictional");
+    assert_eq!(
+        created.magic_link.as_deref(),
+        Some("wss://example.test/fictional")
+    );
     assert_eq!(created.extra["status"], "IDLE");
 }
 
@@ -624,7 +554,10 @@ async fn aide_create_session_accepts_snake_case_shape() {
         .await
         .unwrap();
     assert_eq!(created.session_id, "fictional-session");
-    assert_eq!(created.magic_link, "wss://example.test/fictional");
+    assert_eq!(
+        created.magic_link.as_deref(),
+        Some("wss://example.test/fictional")
+    );
     assert_eq!(created.extra["status"], "IDLE");
 }
 
@@ -643,7 +576,10 @@ async fn aide_create_session_accepts_split_session_and_open_link() {
         .await
         .unwrap();
     assert_eq!(created.session_id, "fictional-session");
-    assert_eq!(created.magic_link, "wss://example.test/fictional");
+    assert_eq!(
+        created.magic_link.as_deref(),
+        Some("wss://example.test/fictional")
+    );
 }
 
 #[tokio::test]
@@ -661,11 +597,14 @@ async fn aide_create_session_accepts_open_link_outside_data() {
         .await
         .unwrap();
     assert_eq!(created.session_id, "fictional-session");
-    assert_eq!(created.magic_link, "wss://example.test/fictional");
+    assert_eq!(
+        created.magic_link.as_deref(),
+        Some("wss://example.test/fictional")
+    );
 }
 
 #[tokio::test]
-async fn aide_create_session_reports_missing_magic_link() {
+async fn aide_create_session_accepts_missing_magic_link() {
     let fixture = Fixture::new();
     let gateway = Gateway::new(
         StatusCode::OK,
@@ -673,14 +612,36 @@ async fn aide_create_session_reports_missing_magic_link() {
         Duration::ZERO,
     )
     .await;
-    let error = fixture
+    let created = fixture
         .client(&gateway.url)
         .create_session("Fictional Session")
         .await
-        .unwrap_err();
+        .unwrap();
+    assert_eq!(created.session_id, "fictional-session");
+    assert_eq!(created.magic_link, None);
+}
+
+#[tokio::test]
+async fn aide_create_session_requires_portfolio_version() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("aide-no-pvc.json");
+    std::fs::write(
+        &path,
+        json!({
+            "url": "https://aide.example.test",
+            "workspace": "fictional-workspace",
+            "tenant": "fictional-tenant",
+            "portfolio": "fictional-portfolio",
+            "key_file": "key.json"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let client = Client::new(Config::from_file(&path).unwrap(), Duration::from_secs(2)).unwrap();
+    let error = client.create_session("Fictional Session").await.unwrap_err();
     assert_eq!(
         error,
-        Error::InvalidRequest("missing magic_link in create response")
+        Error::InvalidRequest("portfolio_version (portfolioVersionCode) is required for scenario=code")
     );
 }
 
@@ -707,34 +668,51 @@ async fn aide_websocket_writes_prompt_answer_and_interrupt() {
     let mut prompt = WsGateway::new().await;
     fixture
         .client("https://aide.invalid")
-        .send_prompt(&prompt.url, "fictional prompt")
+        .send_prompt_with_magic_link(&prompt.url, "fictional prompt")
         .await
         .unwrap();
+    let prompt_frame = prompt.frame().await;
+    assert_eq!(prompt_frame["kind"], "request");
+    assert_eq!(prompt_frame["payload"]["type"], "chat:prompt");
     assert_eq!(
-        prompt.frame().await,
-        json!({"type":"chat:prompt","payload":{"text":"fictional prompt"}})
+        prompt_frame["payload"]["payload"]["message_content"][0]["displayText"],
+        "fictional prompt"
     );
 
     let mut answer = WsGateway::new().await;
     fixture
         .client("https://aide.invalid")
-        .send_answer(&answer.url, "fictional answer")
+        .send_answer_with_magic_link(&answer.url, "fictional answer")
         .await
         .unwrap();
+    let answer_frame = answer.frame().await;
+    assert_eq!(answer_frame["kind"], "request");
+    assert_eq!(answer_frame["payload"]["type"], "chat:answer");
     assert_eq!(
-        answer.frame().await,
-        json!({"type":"chat:answer","payload":{"text":"fictional answer"}})
+        answer_frame["payload"]["payload"]["message_content"][0]["answer"],
+        "fictional answer"
     );
 
     let mut stop = WsGateway::new().await;
     fixture
         .client("https://aide.invalid")
-        .interrupt(&stop.url)
+        .interrupt_with_magic_link(&stop.url)
         .await
         .unwrap();
+    let stop_frame = stop.frame().await;
+    assert_eq!(stop_frame["kind"], "request");
+    assert_eq!(stop_frame["payload"]["type"], "chat:interrupt");
+}
+
+#[test]
+fn aide_workspace_magic_link_url_uses_wss_workspace_path() {
+    let fixture = Fixture::new();
+    let client = fixture.client("https://api.example.test");
+    let url = client.workspace_magic_link_url().unwrap();
+    assert_eq!(url.scheme(), "wss");
     assert_eq!(
-        stop.frame().await,
-        json!({"type":"chat:interrupt","payload":{}})
+        url.as_str(),
+        "wss://api.example.test/v3/max/magic-link/ws/workspaces/fictional-workspace"
     );
 }
 

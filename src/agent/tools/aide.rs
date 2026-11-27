@@ -10,7 +10,9 @@ pub struct Aide;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
     List {
+        #[serde(default = "default_page")]
         page: u32,
+        #[serde(default = "default_list_size")]
         size: u32,
     },
     Create {
@@ -18,6 +20,7 @@ pub(crate) enum Action {
     },
     Get {
         session_id: String,
+        #[serde(default)]
         since: u64,
     },
     Bind {
@@ -30,19 +33,30 @@ pub(crate) enum Action {
     },
     History {
         session_id: String,
+        #[serde(default = "default_page")]
         page: u32,
+        #[serde(default = "default_history_size")]
         size: u32,
     },
     Send {
-        magic_link: String,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        magic_link: Option<String>,
         text: String,
     },
     Answer {
-        magic_link: String,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        magic_link: Option<String>,
         text: String,
     },
     Stop {
-        magic_link: String,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        magic_link: Option<String>,
     },
 }
 
@@ -68,19 +82,22 @@ impl Tool for Aide {
                 "task_id":{"type":"string"},
                 "conclusion":{"type":"string"},
                 "document_paths":{"type":"array","items":{"type":"string"}},
-                "magic_link":{"type":"string","description":"Use the exact magic_link returned by create; do not print it in chat."},
+                "magic_link":{"type":"string","description":"兼容字段：仅接受 ws/wss 发送通道；不要传 AIDE 页面 https 链接。"},
                 "text":{"type":"string"}
             },
             "required":["action"],
             "additionalProperties":false,
             "oneOf":[
-                {"properties":{"action":{"const":"list"},"size":{"maximum":100}},"required":["page","size"]},
+                {"properties":{"action":{"const":"list"},"size":{"maximum":100}}},
                 {"properties":{"action":{"const":"create"}},"required":["title"]},
-                {"properties":{"action":{"const":"get"}},"required":["session_id","since"]},
+                {"properties":{"action":{"const":"get"}},"required":["session_id"]},
                 {"properties":{"action":{"const":"bind"}},"required":["task_id","session_id"]},
-                {"properties":{"action":{"const":"history"}},"required":["session_id","page","size"]},
+                {"properties":{"action":{"const":"history"}},"required":["session_id"]},
+                {"properties":{"action":{"const":"send"}},"required":["session_id","text"]},
                 {"properties":{"action":{"const":"send"}},"required":["magic_link","text"]},
+                {"properties":{"action":{"const":"answer"}},"required":["session_id","text"]},
                 {"properties":{"action":{"const":"answer"}},"required":["magic_link","text"]},
+                {"properties":{"action":{"const":"stop"}},"required":["session_id"]},
                 {"properties":{"action":{"const":"stop"}},"required":["magic_link"]}
             ]
         })
@@ -141,7 +158,7 @@ pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, cr
         }
         Action::Create { title } => {
             let session = client.create_session(&title).await?;
-            Ok(json!({"session_id":session.session_id,"magic_link":session.magic_link}))
+            Ok(json!({"session_id":session.session_id}))
         }
         Action::Get { session_id, since } => client.get_aide_session(&session_id, since).await,
         Action::Bind { .. } => Err(crate::aide::Error::InvalidRequest(
@@ -157,19 +174,83 @@ pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, cr
                 .await?;
             Ok(json!({"messages":history.messages,"total":history.total}))
         }
-        Action::Send { magic_link, text } => {
-            client.send_prompt(&magic_link, &text).await?;
+        Action::Send {
+            session_id,
+            magic_link,
+            text,
+        } => {
+            if let Some(session_id) = non_empty(session_id) {
+                client.send_prompt(&session_id, &text).await?;
+            } else {
+                let magic_link = validated_magic_link(magic_link)?;
+                client.send_prompt_with_magic_link(&magic_link, &text).await?;
+            }
             Ok(json!({"sent":true}))
         }
-        Action::Answer { magic_link, text } => {
-            client.send_answer(&magic_link, &text).await?;
+        Action::Answer {
+            session_id,
+            magic_link,
+            text,
+        } => {
+            if let Some(session_id) = non_empty(session_id) {
+                client.send_answer(&session_id, &text).await?;
+            } else {
+                let magic_link = validated_magic_link(magic_link)?;
+                client.send_answer_with_magic_link(&magic_link, &text).await?;
+            }
             Ok(json!({"answered":true}))
         }
-        Action::Stop { magic_link } => {
-            client.interrupt(&magic_link).await?;
+        Action::Stop {
+            session_id,
+            magic_link,
+        } => {
+            if let Some(session_id) = non_empty(session_id) {
+                client.interrupt(&session_id).await?;
+            } else {
+                let magic_link = validated_magic_link(magic_link)?;
+                client.interrupt_with_magic_link(&magic_link).await?;
+            }
             Ok(json!({"stopped":true}))
         }
     }
+}
+
+fn default_page() -> u32 {
+    1
+}
+
+fn default_list_size() -> u32 {
+    20
+}
+
+fn default_history_size() -> u32 {
+    50
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn validated_magic_link(value: Option<String>) -> Result<String, crate::aide::Error> {
+    let Some(value) = non_empty(value) else {
+        return Err(crate::aide::Error::InvalidRequest(
+            "send/answer/stop needs session_id or magic_link",
+        ));
+    };
+    if value.starts_with("http://") || value.starts_with("https://") {
+        return Err(crate::aide::Error::InvalidRequest(
+            "不要把 AIDE 页面链接当作发送通道，请传 session_id",
+        ));
+    }
+    if !value.starts_with("ws://") && !value.starts_with("wss://") {
+        return Err(crate::aide::Error::InvalidRequest(
+            "magic_link must be ws/wss",
+        ));
+    }
+    Ok(value)
 }
 
 fn bind_session(
@@ -207,9 +288,52 @@ mod tests {
                 ..
             }
         ));
-        assert!(serde_json::from_value::<Action>(json!({
-            "action":"history","session_id":"fictional-session","page":1
+    }
+
+    #[test]
+    fn list_get_history_use_defaults() {
+        let list: Action = serde_json::from_value(json!({"action":"list"})).unwrap();
+        assert!(matches!(
+            list,
+            Action::List {
+                page: 1,
+                size: 20
+            }
+        ));
+
+        let get: Action = serde_json::from_value(json!({
+            "action":"get","session_id":"fictional-session"
         }))
-        .is_err());
+        .unwrap();
+        assert!(matches!(
+            get,
+            Action::Get {
+                since: 0,
+                session_id: _
+            }
+        ));
+
+        let history: Action = serde_json::from_value(json!({
+            "action":"history","session_id":"fictional-session"
+        }))
+        .unwrap();
+        assert!(matches!(
+            history,
+            Action::History {
+                page: 1,
+                size: 50,
+                session_id: _
+            }
+        ));
+    }
+
+    #[test]
+    fn magic_link_rejects_https_page_link() {
+        let error = validated_magic_link(Some("https://aide.example.test/session".to_string()))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            crate::aide::Error::InvalidRequest("不要把 AIDE 页面链接当作发送通道，请传 session_id")
+        );
     }
 }

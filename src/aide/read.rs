@@ -116,10 +116,15 @@ fn summarize(
                 }
             }
             Some("ai_message") => {
-                last_message = event["message"].as_str();
+                last_message = extract_message(event);
             }
             Some("ai_question") => question = event.clone(),
-            Some("status_bar") if event["exceeded_upper_limit"] == true => limit = true,
+            Some("status_bar")
+                if event["exceeded_upper_limit"] == true
+                    || event["sub_type"] == "exceeded_upper_limit" =>
+            {
+                limit = true
+            }
             Some("error") => failed = true,
             _ => {}
         }
@@ -135,7 +140,7 @@ fn summarize(
     if !effective.starts_with("AWAITING_") {
         question = Value::Null;
     }
-    let history_pending = !caught_up || (status == "IDLE" && last_state != Some("IDLE"));
+    let history_pending = !caught_up || status != "IDLE";
     let last_seq = events
         .iter()
         .map(|event| event["timestamp"].as_u64().unwrap())
@@ -158,6 +163,20 @@ fn summarize(
     });
     if window.omitted > 0 {
         body["events_note"] = json!("仅保留最近增量；更早事件已省略。可用 since/last_seq 续读。");
+    }
+
+    fn extract_message(event: &Value) -> Option<&str> {
+        event["message"]
+            .as_str()
+            .or_else(|| {
+                event["ops"].as_array().and_then(|ops| {
+                    ops.iter().find_map(|op| {
+                        (op["op"] == "set" && op["path"] == "/message")
+                            .then(|| op["value"].as_str())
+                            .flatten()
+                    })
+                })
+            })
     }
     Ok(body)
 }
@@ -295,5 +314,36 @@ mod tests {
         assert_eq!(out["events"][0]["message"], "fictional-mid");
         assert_eq!(out["events"][1]["message"], "fictional-new");
         assert!(out.get("events_note").is_none());
+    }
+
+    #[test]
+    fn summarize_reads_ai_message_from_ops() {
+        let events = vec![json!({
+            "type":"ai_message",
+            "timestamp":10,
+            "ops":[{"op":"set","path":"/message","value":"fictional-from-ops"}]
+        })];
+        let out = summarize(session(), &[history(&events)], 0, true).unwrap();
+        assert_eq!(out["last_ai_message"], "fictional-from-ops");
+    }
+
+    #[test]
+    fn summarize_idle_caught_up_without_state_is_not_pending() {
+        let events = vec![event(10, "fictional-only-message")];
+        let out = summarize(session(), &[history(&events)], 0, true).unwrap();
+        assert_eq!(out["history_pending"], false);
+    }
+
+    #[test]
+    fn summarize_status_bar_sub_type_marks_limit_reached() {
+        let events = vec![json!({
+            "type":"status_bar",
+            "timestamp":10,
+            "status":"done",
+            "sub_type":"exceeded_upper_limit"
+        })];
+        let out = summarize(session(), &[history(&events)], 0, true).unwrap();
+        assert_eq!(out["effective_state"], "LIMIT_REACHED");
+        assert_eq!(out["limit_reached"], true);
     }
 }

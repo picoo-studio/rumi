@@ -8,9 +8,20 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
         }
         Ok(Action::LegacySend(legacy)) => crate::client::send::entry(&legacy).await,
         Ok(Action::Create { title, as_json }) => run_create(&title, as_json).await,
-        Ok(Action::Send { magic_link, text }) => run_send(&magic_link, &text).await,
-        Ok(Action::Answer { magic_link, text }) => run_answer(&magic_link, &text).await,
-        Ok(Action::Stop { magic_link }) => run_stop(&magic_link).await,
+        Ok(Action::Send {
+            session_id,
+            magic_link,
+            text,
+        }) => run_send(session_id.as_deref(), magic_link.as_deref(), &text).await,
+        Ok(Action::Answer {
+            session_id,
+            magic_link,
+            text,
+        }) => run_answer(session_id.as_deref(), magic_link.as_deref(), &text).await,
+        Ok(Action::Stop {
+            session_id,
+            magic_link,
+        }) => run_stop(session_id.as_deref(), magic_link.as_deref()).await,
         Err(message) => {
             eprintln!("rumi aide: {message}");
             2
@@ -22,9 +33,20 @@ enum Action {
     Help,
     LegacySend(Vec<String>),
     Create { title: String, as_json: bool },
-    Send { magic_link: String, text: String },
-    Answer { magic_link: String, text: String },
-    Stop { magic_link: String },
+    Send {
+        session_id: Option<String>,
+        magic_link: Option<String>,
+        text: String,
+    },
+    Answer {
+        session_id: Option<String>,
+        magic_link: Option<String>,
+        text: String,
+    },
+    Stop {
+        session_id: Option<String>,
+        magic_link: Option<String>,
+    },
 }
 
 fn parse(args: &[String]) -> Result<Action, String> {
@@ -78,11 +100,19 @@ fn parse_create(args: &[String]) -> Result<Action, String> {
 }
 
 fn parse_send_like(args: &[String], send: bool) -> Result<Action, String> {
+    let mut session_id = None;
     let mut magic_link = None;
     let mut text = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--session-id" => {
+                session_id = Some(
+                    it.next()
+                        .ok_or_else(|| "缺少 --session-id 值".to_string())?
+                        .to_string(),
+                );
+            }
             "--magic-link" => {
                 magic_link = Some(
                     it.next()
@@ -104,24 +134,42 @@ fn parse_send_like(args: &[String], send: bool) -> Result<Action, String> {
             other => return Err(format!("未知参数 {other}")),
         }
     }
-    let magic_link = magic_link
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| "缺少 --magic-link".to_string())?;
     let text = text
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| "缺少 --text".to_string())?;
+    let session_id = session_id.filter(|value| !value.trim().is_empty());
+    let magic_link = magic_link.filter(|value| !value.trim().is_empty());
+    if session_id.is_none() && magic_link.is_none() {
+        return Err("send/answer 需要 --session-id 或 --magic-link".to_string());
+    }
     if send {
-        Ok(Action::Send { magic_link, text })
+        Ok(Action::Send {
+            session_id,
+            magic_link,
+            text,
+        })
     } else {
-        Ok(Action::Answer { magic_link, text })
+        Ok(Action::Answer {
+            session_id,
+            magic_link,
+            text,
+        })
     }
 }
 
 fn parse_stop(args: &[String]) -> Result<Action, String> {
+    let mut session_id = None;
     let mut magic_link = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--session-id" => {
+                session_id = Some(
+                    it.next()
+                        .ok_or_else(|| "缺少 --session-id 值".to_string())?
+                        .to_string(),
+                );
+            }
             "--magic-link" => {
                 magic_link = Some(
                     it.next()
@@ -136,10 +184,15 @@ fn parse_stop(args: &[String]) -> Result<Action, String> {
             other => return Err(format!("未知参数 {other}")),
         }
     }
-    let magic_link = magic_link
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| "stop 需要 --magic-link".to_string())?;
-    Ok(Action::Stop { magic_link })
+    let session_id = session_id.filter(|value| !value.trim().is_empty());
+    let magic_link = magic_link.filter(|value| !value.trim().is_empty());
+    if session_id.is_none() && magic_link.is_none() {
+        return Err("stop 需要 --session-id 或 --magic-link".to_string());
+    }
+    Ok(Action::Stop {
+        session_id,
+        magic_link,
+    })
 }
 
 async fn run_create(title: &str, as_json: bool) -> i32 {
@@ -147,13 +200,9 @@ async fn run_create(title: &str, as_json: bool) -> i32 {
         Ok(client) => match client.create_session(title).await {
             Ok(session) => {
                 if as_json {
-                    println!(
-                        "{}",
-                        json!({"session_id":session.session_id,"magic_link":session.magic_link})
-                    );
+                    println!("{}", json!({"session_id":session.session_id}));
                 } else {
                     println!("session_id={}", session.session_id);
-                    println!("magic_link={}", session.magic_link);
                 }
                 0
             }
@@ -169,15 +218,26 @@ async fn run_create(title: &str, as_json: bool) -> i32 {
     }
 }
 
-async fn run_send(magic_link: &str, text: &str) -> i32 {
+async fn run_send(session_id: Option<&str>, magic_link: Option<&str>, text: &str) -> i32 {
     match crate::aide::Client::configured() {
-        Ok(client) => match client.send_prompt(magic_link, text).await {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("rumi aide send: {error}");
-                1
+        Ok(client) => {
+            let result = match (session_id, magic_link) {
+                (Some(session_id), _) => client.send_prompt(session_id, text).await,
+                (None, Some(magic_link)) => {
+                    client.send_prompt_with_magic_link(magic_link, text).await
+                }
+                (None, None) => Err(crate::aide::Error::InvalidRequest(
+                    "send 需要 --session-id 或 --magic-link",
+                )),
+            };
+            match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("rumi aide send: {error}");
+                    1
+                }
             }
-        },
+        }
         Err(error) => {
             eprintln!("rumi aide send: {error}");
             1
@@ -185,15 +245,26 @@ async fn run_send(magic_link: &str, text: &str) -> i32 {
     }
 }
 
-async fn run_answer(magic_link: &str, text: &str) -> i32 {
+async fn run_answer(session_id: Option<&str>, magic_link: Option<&str>, text: &str) -> i32 {
     match crate::aide::Client::configured() {
-        Ok(client) => match client.send_answer(magic_link, text).await {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("rumi aide answer: {error}");
-                1
+        Ok(client) => {
+            let result = match (session_id, magic_link) {
+                (Some(session_id), _) => client.send_answer(session_id, text).await,
+                (None, Some(magic_link)) => {
+                    client.send_answer_with_magic_link(magic_link, text).await
+                }
+                (None, None) => Err(crate::aide::Error::InvalidRequest(
+                    "answer 需要 --session-id 或 --magic-link",
+                )),
+            };
+            match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("rumi aide answer: {error}");
+                    1
+                }
             }
-        },
+        }
         Err(error) => {
             eprintln!("rumi aide answer: {error}");
             1
@@ -201,15 +272,24 @@ async fn run_answer(magic_link: &str, text: &str) -> i32 {
     }
 }
 
-async fn run_stop(magic_link: &str) -> i32 {
+async fn run_stop(session_id: Option<&str>, magic_link: Option<&str>) -> i32 {
     match crate::aide::Client::configured() {
-        Ok(client) => match client.interrupt(magic_link).await {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("rumi aide stop: {error}");
-                1
+        Ok(client) => {
+            let result = match (session_id, magic_link) {
+                (Some(session_id), _) => client.interrupt(session_id).await,
+                (None, Some(magic_link)) => client.interrupt_with_magic_link(magic_link).await,
+                (None, None) => Err(crate::aide::Error::InvalidRequest(
+                    "stop 需要 --session-id 或 --magic-link",
+                )),
+            };
+            match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("rumi aide stop: {error}");
+                    1
+                }
             }
-        },
+        }
         Err(error) => {
             eprintln!("rumi aide stop: {error}");
             1
@@ -224,9 +304,10 @@ rumi aide
 
 用法
   rumi aide create --title TEXT [--json]
-  rumi aide send --magic-link URL --text TEXT
-  rumi aide answer --magic-link URL --text TEXT
-  rumi aide stop --magic-link URL
+rumi aide send --session-id ID --text TEXT
+rumi aide answer --session-id ID --text TEXT
+rumi aide stop --session-id ID
+# 兼容：也可传 --magic-link（仅 ws/wss）
 
 兼容
   其余参数沿用旧行为：等价于 rumi send --type aide ...
@@ -259,8 +340,8 @@ mod tests {
     fn parse_send_accepts_forwarded_hub_flags() {
         let args = vec![
             "send".to_string(),
-            "--magic-link".to_string(),
-            "wss://example.invalid/ws".to_string(),
+            "--session-id".to_string(),
+            "fictional-session".to_string(),
             "--text".to_string(),
             "hello".to_string(),
             "--data".to_string(),

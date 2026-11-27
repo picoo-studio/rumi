@@ -3,12 +3,15 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue};
 use ring::{digest, hmac, rand::SecureRandom};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 pub(crate) mod cli;
 mod read;
@@ -23,6 +26,7 @@ pub enum Error {
     Config(&'static str),
     Credentials(&'static str),
     InvalidRequest(&'static str),
+    Rejected(String),
     Signing,
     Timeout,
     Transport,
@@ -38,6 +42,7 @@ impl std::fmt::Display for Error {
             Self::Config(reason) => write!(f, "AIDE configuration: {reason}"),
             Self::Credentials(reason) => write!(f, "AIDE credentials: {reason}"),
             Self::InvalidRequest(reason) => write!(f, "AIDE request: {reason}"),
+            Self::Rejected(reason) => write!(f, "AIDE request: {reason}"),
             Self::Signing => f.write_str("AIDE signing failed"),
             Self::Timeout => f.write_str("AIDE request timed out"),
             Self::Transport => f.write_str("AIDE transport failed"),
@@ -58,6 +63,8 @@ pub struct Config {
     pub workspace: String,
     pub tenant: String,
     pub portfolio: String,
+    #[serde(default, alias = "portfolioVersionCode")]
+    pub portfolio_version: Option<String>,
     pub key_file: PathBuf,
 }
 
@@ -160,6 +167,7 @@ pub struct CreatedSession {
     #[serde(alias = "session_id")]
     pub session_id: String,
     #[serde(
+        default,
         alias = "wsMagicLink",
         alias = "magic_link",
         alias = "ws_magic_link",
@@ -167,7 +175,7 @@ pub struct CreatedSession {
         alias = "wsUrl",
         alias = "ws_url"
     )]
-    pub magic_link: String,
+    pub magic_link: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
 }
@@ -254,33 +262,44 @@ impl Client {
         if title.trim().is_empty() {
             return Err(Error::InvalidRequest("title must not be empty"));
         }
+        let portfolio_version = self
+            .config
+            .portfolio_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(Error::InvalidRequest(
+                "portfolio_version (portfolioVersionCode) is required for scenario=code",
+            ))?;
         let envelope = self
             .post_envelope(
-            "createSession",
-            json!({
-                "request": {
-                    "workspaceCode": self.config.workspace, "portfolioCode": self.config.portfolio, "title": title
-                },
-                "context": {
-                    "workspaceCode": self.config.workspace, "tenantCode": self.config.tenant
-                }
-            }),
-        )
-        .await?;
+                "createSession",
+                json!({
+                    "request": {
+                        "workspaceCode": self.config.workspace,
+                        "scenario": "code",
+                        "portfolioVersionCode": portfolio_version,
+                        "title": title
+                    },
+                    "context": {"tenantCode": self.config.tenant}
+                }),
+            )
+            .await?;
         let data = envelope.get("data").cloned().unwrap_or(Value::Null);
-        let session = match parse_created_session(data) {
+        let mut session = match parse_created_session(data) {
             Ok(session) => session,
-            Err(Error::InvalidRequest("missing magic_link in create response")) => {
-                match parse_created_session(envelope.clone()) {
-                    Ok(session) => session,
-                    Err(error) => return Err(error),
-                }
-            }
             Err(Error::InvalidRequest("missing session_id in create response"))
-            | Err(Error::Response) => parse_created_session(envelope)?,
+            | Err(Error::Response) => parse_created_session(envelope.clone())?,
             Err(error) => return Err(error),
         };
-        self.remember_transport(&session.session_id, &session.magic_link)?;
+        if session.magic_link.is_none() {
+            if let Ok(parsed) = parse_created_session(envelope.clone()) {
+                if parsed.magic_link.is_some() {
+                    session.magic_link = parsed.magic_link;
+                }
+            }
+        }
+        self.remember_transport(&session.session_id, session.magic_link.as_deref())?;
         Ok(session)
     }
 
@@ -303,9 +322,11 @@ impl Client {
             .join(name)
     }
 
-    fn remember_transport(&self, session_id: &str, magic_link: &str) -> Result<(), Error> {
+    fn remember_transport(&self, session_id: &str, magic_link: Option<&str>) -> Result<(), Error> {
         use std::io::Write;
-        parse_magic_link(magic_link)?;
+        if let Some(link) = magic_link {
+            parse_magic_link(link)?;
+        }
         let path = self.transport_path(session_id);
         std::fs::create_dir_all(
             path.parent()
@@ -319,9 +340,15 @@ impl Client {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        let body = json!({
+            "session_id": session_id,
+            "workspace_code": self.config.workspace,
+            "magic_link": magic_link
+        })
+        .to_string();
         options
             .open(&path)
-            .and_then(|mut file| file.write_all(magic_link.as_bytes()))
+            .and_then(|mut file| file.write_all(body.as_bytes()))
             .map_err(|_| Error::Config("cannot save private session transport"))
     }
 
@@ -333,10 +360,9 @@ impl Client {
     ) -> Result<String, Error> {
         let magic_link = if open.starts_with("ws://") || open.starts_with("wss://") {
             parse_magic_link(open)?;
-            open.to_string()
+            Some(open.to_string())
         } else {
-            std::fs::read_to_string(self.transport_path(session_id))
-                .map_err(|_| Error::InvalidRequest(NO_USABLE_LOCAL_SENDING_LINK))?
+            self.read_transport_magic_link(session_id)?
         };
         let before = self.get_aide_session(session_id, 0).await?;
         if before["effective_state"] != "IDLE" || before["history_pending"] != false {
@@ -345,7 +371,11 @@ impl Client {
             ));
         }
         let since = before["last_seq"].as_u64().ok_or(Error::Response)?;
-        self.send_prompt(&magic_link, text).await?;
+        if let Some(link) = magic_link {
+            self.send_prompt_with_magic_link(&link, text).await?;
+        } else {
+            self.send_prompt(session_id, text).await?;
+        }
         // One user-requested turn, not an automatic continuation loop.
         let read_result = async {
             loop {
@@ -376,30 +406,105 @@ impl Client {
             .map_err(|_| Error::Timeout)?
     }
 
-    pub async fn send_prompt(&self, magic_link: &str, text: &str) -> Result<(), Error> {
+    pub async fn send_prompt(&self, session_id: &str, text: &str) -> Result<(), Error> {
+        if session_id.trim().is_empty() {
+            return Err(Error::InvalidRequest("session_id must not be empty"));
+        }
         if text.trim().is_empty() {
             return Err(Error::InvalidRequest("text must not be empty"));
         }
-        self.send_event(magic_link, "chat:prompt", json!({ "text": text }))
-            .await
+        self.send_event(
+            SendTarget::Session,
+            "chat:prompt",
+            build_prompt_payload(session_id, text, &random_uuid_v4()?),
+        )
+        .await
     }
 
-    pub async fn send_answer(&self, magic_link: &str, text: &str) -> Result<(), Error> {
+    pub async fn send_prompt_with_magic_link(&self, magic_link: &str, text: &str) -> Result<(), Error> {
         if text.trim().is_empty() {
             return Err(Error::InvalidRequest("text must not be empty"));
         }
-        self.send_event(magic_link, "chat:answer", json!({ "text": text }))
-            .await
-    }
-
-    pub async fn interrupt(&self, magic_link: &str) -> Result<(), Error> {
-        self.send_event(magic_link, "chat:interrupt", json!({}))
-            .await
-    }
-
-    async fn send_event(&self, magic_link: &str, kind: &str, payload: Value) -> Result<(), Error> {
         let url = parse_magic_link(magic_link)?;
-        websocket_send_text(&url, &json!({"type": kind, "payload": payload}).to_string()).await?;
+        let session_id = session_id_from_magic_link(&url).unwrap_or_default();
+        self.send_event(
+            SendTarget::MagicLink(url),
+            "chat:prompt",
+            build_prompt_payload(&session_id, text, &random_uuid_v4()?),
+        )
+            .await
+    }
+
+    pub async fn send_answer(&self, session_id: &str, text: &str) -> Result<(), Error> {
+        if session_id.trim().is_empty() {
+            return Err(Error::InvalidRequest("session_id must not be empty"));
+        }
+        if text.trim().is_empty() {
+            return Err(Error::InvalidRequest("text must not be empty"));
+        }
+        self.send_event(
+            SendTarget::Session,
+            "chat:answer",
+            build_answer_payload(session_id, text, &random_uuid_v4()?),
+        )
+        .await
+    }
+
+    pub async fn send_answer_with_magic_link(
+        &self,
+        magic_link: &str,
+        text: &str,
+    ) -> Result<(), Error> {
+        if text.trim().is_empty() {
+            return Err(Error::InvalidRequest("text must not be empty"));
+        }
+        let url = parse_magic_link(magic_link)?;
+        let session_id = session_id_from_magic_link(&url).unwrap_or_default();
+        self.send_event(
+            SendTarget::MagicLink(url),
+            "chat:answer",
+            build_answer_payload(&session_id, text, &random_uuid_v4()?),
+        )
+            .await
+    }
+
+    pub async fn interrupt(&self, session_id: &str) -> Result<(), Error> {
+        if session_id.trim().is_empty() {
+            return Err(Error::InvalidRequest("session_id must not be empty"));
+        }
+        self.send_event(
+            SendTarget::Session,
+            "chat:interrupt",
+            build_interrupt_payload(session_id, &random_uuid_v4()?),
+        )
+        .await
+    }
+
+    pub async fn interrupt_with_magic_link(&self, magic_link: &str) -> Result<(), Error> {
+        let url = parse_magic_link(magic_link)?;
+        let session_id = session_id_from_magic_link(&url).unwrap_or_default();
+        self.send_event(
+            SendTarget::MagicLink(url),
+            "chat:interrupt",
+            build_interrupt_payload(&session_id, &random_uuid_v4()?),
+        )
+            .await
+    }
+
+    async fn send_event(&self, target: SendTarget, kind: &str, payload: Value) -> Result<(), Error> {
+        let url = match target {
+            SendTarget::Session => self.workspace_magic_link_url()?,
+            SendTarget::MagicLink(url) => url,
+        };
+        let frame = json!({
+            "kind": "request",
+            "id": random_uuid_v4()?,
+            "payload": {
+                "type": kind,
+                "payload": payload
+            }
+        });
+        websocket_send_text(self, &url, &frame.to_string()).await?;
         Ok(())
     }
 
@@ -410,31 +515,7 @@ impl Client {
 
     async fn post_envelope(&self, method: &str, body: Value) -> Result<Value, Error> {
         let body = body.to_string();
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Error::Signing)?
-            .as_secs()
-            .to_string();
-        let mut random = [0; 8];
-        ring::rand::SystemRandom::new()
-            .fill(&mut random)
-            .map_err(|_| Error::Signing)?;
-        let nonce = (u64::from_ne_bytes(random) % 1_000_000).to_string();
-        let mut signing = hmac::Context::with_key(&self.signing_key);
-        for bytes in [
-            body.as_bytes(),
-            self.token.as_bytes(),
-            timestamp.as_bytes(),
-            nonce.as_bytes(),
-        ] {
-            signing.update(bytes);
-        }
-        let signature = signing.sign();
-        let signature: String = signature
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let (timestamp, nonce, signature) = self.sign_request_values(&body)?;
         let mut headers = HeaderMap::new();
         headers.insert("x-token", self.token.clone());
         let mut sign = HeaderValue::from_str(&signature).map_err(|_| Error::Signing)?;
@@ -475,6 +556,84 @@ impl Client {
         }
         Ok(envelope)
     }
+
+    fn sign_request_values(&self, body: &str) -> Result<(String, String, String), Error> {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Signing)?
+            .as_secs()
+            .to_string();
+        let mut random = [0; 8];
+        ring::rand::SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| Error::Signing)?;
+        let nonce = (u64::from_ne_bytes(random) % 1_000_000).to_string();
+        let mut signing = hmac::Context::with_key(&self.signing_key);
+        for bytes in [
+            body.as_bytes(),
+            self.token.as_bytes(),
+            timestamp.as_bytes(),
+            nonce.as_bytes(),
+        ] {
+            signing.update(bytes);
+        }
+        let signature = signing.sign();
+        let signature: String = signature
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok((timestamp, nonce, signature))
+    }
+
+    fn workspace_magic_link_url(&self) -> Result<reqwest::Url, Error> {
+        let mut url = self.config.validate()?;
+        let ws_scheme = if url.scheme() == "http" { "ws" } else { "wss" };
+        url.set_scheme(ws_scheme)
+            .map_err(|_| Error::InvalidRequest("invalid workspace websocket URL"))?;
+        url.set_query(None);
+        url.set_fragment(None);
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| Error::InvalidRequest("invalid workspace websocket URL"))?;
+            segments.clear();
+            segments.push("v3");
+            segments.push("max");
+            segments.push("magic-link");
+            segments.push("ws");
+            segments.push("workspaces");
+            segments.push(&self.config.workspace);
+        }
+        Ok(url)
+    }
+
+    fn read_transport_magic_link(&self, session_id: &str) -> Result<Option<String>, Error> {
+        let content = std::fs::read_to_string(self.transport_path(session_id)).map_err(|_| {
+            Error::InvalidRequest(NO_USABLE_LOCAL_SENDING_LINK)
+        })?;
+        if content.trim_start().starts_with('{') {
+            let value: Value = serde_json::from_str(&content)
+                .map_err(|_| Error::Config("invalid transport record"))?;
+            Ok(value
+                .get("magic_link")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned))
+        } else {
+            Ok(Some(content.trim().to_owned()))
+        }
+    }
+
+    fn ws_origin_and_cookie(&self) -> Result<(&'static str, &'static str), Error> {
+        let host = self.config.validate()?.host_str().unwrap_or_default().to_owned();
+        if host.contains(".pre.") {
+            Ok(("https://aide.pre.maxiot.com", "X_TOKEN_MAXIOT_PRE"))
+        } else {
+            Ok(("https://aide.maxiot.com", "X_TOKEN_MAXIOT"))
+        }
+    }
 }
 
 fn parse_magic_link(value: &str) -> Result<reqwest::Url, Error> {
@@ -495,7 +654,7 @@ fn parse_magic_link(value: &str) -> Result<reqwest::Url, Error> {
 
 fn parse_created_session(data: Value) -> Result<CreatedSession, Error> {
     for candidate in collect_session_candidates(&data) {
-        let Ok(session) = serde_json::from_value::<CreatedSession>(candidate.clone()) else {
+        let Ok(mut session) = serde_json::from_value::<CreatedSession>(candidate.clone()) else {
             continue;
         };
         if session.session_id.trim().is_empty() {
@@ -503,10 +662,29 @@ fn parse_created_session(data: Value) -> Result<CreatedSession, Error> {
                 "missing session_id in create response",
             ));
         }
-        if session.magic_link.trim().is_empty() {
-            return Err(Error::InvalidRequest(
-                "missing magic_link in create response",
-            ));
+        if session
+            .magic_link
+            .as_deref()
+            .is_some_and(|link| link.trim().is_empty())
+        {
+            session.magic_link = None;
+        }
+        if session.magic_link.is_none() {
+            session.magic_link = find_first_non_empty_string(
+                &data,
+                &[
+                    "magicLink",
+                    "wsMagicLink",
+                    "magic_link",
+                    "ws_magic_link",
+                    "open",
+                    "wsUrl",
+                    "ws_url",
+                ],
+            );
+        }
+        if let Some(link) = session.magic_link.as_deref() {
+            parse_magic_link(link)?;
         }
         return Ok(session);
     }
@@ -524,30 +702,17 @@ fn parse_created_session(data: Value) -> Result<CreatedSession, Error> {
             "ws_url",
         ],
     );
-    if let (Some(session_id), Some(magic_link)) = (session_id, magic_link) {
+    if let Some(session_id) = session_id {
+        if let Some(link) = magic_link.as_deref() {
+            parse_magic_link(link)?;
+        }
         return Ok(CreatedSession {
             session_id,
             magic_link,
             extra: serde_json::Map::new(),
         });
     }
-    if contains_any_key(&data, &["sessionId", "session_id"]) {
-        return Err(Error::InvalidRequest(
-            "missing magic_link in create response",
-        ));
-    }
-    if contains_any_key(
-        &data,
-        &[
-            "magicLink",
-            "wsMagicLink",
-            "magic_link",
-            "ws_magic_link",
-            "open",
-            "wsUrl",
-            "ws_url",
-        ],
-    ) {
+    if contains_any_key(&data, &["sessionId", "session_id"]) || magic_link.is_some() {
         return Err(Error::InvalidRequest(
             "missing session_id in create response",
         ));
@@ -607,7 +772,141 @@ fn find_first_non_empty_string(value: &Value, keys: &[&str]) -> Option<String> {
     }
 }
 
-async fn websocket_send_text(url: &reqwest::Url, text: &str) -> Result<(), Error> {
+enum SendTarget {
+    Session,
+    MagicLink(reqwest::Url),
+}
+
+fn build_prompt_payload(session_id: &str, text: &str, prompt_id: &str) -> Value {
+    json!({
+        "type": "user_message",
+        "mode": "agent",
+        "session_id": session_id,
+        "timestamp": 0,
+        "work_dir": "",
+        "prompt_id": prompt_id,
+        "lang": "zh-CN",
+        "scenario": "code",
+        "message_content": [{"type":"text","displayText": text}]
+    })
+}
+
+fn build_answer_payload(session_id: &str, text: &str, prompt_id: &str) -> Value {
+    json!({
+        "type": "user_message",
+        "mode": "agent",
+        "session_id": session_id,
+        "timestamp": 0,
+        "work_dir": "",
+        "prompt_id": prompt_id,
+        "lang": "zh-CN",
+        "scenario": "code",
+        "message_content": [{"type":"ai_question","question_id":"","answer": text}]
+    })
+}
+
+fn build_interrupt_payload(session_id: &str, prompt_id: &str) -> Value {
+    json!({
+        "type": "user_message",
+        "mode": "agent",
+        "session_id": session_id,
+        "timestamp": 0,
+        "work_dir": "",
+        "prompt_id": prompt_id,
+        "lang": "zh-CN",
+        "scenario": "code",
+        "message_content": {}
+    })
+}
+
+fn session_id_from_magic_link(url: &reqwest::Url) -> Option<String> {
+    url.query_pairs()
+        .find_map(|(key, value)| (key == "session_id").then(|| value.to_string()))
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn random_uuid_v4() -> Result<String, Error> {
+    let mut bytes = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| Error::Signing)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5],bytes[6],bytes[7],bytes[8],bytes[9],bytes[10],bytes[11],bytes[12],bytes[13],bytes[14],bytes[15]
+    ))
+}
+
+async fn websocket_send_text(client: &Client, url: &reqwest::Url, text: &str) -> Result<(), Error> {
+    if url.scheme() != "wss" {
+        return websocket_send_text_plain(url, text).await;
+    }
+    let (timestamp, nonce, signature) = client.sign_request_values("{}")?;
+    let token = client.token.to_str().map_err(|_| Error::Signing)?;
+    let (origin, cookie_name) = client.ws_origin_and_cookie()?;
+    let mut request = url
+        .as_str()
+        .into_client_request()
+        .map_err(|_| Error::WebSocket)?;
+    let headers = request.headers_mut();
+    headers.insert("x-token", token.parse().map_err(|_| Error::Signing)?);
+    headers.insert("x-sign", signature.parse().map_err(|_| Error::Signing)?);
+    headers.insert("x-timestamp", timestamp.parse().map_err(|_| Error::Signing)?);
+    headers.insert("x-nonce", nonce.parse().map_err(|_| Error::Signing)?);
+    headers.insert("x-client-name", HeaderValue::from_static("sunmi.fe.phoenix"));
+    headers.insert("x-client-version", HeaderValue::from_static("0.0.1"));
+    headers.insert("x-language", HeaderValue::from_static("zh-CN"));
+    headers.insert("x-timezone", HeaderValue::from_static("Asia/Shanghai"));
+    headers.insert("origin", origin.parse().map_err(|_| Error::Signing)?);
+    headers.insert(
+        "referer",
+        format!("{origin}/").parse().map_err(|_| Error::Signing)?,
+    );
+    headers.insert(
+        "cookie",
+        format!("{cookie_name}={token}")
+            .parse()
+            .map_err(|_| Error::Signing)?,
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(|_| Error::WebSocket)?;
+    ws.send(Message::Text(text.to_owned().into()))
+        .await
+        .map_err(|_| Error::WebSocket)?;
+    let wait = tokio::time::timeout(Duration::from_millis(900), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(reply))) => {
+                    let value: Value = serde_json::from_str(&reply).map_err(|_| Error::Response)?;
+                    if value["kind"] == "response" && value["payload"]["error"].is_object() {
+                        let code = value["payload"]["error"]["code"]
+                            .as_str()
+                            .or_else(|| value["payload"]["error"]["errorCode"].as_str())
+                            .unwrap_or("UNKNOWN");
+                        return Err(Error::Rejected(format!("send rejected ({code})")));
+                    }
+                    return Ok(());
+                }
+                Some(Ok(Message::Ping(data))) => {
+                    ws.send(Message::Pong(data)).await.map_err(|_| Error::WebSocket)?;
+                }
+                Some(Ok(Message::Close(_))) | None => return Ok(()),
+                Some(Ok(_)) => {}
+                Some(Err(_)) => return Err(Error::WebSocket),
+            }
+        }
+    })
+    .await;
+    let _ = ws.close(None).await;
+    match wait {
+        Ok(result) => result,
+        Err(_) => Ok(()),
+    }
+}
+
+async fn websocket_send_text_plain(url: &reqwest::Url, text: &str) -> Result<(), Error> {
     let host = url.host_str().ok_or(Error::WebSocket)?;
     let port = url.port_or_known_default().ok_or(Error::WebSocket)?;
     let mut stream = TcpStream::connect((host, port))
@@ -660,26 +959,6 @@ Sec-WebSocket-Version: 13\r\n\r\n"
     }
     let response_text = std::str::from_utf8(&response).map_err(|_| Error::WebSocket)?;
     if !response_text.starts_with("HTTP/1.1 101") && !response_text.starts_with("HTTP/1.0 101") {
-        return Err(Error::WebSocket);
-    }
-    let accept = response_text
-        .lines()
-        .find_map(|line| {
-            line.split_once(':').and_then(|(name, value)| {
-                if name.trim().eq_ignore_ascii_case("Sec-WebSocket-Accept") {
-                    Some(value.trim())
-                } else {
-                    None
-                }
-            })
-        })
-        .ok_or(Error::WebSocket)?;
-    let mut accept_input = key.clone();
-    accept_input.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    let expected = base64_encode(
-        digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, accept_input.as_bytes()).as_ref(),
-    );
-    if accept != expected {
         return Err(Error::WebSocket);
     }
     write_ws_frame(&mut stream, 0x1, text.as_bytes()).await?;

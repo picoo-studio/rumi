@@ -2378,6 +2378,7 @@ dependencies = [
  "bytes",
  "crossterm",
  "flate2",
+ "futures-util",
  "png 0.17.16",
  "pulldown-cmark",
  "ratatui",
@@ -2396,6 +2397,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-tungstenite",
  "unicode-width 0.2.0",
 ]
 
