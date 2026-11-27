@@ -50,27 +50,6 @@ struct SendOpts {
     text: String,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct FixCard {
-    pub(crate) phenomenon: String,
-    pub(crate) rule: String,
-    pub(crate) targeted_test: String,
-    pub(crate) files: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct AideCard {
-    pub(crate) goal: String,
-    pub(crate) target: String,
-    pub(crate) output: String,
-}
-
-#[derive(Debug, Clone)]
-enum Card {
-    Fix(FixCard),
-    Aide(AideCard),
-}
-
 #[derive(Debug)]
 enum Parsed {
     Help,
@@ -105,14 +84,6 @@ where
     let mut no_wait = false;
     let mut timeout = Duration::from_secs(600);
     let mut loop_on = true;
-    let mut task_type = String::new();
-    let mut phenomenon = None;
-    let mut rule = None;
-    let mut targeted_test = None;
-    let mut goal = None;
-    let mut target = None;
-    let mut output = None;
-    let mut files: Vec<String> = Vec::new();
     let mut help = false;
     let mut text = Vec::new();
 
@@ -146,14 +117,18 @@ where
             "--no-wait" => no_wait = true,
             "--loop" => loop_on = true,
             "--no-loop" => loop_on = false,
-            "--type" => task_type = next_flag(&mut it, "--type")?,
-            "--phenomenon" => phenomenon = Some(next_flag(&mut it, "--phenomenon")?),
-            "--rule" => rule = Some(next_flag(&mut it, "--rule")?),
-            "--targeted-test" => targeted_test = Some(next_flag(&mut it, "--targeted-test")?),
-            "--goal" => goal = Some(next_flag(&mut it, "--goal")?),
-            "--target" => target = Some(next_flag(&mut it, "--target")?),
-            "--output" => output = Some(next_flag(&mut it, "--output")?),
-            "--file" => files.push(next_flag(&mut it, "--file")?),
+            "--type" => {
+                let ty = next_flag(&mut it, "--type")?;
+                return Err(format!(
+                    "send --type {ty} 已移除；请改用 rumi task 或 TUI /task"
+                ));
+            }
+            "--phenomenon" | "--rule" | "--targeted-test" | "--file" => {
+                return Err(format!("{a} 已移除：修复卡产线已下线，请改用 rumi task"));
+            }
+            "--goal" | "--target" | "--output" => {
+                return Err(format!("{a} 已移除：AIDE 卡包装已下线，请改用 rumi task + 原生 rumi aide"));
+            }
             "--timeout" => {
                 let secs: u64 = next_flag(&mut it, "--timeout")?
                     .parse()
@@ -171,76 +146,6 @@ where
     if text.is_empty() {
         return Err("缺少任务文本".into());
     }
-    let card = if task_type.trim().is_empty() {
-        None
-    } else {
-        match task_type.trim() {
-            "fix" => {
-                let phenomenon = phenomenon
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .ok_or("修复卡缺少 --phenomenon")?;
-                let rule = rule
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .ok_or("修复卡缺少 --rule")?;
-                let targeted_test = targeted_test
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .ok_or("修复卡缺少 --targeted-test")?;
-                let files: Vec<String> = files
-                    .into_iter()
-                    .map(|file| file.trim().to_string())
-                    .filter(|file| !file.is_empty())
-                    .collect();
-                if files.is_empty() {
-                    return Err("修复卡缺少 --file（至少一个预计改动文件）".into());
-                }
-                Some(Card::Fix(FixCard {
-                    phenomenon,
-                    rule,
-                    targeted_test,
-                    files,
-                }))
-            }
-            "aide" => {
-                let inferred_session = aide_session_link(&text);
-                let goal = goal
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .or_else(|| {
-                        inferred_session.as_ref().map(|(session_id, link)| {
-                            format!("基于 AIDE 会话 {session_id} 继续任务\n{link}")
-                        })
-                    })
-                    .ok_or("AIDE 卡缺少 --goal（或在 TEXT 中提供含 sessionId 的 AIDE 会话链接）")?;
-                let target = target
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .or_else(|| inferred_session.as_ref().map(|(_, link)| link.clone()))
-                    .ok_or(
-                        "AIDE 卡缺少 --target（或在 TEXT 中提供含 sessionId 的 AIDE 会话链接）",
-                    )?;
-                let output = output
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .or_else(|| {
-                        inferred_session
-                            .as_ref()
-                            .map(|_| "结论 + 证据引用".to_string())
-                    })
-                    .ok_or(
-                        "AIDE 卡缺少 --output（或在 TEXT 中提供含 sessionId 的 AIDE 会话链接）",
-                    )?;
-                Some(Card::Aide(AideCard {
-                    goal,
-                    target,
-                    output,
-                }))
-            }
-            _ => return Err("--type 仅支持 fix 或 aide".into()),
-        }
-    };
     let from = from.trim().to_string();
     if !valid_source(&from) {
         return Err("--from 来源须为 1-24 字符，不能含 / 或控制字符".into());
@@ -253,24 +158,8 @@ where
             return Err("--dm 座位名须为 1-24 字符，不能含空白、/ 或使用 rumi 别名".into());
         }
     }
-    let mut resources = Vec::new();
-    let mut priority = None;
-    let text = if let Some(card) = card {
-        match card {
-            Card::Fix(fix) => {
-                priority = Some(crate::jobs::task::PriorityTier::P1.scheduler_value());
-                resources = fix
-                    .files
-                    .iter()
-                    .map(|file| format!("file:{file}"))
-                    .collect();
-                format_fix_card(&text, &fix)
-            }
-            Card::Aide(aide) => format_aide_card(&text, &aide),
-        }
-    } else {
-        text
-    };
+    let resources = Vec::new();
+    let priority = None;
     Ok(Parsed::Send(SendOpts {
         from,
         from_explicit,
@@ -288,102 +177,6 @@ where
         resources,
         text,
     }))
-}
-
-pub(crate) fn format_fix_card(title: &str, fix: &FixCard) -> String {
-    let files = fix
-        .files
-        .iter()
-        .map(|file| format!("- {file}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "【修复卡】\n标题：{title}\n现象：{phenomenon}\n规则：{rule}\n定向测试：{targeted_test}\n预计改动文件：\n{files}\n\n执行约束：在本卡独立 worktree 修改，主仓目录只 pull/build；仅提交本卡文件，保留他人改动，不重启。先 fetch 并 rebase origin/main（工作区不干净时不得自动 stash 他人改动）；定向测试 + cargo build 通过后，git push origin HEAD:main，不 force；未推送不得标 done。非快进先核实远端变化再恢复，不盲目重放。\n收尾：中文提交标题含任务卡号与验收结论；回写真实提交及文件清单：RUMI_COMMIT {{\"sha\":\"<commit>\",\"message\":\"<subject>\",\"files\":[\"<path>\"]}}。\nrumi_plan 沿用本卡字段（现象/规则/定向测试）。",
-        phenomenon = fix.phenomenon,
-        rule = fix.rule,
-        targeted_test = fix.targeted_test
-    )
-}
-
-pub(crate) fn format_aide_card(title: &str, aide: &AideCard) -> String {
-    format!(
-        "【AIDE卡】\n标题：{title}\n目标：{goal}\nAIDE 项目/需求：{target}\n产出形式：{output}\n规则：每任务新开 AIDE 会话、等待与读回规则。\n\n验收：\n- 核对表记录会话 id、结论、文档路径。\n- 结论须附 AIDE 原文或文档片段引用，无引用不判通过。",
-        goal = aide.goal,
-        target = aide.target,
-        output = aide.output
-    )
-}
-
-const FIX_PENDING_PREFIX: &str = "待确认：";
-const AIDE_PENDING_PREFIX: &str = "待确认：";
-
-pub(crate) fn infer_fix_card_from_brief(brief: &str) -> FixCard {
-    let title = brief.trim();
-    let normalized = if title.is_empty() {
-        "未提供问题描述"
-    } else {
-        title
-    };
-    let files = infer_fix_files(normalized);
-    let targeted_test = if files
-        .iter()
-        .any(|file| file.starts_with(FIX_PENDING_PREFIX))
-    {
-        "待确认：补充覆盖本改动的最小定向测试命令（例如 cargo test --locked <name>）".to_string()
-    } else {
-        "待确认：补充覆盖本改动的最小定向测试命令".to_string()
-    };
-    FixCard {
-        phenomenon: normalized.to_string(),
-        rule: "修复后保持既有行为一致，并补充最小回归验证。".to_string(),
-        targeted_test,
-        files,
-    }
-}
-
-pub(crate) fn infer_aide_card_from_brief(brief: &str) -> AideCard {
-    let title = brief.trim();
-    let normalized = if title.is_empty() {
-        "未提供需求描述"
-    } else {
-        title
-    };
-    let target = infer_aide_target(normalized);
-    let output = infer_aide_output(normalized);
-    AideCard {
-        goal: normalized.to_string(),
-        target,
-        output,
-    }
-}
-
-fn infer_aide_target(brief: &str) -> String {
-    for token in brief.split(|ch: char| ch.is_whitespace() || ch == '，' || ch == '。') {
-        let candidate = token
-            .trim_matches(|ch: char| matches!(ch, ',' | '"' | '\'' | '`' | '(' | ')' | '[' | ']'))
-            .trim();
-        if looks_like_source_path(candidate) {
-            return candidate.to_string();
-        }
-    }
-    format!("{AIDE_PENDING_PREFIX}补充 AIDE 项目/需求目标")
-}
-
-fn infer_aide_output(brief: &str) -> String {
-    let lower = brief.to_lowercase();
-    if lower.contains("结论") || lower.contains("decision") {
-        return "结论 + 证据引用".into();
-    }
-    if lower.contains("清单") || lower.contains("checklist") || lower.contains("list") {
-        return "核对清单 + 证据引用".into();
-    }
-    if lower.contains("报告") || lower.contains("report") {
-        return "分析报告 + 证据引用".into();
-    }
-    if lower.contains("修复") || lower.contains("fix") {
-        return "修复建议 + 证据引用".into();
-    }
-    format!("{AIDE_PENDING_PREFIX}补充期望产出形式")
 }
 
 fn aide_session_link(text: &str) -> Option<(String, String)> {
@@ -404,50 +197,6 @@ fn aide_session_link(text: &str) -> Option<(String, String)> {
         }
         None
     })
-}
-
-fn infer_fix_files(brief: &str) -> Vec<String> {
-    let mut files: Vec<String> = Vec::new();
-    for token in brief.split(|ch: char| ch.is_whitespace() || ch == '，' || ch == '。') {
-        let candidate = token
-            .trim_matches(|ch: char| matches!(ch, ',' | '"' | '\'' | '`' | '(' | ')' | '[' | ']'))
-            .trim();
-        if looks_like_source_path(candidate) {
-            files.push(candidate.to_string());
-        }
-    }
-    if files.is_empty() {
-        let lower = brief.to_lowercase();
-        let mut push = |keyword: &str, path: &str| {
-            if lower.contains(keyword) {
-                files.push(path.to_string());
-            }
-        };
-        push("/fix", "src/client/tui/mod.rs");
-        push("tui", "src/client/tui/mod.rs");
-        push("task", "src/client/tui/tasks.rs");
-        push("send", "src/client/send.rs");
-        push("cli", "src/cli.rs");
-    }
-    files.sort();
-    files.dedup();
-    if files.is_empty() {
-        files.push("待确认：预计改动文件".to_string());
-    }
-    files
-}
-
-fn looks_like_source_path(candidate: &str) -> bool {
-    if candidate.is_empty() || candidate.starts_with('-') {
-        return false;
-    }
-    let has_slash = candidate.contains('/');
-    let has_ext = candidate.rsplit_once('.').is_some_and(|(_, ext)| {
-        ext.chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            && (1..=8).contains(&ext.len())
-    });
-    has_slash && has_ext
 }
 
 fn next_flag<I, S>(it: &mut I, flag: &str) -> Result<String, String>
@@ -729,6 +478,25 @@ fn reuse_from_for_aide_session(
         .map(|record| record.source.from)
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| from.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rejects_removed_fix_card_flags() {
+        let error = parse_send_args(["--type", "fix", "fictional task"])
+            .expect_err("removed type fix must fail");
+        assert!(error.contains("已移除"));
+    }
+
+    #[test]
+    fn parse_rejects_removed_aide_card_flags() {
+        let error = parse_send_args(["--goal", "fictional", "fictional task"])
+            .expect_err("removed aide card flags must fail");
+        assert!(error.contains("AIDE 卡包装已下线"));
+    }
 }
 
 async fn hello(client: &mut Client) -> Result<Vec<String>, String> {

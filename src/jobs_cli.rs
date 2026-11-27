@@ -1,292 +1,89 @@
-//! `rumi jobs` / `rumi log`：列出或查看数据目录里的派发。
+//! `rumi jobs` / `rumi log` 兼容入口：统一映射到 `rumi task`。
 
-use std::path::PathBuf;
-
-use crate::jobs::{self, Found, JobQuery, JobRecord};
-
-const DEFAULT_LIMIT: usize = 20;
-
-pub(crate) async fn cancel(args: &[String]) -> i32 {
-    match cancel_job(args).await {
-        Ok(id) => {
-            println!("job {id} 已停止");
-            0
-        }
-        Err(message) => {
-            eprintln!("rumi jobs cancel: {message}");
-            1
-        }
-    }
-}
-
-async fn cancel_job(args: &[String]) -> Result<String, String> {
-    use rumi_core::protocol::{ClientMsg, ServerMsg};
-    use rumi_core::client::Client;
-    use std::time::Duration;
-
-    let mut host = "127.0.0.1".to_string();
-    let mut port = 8787;
-    let mut token = String::new();
-    let mut from = None;
-    let mut data = None;
-    let mut id = None;
-    let mut it = args.iter();
+pub(crate) async fn entry(args: &[String]) -> i32 {
+    let mut mapped = Vec::new();
+    let mut it = args.iter().peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--host" => host = next(&mut it, "--host")?,
-            "--port" => {
-                port = next(&mut it, "--port")?.parse().map_err(|_| "端口不对")?;
+            "-h" | "--help" => return help(),
+            "cancel" => mapped.push("stop".to_string()),
+            "--limit" | "--data" | "--host" | "--port" | "--token" | "--from" => {
+                mapped.push(arg.clone());
+                let Some(value) = it.next() else {
+                    eprintln!("rumi jobs: 缺少 {arg}");
+                    return 2;
+                };
+                mapped.push(value.clone());
             }
-            "--token" => token = next(&mut it, "--token")?,
-            "--from" => from = Some(next(&mut it, "--from")?),
-            "--data" => data = Some(next(&mut it, "--data")?),
-            other if other.starts_with('-') => return Err(format!("未知参数 {other}")),
-            other if id.is_none() => id = Some(other.to_string()),
-            _ => return Err("只能取消一条".into()),
+            "list" => mapped.push("list".to_string()),
+            "show" => mapped.push("show".to_string()),
+            other if other.starts_with('-') => {
+                eprintln!("rumi jobs: 未知参数 {other}");
+                return 2;
+            }
+            other => mapped.push(other.to_string()),
         }
     }
-    let id = id.ok_or("缺少 ID")?;
-    let data = crate::cli::data_dir(data.as_deref());
-    let row = match jobs::find(&data, &id) {
-        Found::One(row) => row,
-        Found::None => return Err(format!("没有这条：{id}")),
-        Found::Many(_) => return Err("有多条，写完整 id".into()),
-    };
-    let from = from.unwrap_or(row.from);
-    if from.trim().is_empty() {
-        return Err("缺少 --from（找不到 job 发起人）".into());
-    }
-    // 整个连接与回执共用期限；不启动或替换 hub。
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let mut client = Client::connect_silent(&host, port, &token)
-            .await
-            .map_err(|error| error.to_string())?;
-        match client.recv().await {
-            Some(Ok(ServerMsg::Ok { .. })) => {}
-            Some(Ok(ServerMsg::Err { message })) => return Err(message),
-            _ => return Err("登录没有回应".into()),
-        }
-        client
-            .send(ClientMsg::JobCancel {
-                id: row.id.clone(),
-                from: Some(from),
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        loop {
-            match client.recv().await {
-                Some(Ok(ServerMsg::Sys { text, .. }))
-                    if text == format!("job {} 已停止", row.id) =>
-                {
-                    return Ok(row.id);
+    if mapped.is_empty() {
+        mapped.push("list".to_string());
+    } else {
+        let mut positionals = Vec::new();
+        let mut skip_next = false;
+        for token in &mapped {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            match token.as_str() {
+                "--limit" | "--data" | "--host" | "--port" | "--token" | "--from" => {
+                    skip_next = true;
                 }
-                Some(Ok(ServerMsg::Err { message })) => return Err(message),
-                Some(Ok(_)) => {}
-                Some(Err(error)) => return Err(error.to_string()),
-                None => return Err("hub 连接已关闭".into()),
+                value if value.starts_with('-') => {}
+                value => positionals.push(value),
             }
         }
-    })
-    .await
-    .map_err(|_| "hub 取消请求超时；请先查询 job 状态再重试".to_string())?
-}
-
-pub(crate) fn entry(args: &[String]) -> i32 {
-    match parse(args) {
-        Ok(Action::Help) => {
-            print_help();
-            0
-        }
-        Ok(Action::List { data, limit }) => list(&data, limit),
-        Ok(Action::Show { data, id }) => show(&data, &id),
-        Err(message) => {
-            eprintln!("rumi jobs: {message}");
-            2
-        }
-    }
-}
-
-enum Action {
-    Help,
-    List { data: PathBuf, limit: usize },
-    Show { data: PathBuf, id: String },
-}
-
-fn parse(args: &[String]) -> Result<Action, String> {
-    let mut data = None;
-    let mut limit = DEFAULT_LIMIT;
-    let mut help = false;
-    let mut id = None;
-    let mut list = false;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "-h" | "--help" => help = true,
-            "--data" => {
-                data = Some(next(&mut it, "--data")?);
-            }
-            "--limit" => {
-                let raw = next(&mut it, "--limit")?;
-                limit = raw.parse().map_err(|_| "条数不对".to_string())?;
-                if limit == 0 {
-                    return Err("条数至少 1".into());
-                }
-            }
-            "list" => list = true,
-            "show" => {
-                if id.is_some() {
-                    return Err("只能看一条".into());
-                }
-                id = Some(next(&mut it, "ID")?);
-            }
-            other if other.starts_with('-') => return Err(format!("未知参数 {other}")),
-            other => {
-                if id.is_some() {
-                    return Err("只能看一条".into());
-                }
-                id = Some(other.to_string());
+        if let Some(first) = positionals.first() {
+            if !matches!((*first).as_ref(), "list" | "show" | "stop") {
+                mapped.insert(0, "show".to_string());
             }
         }
     }
-    if help {
-        return Ok(Action::Help);
-    }
-    if list && id.is_some() {
-        return Err("列出和指定 id 不能一起用".into());
-    }
-    let data = crate::cli::data_dir(data.as_deref());
-    if let Some(id) = id {
-        if id.is_empty() {
-            return Err("缺少 ID".into());
-        }
-        return Ok(Action::Show { data, id });
-    }
-    Ok(Action::List { data, limit })
+    crate::task_cli::entry(&mapped).await
 }
 
-fn next<'a>(it: &mut impl Iterator<Item = &'a String>, flag: &str) -> Result<String, String> {
-    it.next()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| format!("缺少 {flag}"))
-}
-
-fn list(data: &std::path::Path, limit: usize) -> i32 {
-    let rows = jobs::query(data, &JobQuery { id: None, limit });
-    if rows.is_empty() {
-        println!("还没有派发记录。");
-        return 0;
-    }
-    print!("{}", render_list(&rows));
+fn help() -> i32 {
+    println!(
+        "rumi jobs / rumi log 已并入 rumi task\n\
+         \n\
+         兼容映射：\n\
+           rumi jobs            -> rumi task list\n\
+           rumi jobs ID         -> rumi task show ID\n\
+           rumi jobs cancel ID  -> rumi task stop ID\n\
+           rumi log ...         -> 与 rumi jobs 相同\n\
+         \n\
+         详情请用：rumi task --help"
+    );
     0
 }
 
-fn show(data: &std::path::Path, id: &str) -> i32 {
-    match jobs::find(data, id) {
-        Found::One(row) => {
-            print!("{}", render_show(&row));
-            0
-        }
-        Found::None => {
-            eprintln!("没有这条：{id}");
-            1
-        }
-        Found::Many(rows) => {
-            eprintln!("有多条，写完整 id：");
-            for row in rows.iter().take(DEFAULT_LIMIT) {
-                eprintln!("{}", row.id);
-            }
-            if rows.len() > DEFAULT_LIMIT {
-                eprintln!("还有 {} 条", rows.len() - DEFAULT_LIMIT);
-            }
-            2
-        }
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn bare_job_id_maps_to_task_show() {
+        let data = crate::test_util::scratch();
+        let record = crate::jobs::task::TaskRecord {
+            id: "fictional-task".into(),
+            title: "fictional".into(),
+            ..Default::default()
+        };
+        crate::jobs::task::save(&data, &record).unwrap();
+        let code = super::entry(&[
+            "fictional-task".into(),
+            "--data".into(),
+            data.to_string_lossy().into_owned(),
+        ])
+        .await;
+        assert_eq!(code, 0);
+        std::fs::remove_dir_all(data).unwrap();
     }
-}
-
-pub(crate) fn render_list(rows: &[JobRecord]) -> String {
-    let mut out = String::from("id  来源  runner  类型  阶段  时间  摘要\n");
-    for row in rows {
-        out.push_str(&row.id);
-        out.push_str("  ");
-        out.push_str(show_field(&row.from));
-        out.push_str("  ");
-        out.push_str(show_field(&row.runner));
-        out.push_str("  ");
-        out.push_str(show_field(&row.kind));
-        out.push_str("  ");
-        out.push_str(show_field(&row.phase));
-        if row.phase == "queued" && row.result.contains("等待设备 ") {
-            out.push_str("（");
-            out.push_str(&row.result);
-            out.push('）');
-        }
-        out.push_str("  ");
-        out.push_str(&jobs::format_short(row.updated_ms));
-        out.push_str("  ");
-        out.push_str(show_field(&row.snippet));
-        out.push('\n');
-    }
-    out
-}
-
-pub(crate) fn render_show(row: &JobRecord) -> String {
-    let mut out = String::new();
-    field(&mut out, "id", &row.id);
-    field(&mut out, "来源", &row.from);
-    field(&mut out, "runner", &row.runner);
-    field(&mut out, "类型", show_field(&row.kind));
-    field(&mut out, "阶段", &row.phase);
-    let summary = if row.task.is_empty() {
-        row.snippet.as_str()
-    } else {
-        row.task.as_str()
-    };
-    field(&mut out, "摘要", summary);
-    if !row.result.is_empty() && row.result != summary {
-        field(&mut out, "结果", &row.result);
-    }
-    if !row.parent.is_empty() {
-        field(&mut out, "上游", &row.parent);
-    }
-    field(&mut out, "开始", &jobs::format_ts(row.created_ms));
-    field(&mut out, "更新", &jobs::format_ts(row.updated_ms));
-    out
-}
-
-fn field(out: &mut String, key: &str, value: &str) {
-    out.push_str(key);
-    out.push_str("  ");
-    out.push_str(value);
-    out.push('\n');
-}
-
-fn show_field(value: &str) -> &str {
-    if value.is_empty() {
-        "-"
-    } else {
-        value
-    }
-}
-
-fn print_help() {
-    println!(
-        "\
-rumi jobs — 查出派发过的任务
-
-  rumi jobs                 最近 {DEFAULT_LIMIT} 条
-  rumi jobs --limit N       改条数
-  rumi jobs ID              看一条。id 可以只写开头，只要能对上唯一一条
-  rumi jobs cancel ID       取消单条 job，保留原记录（支持 --host/--port/--token/--from）
-  rumi jobs --data DIR      数据目录，默认 ~/.rumi，也可用 RUMI_DATA
-  rumi log                  和 rumi jobs 一样
-
-一行是 id、来源、runner、类型、阶段、时间、摘要。
-task 是需要继续跟进的任务；房间有新消息时优先重评该发送者的未完成 task。
-阶段有 queued、inflight、done、error、cleared，闭环还有 continue、handoff、accepted、blocked。
-记录在数据目录的 log/jobs，追加写。不改 log/chat，不改 hist.json。
-continue 是同一条链的下一棒，handoff 是交给另一个 agent。accepted 是验收，blocked 是卡住等人。
-旧的 hist.json 里如果还有终态，没有索引的那些也能列出来。"
-    );
 }

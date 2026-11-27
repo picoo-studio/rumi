@@ -6,7 +6,6 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
             print_help();
             0
         }
-        Ok(Action::LegacySend(legacy)) => crate::client::send::entry(&legacy).await,
         Ok(Action::Create { title, as_json }) => run_create(&title, as_json).await,
         Ok(Action::Send {
             session_id,
@@ -31,7 +30,6 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
 
 enum Action {
     Help,
-    LegacySend(Vec<String>),
     Create { title: String, as_json: bool },
     Send {
         session_id: Option<String>,
@@ -51,7 +49,7 @@ enum Action {
 
 fn parse(args: &[String]) -> Result<Action, String> {
     if args.is_empty() {
-        return Ok(Action::LegacySend(vec!["--type".into(), "aide".into()]));
+        return Ok(Action::Help);
     }
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         return Ok(Action::Help);
@@ -64,11 +62,7 @@ fn parse(args: &[String]) -> Result<Action, String> {
         "send" => parse_send_like(&args[1..], true),
         "answer" => parse_send_like(&args[1..], false),
         "stop" => parse_stop(&args[1..]),
-        _ => {
-            let mut legacy = vec!["--type".into(), "aide".into()];
-            legacy.extend(args.iter().cloned());
-            Ok(Action::LegacySend(legacy))
-        }
+        _ => Err("不再支持 `rumi aide TEXT` 发卡；请改用 `rumi task`，并在任务内使用原生 AIDE（rumi aide create/send/answer/stop）".into()),
     }
 }
 
@@ -303,14 +297,13 @@ fn print_help() {
 rumi aide
 
 用法
+  rumi aide sessions [--page N] [--size N]
+  rumi aide show SESSION_ID [--since TIMESTAMP]
   rumi aide create --title TEXT [--json]
-rumi aide send --session-id ID --text TEXT
-rumi aide answer --session-id ID --text TEXT
-rumi aide stop --session-id ID
-# 兼容：也可传 --magic-link（仅 ws/wss）
-
-兼容
-  其余参数沿用旧行为：等价于 rumi send --type aide ...
+  rumi aide send --session-id ID --text TEXT
+  rumi aide answer --session-id ID --text TEXT
+  rumi aide stop --session-id ID
+  # 兼容：也可传 --magic-link（仅 ws/wss）
 "
     );
 }
@@ -349,5 +342,13 @@ mod tests {
         ];
         let action = parse(&args).expect("send should parse");
         assert!(matches!(action, Action::Send { .. }));
+    }
+
+    #[test]
+    fn parse_rejects_legacy_send_usage() {
+        match parse(&["legacy".into()]) {
+            Ok(_) => panic!("legacy send must fail"),
+            Err(error) => assert!(error.contains("不再支持 `rumi aide TEXT` 发卡")),
+        }
     }
 }

@@ -82,10 +82,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(code);
     }
     if raw.first().map(String::as_str) == Some("fix") {
-        let mut args = vec!["--type".to_string(), "fix".to_string()];
-        args.extend_from_slice(&raw[1..]);
-        let code = crate::client::send::entry(&args).await;
-        std::process::exit(code);
+        return Err("rumi fix 已移除；请改用 rumi task 或 TUI /task".into());
     }
     if raw.first().map(String::as_str) == Some("aide") {
         if crate::aide::cli::is_read(&raw[1..]) {
@@ -111,15 +108,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(code);
     }
     if matches!(raw.first().map(String::as_str), Some("jobs" | "log")) {
-        let code = if raw.get(1).map(String::as_str) == Some("cancel") {
-            crate::jobs_cli::cancel(&raw[2..]).await
-        } else {
-            crate::jobs_cli::entry(&raw[1..])
-        };
-        std::process::exit(code);
-    }
-    if raw.first().map(String::as_str) == Some("stats") {
-        let code = crate::stats_cli::entry(&raw[1..]);
+        let code = crate::jobs_cli::entry(&raw[1..]).await;
         std::process::exit(code);
     }
     if raw.first().map(String::as_str) == Some("prefs") {
@@ -524,7 +513,7 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
     if raw.first().map(String::as_str) == Some("aide") && crate::aide::cli::is_read(&raw[1..]) {
         return Ok(raw);
     }
-    let Some(command @ ("send" | "fix" | "aide" | "task" | "cron")) =
+    let Some(command @ ("send" | "aide" | "task" | "cron" | "jobs" | "log")) =
         raw.first().map(String::as_str)
     else {
         return Ok(raw);
@@ -567,7 +556,6 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
     }
     // jobs/log and task/cron list/show/status read local records, not a Hub connection.
     if command != "send"
-        && command != "fix"
         && command != "aide"
         && matches!(action, None | Some("list" | "show"))
     {
@@ -827,8 +815,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi [选项]           进入房间
   rumi serve [选项]     前台运行 hub
   rumi send [选项] TEXT 派发任务，默认等待执行完成
-  rumi fix  [选项] TEXT 修复卡（等价于 send --type fix）
-  rumi aide [选项] TEXT AIDE 卡（等价于 send --type aide）
+  rumi aide --help      原生 AIDE 客户端（创建/发送/回答/停止会话）
   rumi aide sessions   原生 HTTP 列会话（不连接 Hub）
   rumi aide show ID    原生 HTTP 读历史，可加 --since TIMESTAMP
   rumi aide create ... 原生创建会话并返回 magic-link
@@ -839,8 +826,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
 命令
   rumi task             查看、控制任务；--help 查看参数
   rumi cron             查看、管理定时任务；--help 查看参数
-  rumi jobs [ID]        最近派发 / 查看一条记录，rumi log 为别名
-  rumi stats            修复卡指标（数量、完成数、token）；--help 查看参数
+  rumi jobs [ID]        兼容别名：等价于 rumi task list/show/stop，rumi log 同义
   rumi prefs ...        偏好档案（list/add/forget/import）
   rumi notify test [--name NAME]
                         测试本机出站 webhook；status 查看最近投递结果
@@ -869,7 +855,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
   --token-file FILE     serve/runner 从文件读取口令，不在进程参数中暴露口令
   --data DIR            数据目录，默认 ~/.rumi，也可用 RUMI_DATA
                         客户端未传 --host 时读取其 prefer-hub.json；
-                        含 send、fix、aide、task/cron 联网动作；jobs/log/stats 与 cron/task 的 list/show/status 等本地读取不连 hub。
+                        含 send、aide、task/cron/jobs/log 联网动作；task/cron/jobs/log 的 list/show 等本地读取不连 hub。
                         未配置 host 时默认 127.0.0.1，serve 不读取偏好
 
 客户端选项
@@ -933,22 +919,11 @@ rumi — 多客户端聊天室，驱动本机 LLM
   --from SOURCE        通知来源，默认 Grok Bot；仅写通知，不进入房间
   --to RUNNER          指定执行 agent；省略时选唯一在线 agent，否则列出
   --device NAME        指定执行设备（设备表/Tailscale 名）；默认 agent 为 rumi-bot
-                        仓库卡离线超阈值改派在线同仓挂载；身份/显式 @ 卡等待原设备
                         可与 --to 组合，不可与 --dm 同用
   --dm PEER            改发私信，忽略 --to
   --no-wait            派发后立即退出
   --timeout SECS       等待超时，默认 600 秒
   --loop / --no-loop   开启 / 关闭闭环，默认开启。一次执行内连续完成，直到完成、阻塞、需要人或总体续跑上限
-  --type fix|aide      使用内置卡模板
-                        fix 必填 --phenomenon/--rule/--targeted-test/--file
-                        aide 需 --goal/--target/--output；若 TEXT 含 AIDE 链接且带 sessionId 可省略
-  --phenomenon TEXT    修复卡现象（仅 --type fix）
-  --rule TEXT          修复卡规则（仅 --type fix）
-  --targeted-test TEXT 修复卡定向测试（仅 --type fix）
-  --file PATH          预计改动文件（可重复；仅 --type fix）
-  --goal TEXT          AIDE 卡目标（仅 --type aide）
-  --target TEXT        AIDE 项目/需求（仅 --type aide）
-  --output TEXT        AIDE 产出形式（仅 --type aide）
 
   连接与数据选项同上。进度写入 stdout；闭环等待验收、交接或卡住。
   房间仅留「从 SOURCE 收到：…」通知，过长截断；完整任务写入 Job，
@@ -964,8 +939,8 @@ HTTP 派发
   不等待时返回 202，有 job id 则带上；wait=true 等到完成、失败或超时（600 秒）。
 
 记录与恢复
-  rumi jobs [ID]       默认最近 20 条；ID 可用唯一前缀，rumi log 相同
-  log/jobs             派发记录，不改 log/chat 或 hist.json
+  rumi task [list|show] 任务与子会话的统一入口；rumi jobs/log 为兼容别名
+  log/jobs               内部执行留档
   log/chat             对话记录
   log/t/               每轮 LLM 全文
   error.log            断线原因，房间也会留一行提示
@@ -976,7 +951,6 @@ HTTP 派发
   {{data}}/linked-devices.json（默认 ~/.rumi），保留已配置 roles。
   rumi device role set --device NAME --roles ROLE[,ROLE...]
   可为设备写入通用标签，供展示使用；可用 --data DIR 指定目录。
-  RUMI_OFFLINE_QUEUE_REROUTE_MS 设置仓库卡连续离线改派阈值（毫秒，默认 60000）。
   同仓库沿用同名 agent 的设备挂载；rumi 随工作空间自动挂载，不要求设备角色标签。
   未声明仓库或身份约束的卡保留离线排队提醒，不自动改派。"
     );

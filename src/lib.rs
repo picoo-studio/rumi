@@ -15,7 +15,6 @@ mod prefs;
 mod prefs_cli;
 mod repo_policy;
 mod service_cli;
-mod stats_cli;
 mod task_cli;
 #[cfg(test)]
 mod test_util;
