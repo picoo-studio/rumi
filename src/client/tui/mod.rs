@@ -43,6 +43,7 @@ mod attachments;
 mod clipboard;
 mod composer;
 mod frame;
+mod markdown;
 mod paint;
 mod progress;
 mod status;
@@ -50,7 +51,6 @@ mod suggest;
 mod task_view;
 mod tasks;
 mod term_links;
-mod markdown;
 mod transcript;
 
 use frame::draw;
@@ -485,7 +485,9 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     config: Some(config),
                 } = &msg
                 {
-                    if let Err(error) = crate::client::device::save_mcp_config(&opts.data, config) {
+                    if let Err(error) =
+                        crate::client::device::import_mcp_config_if_missing(&opts.data, config)
+                    {
                         ui.toast = error;
                     }
                 } else if let ServerMsg::Compact { id, prompt } = msg {

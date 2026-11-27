@@ -71,12 +71,22 @@ pub(crate) async fn run(
         opts.history_key.clone()
     };
     let mut session_tools = crate::agent::tool_auth::authorized_tools(&history_key);
-    let rmcp = crate::agent::rig_rmcp::load(opts.mcp_config.as_deref()).await;
-    for warning in rmcp.warnings {
-        crate::log_err_here(&warning);
+    let crate::agent::rig_rmcp::Loaded {
+        tools: rmcp_tools,
+        index: rmcp_index,
+        connections: rmcp_connections,
+        warnings: rmcp_warnings,
+    } = crate::agent::rig_rmcp::load(opts.mcp_config.as_deref()).await;
+    for warning in &rmcp_warnings {
+        crate::log_err_here(warning);
     }
-    let rmcp_tools = rmcp.tools;
-    let _rmcp_connections = rmcp.connections;
+    let rmcp = crate::agent::rig_rmcp::Loaded {
+        tools: rmcp_tools,
+        index: rmcp_index,
+        connections: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let _rmcp_connections = rmcp_connections;
     let base_tools_blob = crate::agent::tools::advertised().to_string();
     let settings = MemorySettings::from_config(config);
     let data = crate::data_dir();
@@ -121,7 +131,7 @@ pub(crate) async fn run(
             &session_tools,
             brake_settings.shell_timeout(),
         );
-        tools.extend(rmcp_tools.iter().cloned());
+        tools.extend(rmcp.active_tools(&session_tools));
         let agent = AgentBuilder::new(model.clone())
             .preamble(RIG_PREAMBLE)
             .additional_params(chat_additional_params(config))
@@ -133,12 +143,7 @@ pub(crate) async fn run(
             ))
             .build();
 
-        let mut tools_blob = base_tools_blob.clone();
-        if !session_tools.is_empty() {
-            let mut names: Vec<_> = session_tools.iter().cloned().collect();
-            names.sort();
-            tools_blob = format!("{tools_blob}\n# session_loaded_tools: {}", names.join(","));
-        }
+        let tools_blob = compose_tools_blob(&base_tools_blob, &session_tools, &rmcp);
 
         let started = Instant::now();
         let mut prepared = plan_context(
@@ -203,9 +208,15 @@ pub(crate) async fn run(
                     overflowed = true;
                     continue;
                 }
-                if let Some(next) =
-                    handle_unknown_tool_call(&error, opts, cancel, &history_key, &mut session_tools)
-                        .await
+                if let Some(next) = handle_unknown_tool_call(
+                    &error,
+                    opts,
+                    cancel,
+                    &history_key,
+                    &mut session_tools,
+                    &rmcp,
+                )
+                .await
                 {
                     unknown_retries = unknown_retries.saturating_add(1);
                     if unknown_retries > 4 {
@@ -252,6 +263,25 @@ enum UnknownToolNext {
     ReloadTools,
 }
 
+fn compose_tools_blob(
+    base_tools_blob: &str,
+    session_tools: &std::collections::HashSet<String>,
+    rmcp: &crate::agent::rig_rmcp::Loaded,
+) -> String {
+    let mut tools_blob = base_tools_blob.to_string();
+    if !session_tools.is_empty() {
+        let mut names: Vec<_> = session_tools.iter().cloned().collect();
+        names.sort();
+        tools_blob.push_str("\n# session_loaded_tools: ");
+        tools_blob.push_str(&names.join(","));
+    }
+    if let Some(blob) = rmcp.discovery_blob(session_tools) {
+        tools_blob.push('\n');
+        tools_blob.push_str(&blob);
+    }
+    tools_blob
+}
+
 fn classify_unknown_tool(
     policy_allows: bool,
     exists_in_system: bool,
@@ -278,14 +308,16 @@ async fn handle_unknown_tool_call(
     cancel: &mut watch::Receiver<bool>,
     history_key: &str,
     session_tools: &mut std::collections::HashSet<String>,
+    rmcp: &crate::agent::rig_rmcp::Loaded,
 ) -> Option<UnknownToolNext> {
     let PromptError::UnknownToolCall { tool_name, .. } = error else {
         return None;
     };
     let policy = crate::agent::perm::load(crate::data_dir());
+    let exists_in_rmcp = rmcp.has_tool(tool_name);
     let state = classify_unknown_tool(
-        policy.allow(tool_name),
-        crate::agent::tools::tool_exists_in_system(tool_name),
+        policy.allow(tool_name) || exists_in_rmcp,
+        crate::agent::tools::tool_exists_in_system(tool_name) || exists_in_rmcp,
         crate::agent::tool_auth::decision(history_key, tool_name),
     );
     match state {
@@ -454,7 +486,10 @@ fn trim_trailing_slash(mut url: Url) -> Url {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::rig_rmcp::{IndexedTool, Loaded};
     use crate::agent::tool_auth::SessionDecision;
+    use rig_core::tool::{DynamicTool, ToolOutput};
+    use serde_json::json;
     use std::collections::HashSet;
     use std::path::PathBuf;
     use tokio::sync::watch;
@@ -575,6 +610,15 @@ mod tests {
         }
     }
 
+    fn empty_rmcp() -> Loaded {
+        Loaded {
+            tools: Vec::new(),
+            index: Vec::new(),
+            connections: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
     #[tokio::test]
     async fn unknown_loaded_tool_asks_and_can_allow() {
         crate::agent::tool_auth::clear_all();
@@ -590,6 +634,7 @@ mod tests {
             &mut cancel,
             "room",
             &mut session_tools,
+            &empty_rmcp(),
         )
         .await;
         assert_eq!(next, Some(UnknownToolNext::ReloadTools));
@@ -615,6 +660,7 @@ mod tests {
             &mut cancel,
             "room",
             &mut session_tools,
+            &empty_rmcp(),
         )
         .await;
         let Some(UnknownToolNext::RetryWithFeedback(feedback)) = next else {
@@ -656,6 +702,7 @@ mod tests {
             &mut cancel,
             "room",
             &mut session_tools,
+            &empty_rmcp(),
         )
         .await;
         let Some(UnknownToolNext::RetryWithFeedback(missing_feedback)) = missing else {
@@ -677,11 +724,90 @@ mod tests {
             &mut cancel,
             "room",
             &mut session_tools,
+            &empty_rmcp(),
         )
         .await;
         let Some(UnknownToolNext::RetryWithFeedback(feedback)) = next else {
             panic!("expected retry feedback for shell");
         };
         assert!(!feedback.contains("当前模式不允许使用 shell"));
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_is_discoverable_without_schema_then_loadable_on_demand() {
+        crate::agent::tool_auth::clear_all();
+        crate::agent::tool_auth::remember(
+            "room",
+            "mcp_fictional_weather_forecast",
+            SessionDecision::Allow,
+        );
+        let opts = test_opts();
+        let (_tx, mut cancel) = watch::channel(false);
+        let mut session_tools = HashSet::new();
+        let mcp_tool = DynamicTool::new(
+            rig_core::message::ToolName::new("mcp_fictional_weather_forecast").expect("tool name"),
+            "fictional forecast",
+            json!({
+                "type":"object",
+                "properties":{"fictional_secret_param":{"type":"string"}}
+            }),
+            |_| Box::pin(async { Ok(ToolOutput::text("fictional weather ok")) }),
+        );
+        let rmcp = Loaded {
+            tools: vec![mcp_tool.clone()],
+            index: vec![IndexedTool {
+                server: "fictional-weather".into(),
+                name: "mcp_fictional_weather_forecast".into(),
+                description: "fictional forecast".into(),
+            }],
+            connections: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let blob = compose_tools_blob("[]", &session_tools, &rmcp);
+        assert!(blob.contains("fictional-weather"));
+        assert!(blob.contains("mcp_fictional_weather_forecast"));
+        assert!(!blob.contains("fictional_secret_param"));
+
+        let next = handle_unknown_tool_call(
+            &unknown_error("mcp_fictional_weather_forecast"),
+            &opts,
+            &mut cancel,
+            "room",
+            &mut session_tools,
+            &rmcp,
+        )
+        .await;
+        assert_eq!(next, Some(UnknownToolNext::ReloadTools));
+        assert!(session_tools.contains("mcp_fictional_weather_forecast"));
+        let active = rmcp.active_tools(&session_tools);
+        assert_eq!(active.len(), 1);
+        let output = active[0]
+            .run(json!({"fictional_secret_param":"demo"}))
+            .await
+            .expect("tool runs");
+        assert_eq!(output.as_text(), Some("fictional weather ok"));
+    }
+
+    #[tokio::test]
+    async fn disabled_mcp_server_cannot_be_loaded_on_demand() {
+        crate::agent::tool_auth::clear_all();
+        let opts = test_opts();
+        let (_tx, mut cancel) = watch::channel(false);
+        let mut session_tools = HashSet::new();
+        let rmcp = empty_rmcp();
+        let next = handle_unknown_tool_call(
+            &unknown_error("mcp_fictional_weather_forecast"),
+            &opts,
+            &mut cancel,
+            "room",
+            &mut session_tools,
+            &rmcp,
+        )
+        .await;
+        let Some(UnknownToolNext::RetryWithFeedback(feedback)) = next else {
+            panic!("expected retry feedback");
+        };
+        assert!(feedback.contains("当前系统没有工具"));
+        assert!(!session_tools.contains("mcp_fictional_weather_forecast"));
     }
 }

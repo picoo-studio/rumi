@@ -594,9 +594,10 @@ pub(crate) async fn connection_once(
                                 .collect();
                         }
                         ServerMsg::McpConfig { config: Some(config) } => {
-                            if let Err(error) =
-                                crate::client::device::save_mcp_config(&opts.data, &config)
-                            {
+                            if let Err(error) = crate::client::device::import_mcp_config_if_missing(
+                                &opts.data,
+                                &config,
+                            ) {
                                 crate::log_err(&opts.data, &format!("runner MCP 配置保存失败: {error}"));
                             }
                         }
@@ -605,13 +606,6 @@ pub(crate) async fn connection_once(
                             if job.scope == Scope::Dm && !opts.accept_dm {
                                 finish(&net, &job, Err("未接受私信任务".into())).await;
                             } else {
-                                if let Err(error) = crate::client::device::apply_mcp_config(
-                                    &opts.data,
-                                    job.mcp_config.as_deref(),
-                                ) {
-                                    finish(&net, &job, Err(error)).await;
-                                    continue 'connection;
-                                }
                                 let place = places.get(&job.voice);
                                 let mut dir =
                                     match place.map(|p| p.0.as_str()).filter(|p| !p.is_empty()) {
