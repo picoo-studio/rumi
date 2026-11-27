@@ -385,7 +385,7 @@ async fn aide_native_card_mocks_registered_create_send_read_answer_stop_without_
                 let path = uri.0.path().to_string();
                 tx.send(path.clone()).await.unwrap();
                 let data = if path.ends_with("/createSession") {
-                    json!({"sessionId":"fictional-session","status":"IDLE"})
+                    json!({"sessionId":"fictional-session","magicLink":"wss://example.test/fictional","status":"IDLE"})
                 } else if path.ends_with("/listWorkspaceSessions") {
                     json!({"sessions":[{"sessionId":"fictional-session","status":"IDLE"}],"total":1})
                         } else if path.ends_with("/getChatMessageHistory") {
@@ -453,8 +453,6 @@ async fn aide_native_card_mocks_registered_create_send_read_answer_stop_without_
         [
             "listWorkspaceSessions",
             "createSession",
-            // create 后回读一次列表，确认会话真的存在。
-            "listWorkspaceSessions",
             "listWorkspaceSessions",
             "getChatMessageHistory",
             "getChatMessageHistory"
@@ -499,6 +497,11 @@ fn aide_native_card_child() {
     );
     let created = call(json!({"action":"create","title":"fictional native card"}));
     assert_eq!(created["session_id"], "fictional-session");
+    assert_eq!(
+        created["stage"],
+        "会话已由服务端创建，尚未发送任何提示、暂无 AI 回复；需调用 send 触发执行。"
+    );
+    assert_eq!(created["has_magic_link"], true);
     let data = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rumi");
     crate::set_data(data.clone());
     let record = crate::jobs::task::TaskRecord {
@@ -519,13 +522,25 @@ fn aide_native_card_child() {
             .session_id,
         "fictional-session"
     );
+    let sent = call(json!({"action":"send","magic_link":ws_url.clone(),"text":"fictional prompt"}));
+    assert_eq!(sent["sent"], true);
     assert_eq!(
-        call(json!({"action":"send","magic_link":ws_url.clone(),"text":"fictional prompt"}))["sent"],
-        true
+        sent["stage"],
+        "服务端已受理该提示，AIDE 尚未产出最终回复；不要据此宣称已完成，需用 get 查询最新状态与正文。"
     );
+    let sent_json = sent.to_string();
+    assert!(sent.get("session_id").is_none());
+    assert!(sent.get("target").is_none());
+    assert!(sent.get("magic_link").is_none());
+    assert!(!sent_json.contains("ws://"));
+    assert!(!sent_json.contains("wss://"));
     let read = call(json!({"action":"get","session_id":created["session_id"],"since":0}));
     assert_eq!(read["last_ai_message"], "fictional result");
     assert_eq!(read["last_seq"], 42);
+    assert_eq!(
+        read["stage"],
+        "会话已结束并附有最终回复正文，请仅以 last_ai_message 为准汇报。"
+    );
     let history = call(json!({
         "action":"history","session_id":created["session_id"],"page":1,"size":200
     }));
@@ -535,14 +550,31 @@ fn aide_native_card_child() {
         "action":"bind","task_id":record.id,"session_id":created["session_id"],
         "conclusion":"fictional result"
     }));
+    let answered = call(json!({"action":"answer","magic_link":ws_url.clone(),"text":"fictional answer"}));
+    assert_eq!(answered["answered"], true);
     assert_eq!(
-        call(json!({"action":"answer","magic_link":ws_url.clone(),"text":"fictional answer"}))["answered"],
-        true
+        answered["stage"],
+        "回复已由服务端受理，AIDE 将继续执行，尚未产出最终结果，需用 get 查询。"
     );
+    let answered_json = answered.to_string();
+    assert!(answered.get("session_id").is_none());
+    assert!(answered.get("target").is_none());
+    assert!(answered.get("magic_link").is_none());
+    assert!(!answered_json.contains("ws://"));
+    assert!(!answered_json.contains("wss://"));
+
+    let stopped = call(json!({"action":"stop","magic_link":ws_url.clone()}));
+    assert_eq!(stopped["stopped"], true);
     assert_eq!(
-        call(json!({"action":"stop","magic_link":ws_url.clone()}))["stopped"],
-        true
+        stopped["stage"],
+        "停止请求已发给服务端受理，尚未回读确认会话已完全停止，需用 get 确认状态。"
     );
+    let stopped_json = stopped.to_string();
+    assert!(stopped.get("session_id").is_none());
+    assert!(stopped.get("target").is_none());
+    assert!(stopped.get("magic_link").is_none());
+    assert!(!stopped_json.contains("ws://"));
+    assert!(!stopped_json.contains("wss://"));
     assert_eq!(calls.len(), 9);
     assert!(calls
         .iter()
