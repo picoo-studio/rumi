@@ -1,3 +1,4 @@
 /target
 .rumi/
 __pycache__
+.worktree/
