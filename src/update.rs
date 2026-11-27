@@ -110,13 +110,17 @@ fn cleanup_legacy_update_state(data: &Path, repo: &Path) {
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                crate::log_err_here(&format!("清理旧更新状态失败（{}）：{error}", path.display()))
-            }
+            Err(error) => crate::log_err_here(&format!(
+                "清理旧更新状态失败（{}）：{error}",
+                path.display()
+            )),
         }
     }
     if let Some(storage) = git_common_dir(repo) {
-        for path in [storage.join("rumi-update.json"), storage.join("rumi-update.lock")] {
+        for path in [
+            storage.join("rumi-update.json"),
+            storage.join("rumi-update.lock"),
+        ] {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -733,7 +737,11 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                std::fs::metadata(&target).expect("target metadata").permissions().mode() & 0o777,
+                std::fs::metadata(&target)
+                    .expect("target metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o755
             );
         }
@@ -752,7 +760,10 @@ mod tests {
         let target = dir.join("target");
         std::fs::write(&target, b"same").expect("write target");
         install_binary(&target, &target).expect("same file should be no-op");
-        assert_eq!(std::fs::read(&target).expect("read target"), b"same".to_vec());
+        assert_eq!(
+            std::fs::read(&target).expect("read target"),
+            b"same".to_vec()
+        );
     }
 
     #[test]
@@ -832,8 +843,14 @@ mod tests {
         let newer = modified
             .checked_add(std::time::Duration::from_secs(10))
             .expect("newer timestamp");
-        assert!(newer_binary(&path, older), "older start should see a newer binary");
-        assert!(!newer_binary(&path, newer), "newer start should not treat the file as newer");
+        assert!(
+            newer_binary(&path, older),
+            "older start should see a newer binary"
+        );
+        assert!(
+            !newer_binary(&path, newer),
+            "newer start should not treat the file as newer"
+        );
         assert!(!newer_binary(&path, modified), "equal mtime is not newer");
     }
 }

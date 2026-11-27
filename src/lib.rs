@@ -14,6 +14,7 @@ mod notify;
 mod prefs;
 mod prefs_cli;
 mod repo_policy;
+mod security;
 mod service_cli;
 mod task_cli;
 #[cfg(test)]

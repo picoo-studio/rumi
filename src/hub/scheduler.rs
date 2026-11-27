@@ -32,10 +32,7 @@ pub(super) fn normalize_resources(resources: Vec<String>) -> Result<Vec<String>,
 }
 
 pub(super) fn is_rumi_repo_edit_request(text: &str) -> bool {
-    matches!(
-        crate::agent::intent::parse(text),
-        crate::agent::intent::Intent::Edit
-    )
+    crate::repo_policy::is_repository_card(text)
 }
 
 pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
@@ -407,12 +404,7 @@ impl Inner {
         let mut pending: Vec<_> = self
             .jobs
             .values()
-            .filter(|job| {
-                job.life == Life::Queued
-                    && !job.foreground
-                    && !job.chat
-                    && !job.held
-            })
+            .filter(|job| job.life == Life::Queued && !job.foreground && !job.chat && !job.held)
             .collect();
         pending.sort_by(|a, b| {
             b.priority

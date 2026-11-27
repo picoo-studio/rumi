@@ -119,15 +119,15 @@ where
             "--no-loop" => loop_on = false,
             "--type" => {
                 let ty = next_flag(&mut it, "--type")?;
-                return Err(format!(
-                    "send --type {ty} 已移除；请改用 rumi task"
-                ));
+                return Err(format!("send --type {ty} 已移除；请改用 rumi task"));
             }
             "--phenomenon" | "--rule" | "--targeted-test" | "--file" => {
                 return Err(format!("{a} 已移除：修复卡产线已下线，请改用 rumi task"));
             }
             "--goal" | "--target" | "--output" => {
-                return Err(format!("{a} 已移除：AIDE 卡包装已下线，请改用 rumi task + 原生 rumi aide"));
+                return Err(format!(
+                    "{a} 已移除：AIDE 卡包装已下线，请改用 rumi task + 原生 rumi aide"
+                ));
             }
             "--timeout" => {
                 let secs: u64 = next_flag(&mut it, "--timeout")?
@@ -322,9 +322,12 @@ fn same_runner(expected: &str, actual: &str) -> bool {
                     .unwrap_or(&device)
                     .eq_ignore_ascii_case(other_device.split('.').next().unwrap_or(&other_device))
                 && (agent == other_agent
-                    || rumi_core::protocol::is_rumi(&agent) && rumi_core::protocol::is_rumi(&other_agent))
+                    || rumi_core::protocol::is_rumi(&agent)
+                        && rumi_core::protocol::is_rumi(&other_agent))
         }
-        (None, None) => rumi_core::protocol::is_rumi(expected) && rumi_core::protocol::is_rumi(actual),
+        (None, None) => {
+            rumi_core::protocol::is_rumi(expected) && rumi_core::protocol::is_rumi(actual)
+        }
         _ => false,
     }
 }

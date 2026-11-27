@@ -229,4 +229,3 @@ pub(super) fn deliver(out: &Outbox, msg: &ServerMsg) -> Option<String> {
     let (job, droppable, slot) = classify(msg);
     out.push(frame, job, droppable, slot).err()
 }
-

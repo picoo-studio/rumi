@@ -193,7 +193,9 @@ pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, cr
                 }
                 None => {
                     let magic_link = validated_magic_link(magic_link)?;
-                    client.send_prompt_with_magic_link(&magic_link, &text).await?;
+                    client
+                        .send_prompt_with_magic_link(&magic_link, &text)
+                        .await?;
                     None
                 }
             };
@@ -211,7 +213,9 @@ pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, cr
                 }
                 None => {
                     let magic_link = validated_magic_link(magic_link)?;
-                    client.send_answer_with_magic_link(&magic_link, &text).await?;
+                    client
+                        .send_answer_with_magic_link(&magic_link, &text)
+                        .await?;
                     None
                 }
             };
@@ -408,13 +412,7 @@ mod tests {
     #[test]
     fn list_get_history_use_defaults() {
         let list: Action = serde_json::from_value(json!({"action":"list"})).unwrap();
-        assert!(matches!(
-            list,
-            Action::List {
-                page: 1,
-                size: 20
-            }
-        ));
+        assert!(matches!(list, Action::List { page: 1, size: 20 }));
 
         let get: Action = serde_json::from_value(json!({
             "action":"get","session_id":"fictional-session"
@@ -536,26 +534,26 @@ mod tests {
         let description = tool.description();
         assert!(description.contains("Only state what this tool actually returns"));
         assert!(description.contains("send/answer/stop success means only accepted by server"));
-        assert!(description.contains("If last_ai_message is empty/missing, never fabricate reply text"));
+        assert!(
+            description.contains("If last_ai_message is empty/missing, never fabricate reply text")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn call_does_not_panic_inside_multi_thread_runtime_worker() {
-        let result = tokio::task::spawn(async move {
-            Aide.call(&json!({"action":"fictional-action"}))
-        })
-        .await
-        .unwrap();
+        let result =
+            tokio::task::spawn(async move { Aide.call(&json!({"action":"fictional-action"})) })
+                .await
+                .unwrap();
         assert!(result.unwrap_err().contains("rumi_aide 参数无效"));
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn call_does_not_panic_inside_current_thread_runtime_worker() {
-        let result = tokio::task::spawn(async move {
-            Aide.call(&json!({"action":"fictional-action"}))
-        })
-        .await
-        .unwrap();
+        let result =
+            tokio::task::spawn(async move { Aide.call(&json!({"action":"fictional-action"})) })
+                .await
+                .unwrap();
         assert!(result.unwrap_err().contains("rumi_aide 参数无效"));
     }
 }

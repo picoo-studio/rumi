@@ -49,7 +49,7 @@ pub fn persist_meta(
     };
     super::cache::persisted(
         data,
-        super::Ev {
+        super::query::Ev {
             submission_id: submission_id.into(),
             ts,
             rank: 1,

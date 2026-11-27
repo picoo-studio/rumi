@@ -10,7 +10,7 @@ use rig_rmcp::rmcp::transport::{
 use rig_rmcp::rmcp::ServiceExt;
 use serde::Deserialize;
 
-use crate::agent::perm::PermissionPolicy;
+use crate::security::perm::PermissionPolicy;
 
 static CACHE: OnceLock<tokio::sync::Mutex<BTreeMap<String, Loaded>>> = OnceLock::new();
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -126,7 +126,7 @@ pub(crate) async fn load(config: Option<&str>) -> Loaded {
             warnings: Vec::new(),
         };
     };
-    let policy = crate::agent::perm::load(crate::data_dir());
+    let policy = crate::security::perm::load(crate::data_dir());
     let key = format!("{config}\n{:?}", policy);
     let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(BTreeMap::new()));
     {
@@ -183,7 +183,7 @@ pub(crate) async fn load(config: Option<&str>) -> Loaded {
 async fn load_one(
     server: &str,
     cfg: &ServerConfig,
-    policy: crate::agent::perm::Policy,
+    policy: crate::security::perm::Policy,
     used_names: &mut HashSet<String>,
 ) -> Result<(Vec<DynamicTool>, Vec<IndexedTool>, rig_rmcp::McpConnection), String> {
     let connection = connect(cfg).await?;

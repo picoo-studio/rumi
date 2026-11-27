@@ -102,34 +102,21 @@ impl Inner {
         } else {
             pair(asker, runner)
         };
-        let context = self.contexts.get(&key);
         let empty = VecDeque::new();
         let log: &VecDeque<Hist> = if scope == Scope::Room {
             &self.room
         } else {
             self.dms.get(&pair(asker, runner)).unwrap_or(&empty)
         };
-        let recent = log
+        let _ = key;
+        log
             .iter()
             .rev()
-            .filter(|hist| {
-                !context.is_some_and(|context| {
-                    crate::agent::compact::key(hist)
-                        .is_some_and(|key| context.covered.contains(&key))
-                })
-            })
             .filter_map(hist_line)
             .take(8)
             .collect::<Vec<_>>()
             .into_iter()
-            .rev();
-        context
-            .map(|context| Line {
-                from: crate::agent::compact::FROM.into(),
-                text: context.summary.clone(),
-            })
-            .into_iter()
-            .chain(recent)
+            .rev()
             .collect()
     }
 }

@@ -945,8 +945,11 @@ mod tests {
     #[test]
     fn esc_interrupts_running_submission_without_exiting() {
         let mut ui = super::super::tests::sample();
-        ui.tasks
-            .sync(vec![task("fiction-task-bg", "fiction-task-bg-job", "running")]);
+        ui.tasks.sync(vec![task(
+            "fiction-task-bg",
+            "fiction-task-bg-job",
+            "running",
+        )]);
         mark_running_submission(&mut ui, "j");
         let (tx, mut rx) = mpsc::channel(4);
         let mut hist = InputHist::default();
@@ -968,8 +971,11 @@ mod tests {
     #[test]
     fn ctrl_c_interrupts_running_submission_without_exiting() {
         let mut ui = super::super::tests::sample();
-        ui.tasks
-            .sync(vec![task("fiction-task-bg", "fiction-task-bg-job", "running")]);
+        ui.tasks.sync(vec![task(
+            "fiction-task-bg",
+            "fiction-task-bg-job",
+            "running",
+        )]);
         mark_running_submission(&mut ui, "j");
         let (tx, mut rx) = mpsc::channel(4);
         let mut hist = InputHist::default();
@@ -991,8 +997,11 @@ mod tests {
     #[test]
     fn esc_on_current_page_does_not_stop_background_task_without_submission() {
         let mut ui = super::super::tests::sample();
-        ui.tasks
-            .sync(vec![task("fiction-task-bg", "fiction-task-bg-job", "running")]);
+        ui.tasks.sync(vec![task(
+            "fiction-task-bg",
+            "fiction-task-bg-job",
+            "running",
+        )]);
         let (tx, mut rx) = mpsc::channel(4);
         let mut hist = InputHist::default();
         let mut inflight = None;

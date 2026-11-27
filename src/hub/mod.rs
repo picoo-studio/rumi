@@ -130,7 +130,9 @@ fn load_mcp_configs(data: &Path) -> HashMap<String, String> {
     };
     values
         .into_iter()
-        .filter(|(name, config)| rumi_core::protocol::valid_name(name) && config.len() <= 1024 * 1024)
+        .filter(|(name, config)| {
+            rumi_core::protocol::valid_name(name) && config.len() <= 1024 * 1024
+        })
         .collect()
 }
 

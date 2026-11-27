@@ -23,8 +23,6 @@ impl Inner {
             || text.contains('@')
             || text.trim().is_empty()
             || text.chars().count() > crate::agent::local_intent::MAX_CHARS
-            || crate::agent::intent::steer_local(text).is_some()
-            || crate::agent::intent::smalltalk(text, false)
             || self
                 .contexts
                 .get("")

@@ -27,7 +27,8 @@ fn visible_task(ui: &UiState, task: &rumi_core::protocol::Task) -> bool {
 }
 
 fn task_running(task: &rumi_core::protocol::Task) -> bool {
-    super::task_view::group(super::task_view::list_status(task)) == super::task_view::group("running")
+    super::task_view::group(super::task_view::list_status(task))
+        == super::task_view::group("running")
 }
 
 fn selected_running_task(ui: &UiState) -> Option<String> {
@@ -40,11 +41,10 @@ fn selected_running_task(ui: &UiState) -> Option<String> {
 }
 
 fn explicit_stop_target(ui: &UiState, id: &str) -> StopTarget {
-    let task_hit = ui
-        .tasks
-        .records()
-        .iter()
-        .any(|task| task.id == id || task.job_id == id || task.jobs.iter().any(|job| job == id));
+    let task_hit =
+        ui.tasks.records().iter().any(|task| {
+            task.id == id || task.job_id == id || task.jobs.iter().any(|job| job == id)
+        });
     if task_hit {
         StopTarget::Task(id.into())
     } else {
@@ -541,8 +541,11 @@ mod tests {
     #[test]
     fn stop_without_id_stops_current_chat_submission() {
         let mut ui = crate::client::tui::tests::sample();
-        ui.tasks
-            .sync(vec![task("fiction-task-bg", "fiction-task-bg-job", "running")]);
+        ui.tasks.sync(vec![task(
+            "fiction-task-bg",
+            "fiction-task-bg-job",
+            "running",
+        )]);
         mark_running_submission(&mut ui, "j");
         let (tx, mut rx) = mpsc::channel(4);
         let mut inflight = None;
@@ -557,7 +560,8 @@ mod tests {
     #[test]
     fn stop_without_id_stops_selected_running_task_session() {
         let mut ui = crate::client::tui::tests::sample();
-        ui.tasks.sync(vec![task("fiction-task-1", "fiction-job-1", "running")]);
+        ui.tasks
+            .sync(vec![task("fiction-task-1", "fiction-job-1", "running")]);
         ui.tasks.page = tasks::Page::Tasks;
         tasks::open_task(&mut ui, "fiction-task-1");
         let (tx, mut rx) = mpsc::channel(4);
@@ -573,7 +577,8 @@ mod tests {
     #[test]
     fn stop_with_id_supports_task_and_chat_job() {
         let mut ui = crate::client::tui::tests::sample();
-        ui.tasks.sync(vec![task("fiction-task-2", "fiction-job-2", "running")]);
+        ui.tasks
+            .sync(vec![task("fiction-task-2", "fiction-job-2", "running")]);
         let (tx, mut rx) = mpsc::channel(8);
         let mut inflight = None;
         assert!(!handle_cmd(
@@ -602,8 +607,11 @@ mod tests {
     #[test]
     fn stop_without_id_on_current_page_does_not_stop_background_task() {
         let mut ui = crate::client::tui::tests::sample();
-        ui.tasks
-            .sync(vec![task("fiction-task-bg", "fiction-task-bg-job", "running")]);
+        ui.tasks.sync(vec![task(
+            "fiction-task-bg",
+            "fiction-task-bg-job",
+            "running",
+        )]);
         let (tx, mut rx) = mpsc::channel(4);
         let mut inflight = None;
         assert!(!handle_cmd(&mut ui, "/stop", Some(&tx), &mut inflight));

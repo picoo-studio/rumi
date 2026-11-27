@@ -27,14 +27,8 @@ struct Pending {
 }
 
 enum PendingKind {
-    Completion {
-        turn: usize,
-        input_bytes: usize,
-    },
-    Tool {
-        turn: usize,
-        arg_bytes: usize,
-    },
+    Completion { turn: usize, input_bytes: usize },
+    Tool { turn: usize, arg_bytes: usize },
 }
 
 pub(crate) struct ObservabilityHook {

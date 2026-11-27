@@ -527,9 +527,10 @@ pub(super) fn detail(
     if !task.acceptance.is_empty() {
         let mut checks = Vec::new();
         let mut done = 0;
-        for result in rumi_core::protocol::acceptance_checks(&task.acceptance, &task.acceptance_result)
-            .iter()
-            .filter(|result| visible_step_line(&result.text))
+        for result in
+            rumi_core::protocol::acceptance_checks(&task.acceptance, &task.acceptance_result)
+                .iter()
+                .filter(|result| visible_step_line(&result.text))
         {
             let passed = result.result == "pass";
             if passed {
@@ -805,12 +806,13 @@ old fictional note"
     #[test]
     fn external_link_label_uses_short_name() {
         let mut task = sample_task();
-        task.external_links.push(rumi_core::protocol::TaskExternalLink {
-            kind: "pr".into(),
-            label: String::new(),
-            r#ref: "12".into(),
-            open: "https://fictional.example/project/pull/12".into(),
-        });
+        task.external_links
+            .push(rumi_core::protocol::TaskExternalLink {
+                kind: "pr".into(),
+                label: String::new(),
+                r#ref: "12".into(),
+                open: "https://fictional.example/project/pull/12".into(),
+            });
         let rows = detail(&task, &[], None, "just-now");
         let links: Vec<_> = rows
             .into_iter()

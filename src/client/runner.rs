@@ -207,11 +207,7 @@ fn should_isolate_repo_edit_task(job: &JobReq) -> bool {
         && !job.chat
         && !job.review
         && (crate::repo_policy::is_repository_card(&job.text)
-            || crate::repo_policy::is_repository_card_state(job.context_state.as_deref())
-            || matches!(
-                crate::agent::intent::parse(&job.text),
-                crate::agent::intent::Intent::Edit
-            ))
+            || crate::repo_policy::is_repository_card_state(job.context_state.as_deref()))
 }
 
 fn prepare_repo_task_dir(job: &JobReq, base_dir: &Path) -> Result<PathBuf, String> {

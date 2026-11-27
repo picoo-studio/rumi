@@ -206,8 +206,8 @@ pub(crate) fn clear_hub_dispatch() {
 }
 
 pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
-    let args: TaskArgs =
-        serde_json::from_value(args.clone()).map_err(|error| format!("rumi_task 参数无效：{error}"))?;
+    let args: TaskArgs = serde_json::from_value(args.clone())
+        .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
     match action {
         Action::List => list_tasks(data, args.limit),
@@ -258,11 +258,7 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
             )
         }
         Action::Link => link_task(data, &args),
-        Action::Stop
-        | Action::Pause
-        | Action::Cancel
-        | Action::Resume
-        | Action::Start => {
+        Action::Stop | Action::Pause | Action::Cancel | Action::Resume | Action::Start => {
             let task_id = resolve_task(data, require_task_id(&args)?)?;
             let from = resolve_from(data, &task_id, args.from)?;
             let action = match action {
@@ -285,8 +281,8 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
 }
 
 async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
-    let args: TaskArgs =
-        serde_json::from_value(args.clone()).map_err(|error| format!("rumi_task 参数无效：{error}"))?;
+    let args: TaskArgs = serde_json::from_value(args.clone())
+        .map_err(|error| format!("rumi_task 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
     match action {
         Action::List => list_tasks(data, args.limit),
@@ -340,11 +336,7 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
             .await
         }
         Action::Link => link_task(data, &args),
-        Action::Stop
-        | Action::Pause
-        | Action::Cancel
-        | Action::Resume
-        | Action::Start => {
+        Action::Stop | Action::Pause | Action::Cancel | Action::Resume | Action::Start => {
             let task_id = resolve_task(data, require_task_id(&args)?)?;
             let from = resolve_from(data, &task_id, args.from)?;
             let action = match action {
@@ -544,9 +536,7 @@ fn request_mutating(data: &Path, req: TaskToolRequest) -> Result<Value, String> 
                 .ok_or("当前进程没有 Rumi 连接，rumi_task 不可用")?;
             request(connection, req)
         }
-        TaskRoute::HubLocal { owner } => {
-            request_from_hub_dispatch(req.with_default_owner(owner))
-        }
+        TaskRoute::HubLocal { owner } => request_from_hub_dispatch(req.with_default_owner(owner)),
         TaskRoute::PreferredHub { data, owner } => {
             let req = req.with_default_owner(owner);
             request_from_data(&data, req)
@@ -569,9 +559,7 @@ async fn request_mutating_async(data: &Path, req: TaskToolRequest) -> Result<Val
                 .ok_or("当前进程没有 Rumi 连接，rumi_task 不可用")?;
             request_async(connection, req).await
         }
-        TaskRoute::HubLocal { owner } => {
-            request_from_hub_dispatch(req.with_default_owner(owner))
-        }
+        TaskRoute::HubLocal { owner } => request_from_hub_dispatch(req.with_default_owner(owner)),
         TaskRoute::PreferredHub { data, owner } => {
             let req = req.with_default_owner(owner);
             request_from_data_async(&data, req).await
@@ -706,9 +694,11 @@ fn request(connection: &Connection, req: TaskToolRequest) -> Result<Value, Strin
     let host = connection.host.clone();
     let port = connection.port;
     let token = connection.token.clone();
-    super::run_async_in_new_thread("rumi_task 运行时创建失败", "rumi_task 线程异常退出", move || {
-        request_inner(host, port, token, req)
-    })
+    super::run_async_in_new_thread(
+        "rumi_task 运行时创建失败",
+        "rumi_task 线程异常退出",
+        move || request_inner(host, port, token, req),
+    )
 }
 
 async fn request_async(connection: &Connection, req: TaskToolRequest) -> Result<Value, String> {
@@ -830,11 +820,7 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
     }
 }
 
-async fn wait_simple_sys(
-    client: &mut Client,
-    task_id: &str,
-    phase: &str,
-) -> Result<Value, String> {
+async fn wait_simple_sys(client: &mut Client, task_id: &str, phase: &str) -> Result<Value, String> {
     loop {
         match client.recv().await {
             Some(Ok(ServerMsg::Sys { text, .. })) => {
@@ -877,8 +863,14 @@ mod tests {
             (json!({}), "missing field `action`"),
             (sample_args("fictional-action"), "未知 action"),
             (json!({"action":"create"}), "create 需要非空 text"),
-            (json!({"action":"create","text":"   "}), "create 需要非空 text"),
-            (json!({"action":"update","task_id":"fictional-task"}), "update 至少需要"),
+            (
+                json!({"action":"create","text":"   "}),
+                "create 需要非空 text",
+            ),
+            (
+                json!({"action":"update","task_id":"fictional-task"}),
+                "update 至少需要",
+            ),
             (json!({"action":"show"}), "task_id 不能为空"),
             (json!({"action":"stop"}), "task_id 不能为空"),
             (
@@ -891,10 +883,7 @@ mod tests {
             ),
         ] {
             let error = execute(&data, &args).unwrap_err();
-            assert!(
-                error.contains(expect),
-                "expect `{expect}`, got `{error}`"
-            );
+            assert!(error.contains(expect), "expect `{expect}`, got `{error}`");
         }
         std::fs::remove_dir_all(data).unwrap();
     }
@@ -923,11 +912,7 @@ mod tests {
         assert_eq!(listed["tasks"][0]["id"], "fictional-task");
         assert_eq!(listed["tasks"][0]["status"], "running");
 
-        let shown = execute(
-            &data,
-            &json!({"action":"show","task_id":"fictional-task"}),
-        )
-        .unwrap();
+        let shown = execute(&data, &json!({"action":"show","task_id":"fictional-task"})).unwrap();
         assert_eq!(shown["task"]["id"], "fictional-task");
         assert_eq!(shown["task"]["steps"][0]["title"], "fictional step");
         assert_eq!(shown["task"]["result"], "fictional result");
@@ -998,7 +983,11 @@ mod tests {
         )
         .unwrap();
         let _ = execute(&data, &json!({"action":"pause","task_id":"fictional-task"})).unwrap();
-        let _ = execute(&data, &json!({"action":"cancel","task_id":"fictional-task"})).unwrap();
+        let _ = execute(
+            &data,
+            &json!({"action":"cancel","task_id":"fictional-task"}),
+        )
+        .unwrap();
         assert_eq!(control_count.load(Ordering::SeqCst), 2);
         clear_hub_dispatch();
         std::fs::remove_dir_all(data).unwrap();
@@ -1134,10 +1123,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(linked["phase"], "linked");
-        assert_eq!(
-            linked["open"],
-            "https://github.com/example/repo/pull/42"
-        );
+        assert_eq!(linked["open"], "https://github.com/example/repo/pull/42");
         let saved = task::load(&data, "fictional-task").unwrap();
         assert_eq!(saved.external_links.len(), 1);
         assert_eq!(saved.external_links[0].label, "PR-42");

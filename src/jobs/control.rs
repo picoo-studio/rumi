@@ -111,7 +111,8 @@ pub fn same_requester_identity(expected: &str, actual: &str) -> bool {
                     .unwrap_or(&device)
                     .eq_ignore_ascii_case(other_device.split('.').next().unwrap_or(&other_device))
                 && (agent == other_agent
-                    || rumi_core::protocol::is_rumi(&agent) && rumi_core::protocol::is_rumi(&other_agent))
+                    || rumi_core::protocol::is_rumi(&agent)
+                        && rumi_core::protocol::is_rumi(&other_agent))
         }
         _ => false,
     }
@@ -167,7 +168,10 @@ fn reconcile_blocked_pending(rec: &mut TaskRecord, rows: &[super::JobRecord]) ->
             return false;
         };
         let alive = super::is_live_phase(&row.phase)
-            && !matches!(row.result.as_str(), rumi_core::protocol::STOPPED | "断线取消");
+            && !matches!(
+                row.result.as_str(),
+                rumi_core::protocol::STOPPED | "断线取消"
+            );
         if alive && blocker.is_none() {
             blocker = Some(row.id.clone());
         }

@@ -30,7 +30,10 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
 
 enum Action {
     Help,
-    Create { title: String, as_json: bool },
+    Create {
+        title: String,
+        as_json: bool,
+    },
     Send {
         session_id: Option<String>,
         magic_link: Option<String>,

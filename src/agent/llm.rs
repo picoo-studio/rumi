@@ -327,86 +327,47 @@ fn server_args_with_mcp(full: bool, mcp_path: Option<&Path>) -> Vec<String> {
 }
 
 pub fn prompt_for(
-    agent: &str,
+    _agent: &str,
     scope: Scope,
     asker: &str,
     text: &str,
     transcript: &[Line],
-    allow_tools: bool,
-    edit: bool,
+    _allow_tools: bool,
+    _edit: bool,
 ) -> Result<String, String> {
-    let identity = if edit {
-        let mut id = crate::agent::prompt::section_from(agent, "PLAYBOOK").or_else(|_| {
-            crate::agent::prompt::section_from(crate::agent::prompt::DEFAULT_AGENT, "PLAYBOOK")
-        })?;
-        id.push_str(&crate::agent::prompt::section_from(agent, "EDIT")?);
-        id.push_str(&crate::agent::intent::brief(agent)?);
-        id
-    } else if allow_tools {
-        crate::agent::prompt::section_from(agent, "ROOM_TOOLS")?
+    let mut out = String::new();
+    if scope == Scope::Room {
+        out.push_str("频道: 房间\n");
     } else {
-        crate::agent::prompt::section_from(agent, "ROOM_ONLY")?
-    };
-    let card = classify_task_card(text, transcript);
-    let mut identity = identity;
-    if allow_tools {
-        identity.push_str(crate::agent::prompt::TOOL_ACCESS_CONTRACT);
-        identity.push_str(crate::agent::prompt::AIDE_ACCESS_CONTRACT);
-    } else if !edit {
-        identity.push_str(crate::agent::prompt::NO_TOOLS_CONTRACT);
+        out.push_str("频道: 私信\n");
     }
-    let mut identity = identity + crate::agent::prompt::SAFETY_CONTRACT;
-    if crate::agent::prompt::include_context_contract(card) {
-        identity.push_str(&crate::agent::prompt::section_from(agent, "CONTEXT")?);
-    }
-    identity.push_str(&crate::agent::prompt::loop_contract_by_card(agent, card));
-    identity.push_str(&crate::agent::prompt::progress_contract(agent));
-    if allow_tools || edit {
-        identity.push_str("提示分层：");
-        identity.push_str(card.as_str());
-        identity.push('\n');
-    }
-    let budget = TurnBudget::default();
-    identity.push_str(&format!(
-        "运行期预算：模型等待最多{}秒，单个工具等待最多{}秒；流式片段、心跳或重复进度不刷新预算。超时后核对已有结果并换路，工具副作用未知时不可直接重放。\n",
-        budget.model.as_secs(), budget.tool.as_secs()
-    ));
-    if allow_tools || edit {
-        identity.push_str(&crate::agent::prompt::execution_contract(agent));
-        identity.push_str(&crate::agent::prompt::tool_efficiency(agent));
-        identity.push_str("rumi_plan 只用于当前这一个任务子会话内部的步骤清单与进度展示，不创建任务/会话，不做调度或结案判定；跨会话任务生命周期请用 rumi_task。简单任务只填 goal+acceptance；多阶段才列步骤并随执行更新状态；不要另建重复的 SQL todos。每次只展开当前验收点。计划全部完成不等于整体任务已验收。\n");
-    }
-    let channel = if scope == Scope::Room {
-        crate::agent::prompt::CHAN_ROOM
-    } else {
-        crate::agent::prompt::CHAN_DM
-    };
-    let extra = String::new();
     let recent = recent_lines(transcript);
-    Ok(crate::agent::prompt::assemble(
-        &identity, channel, &recent, &extra, asker, text,
-    ))
+    if !recent.is_empty() {
+        out.push_str("最近消息:\n");
+        for (from, body) in recent {
+            out.push_str(&crate::agent::prompt::clip_head(&from, 32));
+            out.push_str(": ");
+            out.push_str(&crate::agent::prompt::clip_head(&body, 180));
+            out.push('\n');
+        }
+    }
+    out.push_str("当前消息（来自 ");
+    out.push_str(asker);
+    out.push_str("）:\n");
+    out.push_str(text);
+    Ok(out)
 }
 
 fn recent_lines(transcript: &[Line]) -> Vec<(&str, &str)> {
     transcript
         .iter()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
         .map(|line| (line.from.as_str(), line.text.as_str()))
         .collect()
-}
-
-fn classify_task_card(text: &str, transcript: &[Line]) -> crate::agent::prompt::TaskCardKind {
-    fn has(hay: &str, needle: &str) -> bool {
-        hay.contains(needle)
-    }
-    if has(text, "【收敛")
-        || transcript
-            .iter()
-            .any(|line| line.from == crate::agent::prompt::TASK_FROM && has(&line.text, "【收敛"))
-    {
-        return crate::agent::prompt::TaskCardKind::Converge;
-    }
-    crate::agent::prompt::TaskCardKind::Generic
 }
 
 pub fn feed(acc: &mut Acc, line: &str, out: &mut Vec<Ev>) {
@@ -1116,7 +1077,7 @@ fn on_permission(acc: &mut Acc, out: &mut Vec<Ev>, event: &Value) {
     on_permission_with(
         acc,
         out,
-        &crate::agent::perm::load(crate::data_dir()),
+        &crate::security::perm::load(crate::data_dir()),
         event,
     );
 }
@@ -1124,7 +1085,7 @@ fn on_permission(acc: &mut Acc, out: &mut Vec<Ev>, event: &Value) {
 fn on_permission_with(
     acc: &mut Acc,
     out: &mut Vec<Ev>,
-    policy: &crate::agent::perm::Policy,
+    policy: &crate::security::perm::Policy,
     event: &Value,
 ) {
     let carried = if event.get("type").and_then(|t| t.as_str()) == Some("permission.denied") {
@@ -1138,13 +1099,13 @@ fn on_permission_with(
     } else {
         None
     };
-    let message = carried.or_else(|| crate::agent::perm::reply(policy, event).denial);
+    let message = carried.or_else(|| crate::security::perm::reply(policy, event).denial);
     if let Some(message) = message {
         acc.denied = Some(message.clone());
         push_status(acc, out, &message);
         out.push(Ev::Trace(format!(
             "{message}（{}）",
-            crate::agent::perm::describe(policy)
+            crate::security::perm::describe(policy)
         )));
         crate::log_err_here(&message);
         return;
@@ -2201,7 +2162,7 @@ impl Engine {
         let mut cmd = Command::new(bin);
         cmd.args(server_args_with_mcp(full, mcp_path.as_deref()))
             .env("TOOL_SEARCH", "true")
-            .env(crate::agent::perm::TASK_ENV, "1")
+            .env(crate::security::perm::TASK_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -3198,7 +3159,7 @@ impl Rpc {
     /// `surface` 为真时，拒绝会推进当前会话的事件流，让这一轮以中文原因结束。
     /// 事件路径自己会把 `permission.requested` 送进同一条流，这里不再发第二次。
     fn permission_decision(&self, params: &Value, surface: bool) -> Value {
-        let reply = crate::agent::perm::reply(&crate::agent::perm::load(crate::data_dir()), params);
+        let reply = crate::security::perm::reply(&crate::security::perm::load(crate::data_dir()), params);
         if surface {
             if let Some(message) = &reply.denial {
                 self.emit_denial(params, message);

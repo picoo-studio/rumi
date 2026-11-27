@@ -166,17 +166,15 @@ fn summarize(
     }
 
     fn extract_message(event: &Value) -> Option<&str> {
-        event["message"]
-            .as_str()
-            .or_else(|| {
-                event["ops"].as_array().and_then(|ops| {
-                    ops.iter().find_map(|op| {
-                        (op["op"] == "set" && op["path"] == "/message")
-                            .then(|| op["value"].as_str())
-                            .flatten()
-                    })
+        event["message"].as_str().or_else(|| {
+            event["ops"].as_array().and_then(|ops| {
+                ops.iter().find_map(|op| {
+                    (op["op"] == "set" && op["path"] == "/message")
+                        .then(|| op["value"].as_str())
+                        .flatten()
                 })
             })
+        })
     }
     Ok(body)
 }

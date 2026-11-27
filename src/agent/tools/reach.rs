@@ -137,21 +137,17 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn call_async_does_not_panic_inside_multi_thread_runtime_worker() {
-        let result = tokio::task::spawn(async move {
-            call_async(&json!({"target":" "})).await
-        })
-        .await
-        .unwrap();
+        let result = tokio::task::spawn(async move { call_async(&json!({"target":" "})).await })
+            .await
+            .unwrap();
         assert_eq!(result.unwrap_err(), "到机缺少 target");
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn call_async_does_not_panic_inside_current_thread_runtime_worker() {
-        let result = tokio::task::spawn(async move {
-            call_async(&json!({"target":" "})).await
-        })
-        .await
-        .unwrap();
+        let result = tokio::task::spawn(async move { call_async(&json!({"target":" "})).await })
+            .await
+            .unwrap();
         assert_eq!(result.unwrap_err(), "到机缺少 target");
     }
 }

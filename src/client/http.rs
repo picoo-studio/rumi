@@ -715,7 +715,9 @@ fn watch_step(watch: &mut Watch, msg: &ServerMsg) -> Step {
                 }
                 Phase::Done if watch.looping => Step::Update,
                 Phase::Error
-                    if watch.looping && text != rumi_core::protocol::STOPPED && text != "断线取消" =>
+                    if watch.looping
+                        && text != rumi_core::protocol::STOPPED
+                        && text != "断线取消" =>
                 {
                     Step::Update
                 }

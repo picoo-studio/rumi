@@ -50,8 +50,8 @@ fn auto_spawn_hub_enabled(data: &Path) -> bool {
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    if crate::agent::perm::in_task_process() {
-        if let Some(reason) = crate::agent::perm::task_cli_denial(&raw) {
+    if crate::security::perm::in_task_process() {
+        if let Some(reason) = crate::security::perm::task_cli_denial(&raw) {
             return Err(reason.into());
         }
     }
@@ -124,7 +124,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         print_help();
         return Ok(());
     }
-    if !args.serve && !args.runner && crate::agent::perm::in_task_process() {
+    if !args.serve && !args.runner && crate::security::perm::in_task_process() {
         return Err("已拒绝命令：任务执行者不得拉起 TUI（rumi 交互界面）".into());
     }
     let data = data_dir(args.data.as_deref());
@@ -555,10 +555,7 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
         }
     }
     // jobs/log and task/cron list/show/status read local records, not a Hub connection.
-    if command != "send"
-        && command != "aide"
-        && matches!(action, None | Some("list" | "show"))
-    {
+    if command != "send" && command != "aide" && matches!(action, None | Some("list" | "show")) {
         return Ok(raw);
     }
     let data = data_dir(data);
@@ -981,7 +978,7 @@ pub async fn ensure_hub(host: &str, port: u16, token: &str, data: &Path) -> Resu
     if !is_loopback(host) {
         return Err("hub 不在".into());
     }
-    if crate::agent::perm::in_task_process() {
+    if crate::security::perm::in_task_process() {
         return Err("拒绝启动本地 hub：任务执行者只能连接已有 hub".into());
     }
     if !auto_spawn_hub_enabled(data) {

@@ -195,7 +195,9 @@ async fn request_with_route_async(args: DeviceArgs) -> Result<Value, String> {
             request_async(connection, args).await
         }
         DeviceRoute::HubLocal { owner } => request_from_hub_dispatch(args, owner),
-        DeviceRoute::PreferredHub { data, owner } => request_from_data_async(&data, args, owner).await,
+        DeviceRoute::PreferredHub { data, owner } => {
+            request_from_data_async(&data, args, owner).await
+        }
     }
 }
 
@@ -247,7 +249,11 @@ fn request_from_data(data: &Path, args: DeviceArgs, owner: String) -> Result<Val
     request(&connection, args)
 }
 
-async fn request_from_data_async(data: &Path, args: DeviceArgs, owner: String) -> Result<Value, String> {
+async fn request_from_data_async(
+    data: &Path,
+    args: DeviceArgs,
+    owner: String,
+) -> Result<Value, String> {
     let connection = resolve_connection(data, owner)?;
     request_async(&connection, args).await
 }
@@ -412,7 +418,10 @@ async fn request_inner(
 
 #[cfg(test)]
 mod tests {
-    use super::{request, request_from_data, resolve_device_route, Connection, DeviceArgs, DeviceRoute, Devices};
+    use super::{
+        request, request_from_data, resolve_device_route, Connection, DeviceArgs, DeviceRoute,
+        Devices,
+    };
     use crate::agent::tools::Tool;
     use crate::cli::{HubLaunch, HubMeta};
     use rumi_core::protocol::DeviceAction;

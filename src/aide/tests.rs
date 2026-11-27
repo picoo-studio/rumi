@@ -1,9 +1,9 @@
 use super::*;
 use axum::{body::Bytes, extract::OriginalUri, http::StatusCode, routing::post, Router};
+use futures_util::{SinkExt, StreamExt};
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
-use futures_util::{SinkExt, StreamExt};
 
 struct Fixture(PathBuf);
 
@@ -550,7 +550,8 @@ fn aide_native_card_child() {
         "action":"bind","task_id":record.id,"session_id":created["session_id"],
         "conclusion":"fictional result"
     }));
-    let answered = call(json!({"action":"answer","magic_link":ws_url.clone(),"text":"fictional answer"}));
+    let answered =
+        call(json!({"action":"answer","magic_link":ws_url.clone(),"text":"fictional answer"}));
     assert_eq!(answered["answered"], true);
     assert_eq!(
         answered["stage"],
@@ -919,8 +920,8 @@ async fn aide_websocket_send_fails_on_matching_response_error() {
 #[tokio::test]
 async fn aide_websocket_send_ignores_unrelated_first_frame() {
     let fixture = Fixture::new();
-    let ws = WsGateway::with_reply_mode(WsReplyMode::UnrelatedThenAck(Duration::from_millis(300)))
-        .await;
+    let ws =
+        WsGateway::with_reply_mode(WsReplyMode::UnrelatedThenAck(Duration::from_millis(300))).await;
     let started = std::time::Instant::now();
     fixture
         .client("https://aide.invalid")

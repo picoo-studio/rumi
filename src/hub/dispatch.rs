@@ -553,9 +553,14 @@ impl Inner {
             self.publish_tasks();
             return name.to_string();
         }
-        if let Err(error) =
-            crate::jobs::task::record_tool_event(&self.data, job_id, action, target, result, &job.runner)
-        {
+        if let Err(error) = crate::jobs::task::record_tool_event(
+            &self.data,
+            job_id,
+            action,
+            target,
+            result,
+            &job.runner,
+        ) {
             crate::log_err(&self.data, &error);
         }
         self.publish_tasks();

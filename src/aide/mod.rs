@@ -8,8 +8,8 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use ring::{digest, hmac, rand::SecureRandom};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
 
 pub(crate) mod cli;
 mod read;
@@ -429,7 +429,11 @@ impl Client {
         .await
     }
 
-    pub async fn send_prompt_with_magic_link(&self, magic_link: &str, text: &str) -> Result<(), Error> {
+    pub async fn send_prompt_with_magic_link(
+        &self,
+        magic_link: &str,
+        text: &str,
+    ) -> Result<(), Error> {
         if text.trim().is_empty() {
             return Err(Error::InvalidRequest("text must not be empty"));
         }
@@ -440,7 +444,7 @@ impl Client {
             "chat:prompt",
             build_prompt_payload(&session_id, text, &random_uuid_v4()?),
         )
-            .await
+        .await
     }
 
     pub async fn send_answer(&self, session_id: &str, text: &str) -> Result<(), Error> {
@@ -473,7 +477,7 @@ impl Client {
             "chat:answer",
             build_answer_payload(&session_id, text, &random_uuid_v4()?),
         )
-            .await
+        .await
     }
 
     pub async fn interrupt(&self, session_id: &str) -> Result<(), Error> {
@@ -496,10 +500,15 @@ impl Client {
             "chat:interrupt",
             build_interrupt_payload(&session_id, &random_uuid_v4()?),
         )
-            .await
+        .await
     }
 
-    async fn send_event(&self, target: SendTarget, kind: &str, payload: Value) -> Result<(), Error> {
+    async fn send_event(
+        &self,
+        target: SendTarget,
+        kind: &str,
+        payload: Value,
+    ) -> Result<(), Error> {
         let url = match target {
             SendTarget::Session => self.workspace_magic_link_url()?,
             SendTarget::MagicLink(url) => url,
@@ -630,9 +639,8 @@ impl Client {
     }
 
     fn read_transport_magic_link(&self, session_id: &str) -> Result<Option<String>, Error> {
-        let content = std::fs::read_to_string(self.transport_path(session_id)).map_err(|_| {
-            Error::InvalidRequest(NO_USABLE_LOCAL_SENDING_LINK)
-        })?;
+        let content = std::fs::read_to_string(self.transport_path(session_id))
+            .map_err(|_| Error::InvalidRequest(NO_USABLE_LOCAL_SENDING_LINK))?;
         if content.trim_start().starts_with('{') {
             let value: Value = serde_json::from_str(&content)
                 .map_err(|_| Error::Config("invalid transport record"))?;
@@ -648,7 +656,12 @@ impl Client {
     }
 
     fn ws_origin_and_cookie(&self) -> Result<(&'static str, &'static str), Error> {
-        let host = self.config.validate()?.host_str().unwrap_or_default().to_owned();
+        let host = self
+            .config
+            .validate()?
+            .host_str()
+            .unwrap_or_default()
+            .to_owned();
         if host.contains(".pre.") {
             Ok(("https://aide.pre.maxiot.com", "X_TOKEN_MAXIOT_PRE"))
         } else {
@@ -935,9 +948,15 @@ async fn websocket_send_text(
         let headers = request.headers_mut();
         headers.insert("x-token", token.parse().map_err(|_| Error::Signing)?);
         headers.insert("x-sign", signature.parse().map_err(|_| Error::Signing)?);
-        headers.insert("x-timestamp", timestamp.parse().map_err(|_| Error::Signing)?);
+        headers.insert(
+            "x-timestamp",
+            timestamp.parse().map_err(|_| Error::Signing)?,
+        );
         headers.insert("x-nonce", nonce.parse().map_err(|_| Error::Signing)?);
-        headers.insert("x-client-name", HeaderValue::from_static("sunmi.fe.phoenix"));
+        headers.insert(
+            "x-client-name",
+            HeaderValue::from_static("sunmi.fe.phoenix"),
+        );
         headers.insert("x-client-version", HeaderValue::from_static("0.0.1"));
         headers.insert("x-language", HeaderValue::from_static("zh-CN"));
         headers.insert("x-timezone", HeaderValue::from_static("Asia/Shanghai"));
@@ -1009,7 +1028,9 @@ async fn websocket_send_text(
                 }
             }
             Ok(Message::Ping(data)) => {
-                ws.send(Message::Pong(data)).await.map_err(|_| Error::WebSocket)?;
+                ws.send(Message::Pong(data))
+                    .await
+                    .map_err(|_| Error::WebSocket)?;
             }
             Ok(Message::Close(_)) => break acked,
             Ok(_) => {}
@@ -1037,7 +1058,9 @@ fn classify_response_ack(value: &Value, request_id: &str) -> Option<Result<(), E
     let rejected = payload
         .and_then(|payload| {
             if payload.get("error").is_some_and(Value::is_object)
-                || payload.get("error").is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                || payload
+                    .get("error")
+                    .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()))
                 || payload.get("success") == Some(&Value::Bool(false))
             {
                 return Some(true);
@@ -1061,8 +1084,18 @@ fn classify_response_ack(value: &Value, request_id: &str) -> Option<Result<(), E
                             .or_else(|| error.get("errorCode").and_then(Value::as_str))
                             .map(str::to_owned)
                     })
-                    .or_else(|| payload.get("code").and_then(Value::as_str).map(str::to_owned))
-                    .or_else(|| payload.get("code").and_then(Value::as_i64).map(|v| v.to_string()))
+                    .or_else(|| {
+                        payload
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        payload
+                            .get("code")
+                            .and_then(Value::as_i64)
+                            .map(|v| v.to_string())
+                    })
             })
             .unwrap_or_else(|| "UNKNOWN".to_string());
         return Some(Err(Error::Rejected(format!("send rejected ({code})"))));
@@ -1086,7 +1119,9 @@ fn session_accepted_by_event(value: &Value, session_id: Option<&str>) -> bool {
     }
     let payload = &value["payload"];
     match payload["type"].as_str().unwrap_or_default() {
-        "chat:msg" => event_items(payload).iter().any(|item| item_session_matches(item, session_id)),
+        "chat:msg" => event_items(payload)
+            .iter()
+            .any(|item| item_session_matches(item, session_id)),
         "chat:state" => event_items(payload).iter().any(|item| {
             item_session_matches(item, session_id)
                 && item["state"]

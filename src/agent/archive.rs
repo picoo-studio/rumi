@@ -340,7 +340,6 @@ fn read_turn(dir: &Path, ts: u64, id: &str) -> Option<String> {
 /// 任务原文最多留这么多字。再长的结果仍在 log/t 和当时的 hist 里。
 pub(crate) const JOB_TEXT_CHARS: usize = 4000;
 
-
 pub(crate) fn append_job_submission(
     dir: &Path,
     ts: u64,

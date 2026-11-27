@@ -1851,7 +1851,9 @@ pub(super) fn draw_drawer(frame: &mut Frame, ui: &mut UiState) {
             rumi_core::protocol::TaskReferenceTarget::Explanation { id } => format!("说明:{id}"),
             rumi_core::protocol::TaskReferenceTarget::File { path } => path.clone(),
             rumi_core::protocol::TaskReferenceTarget::Command { command } => command.clone(),
-            rumi_core::protocol::TaskReferenceTarget::Message { job_id } => format!("消息:{job_id}"),
+            rumi_core::protocol::TaskReferenceTarget::Message { job_id } => {
+                format!("消息:{job_id}")
+            }
         };
         let style = if page.focus == Some(index) {
             Style::default().fg(ui.palette.ink).bg(ui.palette.gold)

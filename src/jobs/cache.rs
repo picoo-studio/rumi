@@ -1,7 +1,7 @@
 //! Hub-only read model. CLI readers keep their on-disk semantics.
 //! Successful writes replace entries; external atomic writes are refreshed off the hub lock.
 
-use super::{task::TaskRecord, Ev, JobRecord};
+use super::{query::Ev, task::TaskRecord, JobRecord};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -48,7 +48,7 @@ impl State {
     fn fold(&mut self, id: &str) {
         let events = self.events.get_mut(id).unwrap();
         events.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.rank.cmp(&b.rank)));
-        self.rows.insert(id.into(), super::fold(id, events));
+        self.rows.insert(id.into(), super::query::fold(id, events));
     }
 }
 
@@ -62,7 +62,7 @@ pub(crate) fn enable(data: &Path) {
         bytes: HashMap::new(),
         owners: HashMap::new(),
         plans: HashMap::new(),
-        events: super::archive_events(data),
+        events: super::query::archive_events(data),
         rows: HashMap::new(),
         files: HashMap::new(),
     };
@@ -180,7 +180,7 @@ fn refresh(data: &Path, cache: &Cache) {
         }
     }
     if archive_changed {
-        state.events = super::archive_events(data);
+        state.events = super::query::archive_events(data);
         state.rows.clear();
         for id in state.events.keys().cloned().collect::<Vec<_>>() {
             state.fold(&id);
@@ -190,8 +190,8 @@ fn refresh(data: &Path, cache: &Cache) {
             events.retain(|event| event.rank != 0);
         }
         state.events.retain(|_, events| !events.is_empty());
-        for event in super::hist_events(data) {
-            super::push_ev(&mut state.events, event);
+        for event in super::query::hist_events(data) {
+            super::query::push_ev(&mut state.events, event);
         }
         state.rows.clear();
         for id in state.events.keys().cloned().collect::<Vec<_>>() {

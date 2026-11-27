@@ -5,7 +5,7 @@ use std::hash::BuildHasher;
 
 use rumi_core::protocol::{Phase, Scope, TaskPoolSlot};
 
-use super::{Bubble, Kind, UiState, paint, visible};
+use super::{paint, visible, Bubble, Kind, UiState};
 
 pub(super) struct Submission {
     scope: Scope,

@@ -4,7 +4,7 @@
 //! （或旧协议 `tool.call`）时在这里执行，再由 copilot 模块回
 //! `session.tools.handlePendingToolCall`。
 //!
-//! 每次调用先问 [`crate::agent::perm::PermissionPolicy`]（数据目录的 `permissions.json`）。
+//! 每次调用先问 [`crate::security::perm::PermissionPolicy`]（数据目录的 `permissions.json`）。
 //! 没有这份文件时与批准路径一样全部放行。名单里没有的工具不进 `session.create`，也不执行。
 //! GitHub、Teambition、DingTalk 以后在 [`builtin`] 里再 `register` 一个工具。
 
@@ -13,8 +13,8 @@ pub(crate) mod devices;
 pub(crate) mod list;
 pub(crate) mod plan;
 pub(crate) mod reach;
-pub(crate) mod task;
 pub(crate) mod tailscale;
+pub(crate) mod task;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use rmcp::model::{CallToolResult, ContentBlock, Tool as McpTool};
 use serde_json::{json, Value};
 
 use crate::agent::brakes::ShellTimeoutSettings;
-use crate::agent::perm::PermissionPolicy;
+use crate::security::perm::PermissionPolicy;
 
 /// 一个本地工具。`name` 用 `rumi_` 前缀，避免和 LLM 内置工具撞名。
 /// CLI 只接受 `^[a-zA-Z0-9_-]+$`；点号会让整次 `session.create` 失败。
@@ -89,8 +89,8 @@ fn core_builtin() -> Registry {
     reg
 }
 
-fn current_policy() -> crate::agent::perm::Policy {
-    crate::agent::perm::load(crate::data_dir())
+fn current_policy() -> crate::security::perm::Policy {
+    crate::security::perm::load(crate::data_dir())
 }
 
 const CODING_TOOL_NAMES: [&str; 6] = ["read", "write", "edit", "search", "list", "shell"];
@@ -299,7 +299,7 @@ fn push_coding_tool<T>(
                     );
                     let request = json!({"toolName": "shell", "arguments": args});
                     if let Some(denial) =
-                        crate::agent::perm::reply(&current_policy(), &request).denial
+                        crate::security::perm::reply(&current_policy(), &request).denial
                     {
                         return Err(ToolExecutionError::refused(denial));
                     }
@@ -523,7 +523,7 @@ mod tests {
     fn advertised_rmcp_uses_mcp_tool_shape() {
         let mut reg = Registry::new();
         assert!(reg.register(Dummy));
-        let tools = rmcp_tools_for(&reg.tools, &crate::agent::perm::Policy::AllowAll);
+        let tools = rmcp_tools_for(&reg.tools, &crate::security::perm::Policy::AllowAll);
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "rumi_dummy");
         assert_eq!(tools[0].description.as_deref(), Some("dummy tool"));
@@ -543,7 +543,7 @@ mod tests {
     fn advertised_rig_uses_allowed_tool_name() {
         let mut reg = Registry::new();
         assert!(reg.register(Dummy));
-        let tools = rig_tools_for(&reg.tools, &crate::agent::perm::Policy::AllowAll);
+        let tools = rig_tools_for(&reg.tools, &crate::security::perm::Policy::AllowAll);
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name(), "rumi_dummy");
     }
@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn advertised_rig_includes_official_coding_tools() {
         let tools = advertised_rig_for_at(
-            &crate::agent::perm::Policy::AllowAll,
+            &crate::security::perm::Policy::AllowAll,
             None,
             default_shell_timeout(),
         );
@@ -571,7 +571,7 @@ mod tests {
 
     #[test]
     fn coding_tools_follow_allowlist() {
-        let policy = crate::agent::perm::Policy::AllowList {
+        let policy = crate::security::perm::Policy::AllowList {
             patterns: vec!["read".into(), "search".into()],
         };
         let tools = coding_tools_for(&policy, None, default_shell_timeout());
@@ -586,7 +586,7 @@ mod tests {
 
     #[test]
     fn advertised_core_tools_match_single_responsibility_set() {
-        let advertised = advertised_for(&crate::agent::perm::Policy::AllowAll);
+        let advertised = advertised_for(&crate::security::perm::Policy::AllowAll);
         let names: HashSet<_> = advertised
             .as_array()
             .into_iter()
@@ -608,7 +608,7 @@ mod tests {
     #[test]
     fn advertised_core_tools_are_invokable_in_same_path() {
         let registry = core_builtin();
-        let advertised = advertised_for(&crate::agent::perm::Policy::AllowAll);
+        let advertised = advertised_for(&crate::security::perm::Policy::AllowAll);
         let names: Vec<_> = advertised
             .as_array()
             .into_iter()
@@ -620,7 +620,7 @@ mod tests {
             assert!(registry.get(name).is_some(), "{name} not registered");
             let reply = invoke(
                 &registry,
-                &crate::agent::perm::Policy::AllowAll,
+                &crate::security::perm::Policy::AllowAll,
                 name,
                 &Value::Object(Default::default()),
             );
@@ -634,7 +634,7 @@ mod tests {
     #[test]
     fn advertised_rig_defaults_include_aide() {
         let names: HashSet<_> = advertised_rig_for_at(
-            &crate::agent::perm::Policy::AllowAll,
+            &crate::security::perm::Policy::AllowAll,
             None,
             default_shell_timeout(),
         )
@@ -664,7 +664,7 @@ mod tests {
     fn session_modes_follow_allow_tools_and_session_authorization() {
         let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
         let enabled: HashSet<_> = advertised_rig_for_session_with_policy(
-            &crate::agent::perm::Policy::AllowAll,
+            &crate::security::perm::Policy::AllowAll,
             "chat",
             true,
             cwd,
@@ -677,7 +677,7 @@ mod tests {
         assert!(enabled.contains("rumi_aide"));
         assert!(enabled.contains("shell"));
         let chat: HashSet<_> = advertised_rig_for_session_with_policy(
-            &crate::agent::perm::Policy::AllowAll,
+            &crate::security::perm::Policy::AllowAll,
             "chat",
             true,
             cwd,
@@ -690,7 +690,7 @@ mod tests {
         assert!(chat.contains("rumi_aide"));
         assert!(chat.contains("shell"));
         let bot: HashSet<_> = advertised_rig_for_session_with_policy(
-            &crate::agent::perm::Policy::AllowAll,
+            &crate::security::perm::Policy::AllowAll,
             "bot",
             true,
             cwd,
@@ -704,7 +704,7 @@ mod tests {
         assert!(bot.contains("shell"));
         assert!(bot.contains("rumi_plan"));
         let foreground: HashSet<_> = advertised_rig_for_session_with_policy(
-            &crate::agent::perm::Policy::AllowAll,
+            &crate::security::perm::Policy::AllowAll,
             "foreground",
             true,
             cwd,
@@ -720,7 +720,7 @@ mod tests {
         assert!(!foreground.contains("edit"));
         assert!(!foreground.contains("rumi_plan"));
         let disabled: HashSet<_> = advertised_rig_for_session_with_policy(
-            &crate::agent::perm::Policy::AllowAll,
+            &crate::security::perm::Policy::AllowAll,
             "foreground",
             false,
             cwd,
@@ -733,7 +733,7 @@ mod tests {
         assert!(!disabled.contains("rumi_aide"));
         assert!(!disabled.contains("shell"));
         let session_only: HashSet<_> = advertised_rig_for_session_with_policy(
-            &crate::agent::perm::Policy::AllowAll,
+            &crate::security::perm::Policy::AllowAll,
             "chat",
             false,
             cwd,
@@ -750,7 +750,7 @@ mod tests {
     #[test]
     fn session_listing_respects_explicit_policy_allowlist() {
         let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let policy = crate::agent::perm::Policy::AllowList {
+        let policy = crate::security::perm::Policy::AllowList {
             patterns: vec!["read".into(), "rumi_aide".into()],
         };
         let names: HashSet<_> = advertised_rig_for_session_with_policy(
@@ -774,7 +774,7 @@ mod tests {
     async fn shell_runs_in_session_directory_and_obeys_hard_denials() {
         let cwd = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let shell = coding_tools_for(
-            &crate::agent::perm::Policy::AllowAll,
+            &crate::security::perm::Policy::AllowAll,
             Some(&cwd),
             default_shell_timeout(),
         )
@@ -793,7 +793,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_async_in_new_thread_does_not_panic_inside_multi_thread_runtime_worker() {
         let result = tokio::task::spawn(async {
-            run_async_in_new_thread("运行时创建失败", "线程异常退出", || async { Ok::<_, String>(1) })
+            run_async_in_new_thread("运行时创建失败", "线程异常退出", || async {
+                Ok::<_, String>(1)
+            })
         })
         .await
         .unwrap();
@@ -803,7 +805,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn run_async_in_new_thread_does_not_panic_inside_current_thread_runtime_worker() {
         let result = tokio::task::spawn(async {
-            run_async_in_new_thread("运行时创建失败", "线程异常退出", || async { Ok::<_, String>(1) })
+            run_async_in_new_thread("运行时创建失败", "线程异常退出", || async {
+                Ok::<_, String>(1)
+            })
         })
         .await
         .unwrap();
@@ -813,25 +817,24 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rig_tool_dispatch_uses_async_path_for_rumi_task() {
         let tool = advertised_rig_for_at(
-            &crate::agent::perm::Policy::AllowAll,
+            &crate::security::perm::Policy::AllowAll,
             None,
             default_shell_timeout(),
         )
         .into_iter()
         .find(|tool| tool.name().as_str() == "rumi_task")
         .unwrap();
-        let result = tokio::task::spawn(async move {
-            tool.run(json!({"action":"fictional-action"})).await
-        })
-        .await
-        .unwrap();
+        let result =
+            tokio::task::spawn(async move { tool.run(json!({"action":"fictional-action"})).await })
+                .await
+                .unwrap();
         assert!(result.is_err());
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn rig_tool_dispatch_uses_async_path_for_rumi_devices() {
         let tool = advertised_rig_for_at(
-            &crate::agent::perm::Policy::AllowAll,
+            &crate::security::perm::Policy::AllowAll,
             None,
             default_shell_timeout(),
         )
@@ -849,7 +852,7 @@ mod tests {
 
     #[test]
     fn default_tools_respect_permission_allowlist() {
-        let policy = crate::agent::perm::Policy::AllowList {
+        let policy = crate::security::perm::Policy::AllowList {
             patterns: vec!["read".into()],
         };
         let names: HashSet<_> = advertised_rig_for_at(&policy, None, default_shell_timeout())

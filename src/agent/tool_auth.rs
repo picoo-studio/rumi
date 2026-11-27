@@ -54,10 +54,11 @@ fn sessions() -> &'static Mutex<HashMap<String, HashMap<String, SessionDecision>
 }
 
 pub fn decision(session_key: &str, tool_name: &str) -> Option<SessionDecision> {
-    sessions()
-        .lock()
-        .ok()
-        .and_then(|store| store.get(session_key).and_then(|tools| tools.get(tool_name).copied()))
+    sessions().lock().ok().and_then(|store| {
+        store
+            .get(session_key)
+            .and_then(|tools| tools.get(tool_name).copied())
+    })
 }
 
 pub fn remember(session_key: &str, tool_name: &str, decision: SessionDecision) {

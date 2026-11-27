@@ -2469,7 +2469,11 @@ fn kind_str(k: TaskKind) -> &'static str {
 
 /// tasks 页数据：旧链推导为底，叠上 `log/task` 记录的步骤等字段；
 /// 再补上 kind 为空、仍在排队或执行的普通派发，让进行中的任务可见。
-pub fn view(data: &Path, rows: &[super::JobRecord], person: &str) -> Vec<rumi_core::protocol::Task> {
+pub fn view(
+    data: &Path,
+    rows: &[super::JobRecord],
+    person: &str,
+) -> Vec<rumi_core::protocol::Task> {
     view_in_repo(data, rows, person, None, None)
 }
 

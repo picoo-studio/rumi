@@ -13,7 +13,7 @@ use crate::agent::brakes::{
 };
 use crate::agent::llm::{Ev, Opts};
 use crate::agent::local_model::{chat_completion, ChatConfig};
-use crate::agent::perm::PermissionPolicy;
+use crate::security::perm::PermissionPolicy;
 use crate::agent::rig_memory::{
     apply_compact, checkpoint_dir, is_context_overflow, load_checkpoint, load_turns, log_memory,
     plan_context, summary_prompts, MemorySettings,
@@ -314,7 +314,7 @@ async fn handle_unknown_tool_call(
         return None;
     };
     let session_decision = crate::agent::tool_auth::decision(history_key, tool_name);
-    let policy = crate::agent::perm::load(crate::data_dir());
+    let policy = crate::security::perm::load(crate::data_dir());
     let exists_in_rmcp = rmcp.has_tool(tool_name);
     if exists_in_rmcp {
         if session_decision == Some(crate::agent::tool_auth::SessionDecision::Deny) {

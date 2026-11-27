@@ -326,7 +326,11 @@ impl Inner {
             Ok(output) => {
                 crate::log_err(
                     &self.data,
-                    &format!("主仓守卫 Git 核验未通过：{}（{}）", args.join(" "), output.status),
+                    &format!(
+                        "主仓守卫 Git 核验未通过：{}（{}）",
+                        args.join(" "),
+                        output.status
+                    ),
                 );
                 None
             }
@@ -2071,7 +2075,8 @@ impl Inner {
                     flags.resources = record.resources.clone();
                     flags.depends_on = record.depends_on.clone();
                 }
-                flags.edit = rumi_core::protocol::is_rumi(&task.runner) && self.editors.contains(who);
+                flags.edit =
+                    rumi_core::protocol::is_rumi(&task.runner) && self.editors.contains(who);
                 let text =
                     crate::jobs::control::resume_prompt(&task.id, goal, &task.result, rec.as_ref());
                 let mut text = text;

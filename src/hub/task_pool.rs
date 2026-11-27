@@ -47,7 +47,9 @@ impl Inner {
                 if device.trim().is_empty() {
                     None
                 } else {
-                    Some(rumi_core::protocol::device_agent_target(&owner, &device, ""))
+                    Some(rumi_core::protocol::device_agent_target(
+                        &owner, &device, "",
+                    ))
                 }
             });
         let device = job.execution_device.trim();
@@ -219,11 +221,7 @@ impl Inner {
             queued: self
                 .jobs
                 .values()
-                .filter(|job| {
-                    job.life == Life::Queued
-                        && !job.foreground
-                        && !job.chat
-                })
+                .filter(|job| job.life == Life::Queued && !job.foreground && !job.chat)
                 .count(),
             turns: {
                 let mut turns: Vec<_> = self.jobs.values().collect();

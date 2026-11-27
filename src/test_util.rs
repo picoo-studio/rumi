@@ -34,7 +34,11 @@ pub(crate) fn scratch() -> PathBuf {
         fs::create_dir_all(&root).expect("create test scratch root");
         cleanup(&root, SystemTime::now()).expect("clean expired test scratch directories");
     });
-    let dir = root.join(format!("{}-{}", std::process::id(), rumi_core::protocol::nid()));
+    let dir = root.join(format!(
+        "{}-{}",
+        std::process::id(),
+        rumi_core::protocol::nid()
+    ));
     fs::create_dir(&dir).expect("create unique test scratch directory");
     dir
 }

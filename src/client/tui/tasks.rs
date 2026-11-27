@@ -872,7 +872,8 @@ pub(super) fn layout(frame: &mut Frame, ui: &mut UiState, area: Rect) -> Option<
     if ui.tasks.page == Page::Tasks {
         ui.transcript_size = (0, 0);
         ui.selectable_lines.clear();
-        ui.tasks.refresh_bookings(rumi_core::protocol::now_ms() as i64);
+        ui.tasks
+            .refresh_bookings(rumi_core::protocol::now_ms() as i64);
         let records: Vec<_> = ui
             .tasks
             .shown()
@@ -3454,12 +3455,13 @@ mod tests {
         for mode in [PaneMode::ListOnly, PaneMode::DetailOnly, PaneMode::Split] {
             let mut ui = super::super::tests::sample();
             let mut card = task("fictional-command", "done");
-            card.external_links.push(rumi_core::protocol::TaskExternalLink {
-                kind: "llm".into(),
-                label: "Fictional command".into(),
-                r#ref: "fictional-session".into(),
-                open: command.into(),
-            });
+            card.external_links
+                .push(rumi_core::protocol::TaskExternalLink {
+                    kind: "llm".into(),
+                    label: "Fictional command".into(),
+                    r#ref: "fictional-session".into(),
+                    open: command.into(),
+                });
             ui.tasks.records = vec![card];
             ui.tasks.page = Page::Tasks;
             ui.tasks.pane_mode = mode;
@@ -3551,15 +3553,16 @@ mod tests {
         let mut ui = super::super::tests::sample();
         let mut card = task("fictional-gui-command", "done");
         card.title = "Fictional click verification".into();
-        card.external_links.push(rumi_core::protocol::TaskExternalLink {
-            kind: "llm".into(),
-            label: "Fictional command".into(),
-            r#ref: "fictional-session".into(),
-            open: format!(
-                "printf 'fictional-command-executed\\n' > '{}'",
-                marker.display()
-            ),
-        });
+        card.external_links
+            .push(rumi_core::protocol::TaskExternalLink {
+                kind: "llm".into(),
+                label: "Fictional command".into(),
+                r#ref: "fictional-session".into(),
+                open: format!(
+                    "printf 'fictional-command-executed\\n' > '{}'",
+                    marker.display()
+                ),
+            });
         ui.tasks.records = vec![card];
         ui.tasks.page = Page::Tasks;
         ui.tasks.pane_mode = PaneMode::DetailOnly;
@@ -3636,12 +3639,13 @@ mod tests {
             let mut ui = super::super::tests::sample();
             let mut card = task("fictional-link", "done");
             card.title = "fictional".into();
-            card.external_links.push(rumi_core::protocol::TaskExternalLink {
-                kind: "pr".into(),
-                label: "PR #12".into(),
-                r#ref: "12".into(),
-                open: url.into(),
-            });
+            card.external_links
+                .push(rumi_core::protocol::TaskExternalLink {
+                    kind: "pr".into(),
+                    label: "PR #12".into(),
+                    r#ref: "12".into(),
+                    open: url.into(),
+                });
             ui.tasks.records = vec![card];
             ui.tasks.page = Page::Tasks;
             ui.tasks.pane_mode = mode;
@@ -3754,12 +3758,13 @@ mod tests {
     fn manual_continue_tui_entry_opens_editable_same_card_draft() {
         let mut ui = super::super::tests::sample();
         let mut card = task("fictional-continue-card", "done");
-        card.external_links.push(rumi_core::protocol::TaskExternalLink {
-            kind: "llm".into(),
-            r#ref: "fictional-session".into(),
-            open: "llm --resume fictional-session".into(),
-            label: "fictional session".into(),
-        });
+        card.external_links
+            .push(rumi_core::protocol::TaskExternalLink {
+                kind: "llm".into(),
+                r#ref: "fictional-session".into(),
+                open: "llm --resume fictional-session".into(),
+                label: "fictional session".into(),
+            });
         ui.tasks.records = vec![card];
         ui.tasks.selected = Some("fictional-continue-card".into());
         ui.tasks.page = Page::Tasks;
@@ -3842,8 +3847,10 @@ fn manual_continue_tui_command_preserves_input_and_task_id() {
         &mut inflight
     ));
     let message = rx.try_recv().unwrap();
-    assert!(matches!(message, ClientMsg::TaskEvent { job_id, action, result, .. }
+    assert!(
+        matches!(message, ClientMsg::TaskEvent { job_id, action, result, .. }
         if job_id == "fictional-card" && action == crate::task_cli::CONTINUE_ACTION
-        && result == "fictional multi word input"));
+        && result == "fictional multi word input")
+    );
     assert!(ui.manual_continue_task_id.is_none());
 }

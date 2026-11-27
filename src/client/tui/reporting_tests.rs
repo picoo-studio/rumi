@@ -39,9 +39,10 @@ async fn short_tool_task_has_changes_but_no_intermediate_reports() {
 
 async fn reporting_case(entry: &str) {
     let fixture = Fixture {
-        dir: std::env::current_dir()
-            .unwrap()
-            .join(format!(".rumi-reporting-test-{}", rumi_core::protocol::nid())),
+        dir: std::env::current_dir().unwrap().join(format!(
+            ".rumi-reporting-test-{}",
+            rumi_core::protocol::nid()
+        )),
         voice: format!("report-{}", rumi_core::protocol::nid()),
     };
     std::fs::create_dir_all(&fixture.dir).unwrap();

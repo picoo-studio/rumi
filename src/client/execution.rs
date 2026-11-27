@@ -6,7 +6,6 @@ use tokio::sync::{mpsc, watch};
 
 use super::mention::prompt_text;
 use super::run_log::*;
-use crate::agent::intent::{self, Intent};
 use crate::agent::llm::{self, Ev, Opts};
 use rumi_core::protocol::{ClientMsg, Image, Phase, Scope, ServerMsg, RUMI, STOPPED};
 
@@ -150,15 +149,8 @@ pub(super) async fn run_plain(
         .send(prog(&job, Phase::Thinking, "正在接通中".into()))
         .await;
     let rec = turn_rec_with_relay(&job, relay.clone());
-    let agent = match crate::agent::prompt::read_agent() {
-        Ok(agent) => agent,
-        Err(e) => {
-            finish(&net, &job, Err(e)).await;
-            return;
-        }
-    };
-    let mut prompt = match llm::prompt_for(
-        &agent,
+    let prompt = match llm::prompt_for(
+        "",
         job.scope,
         &job.asker,
         &prompt_text(&job.text),
@@ -172,27 +164,8 @@ pub(super) async fn run_plain(
             return;
         }
     };
-    if !job.voice.is_empty() {
-        prompt.insert_str(0, &crate::agent::prompt::voice_lead(&job.voice, &job.duty));
-    }
-    let mut prompt_log = None;
-    if let Some(path) = context.as_deref().filter(|p| !p.is_empty()) {
-        match crate::agent::backends::read_context(path) {
-            Ok(body) => {
-                let (model, logged) = crate::agent::prompt::with_role(
-                    &prompt,
-                    &body,
-                    &crate::short_path(std::path::Path::new(path)),
-                );
-                prompt = model;
-                prompt_log = Some(logged);
-            }
-            Err(e) => {
-                finish(&net, &job, Err(e)).await;
-                return;
-            }
-        }
-    }
+    let prompt_log = None;
+    let _ = context;
     let mut opts = packed(bin, cwd, with_log(prompt, &job), "plain", rec);
     attach_session(&mut opts, &job);
     opts.allow_tools = allow_tools;
@@ -219,17 +192,7 @@ pub(super) async fn run_rumi(
     if run_manual_continue(&job, &net, &bin, &cwd, cancel.clone(), relay.clone()).await {
         return;
     }
-    let agent = if job.duty.trim().is_empty() {
-        match crate::agent::prompt::read_agent() {
-            Ok(agent) => agent,
-            Err(e) => {
-                finish(&net, &job, Err(e)).await;
-                return;
-            }
-        }
-    } else {
-        job.duty.clone()
-    };
+    let agent = String::new();
     let asked = if job.chat {
         job.text.clone()
     } else {
@@ -519,7 +482,8 @@ fn resolve_rumi_tool_access(
 }
 
 pub(super) fn light_chat(job: &JobReq, asked: &str) -> bool {
-    chat_context(job).is_some_and(|has_tasks| intent::smalltalk(asked, has_tasks))
+    let _ = (job, asked);
+    false
 }
 
 pub(super) fn chat_context(job: &JobReq) -> Option<bool> {
@@ -549,12 +513,6 @@ pub(super) fn chat_context(job: &JobReq) -> Option<bool> {
 
 pub(super) fn local_chat_candidate(job: &JobReq, asked: &str) -> bool {
     chat_context(job) == Some(false)
-        && !job
-            .transcript
-            .iter()
-            .any(|line| line.from == crate::agent::compact::FROM)
-        && intent::parse(asked) == Intent::Chat
-        && intent::steer_local(asked).is_none()
         && !asked.trim().is_empty()
         && asked.chars().count() <= crate::agent::local_intent::MAX_CHARS
 }
@@ -609,26 +567,8 @@ pub(super) async fn chat_route(
 }
 
 pub(super) fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<String, String> {
-    let mut dispatch = crate::agent::prompt::section_from(agent, "DISPATCH").or_else(|_| {
-        crate::agent::prompt::section_from(crate::agent::prompt::DEFAULT_AGENT, "DISPATCH")
-    })?;
-    if (job.edit || job.task) && !job.foreground && !job.review {
-        for section in ["PLAYBOOK", "INTENT"] {
-            dispatch.push_str(&crate::agent::prompt::section_from(agent, section).or_else(
-                |_| {
-                    crate::agent::prompt::section_from(crate::agent::prompt::DEFAULT_AGENT, section)
-                },
-            )?);
-        }
-    }
-    if job.review {
-        dispatch.push_str(
-            &crate::agent::prompt::section_from(agent, "REVIEW").or_else(|_| {
-                crate::agent::prompt::section_from(crate::agent::prompt::DEFAULT_AGENT, "REVIEW")
-            })?,
-        );
-    }
-    let prompt = llm::prompt_for(
+    let _ = agent;
+    llm::prompt_for(
         agent,
         job.scope,
         &job.asker,
@@ -636,13 +576,7 @@ pub(super) fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<Strin
         &job.transcript,
         (job.edit || job.task) && !job.foreground && !job.chat,
         false,
-    )?;
-    if job.foreground {
-        dispatch.push_str(
-            "\n当前是独立前台对话槽。几秒能答完的问题直接答复。需要多步执行、后台长跑、查进度、续跑、暂停或停止时，使用 rumi_task；不要要求用户输入 /task。前台只负责自然语言沟通与任务管理，不直接改文件或执行编码工具。任务内部步骤清单与进度展示由任务子会话里的 rumi_plan 维护，前台不调用 rumi_plan。\n",
-        );
-    }
-    Ok(crate::agent::prompt::voice_lead(RUMI, &dispatch) + &prompt)
+    )
 }
 
 pub(super) fn turn_rec_with_relay(
@@ -655,12 +589,7 @@ pub(super) fn turn_rec_with_relay(
 }
 
 pub(super) fn with_log(prompt: String, job: &JobReq) -> String {
-    if job
-        .transcript
-        .iter()
-        .any(|line| line.from == crate::agent::compact::FROM)
-        && !crate::agent::archive::wants(&prompt_text(&job.text))
-    {
+    if !crate::agent::archive::wants(&prompt_text(&job.text)) {
         return prompt;
     }
     let note =
@@ -722,7 +651,10 @@ pub(super) async fn drive(
     side: bool,
     voice: &str,
     log: Option<Arc<Mutex<RunLog>>>,
-) -> (Result<String, String>, Option<rumi_core::protocol::GatewayDiag>) {
+) -> (
+    Result<String, String>,
+    Option<rumi_core::protocol::GatewayDiag>,
+) {
     opts.images = job.images.clone();
     opts.source_device = job.execution_device.clone();
     opts.source_role = job.execution_role.clone();
