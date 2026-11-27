@@ -703,12 +703,6 @@ impl Inner {
 
     pub(super) fn on_local_job_event(&mut self, event: LocalJobEvent) {
         match event {
-            LocalJobEvent::AidePoll {
-                job_id,
-                token,
-                wait,
-                outcome,
-            } => self.on_aide_poll(job_id, token, wait, outcome),
             LocalJobEvent::Prog {
                 job_id,
                 phase,
@@ -2561,7 +2555,6 @@ impl Inner {
                 resources: flags.resources,
                 depends_on: flags.depends_on,
                 held: false,
-                aide_wait: flags.aide_wait,
             },
         );
         if let Err(message) = self.save_queue() {
@@ -3166,12 +3159,6 @@ impl Inner {
             source_status: source_status.as_deref(),
         });
         let mut verdict = verdict;
-        if phase == Phase::Done && job.aide_wait.is_some() && crate::agent::job_loop::is_task(&full)
-        {
-            verdict = crate::agent::job_loop::Verdict::Blocked {
-                reason: crate::agent::job_loop::public_text(&full),
-            };
-        }
         if phase == Phase::Done {
             if let Some(guard) = repo_guard.as_ref() {
                 if let Some(reason) = self.main_repo_guard_violation(guard) {
@@ -3201,7 +3188,6 @@ impl Inner {
         {
             match crate::agent::job_loop::question(&full) {
                 Ok(Some(question)) => (verdict, Some(question)),
-                Ok(None) if job.aide_wait.is_some() => (verdict, None),
                 result => {
                     let error = result.err().unwrap_or_else(|| "缺少 question".into());
                     (

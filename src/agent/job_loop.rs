@@ -189,24 +189,6 @@ pub(crate) fn task_id(text: &str) -> Result<String, String> {
         .unwrap_or_default())
 }
 
-pub(crate) fn aide_wait_request(
-    text: &str,
-) -> Result<Option<(super::aide_poll::Request, Value)>, String> {
-    let Some(marker) = marked_value(text)? else {
-        return Ok(None);
-    };
-    if field(&marker, "decision") != "continue" || field(&marker, "kind") != "task" {
-        return Ok(None);
-    }
-    let Some(request) = marker.get("aide_wait") else {
-        return Ok(None);
-    };
-    Ok(Some((
-        super::aide_poll::Request::parse(request.clone())?,
-        marker,
-    )))
-}
-
 pub(crate) fn question(text: &str) -> Result<Option<rumi_core::protocol::TaskQuestion>, String> {
     let Some(value) = marked_value(text)? else {
         return Ok(None);
@@ -337,7 +319,6 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
                     if external_blocker(blocked_reason)
                         || external_blocker(&reason)
                         || external_blocker(&public)
-                        || value.as_ref().is_some_and(aide_wait_expired)
                     {
                         apply(decision)
                     } else if value
@@ -878,19 +859,6 @@ fn push_line(out: &mut String, line: &str) {
     out.push_str(line);
 }
 
-fn aide_wait_expired(value: &Value) -> bool {
-    let wait = &value["aide_wait"];
-    field(value, "decision") == "blocked"
-        && field(value, "blocker_kind") == "external"
-        && !field(value, "reason").is_empty()
-        && !field(wait, "session_id").is_empty()
-        && wait["polls"].as_u64().is_some()
-        && matches!(
-            (wait["elapsed_ms"].as_u64(), wait["timeout_ms"].as_u64()),
-            (Some(elapsed), Some(limit)) if limit > 0 && elapsed >= limit
-        )
-}
-
 fn apply(decision: Decision) -> Verdict {
     match decision {
         Decision::Continue { task, checkpoint } => {
@@ -1107,12 +1075,9 @@ mod tests {
     }
 
     #[test]
-    fn aide_wait_marker_is_ignored_and_waiting_is_blocked() {
-        let text = "已交给 AIDE。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"等待结果返回\",\"aide_wait\":{\"session_id\":\"fictional-session\",\"since\":0,\"timeout_ms\":1000,\"intervals_ms\":[100]}}";
+    fn waiting_continue_is_blocked() {
+        let text = "已交给 AIDE。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"等待结果返回\"}";
         assert!(matches!(review(&input(text)), Verdict::Blocked { .. }));
-        let ordinary =
-            "RUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"等待结果返回\"}";
-        assert!(matches!(review(&input(ordinary)), Verdict::Blocked { .. }));
     }
 
     #[test]

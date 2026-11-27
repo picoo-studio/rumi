@@ -223,7 +223,6 @@ impl Inner {
                     job.life == Life::Queued
                         && !job.foreground
                         && !job.chat
-                        && job.aide_wait.is_none()
                 })
                 .count(),
             turns: {

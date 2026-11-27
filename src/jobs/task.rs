@@ -864,46 +864,6 @@ pub(crate) fn add_external_link(
     save_snapshot(data, rec)
 }
 
-fn normalize_progress_status(status: &str) -> Option<&'static str> {
-    match status.trim() {
-        "running" => Some("running"),
-        "need_answer" => Some("need_answer"),
-        "done" => Some("done"),
-        "failed" => Some("failed"),
-        _ => None,
-    }
-}
-
-pub(crate) fn update_progress_brief(
-    data: &Path,
-    id: &str,
-    status: &str,
-    headline: &str,
-    conclusion: &str,
-) -> std::io::Result<bool> {
-    let Some(status) = normalize_progress_status(status) else {
-        return Err(std::io::Error::other("任务轻量进度状态不合法"));
-    };
-    let _lock = snapshot_lock(data, id)?;
-    let mut rec = super::cache::fresh_record(data, id)
-        .unwrap_or_else(|| load_disk(data, id))
-        .ok_or_else(|| std::io::Error::other("任务不存在"))?;
-    let headline = crate::agent::llm::one_line(headline.trim());
-    let conclusion = crate::agent::llm::one_line(conclusion.trim());
-    let changed = rec.progress_status != status
-        || rec.progress_headline != headline
-        || rec.progress_conclusion != conclusion;
-    if !changed {
-        return Ok(false);
-    }
-    rec.progress_status = status.to_string();
-    rec.progress_headline = headline;
-    rec.progress_conclusion = conclusion;
-    rec.updated_ms = rumi_core::protocol::now_ms();
-    save_snapshot(data, rec)?;
-    Ok(true)
-}
-
 fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     let previous = super::cache::fresh_record(data, &rec.id)
         .unwrap_or_else(|| load_disk(data, &rec.id))
@@ -1477,20 +1437,6 @@ fn append_progress_event(rec: &mut TaskRecord, job_id: &str, text: &str, ts: u64
     Some(n)
 }
 
-fn is_elapsed_seconds_tick(token: &str) -> bool {
-    token
-        .strip_suffix('s')
-        .is_some_and(|seconds| !seconds.is_empty() && seconds.chars().all(|c| c.is_ascii_digit()))
-}
-
-fn is_aide_wait_tick(text: &str) -> bool {
-    let trimmed = text.trim();
-    let Some((prefix, token)) = trimmed.rsplit_once(' ') else {
-        return false;
-    };
-    prefix.trim_end() == "AIDE 内建等待" && is_elapsed_seconds_tick(token)
-}
-
 fn update_step_checks(rec: &mut TaskRecord, now: u64) {
     if rec.acceptance_result.is_empty() {
         return;
@@ -1579,9 +1525,6 @@ pub fn on_progress(data: &Path, job_id: &str, text: &str) {
     };
     let text = crate::agent::job_loop::progress_text(text);
     if super::step_summary::progress_text(&text).is_empty() {
-        return;
-    }
-    if is_aide_wait_tick(&text) {
         return;
     }
     let now = rumi_core::protocol::now_ms();

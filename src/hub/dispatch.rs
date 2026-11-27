@@ -323,7 +323,6 @@ impl Inner {
                     && !job.foreground
                     && !job.chat
                     && !job.held
-                    && job.aide_wait.is_none()
                     && rumi_core::protocol::is_device_agent_target(&shown_runner(job))
                     && self.runner_host(&shown_runner(job)).is_none();
                 (
@@ -555,7 +554,7 @@ impl Inner {
             return name.to_string();
         }
         if let Err(error) =
-            crate::agent::aide_poll::record(&self.data, job_id, action, target, result, &job.runner)
+            crate::jobs::task::record_tool_event(&self.data, job_id, action, target, result, &job.runner)
         {
             crate::log_err(&self.data, &error);
         }

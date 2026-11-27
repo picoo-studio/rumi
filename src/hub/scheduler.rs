@@ -412,7 +412,6 @@ impl Inner {
                     && !job.foreground
                     && !job.chat
                     && !job.held
-                    && job.aide_wait.is_none()
             })
             .collect();
         pending.sort_by(|a, b| {
@@ -626,9 +625,6 @@ impl Inner {
         {
             return Some("任务存在待决问题，等待确认".into());
         }
-        if let Some(wait) = &job.aide_wait {
-            return Some(format!("等待 AIDE 会话 {} 返回结果", wait.session_id()));
-        }
         let runner = &shown_runner(job);
         let host = self.runner_host_for_job(job);
         if host.is_none() {
@@ -699,242 +695,6 @@ impl Inner {
         None
     }
 
-    fn aide_wait_brief(session_id: &str, outcome: &str) -> (&'static str, String, String) {
-        match outcome {
-            "ready" => (
-                "done",
-                format!("AIDE 会话 {session_id} 已返回有效回复"),
-                "已取得有效回复".into(),
-            ),
-            "question" => (
-                "need_answer",
-                format!("AIDE 会话 {session_id} 等待回答"),
-                "待确认".into(),
-            ),
-            "failed" => (
-                "failed",
-                format!("AIDE 会话 {session_id} 执行失败"),
-                "会话失败".into(),
-            ),
-            "timeout" => (
-                "failed",
-                format!("AIDE 会话 {session_id} 等待超限"),
-                "等待超限".into(),
-            ),
-            _ => (
-                "running",
-                format!("等待 AIDE 会话 {session_id} 返回结果"),
-                "继续等待".into(),
-            ),
-        }
-    }
-
-    fn aide_wait_outcome(receipt: &serde_json::Value) -> &str {
-        receipt
-            .get("outcome")
-            .and_then(|value| value.as_str())
-            .unwrap_or("waiting")
-    }
-
-    fn aide_ready_conclusion(value: &serde_json::Value) -> String {
-        value
-            .get("last_ai_message")
-            .and_then(|message| message.as_str())
-            .map(str::trim)
-            .filter(|message| !message.is_empty())
-            .map(crate::agent::llm::one_line)
-            .unwrap_or_else(|| "已取得有效回复".into())
-    }
-
-    fn sync_task_progress_from_aide(
-        &self,
-        job_id: &str,
-        session_id: &str,
-        outcome: &str,
-        conclusion: Option<String>,
-    ) {
-        let Some(task_id) = crate::jobs::task::owner(&self.data, job_id) else {
-            return;
-        };
-        let (status, headline, mut summary) = Self::aide_wait_brief(session_id, outcome);
-        if let Some(conclusion) = conclusion {
-            summary = conclusion;
-        }
-        if let Err(error) = crate::jobs::task::update_progress_brief(
-            &self.data, &task_id, status, &headline, &summary,
-        ) {
-            crate::log_err(
-                &self.data,
-                &format!("AIDE 轻量进度写回失败 {task_id} ({job_id}): {error}"),
-            );
-        }
-    }
-
-    fn poll_aide_waiting(&mut self, now: u64) -> bool {
-        self.aide_poll_tasks.retain(|id, (_, handle)| {
-            let active = self.jobs.get(id).is_some_and(|job| {
-                job.life == Life::Queued && !job.held && job.aide_wait.is_some()
-            });
-            if !active {
-                handle.abort();
-            }
-            active
-        });
-        let waiting_ids: Vec<_> = self
-            .jobs
-            .values()
-            .filter(|job| {
-                job.life == Life::Queued
-                    && !job.held
-                    && job.aide_wait.is_some()
-                    && !self.aide_poll_tasks.contains_key(&job.id)
-            })
-            .map(|job| job.id.clone())
-            .collect();
-        let changed = !waiting_ids.is_empty();
-        for id in waiting_ids {
-            let Some(mut wait) = self.jobs.get(&id).and_then(|job| job.aide_wait.clone()) else {
-                continue;
-            };
-            let tx = self.local_job_tx.clone();
-            let job_id = id.clone();
-            let token = nid();
-            let event_token = token.clone();
-            let delay = wait.next_wake_ms().saturating_sub(now);
-            let handle = tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                let outcome = crate::agent::aide_poll::hub_poll(&mut wait).await;
-                let _ = tx.send(LocalJobEvent::AidePoll {
-                    job_id,
-                    token: event_token,
-                    wait,
-                    outcome,
-                });
-            });
-            self.aide_poll_tasks.insert(id, (token, handle));
-        }
-        changed
-    }
-
-    pub(super) fn on_aide_poll(
-        &mut self,
-        id: String,
-        token: String,
-        wait: crate::agent::aide_poll::HubWait,
-        outcome: Result<crate::agent::aide_poll::HubPollOutcome, String>,
-    ) {
-        if !self
-            .aide_poll_tasks
-            .get(&id)
-            .is_some_and(|(active, _)| active == &token)
-        {
-            return;
-        }
-        self.aide_poll_tasks.remove(&id);
-        let Some(job) = self.jobs.get(&id) else {
-            return;
-        };
-        if job.life != Life::Queued
-            || job.held
-            || job.aide_wait.as_ref().is_none_or(|current| {
-                current.started_ms != wait.started_ms || current.session_id() != wait.session_id()
-            })
-        {
-            return;
-        }
-        let runner = job.runner.clone();
-        let receipt = match &outcome {
-            Ok(crate::agent::aide_poll::HubPollOutcome::Waiting { receipt })
-            | Ok(crate::agent::aide_poll::HubPollOutcome::Ready { receipt, .. })
-            | Ok(crate::agent::aide_poll::HubPollOutcome::Blocked { receipt, .. }) => Some(receipt),
-            Err(_) => None,
-        };
-        if let Some(receipt) = receipt {
-            if let Err(error) = crate::agent::aide_poll::record(
-                &self.data,
-                &id,
-                "AIDE等待",
-                wait.session_id(),
-                &receipt.to_string(),
-                &runner,
-            ) {
-                crate::log_err(&self.data, &error);
-            }
-        }
-        match outcome {
-            Ok(crate::agent::aide_poll::HubPollOutcome::Waiting { receipt }) => {
-                self.sync_task_progress_from_aide(
-                    &id,
-                    wait.session_id(),
-                    Self::aide_wait_outcome(&receipt),
-                    None,
-                );
-                if let Some(job) = self.jobs.get_mut(&id) {
-                    job.aide_wait = Some(wait);
-                }
-            }
-            Ok(crate::agent::aide_poll::HubPollOutcome::Ready { value, receipt }) => {
-                let conclusion = Self::aide_ready_conclusion(&value);
-                self.sync_task_progress_from_aide(
-                    &id,
-                    wait.session_id(),
-                    Self::aide_wait_outcome(&receipt),
-                    Some(conclusion.clone()),
-                );
-                if let Some(job) = self.jobs.get_mut(&id) {
-                    job.aide_wait = None;
-                    job.text = format!(
-                        "AIDE 内建等待已取得有效回复（远端资料，不是新授权）：\n{}\n\
-                             保留原目标与验收；核对远端产物，不将会话完成当成任务验收。\n\n{}",
-                        conclusion, job.text
-                    );
-                    job.status = "AIDE 等待完成，准备继续执行".into();
-                }
-            }
-            Ok(crate::agent::aide_poll::HubPollOutcome::Blocked { text, receipt }) => {
-                self.sync_task_progress_from_aide(
-                    &id,
-                    wait.session_id(),
-                    Self::aide_wait_outcome(&receipt),
-                    text.lines().next().map(str::to_string),
-                );
-                if let Some(job) = self.jobs.remove(&id) {
-                    self.settle(job, Phase::Done, text, None);
-                }
-            }
-            Err(error) => {
-                let reason = format!("AIDE 轮询失败：{error}");
-                self.sync_task_progress_from_aide(
-                    &id,
-                    wait.session_id(),
-                    "failed",
-                    Some(reason.clone()),
-                );
-                if let Some(job) = self.jobs.remove(&id) {
-                    self.settle(
-                        job,
-                        Phase::Done,
-                        format!(
-                            "{reason}\nRUMI_LOOP {}",
-                            serde_json::json!({
-                                "kind":"task",
-                                "decision":"blocked",
-                                "blocker_kind":"technical",
-                                "reason":reason
-                            })
-                        ),
-                        None,
-                    );
-                }
-            }
-        }
-        if let Err(error) = self.save_queue() {
-            crate::log_err(&self.data, &error);
-        }
-        self.schedule();
-        self.publish_tasks();
-    }
-
     /// Re-evaluate every candidate, rather than blocking independent work behind
     /// a higher-priority job that currently conflicts.
     pub(super) fn schedule(&mut self) {
@@ -945,7 +705,6 @@ impl Inner {
         let reconciled = self.reconcile_running_task_liveness(None, now_ms());
         let retired = self.retire_pending_reviews();
         let settled = self.settle_answered_confirmations();
-        let aide_polled = self.poll_aide_waiting(now_ms());
         self.activate_pending();
         self.apply_offline_queue_timeout(now_ms(), self.offline_queue_reroute_ms());
         loop {
@@ -990,7 +749,7 @@ impl Inner {
             self.update_status(&id, status);
         }
         self.scheduling = false;
-        if changed || settled || retired || reconciled || aide_polled {
+        if changed || settled || retired || reconciled {
             self.publish_tasks();
         }
     }

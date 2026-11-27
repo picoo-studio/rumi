@@ -32,7 +32,6 @@ pub(super) struct AskFlags {
     pub(super) priority: i32,
     pub(super) resources: Vec<String>,
     pub(super) depends_on: Vec<String>,
-    pub(super) aide_wait: Option<crate::agent::aide_poll::HubWait>,
 }
 
 impl AskFlags {
@@ -57,7 +56,6 @@ impl AskFlags {
             priority: crate::jobs::task::AUTO_PRIORITY,
             resources: Vec::new(),
             depends_on: Vec::new(),
-            aide_wait: None,
         }
     }
 }
@@ -65,12 +63,6 @@ impl AskFlags {
 pub(super) const HUB_CHAT_HOST: &str = "__hub_chat__";
 
 pub(super) enum LocalJobEvent {
-    AidePoll {
-        job_id: String,
-        token: String,
-        wait: crate::agent::aide_poll::HubWait,
-        outcome: Result<crate::agent::aide_poll::HubPollOutcome, String>,
-    },
     Prog {
         job_id: String,
         phase: Phase,
@@ -147,8 +139,6 @@ pub(super) struct Job {
     pub(super) depends_on: Vec<String>,
     #[serde(default)]
     pub(super) held: bool,
-    #[serde(default)]
-    pub(super) aide_wait: Option<crate::agent::aide_poll::HubWait>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
