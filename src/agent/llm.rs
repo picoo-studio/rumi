@@ -1,3 +1,8 @@
+//! LLM 执行层（按职责分段）：
+//! - 对话循环与事件流；
+//! - 消息构造与截断；
+//! - 重试与超时退避。
+
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -3159,7 +3164,8 @@ impl Rpc {
     /// `surface` 为真时，拒绝会推进当前会话的事件流，让这一轮以中文原因结束。
     /// 事件路径自己会把 `permission.requested` 送进同一条流，这里不再发第二次。
     fn permission_decision(&self, params: &Value, surface: bool) -> Value {
-        let reply = crate::security::perm::reply(&crate::security::perm::load(crate::data_dir()), params);
+        let reply =
+            crate::security::perm::reply(&crate::security::perm::load(crate::data_dir()), params);
         if surface {
             if let Some(message) = &reply.denial {
                 self.emit_denial(params, message);

@@ -13,11 +13,11 @@ use crate::agent::brakes::{
 };
 use crate::agent::llm::{Ev, Opts};
 use crate::agent::local_model::{chat_completion, ChatConfig};
-use crate::security::perm::PermissionPolicy;
 use crate::agent::rig_memory::{
     apply_compact, checkpoint_dir, is_context_overflow, load_checkpoint, load_turns, log_memory,
     plan_context, summary_prompts, MemorySettings,
 };
+use crate::security::perm::PermissionPolicy;
 use rumi_core::protocol::{ExecutionState, STOPPED};
 
 pub(crate) const RIG_PREAMBLE: &str = "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。";

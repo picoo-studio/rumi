@@ -4,8 +4,8 @@
 //! 抽不出时填 goal/kind/计划，不决定是否落库。每轮只问一个缺失的必问槽位，
 //! 全部齐了出确认卡片，用户说「确认」才产出 `CronDef`。
 
-use crate::jobs::cron::{CardStep, CardTemplate, CreatedBy, CronDef, Schedule};
-use crate::jobs::cron_expr;
+use crate::dispatch_log::cron::{CardStep, CardTemplate, CreatedBy, CronDef, Schedule};
+use crate::dispatch_log::cron_expr;
 
 /// 本地模型的填槽结果；任何字段可空。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

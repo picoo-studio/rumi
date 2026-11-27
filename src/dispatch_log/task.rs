@@ -7,6 +7,9 @@
 //! - 没有记录的旧任务由 `jobs::task_list` 从 `log/jobs` 链现场推导。
 //!
 //! 损坏文件只记错误日志，当作没有，不崩。
+//!
+//! 依赖方向：`dispatch_log::task`（模型/持久化） <- `cli::task`（命令入口） <-
+//! `agent::tools::task`（工具调用）；`aide::task_session` 仅消费任务会话上下文。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

@@ -1,3 +1,8 @@
+//! 任务页（按职责分段）：
+//! - 列表筛选与导航；
+//! - 详情与抽屉渲染；
+//! - 操作提交与状态回写。
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -1768,7 +1773,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 },
                 "",
             );
-            let context = crate::jobs::context::label(task.context_bytes);
+            let context = crate::dispatch_log::context::label(task.context_bytes);
             let width = list_area.width.saturating_sub(2) as usize;
             // Reserve a title cell even when metadata fills a narrow pane.
             let prefix_width =
@@ -1860,7 +1865,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     if ui.tasks.expanded_goal.as_ref() != Some(&task.id) {
         ui.tasks.expanded_goal = None;
     }
-    let updated = crate::jobs::format_ts(task.updated_ms);
+    let updated = crate::dispatch_log::format_ts(task.updated_ms);
     let live = task_live_status(ui, &task.job_id).or_else(|| {
         (task.status == "queued"
             && rumi_core::protocol::is_device_agent_target(&task.runner)
@@ -2034,7 +2039,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                         super::task_view::Detail::Progress(_) => active = index,
                         super::task_view::Detail::Meta(text)
                             if text.starts_with("  ")
-                                && crate::jobs::step_summary::is_action(text) =>
+                                && crate::dispatch_log::step_summary::is_action(text) =>
                         {
                             active = index;
                         }
@@ -2261,9 +2266,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 );
             if matches!(line, Detail::Step(..))
                 || (in_steps
-                    && matches!(line, Detail::Meta(t) if crate::jobs::step_summary::is_action(t)))
+                    && matches!(line, Detail::Meta(t) if crate::dispatch_log::step_summary::is_action(t)))
             {
-                text = crate::jobs::step_summary::elide(&text, width);
+                text = crate::dispatch_log::step_summary::elide(&text, width);
             }
             let start = all_lines.len();
             let indent = match line {
@@ -2599,11 +2604,9 @@ fn answer_key(ui: &UiState) -> Option<(String, String)> {
 
 fn focus_answer(ui: &mut UiState, index: usize) {
     let Some(key) = answer_key(ui) else { return };
-    if ui
-        .tasks
-        .selected_task()
-        .is_some_and(|task| !crate::jobs::control::same_requester_identity(&task.from, &ui.name))
-    {
+    if ui.tasks.selected_task().is_some_and(|task| {
+        !crate::dispatch_log::control::same_requester_identity(&task.from, &ui.name)
+    }) {
         ui.toast = "只能由原任务提出人回答".into();
         return;
     }
@@ -2613,11 +2616,9 @@ fn focus_answer(ui: &mut UiState, index: usize) {
 
 fn choose_answer(ui: &mut UiState, index: usize) {
     let Some(key) = answer_key(ui) else { return };
-    if ui
-        .tasks
-        .selected_task()
-        .is_some_and(|task| !crate::jobs::control::same_requester_identity(&task.from, &ui.name))
-    {
+    if ui.tasks.selected_task().is_some_and(|task| {
+        !crate::dispatch_log::control::same_requester_identity(&task.from, &ui.name)
+    }) {
         return;
     }
     let choice = ui
@@ -2672,7 +2673,7 @@ fn submit_answer_inner(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, 
     let Some(task) = ui.tasks.selected_task() else {
         return;
     };
-    if !crate::jobs::control::same_requester_identity(&task.from, &ui.name) {
+    if !crate::dispatch_log::control::same_requester_identity(&task.from, &ui.name) {
         ui.toast = "只能由原任务提出人回答".into();
         return;
     }
@@ -2951,7 +2952,7 @@ fn send_control(
                 })
                 .is_ok() =>
         {
-            format!("已发送{}请求", crate::jobs::control::verb(action))
+            format!("已发送{}请求", crate::dispatch_log::control::verb(action))
         }
         _ => "任务操作没发出去，请检查连接".into(),
     };
@@ -3029,7 +3030,7 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
         return;
     }
     ui.tasks.delete_confirm = None;
-    if let Err(reason) = crate::jobs::control::check(TaskAction::Delete, &status, false) {
+    if let Err(reason) = crate::dispatch_log::control::check(TaskAction::Delete, &status, false) {
         ui.toast = reason.into();
         return;
     }
@@ -3849,7 +3850,7 @@ fn manual_continue_tui_command_preserves_input_and_task_id() {
     let message = rx.try_recv().unwrap();
     assert!(
         matches!(message, ClientMsg::TaskEvent { job_id, action, result, .. }
-        if job_id == "fictional-card" && action == crate::task_cli::CONTINUE_ACTION
+        if job_id == "fictional-card" && action == crate::cli::task::CONTINUE_ACTION
         && result == "fictional multi word input")
     );
     assert!(ui.manual_continue_task_id.is_none());

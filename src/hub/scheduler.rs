@@ -48,9 +48,11 @@ pub(super) fn load_queue(data: &Path) -> std::io::Result<HashMap<String, Job>> {
         if job.life != Life::Queued || job.foreground || job.chat || queue.contains_key(&job.id) {
             return Err(std::io::Error::other("待处理队列快照无效"));
         }
-        if crate::jobs::task::owner(data, &job.id)
-            .and_then(|id| crate::jobs::task::load(data, &id))
-            .is_some_and(|record| crate::jobs::task::answer_withdrawn(&record, &job.submission_id))
+        if crate::dispatch_log::task::owner(data, &job.id)
+            .and_then(|id| crate::dispatch_log::task::load(data, &id))
+            .is_some_and(|record| {
+                crate::dispatch_log::task::answer_withdrawn(&record, &job.submission_id)
+            })
         {
             continue;
         }
@@ -111,18 +113,18 @@ impl Inner {
         if dependencies.is_empty() {
             return Ok(dependencies);
         }
-        let rows = crate::jobs::query(
+        let rows = crate::dispatch_log::query(
             &self.data,
-            &crate::jobs::JobQuery {
+            &crate::dispatch_log::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
         );
-        let visible: HashSet<_> = crate::jobs::task::view(&self.data, &rows, who)
+        let visible: HashSet<_> = crate::dispatch_log::task::view(&self.data, &rows, who)
             .into_iter()
             .map(|task| task.id)
             .collect();
-        let records: HashMap<_, _> = crate::jobs::task::list(&self.data)
+        let records: HashMap<_, _> = crate::dispatch_log::task::list(&self.data)
             .into_iter()
             .filter(|record| visible.contains(&record.id))
             .map(|record| (record.id.clone(), record))
@@ -155,21 +157,21 @@ impl Inner {
     }
 
     fn activate_pending(&mut self) {
-        let snapshots = crate::jobs::task::matching(&self.data, |record| {
+        let snapshots = crate::dispatch_log::task::matching(&self.data, |record| {
             !record.deleted && !record.pending.is_empty()
         });
         if !snapshots.iter().any(|record| !record.pending.is_empty()) {
             return;
         }
-        let rows = crate::jobs::query(
+        let rows = crate::dispatch_log::query(
             &self.data,
-            &crate::jobs::JobQuery {
+            &crate::dispatch_log::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
         );
         for snapshot in snapshots {
-            let Some(mut record) = crate::jobs::task::load(&self.data, &snapshot.id) else {
+            let Some(mut record) = crate::dispatch_log::task::load(&self.data, &snapshot.id) else {
                 self.review_error(&snapshot.source.from, "续派任务记录无法读取");
                 continue;
             };
@@ -179,9 +181,9 @@ impl Inner {
             if pending.ready_at_ms > 0 && now_ms() < pending.ready_at_ms {
                 continue;
             }
-            if crate::jobs::task::answer_withdrawn(&record, &pending.submission_id) {
+            if crate::dispatch_log::task::answer_withdrawn(&record, &pending.submission_id) {
                 record.pending.remove(0);
-                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                if let Err(error) = crate::dispatch_log::task::save(&self.data, &record) {
                     self.review_error(&record.source.from, &format!("撤回待办清理失败：{error}"));
                 }
                 continue;
@@ -199,7 +201,7 @@ impl Inner {
                 })
             {
                 record.pending.remove(0);
-                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                if let Err(error) = crate::dispatch_log::task::save(&self.data, &record) {
                     self.review_error(
                         &record.source.from,
                         &format!("确认续派待办消费失败：{error}"),
@@ -207,9 +209,9 @@ impl Inner {
                 }
                 continue;
             }
-            if record.deleted || record.status == crate::jobs::task::TaskStatus::Cancelled {
+            if record.deleted || record.status == crate::dispatch_log::task::TaskStatus::Cancelled {
                 record.pending.clear();
-                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                if let Err(error) = crate::dispatch_log::task::save(&self.data, &record) {
                     self.review_error(&record.source.from, &format!("清空续派待办失败：{error}"));
                 }
                 continue;
@@ -222,7 +224,7 @@ impl Inner {
                     && job.text == pending.text
             }) {
                 record.pending.remove(0);
-                if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+                if let Err(error) = crate::dispatch_log::task::save(&self.data, &record) {
                     self.review_error(&record.source.from, &format!("续派待办确认失败：{error}"));
                 }
                 continue;
@@ -230,14 +232,14 @@ impl Inner {
             if record.pending.is_empty()
                 || matches!(
                     record.status,
-                    crate::jobs::task::TaskStatus::Paused
-                        | crate::jobs::task::TaskStatus::Blocked
-                        | crate::jobs::task::TaskStatus::Cancelled
+                    crate::dispatch_log::task::TaskStatus::Paused
+                        | crate::dispatch_log::task::TaskStatus::Blocked
+                        | crate::dispatch_log::task::TaskStatus::Cancelled
                 )
                 || self.jobs.values().any(|job| {
                     !job.foreground
                         && !job.chat
-                        && crate::jobs::task::owner(&self.data, &job.id).as_deref()
+                        && crate::dispatch_log::task::owner(&self.data, &job.id).as_deref()
                             == Some(&record.id)
                 })
             {
@@ -270,9 +272,9 @@ impl Inner {
             flags.submission_id = pending.submission_id.clone();
             flags.goal = Some(record.goal.clone());
             flags.task = true;
-            flags.managed = crate::jobs::query(
+            flags.managed = crate::dispatch_log::query(
                 &self.data,
-                &crate::jobs::JobQuery {
+                &crate::dispatch_log::JobQuery {
                     id: Some(record.id.clone()),
                     limit: 1,
                 },
@@ -297,11 +299,11 @@ impl Inner {
                 )
                 .is_some()
             {
-                if let Some(mut current) = crate::jobs::task::load(&self.data, &record.id) {
+                if let Some(mut current) = crate::dispatch_log::task::load(&self.data, &record.id) {
                     if current.pending.first() == Some(&pending) {
                         current.pending.remove(0);
                     }
-                    if let Err(error) = crate::jobs::task::save(&self.data, &current) {
+                    if let Err(error) = crate::dispatch_log::task::save(&self.data, &current) {
                         self.review_error(
                             &record.source.from,
                             &format!("续派待办确认失败：{error}"),
@@ -315,8 +317,8 @@ impl Inner {
     }
 
     pub(super) fn settle_answered_confirmations(&mut self) -> bool {
-        use crate::jobs::{control, task};
-        crate::jobs::enable_cache(&self.data);
+        use crate::dispatch_log::{control, task};
+        crate::dispatch_log::enable_cache(&self.data);
         let records = task::matching(&self.data, |record| {
             !record.deleted
                 && (matches!(
@@ -336,9 +338,9 @@ impl Inner {
         if records.is_empty() {
             return false;
         }
-        let rows = crate::jobs::query(
+        let rows = crate::dispatch_log::query(
             &self.data,
-            &crate::jobs::JobQuery {
+            &crate::dispatch_log::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
@@ -429,18 +431,19 @@ impl Inner {
         if priority.is_none() && resources.is_none() && depends_on.is_none() {
             return Err("缺少优先级、资源或依赖更新".into());
         }
-        let rows = crate::jobs::query(
+        let rows = crate::dispatch_log::query(
             &self.data,
-            &crate::jobs::JobQuery {
+            &crate::dispatch_log::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
         );
-        let task = crate::jobs::task::view(&self.data, &rows, who)
+        let task = crate::dispatch_log::task::view(&self.data, &rows, who)
             .into_iter()
             .find(|task| task.id == id || task.job_id == id)
             .ok_or("任务不存在或不可见；请指定完整任务 id")?;
-        let mut record = crate::jobs::task::load(&self.data, &task.id).ok_or("任务记录不存在")?;
+        let mut record =
+            crate::dispatch_log::task::load(&self.data, &task.id).ok_or("任务记录不存在")?;
         if record.source.from != who {
             return Err("只能更新自己提出的任务".into());
         }
@@ -472,7 +475,7 @@ impl Inner {
             .filter(|job| {
                 if id == task.id {
                     job.id == task.id
-                        || crate::jobs::task::owner(&self.data, &job.id).as_deref()
+                        || crate::dispatch_log::task::owner(&self.data, &job.id).as_deref()
                             == Some(&task.id)
                 } else {
                     live.as_deref() == Some(&job.id)
@@ -492,14 +495,14 @@ impl Inner {
             }
             return Err(error);
         }
-        if let Err(error) = crate::jobs::task::save(&self.data, &record) {
+        if let Err(error) = crate::dispatch_log::task::save(&self.data, &record) {
             for job in originals {
                 self.jobs.insert(job.id.clone(), job);
             }
             self.save_queue()?;
             return Err(format!("任务调度信息保存失败：{error}"));
         }
-        crate::jobs::task::append_log(
+        crate::dispatch_log::task::append_log(
             &self.data,
             &task.id,
             "schedule:update",
@@ -524,7 +527,7 @@ impl Inner {
             !job.foreground
                 && !job.chat
                 && (job.id == id
-                    || crate::jobs::task::owner(&self.data, &job.id).as_deref() == Some(id))
+                    || crate::dispatch_log::task::owner(&self.data, &job.id).as_deref() == Some(id))
         });
         let candidates: Vec<_> = jobs.by_ref().collect();
         let active: Vec<_> = candidates
@@ -549,12 +552,12 @@ impl Inner {
 
     fn conflicts(&self, left: &Job, right: &Job) -> bool {
         let root = |job: &Job| {
-            crate::jobs::task::owner(&self.data, &job.id).unwrap_or_else(|| job.id.clone())
+            crate::dispatch_log::task::owner(&self.data, &job.id).unwrap_or_else(|| job.id.clone())
         };
         let (a, b) = (root(left), root(right));
         if a == b
-            || crate::jobs::task::merge_sources(&self.data, &a).contains(&b)
-            || crate::jobs::task::merge_sources(&self.data, &b).contains(&a)
+            || crate::dispatch_log::task::merge_sources(&self.data, &a).contains(&b)
+            || crate::dispatch_log::task::merge_sources(&self.data, &b).contains(&a)
         {
             return true;
         }
@@ -576,34 +579,36 @@ impl Inner {
         if job.held {
             return Some("已暂停，等待显式继续".into());
         }
-        if let Some(id) = crate::jobs::task::owner(&self.data, &job.id) {
-            let sources = crate::jobs::task::merge_sources(&self.data, &id);
+        if let Some(id) = crate::dispatch_log::task::owner(&self.data, &job.id) {
+            let sources = crate::dispatch_log::task::merge_sources(&self.data, &id);
             if !sources.is_empty()
                 && (self.jobs.values().any(|other| {
                     sources.contains(&other.id)
-                        || crate::jobs::task::owner(&self.data, &other.id)
+                        || crate::dispatch_log::task::owner(&self.data, &other.id)
                             .is_some_and(|id| sources.contains(&id))
                 }) || sources.iter().any(|id| {
-                    crate::jobs::task::load(&self.data, id)
+                    crate::dispatch_log::task::load(&self.data, id)
                         .is_some_and(|record| !record.pending.is_empty())
                 }))
             {
                 return Some("等待合并来源任务结束或待决问题处理".into());
             }
         }
-        if crate::jobs::task::owner(&self.data, &job.id)
-            .and_then(|id| crate::jobs::task::load(&self.data, &id))
-            .is_some_and(|record| crate::jobs::task::answer_withdrawn(&record, &job.submission_id))
+        if crate::dispatch_log::task::owner(&self.data, &job.id)
+            .and_then(|id| crate::dispatch_log::task::load(&self.data, &id))
+            .is_some_and(|record| {
+                crate::dispatch_log::task::answer_withdrawn(&record, &job.submission_id)
+            })
         {
             return Some("确认回答已撤回，等待重新确认".into());
         }
         for id in &job.depends_on {
-            match crate::jobs::task::load(&self.data, id) {
+            match crate::dispatch_log::task::load(&self.data, id) {
                 None => return Some(format!("等待依赖 {id}（记录缺失或无法读取）")),
                 Some(record) if record.deleted => {
                     return Some(format!("等待依赖 {id}（已删除，需调整依赖）"));
                 }
-                Some(record) if record.status != crate::jobs::task::TaskStatus::Done => {
+                Some(record) if record.status != crate::dispatch_log::task::TaskStatus::Done => {
                     return Some(format!("等待依赖 {id}（{}）", record.status.as_str()));
                 }
                 _ => {}
@@ -611,7 +616,7 @@ impl Inner {
         }
         if !job.foreground
             && !job.chat
-            && crate::jobs::task::owner(&self.data, &job.id)
+            && crate::dispatch_log::task::owner(&self.data, &job.id)
                 .as_deref()
                 .is_some_and(|task_id| self.task_has_pending_gate(task_id))
         {

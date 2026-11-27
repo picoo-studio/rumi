@@ -53,7 +53,7 @@ impl AskFlags {
             managed: false,
             submission_id: String::new(),
             foreground: false,
-            priority: crate::jobs::task::AUTO_PRIORITY,
+            priority: crate::dispatch_log::task::AUTO_PRIORITY,
             resources: Vec::new(),
             depends_on: Vec::new(),
         }

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use rumi_core::client::Client;
 
-use crate::jobs::archive_clean;
-use crate::jobs::cron::{self, CronDef};
+use crate::dispatch_log::archive_clean;
+use crate::dispatch_log::cron::{self, CronDef};
 use rumi_core::protocol::{ClientMsg, CronAction, ServerMsg};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -226,7 +226,7 @@ fn update_def(log: &Path, id: &str, path: &Path) -> Result<CronDef, String> {
 
 fn line(def: &CronDef) -> String {
     let next = if def.enabled && def.next_run > 0 {
-        crate::jobs::format_ts(def.next_run as u64)
+        crate::dispatch_log::format_ts(def.next_run as u64)
     } else {
         "—".into()
     };
@@ -279,7 +279,7 @@ fn show(log: &Path, id: &str) -> i32 {
     for run in runs.iter().rev().take(10).rev() {
         println!(
             "  {} {:?} {:?} {} {}",
-            crate::jobs::format_ts(run.fired_at.max(run.due_at) as u64),
+            crate::dispatch_log::format_ts(run.fired_at.max(run.due_at) as u64),
             run.trigger,
             run.status,
             run.task_id,

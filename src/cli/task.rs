@@ -1,13 +1,14 @@
 //! `rumi task`：列出 / 查看任务记录，停止 / 暂停 / 启动 / 续跑。
 //!
 //! list / show 共享只读事件投影；控制动作走 hub（静默连接 + `TaskControl{from}`），不改进程。
+//! 依赖方向：此层依赖 `dispatch_log::task`；上层工具入口 `agent::tools::task` 复用本层能力。
 
 use std::path::Path;
 use std::time::Duration;
 
 use rumi_core::client::Client;
 
-use crate::jobs::task::{self, StepStatus};
+use crate::dispatch_log::task::{self, StepStatus};
 use rumi_core::protocol::{ClientMsg, ServerMsg, TaskAction};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -33,7 +34,7 @@ struct Opts {
     link_label: Option<String>,
     done_limit: usize,
     json: bool,
-    para: Option<crate::jobs::filing::Para>,
+    para: Option<crate::dispatch_log::filing::Para>,
     bucket: Option<String>,
 }
 
@@ -83,7 +84,7 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
                 Ok(())
             }
             "--para" => val("--para").and_then(|v| {
-                opts.para = Some(crate::jobs::filing::Para::parse(&v)?);
+                opts.para = Some(crate::dispatch_log::filing::Para::parse(&v)?);
                 Ok(())
             }),
             "--bucket" => val("--bucket").map(|v| opts.bucket = Some(v)),
@@ -177,7 +178,12 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
     }
 }
 
-fn list(data: &Path, limit: usize, json: bool, para: Option<crate::jobs::filing::Para>) -> i32 {
+fn list(
+    data: &Path,
+    limit: usize,
+    json: bool,
+    para: Option<crate::dispatch_log::filing::Para>,
+) -> i32 {
     let mut recs = task::list(data);
     let merged = task::merged_ids(data);
     recs.retain(|record| !merged.contains(&record.id));
@@ -233,10 +239,10 @@ pub(crate) fn render_list_record(rec: &task::TaskRecord) -> String {
     format!(
         "{}  {:<9} {} {} {}{}  {}",
         rec.id,
-        crate::jobs::control::effective(rec.status.as_str(), &rec.result, Some(rec)),
-        crate::jobs::task::tier_from_priority(rec.priority).code(),
+        crate::dispatch_log::control::effective(rec.status.as_str(), &rec.result, Some(rec)),
+        crate::dispatch_log::task::tier_from_priority(rec.priority).code(),
         execution_label(rec),
-        crate::jobs::context::badge(crate::jobs::context::measured_bytes(rec)),
+        crate::dispatch_log::context::badge(crate::dispatch_log::context::measured_bytes(rec)),
         progress,
         rec.title
     )
@@ -274,10 +280,10 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
     let mut out = format!(
         "任务 {}  [{}]\n优先级：{}（{}）\n上下文：{}\n资源：{}\n目标：{}\n",
         rec.id,
-        crate::jobs::control::effective(rec.status.as_str(), &rec.result, Some(rec)),
-        crate::jobs::task::tier_from_priority(rec.priority).code(),
-        crate::jobs::task::tier_from_priority(rec.priority).note(),
-        crate::jobs::context::badge(crate::jobs::context::measured_bytes(rec)),
+        crate::dispatch_log::control::effective(rec.status.as_str(), &rec.result, Some(rec)),
+        crate::dispatch_log::task::tier_from_priority(rec.priority).code(),
+        crate::dispatch_log::task::tier_from_priority(rec.priority).note(),
+        crate::dispatch_log::context::badge(crate::dispatch_log::context::measured_bytes(rec)),
         rec.resources.join(", "),
         rec.goal.trim()
     );
@@ -316,13 +322,13 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
         for s in steps {
             out.push_str(&format!(
                 "  {} {}. {}  {}{}\n",
-                crate::jobs::control::mark(s.status),
+                crate::dispatch_log::control::mark(s.status),
                 s.n,
                 s.title,
                 s.agent,
-                crate::jobs::step_summary::outcome(s.status)
+                crate::dispatch_log::step_summary::outcome(s.status)
             ));
-            for line in crate::jobs::step_summary::normalize(&s.summary, s.status).lines() {
+            for line in crate::dispatch_log::step_summary::normalize(&s.summary, s.status).lines() {
                 if !matches!(line.trim(), "过" | "失败") {
                     out.push_str(&format!("     {line}\n"));
                 }
@@ -376,7 +382,7 @@ fn record_json(rec: &task::TaskRecord) -> serde_json::Value {
     let object = value.as_object_mut().expect("task record is an object");
     object.insert(
         "context_bytes".into(),
-        serde_json::json!(crate::jobs::context::measured_bytes(rec)),
+        serde_json::json!(crate::dispatch_log::context::measured_bytes(rec)),
     );
     value
 }
@@ -838,7 +844,7 @@ async fn answer(data: &Path, opts: &Opts, id: &str) -> i32 {
     }
     if owner
         .as_ref()
-        .is_some_and(|owner| !crate::jobs::control::same_requester_identity(owner, &from))
+        .is_some_and(|owner| !crate::dispatch_log::control::same_requester_identity(owner, &from))
     {
         return fail("只能由原任务提出人回答");
     }
@@ -938,8 +944,8 @@ pub(crate) fn resolve_task_id(data: &Path, id: &str) -> Option<String> {
     if let Some(task_id) = task::owner(data, id) {
         return Some(task_id);
     }
-    match crate::jobs::find(data, id) {
-        crate::jobs::Found::One(row) => task::owner(data, &row.id),
+    match crate::dispatch_log::find(data, id) {
+        crate::dispatch_log::Found::One(row) => task::owner(data, &row.id),
         _ => None,
     }
 }

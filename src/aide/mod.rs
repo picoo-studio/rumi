@@ -11,7 +11,6 @@ use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
-pub(crate) mod cli;
 mod read;
 pub(crate) mod task_session;
 pub use task_session::AideSession;

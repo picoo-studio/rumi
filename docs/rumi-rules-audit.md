@@ -30,10 +30,10 @@
 | R | `src/hub/dispatch.rs::{resolve_runner,preflight_issue_for_dispatch,offline_queue_pin_reason}` | 显式目标、身份能力/工作目录预检、离线不乱改派 |
 | X | `src/client/execution.rs::{resolve_rumi_tool_access,bot_turn}` | 无编辑授权/席位能力不启工具；本次在本机显式仓库卡执行入口增加仓库预检，Hub 不猜远端目录 |
 | G | `src/repo_policy.rs::{preflight,verify_commit}`；`src/hub/jobs.rs::enforce_fix_card_closeout` | 本次实现：main 且非 linked worktree；真实中文提交标题、卡号、完整 SHA、非空精确文件清单、HEAD 与本地 origin/main 可达性 |
-| A | `src/jobs/task.rs::completion_error`；`src/hub/jobs.rs::enforce_completion_gate`；`src/agent/job_loop.rs` | 原验收逐条核验、完成态门禁、结构恢复；证据真假仍需取证 |
-| Q | `crates/rumi-core/src/protocol.rs::TaskQuestion::validate`；`src/jobs/task.rs` | 问题/选项结构、版本绑定与回答续接 |
+| A | `src/dispatch_log/task.rs::completion_error`；`src/hub/jobs.rs::enforce_completion_gate`；`src/agent/job_loop.rs` | 原验收逐条核验、完成态门禁、结构恢复；证据真假仍需取证 |
+| Q | `crates/rumi-core/src/protocol.rs::TaskQuestion::validate`；`src/dispatch_log/task.rs` | 问题/选项结构、版本绑定与回答续接 |
 | S | `src/hub/scheduler.rs`；`src/agent/tools/plan.rs::validate` | 节点执行位/资源冲突、计划结构与至多一个 running |
-| E | `src/aide/task_session.rs`；`src/jobs/task.rs::bind_aide` | AIDE 会话任务关联、工作流归属及任务快照 |
+| E | `src/aide/task_session.rs`；`src/dispatch_log/task.rs::bind_aide` | AIDE 会话任务关联、工作流归属及任务快照 |
 
 ## 逐条盘点
 

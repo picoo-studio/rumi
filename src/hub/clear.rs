@@ -74,9 +74,9 @@ impl Inner {
         }
         self.route_epoch = self.route_epoch.wrapping_add(1);
         self.room.clear();
-        let managed: HashSet<_> = crate::jobs::query(
+        let managed: HashSet<_> = crate::dispatch_log::query(
             &self.data,
-            &crate::jobs::JobQuery {
+            &crate::dispatch_log::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
@@ -153,9 +153,9 @@ impl Inner {
         if lines.is_empty() && ids.is_empty() && previous.summary.is_empty() {
             return Err("这列没有需要压缩的上下文".into());
         }
-        let rows = crate::jobs::query(
+        let rows = crate::dispatch_log::query(
             &self.data,
-            &crate::jobs::JobQuery {
+            &crate::dispatch_log::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
@@ -249,9 +249,9 @@ impl Inner {
 
     pub(super) fn drop_cleared_jobs(&mut self, scope: Scope, a: &str, b: &str) {
         if scope == Scope::Room {
-            for pending in crate::jobs::pending_tasks(&self.data, None) {
+            for pending in crate::dispatch_log::pending_tasks(&self.data, None) {
                 if pending.kind != "managed_task" {
-                    crate::jobs::persist_meta(
+                    crate::dispatch_log::persist_meta(
                         &self.data,
                         &pending.id,
                         "",

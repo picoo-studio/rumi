@@ -1,22 +1,15 @@
 mod agent;
-pub mod aide;
-mod aide_cli;
+pub(crate) mod aide;
 mod cli;
 mod client;
-mod cron_cli;
-mod device_cli;
 mod device_state;
+mod dispatch_log;
 mod hub;
 mod hub_tunnel;
-mod jobs;
-mod jobs_cli;
 mod notify;
 mod prefs;
-mod prefs_cli;
 mod repo_policy;
 mod security;
-mod service_cli;
-mod task_cli;
 #[cfg(test)]
 mod test_util;
 mod tls;

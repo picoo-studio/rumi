@@ -387,7 +387,7 @@ mod tests {
             assert!(inner.jobs[&front].life == Life::Inflight);
             for id in background_ids {
                 assert!(
-                    crate::jobs::task::load(&data, &id).is_some(),
+                    crate::dispatch_log::task::load(&data, &id).is_some(),
                     "finished background task {id} must remain persisted"
                 );
             }

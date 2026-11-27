@@ -278,7 +278,7 @@ pub(super) fn append(data: &Path, id: &str, filing: &Filing) -> std::io::Result<
 mod tests {
     use super::{classify, confidence_to_percent, Para};
     use crate::agent::local_model::ChatConfig;
-    use crate::jobs::task::TaskRecord;
+    use crate::dispatch_log::task::TaskRecord;
     use std::io::Write;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -338,7 +338,7 @@ mod tests {
         rec.title = "fix para timeout".into();
         rec.repository = "ssh://git.example.com/rumi.git".into();
         rec.commit_files = vec![
-            "src/jobs/filing.rs".into(),
+            "src/dispatch_log/filing.rs".into(),
             "src/agent/local_model.rs".into(),
         ];
         let started = std::time::Instant::now();

@@ -1,6 +1,6 @@
 //! 任务页的控制动作（P3）与详情呈现（P5）。tasks.rs 只做布局和接线。
 
-use crate::jobs::step_summary::outcome;
+use crate::dispatch_log::step_summary::outcome;
 use rumi_core::protocol::{StepStatus, Task, TaskAction, TaskStep, Todo};
 
 /// 列表分组只影响展示，不改变任务状态及控制动作。
@@ -53,13 +53,13 @@ pub(super) fn list_rows(statuses: &[&str]) -> (Vec<ListRow>, Vec<usize>) {
 }
 
 pub(super) fn priority_badge(priority: i32) -> String {
-    crate::jobs::task::tier_from_priority(priority)
+    crate::dispatch_log::task::tier_from_priority(priority)
         .code()
         .to_string()
 }
 
 pub(super) fn priority_meta(priority: i32) -> String {
-    let tier = crate::jobs::task::tier_from_priority(priority);
+    let tier = crate::dispatch_log::task::tier_from_priority(priority);
     format!("优先级 {}（{}）", tier.code(), tier.note())
 }
 
@@ -114,15 +114,17 @@ pub(super) fn external_link_label(link: &rumi_core::protocol::TaskExternalLink) 
 }
 
 fn task_ended(task: &Task) -> bool {
-    crate::jobs::task::TaskStatus::from_phase(&task.status, &task.result).is_some_and(|status| {
-        matches!(
-            status,
-            crate::jobs::task::TaskStatus::Done
-                | crate::jobs::task::TaskStatus::Failed
-                | crate::jobs::task::TaskStatus::Cancelled
-                | crate::jobs::task::TaskStatus::Paused
-        )
-    })
+    crate::dispatch_log::task::TaskStatus::from_phase(&task.status, &task.result).is_some_and(
+        |status| {
+            matches!(
+                status,
+                crate::dispatch_log::task::TaskStatus::Done
+                    | crate::dispatch_log::task::TaskStatus::Failed
+                    | crate::dispatch_log::task::TaskStatus::Cancelled
+                    | crate::dispatch_log::task::TaskStatus::Paused
+            )
+        },
+    )
 }
 
 fn active_running_step_index(task: &Task, steps: &[TaskStep]) -> Option<usize> {
@@ -638,14 +640,14 @@ pub(super) fn detail(
                 display_status,
                 format!(
                     "{} {:>2}. {}{agent}{}{}",
-                    crate::jobs::control::mark(display_status),
+                    crate::dispatch_log::control::mark(display_status),
                     s.n,
                     title,
                     outcome,
                     span(task, s, steps.get(index + 1), now, active)
                 ),
             ));
-            let summary = crate::jobs::step_summary::with_progress(
+            let summary = crate::dispatch_log::step_summary::with_progress(
                 &s.summary,
                 if active { live.take() } else { None },
                 s.status,
@@ -655,7 +657,7 @@ pub(super) fn detail(
                     && line.trim() != "过"
                     && !(s.status == StepStatus::Failed && line.trim() == "失败")
                 {
-                    out.push(if crate::jobs::step_summary::is_action(line) {
+                    out.push(if crate::dispatch_log::step_summary::is_action(line) {
                         Detail::Meta(format!("  {line}"))
                     } else {
                         progress(line)
@@ -686,7 +688,7 @@ pub(super) fn detail(
             } else {
                 StepStatus::Done
             };
-            let live = crate::jobs::step_summary::normalize(live, status);
+            let live = crate::dispatch_log::step_summary::normalize(live, status);
             for line in live.lines().filter(|line| visible_step_line(line)) {
                 if let Some(text) = step_progress_text(line) {
                     out.push(progress(&text));
@@ -709,7 +711,7 @@ pub(super) fn detail(
     out.push(Detail::Meta(priority_meta(task.priority)));
     out.push(Detail::Meta(format!(
         "上下文 {}",
-        crate::jobs::context::label(task.context_bytes)
+        crate::dispatch_log::context::label(task.context_bytes)
     )));
     if task.queue_order > 0 {
         out.push(Detail::Meta(format!(

@@ -49,14 +49,14 @@ impl Inner {
         {
             return None;
         }
-        let rows = crate::jobs::query(
+        let rows = crate::dispatch_log::query(
             &self.data,
-            &crate::jobs::JobQuery {
+            &crate::dispatch_log::JobQuery {
                 id: None,
                 limit: usize::MAX,
             },
         );
-        if !crate::jobs::room_tasks(&rows, &asker, None).is_empty() {
+        if !crate::dispatch_log::room_tasks(&rows, &asker, None).is_empty() {
             return None;
         }
         let mut agents = Vec::new();

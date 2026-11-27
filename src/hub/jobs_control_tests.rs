@@ -1,5 +1,5 @@
 use super::*;
-use crate::jobs::{self, task};
+use crate::dispatch_log::{self, task};
 
 fn snapshot(data: &std::path::Path, id: &str, status: task::TaskStatus, scope: &str) {
     task::save(
@@ -103,7 +103,7 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
             };
             assert!(task);
             assert_eq!(
-                crate::task_cli::ContinueRequest::decode(&text)
+                crate::cli::task::ContinueRequest::decode(&text)
                     .unwrap()
                     .unwrap()
                     .session_id,
@@ -112,7 +112,7 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
             assert!(inner
                 .continue_task("fiction-owner", &id, "duplicate")
                 .is_err());
-            let request = crate::task_cli::ContinueRequest::decode(&job.text)
+            let request = crate::cli::task::ContinueRequest::decode(&job.text)
                 .unwrap()
                 .unwrap();
             assert_eq!(request.kind, kind);
@@ -137,7 +137,7 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
 }
 
 fn row(data: &std::path::Path, id: &str, parent: &str, phase: &str, kind: &str, ts: u64) {
-    jobs::persist_meta(
+    dispatch_log::persist_meta(
         data,
         id,
         "fiction-owner",

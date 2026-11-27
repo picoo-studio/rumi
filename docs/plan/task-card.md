@@ -3,7 +3,7 @@
 **状态：** 草案；4 个产品分叉已拍板（见 E 节）
 **需求来源：** 用户提出的三条要求（同一任务连续多轮归并；验收必填且可判定；步骤颗粒度）
 **当前约束（2026-11-06 更新）：** 用户不做常规技术判断；任务由 agent 自主计划、实施和验证，不设置人工点完成关口，但必须结构验收。Todos 和验收共用 `acceptance` 原文及 `acceptance_result`（`text/result/evidence`），详情与房间「核对：」展示同一数据；步骤完成不代表核对通过。编排层收到完整核对后同轮收口：全部通过立即完成，即使模型仍写 continue，或本轮有新证据／实质改动；新证据与复用有效性在收口时处理，禁止生成影响核对待办或再派一轮任务。继续提示原样回传不算新证据，仅复用有效全过结果，不覆盖失败或未验证。未通过、未验证或缺证据直接 blocked；缺失／错误格式仅允许补一轮同轮收口的结构，不重跑业务任务，持久记录该机会，续派与恢复不重置，仍缺完整结果则 blocked，不再无限补报。自动续派保留结构化结果，显式启动／继续或新增需求使旧结果失效。不设置人工验收关口不是取消结构验收；blocked 核对失败不自动生成向人索要批准的问题。下文未实施的逐条人工确认、`draft/waived` 和人工验收闸门为旧草案，不再作为实施要求。
-**现有模型：** `src/jobs/task.rs`（TaskRecord）、`src/jobs/control.rs`（check/record）、`rumi-core` 的 `TaskStep` / `PlanMeta`、`src/agent/prompt.rs` 的「任务卡」段
+**现有模型：** `src/dispatch_log/task.rs`（TaskRecord）、`src/dispatch_log/control.rs`（check/record）、`rumi-core` 的 `TaskStep` / `PlanMeta`、`src/agent/prompt.rs` 的「任务卡」段
 
 **任务控制边界：** 已持久化任务 ID 是独立边界，即使首个 job 引用更早的对话／任务，CLI 清单与 Hub 控制也按该任务操作；同一任务的历史 job ID 可定位该卡，不越过房间／私信可见性。显式 `blocked`／`paused`／`cancelled` 状态优先于旧 job 的 `accepted`；真实在途／排队项仍由 Hub 判定，不能直接删除。`stop` 将未结束任务记为 `cancelled`、清空续接待办且不自动续跑，之后可 `delete` 或显式 `start`；真正已验收任务不再 `stop`，可直接 `delete`。
 
@@ -50,7 +50,7 @@ id: t-7f3a  kind: code  title: 任务页 dd 真删除
 goal: dd 删除的任务在重进/重连/hub 重启后都不再出现
 decisions:
   - q: 删除如何落盘   choice: 链上写 cleared + 记录 deleted:bool   why: task_list/view/pending 已认 cleared，最小改动
-scope: src/hub/jobs.rs, src/jobs/{control,task}.rs, src/client/tui/{tasks,input}.rs, src/task_cli.rs
+scope: src/hub/jobs.rs, src/dispatch_log/{control,task}.rs, src/client/tui/{tasks,input}.rs, src/cli/task.rs
 no_go: [不重启 hub/TUI, 不 cargo fmt 全仓]
 acceptance_state: ok
 acceptance:
@@ -213,14 +213,14 @@ steps:
 
 | Slice | 内容 | 独占文件 | 验收 |
 |---|---|---|---|
-| S1 数据模型 | Check/Decision/acceptance_state/merged_* 字段，旧格式兼容反序列化 | `crates/rumi-core/src/protocol.rs`（PlanMeta/Task 字段）、`src/jobs/task.rs` | 旧 json 可读；新字段往返测试 |
-| S2 验收判定 | 含糊判定、模板、闸门（check 增加 Start 拦截）、收尾逐条对照 | 新 `src/jobs/accept.rs`、`src/jobs/control.rs` | 单测：空/含糊→draft；部分确认仍 draft；draft Start 被拒；waived 可启动；缺回报/fail/unverified→blocked |
+| S1 数据模型 | Check/Decision/acceptance_state/merged_* 字段，旧格式兼容反序列化 | `crates/rumi-core/src/protocol.rs`（PlanMeta/Task 字段）、`src/dispatch_log/task.rs` | 旧 json 可读；新字段往返测试 |
+| S2 验收判定 | 含糊判定、模板、闸门（check 增加 Start 拦截）、收尾逐条对照 | 新 `src/dispatch_log/accept.rs`、`src/dispatch_log/control.rs` | 单测：空/含糊→draft；部分确认仍 draft；draft Start 被拒；waived 可启动；缺回报/fail/unverified→blocked |
 | S3 rumi_plan 扩展 | 工具接受 decisions/acceptance(Check)/step.target/check/deps；收尾回报 `acceptance_result` | `src/agent/tools/plan.rs`、`src/agent/prompt.rs`（任务卡段） | parse 测试；prompt 快照 |
-| S4 归并规则 | 指针 + R1–R6 | 新 `src/jobs/route.rs`、`src/hub/dispatch.rs`（调用点一处） | 表驱动单测每条规则 |
-| S5 模型分类 | 契约、schema 校验、降级 | 新 `src/jobs/route_model.rs` | mock 模型：越界/低置信/坏 JSON 均降级 |
-| S6 合并 | `TaskAction::Merge`、hub 处理、CLI | `src/hub/jobs.rs`（control_task 分支）、`src/task_cli.rs` | 合并后 src 不显示、dst 验收去重、重启不复活 |
+| S4 归并规则 | 指针 + R1–R6 | 新 `src/dispatch_log/route.rs`、`src/hub/dispatch.rs`（调用点一处） | 表驱动单测每条规则 |
+| S5 模型分类 | 契约、schema 校验、降级 | 新 `src/dispatch_log/route_model.rs` | mock 模型：越界/低置信/坏 JSON 均降级 |
+| S6 合并 | `TaskAction::Merge`、hub 处理、CLI | `src/hub/jobs.rs`（control_task 分支）、`src/cli/task.rs` | 合并后 src 不显示、dst 验收去重、重启不复活 |
 | S7 TUI | 详情显示验收状态/判据/结果、模板条目逐条确认、「合并到…」（二次确认）、回车绑定指针、归并提问行、验收待确认 toast | `src/client/tui/{tasks,task_view,input}.rs` | 快照测试 + 按键测试 |
-| S8 存量扫描 | `rumi task lint [--fix]` | `src/task_cli.rs`（S6 之后串行） | 临时目录 fixture 测试 |
+| S8 存量扫描 | `rumi task lint [--fix]` | `src/cli/task.rs`（S6 之后串行） | 临时目录 fixture 测试 |
 
 依赖：S1 → (S2, S3, S4, S6, S7 并行)；S4 → S5；S6 → S8（同文件 task_cli.rs 串行）。protocol.rs 只由 S1 改。
 

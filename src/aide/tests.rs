@@ -504,19 +504,19 @@ fn aide_native_card_child() {
     assert_eq!(created["has_magic_link"], true);
     let data = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".rumi");
     crate::set_data(data.clone());
-    let record = crate::jobs::task::TaskRecord {
+    let record = crate::dispatch_log::task::TaskRecord {
         id: "fictional-native-card".into(),
         goal: "【AIDE卡】fictional native card".into(),
         ..Default::default()
     };
-    crate::jobs::task::save(&data, &record).unwrap();
+    crate::dispatch_log::task::save(&data, &record).unwrap();
     let bound = call(json!({
         "action":"bind","task_id":record.id,"session_id":created["session_id"],
         "conclusion":"fictional session created"
     }));
     assert_eq!(bound["bound"], true);
     assert_eq!(
-        crate::jobs::task::load(&data, &record.id)
+        crate::dispatch_log::task::load(&data, &record.id)
             .unwrap()
             .aide_sessions[0]
             .session_id,

@@ -3,7 +3,7 @@
 **状态：** 草案；5 项产品决策已拍板（见「已拍板」）；无待拍板分叉
 **需求来源：** 用户 2026-11-02：Tasks 页右侧新增 Cron 页，可对话引导式创建定时任务；首个任务「每天清理一下最久远的 10 条聊天记录；清理前先分析一波，并反向思考 agents 策略改进和 rumi 机制改进，形成 PR 记录」
 **约束：** 用户不做技术判断；不设阻止 agent 往后跑的硬上限，机制引导优先；状态机/规则优先，本地模型只做填槽和分类；信息不丢（清理=先归档）；SMC 不提交代码
-**现有模型：** `src/jobs/task.rs`（TaskRecord / TaskSource / SourceKind）、`src/jobs/control.rs`、`src/hub/jobs.rs`（派发/归档）、`src/client/tui/tasks.rs`（Page::Current/Tasks，Tab 切换）、`src/client/tui/input.rs`（Tasks 页按键）、`docs/plan/task-card.md`
+**现有模型：** `src/dispatch_log/task.rs`（TaskRecord / TaskSource / SourceKind）、`src/dispatch_log/control.rs`、`src/hub/jobs.rs`（派发/归档）、`src/client/tui/tasks.rs`（Page::Current/Tasks，Tab 切换）、`src/client/tui/input.rs`（Tasks 页按键）、`docs/plan/task-card.md`
 
 ---
 
@@ -193,7 +193,7 @@ card:
       check: 每个文件 sha256 一致；失败则不进入第 3 步
     3 分析: target=只读 archive 内容，按 agent 策略 / rumi 机制 / 噪声分类，引用 id+时间戳，脱敏
       check: analysis.md 存在；每条结论有引用
-    4 去重与选题: target=对比 docs/plan/cron-proposals.jsonl（提案/已合入/已拒绝），选 ≤3 条，写任务卡格式
+    4 去重与选题: target=对比 data/cron/cron-proposals.jsonl（提案/已合入/已拒绝），选 ≤3 条，写任务卡格式
       check: 无重复；每条有落点/改动/验收
     5 移除: target=从活跃列表移除（复用 TaskAction::Delete 语义，标记 archived 指向归档路径）
       check: 验收第 2 条
@@ -211,12 +211,12 @@ dry_run 时：只做 1、3、4，输出清单与分析，不归档、不移除�
 
 | Slice | 内容 | 独占文件 | 依赖 | 可并行 | 独立验收 |
 |---|---|---|---|---|---|
-| S1 数据模型 | `CronDef/CronRun` + 读写（原子 rename） | 新 `src/jobs/cron.rs` | — | S2 | 单测：旧 json 缺字段可读；未知 SourceKind 回落 |
-| S2 表达式 | 5 段 cron 解析、next_run、人话生成、规则式自然语言→expr | 新 `src/jobs/cron_expr.rs` | — | S1 | 单测：常见表达式、跨月、周、Asia/Shanghai |
+| S1 数据模型 | `CronDef/CronRun` + 读写（原子 rename） | 新 `src/dispatch_log/cron.rs` | — | S2 | 单测：旧 json 缺字段可读；未知 SourceKind 回落 |
+| S2 表达式 | 5 段 cron 解析、next_run、人话生成、规则式自然语言→expr | 新 `src/dispatch_log/cron_expr.rs` | — | S1 | 单测：常见表达式、跨月、周、Asia/Shanghai |
 | S3 调度器 | hub tick、补跑一次、防重、overlap、机器归属、结果回写、自动暂停 | 新 `src/hub/cron.rs`；`src/hub/mod.rs`（挂载 tick）；`src/hub/jobs.rs`（终态回调一行） | S1 S2 | S4 | hub 测试（假时钟） |
 | S4 协议+TUI | `ClientMsg::Cron{list,toggle,run,dry,delete,approve}`、Cron 页、按键；Tasks「待开始」只读预约行（24h 内，回车跳 Cron）、Cron 回车跳上次运行任务、任务详情「来自定时：<名称>」跳转；协议需下发每条 Cron 的 `next_run`/`name`/`last.task_id` 预约数据（新字段带 serde 默认）；`SourceKind::Cron` 也在本 slice 加（会进任务协议） | `src/client/tui/cron.rs`（新）；`tasks.rs`（Page/toggle）；`input.rs`（分发）；`commands.rs`（/cron）；protocol | S1 | S3 | TUI 渲染/按键单测 |
 | S5 对话创建 | 槽位机、确认卡片、落库 | 新 `src/agent/cron_wizard.rs`；prompt.rs 一段 | S1 S2 | S3 S4 | 单测：规则填槽、缺槽追问、确认后才落库 |
-| S6 内置示例 | F 节模板 + 归档/移除工具 + 提案去重表 | 新 `src/jobs/archive_clean.rs`；`docs/plan/cron-proposals.jsonl` | S1 S3 | — | 集成测试：dry-run 不动数据；正式运行 sha256 一致 |
+| S6 内置示例 | F 节模板 + 归档/移除工具 + 提案去重表 | 新 `src/dispatch_log/archive_clean.rs`；`data/cron/cron-proposals.jsonl` | S1 S3 | — | 集成测试：dry-run 不动数据；正式运行 sha256 一致 |
 
 S4 改协议字段 → hub 与 TUI 需同步升级重启（由用户择时，不代为重启）；S1–S3、S5、S6 不改已有协议字段。
 

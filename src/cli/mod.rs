@@ -13,6 +13,12 @@ use crate::client::tui::{self, ClientOpts};
 use crate::hub::start_hub;
 use rumi_core::protocol::valid_name;
 
+pub(crate) mod cron;
+pub(crate) mod device;
+pub(crate) mod prefs;
+pub(crate) mod service;
+pub(crate) mod task;
+
 struct Args {
     serve: bool,
     runner: bool,
@@ -82,37 +88,31 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(code);
     }
     if raw.first().map(String::as_str) == Some("fix") {
-        return Err("rumi fix 已移除；请改用 rumi task".into());
+        return Err("rumi fix 已移除；请改用 rumi_task 工具".into());
     }
     if raw.first().map(String::as_str) == Some("aide") {
-        if crate::aide::cli::is_read(&raw[1..]) {
-            return crate::aide::cli::entry(&raw[1..]).await;
-        }
-        let code = crate::aide_cli::entry(&raw[1..]).await;
-        std::process::exit(code);
+        return Err("rumi aide 已移除；请改用 rumi_aide 工具".into());
     }
     if raw.first().map(String::as_str) == Some("cron") {
-        let code = crate::cron_cli::entry(&raw[1..]).await;
+        let code = crate::cli::cron::entry(&raw[1..]).await;
         std::process::exit(code);
     }
     if raw.first().map(String::as_str) == Some("task") {
-        let code = crate::task_cli::entry(&raw[1..]).await;
-        std::process::exit(code);
+        return Err("rumi task 已移除；请改用 rumi_task 工具".into());
     }
     if raw.first().map(String::as_str) == Some("device") {
-        let code = crate::device_cli::entry(&raw[1..]);
+        let code = crate::cli::device::entry(&raw[1..]);
         std::process::exit(code);
     }
     if raw.first().map(String::as_str) == Some("service") {
-        let code = crate::service_cli::entry(&raw[1..]);
+        let code = crate::cli::service::entry(&raw[1..]);
         std::process::exit(code);
     }
     if matches!(raw.first().map(String::as_str), Some("jobs" | "log")) {
-        let code = crate::jobs_cli::entry(&raw[1..]).await;
-        std::process::exit(code);
+        return Err("rumi jobs/log 已移除；请改用 rumi_task 工具".into());
     }
     if raw.first().map(String::as_str) == Some("prefs") {
-        let code = crate::prefs_cli::entry(&raw[1..]);
+        let code = crate::cli::prefs::entry(&raw[1..]);
         std::process::exit(code);
     }
     if raw.first().map(String::as_str) == Some("agent") {
@@ -510,12 +510,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, String> {
-    if raw.first().map(String::as_str) == Some("aide") && crate::aide::cli::is_read(&raw[1..]) {
-        return Ok(raw);
-    }
-    let Some(command @ ("send" | "aide" | "task" | "cron" | "jobs" | "log")) =
-        raw.first().map(String::as_str)
-    else {
+    let Some(command @ ("send" | "cron")) = raw.first().map(String::as_str) else {
         return Ok(raw);
     };
     let mut data = None;
@@ -554,8 +549,8 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
             }
         }
     }
-    // jobs/log and task/cron list/show/status read local records, not a Hub connection.
-    if command != "send" && command != "aide" && matches!(action, None | Some("list" | "show")) {
+    // cron list/show/status read local records, not a Hub connection.
+    if command != "send" && matches!(action, None | Some("list" | "show")) {
         return Ok(raw);
     }
     let data = data_dir(data);
@@ -812,18 +807,9 @@ rumi — 多客户端聊天室，驱动本机 LLM
   rumi [选项]           进入房间
   rumi serve [选项]     前台运行 hub
   rumi send [选项] TEXT 派发任务，默认等待执行完成
-  rumi aide --help      原生 AIDE 客户端（创建/发送/回答/停止会话）
-  rumi aide sessions   原生 HTTP 列会话（不连接 Hub）
-  rumi aide show ID    原生 HTTP 读历史，可加 --since TIMESTAMP
-  rumi aide create ... 原生创建会话并返回 magic-link
-  rumi aide send ...   通过 magic-link 发送 chat:prompt
-  rumi aide answer ... 通过 magic-link 发送 chat:answer
-  rumi aide stop ...   通过 magic-link 发送 chat:interrupt
 
 命令
-  rumi task             查看、控制任务；--help 查看参数
   rumi cron             查看、管理定时任务；--help 查看参数
-  rumi jobs [ID]        兼容别名：等价于 rumi task list/show/stop，rumi log 同义
   rumi prefs ...        偏好档案（list/add/forget/import）
   rumi notify test [--name NAME]
                         测试本机出站 webhook；status 查看最近投递结果
@@ -850,7 +836,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
   --token-file FILE     serve/runner 从文件读取口令，不在进程参数中暴露口令
   --data DIR            数据目录，默认 ~/.rumi，也可用 RUMI_DATA
                         客户端未传 --host 时读取其 prefer-hub.json；
-                        含 send、aide、task/cron/jobs/log 联网动作；task/cron/jobs/log 的 list/show 等本地读取不连 hub。
+                        含 send/cron 联网动作；cron 的 list/show 等本地读取不连 hub。
                         未配置 host 时默认 127.0.0.1，serve 不读取偏好
 
 客户端选项
@@ -934,7 +920,7 @@ HTTP 派发
   不等待时返回 202，有 job id 则带上；wait=true 等到完成、失败或超时（600 秒）。
 
 记录与恢复
-  rumi task [list|show] 任务与子会话的统一入口；rumi jobs/log 为兼容别名
+  task 统一入口由 rumi_task 工具承接
   log/jobs               内部执行留档
   log/chat             对话记录
   log/t/               每轮 LLM 全文
@@ -1166,9 +1152,9 @@ pub(crate) fn active_running_jobs(data: &Path) -> usize {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0);
-    crate::jobs::query(
+    crate::dispatch_log::query(
         data,
-        &crate::jobs::JobQuery {
+        &crate::dispatch_log::JobQuery {
             id: None,
             limit: usize::MAX,
         },

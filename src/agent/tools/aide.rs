@@ -384,7 +384,7 @@ fn bind_session(
         conclusion: conclusion.to_string(),
         document_paths: document_paths.to_vec(),
     };
-    crate::jobs::task::bind_aide(data, task_id, &[session])
+    crate::dispatch_log::task::bind_aide(data, task_id, &[session])
         .map_err(|error| format!("AIDE 会话绑定失败：{error}"))?;
     Ok(json!({"bound":true,"task_id":task_id,"session_id":session_id}))
 }

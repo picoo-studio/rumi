@@ -28,18 +28,36 @@ pub(crate) struct Input<'a> {
 pub(crate) enum Verdict {
     Pass,
     Accept,
-    Continue { task: String, checkpoint: Checkpoint },
-    Handoff { to: String, task: String },
-    Blocked { reason: String },
-    Error { reason: String },
+    Continue {
+        task: String,
+        checkpoint: Checkpoint,
+    },
+    Handoff {
+        to: String,
+        task: String,
+    },
+    Blocked {
+        reason: String,
+    },
+    Error {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Decision {
-    Continue { task: String, checkpoint: Checkpoint },
-    Handoff { to: String, task: String },
+    Continue {
+        task: String,
+        checkpoint: Checkpoint,
+    },
+    Handoff {
+        to: String,
+        task: String,
+    },
     Done,
-    Blocked { reason: String },
+    Blocked {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -160,7 +178,7 @@ pub(crate) fn acceptance_results(
     Ok(Some(results))
 }
 
-pub(crate) fn resume_task(job: &crate::jobs::JobRecord, update: &str) -> String {
+pub(crate) fn resume_task(job: &crate::dispatch_log::JobRecord, update: &str) -> String {
     format!(
         "未完成 task（{}）：\n{}\n\n上次结果或卡点：\n{}\n\n来自 {} 的新消息：\n{}",
         job.id,

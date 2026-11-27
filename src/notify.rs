@@ -10,7 +10,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::jobs::task::TaskRecord;
+use crate::dispatch_log::task::TaskRecord;
 use rumi_core::protocol::now_ms;
 
 const MAX_ATTEMPTS: u32 = 6;
@@ -103,7 +103,7 @@ impl Event {
         if rec.deleted || !rec.archived.is_empty() {
             return None;
         }
-        let confirmation = crate::jobs::control::pending_confirmation(rec)?;
+        let confirmation = crate::dispatch_log::control::pending_confirmation(rec)?;
         let question = &confirmation.question;
         if question.id.is_empty()
             || question.version.is_empty()
@@ -456,7 +456,7 @@ fn run_worker(data: &Path, stop: &AtomicBool, receiver: mpsc::Receiver<Event>) -
         }
         let hub = hub.get_or_insert_with(|| crate::client::device::stable_device(data));
         if recovery {
-            let records = crate::jobs::task::matching(data, |_| true);
+            let records = crate::dispatch_log::task::matching(data, |_| true);
             events.extend(records.iter().filter_map(Event::task));
             recovery = false;
         }

@@ -405,14 +405,14 @@ pub fn builtin(from: &str, now: i64) -> CronDef {
             acceptance: vec![
                 "archive/<日期>/index.json 含 10 条且每条文件存在、sha256 一致（rumi cron clean verify <日期>）".into(),
                 "Tasks 页不再出现这 10 条；进行中/paused/blocked 数量不变".into(),
-                "改进 ≤3 条，每条含任务 id+时间戳证据；docs/plan/cron-proposals.jsonl 无重复".into(),
+                "改进 ≤3 条，每条含任务 id+时间戳证据；data/cron/cron-proposals.jsonl 无重复".into(),
                 "有代码改动时 cargo check/test/build 通过（已知 6 个失败不变），PR 为 draft".into(),
             ],
             steps: vec![
                 step(1, "选清单", "rumi cron clean plan（只读，按结束时间升序取 10 条终态且已验收的任务）", "清单 10 条均为终态；不足 10 或首次 → 停下等放行", vec![], true),
                 step(2, "归档", "rumi cron clean archive <日期>：复制到 log/archive/<日期>/，写 index.json（id、标题、时间、文件、sha256）并回读校验", "sha256 全一致；失败则不进入第 5 步", vec![1], false),
                 step(3, "分析", "只读归档（试跑时读清单里的原始记录），按 agent 策略 / rumi 机制 / 一次性噪声分类，引用任务 id+时间戳，脱敏（令牌、密钥、路径用户名）", "analysis.md 每条结论有引用", vec![1], true),
-                step(4, "去重与选题", "对比 docs/plan/cron-proposals.jsonl（提案/已合入/已拒绝），选 ≤3 条，写成任务卡（落点/改动/验收）", "无重复；每条有落点/改动/验收", vec![3], true),
+                step(4, "去重与选题", "对比 data/cron/cron-proposals.jsonl（提案/已合入/已拒绝），选 ≤3 条，写成任务卡（落点/改动/验收）", "无重复；每条有落点/改动/验收", vec![3], true),
                 step(5, "移除", "rumi cron clean remove <日期> --from <发起人>：先校验 sha256，再经 hub 删除并删任务自己的 t/、out/ 文件，记录标 archived", "Tasks 页不再出现这些任务", vec![2], false),
                 step(6, "实施", "Studio 仓库切 cron/c-daily-archive/<日期>-<slug>，改动后 cargo check/test/build；agents/*.md 只写建议进 PR 描述", "已知 6 个失败不变", vec![4], false),
                 step(7, "开 PR", "gh pr create --draft，模板：证据 / 问题归类 / 改动点 / 验收 / 风险；不自动合入；PR 描述脱敏", "PR 为 draft；链接回写 cron-proposals.jsonl", vec![6], false),

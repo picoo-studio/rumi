@@ -12,14 +12,13 @@
 
 use std::sync::Weak;
 
-use crate::jobs::cron::{self, CronDef, CronRun, OnMiss, OnOverlap, RunStatus, Trigger};
-use crate::jobs::cron_expr;
-use crate::jobs::task::TaskStatus;
+use crate::dispatch_log::cron::{self, CronDef, CronRun, OnMiss, OnOverlap, RunStatus, Trigger};
+use crate::dispatch_log::cron_expr;
+use crate::dispatch_log::task::TaskStatus;
 use rumi_core::protocol::CronAction;
 
 use super::*;
 
-#[path = "cron_improve.rs"]
 mod improve;
 
 pub(super) const TICK_MS: i64 = 30_000;
@@ -142,7 +141,7 @@ pub(super) fn decide(def: &CronDef, now: i64) -> (Decision, i64) {
 }
 
 /// 任务终态 → 运行状态；未结束返回 None。手动终止（cancelled / 已删）记 Stopped，不计失败。
-pub(super) fn run_status(rec: &crate::jobs::task::TaskRecord) -> Option<RunStatus> {
+pub(super) fn run_status(rec: &crate::dispatch_log::task::TaskRecord) -> Option<RunStatus> {
     if rec.deleted {
         return Some(RunStatus::Stopped);
     }
@@ -265,7 +264,7 @@ impl Inner {
             .collect();
         let mut changed = false;
         for mut run in pending {
-            let Some(rec) = crate::jobs::task::load(&self.data, &run.task_id) else {
+            let Some(rec) = crate::dispatch_log::task::load(&self.data, &run.task_id) else {
                 continue;
             };
             let Some(status) = run_status(&rec) else {
@@ -434,7 +433,7 @@ impl Inner {
         flags.loop_on = true;
         flags.submission_id = format!(
             "{}{}:{}",
-            crate::jobs::task::CRON_SUBMISSION,
+            crate::dispatch_log::task::CRON_SUBMISSION,
             def.id,
             run.run_id
         );
@@ -579,7 +578,7 @@ impl Inner {
         cron::save(&log, &def).map_err(|e| format!("保存失败：{e}"))?;
         self.publish_crons();
         let next = if def.next_run > 0 {
-            crate::jobs::format_ts(def.next_run as u64)
+            crate::dispatch_log::format_ts(def.next_run as u64)
         } else {
             "未排期".into()
         };

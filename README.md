@@ -39,7 +39,7 @@ rumi runner
 | **Agent** | 挂载在桌面/runner 上的本地执行体（LLM + rig + 内置工具），按名字路由任务 |
 | **Task** | `/task` 或 `rumi send` 创建，持久化到 `log/queue.json`，支持优先级与资源锁 |
 | **rumi-bot** | 内置统一 agent，自动挂在编辑工作区，别名 `@rumi` |
-| **AIDE** | 原生 HTTP/WS 桥接 MaxIOT AIDE 会话，`rumi aide` 子命令 |
+| **AIDE** | 原生 HTTP/WS 桥接 MaxIOT AIDE 会话，由 `rumi_aide` 工具调用 |
 | **rumi_plan** | 结构化 todo 上报工具，桌面显示步骤与完成比例 |
 | **Custom tools** | `src/agent/tools/` 注册的本地工具，模型可调用 |
 
@@ -48,14 +48,13 @@ rumi runner
 ```
 src/
 ├── main.rs / lib.rs     # 入口
-├── cli.rs               # 主 CLI 分发
-├── protocol.rs / wire.rs # 线协议
+├── cli/                 # 主 CLI 分发与子命令
 ├── hub/                 # Hub 实现
 ├── client/              # 桌面 TUI + runner
 ├── agent/               # agent 管理、工具注册、权限
-│   └── tools/           # 自定义工具 (rumi_devices, rumi_tailscale, ...)
+│   └── tools/           # 自定义工具 (rumi_devices, rumi_assign, rumi_reach, rumi_plan, rumi_aide, rumi_task)
 ├── aide/                # AIDE 会话客户端
-├── jobs/                # 任务队列与调度
+├── dispatch_log/        # 任务记录、归档、查询与分栏
 ├── notify.rs            # 待确认 webhook 通知
 └── ...
 crates/rumi-core/        # 线协议 + TCP 客户端库
@@ -70,13 +69,14 @@ rumi serve              # 启动 Hub
 rumi --edit             # 连接桌面端（可编辑）
 rumi runner             # 无界面执行端
 rumi send               # 向 agent 派发任务
-rumi task list/show     # 任务管理
-rumi jobs               # 任务历史
-rumi aide sessions      # AIDE 会话列表
-rumi aide show ID       # AIDE 会话详情
-rumi notify test        # 测试 webhook
-rumi device list        # 设备列表
+rumi cron list/show     # 定时任务管理
+rumi notify test/status # 测试/查看 webhook
+rumi device list/sync   # 设备列表与同步
+rumi service status     # 守护状态
 ```
+
+已移除的 CLI 壳：`rumi task`、`rumi jobs`、`rumi log`、`rumi aide`、`rumi fix`。  
+任务与 AIDE 操作由工具面承接（`rumi_task` / `rumi_aide`）。
 
 ## 开发
 

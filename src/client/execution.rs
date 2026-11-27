@@ -61,9 +61,9 @@ impl JobReq {
         };
         let context_state = transcript
             .iter()
-            .find(|line| line.from == crate::jobs::context::STATE_FROM)
+            .find(|line| line.from == crate::dispatch_log::context::STATE_FROM)
             .map(|line| line.text.clone());
-        transcript.retain(|line| line.from != crate::jobs::context::STATE_FROM);
+        transcript.retain(|line| line.from != crate::dispatch_log::context::STATE_FROM);
         Some(Self {
             job_id,
             runner: if rumi {
@@ -235,7 +235,7 @@ async fn run_manual_continue(
     cancel: watch::Receiver<bool>,
     relay: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> bool {
-    let request = match crate::task_cli::ContinueRequest::decode(&job.text) {
+    let request = match crate::cli::task::ContinueRequest::decode(&job.text) {
         Ok(None) => return false,
         Ok(Some(request)) => request,
         Err(error) => {
@@ -335,7 +335,7 @@ fn rebind_task_aide_session_at(
     task_id: &str,
     session_id: &str,
 ) -> Result<(), String> {
-    crate::jobs::task::bind_aide(
+    crate::dispatch_log::task::bind_aide(
         data,
         task_id,
         &[crate::aide::AideSession {
@@ -345,7 +345,7 @@ fn rebind_task_aide_session_at(
         }],
     )
     .map_err(|error| format!("任务改绑 AIDE 会话失败：{error}"))?;
-    crate::jobs::task::add_external_link(
+    crate::dispatch_log::task::add_external_link(
         data,
         task_id,
         rumi_core::protocol::TaskExternalLink {
@@ -783,9 +783,9 @@ fn prepare_task_context(opts: &mut Opts, job: &JobReq) {
         return;
     };
     let base = std::mem::take(&mut opts.prompt);
-    opts.prompt = crate::jobs::context::assemble(&base, state);
+    opts.prompt = crate::dispatch_log::context::assemble(&base, state);
     if let Some(logged) = opts.prompt_log.take() {
-        opts.prompt_log = Some(crate::jobs::context::assemble(&logged, state));
+        opts.prompt_log = Some(crate::dispatch_log::context::assemble(&logged, state));
     }
 }
 
@@ -868,13 +868,13 @@ mod tests {
     #[test]
     fn rebind_task_aide_session_updates_task_record() {
         let data = crate::test_util::scratch();
-        let record = crate::jobs::task::TaskRecord {
+        let record = crate::dispatch_log::task::TaskRecord {
             id: "fictional-task".into(),
             ..Default::default()
         };
-        crate::jobs::task::save(&data, &record).unwrap();
+        crate::dispatch_log::task::save(&data, &record).unwrap();
         super::rebind_task_aide_session_at(&data, "fictional-task", "fictional-session").unwrap();
-        let updated = crate::jobs::task::load(&data, "fictional-task").unwrap();
+        let updated = crate::dispatch_log::task::load(&data, "fictional-task").unwrap();
         assert!(updated
             .aide_sessions
             .iter()

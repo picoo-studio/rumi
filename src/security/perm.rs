@@ -389,7 +389,7 @@ fn touches_local_hub_restart(tokens: &[String]) -> bool {
     }
     if tokens
         .iter()
-        .any(|token| token.contains(crate::service_cli::HUB_LABEL))
+        .any(|token| token.contains(crate::cli::service::HUB_LABEL))
     {
         return true;
     }

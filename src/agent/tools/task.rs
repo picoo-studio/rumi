@@ -1,3 +1,5 @@
+//! 任务工具层：复用 `cli::task` 解析/映射能力，不反向依赖 CLI 分发流程。
+
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -49,6 +51,10 @@ pub(crate) enum TaskToolRequest {
         text: String,
         from: String,
     },
+    Answer {
+        answer: rumi_core::protocol::TaskAnswer,
+        from: String,
+    },
     Update {
         task_id: String,
         priority: Option<i32>,
@@ -72,9 +78,12 @@ enum Action {
     Continue,
     Update,
     Link,
+    File,
+    Answer,
     Stop,
     Pause,
     Cancel,
+    Delete,
     Resume,
     Start,
 }
@@ -89,9 +98,12 @@ impl Action {
             "continue" | "send" => Ok(Self::Continue),
             "update" => Ok(Self::Update),
             "link" => Ok(Self::Link),
+            "file" => Ok(Self::File),
+            "answer" => Ok(Self::Answer),
             "stop" => Ok(Self::Stop),
             "pause" => Ok(Self::Pause),
             "cancel" => Ok(Self::Cancel),
+            "delete" => Ok(Self::Delete),
             "resume" => Ok(Self::Resume),
             "start" => Ok(Self::Start),
             other => Err(format!("未知 action: {other}")),
@@ -130,6 +142,18 @@ struct TaskArgs {
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
+    para: Option<String>,
+    #[serde(default)]
+    bucket: Option<String>,
+    #[serde(default)]
+    choice: Option<String>,
+    #[serde(default)]
+    question_id: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    submission_id: Option<String>,
+    #[serde(default)]
     from: Option<String>,
 }
 
@@ -139,7 +163,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "Manage background task sessions from natural chat: create/list/board/show/continue/update/link/pause/stop. This manages cross-session task lifecycle only. It is not the current-session step checklist; use rumi_plan only for in-session steps/progress display."
+        "Manage background task sessions from natural chat: create/list/board/show/continue/answer/update/link/file/pause/stop/cancel/delete/resume/start. cancel maps to stop. This manages cross-session task lifecycle only. It is not the current-session step checklist; use rumi_plan only for in-session steps/progress display."
     }
 
     fn parameters(&self) -> Value {
@@ -147,7 +171,7 @@ impl Tool for Task {
             "type":"object",
             "additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["create","list","board","show","continue","send","update","link","pause","stop","cancel","resume","start"]},
+                "action":{"type":"string","enum":["create","list","board","show","continue","send","update","link","file","answer","pause","stop","cancel","delete","resume","start"]},
                 "task_id":{"type":"string","description":"Task ID or resolvable id (same behavior as `rumi task show`)"},
                 "text":{"type":"string","description":"Task text for create/continue"},
                 "runner":{"type":"string","description":"Optional runner; defaults to hub resolver"},
@@ -161,7 +185,13 @@ impl Tool for Task {
                 "reference":{"type":"string","description":"Link reference for action=link"},
                 "open":{"type":"string","description":"Open command/url for action=link"},
                 "label":{"type":"string","description":"Link label for action=link"},
-                "from":{"type":"string","description":"Optional requester identity for continue/update/control"}
+                "para":{"type":"string","description":"action=file 时必填：inbox|project|area|resource|archive"},
+                "bucket":{"type":"string","description":"action=file 时必填（inbox 可空）"},
+                "choice":{"type":"string","description":"action=answer 可选"},
+                "question_id":{"type":"string","description":"action=answer 可选；默认读取任务待确认问题"},
+                "version":{"type":"string","description":"action=answer 可选；默认读取任务待确认版本"},
+                "submission_id":{"type":"string","description":"action=answer 可选；默认自动生成"},
+                "from":{"type":"string","description":"Optional requester identity for continue/answer/update/control"}
             },
             "required":["action"]
         })
@@ -222,7 +252,9 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
                     text,
                     runner: args.runner.unwrap_or_default(),
                     to: args.to.filter(|to| !to.trim().is_empty()),
-                    priority: args.priority.unwrap_or(crate::jobs::task::AUTO_PRIORITY),
+                    priority: args
+                        .priority
+                        .unwrap_or(crate::dispatch_log::task::AUTO_PRIORITY),
                     resources: args.resources.unwrap_or_default(),
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
@@ -258,12 +290,25 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
             )
         }
         Action::Link => link_task(data, &args),
-        Action::Stop | Action::Pause | Action::Cancel | Action::Resume | Action::Start => {
+        Action::File => file_task(data, &args),
+        Action::Answer => {
+            let answer = build_answer(data, &args)?;
+            let from = resolve_from(data, &answer.task_id, args.from)?;
+            ensure_answer_owner(data, &answer.task_id, &from)?;
+            request_mutating(data, TaskToolRequest::Answer { answer, from })
+        }
+        Action::Stop
+        | Action::Pause
+        | Action::Cancel
+        | Action::Delete
+        | Action::Resume
+        | Action::Start => {
             let task_id = resolve_task(data, require_task_id(&args)?)?;
             let from = resolve_from(data, &task_id, args.from)?;
             let action = match action {
                 Action::Stop | Action::Cancel => TaskAction::Stop,
                 Action::Pause => TaskAction::Pause,
+                Action::Delete => TaskAction::Delete,
                 Action::Resume => TaskAction::Resume,
                 Action::Start => TaskAction::Start,
                 _ => unreachable!(),
@@ -297,7 +342,9 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
                     text,
                     runner: args.runner.unwrap_or_default(),
                     to: args.to.filter(|to| !to.trim().is_empty()),
-                    priority: args.priority.unwrap_or(crate::jobs::task::AUTO_PRIORITY),
+                    priority: args
+                        .priority
+                        .unwrap_or(crate::dispatch_log::task::AUTO_PRIORITY),
                     resources: args.resources.unwrap_or_default(),
                     depends_on: args.depends_on.unwrap_or_default(),
                     from,
@@ -336,12 +383,25 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
             .await
         }
         Action::Link => link_task(data, &args),
-        Action::Stop | Action::Pause | Action::Cancel | Action::Resume | Action::Start => {
+        Action::File => file_task(data, &args),
+        Action::Answer => {
+            let answer = build_answer(data, &args)?;
+            let from = resolve_from(data, &answer.task_id, args.from)?;
+            ensure_answer_owner(data, &answer.task_id, &from)?;
+            request_mutating_async(data, TaskToolRequest::Answer { answer, from }).await
+        }
+        Action::Stop
+        | Action::Pause
+        | Action::Cancel
+        | Action::Delete
+        | Action::Resume
+        | Action::Start => {
             let task_id = resolve_task(data, require_task_id(&args)?)?;
             let from = resolve_from(data, &task_id, args.from)?;
             let action = match action {
                 Action::Stop | Action::Cancel => TaskAction::Stop,
                 Action::Pause => TaskAction::Pause,
+                Action::Delete => TaskAction::Delete,
                 Action::Resume => TaskAction::Resume,
                 Action::Start => TaskAction::Start,
                 _ => unreachable!(),
@@ -394,14 +454,14 @@ fn require_continue_text(args: &TaskArgs) -> Result<String, String> {
 }
 
 fn resolve_task(data: &Path, id: &str) -> Result<String, String> {
-    crate::task_cli::resolve_task_id(data, id).ok_or_else(|| format!("找不到任务: {id}"))
+    crate::cli::task::resolve_task_id(data, id).ok_or_else(|| format!("找不到任务: {id}"))
 }
 
 fn resolve_from(data: &Path, task_id: &str, from: Option<String>) -> Result<String, String> {
     let from = from
         .map(|from| from.trim().to_string())
         .filter(|from| !from.is_empty())
-        .or_else(|| crate::jobs::task::load(data, task_id).map(|record| record.source.from))
+        .or_else(|| crate::dispatch_log::task::load(data, task_id).map(|record| record.source.from))
         .or_else(|| {
             CONNECTION.get().and_then(|connection| {
                 connection
@@ -423,7 +483,7 @@ fn list_tasks(data: &Path, limit: Option<usize>) -> Result<Value, String> {
     if !data.exists() {
         return Err(format!("数据目录不存在: {}", data.display()));
     }
-    let mut records = crate::jobs::task::list(data);
+    let mut records = crate::dispatch_log::task::list(data);
     records.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(a.id.cmp(&b.id)));
     if let Some(limit) = limit {
         records.truncate(limit.max(1));
@@ -448,7 +508,7 @@ fn list_tasks(data: &Path, limit: Option<usize>) -> Result<Value, String> {
 
 fn show_task(data: &Path, id: &str) -> Result<Value, String> {
     let task_id = resolve_task(data, id)?;
-    let Some(record) = crate::jobs::task::projected(data, &task_id) else {
+    let Some(record) = crate::dispatch_log::task::projected(data, &task_id) else {
         return Err(format!("找不到任务: {id}"));
     };
     Ok(json!({
@@ -472,7 +532,7 @@ fn board_tasks(data: &Path, done_limit: Option<usize>) -> Result<Value, String> 
     if !data.exists() {
         return Err(format!("数据目录不存在: {}", data.display()));
     }
-    let board = crate::task_cli::board_data(data, done_limit.unwrap_or(10));
+    let board = crate::cli::task::board_data(data, done_limit.unwrap_or(10));
     Ok(json!({"phase":"board","board":board}))
 }
 
@@ -499,7 +559,7 @@ fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or("link 需要 reference")?;
-    let task_id = crate::task_cli::link_task(
+    let task_id = crate::cli::task::link_task(
         data,
         id,
         kind,
@@ -512,13 +572,91 @@ fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
         "task_id": task_id,
         "kind": kind,
         "reference": reference,
-        "open": crate::task_cli::sanitize_open(
+        "open": crate::cli::task::sanitize_open(
             args.open
                 .clone()
                 .unwrap_or_else(|| format!("rumi task show {task_id}"))
         ),
         "label": args.label.clone().unwrap_or_else(|| format!("{kind}:{reference}")),
     }))
+}
+
+fn file_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
+    let task_id = resolve_task(data, require_task_id(args)?)?;
+    let para = args
+        .para
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("file 需要 para")?;
+    let para = crate::dispatch_log::filing::Para::parse(para)?;
+    let bucket = args
+        .bucket
+        .as_deref()
+        .map(str::trim)
+        .ok_or("file 需要 bucket")?;
+    crate::dispatch_log::task::file_manually(data, &task_id, para, bucket)
+        .map_err(|error| error.to_string())?;
+    Ok(json!({
+        "phase":"filed",
+        "task_id": task_id,
+        "para": para,
+        "bucket": bucket,
+    }))
+}
+
+fn build_answer(data: &Path, args: &TaskArgs) -> Result<rumi_core::protocol::TaskAnswer, String> {
+    let task_id = resolve_task(data, require_task_id(args)?)?;
+    let record = crate::dispatch_log::task::load(data, &task_id);
+    let confirmation = record
+        .as_ref()
+        .and_then(|record| record.confirmation.as_ref());
+    if let Some(confirmation) = confirmation {
+        if confirmation.withdrawn {
+            return Err("该回复已撤回，旧链接已失效".into());
+        }
+        if confirmation.answer.as_ref().is_some_and(|previous| {
+            args.submission_id.as_deref() != Some(previous.submission_id.as_str())
+        }) {
+            return Err("该问题已处理".into());
+        }
+    } else if record.is_some() {
+        return Err("任务没有待决确认".into());
+    }
+    let question_id = args
+        .question_id
+        .clone()
+        .or_else(|| confirmation.map(|c| c.question.id.clone()));
+    let version = args
+        .version
+        .clone()
+        .or_else(|| confirmation.map(|c| c.question.version.clone()));
+    let (Some(question_id), Some(version)) = (question_id, version) else {
+        return Err("找不到确认问题；远程回答需 question_id 和 version".into());
+    };
+    Ok(rumi_core::protocol::TaskAnswer {
+        task_id,
+        question_id,
+        version,
+        submission_id: args
+            .submission_id
+            .clone()
+            .unwrap_or_else(|| format!("tool-answer:{}", rumi_core::protocol::nid())),
+        choice: args.choice.clone(),
+        text: args.text.clone().unwrap_or_default(),
+    })
+}
+
+fn ensure_answer_owner(data: &Path, task_id: &str, from: &str) -> Result<(), String> {
+    let owner = crate::dispatch_log::task::load(data, task_id)
+        .map(|record| record.source.from)
+        .unwrap_or_default();
+    if !owner.trim().is_empty()
+        && !crate::dispatch_log::control::same_requester_identity(&owner, from)
+    {
+        return Err("只能由原任务提出人回答".into());
+    }
+    Ok(())
 }
 
 fn request_mutating(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
@@ -575,6 +713,7 @@ impl TaskToolRequest {
         match &mut self {
             TaskToolRequest::Create { from, .. }
             | TaskToolRequest::Continue { from, .. }
+            | TaskToolRequest::Answer { from, .. }
             | TaskToolRequest::Update { from, .. }
             | TaskToolRequest::Control { from, .. } => {
                 if from.trim().is_empty() {
@@ -778,10 +917,53 @@ async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value
             from,
         } => {
             client
-                .send(crate::task_cli::continue_message(&task_id, &from, &text))
+                .send(crate::cli::task::continue_message(&task_id, &from, &text))
                 .await
                 .map_err(|error| format!("续跑写出失败：{error}"))?;
             wait_simple_sys(client, &task_id, "continue").await
+        }
+        TaskToolRequest::Answer { answer, from } => {
+            client
+                .send(ClientMsg::TaskAnswer {
+                    answer: answer.clone(),
+                    from: Some(from),
+                })
+                .await
+                .map_err(|error| format!("回答写出失败：{error}"))?;
+            loop {
+                match client.recv().await {
+                    Some(Ok(ServerMsg::TaskAnswerReceipt {
+                        task_id,
+                        question_id,
+                        submission_id,
+                        accepted,
+                        error,
+                        rejection,
+                    })) if task_id == answer.task_id
+                        && question_id == answer.question_id
+                        && submission_id == answer.submission_id =>
+                    {
+                        if accepted {
+                            return Ok(json!({
+                                "phase":"answered",
+                                "task_id": task_id,
+                                "question_id": question_id,
+                                "submission_id": submission_id,
+                                "accepted": true
+                            }));
+                        }
+                        return Err(error.unwrap_or_else(|| {
+                            rejection
+                                .map(|kind| format!("确认回答被拒绝: {kind:?}"))
+                                .unwrap_or_else(|| "确认回答被拒绝".into())
+                        }));
+                    }
+                    Some(Ok(ServerMsg::Err { message })) => return Err(message),
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(format!("回答读取失败：{error}")),
+                    None => return Err("Hub 已断开，未取得回答回执".into()),
+                }
+            }
         }
         TaskToolRequest::Update {
             task_id,
@@ -842,7 +1024,7 @@ async fn wait_simple_sys(client: &mut Client, task_id: &str, phase: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jobs::task::{self, StepStatus, TaskRecord, TaskStatus};
+    use crate::dispatch_log::task::{self, StepStatus, TaskRecord, TaskStatus};
     use rumi_core::protocol::TaskAction;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
@@ -880,6 +1062,14 @@ mod tests {
             (
                 json!({"action":"send","task_id":"fictional-task","text":" "}),
                 "text 不能为空",
+            ),
+            (
+                json!({"action":"file","task_id":"fictional-task"}),
+                "找不到任务",
+            ),
+            (
+                json!({"action":"answer","task_id":"fictional-task"}),
+                "找不到任务",
             ),
         ] {
             let error = execute(&data, &args).unwrap_err();
@@ -959,6 +1149,7 @@ mod tests {
                 }))
             }
             TaskToolRequest::Continue { .. } => unreachable!(),
+            TaskToolRequest::Answer { .. } => unreachable!(),
             TaskToolRequest::Update { .. } => unreachable!(),
         }));
         let created = execute(
@@ -1051,6 +1242,45 @@ mod tests {
     }
 
     #[test]
+    fn delete_routes_to_task_control_delete() {
+        let _guard = dispatch_lock();
+        let data = crate::test_util::scratch();
+        task::save(
+            &data,
+            &TaskRecord {
+                id: "fictional-task".into(),
+                source: task::TaskSource {
+                    from: "fiction-asker".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        install_hub_dispatch(Arc::new(move |request| match request {
+            TaskToolRequest::Control {
+                task_id,
+                action,
+                from,
+            } => {
+                assert_eq!(task_id, "fictional-task");
+                assert_eq!(from, "fiction-asker");
+                assert!(matches!(action, TaskAction::Delete));
+                Ok(json!({"task_id":"fictional-task","phase":"delete"}))
+            }
+            _ => unreachable!(),
+        }));
+        let deleted = execute(
+            &data,
+            &json!({"action":"delete","task_id":"fictional-task"}),
+        )
+        .unwrap();
+        assert_eq!(deleted["phase"], "delete");
+        clear_hub_dispatch();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn update_routes_to_dispatch_and_rejects_empty_payload() {
         let _guard = dispatch_lock();
         let data = crate::test_util::scratch();
@@ -1130,6 +1360,95 @@ mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
+    #[test]
+    fn file_updates_task_filing() {
+        let data = crate::test_util::scratch();
+        task::save(
+            &data,
+            &TaskRecord {
+                id: "fictional-task".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let filed = execute(
+            &data,
+            &json!({
+                "action":"file",
+                "task_id":"fictional-task",
+                "para":"project",
+                "bucket":"rumi"
+            }),
+        )
+        .unwrap();
+        assert_eq!(filed["phase"], "filed");
+        let saved = task::load(&data, "fictional-task").unwrap();
+        assert_eq!(
+            saved.filing.unwrap().para,
+            crate::dispatch_log::filing::Para::Project
+        );
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn answer_routes_to_dispatch_with_confirmation_context() {
+        let _guard = dispatch_lock();
+        let data = crate::test_util::scratch();
+        task::save(
+            &data,
+            &TaskRecord {
+                id: "fictional-task".into(),
+                source: task::TaskSource {
+                    from: "fiction-asker".into(),
+                    ..Default::default()
+                },
+                confirmation: Some(rumi_core::protocol::TaskConfirmation {
+                    withdrawn: false,
+                    step: 1,
+                    question: rumi_core::protocol::TaskQuestion {
+                        id: "q-1".into(),
+                        version: "v-1".into(),
+                        ..Default::default()
+                    },
+                    answer: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        install_hub_dispatch(Arc::new(move |request| match request {
+            TaskToolRequest::Answer { answer, from } => {
+                assert_eq!(answer.task_id, "fictional-task");
+                assert_eq!(answer.question_id, "q-1");
+                assert_eq!(answer.version, "v-1");
+                assert_eq!(answer.choice.as_deref(), Some("go"));
+                assert_eq!(answer.text, "ack");
+                assert_eq!(from, "fiction-asker");
+                Ok(json!({
+                    "phase":"answered",
+                    "task_id":"fictional-task",
+                    "question_id":"q-1",
+                    "submission_id":answer.submission_id,
+                    "accepted":true
+                }))
+            }
+            _ => unreachable!(),
+        }));
+        let answered = execute(
+            &data,
+            &json!({
+                "action":"answer",
+                "task_id":"fictional-task",
+                "choice":"go",
+                "text":"ack"
+            }),
+        )
+        .unwrap();
+        assert_eq!(answered["phase"], "answered");
+        clear_hub_dispatch();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn request_does_not_panic_inside_multi_thread_runtime_worker() {
         let result = tokio::task::spawn(async move {
@@ -1144,7 +1463,7 @@ mod tests {
                     text: "fictional-task".into(),
                     runner: String::new(),
                     to: None,
-                    priority: crate::jobs::task::AUTO_PRIORITY,
+                    priority: crate::dispatch_log::task::AUTO_PRIORITY,
                     resources: Vec::new(),
                     depends_on: Vec::new(),
                     from: "fictional-owner".into(),
@@ -1170,7 +1489,7 @@ mod tests {
                     text: "fictional-task".into(),
                     runner: String::new(),
                     to: None,
-                    priority: crate::jobs::task::AUTO_PRIORITY,
+                    priority: crate::dispatch_log::task::AUTO_PRIORITY,
                     resources: Vec::new(),
                     depends_on: Vec::new(),
                     from: "fictional-owner".into(),

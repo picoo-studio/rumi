@@ -1,4 +1,5 @@
 //! 终端词条第一阶段：聊天正文里的选项/说明/异常链接、回复绑定、说明抽屉。
+//! 职责分段：链接解析/渲染、解释抽屉、外部打开与确认态。
 
 use std::time::{Duration, Instant};
 use std::{process::Command, process::Stdio};

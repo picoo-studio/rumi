@@ -3,8 +3,8 @@ use std::path::{Component, Path};
 
 use serde::Deserialize;
 
-use crate::jobs::cron::{CardTemplate, CronDef, CronRun};
-use crate::jobs::task::{self, SourceKind, TaskKind, TaskRecord, TaskSource, TaskStatus};
+use crate::dispatch_log::cron::{CardTemplate, CronDef, CronRun};
+use crate::dispatch_log::task::{self, SourceKind, TaskKind, TaskRecord, TaskSource, TaskStatus};
 
 pub(super) const OUTPUT_CONTRACT: &str = "\
 复盘若产出修复提案，在终稿另起一行输出 RUMI_PROPOSALS 后接单行 JSON 数组；无提案可省略。
@@ -122,7 +122,10 @@ pub(super) fn create(
             &files,
         ))
         .map_err(|error| error.to_string())?;
-        let id = format!("improve-{}", crate::jobs::archive_clean::sha256_hex(&key));
+        let id = format!(
+            "improve-{}",
+            crate::dispatch_log::archive_clean::sha256_hex(&key)
+        );
         if task::load(data, &id).is_some()
             || records.iter().any(|record: &TaskRecord| record.id == id)
         {

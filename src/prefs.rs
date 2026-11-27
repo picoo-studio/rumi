@@ -135,7 +135,9 @@ pub fn looks_sensitive(text: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
-pub fn candidate_binding(record: &crate::jobs::task::TaskRecord) -> Option<CandidateBinding> {
+pub fn candidate_binding(
+    record: &crate::dispatch_log::task::TaskRecord,
+) -> Option<CandidateBinding> {
     let raw = record
         .refs
         .iter()

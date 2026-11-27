@@ -320,9 +320,9 @@ async fn task_result_returns_to_rumi_silently_and_can_dispatch_same_worker_again
     )
     .await;
     assert!(!hub.inner.lock().await.jobs.contains_key(&review_id));
-    let rows = crate::jobs::query(
+    let rows = crate::dispatch_log::query(
         &data,
-        &crate::jobs::JobQuery {
+        &crate::dispatch_log::JobQuery {
             id: Some(review_id),
             limit: 1,
         },
@@ -445,7 +445,7 @@ async fn ordinary_message_runs_on_hub_without_remote_job_dispatch() {
         .await;
     assert!(!saw_job(&mut remote).await);
     let _ = timeout(Duration::from_millis(250), asker.recv()).await;
-    assert!(crate::jobs::task::list(&data).is_empty());
+    assert!(crate::dispatch_log::task::list(&data).is_empty());
     hub.shutdown().await;
     std::fs::remove_dir_all(data).unwrap();
 }
@@ -930,12 +930,12 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
     .await;
     alice.send(&ClientMsg::Tasks).await;
     until(&mut alice, |msg| {
-        matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|t| t.job_id == first && t.status == "paused" && t.result.starts_with(crate::jobs::task::DISCONNECT_NOTE) && t.result.contains("断线设备：") && t.result.contains("时间戳：")))
+        matches!(msg, ServerMsg::Tasks { tasks, .. } if tasks.iter().any(|t| t.job_id == first && t.status == "paused" && t.result.starts_with(crate::dispatch_log::task::DISCONNECT_NOTE) && t.result.contains("断线设备：") && t.result.contains("时间戳：")))
     })
     .await;
-    let rec = crate::jobs::task::load(&data, &first).unwrap();
-    assert_eq!(rec.status, crate::jobs::task::TaskStatus::Paused);
-    let pause_note = crate::jobs::task::read_log(&data, &first)
+    let rec = crate::dispatch_log::task::load(&data, &first).unwrap();
+    assert_eq!(rec.status, crate::dispatch_log::task::TaskStatus::Paused);
+    let pause_note = crate::dispatch_log::task::read_log(&data, &first)
         .iter()
         .find(|line| line["event"] == "phase:paused")
         .and_then(|line| line["note"].as_str())
@@ -943,9 +943,9 @@ async fn task_runner_disconnect_pauses_task_and_resume_continues() {
         .to_string();
     assert!(pause_note.contains("断线设备："));
     assert!(pause_note.contains("时间戳："));
-    let rows = crate::jobs::query(
+    let rows = crate::dispatch_log::query(
         &data,
-        &crate::jobs::JobQuery {
+        &crate::dispatch_log::JobQuery {
             id: Some(first.clone()),
             limit: 1,
         },

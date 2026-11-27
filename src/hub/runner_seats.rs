@@ -55,7 +55,7 @@ impl Inner {
         job.execution = Default::default();
         job.status = "执行席位无工具，等待同设备带工具席位".into();
         let job = job.clone();
-        crate::jobs::task::append_log(
+        crate::dispatch_log::task::append_log(
             &self.data,
             id,
             "routing",

@@ -109,8 +109,7 @@ impl Inner {
             self.dms.get(&pair(asker, runner)).unwrap_or(&empty)
         };
         let _ = key;
-        log
-            .iter()
+        log.iter()
             .rev()
             .filter_map(hist_line)
             .take(8)
