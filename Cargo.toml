@@ -4,7 +4,7 @@ members = [".", "crates/rumi-core"]
 
 [package]
 name = "rumi"
-version = "0.1.1"
+version = "0.2.1"
 edition = "2021"
 publish = false
 description = "Multi-client chat room that drives a persistent local agent (LLM + rig + built-in tools)"
