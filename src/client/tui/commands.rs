@@ -233,12 +233,12 @@ pub(super) fn handle_cmd(
             }
             "reconnect" => ui.want_reconnect = true,
             "name" | "名称" => set_name(ui, net_tx, arg),
-            "agent" => mount_agent(ui, net_tx, arg),
+            "agent" => ui.toast = "/agent 已移除；请用 @bot 直接发起".into(),
             "help" => {
                 ui.toast = if ui.name.is_empty() {
                     "/name 起名，Tab 补本机名".into()
                 } else {
-                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /reload 空闲后重载旧版本 hub 和 TUI  /stop 停下  /clear 清空  /compact 压缩上下文".into()
+                    "/reload 空闲后重载旧版本 hub 和 TUI  /stop 停下  /clear 清空  /compact 压缩上下文".into()
                 };
             }
             _ => {
@@ -527,6 +527,14 @@ mod tests {
         assert!(!handle_cmd(&mut ui, "/task", Some(&tx), &mut inflight));
         assert!(rx.try_recv().is_err());
         assert_eq!(ui.toast, "聊天里直接说需求即可；脚本/排查请用 `rumi task`");
+    }
+
+    #[test]
+    fn agent_command_is_removed() {
+        let mut ui = crate::client::tui::tests::sample();
+        let mut inflight = None;
+        assert!(!handle_cmd(&mut ui, "/agent test", None, &mut inflight));
+        assert_eq!(ui.toast, "/agent 已移除；请用 @bot 直接发起");
     }
 
     #[test]

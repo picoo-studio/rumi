@@ -588,7 +588,9 @@ fn sanitize_detail_title(raw: &str, task: &Task) -> String {
             continue;
         }
         if !runner.is_empty()
-            && (item == format!("@{runner}") || item == format!("agent: {runner}"))
+            && (item == format!("@{runner}")
+                || item == format!("agent: {runner}")
+                || item == format!("bot: {runner}"))
         {
             continue;
         }
@@ -1096,7 +1098,7 @@ fn draw_target_filters(frame: &mut Frame, ui: &mut UiState, area: Rect, devices:
     if area.is_empty() {
         return;
     }
-    let label = if devices { "设备:" } else { "Executor:" };
+    let label = if devices { "设备:" } else { "Bot:" };
     let padding = 1;
     let label_width = Line::from(label).width() as u16;
     let label_area = Rect {
@@ -1894,7 +1896,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     if let Some(executor) = task_execution_label(ui, task) {
         detail.insert(
             0,
-            super::task_view::Detail::Meta(format!("执行者：{executor}")),
+            super::task_view::Detail::Meta(format!("Bot：{executor}")),
         );
     }
     if !task.cron.is_empty() && !super::cron::is_booking(&task.id) {

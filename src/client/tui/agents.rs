@@ -43,21 +43,11 @@ pub(super) fn local_agent(name: &str) -> bool {
     }
 }
 
-pub(super) fn extra_agents(ui: &UiState) -> Vec<String> {
-    let mut names: Vec<String> = ui.agents.clone();
-    names.extend(
-        ui.backends
-            .iter()
-            .filter(|b| b.name.contains('/'))
-            .map(|b| b.name.clone()),
-    );
-    names.extend(ui.mounts.iter().filter(|n| local_agent(n)).cloned());
-    names.retain(|n| {
-        n != &ui.name && !rumi_core::protocol::is_rumi(n) && !ui.peers.iter().any(|p| p == n)
-    });
-    names.sort();
-    names.dedup();
-    names
+pub(super) fn configured_bots() -> Vec<String> {
+    let data = crate::data_dir()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| crate::cli::data_dir(None));
+    crate::agent::tools::bot::list_active_names(&data)
 }
 
 pub(super) fn warm_mounted(name: &str, cwd: &std::path::Path) {

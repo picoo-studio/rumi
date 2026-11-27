@@ -314,11 +314,8 @@ pub(crate) fn tool_event_result(failed: bool, truncated: bool, elapsed_ms: u64) 
 }
 
 pub(crate) fn completion_status_text(turn: usize) -> String {
-    if turn <= 1 {
-        "正在思考中".into()
-    } else {
-        format!("第 {turn} 轮思考中")
-    }
+    let _ = turn;
+    "正在思考中".into()
 }
 
 pub(crate) fn tool_action_name(name: &str) -> String {
@@ -575,12 +572,14 @@ mod tests {
             tool_completion_status("查询设备状态", "完成（12ms）"),
             "查询设备状态 · 完成（12ms）"
         );
+        assert_eq!(completion_status_text(1), "正在思考中");
+        assert_eq!(completion_status_text(2), "正在思考中");
     }
 
     #[test]
-    fn completion_status_text_shows_round_number_after_first_round() {
+    fn completion_status_text_uses_action_style_phrase() {
         assert_eq!(completion_status_text(1), "正在思考中");
-        assert_eq!(completion_status_text(2), "第 2 轮思考中");
+        assert_eq!(completion_status_text(2), "正在思考中");
     }
 
     #[test]

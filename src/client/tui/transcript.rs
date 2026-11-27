@@ -126,10 +126,17 @@ pub(super) fn lines(
         } else {
             peer_cap(cols)
         };
+        let group = &shown[i..j];
+        if !group
+            .iter()
+            .any(|bubble| speech_settled(bubble.phase) && !bubble.text.trim().is_empty())
+        {
+            i = j;
+            continue;
+        }
         if !lines.is_empty() {
             lines.push(Line::from(""));
         }
-        let group = &shown[i..j];
         push_bubble(
             &mut lines,
             &mut marks,
@@ -214,7 +221,8 @@ fn same_turn(a: &Bubble, b: &Bubble) -> bool {
 
 /// 系统行为不进气泡。对话，包括存在 Sys 里的 rumi 回话，仍是气泡。
 fn is_record(b: &Bubble) -> bool {
-    b.kind == Kind::Sys && (b.phase == Phase::Accepted || system_action(&b.text))
+    b.kind == Kind::Sys
+        && (b.phase == Phase::Accepted || system_action(&b.text) || stop_record(&b.text))
 }
 
 /// `{name} 进入` / `{name} 离开` / `{name} 离开: …`，以及改名、挂上卸下、授权、断线、收到消息。
@@ -264,12 +272,20 @@ fn push_record(
     let indent = UnicodeWidthStr::width(PROMPT);
     let wrap_w = cols.saturating_sub(indent).max(1);
     let text = format!("{}  {}", b.text.trim(), hhmm(b.ts));
+    let stop = stop_record(&b.text);
     for (index, row) in wrap_spans(vec![Span::styled(text, style)], wrap_w)
         .into_iter()
         .enumerate()
     {
         let mut spans = Vec::new();
-        if index == 0 && b.phase == Phase::Accepted {
+        if index == 0 && stop {
+            spans.push(Span::styled(
+                "X ",
+                Style::default()
+                    .fg(ui.palette.err)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else if index == 0 && b.phase == Phase::Accepted {
             spans.push(Span::styled("✓ ", Style::default().fg(ui.palette.online)));
         } else if index == 0 && pending {
             spans.push(Span::styled("? ", Style::default().fg(ui.palette.gold)));
@@ -279,6 +295,11 @@ fn push_record(
         spans.extend(row);
         push_side(lines, spans, cols, false);
     }
+}
+
+fn stop_record(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with("job ") && text.ends_with(" 已停止")
 }
 
 /// 系统消息和后来的历史插在整段执行前面，保留会话顺序。
@@ -980,5 +1001,70 @@ mod tests {
             working_line(&ui, "接下来：整理\n读取文件 · 完成（12ms）"),
             format!("{spin} 正在思考中")
         );
+    }
+
+    #[test]
+    fn in_progress_without_text_does_not_create_dialogue_record() {
+        let mut ui = crate::client::tui::tests::sample();
+        let (before, _, _, _) = lines(&ui, 80);
+        let before: Vec<String> = before
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .into_iter()
+                    .map(|span| span.content.to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        ui.bubbles.push(Bubble {
+            job_id: Some("job-1".into()),
+            scope: rumi_core::protocol::Scope::Room,
+            peer: None,
+            kind: Kind::Llm,
+            from: "test".into(),
+            text: String::new(),
+            status: "当前：正在思考中".into(),
+            phase: Phase::Thinking,
+            ts: 1,
+        });
+        let (lines, _, _, _) = lines(&ui, 80);
+        let rendered: Vec<String> = lines
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .into_iter()
+                    .map(|span| span.content.to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(rendered, before);
+    }
+
+    #[test]
+    fn stop_system_record_uses_red_x_prefix() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.bubbles = vec![Bubble {
+            job_id: None,
+            scope: rumi_core::protocol::Scope::Room,
+            peer: None,
+            kind: Kind::Sys,
+            from: RUMI.into(),
+            text: "job fiction-1 已停止".into(),
+            status: String::new(),
+            phase: Phase::Done,
+            ts: 1,
+        }];
+        let (lines, _, _, _) = lines(&ui, 80);
+        let rendered = lines
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .into_iter()
+                    .map(|span| span.content.to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("X job fiction-1 已停止"), "{rendered}");
     }
 }

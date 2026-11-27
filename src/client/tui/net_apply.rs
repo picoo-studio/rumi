@@ -316,6 +316,20 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
                 }
                 return;
             }
+            if phase == Phase::Error && text == rumi_core::protocol::STOPPED {
+                if let Some(i) = ui.bubbles.iter().rposition(|b| {
+                    b.kind == Kind::Llm && b.job_id.as_deref() == Some(job_id.as_str())
+                }) {
+                    let mut bubble = ui.bubbles.remove(i);
+                    if !bubble.text.is_empty() {
+                        bubble.phase = Phase::Done;
+                        bubble.status.clear();
+                        bubble.ts = ts;
+                        park_above_live(ui, bubble);
+                    }
+                }
+                return;
+            }
             if !super::progress::managed_job(ui, &job_id)
                 || !matches!(
                     phase,
@@ -633,5 +647,26 @@ mod tests {
         let later = work_status(&mid, "正在整理结果中");
         assert!(later.starts_with("当前：正在整理结果中"), "{later}");
         assert!(later.contains("查询设备状态 · 完成（12ms）"), "{later}");
+    }
+
+    #[test]
+    fn stopped_progress_without_output_does_not_create_llm_bubble() {
+        let mut ui = crate::client::tui::tests::sample();
+        let before = ui.bubbles.len();
+        apply_server(
+            &mut ui,
+            ServerMsg::Prog {
+                job_id: "job-stop".into(),
+                scope: Scope::Room,
+                asker: "alice".into(),
+                runner: "test".into(),
+                to: None,
+                phase: Phase::Error,
+                text: rumi_core::protocol::STOPPED.into(),
+                ts: 1,
+                gateway_diag: None,
+            },
+        );
+        assert_eq!(ui.bubbles.len(), before);
     }
 }

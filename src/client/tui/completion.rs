@@ -41,7 +41,6 @@ pub(super) enum Slot {
 
 pub(super) const CMDS: &[(&str, &str, bool)] = &[
     ("name", "起名或改名", true),
-    ("agent", "列出、挂载或卸载 agent", true),
     ("stop", "停掉当前任务", false),
     ("clear", "清空当前会话", false),
     ("compact", "压缩当前会话上下文", false),
@@ -159,38 +158,9 @@ pub(super) fn naming_arg(input: &str) -> bool {
     matches!(cmd, "/名称" | "/name")
 }
 
-pub(super) fn agent_hits(ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
-    let slash_scoped = typed.contains('/');
+pub(super) fn agent_hits(_ui: &UiState, typed: &str, start: usize, end: usize) -> Vec<Hit> {
     let mut names = vec![RUMI.to_string()];
-    let mut qualified_devices: std::collections::BTreeMap<
-        String,
-        std::collections::BTreeSet<String>,
-    > = std::collections::BTreeMap::new();
-    for name in extra_agents(ui) {
-        if slash_scoped {
-            names.push(name);
-            continue;
-        }
-        if let Some((_, device, agent)) = rumi_core::protocol::device_agent_parts(&name) {
-            let alias = agent.trim();
-            if alias.is_empty()
-                || alias == ui.name
-                || ui.peers.iter().any(|peer| peer == alias)
-                || rumi_core::protocol::is_rumi(alias)
-            {
-                continue;
-            }
-            if !device.trim().is_empty() {
-                qualified_devices
-                    .entry(alias.to_string())
-                    .or_default()
-                    .insert(device.trim().to_string());
-            }
-            names.push(alias.to_string());
-        } else {
-            names.push(name);
-        }
-    }
+    names.extend(super::agents::configured_bots());
     names.sort();
     names.dedup();
     names
@@ -198,20 +168,7 @@ pub(super) fn agent_hits(ui: &UiState, typed: &str, start: usize, end: usize) ->
         .filter(|name| name.starts_with(typed))
         .map(|name| Hit {
             show: format!("@{name}"),
-            hint: if slash_scoped {
-                String::new()
-            } else {
-                qualified_devices
-                    .get(&name)
-                    .filter(|devices| !devices.is_empty())
-                    .map(|devices| {
-                        format!(
-                            "设备: {}",
-                            devices.iter().cloned().collect::<Vec<_>>().join("、")
-                        )
-                    })
-                    .unwrap_or_default()
-            },
+            hint: String::new(),
             replace: format!("@{name} "),
             start,
             end,
@@ -444,5 +401,7 @@ mod tests {
         assert!(!task.iter().any(|show| show == "/task"));
         let ch = shows("/ch");
         assert!(!ch.iter().any(|show| show == "/chat"));
+        let ag = shows("/ag");
+        assert!(!ag.iter().any(|show| show == "/agent"));
     }
 }

@@ -3,6 +3,13 @@
 use super::*;
 
 impl Inner {
+    pub(super) fn is_configured_bot(&self, runner: &str) -> bool {
+        rumi_core::protocol::valid_name(runner)
+            && crate::agent::tools::bot::list_active_names(&self.data)
+                .iter()
+                .any(|bot| bot == runner)
+    }
+
     pub(super) fn agent_route_request(
         &self,
         name: &str,
@@ -326,6 +333,9 @@ impl Inner {
                 hosts.push(mount.owner.clone());
             }
             return self.idle_runner_host(hosts, false);
+        }
+        if self.is_configured_bot(runner) {
+            return self.runner_host_unselected(RUMI);
         }
         if let Some(key) = self.agent_socket(runner) {
             return Some(key);

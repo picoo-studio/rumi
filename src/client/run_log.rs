@@ -53,6 +53,8 @@ pub(super) fn worth_log(line: &str) -> bool {
     if t.is_empty()
         || t == "仍在进行"
         || t == "正在思考中"
+        || t == "正在思考中"
+        || (t.starts_with("思考中(") && t.ends_with(')'))
         || t == "正在接通中"
         || t == "正在发送中"
         || t == "正在接收中"

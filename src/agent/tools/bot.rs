@@ -520,6 +520,15 @@ where
     Ok(list)
 }
 
+pub(crate) fn list_active_names(data: &Path) -> Vec<String> {
+    load_json::<BotRecord>(&bots_path(data))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| !entry.archived && rumi_core::protocol::valid_name(&entry.bot))
+        .map(|entry| entry.bot)
+        .collect()
+}
+
 fn save_json<T>(path: &Path, rows: &[T]) -> Result<(), String>
 where
     T: Serialize,

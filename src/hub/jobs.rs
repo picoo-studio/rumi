@@ -1252,10 +1252,13 @@ impl Inner {
             Some("任务或对话不能为空")
         } else if to.as_ref().is_some_and(|to| to != runner || to == who) {
             Some("私信只能交给当前对方")
-        } else if self.runner_host(runner).is_none()
-            && (chat || self.resolve_runner(Some(runner)).is_err())
+        } else if runner.contains('/')
+            && self.runner_host(runner).is_none()
+            && self.resolve_runner(Some(runner)).is_err()
         {
             Some("执行者不在线")
+        } else if !runner.contains('/') && !rumi_core::protocol::valid_name(runner) {
+            Some("执行者名称不合法")
         } else {
             None
         };
@@ -2544,6 +2547,9 @@ impl Inner {
                 .is_some_and(|(owner, _, _)| owner == "*")
                 && self.resolve_runner(Some(runner)).is_ok() =>
             {
+                String::new()
+            }
+            None if !runner.contains('/') && rumi_core::protocol::valid_name(runner) => {
                 String::new()
             }
             None => {
@@ -4435,6 +4441,101 @@ mod progress_query_tests {
                         && step.summary == "完成（12ms）"),
                 "tool event not recorded into task timeline"
             );
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn assign_accepts_offline_named_bot_target() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let mut flags = AskFlags::task(None);
+            flags.chat = true;
+            let id = inner
+                .assign(
+                    "testbot",
+                    Scope::Room,
+                    "fiction-owner",
+                    None,
+                    "帮我整理".into(),
+                    flags,
+                )
+                .expect("offline named bot should still enqueue");
+            let job = inner.jobs.get(&id).expect("queued job");
+            assert_eq!(job.runner, "testbot");
+            assert!(matches!(job.life, Life::Queued | Life::Inflight));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_independent_chat_accepts_offline_named_bot_target() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            inner
+                .clients
+                .insert("fiction-dialogue".into(), Outbox::new());
+            let created = inner.start_independent(
+                "fiction-dialogue",
+                "fiction-owner",
+                "帮我整理".into(),
+                "testbot".into(),
+                None,
+                true,
+                0,
+                Vec::new(),
+                Vec::new(),
+                None,
+            );
+            assert!(created.is_ok(), "{created:?}");
+            let id = created
+                .ok()
+                .flatten()
+                .map(|(id, _)| id)
+                .expect("chat dispatch should create job");
+            let job = inner.jobs.get(&id).expect("queued job");
+            assert_eq!(job.runner, "testbot");
+            assert!(matches!(job.life, Life::Queued | Life::Inflight));
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn configured_bot_waiting_reason_no_execution_definition_text() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let dir = data.join("log").join("bot");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("bots.json"), r#"[{"bot":"chef"}]"#).unwrap();
+            let mut flags = AskFlags::task(None);
+            flags.chat = true;
+            let id = inner
+                .assign(
+                    "chef",
+                    Scope::Room,
+                    "fiction-owner",
+                    None,
+                    "整理菜谱".into(),
+                    flags,
+                )
+                .expect("configured bot should enqueue");
+            let job = inner.jobs.get(&id).expect("queued job");
+            if let Some(reason) = inner.waiting_reason(job) {
+                assert!(reason.contains("bot 已可用"), "{reason}");
+                assert!(!reason.contains("执行定义"), "{reason}");
+            }
         }
         hub.shutdown().await;
         std::fs::remove_dir_all(data).unwrap();

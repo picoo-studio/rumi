@@ -1269,7 +1269,6 @@ impl Inner {
                     return name.to_string();
                 }
                 let raw = runner.filter(|r| !r.trim().is_empty());
-                let unqualified = raw.as_deref().is_none_or(|runner| !runner.contains('/'));
                 let (runner, fallback_reason) = if ask {
                     if let Some(explicit) = raw.as_deref() {
                         match self.resolve_runner_for_sender(name, &text, Some(explicit), &[]) {
@@ -1317,23 +1316,6 @@ impl Inner {
                             to: None,
                             text,
                             ts: now_ms(),
-                        },
-                    );
-                    return name.to_string();
-                }
-                let runner_is_rumi = ask && rumi_core::protocol::is_rumi(&runner);
-                if ask
-                    && !runner_is_rumi
-                    && self.runner_host(&runner).is_none()
-                    && !(unqualified && rumi_core::protocol::is_device_agent_target(&runner))
-                {
-                    self.send_to(
-                        name,
-                        &ServerMsg::Err {
-                            message: crate::agent::backends::offline_reason(
-                                &runner,
-                                self.counts(&runner),
-                            ),
                         },
                     );
                     return name.to_string();
@@ -2179,6 +2161,11 @@ impl Inner {
                 name
             }
         });
+        if let Some(name) = explicit {
+            if !name.is_empty() && !name.contains('/') {
+                return Ok(name.to_string());
+            }
+        }
         let mut names = self.dispatch_agents();
         for name in &names {
             let _ = crate::agent::backends::duty(&self.data, name);
