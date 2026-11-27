@@ -5,6 +5,7 @@ fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 }
 
 fn main() {
+    rumi::init_rustls_crypto_provider();
     let runtime = match build_runtime() {
         Ok(runtime) => runtime,
         Err(e) => {

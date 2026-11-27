@@ -900,6 +900,7 @@ async fn websocket_send_text(client: &Client, url: &reqwest::Url, text: &str) ->
     if url.scheme() != "wss" {
         return websocket_send_text_plain(url, text).await;
     }
+    crate::init_rustls_crypto_provider();
     let (timestamp, nonce, signature) = client.sign_request_values("{}")?;
     let token = client.token.to_str().map_err(|_| Error::Signing)?;
     let (origin, cookie_name) = client.ws_origin_and_cookie()?;

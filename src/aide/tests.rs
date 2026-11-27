@@ -935,3 +935,9 @@ async fn aide_timeout_is_bounded_and_redacted() {
     .unwrap();
     assert_eq!(result.unwrap_err(), Error::Timeout);
 }
+
+#[test]
+fn aide_rustls_provider_init_is_reentrant() {
+    crate::init_rustls_crypto_provider();
+    crate::init_rustls_crypto_provider();
+}

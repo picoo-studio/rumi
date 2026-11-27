@@ -19,6 +19,7 @@ mod stats_cli;
 mod task_cli;
 #[cfg(test)]
 mod test_util;
+mod tls;
 mod update;
 
 use std::path::{Path, PathBuf};
@@ -74,4 +75,8 @@ pub(crate) fn short_path(path: &Path) -> String {
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     cli::run().await
+}
+
+pub fn init_rustls_crypto_provider() {
+    tls::ensure_rustls_crypto_provider();
 }

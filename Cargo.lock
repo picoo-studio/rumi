@@ -2392,6 +2392,7 @@ dependencies = [
  "rmcp 2.2.0",
  "rmcp 3.11.0",
  "rumi-core",
+ "rustls",
  "semver",
  "serde",
  "serde_json",
