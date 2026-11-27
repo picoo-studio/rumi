@@ -223,15 +223,18 @@ pub(super) fn handle_key(
                 return false;
             }
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                if super::commands::request_stop(
+                match super::commands::request_stop(
                     ui,
                     net_tx,
                     inflight,
                     None,
                     super::commands::StopSource::CtrlC,
                 ) {
-                    ui.ctrl_c_armed_at = None;
-                    return false;
+                    super::commands::StopResult::Stopped | super::commands::StopResult::Failed => {
+                        ui.ctrl_c_armed_at = None;
+                        return false;
+                    }
+                    super::commands::StopResult::NoTarget => {}
                 }
                 if !ui.input.is_empty() || !ui.images.is_empty() {
                     ui.input.clear();
@@ -654,12 +657,15 @@ fn room_key_tracked(
             ui.cursor = ui.input.chars().count()
         }
         KeyCode::Esc => {
-            if !super::commands::request_stop(
-                ui,
-                net_tx,
-                inflight,
-                None,
-                super::commands::StopSource::Esc,
+            if matches!(
+                super::commands::request_stop(
+                    ui,
+                    net_tx,
+                    inflight,
+                    None,
+                    super::commands::StopSource::Esc,
+                ),
+                super::commands::StopResult::NoTarget
             ) {
                 ui.toast = "当前没有可中断的运行".into();
             }
@@ -887,11 +893,49 @@ pub(super) fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rumi_core::protocol::Task;
+    use tokio::sync::mpsc::error::TryRecvError;
 
     fn mark_running_submission(ui: &mut UiState, job_id: &str) {
         super::super::activity::sending(ui, "fictional", true, "local-submission");
         super::super::activity::acknowledged(ui, "local-submission", Scope::Room);
         super::super::activity::settle_submission(ui, job_id, Scope::Room, None, Phase::Thinking);
+    }
+
+    fn task(id: &str, job_id: &str, status: &str) -> Task {
+        Task {
+            id: id.into(),
+            job_id: job_id.into(),
+            jobs: vec![job_id.into()],
+            scope: Scope::Room,
+            peer: None,
+            from: "fiction-owner".into(),
+            runner: "fiction-runner".into(),
+            execution_device: String::new(),
+            context_bytes: None,
+            title: "fiction-task".into(),
+            status: status.into(),
+            result: String::new(),
+            created_ms: 1,
+            updated_ms: 2,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+            queue_order: 0,
+            todos: Vec::new(),
+            kind: String::new(),
+            source: String::new(),
+            cursor: 0,
+            steps: Vec::new(),
+            goal: String::new(),
+            scope_note: String::new(),
+            no_go: Vec::new(),
+            acceptance: Vec::new(),
+            acceptance_result: Vec::new(),
+            external_links: Vec::new(),
+            cron: String::new(),
+            confirmation: None,
+        }
     }
 
     fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
@@ -901,6 +945,8 @@ mod tests {
     #[test]
     fn esc_interrupts_running_submission_without_exiting() {
         let mut ui = super::super::tests::sample();
+        ui.tasks
+            .sync(vec![task("fiction-task-bg", "fiction-task-bg-job", "running")]);
         mark_running_submission(&mut ui, "j");
         let (tx, mut rx) = mpsc::channel(4);
         let mut hist = InputHist::default();
@@ -916,11 +962,14 @@ mod tests {
             rx.try_recv().unwrap(),
             ClientMsg::JobCancel { id, from: None } if id == "j"
         ));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
     #[test]
     fn ctrl_c_interrupts_running_submission_without_exiting() {
         let mut ui = super::super::tests::sample();
+        ui.tasks
+            .sync(vec![task("fiction-task-bg", "fiction-task-bg-job", "running")]);
         mark_running_submission(&mut ui, "j");
         let (tx, mut rx) = mpsc::channel(4);
         let mut hist = InputHist::default();
@@ -936,6 +985,26 @@ mod tests {
             rx.try_recv().unwrap(),
             ClientMsg::JobCancel { id, from: None } if id == "j"
         ));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn esc_on_current_page_does_not_stop_background_task_without_submission() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks
+            .sync(vec![task("fiction-task-bg", "fiction-task-bg-job", "running")]);
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut hist = InputHist::default();
+        let mut inflight = None;
+        assert!(!handle_key(
+            &mut ui,
+            press(KeyCode::Esc, KeyModifiers::NONE),
+            &mut hist,
+            Some(&tx),
+            &mut inflight
+        ));
+        assert_eq!(ui.toast, "当前没有可中断的运行");
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
     #[test]

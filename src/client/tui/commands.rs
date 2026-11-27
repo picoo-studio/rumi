@@ -13,6 +13,12 @@ enum StopTarget {
     Task(String),
 }
 
+pub(super) enum StopResult {
+    Stopped,
+    NoTarget,
+    Failed,
+}
+
 fn visible_task(ui: &UiState, task: &rumi_core::protocol::Task) -> bool {
     match &ui.view {
         View::Room => task.scope == Scope::Room,
@@ -33,21 +39,6 @@ fn selected_running_task(ui: &UiState) -> Option<String> {
         .map(|task| task.id.clone())
 }
 
-fn current_running_task(ui: &UiState) -> Option<String> {
-    if ui.tasks.page == tasks::Page::Cron {
-        return None;
-    }
-    selected_running_task(ui).or_else(|| {
-        (ui.tasks.page == tasks::Page::Current).then_some(())?;
-        ui.tasks
-            .records()
-            .iter()
-            .filter(|task| visible_task(ui, task) && task_running(task))
-            .max_by_key(|task| task.updated_ms)
-            .map(|task| task.id.clone())
-    })
-}
-
 fn explicit_stop_target(ui: &UiState, id: &str) -> StopTarget {
     let task_hit = ui
         .tasks
@@ -62,9 +53,13 @@ fn explicit_stop_target(ui: &UiState, id: &str) -> StopTarget {
 }
 
 fn current_stop_target(ui: &UiState) -> Option<StopTarget> {
-    current_running_task(ui)
-        .map(StopTarget::Task)
-        .or_else(|| super::activity::active_submission_job(ui).map(|id| StopTarget::Job(id.into())))
+    super::activity::active_submission_job(ui)
+        .map(|id| StopTarget::Job(id.into()))
+        .or_else(|| {
+            (ui.tasks.page == tasks::Page::Tasks)
+                .then_some(())
+                .and_then(|_| selected_running_task(ui).map(StopTarget::Task))
+        })
 }
 
 fn send_stop(
@@ -91,7 +86,7 @@ pub(super) fn request_stop(
     inflight: &mut Option<Inflight>,
     target: Option<&str>,
     source: StopSource,
-) -> bool {
+) -> StopResult {
     let local = inflight.is_some();
     stop_job(inflight);
     ui.stop_side = true;
@@ -106,7 +101,7 @@ pub(super) fn request_stop(
                     StopSource::CtrlC => "Ctrl-C 已中断当前运行".into(),
                     StopSource::Command => "/stop 已中断当前运行".into(),
                 };
-                true
+                StopResult::Stopped
             }
             Err(reason) => {
                 ui.toast = if local {
@@ -114,7 +109,11 @@ pub(super) fn request_stop(
                 } else {
                     reason.into()
                 };
-                local
+                if local {
+                    StopResult::Stopped
+                } else {
+                    StopResult::Failed
+                }
             }
         },
         None => {
@@ -124,9 +123,9 @@ pub(super) fn request_stop(
                     StopSource::CtrlC => "Ctrl-C 已停本地运行".into(),
                     StopSource::Command => "/stop 已停本地运行".into(),
                 };
-                true
+                StopResult::Stopped
             } else {
-                false
+                StopResult::NoTarget
             }
         }
     }
@@ -161,7 +160,10 @@ pub(super) fn handle_cmd(
                 let first = ids.next();
                 if ids.next().is_some() {
                     ui.toast = "用法 /stop [任务或会话id]".into();
-                } else if !request_stop(ui, net_tx, inflight, first, StopSource::Command) {
+                } else if matches!(
+                    request_stop(ui, net_tx, inflight, first, StopSource::Command),
+                    StopResult::NoTarget
+                ) {
                     ui.toast = "当前没有可中断的运行".into();
                 }
             }
@@ -435,6 +437,7 @@ pub(super) fn send_ask(
 mod tests {
     use super::*;
     use rumi_core::protocol::Task;
+    use tokio::sync::mpsc::error::TryRecvError;
 
     fn task(id: &str, job_id: &str, status: &str) -> Task {
         Task {
@@ -506,6 +509,8 @@ mod tests {
     #[test]
     fn stop_without_id_stops_current_chat_submission() {
         let mut ui = crate::client::tui::tests::sample();
+        ui.tasks
+            .sync(vec![task("fiction-task-bg", "fiction-task-bg-job", "running")]);
         mark_running_submission(&mut ui, "j");
         let (tx, mut rx) = mpsc::channel(4);
         let mut inflight = None;
@@ -514,6 +519,7 @@ mod tests {
             rx.try_recv().unwrap(),
             ClientMsg::JobCancel { id, from: None } if id == "j"
         ));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
     #[test]
@@ -559,5 +565,26 @@ mod tests {
             rx.try_recv().unwrap(),
             ClientMsg::JobCancel { id, from: None } if id == "fiction-chat-job"
         ));
+    }
+
+    #[test]
+    fn stop_without_id_on_current_page_does_not_stop_background_task() {
+        let mut ui = crate::client::tui::tests::sample();
+        ui.tasks
+            .sync(vec![task("fiction-task-bg", "fiction-task-bg-job", "running")]);
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut inflight = None;
+        assert!(!handle_cmd(&mut ui, "/stop", Some(&tx), &mut inflight));
+        assert_eq!(ui.toast, "当前没有可中断的运行");
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn stop_preserves_send_failure_reason() {
+        let mut ui = crate::client::tui::tests::sample();
+        mark_running_submission(&mut ui, "j");
+        let mut inflight = None;
+        assert!(!handle_cmd(&mut ui, "/stop", None, &mut inflight));
+        assert_eq!(ui.toast, "还没连上，无法中断当前运行");
     }
 }
