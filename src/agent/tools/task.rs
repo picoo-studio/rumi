@@ -175,6 +175,13 @@ impl Tool for Task {
     }
 }
 
+pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
+    let data = crate::data_dir()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| crate::cli::data_dir(None));
+    execute_async(&data, args).await
+}
+
 pub(crate) fn configure(host: &str, port: u16, token: &str) {
     CONNECTION.get_or_init(|| Connection {
         host: host.into(),
@@ -273,6 +280,89 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
                     from,
                 },
             )
+        }
+    }
+}
+
+async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
+    let args: TaskArgs =
+        serde_json::from_value(args.clone()).map_err(|error| format!("rumi_task 参数无效：{error}"))?;
+    let action = Action::parse(&args.action)?;
+    match action {
+        Action::List => list_tasks(data, args.limit),
+        Action::Board => board_tasks(data, args.done_limit),
+        Action::Show => show_task(data, require_task_id(&args)?),
+        Action::Create => {
+            let text = require_create_text(&args)?;
+            let from = args.from.unwrap_or_default();
+            request_mutating_async(
+                data,
+                TaskToolRequest::Create {
+                    text,
+                    runner: args.runner.unwrap_or_default(),
+                    to: args.to.filter(|to| !to.trim().is_empty()),
+                    priority: args.priority.unwrap_or(crate::jobs::task::AUTO_PRIORITY),
+                    resources: args.resources.unwrap_or_default(),
+                    depends_on: args.depends_on.unwrap_or_default(),
+                    from,
+                },
+            )
+            .await
+        }
+        Action::Continue => {
+            let text = require_continue_text(&args)?;
+            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            let from = resolve_from(data, &task_id, args.from)?;
+            request_mutating_async(
+                data,
+                TaskToolRequest::Continue {
+                    task_id,
+                    text,
+                    from,
+                },
+            )
+            .await
+        }
+        Action::Update => {
+            require_non_empty_update(&args)?;
+            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            let from = resolve_from(data, &task_id, args.from)?;
+            request_mutating_async(
+                data,
+                TaskToolRequest::Update {
+                    task_id,
+                    priority: args.priority,
+                    resources: args.resources,
+                    depends_on: args.depends_on,
+                    from,
+                },
+            )
+            .await
+        }
+        Action::Link => link_task(data, &args),
+        Action::Stop
+        | Action::Pause
+        | Action::Cancel
+        | Action::Resume
+        | Action::Start => {
+            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            let from = resolve_from(data, &task_id, args.from)?;
+            let action = match action {
+                Action::Stop | Action::Cancel => TaskAction::Stop,
+                Action::Pause => TaskAction::Pause,
+                Action::Resume => TaskAction::Resume,
+                Action::Start => TaskAction::Start,
+                _ => unreachable!(),
+            };
+            request_mutating_async(
+                data,
+                TaskToolRequest::Control {
+                    task_id,
+                    action,
+                    from,
+                },
+            )
+            .await
         }
     }
 }
@@ -464,6 +554,31 @@ fn request_mutating(data: &Path, req: TaskToolRequest) -> Result<Value, String> 
     }
 }
 
+async fn request_mutating_async(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
+    let route = resolve_task_route(
+        CONNECTION.get().is_some(),
+        hub_dispatch_available(),
+        Some(data),
+        crate::client::saved_name(),
+        || crate::cli::data_dir(None),
+    );
+    match route {
+        TaskRoute::InProcess => {
+            let connection = CONNECTION
+                .get()
+                .ok_or("当前进程没有 Rumi 连接，rumi_task 不可用")?;
+            request_async(connection, req).await
+        }
+        TaskRoute::HubLocal { owner } => {
+            request_from_hub_dispatch(req.with_default_owner(owner))
+        }
+        TaskRoute::PreferredHub { data, owner } => {
+            let req = req.with_default_owner(owner);
+            request_from_data_async(&data, req).await
+        }
+    }
+}
+
 impl TaskToolRequest {
     fn with_default_owner(mut self, owner: String) -> Self {
         if owner.trim().is_empty() {
@@ -515,9 +630,12 @@ fn request_from_hub_dispatch(req: TaskToolRequest) -> Result<Value, String> {
 
 fn request_from_data(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
     let connection = resolve_connection(data)?;
-    std::thread::spawn(move || request(&connection, req))
-        .join()
-        .map_err(|_| "rumi_task 线程异常退出".to_string())?
+    request(&connection, req)
+}
+
+async fn request_from_data_async(data: &Path, req: TaskToolRequest) -> Result<Value, String> {
+    let connection = resolve_connection(data)?;
+    request_async(&connection, req).await
 }
 
 fn resolve_connection(data: &Path) -> Result<Connection, String> {
@@ -585,28 +703,45 @@ fn hub_dispatch_available() -> bool {
 }
 
 fn request(connection: &Connection, req: TaskToolRequest) -> Result<Value, String> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("rumi_task 运行时创建失败：{error}"))?
-        .block_on(async {
-            tokio::time::timeout(WAIT, async {
-                let mut client =
-                    Client::connect_silent(&connection.host, connection.port, &connection.token)
-                        .await
-                        .map_err(|error| format!("连接 Hub 失败：{error}"))?;
-                match client.recv().await {
-                    Some(Ok(ServerMsg::Ok { .. })) => {}
-                    Some(Ok(ServerMsg::Err { message })) => return Err(message),
-                    Some(Ok(_)) => return Err("Hub 未确认 rumi_task 登录".into()),
-                    Some(Err(error)) => return Err(format!("Hub 登录读取失败：{error}")),
-                    None => return Err("Hub 已断开，未取得登录回执".into()),
-                }
-                send_request(&mut client, req).await
-            })
+    let host = connection.host.clone();
+    let port = connection.port;
+    let token = connection.token.clone();
+    super::run_async_in_new_thread("rumi_task 运行时创建失败", "rumi_task 线程异常退出", move || {
+        request_inner(host, port, token, req)
+    })
+}
+
+async fn request_async(connection: &Connection, req: TaskToolRequest) -> Result<Value, String> {
+    request_inner(
+        connection.host.clone(),
+        connection.port,
+        connection.token.clone(),
+        req,
+    )
+    .await
+}
+
+async fn request_inner(
+    host: String,
+    port: u16,
+    token: String,
+    req: TaskToolRequest,
+) -> Result<Value, String> {
+    tokio::time::timeout(WAIT, async {
+        let mut client = Client::connect_silent(&host, port, &token)
             .await
-            .map_err(|_| "rumi_task 操作超时，结果未知；请先核对任务记录".to_string())?
-        })
+            .map_err(|error| format!("连接 Hub 失败：{error}"))?;
+        match client.recv().await {
+            Some(Ok(ServerMsg::Ok { .. })) => {}
+            Some(Ok(ServerMsg::Err { message })) => return Err(message),
+            Some(Ok(_)) => return Err("Hub 未确认 rumi_task 登录".into()),
+            Some(Err(error)) => return Err(format!("Hub 登录读取失败：{error}")),
+            None => return Err("Hub 已断开，未取得登录回执".into()),
+        }
+        send_request(&mut client, req).await
+    })
+    .await
+    .map_err(|_| "rumi_task 操作超时，结果未知；请先核对任务记录".to_string())?
 }
 
 async fn send_request(client: &mut Client, req: TaskToolRequest) -> Result<Value, String> {
@@ -1007,5 +1142,57 @@ mod tests {
         assert_eq!(saved.external_links.len(), 1);
         assert_eq!(saved.external_links[0].label, "PR-42");
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn request_does_not_panic_inside_multi_thread_runtime_worker() {
+        let result = tokio::task::spawn(async move {
+            request(
+                &Connection {
+                    host: "fictional-host".into(),
+                    port: 8787,
+                    token: "fictional-token".into(),
+                    owner: Mutex::new("fictional-owner".into()),
+                },
+                TaskToolRequest::Create {
+                    text: "fictional-task".into(),
+                    runner: String::new(),
+                    to: None,
+                    priority: crate::jobs::task::AUTO_PRIORITY,
+                    resources: Vec::new(),
+                    depends_on: Vec::new(),
+                    from: "fictional-owner".into(),
+                },
+            )
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_does_not_panic_inside_current_thread_runtime_worker() {
+        let result = tokio::task::spawn(async move {
+            request(
+                &Connection {
+                    host: "fictional-host".into(),
+                    port: 8787,
+                    token: "fictional-token".into(),
+                    owner: Mutex::new("fictional-owner".into()),
+                },
+                TaskToolRequest::Create {
+                    text: "fictional-task".into(),
+                    runner: String::new(),
+                    to: None,
+                    priority: crate::jobs::task::AUTO_PRIORITY,
+                    resources: Vec::new(),
+                    depends_on: Vec::new(),
+                    from: "fictional-owner".into(),
+                },
+            )
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
     }
 }
