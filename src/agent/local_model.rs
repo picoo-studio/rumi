@@ -205,6 +205,18 @@ pub(crate) struct ChatConfig {
     pub turn_log_archive_max_bytes: u64,
     #[serde(default = "default_failure_public_ip_probe_url")]
     pub failure_public_ip_probe_url: String,
+    #[serde(default = "default_soft_turn_limit")]
+    pub soft_turn_limit: usize,
+    #[serde(default = "default_hard_turn_limit")]
+    pub hard_turn_limit: usize,
+    #[serde(default = "default_run_timeout_secs")]
+    pub run_timeout_secs: u64,
+    #[serde(default = "default_consecutive_tool_fail_limit")]
+    pub consecutive_tool_fail_limit: usize,
+    #[serde(default = "default_shell_timeout_secs")]
+    pub shell_timeout_secs: u64,
+    #[serde(default = "default_shell_timeout_max_secs")]
+    pub shell_timeout_max_secs: u64,
 }
 
 const DEFAULT_GATEWAY_TIMEOUT_MS: u64 = 120_000;
@@ -248,6 +260,30 @@ fn default_failure_public_ip_probe_url() -> String {
     }
 }
 
+fn default_soft_turn_limit() -> usize {
+    crate::agent::brakes::DEFAULT_SOFT_TURN_LIMIT
+}
+
+fn default_hard_turn_limit() -> usize {
+    crate::agent::brakes::DEFAULT_HARD_TURN_LIMIT
+}
+
+fn default_run_timeout_secs() -> u64 {
+    crate::agent::brakes::DEFAULT_RUN_TIMEOUT_SECS
+}
+
+fn default_consecutive_tool_fail_limit() -> usize {
+    crate::agent::brakes::DEFAULT_CONSECUTIVE_TOOL_FAIL_LIMIT
+}
+
+fn default_shell_timeout_secs() -> u64 {
+    crate::agent::brakes::DEFAULT_SHELL_TIMEOUT_SECS
+}
+
+fn default_shell_timeout_max_secs() -> u64 {
+    crate::agent::brakes::DEFAULT_SHELL_TIMEOUT_MAX_SECS
+}
+
 impl Default for ChatConfig {
     fn default() -> Self {
         Self {
@@ -263,6 +299,12 @@ impl Default for ChatConfig {
             turn_log_active_max_bytes: default_turn_log_active_max_bytes(),
             turn_log_archive_max_bytes: default_turn_log_archive_max_bytes(),
             failure_public_ip_probe_url: default_failure_public_ip_probe_url(),
+            soft_turn_limit: default_soft_turn_limit(),
+            hard_turn_limit: default_hard_turn_limit(),
+            run_timeout_secs: default_run_timeout_secs(),
+            consecutive_tool_fail_limit: default_consecutive_tool_fail_limit(),
+            shell_timeout_secs: default_shell_timeout_secs(),
+            shell_timeout_max_secs: default_shell_timeout_max_secs(),
         }
     }
 }
@@ -982,6 +1024,11 @@ mod tests {
         extract_failure_reason, gateway_timeout, redact_host, ChatConfig, ModelError,
         DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL,
     };
+    use crate::agent::brakes::{
+        BrakeSettings, DEFAULT_CONSECUTIVE_TOOL_FAIL_LIMIT, DEFAULT_HARD_TURN_LIMIT,
+        DEFAULT_RUN_TIMEOUT_SECS, DEFAULT_SHELL_TIMEOUT_MAX_SECS, DEFAULT_SHELL_TIMEOUT_SECS,
+        DEFAULT_SOFT_TURN_LIMIT,
+    };
     use std::time::Duration;
 
     #[test]
@@ -1056,5 +1103,90 @@ mod tests {
             "https://api64.ipify.org"
         );
         assert!(default_failure_public_ip_probe_url().is_empty());
+    }
+
+    #[test]
+    fn brake_fields_deserialize_with_defaults() {
+        let config: ChatConfig = serde_json::from_str(
+            r#"{
+                "url":"https://example.invalid/v1/chat/completions",
+                "model":"test-model",
+                "key_file":"./llm.key"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.soft_turn_limit, DEFAULT_SOFT_TURN_LIMIT);
+        assert_eq!(config.hard_turn_limit, DEFAULT_HARD_TURN_LIMIT);
+        assert_eq!(config.run_timeout_secs, DEFAULT_RUN_TIMEOUT_SECS);
+        assert_eq!(
+            config.consecutive_tool_fail_limit,
+            DEFAULT_CONSECUTIVE_TOOL_FAIL_LIMIT
+        );
+        assert_eq!(config.shell_timeout_secs, DEFAULT_SHELL_TIMEOUT_SECS);
+        assert_eq!(
+            config.shell_timeout_max_secs,
+            DEFAULT_SHELL_TIMEOUT_MAX_SECS
+        );
+    }
+
+    #[test]
+    fn brake_fields_deserialize_with_explicit_overrides() {
+        let config: ChatConfig = serde_json::from_str(
+            r#"{
+                "url":"https://example.invalid/v1/chat/completions",
+                "model":"test-model",
+                "key_file":"./llm.key",
+                "soft_turn_limit":28,
+                "hard_turn_limit":40,
+                "run_timeout_secs":700,
+                "consecutive_tool_fail_limit":4,
+                "shell_timeout_secs":90,
+                "shell_timeout_max_secs":900
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.soft_turn_limit, 28);
+        assert_eq!(config.hard_turn_limit, 40);
+        assert_eq!(config.run_timeout_secs, 700);
+        assert_eq!(config.consecutive_tool_fail_limit, 4);
+        assert_eq!(config.shell_timeout_secs, 90);
+        assert_eq!(config.shell_timeout_max_secs, 900);
+    }
+
+    #[test]
+    fn brake_fields_are_clamped_in_brake_settings() {
+        let config: ChatConfig = serde_json::from_str(
+            r#"{
+                "url":"https://example.invalid/v1/chat/completions",
+                "model":"test-model",
+                "key_file":"./llm.key",
+                "soft_turn_limit":35,
+                "hard_turn_limit":35,
+                "run_timeout_secs":0,
+                "consecutive_tool_fail_limit":0,
+                "shell_timeout_secs":120,
+                "shell_timeout_max_secs":60
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            BrakeSettings::from_config(&config),
+            BrakeSettings::default()
+        );
+    }
+
+    #[test]
+    fn chat_config_still_rejects_unknown_fields() {
+        let err = serde_json::from_str::<ChatConfig>(
+            r#"{
+                "url":"https://example.invalid/v1/chat/completions",
+                "model":"test-model",
+                "key_file":"./llm.key",
+                "unknown_field":1
+            }"#,
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("unknown field"));
     }
 }

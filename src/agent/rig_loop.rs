@@ -8,6 +8,9 @@ use rig_core::providers::openai::OpenAIConfig;
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
+use crate::agent::brakes::{
+    close_fallback_text, rig_max_turns, BrakeController, BrakeReason, BrakeSettings,
+};
 use crate::agent::llm::{Ev, Opts};
 use crate::agent::local_model::{chat_completion, ChatConfig};
 use crate::agent::perm::PermissionPolicy;
@@ -17,9 +20,6 @@ use crate::agent::rig_memory::{
 };
 use rumi_core::protocol::{ExecutionState, STOPPED};
 
-// rig API 强制要求传入 usize；产品决策是不设用户可见轮次上限，因此使用 usize::MAX。
-// 若工具持续调用会持续运行，停止依赖现有 cancel 路径。
-const RIG_MAX_TURNS: usize = usize::MAX;
 pub(crate) const RIG_PREAMBLE: &str = "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。";
 
 fn chat_additional_params(config: &ChatConfig) -> serde_json::Value {
@@ -109,6 +109,8 @@ pub(crate) async fn run(
     let ckpt_dir = data.map(checkpoint_dir);
     let mut pending_feedback: Option<String> = None;
     let mut unknown_retries = 0u8;
+    let brake_settings = BrakeSettings::from_config(config);
+    let brakes = BrakeController::new(brake_settings);
 
     let mut overflowed = false;
     loop {
@@ -117,12 +119,14 @@ pub(crate) async fn run(
             opts.allow_tools,
             &opts.cwd,
             &session_tools,
+            brake_settings.shell_timeout(),
         );
         tools.extend(rmcp_tools.iter().cloned());
         let agent = AgentBuilder::new(model.clone())
             .preamble(RIG_PREAMBLE)
             .additional_params(chat_additional_params(config))
             .dynamic_tools(tools)
+            .add_hook(brakes.hook())
             .add_hook(crate::agent::rig_hook::ObservabilityHook::new(
                 tx.clone(),
                 opts.rec.clone(),
@@ -166,7 +170,9 @@ pub(crate) async fn run(
         prepared.elapsed_ms = started.elapsed().as_millis() as u64;
         log_memory(opts.rec.as_ref(), &prepared, overflowed);
 
-        let mut run = agent.prompt(opts.prompt.as_str()).max_turns(RIG_MAX_TURNS);
+        let mut run = agent
+            .prompt(opts.prompt.as_str())
+            .max_turns(rig_max_turns(brake_settings));
         if !prepared.history.is_empty() {
             run = run.history(prepared.history);
         }
@@ -180,12 +186,18 @@ pub(crate) async fn run(
             Ok(response) => {
                 let answer = cleaned_answer_text(&response.output());
                 if answer.is_empty() {
+                    if let Some(reason) = brakes.reason() {
+                        return finalize_brake_fallback(tx, reason).await;
+                    }
                     return Err("Rig loop 返回空回复".into());
                 }
                 let _ = tx.send(Ev::Replace(answer.clone())).await;
                 return Ok(answer);
             }
             Err(error) => {
+                if let PromptError::MaxTurns { .. } = error {
+                    return finalize_brake_fallback(tx, BrakeReason::HardTurnLimit).await;
+                }
                 let message = format!("Rig loop 失败：{error}");
                 if !overflowed && is_context_overflow(&message) {
                     overflowed = true;
@@ -207,10 +219,22 @@ pub(crate) async fn run(
                     }
                     continue;
                 }
+                if let Some(reason) = brakes.reason() {
+                    return finalize_brake_fallback(tx, reason).await;
+                }
                 return Err(message);
             }
         }
     }
+}
+
+async fn finalize_brake_fallback(
+    tx: &mpsc::Sender<Ev>,
+    reason: BrakeReason,
+) -> Result<String, String> {
+    let answer = close_fallback_text(reason);
+    let _ = tx.send(Ev::Replace(answer.clone())).await;
+    Ok(answer)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -447,9 +471,11 @@ mod tests {
     }
 
     #[test]
-    fn rig_loop_turn_limit_is_effectively_unbounded() {
-        assert_eq!(RIG_MAX_TURNS, usize::MAX);
-        assert!(RIG_MAX_TURNS > 6);
+    fn rig_loop_turn_limit_uses_hard_plus_one() {
+        let settings = BrakeSettings::default();
+        assert_eq!(rig_max_turns(settings), settings.hard_turn_limit + 1);
+        assert_ne!(rig_max_turns(settings), usize::MAX);
+        assert_ne!(rig_max_turns(settings), 6);
     }
 
     #[test]

@@ -24,6 +24,7 @@ use rig_core::tool::{DynamicTool, Tool as RigTool, ToolExecutionError, ToolOutpu
 use rmcp::model::{CallToolResult, ContentBlock, Tool as McpTool};
 use serde_json::{json, Value};
 
+use crate::agent::brakes::ShellTimeoutSettings;
 use crate::agent::perm::PermissionPolicy;
 
 /// 一个本地工具。`name` 用 `rumi_` 前缀，避免和 LLM 内置工具撞名。
@@ -105,6 +106,7 @@ pub(crate) fn advertised_rig_for_session(
     allow_tools: bool,
     cwd: &Path,
     session_tools: &std::collections::HashSet<String>,
+    shell_timeout: ShellTimeoutSettings,
 ) -> Vec<DynamicTool> {
     advertised_rig_for_session_with_policy(
         &current_policy(),
@@ -112,6 +114,7 @@ pub(crate) fn advertised_rig_for_session(
         allow_tools,
         cwd,
         session_tools,
+        shell_timeout,
     )
 }
 
@@ -120,16 +123,18 @@ pub fn advertised() -> Value {
     advertised_for(&current_policy())
 }
 
-
 /// 用给定策略生成 `session.create` 的 `tools` 数组。
 pub fn advertised_for(policy: &dyn PermissionPolicy) -> Value {
     Value::Array(core_builtin().definitions(policy))
 }
 
-
-fn advertised_rig_for_at(policy: &dyn PermissionPolicy, cwd: Option<&Path>) -> Vec<DynamicTool> {
+fn advertised_rig_for_at(
+    policy: &dyn PermissionPolicy,
+    cwd: Option<&Path>,
+    shell_timeout: ShellTimeoutSettings,
+) -> Vec<DynamicTool> {
     let mut tools = rig_tools_for(&core_builtin().tools, policy);
-    tools.extend(coding_tools_for(policy, cwd));
+    tools.extend(coding_tools_for(policy, cwd, shell_timeout));
     tools
 }
 
@@ -139,8 +144,9 @@ fn advertised_rig_for_session_with_policy(
     allow_tools: bool,
     cwd: &Path,
     session_tools: &std::collections::HashSet<String>,
+    shell_timeout: ShellTimeoutSettings,
 ) -> Vec<DynamicTool> {
-    let mut tools = advertised_rig_for_at(policy, Some(cwd));
+    let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout);
     if !allow_tools {
         tools.retain(|tool| session_tools.contains(tool.name().as_str()));
     }
@@ -201,7 +207,11 @@ fn rig_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec<
         .collect()
 }
 
-fn coding_tools_for(policy: &dyn PermissionPolicy, cwd: Option<&Path>) -> Vec<DynamicTool> {
+fn coding_tools_for(
+    policy: &dyn PermissionPolicy,
+    cwd: Option<&Path>,
+    shell_timeout: ShellTimeoutSettings,
+) -> Vec<DynamicTool> {
     let mut tools = Vec::new();
     let root = coding_root();
     let seen = rig_tools::Seen::default();
@@ -212,6 +222,7 @@ fn coding_tools_for(policy: &dyn PermissionPolicy, cwd: Option<&Path>) -> Vec<Dy
             seen: seen.clone(),
         },
         policy,
+        shell_timeout,
     );
     push_coding_tool(
         &mut tools,
@@ -220,6 +231,7 @@ fn coding_tools_for(policy: &dyn PermissionPolicy, cwd: Option<&Path>) -> Vec<Dy
             seen: seen.clone(),
         },
         policy,
+        shell_timeout,
     );
     push_coding_tool(
         &mut tools,
@@ -228,14 +240,20 @@ fn coding_tools_for(policy: &dyn PermissionPolicy, cwd: Option<&Path>) -> Vec<Dy
             seen,
         },
         policy,
+        shell_timeout,
     );
-    push_coding_tool(&mut tools, rig_tools::Search { root: root.clone() }, policy);
-    push_coding_tool(&mut tools, rig_tools::List { root }, policy);
+    push_coding_tool(
+        &mut tools,
+        rig_tools::Search { root: root.clone() },
+        policy,
+        shell_timeout,
+    );
+    push_coding_tool(&mut tools, rig_tools::List { root }, policy, shell_timeout);
     let mut shell = rig_tools::Shell::default();
     if let Some(cwd) = cwd {
         shell.launcher.cwd = Some(cwd.to_path_buf());
     }
-    push_coding_tool(&mut tools, shell, policy);
+    push_coding_tool(&mut tools, shell, policy, shell_timeout);
     tools
 }
 
@@ -248,8 +266,12 @@ fn coding_root() -> rig_tools::workspace::Root {
     root
 }
 
-fn push_coding_tool<T>(dst: &mut Vec<DynamicTool>, tool: T, policy: &dyn PermissionPolicy)
-where
+fn push_coding_tool<T>(
+    dst: &mut Vec<DynamicTool>,
+    tool: T,
+    policy: &dyn PermissionPolicy,
+    shell_timeout: ShellTimeoutSettings,
+) where
     T: RigTool + Send + Sync + 'static,
 {
     if !cli_name_ok(T::NAME) || !policy.allow(T::NAME) {
@@ -259,7 +281,11 @@ where
         return;
     };
     let adapter = Arc::new(ToolAdapter::new(tool));
-    let description = adapter.tool().description();
+    let description = if T::NAME == "shell" {
+        shell_tool_description(shell_timeout)
+    } else {
+        adapter.tool().description()
+    };
     let parameters = adapter.tool().parameters();
     let annotations = adapter.tool().annotations();
     let tool =
@@ -267,6 +293,11 @@ where
             let adapter = Arc::clone(&adapter);
             Box::pin(async move {
                 if T::NAME == "shell" {
+                    let args = apply_shell_timeout(
+                        args,
+                        shell_timeout.default_secs,
+                        shell_timeout.max_secs,
+                    );
                     let request = json!({"toolName": "shell", "arguments": args});
                     if let Some(denial) =
                         crate::agent::perm::reply(&current_policy(), &request).denial
@@ -282,6 +313,30 @@ where
         })
         .with_annotations(annotations);
     dst.push(tool);
+}
+
+fn shell_tool_description(timeout: ShellTimeoutSettings) -> String {
+    format!(
+        "Run shell commands in the local workspace. Default timeout is {}s; pass timeout_secs for longer commands (max {}s).",
+        timeout.default_secs, timeout.max_secs
+    )
+}
+
+pub(crate) fn apply_shell_timeout(args: Value, default_secs: u64, max_secs: u64) -> Value {
+    let mut args = match args {
+        Value::Object(map) => Value::Object(map),
+        other => return other,
+    };
+    let Value::Object(map) = &mut args else {
+        return args;
+    };
+    let parsed = map
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0);
+    let timeout = parsed.unwrap_or(default_secs).min(max_secs.max(1));
+    map.insert("timeout_secs".into(), Value::from(timeout));
+    args
 }
 
 /// 一次调用的结果。`result_type` 是 `"success"` 或 `"failure"`。
@@ -458,7 +513,11 @@ mod tests {
 
     #[test]
     fn advertised_rig_includes_official_coding_tools() {
-        let tools = advertised_rig_for_at(&crate::agent::perm::Policy::AllowAll, None);
+        let tools = advertised_rig_for_at(
+            &crate::agent::perm::Policy::AllowAll,
+            None,
+            default_shell_timeout(),
+        );
         let names: HashSet<_> = tools.iter().map(|tool| tool.name().to_string()).collect();
         for name in [
             "read",
@@ -478,7 +537,7 @@ mod tests {
         let policy = crate::agent::perm::Policy::AllowList {
             patterns: vec!["read".into(), "search".into()],
         };
-        let tools = coding_tools_for(&policy, None);
+        let tools = coding_tools_for(&policy, None, default_shell_timeout());
         let names: HashSet<_> = tools.iter().map(|tool| tool.name().to_string()).collect();
         assert!(names.contains("read"));
         assert!(names.contains("search"));
@@ -537,10 +596,14 @@ mod tests {
 
     #[test]
     fn advertised_rig_defaults_include_aide() {
-        let names: HashSet<_> = advertised_rig_for_at(&crate::agent::perm::Policy::AllowAll, None)
-            .into_iter()
-            .map(|tool| tool.name().to_string())
-            .collect();
+        let names: HashSet<_> = advertised_rig_for_at(
+            &crate::agent::perm::Policy::AllowAll,
+            None,
+            default_shell_timeout(),
+        )
+        .into_iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
         assert!(names.contains("rumi_devices"));
         assert!(names.contains("rumi_assign"));
         assert!(names.contains("rumi_reach"));
@@ -567,6 +630,7 @@ mod tests {
             true,
             cwd,
             &HashSet::new(),
+            default_shell_timeout(),
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -579,6 +643,7 @@ mod tests {
             true,
             cwd,
             &HashSet::new(),
+            default_shell_timeout(),
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -591,6 +656,7 @@ mod tests {
             true,
             cwd,
             &HashSet::new(),
+            default_shell_timeout(),
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -603,6 +669,7 @@ mod tests {
             false,
             cwd,
             &HashSet::new(),
+            default_shell_timeout(),
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -615,6 +682,7 @@ mod tests {
             false,
             cwd,
             &HashSet::from(["rumi_aide".to_string()]),
+            default_shell_timeout(),
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -629,11 +697,17 @@ mod tests {
         let policy = crate::agent::perm::Policy::AllowList {
             patterns: vec!["read".into(), "rumi_aide".into()],
         };
-        let names: HashSet<_> =
-            advertised_rig_for_session_with_policy(&policy, "chat", true, cwd, &HashSet::new())
-                .into_iter()
-                .map(|tool| tool.name().to_string())
-                .collect();
+        let names: HashSet<_> = advertised_rig_for_session_with_policy(
+            &policy,
+            "chat",
+            true,
+            cwd,
+            &HashSet::new(),
+            default_shell_timeout(),
+        )
+        .into_iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
         assert!(names.contains("rumi_aide"));
         assert!(names.contains("read"));
         assert!(!names.contains("shell"));
@@ -642,10 +716,14 @@ mod tests {
     #[tokio::test]
     async fn shell_runs_in_session_directory_and_obeys_hard_denials() {
         let cwd = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let shell = coding_tools_for(&crate::agent::perm::Policy::AllowAll, Some(&cwd))
-            .into_iter()
-            .find(|tool| tool.name().as_str() == "shell")
-            .unwrap();
+        let shell = coding_tools_for(
+            &crate::agent::perm::Policy::AllowAll,
+            Some(&cwd),
+            default_shell_timeout(),
+        )
+        .into_iter()
+        .find(|tool| tool.name().as_str() == "shell")
+        .unwrap();
         let output = shell.run(json!({"command": "pwd"})).await.unwrap();
         assert!(output.as_text().unwrap().contains(cwd.to_str().unwrap()));
         let error = shell
@@ -660,12 +738,40 @@ mod tests {
         let policy = crate::agent::perm::Policy::AllowList {
             patterns: vec!["read".into()],
         };
-        let names: HashSet<_> = advertised_rig_for_at(&policy, None)
+        let names: HashSet<_> = advertised_rig_for_at(&policy, None, default_shell_timeout())
             .into_iter()
             .map(|tool| tool.name().to_string())
             .collect();
         assert!(names.contains("read"));
         assert!(!names.contains("shell"));
         assert!(!names.contains("rumi_aide"));
+    }
+
+    #[test]
+    fn apply_shell_timeout_fills_and_caps() {
+        assert_eq!(
+            apply_shell_timeout(json!({"command":"pwd"}), 60, 600),
+            json!({"command":"pwd","timeout_secs":60})
+        );
+        assert_eq!(
+            apply_shell_timeout(json!({"command":"pwd","timeout_secs":120}), 60, 600),
+            json!({"command":"pwd","timeout_secs":120})
+        );
+        assert_eq!(
+            apply_shell_timeout(json!({"command":"pwd","timeout_secs":9999}), 60, 600),
+            json!({"command":"pwd","timeout_secs":600})
+        );
+        assert_eq!(
+            apply_shell_timeout(json!({"command":"pwd","timeout_secs":0}), 60, 600),
+            json!({"command":"pwd","timeout_secs":60})
+        );
+        assert_eq!(
+            apply_shell_timeout(json!({"command":"pwd","timeout_secs":null}), 60, 600),
+            json!({"command":"pwd","timeout_secs":60})
+        );
+    }
+
+    fn default_shell_timeout() -> ShellTimeoutSettings {
+        crate::agent::brakes::BrakeSettings::default().shell_timeout()
     }
 }
