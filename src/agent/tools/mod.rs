@@ -195,7 +195,18 @@ fn rig_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec<
                 move |_context, arguments| {
                     let name = tool_name.clone();
                     Box::pin(async move {
-                        let reply = invoke_builtin(&name, &arguments);
+                        let reply = if name == "rumi_aide" {
+                            if !current_policy().allow(&name) {
+                                ToolReply::failure(format!("工具未获授权: {name}"))
+                            } else {
+                                match aide::call_async(&arguments).await {
+                                    Ok(value) => ToolReply::success(text_of(value)),
+                                    Err(error) => ToolReply::failure(error),
+                                }
+                            }
+                        } else {
+                            invoke_builtin(&name, &arguments)
+                        };
                         if reply.result_type == "failure" {
                             Err(ToolExecutionError::other(reply.text))
                         } else {

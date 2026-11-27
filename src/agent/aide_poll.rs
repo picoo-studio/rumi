@@ -125,6 +125,11 @@ impl HubWait {
     pub(crate) fn session_id(&self) -> &str {
         &self.request.session_id
     }
+
+    pub(crate) fn next_wake_ms(&self) -> u64 {
+        self.next_poll_ms
+            .min(self.started_ms.saturating_add(self.request.timeout_ms))
+    }
 }
 
 fn blocked(
@@ -406,35 +411,12 @@ async fn emit(tx: &mpsc::Sender<super::llm::Ev>, receipt: &Receipt) -> Result<()
     .map_err(|_| "AIDE 等待事件接收端已关闭".into())
 }
 
-pub(crate) fn target(name: &str, action: Option<&str>, session: &str) -> Option<String> {
-    ((name == "rumi_aide" && action == Some("get")) && valid_session(session))
-        .then(|| format!("{PREFIX}{session}"))
-}
-
 fn valid_session(session: &str) -> bool {
     !session.is_empty()
         && session.len() <= 72
         && session
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
-}
-
-#[cfg(test)]
-mod target_tests {
-    use super::target;
-
-    #[test]
-    fn target_tracks_only_native_incremental_reads() {
-        assert_eq!(
-            target("rumi_aide", Some("get"), "fictional-session"),
-            Some("rumi_aide get fictional-session".into())
-        );
-        assert_eq!(
-            target("rumi_aide", Some("history"), "fictional-session"),
-            None
-        );
-        assert_eq!(target("get_aide_session", None, "fictional-session"), None);
-    }
 }
 
 pub(crate) fn record(
@@ -562,4 +544,60 @@ fn poll_count(summary: &str) -> Result<u64, String> {
         .and_then(|text| text.split_whitespace().next())
         .and_then(|count| count.parse::<u64>().ok())
         .ok_or("AIDE 轮询次数记录不合法".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> Request {
+        Request::parse(json!({
+            "session_id":"fictional-session","since":0,
+            "timeout_ms":100,"intervals_ms":[1000]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn monitor_wakes_at_deadline_even_when_interval_is_longer() {
+        let mut wait = HubWait::new(request(), json!({"task_id":"fictional-task"}));
+        wait.next_poll_ms = wait.started_ms + 1000;
+        assert_eq!(wait.next_wake_ms(), wait.started_ms + 100);
+        let HubPollOutcome::Blocked { text, receipt } = hub_timeout(&wait, 100).unwrap() else {
+            panic!("expected timeout");
+        };
+        assert_eq!(receipt["outcome"], "timeout");
+        assert!(text.contains("fictional-task"));
+        assert!(text.contains("未重发或停止远端会话"));
+    }
+
+    #[test]
+    fn monitor_preserves_questions_without_answering() {
+        let question = json!({"id":"fictional-question","options":["a","b"]});
+        let value = json!({"pending_question":question});
+        assert_eq!(outcome(&value), Outcome::Question);
+        let receipt = Receipt {
+            session_id: "fictional-session".into(),
+            elapsed_ms: 1,
+            timeout_ms: 100,
+            polls: 1,
+            last_seq: 0,
+            outcome: "question".into(),
+        };
+        let text = blocked(
+            &json!({}),
+            &request(),
+            &receipt,
+            "AIDE 提问已转为待确认，未代答",
+            Some(&question),
+        )
+        .unwrap();
+        let marker = text.split_once("RUMI_LOOP ").unwrap().1;
+        let marker: Value = serde_json::from_str(marker).unwrap();
+        assert!(marker["question"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("fictional-question"));
+        assert_eq!(marker["decision"], "blocked");
+    }
 }

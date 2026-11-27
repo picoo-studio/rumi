@@ -716,12 +716,7 @@ fn tool_run(data: Option<&Value>) -> ToolRun {
     let keyword = if name == "rumi_aide" && arg_str(data, "action").as_deref() == Some("send") {
         Some("rumi_aide send".into())
     } else {
-        arg_str(data, "session_id")
-            .and_then(|session| {
-                let action = arg_str(data, "action");
-                crate::agent::aide_poll::target(name, action.as_deref(), &session)
-            })
-            .or_else(|| tool_keyword(data, name, &command))
+        tool_keyword(data, name, &command)
     };
     ToolRun {
         label,

@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use super::Tool;
 use crate::aide::Client;
@@ -52,7 +52,7 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "The only AIDE session tool: list/create/get/bind/history/send/answer/stop using local aide.json, never MCP. get returns state and incremental events with last_seq; history returns one raw paginated history page. Use bind to associate a session with the current task. For waiting, yield aide_wait to the existing Hub polling loop; do not use watch/unwatch."
+        "The only AIDE session tool: list/create/get/bind/history/send/answer/stop using local aide.json, never MCP. get reads state and incremental events once; history returns one raw paginated history page. Bind the session to the task. Do not poll by default. Only when ongoing monitoring is required, yield RUMI_LOOP with kind=task, decision=continue, remaining task, and aide_wait={\"session_id\":\"...\",\"since\":0,\"timeout_ms\":600000,\"intervals_ms\":[5000,10000,30000]}; use the latest last_seq for since. The Hub tracks it asynchronously without occupying an execution slot; do not use watch/unwatch."
     }
 
     fn parameters(&self) -> Value {
@@ -110,6 +110,25 @@ impl Tool for Aide {
             })
             .join()
             .map_err(|_| "AIDE 工具线程异常退出".to_string())?,
+        }
+    }
+}
+
+pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
+    let action: Action = serde_json::from_value(args.clone())
+        .map_err(|error| format!("rumi_aide 参数无效：{error}"))?;
+    match action {
+        Action::Bind {
+            task_id,
+            session_id,
+            conclusion,
+            document_paths,
+        } => bind_session(&task_id, &session_id, &conclusion, &document_paths),
+        action => {
+            let client = Client::configured().map_err(|error| error.to_string())?;
+            execute(&client, action)
+                .await
+                .map_err(|error| error.to_string())
         }
     }
 }
@@ -188,11 +207,9 @@ mod tests {
                 ..
             }
         ));
-        assert!(
-            serde_json::from_value::<Action>(json!({
-                "action":"history","session_id":"fictional-session","page":1
-            }))
-            .is_err()
-        );
+        assert!(serde_json::from_value::<Action>(json!({
+            "action":"history","session_id":"fictional-session","page":1
+        }))
+        .is_err());
     }
 }

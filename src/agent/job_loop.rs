@@ -429,6 +429,13 @@ fn settle_continue(decision: Decision, input: &Input<'_>, reason: &str) -> Verdi
     let Decision::Continue { task, checkpoint } = &decision else {
         return apply(decision);
     };
+    if !input.failed {
+        match aide_wait_request(input.text) {
+            Ok(Some(_)) => return apply(decision),
+            Err(error) => return recover(&error),
+            Ok(None) => {}
+        }
+    }
     let public = public_text(input.text);
     let fallback = "按原任务把没做完的做完。";
     let step = if task.trim().is_empty() {
@@ -1104,6 +1111,15 @@ mod tests {
             }
             other => panic!("expected continue, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn explicit_aide_monitor_is_not_rejected_as_idle_wait() {
+        let text = "已交给 AIDE。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"等待结果返回\",\"aide_wait\":{\"session_id\":\"fictional-session\",\"since\":0,\"timeout_ms\":1000,\"intervals_ms\":[100]}}";
+        assert!(matches!(review(&input(text)), Verdict::Continue { .. }));
+        let ordinary =
+            "RUMI_LOOP {\"kind\":\"task\",\"decision\":\"continue\",\"task\":\"等待结果返回\"}";
+        assert!(matches!(review(&input(ordinary)), Verdict::Blocked { .. }));
     }
 
     #[test]

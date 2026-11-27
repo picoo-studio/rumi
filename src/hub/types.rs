@@ -65,6 +65,12 @@ impl AskFlags {
 pub(super) const HUB_CHAT_HOST: &str = "__hub_chat__";
 
 pub(super) enum LocalJobEvent {
+    AidePoll {
+        job_id: String,
+        token: String,
+        wait: crate::agent::aide_poll::HubWait,
+        outcome: Result<crate::agent::aide_poll::HubPollOutcome, String>,
+    },
     Prog {
         job_id: String,
         phase: Phase,

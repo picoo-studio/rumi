@@ -219,7 +219,12 @@ impl Inner {
             queued: self
                 .jobs
                 .values()
-                .filter(|job| job.life == Life::Queued && !job.foreground && !job.chat)
+                .filter(|job| {
+                    job.life == Life::Queued
+                        && !job.foreground
+                        && !job.chat
+                        && job.aide_wait.is_none()
+                })
                 .count(),
             turns: {
                 let mut turns: Vec<_> = self.jobs.values().collect();
