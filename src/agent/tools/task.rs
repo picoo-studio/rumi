@@ -76,6 +76,7 @@ enum Action {
     Board,
     Show,
     Continue,
+    Handoff,
     Update,
     Link,
     File,
@@ -96,6 +97,7 @@ impl Action {
             "board" => Ok(Self::Board),
             "show" => Ok(Self::Show),
             "continue" | "send" => Ok(Self::Continue),
+            "handoff" => Ok(Self::Handoff),
             "update" => Ok(Self::Update),
             "link" => Ok(Self::Link),
             "file" => Ok(Self::File),
@@ -121,6 +123,10 @@ struct TaskArgs {
     text: Option<String>,
     #[serde(default)]
     runner: Option<String>,
+    #[serde(default)]
+    assignee_bot: Option<String>,
+    #[serde(default)]
+    handoff_to_bot: Option<String>,
     #[serde(default)]
     to: Option<String>,
     #[serde(default)]
@@ -163,7 +169,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "Manage background task sessions from natural chat: create/list/board/show/continue/answer/update/link/file/pause/stop/cancel/delete/resume/start. cancel maps to stop. This manages cross-session task lifecycle only. It is not the current-session step checklist; use rumi_plan only for in-session steps/progress display."
+        "Manage background task sessions from natural chat: create/list/board/show/continue/handoff/answer/update/link/file/pause/stop/cancel/delete/resume/start. cancel maps to stop. This manages cross-session task lifecycle only. It is not the current-session step checklist; use rumi_plan only for in-session steps/progress display."
     }
 
     fn parameters(&self) -> Value {
@@ -171,10 +177,12 @@ impl Tool for Task {
             "type":"object",
             "additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["create","list","board","show","continue","send","update","link","file","answer","pause","stop","cancel","delete","resume","start"]},
+                "action":{"type":"string","enum":["create","list","board","show","continue","send","handoff","update","link","file","answer","pause","stop","cancel","delete","resume","start"]},
                 "task_id":{"type":"string","description":"Task ID or resolvable id (same behavior as `rumi task show`)"},
                 "text":{"type":"string","description":"Task text for create/continue"},
-                "runner":{"type":"string","description":"Optional runner; defaults to hub resolver"},
+                "runner":{"type":"string","description":"Deprecated alias of assignee_bot; defaults to hub resolver"},
+                "assignee_bot":{"type":"string","description":"Optional bot assignee for create (preferred over runner)"},
+                "handoff_to_bot":{"type":"string","description":"Required by action=handoff; bot target to take over"},
                 "to":{"type":"string","description":"Optional DM target"},
                 "priority":{"type":"integer","description":"Optional task priority"},
                 "resources":{"type":"array","items":{"type":"string"}},
@@ -245,12 +253,12 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
         Action::Show => show_task(data, require_task_id(&args)?),
         Action::Create => {
             let text = require_create_text(&args)?;
-            let from = args.from.unwrap_or_default();
+            let from = args.from.clone().unwrap_or_default();
             request_mutating(
                 data,
                 TaskToolRequest::Create {
                     text,
-                    runner: args.runner.unwrap_or_default(),
+                    runner: resolve_assignee_bot(&args)?,
                     to: args.to.filter(|to| !to.trim().is_empty()),
                     priority: args
                         .priority
@@ -273,6 +281,26 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
                     from,
                 },
             )
+        }
+        Action::Handoff => {
+            let to_bot = require_handoff_to_bot(&args)?;
+            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            let from = resolve_from(data, &task_id, args.from.clone())?;
+            let text = handoff_text(&task_id, &to_bot, args.text.as_deref());
+            request_mutating(
+                data,
+                TaskToolRequest::Continue {
+                    task_id: task_id.clone(),
+                    text,
+                    from,
+                },
+            )?;
+            Ok(json!({
+                "task_id": task_id,
+                "phase": "handoff",
+                "to_bot": to_bot,
+                "note": "已发起 handoff 指令，等待目标 bot 接手"
+            }))
         }
         Action::Update => {
             require_non_empty_update(&args)?;
@@ -335,12 +363,12 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
         Action::Show => show_task(data, require_task_id(&args)?),
         Action::Create => {
             let text = require_create_text(&args)?;
-            let from = args.from.unwrap_or_default();
+            let from = args.from.clone().unwrap_or_default();
             request_mutating_async(
                 data,
                 TaskToolRequest::Create {
                     text,
-                    runner: args.runner.unwrap_or_default(),
+                    runner: resolve_assignee_bot(&args)?,
                     to: args.to.filter(|to| !to.trim().is_empty()),
                     priority: args
                         .priority
@@ -365,6 +393,27 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
                 },
             )
             .await
+        }
+        Action::Handoff => {
+            let to_bot = require_handoff_to_bot(&args)?;
+            let task_id = resolve_task(data, require_task_id(&args)?)?;
+            let from = resolve_from(data, &task_id, args.from.clone())?;
+            let text = handoff_text(&task_id, &to_bot, args.text.as_deref());
+            request_mutating_async(
+                data,
+                TaskToolRequest::Continue {
+                    task_id: task_id.clone(),
+                    text,
+                    from,
+                },
+            )
+            .await?;
+            Ok(json!({
+                "task_id": task_id,
+                "phase": "handoff",
+                "to_bot": to_bot,
+                "note": "已发起 handoff 指令，等待目标 bot 接手"
+            }))
         }
         Action::Update => {
             require_non_empty_update(&args)?;
@@ -450,6 +499,48 @@ fn require_continue_text(args: &TaskArgs) -> Result<String, String> {
                 Ok(text.to_string())
             }
         }
+    }
+}
+
+fn resolve_assignee_bot(args: &TaskArgs) -> Result<String, String> {
+    let raw = args
+        .assignee_bot
+        .as_deref()
+        .or(args.runner.as_deref())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    if !rumi_core::protocol::valid_name(&raw) {
+        return Err("assignee_bot/runner 非法（需 1-24 字符，不能含空白或 /）".into());
+    }
+    Ok(raw)
+}
+
+fn require_handoff_to_bot(args: &TaskArgs) -> Result<String, String> {
+    let bot = args
+        .handoff_to_bot
+        .as_deref()
+        .or(args.assignee_bot.as_deref())
+        .or(args.runner.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("handoff 需要 handoff_to_bot")?
+        .to_string();
+    if !rumi_core::protocol::valid_name(&bot) {
+        return Err("handoff_to_bot 非法（需 1-24 字符，不能含空白或 /）".into());
+    }
+    Ok(bot)
+}
+
+fn handoff_text(task_id: &str, to_bot: &str, note: Option<&str>) -> String {
+    let tail = note.map(str::trim).unwrap_or_default();
+    if tail.is_empty() {
+        format!("@{to_bot} 请接手任务 {task_id}")
+    } else {
+        format!("@{to_bot} 请接手任务 {task_id}：{tail}")
     }
 }
 
@@ -1064,6 +1155,10 @@ mod tests {
                 "text 不能为空",
             ),
             (
+                json!({"action":"handoff","task_id":"fictional-task"}),
+                "handoff 需要 handoff_to_bot",
+            ),
+            (
                 json!({"action":"file","task_id":"fictional-task"}),
                 "找不到任务",
             ),
@@ -1180,6 +1275,82 @@ mod tests {
         )
         .unwrap();
         assert_eq!(control_count.load(Ordering::SeqCst), 2);
+        clear_hub_dispatch();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn create_prefers_assignee_bot_over_runner_alias() {
+        let _guard = dispatch_lock();
+        let data = crate::test_util::scratch();
+        install_hub_dispatch(Arc::new(move |request| match request {
+            TaskToolRequest::Create { runner, .. } => {
+                assert_eq!(runner, "buffet");
+                Ok(json!({
+                    "task_id":"fictional-task",
+                    "phase":"created",
+                    "status":"queued"
+                }))
+            }
+            _ => unreachable!(),
+        }));
+        let created = execute(
+            &data,
+            &json!({
+                "action":"create",
+                "text":"fictional task",
+                "assignee_bot":"buffet",
+                "runner":"legacy-runner"
+            }),
+        )
+        .unwrap();
+        assert_eq!(created["phase"], "created");
+        clear_hub_dispatch();
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn handoff_routes_to_continue_with_bot_mention() {
+        let _guard = dispatch_lock();
+        let data = crate::test_util::scratch();
+        task::save(
+            &data,
+            &TaskRecord {
+                id: "fictional-task".into(),
+                source: task::TaskSource {
+                    from: "fiction-asker".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        install_hub_dispatch(Arc::new(move |request| match request {
+            TaskToolRequest::Continue {
+                task_id,
+                text,
+                from,
+            } => {
+                assert_eq!(task_id, "fictional-task");
+                assert_eq!(from, "fiction-asker");
+                assert!(text.contains("@buffet"));
+                assert!(text.contains("接手任务"));
+                Ok(json!({"task_id":"fictional-task","phase":"continue"}))
+            }
+            _ => unreachable!(),
+        }));
+        let handed = execute(
+            &data,
+            &json!({
+                "action":"handoff",
+                "task_id":"fictional-task",
+                "handoff_to_bot":"buffet",
+                "text":"请优先处理税费链路"
+            }),
+        )
+        .unwrap();
+        assert_eq!(handed["phase"], "handoff");
+        assert_eq!(handed["to_bot"], "buffet");
         clear_hub_dispatch();
         std::fs::remove_dir_all(data).unwrap();
     }
