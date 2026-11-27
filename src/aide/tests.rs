@@ -3,7 +3,7 @@ use axum::{body::Bytes, extract::OriginalUri, http::StatusCode, routing::post, R
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 
 struct Fixture(PathBuf);
 
@@ -123,6 +123,14 @@ struct WsGateway {
     frames: mpsc::Receiver<Value>,
 }
 
+#[derive(Clone, Copy)]
+enum WsReplyMode {
+    Ack,
+    Reject,
+    Sleep(Duration),
+    UnrelatedThenAck(Duration),
+}
+
 #[tokio::test]
 async fn manual_continue_aide_sends_to_original_transport_and_reads_only_new_conclusion() {
     use std::sync::{
@@ -202,7 +210,15 @@ impl WsGateway {
         Self::with_connections(1).await
     }
 
+    async fn with_reply_mode(mode: WsReplyMode) -> Self {
+        Self::with_connections_and_mode(1, mode).await
+    }
+
     async fn with_connections(count: usize) -> Self {
+        Self::with_connections_and_mode(count, WsReplyMode::Ack).await
+    }
+
+    async fn with_connections_and_mode(count: usize, mode: WsReplyMode) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (tx, frames) = mpsc::channel(10);
@@ -212,7 +228,27 @@ impl WsGateway {
                 let mut socket = accept_async(stream).await.unwrap();
                 if let Some(Ok(Message::Text(frame))) = socket.next().await {
                     let value: Value = serde_json::from_str(&frame).unwrap();
-                    tx.send(value).await.unwrap();
+                    tx.send(value.clone()).await.unwrap();
+                    match mode {
+                        WsReplyMode::Ack => {
+                            send_response(&mut socket, build_ack(&value)).await;
+                        }
+                        WsReplyMode::Reject => {
+                            send_response(&mut socket, build_reject(&value)).await;
+                        }
+                        WsReplyMode::Sleep(duration) => {
+                            tokio::time::sleep(duration).await;
+                        }
+                        WsReplyMode::UnrelatedThenAck(delay) => {
+                            send_response(
+                                &mut socket,
+                                json!({"kind":"response","id":"fictional-unrelated","payload":{"success":true,"code":1}}),
+                            )
+                            .await;
+                            tokio::time::sleep(delay).await;
+                            send_response(&mut socket, build_ack(&value)).await;
+                        }
+                    }
                 }
             }
         });
@@ -231,6 +267,26 @@ impl Drop for WsGateway {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+async fn send_response(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    payload: Value,
+) {
+    socket
+        .send(Message::Text(payload.to_string().into()))
+        .await
+        .unwrap();
+}
+
+fn build_ack(frame: &Value) -> Value {
+    let id = frame["id"].as_str().unwrap_or("fictional-request");
+    json!({"kind":"response","id":id,"payload":{"success":true,"code":1}})
+}
+
+fn build_reject(frame: &Value) -> Value {
+    let id = frame["id"].as_str().unwrap_or("fictional-request");
+    json!({"kind":"response","id":id,"payload":{"error":{"code":"ML4101"}}})
 }
 
 #[tokio::test]
@@ -796,6 +852,48 @@ async fn aide_websocket_writes_prompt_answer_and_interrupt() {
     let stop_frame = stop.frame().await;
     assert_eq!(stop_frame["kind"], "request");
     assert_eq!(stop_frame["payload"]["type"], "chat:interrupt");
+    assert!(prompt_frame["payload"]["payload"]["timestamp"]
+        .as_u64()
+        .is_some_and(|value| value > 0));
+}
+
+#[tokio::test]
+async fn aide_websocket_send_fails_on_timeout_without_downlink() {
+    let fixture = Fixture::new();
+    let mut ws = WsGateway::with_reply_mode(WsReplyMode::Sleep(Duration::from_secs(12))).await;
+    let error = fixture
+        .client("https://aide.invalid")
+        .send_prompt_with_magic_link(&ws.url, "fictional prompt")
+        .await
+        .unwrap_err();
+    assert_eq!(error, Error::Timeout);
+    assert_eq!(ws.frame().await["payload"]["type"], "chat:prompt");
+}
+
+#[tokio::test]
+async fn aide_websocket_send_fails_on_matching_response_error() {
+    let fixture = Fixture::new();
+    let ws = WsGateway::with_reply_mode(WsReplyMode::Reject).await;
+    let error = fixture
+        .client("https://aide.invalid")
+        .send_prompt_with_magic_link(&ws.url, "fictional prompt")
+        .await
+        .unwrap_err();
+    assert_eq!(error, Error::Rejected("send rejected (ML4101)".to_string()));
+}
+
+#[tokio::test]
+async fn aide_websocket_send_ignores_unrelated_first_frame() {
+    let fixture = Fixture::new();
+    let ws = WsGateway::with_reply_mode(WsReplyMode::UnrelatedThenAck(Duration::from_millis(300)))
+        .await;
+    let started = std::time::Instant::now();
+    fixture
+        .client("https://aide.invalid")
+        .send_prompt_with_magic_link(&ws.url, "fictional prompt")
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(250));
 }
 
 #[test]

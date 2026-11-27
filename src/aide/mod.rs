@@ -1,15 +1,13 @@
 //! Native AIDE HTTP/WebSocket client. Credentials never leave the local client.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue};
 use ring::{digest, hmac, rand::SecureRandom};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -20,6 +18,8 @@ pub use task_session::AideSession;
 
 pub(crate) const NO_USABLE_LOCAL_SENDING_LINK: &str =
     "original session has no usable local sending link; no session was created";
+const SEND_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+const SEND_ACK_CONFIRM_WINDOW: Duration = Duration::from_millis(1200);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -504,15 +504,28 @@ impl Client {
             SendTarget::Session => self.workspace_magic_link_url()?,
             SendTarget::MagicLink(url) => url,
         };
+        let request_id = random_uuid_v4()?;
+        let session_id = payload["session_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         let frame = json!({
             "kind": "request",
-            "id": random_uuid_v4()?,
+            "id": request_id.clone(),
             "payload": {
                 "type": kind,
                 "payload": payload
             }
         });
-        websocket_send_text(self, &url, &frame.to_string()).await?;
+        websocket_send_text(
+            self,
+            &url,
+            &frame.to_string(),
+            &request_id,
+            session_id.as_deref(),
+        )
+        .await?;
         Ok(())
     }
 
@@ -840,7 +853,7 @@ fn build_prompt_payload(session_id: &str, text: &str, prompt_id: &str) -> Value 
         "type": "user_message",
         "mode": "agent",
         "session_id": session_id,
-        "timestamp": 0,
+        "timestamp": now_timestamp_ms(),
         "work_dir": "",
         "prompt_id": prompt_id,
         "lang": "zh-CN",
@@ -854,7 +867,7 @@ fn build_answer_payload(session_id: &str, text: &str, prompt_id: &str) -> Value 
         "type": "user_message",
         "mode": "agent",
         "session_id": session_id,
-        "timestamp": 0,
+        "timestamp": now_timestamp_ms(),
         "work_dir": "",
         "prompt_id": prompt_id,
         "lang": "zh-CN",
@@ -868,7 +881,7 @@ fn build_interrupt_payload(session_id: &str, prompt_id: &str) -> Value {
         "type": "user_message",
         "mode": "agent",
         "session_id": session_id,
-        "timestamp": 0,
+        "timestamp": now_timestamp_ms(),
         "work_dir": "",
         "prompt_id": prompt_id,
         "lang": "zh-CN",
@@ -896,190 +909,209 @@ fn random_uuid_v4() -> Result<String, Error> {
     ))
 }
 
-async fn websocket_send_text(client: &Client, url: &reqwest::Url, text: &str) -> Result<(), Error> {
-    if url.scheme() != "wss" {
-        return websocket_send_text_plain(url, text).await;
-    }
-    crate::init_rustls_crypto_provider();
-    let (timestamp, nonce, signature) = client.sign_request_values("{}")?;
-    let token = client.token.to_str().map_err(|_| Error::Signing)?;
-    let (origin, cookie_name) = client.ws_origin_and_cookie()?;
-    let mut request = url
-        .as_str()
-        .into_client_request()
-        .map_err(|_| Error::WebSocket)?;
-    let headers = request.headers_mut();
-    headers.insert("x-token", token.parse().map_err(|_| Error::Signing)?);
-    headers.insert("x-sign", signature.parse().map_err(|_| Error::Signing)?);
-    headers.insert("x-timestamp", timestamp.parse().map_err(|_| Error::Signing)?);
-    headers.insert("x-nonce", nonce.parse().map_err(|_| Error::Signing)?);
-    headers.insert("x-client-name", HeaderValue::from_static("sunmi.fe.phoenix"));
-    headers.insert("x-client-version", HeaderValue::from_static("0.0.1"));
-    headers.insert("x-language", HeaderValue::from_static("zh-CN"));
-    headers.insert("x-timezone", HeaderValue::from_static("Asia/Shanghai"));
-    headers.insert("origin", origin.parse().map_err(|_| Error::Signing)?);
-    headers.insert(
-        "referer",
-        format!("{origin}/").parse().map_err(|_| Error::Signing)?,
-    );
-    headers.insert(
-        "cookie",
-        format!("{cookie_name}={token}")
-            .parse()
-            .map_err(|_| Error::Signing)?,
-    );
-    let (mut ws, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .map_err(|_| Error::WebSocket)?;
+fn now_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+async fn websocket_send_text(
+    client: &Client,
+    url: &reqwest::Url,
+    text: &str,
+    request_id: &str,
+    session_id: Option<&str>,
+) -> Result<(), Error> {
+    let (mut ws, _) = if url.scheme() == "wss" {
+        crate::init_rustls_crypto_provider();
+        let (timestamp, nonce, signature) = client.sign_request_values("{}")?;
+        let token = client.token.to_str().map_err(|_| Error::Signing)?;
+        let (origin, cookie_name) = client.ws_origin_and_cookie()?;
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|_| Error::WebSocket)?;
+        let headers = request.headers_mut();
+        headers.insert("x-token", token.parse().map_err(|_| Error::Signing)?);
+        headers.insert("x-sign", signature.parse().map_err(|_| Error::Signing)?);
+        headers.insert("x-timestamp", timestamp.parse().map_err(|_| Error::Signing)?);
+        headers.insert("x-nonce", nonce.parse().map_err(|_| Error::Signing)?);
+        headers.insert("x-client-name", HeaderValue::from_static("sunmi.fe.phoenix"));
+        headers.insert("x-client-version", HeaderValue::from_static("0.0.1"));
+        headers.insert("x-language", HeaderValue::from_static("zh-CN"));
+        headers.insert("x-timezone", HeaderValue::from_static("Asia/Shanghai"));
+        headers.insert("origin", origin.parse().map_err(|_| Error::Signing)?);
+        headers.insert(
+            "referer",
+            format!("{origin}/").parse().map_err(|_| Error::Signing)?,
+        );
+        headers.insert(
+            "cookie",
+            format!("{cookie_name}={token}")
+                .parse()
+                .map_err(|_| Error::Signing)?,
+        );
+        tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|_| Error::WebSocket)?
+    } else {
+        tokio_tungstenite::connect_async(url.as_str())
+            .await
+            .map_err(|_| Error::WebSocket)?
+    };
     ws.send(Message::Text(text.to_owned().into()))
         .await
         .map_err(|_| Error::WebSocket)?;
-    let wait = tokio::time::timeout(Duration::from_millis(900), async {
-        loop {
-            match ws.next().await {
-                Some(Ok(Message::Text(reply))) => {
-                    let value: Value = serde_json::from_str(&reply).map_err(|_| Error::Response)?;
-                    if value["kind"] == "response" && value["payload"]["error"].is_object() {
-                        let code = value["payload"]["error"]["code"]
-                            .as_str()
-                            .or_else(|| value["payload"]["error"]["errorCode"].as_str())
-                            .unwrap_or("UNKNOWN");
-                        return Err(Error::Rejected(format!("send rejected ({code})")));
+
+    let start = Instant::now();
+    let mut acked = false;
+    let mut acked_at: Option<Instant> = None;
+    let accepted = loop {
+        let timeout = if let Some(at) = acked_at {
+            let waited = at.elapsed();
+            if waited >= SEND_ACK_CONFIRM_WINDOW {
+                break true;
+            }
+            SEND_ACK_CONFIRM_WINDOW - waited
+        } else {
+            let waited = start.elapsed();
+            if waited >= SEND_ACCEPT_TIMEOUT {
+                break false;
+            }
+            SEND_ACCEPT_TIMEOUT - waited
+        };
+        let next = tokio::time::timeout(timeout, ws.next()).await;
+        let Some(message) = (match next {
+            Ok(message) => message,
+            Err(_) => {
+                if acked {
+                    break true;
+                }
+                break false;
+            }
+        }) else {
+            break acked;
+        };
+        match message {
+            Ok(Message::Text(reply)) => {
+                let value: Value = serde_json::from_str(&reply).map_err(|_| Error::Response)?;
+                if let Some(result) = classify_response_ack(&value, request_id) {
+                    result?;
+                    if !acked {
+                        acked = true;
+                        acked_at = Some(Instant::now());
                     }
-                    return Ok(());
+                    continue;
                 }
-                Some(Ok(Message::Ping(data))) => {
-                    ws.send(Message::Pong(data)).await.map_err(|_| Error::WebSocket)?;
+                if session_accepted_by_event(&value, session_id) {
+                    break true;
                 }
-                Some(Ok(Message::Close(_))) | None => return Ok(()),
-                Some(Ok(_)) => {}
-                Some(Err(_)) => return Err(Error::WebSocket),
+            }
+            Ok(Message::Ping(data)) => {
+                ws.send(Message::Pong(data)).await.map_err(|_| Error::WebSocket)?;
+            }
+            Ok(Message::Close(_)) => break acked,
+            Ok(_) => {}
+            Err(_) => {
+                if acked {
+                    break true;
+                }
+                return Err(Error::WebSocket);
             }
         }
-    })
-    .await;
+    };
     let _ = ws.close(None).await;
-    match wait {
-        Ok(result) => result,
-        Err(_) => Ok(()),
-    }
-}
-
-async fn websocket_send_text_plain(url: &reqwest::Url, text: &str) -> Result<(), Error> {
-    let host = url.host_str().ok_or(Error::WebSocket)?;
-    let port = url.port_or_known_default().ok_or(Error::WebSocket)?;
-    let mut stream = TcpStream::connect((host, port))
-        .await
-        .map_err(|_| Error::WebSocket)?;
-    let mut key_raw = [0u8; 16];
-    ring::rand::SystemRandom::new()
-        .fill(&mut key_raw)
-        .map_err(|_| Error::Signing)?;
-    let key = base64_encode(&key_raw);
-    let mut path = if url.path().is_empty() {
-        "/".to_string()
+    if accepted {
+        Ok(())
     } else {
-        url.path().to_string()
-    };
-    if let Some(query) = url.query() {
-        path.push('?');
-        path.push_str(query);
+        Err(Error::Timeout)
     }
-    let host_header = match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_string(),
-    };
-    let request = format!(
-        "GET {path} HTTP/1.1\r\n\
-Host: {host_header}\r\n\
-Upgrade: websocket\r\n\
-Connection: Upgrade\r\n\
-Sec-WebSocket-Key: {key}\r\n\
-Sec-WebSocket-Version: 13\r\n\r\n"
-    );
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|_| Error::WebSocket)?;
-    let mut response = Vec::new();
-    let mut chunk = [0u8; 256];
-    while response.windows(4).all(|window| window != b"\r\n\r\n") {
-        let read = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|_| Error::WebSocket)?;
-        if read == 0 {
-            return Err(Error::WebSocket);
-        }
-        response.extend_from_slice(&chunk[..read]);
-        if response.len() > 8192 {
-            return Err(Error::WebSocket);
-        }
-    }
-    let response_text = std::str::from_utf8(&response).map_err(|_| Error::WebSocket)?;
-    if !response_text.starts_with("HTTP/1.1 101") && !response_text.starts_with("HTTP/1.0 101") {
-        return Err(Error::WebSocket);
-    }
-    write_ws_frame(&mut stream, 0x1, text.as_bytes()).await?;
-    write_ws_frame(&mut stream, 0x8, &[]).await?;
-    Ok(())
 }
 
-async fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> Result<(), Error> {
-    let mut frame = Vec::with_capacity(payload.len() + 16);
-    frame.push(0x80 | opcode);
-    if payload.len() <= 125 {
-        frame.push(0x80 | payload.len() as u8);
-    } else if payload.len() <= 65_535 {
-        frame.push(0x80 | 126);
-        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    } else {
-        frame.push(0x80 | 127);
-        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+fn classify_response_ack(value: &Value, request_id: &str) -> Option<Result<(), Error>> {
+    if value["kind"] != "response" || value["id"] != request_id {
+        return None;
     }
-    let mut mask = [0u8; 4];
-    ring::rand::SystemRandom::new()
-        .fill(&mut mask)
-        .map_err(|_| Error::Signing)?;
-    frame.extend_from_slice(&mask);
-    for (idx, byte) in payload.iter().enumerate() {
-        frame.push(*byte ^ mask[idx % 4]);
+    let payload = value.get("payload").and_then(Value::as_object);
+    let rejected = payload
+        .and_then(|payload| {
+            if payload.get("error").is_some_and(Value::is_object)
+                || payload.get("error").is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                || payload.get("success") == Some(&Value::Bool(false))
+            {
+                return Some(true);
+            }
+            payload
+                .get("code")
+                .and_then(response_code_as_i64)
+                .map(|code| !matches!(code, 0 | 1 | 200))
+        })
+        .unwrap_or(false);
+    if rejected {
+        let code = payload
+            .and_then(|payload| {
+                payload
+                    .get("error")
+                    .and_then(Value::as_object)
+                    .and_then(|error| {
+                        error
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .or_else(|| error.get("errorCode").and_then(Value::as_str))
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| payload.get("code").and_then(Value::as_str).map(str::to_owned))
+                    .or_else(|| payload.get("code").and_then(Value::as_i64).map(|v| v.to_string()))
+            })
+            .unwrap_or_else(|| "UNKNOWN".to_string());
+        return Some(Err(Error::Rejected(format!("send rejected ({code})"))));
     }
-    stream.write_all(&frame).await.map_err(|_| Error::WebSocket)
+    Some(Ok(()))
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut index = 0usize;
-    while index + 3 <= bytes.len() {
-        let chunk = ((bytes[index] as u32) << 16)
-            | ((bytes[index + 1] as u32) << 8)
-            | bytes[index + 2] as u32;
-        out.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
-        out.push(TABLE[((chunk >> 6) & 0x3f) as usize] as char);
-        out.push(TABLE[(chunk & 0x3f) as usize] as char);
-        index += 3;
+fn response_code_as_i64(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
+        .or_else(|| value.as_str().and_then(|v| v.parse::<i64>().ok()))
+}
+
+fn session_accepted_by_event(value: &Value, session_id: Option<&str>) -> bool {
+    let Some(session_id) = session_id.filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    if value["kind"] != "event" {
+        return false;
     }
-    match bytes.len() - index {
-        1 => {
-            let chunk = (bytes[index] as u32) << 16;
-            out.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
-            out.push('=');
-            out.push('=');
-        }
-        2 => {
-            let chunk = ((bytes[index] as u32) << 16) | ((bytes[index + 1] as u32) << 8);
-            out.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
-            out.push(TABLE[((chunk >> 6) & 0x3f) as usize] as char);
-            out.push('=');
-        }
-        _ => {}
+    let payload = &value["payload"];
+    match payload["type"].as_str().unwrap_or_default() {
+        "chat:msg" => event_items(payload).iter().any(|item| item_session_matches(item, session_id)),
+        "chat:state" => event_items(payload).iter().any(|item| {
+            item_session_matches(item, session_id)
+                && item["state"]
+                    .as_str()
+                    .is_some_and(|state| state == "STREAMING")
+        }),
+        _ => false,
     }
-    out
+}
+
+fn event_items<'a>(payload: &'a Value) -> Vec<&'a Value> {
+    if let Some(items) = payload["payload"].as_array() {
+        return items.iter().collect();
+    }
+    payload
+        .get("payload")
+        .and_then(Value::as_object)
+        .map(|_| vec![&payload["payload"]])
+        .unwrap_or_default()
+}
+
+fn item_session_matches(item: &Value, session_id: &str) -> bool {
+    item.get("session_id")
+        .and_then(Value::as_str)
+        .is_some_and(|value| value == session_id)
 }
 
 fn validate_page(page: u32, size: u32, max: u32) -> Result<(), Error> {
