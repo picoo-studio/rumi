@@ -763,42 +763,6 @@ pub(super) fn horizontal_pane_key(ui: &mut UiState, right: bool) {
     };
 }
 
-pub(super) fn fix(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
-    let raw = arg.trim();
-    if raw.is_empty() {
-        ui.toast = "用法 /fix 一句话问题描述".into();
-        return;
-    }
-    let card = crate::client::send::infer_fix_card_from_brief(raw);
-    let text = crate::client::send::format_fix_card(raw, &card);
-    let resources = card
-        .files
-        .iter()
-        .map(|file| format!("file:{file}"))
-        .collect();
-    let msg = ClientMsg::Task {
-        text,
-        runner: RUMI.into(),
-        to: None,
-        priority: crate::jobs::task::PriorityTier::P1.scheduler_value(),
-        resources,
-        depends_on: Vec::new(),
-    };
-    let result = net
-        .ok_or("没有发出去，请检查连接")
-        .and_then(|tx| tx.try_send(msg).map_err(|_| "没有发出去，请检查连接"));
-    match result {
-        Ok(()) => {
-            ui.toast = format!("修复卡已创建：任务 id 待回执 + {raw}");
-        }
-        Err(message) => {
-            ui.toast = message.into();
-            ui.input = format!("/fix {raw}");
-            ui.cursor = ui.input.chars().count();
-        }
-    }
-}
-
 pub(super) fn toggle(ui: &mut UiState) {
     set_page(
         ui,
@@ -1282,34 +1246,30 @@ fn draw_pending_filters(frame: &mut Frame, ui: &mut UiState, area: Rect, filters
     }
 }
 
-pub(super) fn begin_compose(ui: &mut UiState, chat: bool, runner: String) {
+pub(super) fn begin_compose(ui: &mut UiState, runner: String) {
     if !ui.input.is_empty() || !ui.images.is_empty() {
         ui.toast = "current 有草稿，先发送或清空".into();
         return;
     }
-    let runner = if !chat {
-        ui.tasks
-            .device
-            .as_deref()
-            .map(|device| {
-                let agent = rumi_core::protocol::device_agent_parts(&runner)
-                    .map(|(_, _, agent)| agent)
-                    .unwrap_or_else(|| {
-                        if runner.is_empty() {
-                            RUMI.into()
-                        } else {
-                            runner.clone()
-                        }
-                    });
-                rumi_core::protocol::device_agent_target("*", device, &agent)
-            })
-            .unwrap_or(runner)
-    } else {
-        runner
-    };
+    let runner = ui
+        .tasks
+        .device
+        .as_deref()
+        .map(|device| {
+            let agent = rumi_core::protocol::device_agent_parts(&runner)
+                .map(|(_, _, agent)| agent)
+                .unwrap_or_else(|| {
+                    if runner.is_empty() {
+                        RUMI.into()
+                    } else {
+                        runner.clone()
+                    }
+                });
+            rumi_core::protocol::device_agent_target("*", device, &agent)
+        })
+        .unwrap_or(runner);
     ui.input = format!(
-        "/{} {}",
-        if chat { "chat" } else { "task" },
+        "/task {}",
         if runner.is_empty() {
             String::new()
         } else {
@@ -3483,32 +3443,22 @@ pub(super) fn scroll_page(ui: &mut UiState, back: bool) {
     }
 }
 
-pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str, chat: bool) {
+pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg: &str) {
     let result = (|| {
         if ui.name.is_empty() {
-            return Err("先起名，再添加任务或对话");
+            return Err("先起名，再添加任务");
         }
         if !ui.images.is_empty() {
-            return Err("/task 和 /chat 暂不接图片，请使用原来的 @ 图片输入");
+            return Err("/task 暂不接图片，请使用原来的 @ 图片输入");
         }
-        if !chat {
-            if let Some(msg) = task_command(arg)? {
-                net.ok_or("没有发出去，请检查连接")?
-                    .try_send(msg)
-                    .map_err(|_| "没有发出去，请检查连接")?;
-                return Ok(());
-            }
+        if let Some(msg) = task_command(arg)? {
+            net.ok_or("没有发出去，请检查连接")?
+                .try_send(msg)
+                .map_err(|_| "没有发出去，请检查连接")?;
+            return Ok(());
         }
-        let (arg, device) = if chat {
-            (arg, None)
-        } else {
-            task_device_option(arg)?
-        };
-        let (arg, options) = if chat {
-            (arg, SubmissionOpts::default())
-        } else {
-            submission_options(arg)?
-        };
+        let (arg, device) = task_device_option(arg)?;
+        let (arg, options) = submission_options(arg)?;
         let (runner, text, to) = match &ui.view {
             View::Room => {
                 if let Some(rest) = arg.strip_prefix('@') {
@@ -3528,13 +3478,8 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
             }
         };
         if runner.is_empty() || text.is_empty() {
-            return Err("用法 /task [@agent] 内容 或 /chat [@agent] 内容");
+            return Err("用法 /task [@agent] 内容");
         }
-        let text = if let Some(card) = &options.fix {
-            crate::client::send::format_fix_card(&text, card)
-        } else {
-            text
-        };
         let runner = if let Some(device) = device {
             if to.is_some() || runner.contains('/') {
                 return Err("--device 仅用于房间任务，不能与设备限定的 @agent 同用");
@@ -3543,17 +3488,13 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
         } else {
             runner
         };
-        let msg = if chat {
-            ClientMsg::Talk { text, runner, to }
-        } else {
-            ClientMsg::Task {
-                text,
-                runner,
-                to,
-                priority: options.priority.unwrap_or(crate::jobs::task::AUTO_PRIORITY),
-                resources: options.resources,
-                depends_on: options.depends_on,
-            }
+        let msg = ClientMsg::Task {
+            text,
+            runner,
+            to,
+            priority: options.priority.unwrap_or(crate::jobs::task::AUTO_PRIORITY),
+            resources: options.resources,
+            depends_on: options.depends_on,
         };
         net.ok_or("没有发出去，请检查连接")?
             .try_send(msg)
@@ -3561,14 +3502,9 @@ pub(super) fn send(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, arg:
         Ok(())
     })();
     ui.toast = match result {
-        Ok(()) => if chat {
-            "已发起独立对话"
-        } else {
-            "已提交任务请求"
-        }
-        .into(),
+        Ok(()) => "已提交任务请求".into(),
         Err(message) => {
-            ui.input = format!("/{} {arg}", if chat { "chat" } else { "task" });
+            ui.input = format!("/task {arg}");
             ui.cursor = ui.input.chars().count();
             message.into()
         }
@@ -3697,16 +3633,10 @@ struct SubmissionOpts {
     priority: Option<i32>,
     resources: Vec<String>,
     depends_on: Vec<String>,
-    fix: Option<crate::client::send::FixCard>,
 }
 
 fn submission_options(mut arg: &str) -> Result<(&str, SubmissionOpts), &'static str> {
     let mut options = SubmissionOpts::default();
-    let mut task_type = None::<String>;
-    let mut phenomenon = None::<String>;
-    let mut rule = None::<String>;
-    let mut targeted_test = None::<String>;
-    let mut files = Vec::<String>::new();
     arg = arg.trim_start();
     while arg.starts_with("--") {
         let (flag, rest) = arg
@@ -3726,59 +3656,16 @@ fn submission_options(mut arg: &str) -> Result<(&str, SubmissionOpts), &'static 
             }
             "--resource" if !value.is_empty() => options.resources.push(value.into()),
             "--depends-on" if !value.is_empty() => options.depends_on.push(value.into()),
-            "--type" if !value.is_empty() => task_type = Some(value.to_string()),
-            "--phenomenon" if !value.is_empty() => phenomenon = Some(value.to_string()),
-            "--rule" if !value.is_empty() => rule = Some(value.to_string()),
-            "--targeted-test" if !value.is_empty() => targeted_test = Some(value.to_string()),
-            "--file" if !value.is_empty() => files.push(value.to_string()),
+            "--type" | "--phenomenon" | "--rule" | "--targeted-test" | "--file" => {
+                return Err("修复卡参数已移除，请直接提交 /task 内容")
+            }
             _ => {
                 return Err(
-                    "任务选项仅支持 --priority、--resource、--depends-on、--type fix、--phenomenon、--rule、--targeted-test、--file",
+                    "任务选项仅支持 --priority、--resource、--depends-on",
                 )
             }
         }
         arg = rest.trim_start();
-    }
-    if let Some(task_type) = task_type {
-        if task_type != "fix" {
-            return Err("--type 仅支持 fix");
-        }
-        let Some(phenomenon) = phenomenon
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        else {
-            return Err("修复卡缺少 --phenomenon");
-        };
-        let Some(rule) = rule
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        else {
-            return Err("修复卡缺少 --rule");
-        };
-        let Some(targeted_test) = targeted_test
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        else {
-            return Err("修复卡缺少 --targeted-test");
-        };
-        let files: Vec<String> = files
-            .into_iter()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .collect();
-        if files.is_empty() {
-            return Err("修复卡缺少 --file（至少一个预计改动文件）");
-        }
-        for file in &files {
-            options.resources.push(format!("file:{file}"));
-        }
-        options.fix = Some(crate::client::send::FixCard {
-            phenomenon,
-            rule,
-            targeted_test,
-            files,
-        });
-        options.priority = Some(crate::jobs::task::PriorityTier::P1.scheduler_value());
     }
     Ok((arg, options))
 }
@@ -3792,7 +3679,7 @@ mod tests {
     fn external_command_label_click_opens_and_secondary_control_copies() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
-        let command = "rumi jobs show fictional-job";
+        let command = "rumi task show fictional-job";
         for mode in [PaneMode::ListOnly, PaneMode::DetailOnly, PaneMode::Split] {
             let mut ui = super::super::tests::sample();
             let mut card = task("fictional-command", "done");
@@ -4119,6 +4006,14 @@ mod tests {
         );
         assert!(ui.input.ends_with("--text c"));
         assert!(task_command("continue fictional-continue-card --text").is_err());
+    }
+
+    #[test]
+    fn task_submission_rejects_removed_fix_card_options() {
+        match submission_options("--type fix fictional") {
+            Ok(_) => panic!("fix options removed"),
+            Err(error) => assert!(error.contains("修复卡参数已移除")),
+        }
     }
 
     fn merge_press(ui: &mut UiState, key: KeyEvent, tx: Option<&mpsc::Sender<ClientMsg>>) {

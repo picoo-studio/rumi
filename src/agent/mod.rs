@@ -8,7 +8,6 @@ pub(crate) mod compact;
 pub(crate) mod cron_wizard;
 pub(crate) mod intent;
 pub(crate) mod job_loop;
-pub(crate) mod ledger;
 pub(crate) mod llm;
 pub(crate) mod local_intent;
 pub(crate) mod local_model;

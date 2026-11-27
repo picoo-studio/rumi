@@ -2408,14 +2408,14 @@ pub(super) mod tests {
         };
         open_task_external_with(
             &mut ui,
-            "rumi jobs show fictional-job",
+            "rumi task show fictional-job",
             ExternalOpenMode::Default,
             &ops,
         )
         .unwrap();
         assert_eq!(
             take_events(),
-            vec!["terminal:rumi jobs show fictional-job".to_string()]
+            vec!["terminal:rumi task show fictional-job".to_string()]
         );
         assert_eq!(ui.toast, "已在新终端窗口打开");
     }

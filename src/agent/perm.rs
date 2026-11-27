@@ -364,7 +364,6 @@ fn launches_rumi_tui(tokens: &[String]) -> bool {
                 | "worktree"
                 | "open"
                 | "send"
-                | "fix"
                 | "aide"
                 | "cron"
                 | "task"
@@ -373,7 +372,6 @@ fn launches_rumi_tui(tokens: &[String]) -> bool {
                 | "jobs"
                 | "log"
                 | "agent"
-                | "stats"
                 | "prefs"
                 | "help"
         )

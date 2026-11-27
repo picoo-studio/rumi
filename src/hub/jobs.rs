@@ -193,20 +193,6 @@ fn looks_like_code_delivery(full: &str) -> bool {
     })
 }
 
-fn fix_card_auto_finalize_prompt(task_id: &str, error: &str) -> String {
-    format!(
-        "该任务尚未满足“提交并推 main 才算完成”：{error}。\n\
-按机制自动收尾，不要直接 done：\n\
-1) 在本卡独立 worktree 修改；主仓目录只 pull/build，不重启，不夹带他人改动，仅提交本卡改动。\n\
-2) 中文提交信息必须含任务卡号 {task_id} 与一句验收结论。\n\
-3) 先 fetch 并 rebase origin/main；保留他人脏改动，不自动 stash；非快进先核实再恢复，禁止 force push。\n\
-4) 执行本卡定向测试与 cargo build。\n\
-5) 推送 git push origin HEAD:main；未推送不得标 done。\n\
-6) 在结果回写提交 sha 与文件清单，并追加：RUMI_COMMIT {{\"sha\":\"<commit>\",\"message\":\"<subject>\",\"files\":[\"<path>\"]}}。\n\
-如任一步骤失败：输出明确失败原因并用 blocked 收口（不判 done，不空转续跑）。"
-    )
-}
-
 fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobEvent> {
     match ev {
         crate::agent::llm::Ev::Status(text) => Some(LocalJobEvent::Prog {
@@ -257,51 +243,17 @@ fn local_chat_event(job_id: &str, ev: crate::agent::llm::Ev) -> Option<LocalJobE
     }
 }
 
-fn is_fix_card_closeout(job: &Job) -> bool {
-    job.edit
-        && job.rumi
-        && !job.chat
-        && !job.foreground
-        && job.review_of.is_empty()
-        && job.goal.contains("【修复卡】")
-        && super::scheduler::is_rumi_repo_edit_request(&job.goal)
-}
-
-fn is_rumi_repo_edit_job(job: &Job) -> bool {
+fn is_main_repo_edit_job(job: &Job) -> bool {
     job.edit
         && job.rumi
         && !job.chat
         && job.review_of.is_empty()
         && super::scheduler::is_rumi_repo_edit_request(&job.goal)
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct FixCardCloseout {
-    evidence: Vec<String>,
-    /// 旧收尾记录里的字段名。连续没有新证据的次数，不是轮次计数。
-    #[serde(rename = "empty_rounds")]
-    unchanged_passes: u32,
-}
-
-impl FixCardCloseout {
-    fn observe(&mut self, evidence: Vec<String>) {
-        let changed = evidence.iter().any(|item| !self.evidence.contains(item));
-        self.unchanged_passes = if changed {
-            0
-        } else {
-            self.unchanged_passes.saturating_add(1)
-        };
-        for item in evidence {
-            if !self.evidence.contains(&item) {
-                self.evidence.push(item);
-            }
-        }
-    }
 }
 
 impl Inner {
     fn prepare_main_repo_guard(&self, job: &Job) -> Result<Option<MainRepoGuard>, String> {
-        if !is_rumi_repo_edit_job(job) {
+        if !is_main_repo_edit_job(job) {
             return Ok(None);
         }
         let Some(repo) = self
@@ -313,7 +265,7 @@ impl Inner {
             return Ok(None);
         };
         let branch = self
-            .fix_card_git(&repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .repo_git_guard(&repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
             .ok_or("读取主仓分支失败".to_string())?;
         let branch = String::from_utf8_lossy(&branch).trim().to_string();
         if branch != "main" {
@@ -323,7 +275,7 @@ impl Inner {
             ));
         }
         let status = self
-            .fix_card_git(&repo, &["status", "--porcelain", "--untracked-files=all"])
+            .repo_git_guard(&repo, &["status", "--porcelain", "--untracked-files=all"])
             .ok_or("读取主仓工作区状态失败".to_string())?;
         Ok(Some(MainRepoGuard {
             repo,
@@ -333,7 +285,7 @@ impl Inner {
 
     fn main_repo_guard_violation(&self, guard: &MainRepoGuard) -> Option<String> {
         let branch =
-            self.fix_card_git(&guard.repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+            self.repo_git_guard(&guard.repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
         let branch = String::from_utf8_lossy(&branch).trim().to_string();
         if branch != "main" {
             return Some(format!(
@@ -341,7 +293,7 @@ impl Inner {
                 guard.repo.display()
             ));
         }
-        let status = self.fix_card_git(
+        let status = self.repo_git_guard(
             &guard.repo,
             &["status", "--porcelain", "--untracked-files=all"],
         )?;
@@ -352,7 +304,7 @@ impl Inner {
         None
     }
 
-    fn fix_card_repo(&self, job: &Job) -> Option<PathBuf> {
+    fn runner_repo(&self, job: &Job) -> Option<PathBuf> {
         self.mounts
             .get(&job.runner)
             .filter(|mount| !mount.cwd.is_empty())
@@ -364,7 +316,7 @@ impl Inner {
             })
     }
 
-    fn fix_card_git(&self, repo: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    fn repo_git_guard(&self, repo: &Path, args: &[&str]) -> Option<Vec<u8>> {
         match std::process::Command::new("git")
             .current_dir(repo)
             .args(args)
@@ -374,156 +326,15 @@ impl Inner {
             Ok(output) => {
                 crate::log_err(
                     &self.data,
-                    &format!(
-                        "修复卡 Git 核验未通过：{}（{}）",
-                        args.join(" "),
-                        output.status
-                    ),
+                    &format!("主仓守卫 Git 核验未通过：{}（{}）", args.join(" "), output.status),
                 );
                 None
             }
             Err(error) => {
-                crate::log_err(&self.data, &format!("修复卡 Git 核验无法执行：{error}"));
+                crate::log_err(&self.data, &format!("主仓守卫 Git 核验无法执行：{error}"));
                 None
             }
         }
-    }
-
-    fn enforce_fix_card_closeout(
-        &mut self,
-        job: &Job,
-        phase: Phase,
-        full: &str,
-        verdict: crate::agent::job_loop::Verdict,
-    ) -> (crate::agent::job_loop::Verdict, bool) {
-        use crate::agent::job_loop::Verdict;
-        if phase != Phase::Done
-            || !is_fix_card_closeout(job)
-            || !matches!(
-                verdict,
-                Verdict::Pass | Verdict::Accept | Verdict::Continue { .. }
-            )
-        {
-            return (verdict, false);
-        }
-        let Some(mut record) = self.task_record_for_gate(job) else {
-            return (verdict, false);
-        };
-        crate::jobs::task::apply_commit_receipt_from_result(&mut record, full);
-        let repo = self.fix_card_repo(job);
-        let receipt = repo
-            .as_ref()
-            .ok_or_else(|| "无法定位执行仓库".to_string())
-            .and_then(|repo| {
-                crate::repo_policy::verify_commit(
-                    repo,
-                    &record.id,
-                    &record.commit_sha,
-                    &record.commit_message,
-                    &record.commit_files,
-                )
-            });
-        if receipt.is_ok() {
-            return (Verdict::Accept, false);
-        }
-        let (task, checkpoint) = match verdict {
-            Verdict::Continue { task, checkpoint } => (task, checkpoint),
-            Verdict::Pass | Verdict::Accept => (
-                fix_card_auto_finalize_prompt(&record.id, &receipt.unwrap_err()),
-                crate::agent::job_loop::Checkpoint::default(),
-            ),
-            other => return (other, false),
-        };
-        let previous = crate::jobs::task::read_log(&self.data, &record.id)
-            .into_iter()
-            .rev()
-            .find(|line| line["event"] == "fix_card_closeout");
-        if previous.is_none() && !task.starts_with("该任务尚未满足“提交并推 main 才算完成”")
-        {
-            return (Verdict::Continue { task, checkpoint }, false);
-        }
-        let mut state: FixCardCloseout = match previous.as_ref() {
-            Some(line) => match serde_json::from_str(line["note"].as_str().unwrap_or("")) {
-                Ok(state) => state,
-                Err(error) => {
-                    self.review_error(&job.asker, &format!("收尾证据记录无法读取：{error}"));
-                    return (
-                        Verdict::Blocked {
-                            reason: format!("收尾证据记录无法读取：{error}"),
-                        },
-                        true,
-                    );
-                }
-            },
-            None => FixCardCloseout::default(),
-        };
-        let mut evidence = Vec::new();
-        if !record.commit_sha.is_empty() {
-            evidence.push(format!("commit:{}", record.commit_sha));
-        }
-        let mut results = record.acceptance_result.clone();
-        if let Ok(Some(reported)) = crate::agent::job_loop::acceptance_results(full) {
-            results.extend(reported);
-        }
-        for result in results {
-            if !result.evidence.trim().is_empty() {
-                evidence.push(
-                    serde_json::json!({
-                        "text": result.text, "result": result.result,
-                        "evidence": result.evidence
-                    })
-                    .to_string(),
-                );
-            }
-        }
-        if let Some(repo) = repo.as_ref() {
-            if let Some(head) = self.fix_card_git(repo, &["rev-parse", "HEAD"]) {
-                evidence.push(format!("head:{}", String::from_utf8_lossy(&head).trim()));
-            }
-            // A changed working tree counts; tool calls and rewritten prose do not.
-            if let Some(diff) = self.fix_card_git(repo, &["diff", "--no-ext-diff", "HEAD", "--"]) {
-                use std::hash::{Hash, Hasher};
-                let mut hash = std::collections::hash_map::DefaultHasher::new();
-                diff.hash(&mut hash);
-                evidence.push(format!("diff:{:x}", hash.finish()));
-            }
-        }
-        if previous.is_none() {
-            state.evidence = evidence;
-        } else {
-            state.observe(evidence);
-        }
-        let note = match serde_json::to_string(&state) {
-            Ok(note) => note,
-            Err(error) => {
-                self.review_error(&job.asker, &format!("收尾证据记录无法序列化：{error}"));
-                return (
-                    Verdict::Blocked {
-                        reason: format!("收尾证据记录无法序列化：{error}"),
-                    },
-                    true,
-                );
-            }
-        };
-        crate::jobs::task::append_log(
-            &self.data,
-            &record.id,
-            "fix_card_closeout",
-            None,
-            &job.id,
-            &note,
-        );
-        if state.unchanged_passes >= 2 {
-            return (Verdict::Blocked {
-                reason: "停止自动续跑：修复卡收尾连续两次没有新证据（无新提交、无新测试结果、无新改动），保留原验收与未完成事项。".into(),
-            }, true);
-        }
-        let task = if previous.is_some() {
-            format!("沿用已下发的收尾规则，不重复模板。当前缺项：{}。仅补充新提交、测试结果或实际改动证据；无新证据不得重复续跑。", task.lines().next().unwrap_or("原验收尚未通过"))
-        } else {
-            task
-        };
-        (Verdict::Continue { task, checkpoint }, false)
     }
 
     fn task_inflight_alive(&self, task_id: &str, device: Option<&str>) -> bool {
@@ -3360,13 +3171,10 @@ impl Inner {
             job.task = false;
         }
         let verdict = self.enforce_completion_gate(&job, phase, &full, verdict);
-        let (verdict, closeout_blocked) =
-            self.enforce_fix_card_closeout(&job, phase, &full, verdict);
         let (verdict, question) = if matches!(
             verdict,
             crate::agent::job_loop::Verdict::Blocked { .. }
         ) && job.review_of.is_empty()
-            && !closeout_blocked
         {
             match crate::agent::job_loop::question(&full) {
                 Ok(Some(question)) => (verdict, Some(question)),
@@ -3544,23 +3352,9 @@ impl Inner {
                             &format!("检测到待决，已停止同链 {} 条在途任务", cancelled),
                         );
                     }
-                    // This is an automatic stop, not an unanswered user decision.
-                    if closeout_blocked {
-                        if let Some(mut record) = crate::jobs::task::load(&self.data, &task_id) {
-                            record.status = crate::jobs::task::TaskStatus::Blocked;
-                            record.result = reason.clone();
-                            record.pending.clear();
-                            if let Err(error) = crate::jobs::task::save(&self.data, &record) {
-                                self.review_error(
-                                    &job.asker,
-                                    &format!("收尾空转阻断保存失败：{error}"),
-                                );
-                            }
-                        }
-                    }
                 }
                 // 评审自身卡住不再二次 queue_review，避免 review→blocked→review 闭环。
-                if job.review_of.is_empty() && !closeout_blocked {
+                if job.review_of.is_empty() {
                     self.queue_review(&job, Phase::Blocked, &full);
                 }
                 self.ack_review(&job);
@@ -3593,55 +3387,6 @@ impl Inner {
             return verdict;
         }
         let record = self.task_record_for_gate(job);
-        let mut completion_probe = record.clone();
-        if let Some(probe) = completion_probe.as_mut() {
-            if probe.goal != job.goal {
-                probe.goal = job.goal.clone();
-            }
-            crate::jobs::task::apply_commit_receipt_from_result(probe, full);
-        }
-        if job.edit
-            && job.rumi
-            && !job.chat
-            && super::scheduler::is_rumi_repo_edit_request(&job.goal)
-            && job.review_of.is_empty()
-            && job.goal.contains("【修复卡】")
-        {
-            let task_id = crate::jobs::task::owner(&self.data, &job.id).unwrap_or_else(|| {
-                completion_probe
-                    .as_ref()
-                    .map(|probe| probe.id.clone())
-                    .unwrap_or_else(|| job.id.clone())
-            });
-            let (commit_sha, commit_files, commit_message) = completion_probe
-                .as_ref()
-                .map(|probe| {
-                    (
-                        probe.commit_sha.trim().to_string(),
-                        probe.commit_files.clone(),
-                        probe.commit_message.trim().to_string(),
-                    )
-                })
-                .unwrap_or_default();
-            if commit_sha.is_empty() || commit_files.is_empty() {
-                return crate::agent::job_loop::Verdict::Continue {
-                    task: fix_card_auto_finalize_prompt(
-                        &task_id,
-                        crate::jobs::task::FIX_CARD_MISSING_COMMIT_RECEIPT_ERROR,
-                    ),
-                    checkpoint: crate::agent::job_loop::Checkpoint::default(),
-                };
-            }
-            if commit_message.is_empty() || !commit_message.contains(&task_id) {
-                return crate::agent::job_loop::Verdict::Continue {
-                    task: fix_card_auto_finalize_prompt(
-                        &task_id,
-                        crate::jobs::task::FIX_CARD_MISSING_TASK_ID_IN_COMMIT_MESSAGE_ERROR,
-                    ),
-                    checkpoint: crate::agent::job_loop::Checkpoint::default(),
-                };
-            }
-        }
         let implementation = record
             .as_ref()
             .is_some_and(|rec| rec.kind == crate::jobs::task::TaskKind::Planned)
@@ -4362,7 +4107,7 @@ pub(super) fn handoff_prompt(
 ) -> String {
     let mut out = task.trim().to_string();
     out.push_str(&format!(
-        "\n\n---\n来源任务：{source_id}（来自 {sender}）\n回溯全文：rumi jobs show {source_id}"
+        "\n\n---\n来源任务：{source_id}（来自 {sender}）\n回溯全文：rumi task show {source_id}"
     ));
     let original = source_text.trim();
     if !original.is_empty() && original != task.trim() {

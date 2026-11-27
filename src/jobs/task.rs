@@ -321,7 +321,7 @@ fn auto_register_external_links(rec: &mut TaskRecord, ev: &JobEvent) {
             rumi_core::protocol::TaskExternalLink {
                 kind: "llm".into(),
                 r#ref: reference,
-                open: format!("rumi jobs show {}", ev.id),
+                open: format!("rumi task show {}", ev.id),
                 label: "LLM 续看".into(),
             },
         );
@@ -526,10 +526,6 @@ struct CommitReceipt {
     message: String,
 }
 
-pub(crate) const FIX_CARD_MISSING_COMMIT_RECEIPT_ERROR: &str =
-    "修复卡缺少提交 sha/文件清单回写，不能标记完成";
-pub(crate) const FIX_CARD_MISSING_TASK_ID_IN_COMMIT_MESSAGE_ERROR: &str =
-    "修复卡提交信息需包含任务卡号，不能标记完成";
 const WRITEBACK_ERROR_NOTE_PREFIX: &str = "证据回写失败：";
 
 fn parse_commit_receipt(result: &str) -> Option<CommitReceipt> {
@@ -1418,8 +1414,7 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
         .filter(|check| !check.trim().is_empty())
         .map(|check| check.trim())
         .collect();
-    let is_fix_card = rec.goal.contains("【修复卡】");
-    if checks.is_empty() && !is_fix_card {
+    if checks.is_empty() {
         return None;
     }
     for check in &checks {
@@ -1443,14 +1438,6 @@ pub fn completion_error(rec: &TaskRecord) -> Option<&'static str> {
         .any(|result| !checks.iter().any(|check| *check == result.text.trim()))
     {
         return Some("验收回报包含未约定依据，不能标记完成");
-    }
-    if is_fix_card {
-        if rec.commit_sha.is_empty() || rec.commit_files.is_empty() {
-            return Some(FIX_CARD_MISSING_COMMIT_RECEIPT_ERROR);
-        }
-        if rec.commit_message.trim().is_empty() || !rec.commit_message.contains(&rec.id) {
-            return Some(FIX_CARD_MISSING_TASK_ID_IN_COMMIT_MESSAGE_ERROR);
-        }
     }
     None
 }

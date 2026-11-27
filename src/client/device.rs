@@ -799,6 +799,9 @@ pub(crate) fn mcp_config_path(data: &Path) -> PathBuf {
 
 pub(crate) fn prepare_mcp_config(data: &Path) -> Result<Option<String>, String> {
     let target = mcp_config_path(data);
+    if target.is_file() {
+        return read_mcp_config_file(&target).map(Some);
+    }
     let source = std::env::var_os("RUMI_MCP_CONFIG")
         .map(PathBuf::from)
         .filter(|path| path.is_file())
@@ -813,18 +816,15 @@ pub(crate) fn prepare_mcp_config(data: &Path) -> Result<Option<String>, String> 
         save_mcp_config(data, &config)?;
         return Ok(Some(config));
     }
-    if target.is_file() {
-        return read_mcp_config_file(&target).map(Some);
-    }
     Ok(None)
 }
 
 pub(crate) fn save_mcp_config(data: &Path, config: &str) -> Result<(), String> {
-    validate_mcp_config(config)?;
+    let normalized = normalize_mcp_config(config)?;
     std::fs::create_dir_all(data).map_err(|e| format!("创建 MCP 配置目录失败: {e}"))?;
     let path = mcp_config_path(data);
     let tmp = data.join("mcp.json.tmp");
-    std::fs::write(&tmp, config).map_err(|e| format!("写入 MCP 配置失败: {e}"))?;
+    std::fs::write(&tmp, normalized).map_err(|e| format!("写入 MCP 配置失败: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -838,17 +838,63 @@ pub(crate) fn save_mcp_config(data: &Path, config: &str) -> Result<(), String> {
 }
 
 pub(crate) fn apply_mcp_config(data: &Path, config: Option<&str>) -> Result<(), String> {
-    match config {
-        Some(config) => save_mcp_config(data, config),
-        None => {
-            let path = mcp_config_path(data);
-            match std::fs::remove_file(path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(format!("清理 MCP 配置失败: {error}")),
-            }
-        }
+    let _ = data;
+    if let Some(config) = config {
+        validate_mcp_config(config)?;
     }
+    Ok(())
+}
+
+pub(crate) fn import_mcp_config_if_missing(data: &Path, config: &str) -> Result<bool, String> {
+    if mcp_config_path(data).is_file() {
+        return Ok(false);
+    }
+    save_mcp_config(data, config)?;
+    Ok(true)
+}
+
+fn normalize_mcp_config(config: &str) -> Result<String, String> {
+    if config.len() > 1024 * 1024 {
+        return Err("MCP 配置超过 1 MiB 限制".into());
+    }
+    let mut value: serde_json::Value =
+        serde_json::from_str(config).map_err(|_| "MCP 配置 JSON 不合法".to_string())?;
+    let Some(root) = value.as_object_mut() else {
+        return Err("MCP 配置必须是 JSON 对象".into());
+    };
+    let key = if root.contains_key("mcpServers") {
+        "mcpServers"
+    } else if root.contains_key("servers") {
+        "servers"
+    } else {
+        return Err("MCP 配置缺少 mcpServers/servers 对象".into());
+    };
+    let Some(servers) = root.get_mut(key).and_then(serde_json::Value::as_object_mut) else {
+        return Err("MCP 配置缺少 mcpServers/servers 对象".into());
+    };
+    for server in servers.values_mut() {
+        let Some(item) = server.as_object_mut() else {
+            continue;
+        };
+        let disabled = item
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .is_some_and(|enabled| !enabled)
+            || item
+                .get("disabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+        if disabled {
+            item.insert("disabled".into(), serde_json::Value::Bool(true));
+        }
+        item.remove("enabled");
+    }
+    serde_json::to_string(&value).map_err(|error| format!("MCP 配置序列化失败: {error}"))
+}
+
+fn validate_mcp_config(config: &str) -> Result<(), String> {
+    let _ = normalize_mcp_config(config)?;
+    Ok(())
 }
 
 fn read_mcp_config_file(path: &Path) -> Result<String, String> {
@@ -856,25 +902,6 @@ fn read_mcp_config_file(path: &Path) -> Result<String, String> {
         std::fs::read_to_string(path).map_err(|e| format!("读取 MCP 配置失败: {}", e.kind()))?;
     validate_mcp_config(&config)?;
     Ok(config)
-}
-
-fn validate_mcp_config(config: &str) -> Result<(), String> {
-    if config.len() > 1024 * 1024 {
-        return Err("MCP 配置超过 1 MiB 限制".into());
-    }
-    let value: serde_json::Value =
-        serde_json::from_str(config).map_err(|_| "MCP 配置 JSON 不合法".to_string())?;
-    let Some(object) = value.as_object() else {
-        return Err("MCP 配置必须是 JSON 对象".into());
-    };
-    if !object
-        .get("mcpServers")
-        .or_else(|| object.get("servers"))
-        .is_some_and(serde_json::Value::is_object)
-    {
-        return Err("MCP 配置缺少 mcpServers/servers 对象".into());
-    }
-    Ok(())
 }
 
 pub(crate) fn managed_mcp_config_path() -> Option<PathBuf> {
@@ -962,7 +989,6 @@ fn normalize_roles(
     out
 }
 
-
 fn normalize_mcp_server_list(servers: Vec<String>) -> Vec<String> {
     let mut unique = BTreeSet::new();
     for server in servers {
@@ -991,4 +1017,96 @@ fn normalize_mcp_servers(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ENABLED_CONFIG: &str =
+        r#"{"mcpServers":{"fictional-weather":{"command":"node","args":["server.js"]}}}"#;
+    const DISABLED_CONFIG: &str = r#"{"mcpServers":{"fictional-weather":{"disabled":true,"command":"node","args":["server.js"]}}}"#;
+
+    struct EnvGuard {
+        key: &'static str,
+        old: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &Path) -> Self {
+            let old = std::env::var_os(key);
+            // SAFETY: tests run with --test-threads=1 in this task.
+            unsafe { std::env::set_var(key, value) };
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(value) = self.old.take() {
+                // SAFETY: tests run with --test-threads=1 in this task.
+                unsafe { std::env::set_var(self.key, value) };
+            } else {
+                // SAFETY: tests run with --test-threads=1 in this task.
+                unsafe { std::env::remove_var(self.key) };
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_and_sync_do_not_reenable_disabled_local_config() {
+        let data = crate::test_util::scratch();
+        save_mcp_config(&data, DISABLED_CONFIG).expect("seed local mcp.json");
+        let source = data.join("from-env.json");
+        std::fs::write(&source, ENABLED_CONFIG).expect("write source config");
+        let fake_home = data.join("fake-home");
+        std::fs::create_dir_all(fake_home.join(".copilot")).expect("create fake home");
+        std::fs::write(fake_home.join(".copilot/mcp-config.json"), ENABLED_CONFIG)
+            .expect("write fake home config");
+        let _env = EnvGuard::set("RUMI_MCP_CONFIG", &source);
+        let _home = EnvGuard::set("HOME", &fake_home);
+
+        let prepared = prepare_mcp_config(&data).expect("prepare config");
+        assert_eq!(
+            prepared.as_deref().and_then(disabled_flag),
+            Some(true),
+            "prepare should keep local authority"
+        );
+
+        import_mcp_config_if_missing(&data, ENABLED_CONFIG).expect("import from hub");
+        apply_mcp_config(&data, Some(ENABLED_CONFIG)).expect("apply task config");
+
+        let final_config =
+            std::fs::read_to_string(mcp_config_path(&data)).expect("read local authority");
+        assert_eq!(disabled_flag(&final_config), Some(true));
+    }
+
+    #[test]
+    fn save_normalizes_enabled_false_to_disabled_true() {
+        let data = crate::test_util::scratch();
+        save_mcp_config(
+            &data,
+            r#"{"mcpServers":{"fictional-maps":{"enabled":false,"command":"node"}}}"#,
+        )
+        .expect("save config");
+        let saved = std::fs::read_to_string(mcp_config_path(&data)).expect("read saved config");
+        let server = serde_json::from_str::<serde_json::Value>(&saved)
+            .expect("valid json")
+            .pointer("/mcpServers/fictional-maps")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .expect("server object");
+        assert_eq!(
+            server.get("disabled").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert!(!server.contains_key("enabled"));
+    }
+
+    fn disabled_flag(config: &str) -> Option<bool> {
+        serde_json::from_str::<serde_json::Value>(config)
+            .ok()?
+            .pointer("/mcpServers/fictional-weather/disabled")
+            .and_then(serde_json::Value::as_bool)
+    }
 }

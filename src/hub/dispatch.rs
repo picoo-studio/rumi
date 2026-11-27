@@ -98,7 +98,8 @@ impl Inner {
                 if mounted_device != &device || !name.eq_ignore_ascii_case(&agent) {
                     return None;
                 }
-                let Some((target_owner, _, _)) = rumi_core::protocol::device_agent_parts(runner) else {
+                let Some((target_owner, _, _)) = rumi_core::protocol::device_agent_parts(runner)
+                else {
                     return None;
                 };
                 if target_owner != "*" && !owner.eq_ignore_ascii_case(&target_owner) {
@@ -399,7 +400,8 @@ impl Inner {
     }
 
     fn reroute_offline_repository_job(&mut self, job: &Job, timeout_ms: u64) {
-        let Some((_, original_device, agent)) = rumi_core::protocol::device_agent_parts(&job.runner)
+        let Some((_, original_device, agent)) =
+            rumi_core::protocol::device_agent_parts(&job.runner)
         else {
             return;
         };
@@ -412,7 +414,8 @@ impl Inner {
                 let (owner, device, name) = rumi_core::protocol::device_agent_parts(&row.name)?;
                 if device == original_device
                     || !(name == agent
-                        || rumi_core::protocol::is_rumi(&name) && rumi_core::protocol::is_rumi(&agent))
+                        || rumi_core::protocol::is_rumi(&name)
+                            && rumi_core::protocol::is_rumi(&agent))
                 {
                     return None;
                 }
@@ -471,7 +474,12 @@ impl Inner {
         self.note_fallback_reason(&job.id, &reason);
     }
 
-    fn submit_task_answer(&mut self, name: &str, who: &str, answer: rumi_core::protocol::TaskAnswer) {
+    fn submit_task_answer(
+        &mut self,
+        name: &str,
+        who: &str,
+        answer: rumi_core::protocol::TaskAnswer,
+    ) {
         let reply = self.answer_task(who, &answer);
         self.send_to(
             name,
@@ -956,7 +964,7 @@ impl Inner {
                     text,
                     runner,
                     to,
-                    true,
+                    false,
                     0,
                     Vec::new(),
                     Vec::new(),
@@ -1378,6 +1386,7 @@ impl Inner {
 
     fn sync_mcp_config(&mut self, name: &str, config: Option<String>) {
         let person = self.person_of(name);
+        let mut changed = false;
         if let Some(config) = config {
             let valid = config.len() <= 1024 * 1024
                 && serde_json::from_str::<serde_json::Value>(&config)
@@ -1399,6 +1408,11 @@ impl Inner {
                 return;
             }
             self.mcp_configs.insert(person.clone(), config);
+            changed = true;
+        } else if self.mcp_configs.remove(&person).is_some() {
+            changed = true;
+        }
+        if changed {
             if let Err(error) = super::save_mcp_configs(&self.data, &self.mcp_configs) {
                 crate::log_err(&self.data, &format!("MCP 配置保存失败: {error}"));
                 self.send_to(
@@ -2038,7 +2052,8 @@ impl Inner {
         if let Some(mounted) = self.resolve_explicit_mount_runner(explicit, None)? {
             return Ok(mounted);
         }
-        if let Some((owner, device, agent)) = explicit.and_then(rumi_core::protocol::device_agent_parts)
+        if let Some((owner, device, agent)) =
+            explicit.and_then(rumi_core::protocol::device_agent_parts)
         {
             if owner == "*" {
                 return self.resolve_device_runner(&device, &agent);
@@ -2110,7 +2125,9 @@ impl Inner {
     ) -> Result<String, String> {
         let explicit = explicit.map(str::trim);
         if explicit.is_some_and(|name| {
-            !name.contains('/') && !rumi_core::protocol::is_rumi(name) && self.mounts.contains_key(name)
+            !name.contains('/')
+                && !rumi_core::protocol::is_rumi(name)
+                && self.mounts.contains_key(name)
         }) {
             let identity = match self.link_device_hint(host, text)? {
                 Some(device) => Some(device),

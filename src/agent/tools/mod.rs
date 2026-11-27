@@ -11,6 +11,7 @@
 pub(crate) mod aide;
 pub(crate) mod assign;
 pub(crate) mod devices;
+pub(crate) mod list;
 pub(crate) mod plan;
 pub(crate) mod reach;
 pub(crate) mod tailscale;
@@ -248,7 +249,12 @@ fn coding_tools_for(
         policy,
         shell_timeout,
     );
-    push_coding_tool(&mut tools, rig_tools::List { root }, policy, shell_timeout);
+    push_coding_tool(
+        &mut tools,
+        list::BoundedList { root },
+        policy,
+        shell_timeout,
+    );
     let mut shell = rig_tools::Shell::default();
     if let Some(cwd) = cwd {
         shell.launcher.cwd = Some(cwd.to_path_buf());
