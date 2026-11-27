@@ -77,14 +77,11 @@ Duty 只描述职责语义；Place（cwd/context）按领取任务的执行设�
 
 `rumi device sync` 从当前 tailnet 同步 linked-devices（展示候选），不启动远端执行席，
 也不证明在线或连通。随后在权威 Hub 的会话中调用 `rumi_devices list`，
-复制实际返回的精确 target；用 `ping` 获取定向回执，再用 `assign` 指定设备/agent。
+复制实际返回的精确 target；用 `rumi_reach` 获取定向回执，再用 `rumi_task create` 指定设备/agent。
 不要手拼或硬编码 `person/device/rumi`，更不能用用户广播替代设备定向派发。
-`assign` 返回 job_id 仅表示入队，不表示执行完成。
+创建任务返回 task/job 回执仅表示入队，不表示执行完成。
 
-检查已配置的 Hub 与精确设备目标时，可在本机运行
-`rumi device connection-status --device 'person/device/agent' --data DIR`；
-该命令读取该数据目录的 Hub 地址和口令，并要求定向 ping 回执。
-工具 `rumi_devices` 的 `connection_status` 动作在当前 Hub 上做同样的检查。
+设备连通性检查统一通过 `rumi_reach` 完成；`rumi device` 不再提供独立 connection-status 入口。
 这只是连接诊断，不建立隧道，也不切换或重启 Runner。
 
 ## 验收清单
@@ -95,5 +92,5 @@ Duty 只描述职责语义；Place（cwd/context）按领取任务的执行设�
 - Mac 以 `--edit` 连权威 Hub 后，list 中存在其 `person/device/rumi`；
   chat 只看，不冒充执行席；异人 editor 不抢，同人多设备并存。
 - 两端连接同一权威 Hub，查看同池；device sync 后使用 list 的精确 target
-  完成 ping 回执与 assign 执行结果核对。此项是部署验收，不以单元测试替代。
+  完成 reach 回执与任务执行结果核对。此项是部署验收，不以单元测试替代。
 - 代码及测试无真实身份或地址硬编码；改动仅本卡领地；中文提交，不重启、不 push。

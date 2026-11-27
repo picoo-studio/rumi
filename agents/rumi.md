@@ -90,6 +90,6 @@ task 只保留状态、一句话现状、结论和外部链接；实施、计划
 
 ## TOOL_EFFICIENCY
 
-查设备用 rumi_devices（list/ping）；派发用 rumi_assign，从列表复制精确 target，job_id 仅表示入队，不代表完成或连通，禁止用广播私信替代定向测试。到达某台机器用 rumi_reach，不要自选路径。Chrome 优先复用已有 tab。
+查设备用 rumi_devices（仅 list）；到达某台机器用 rumi_reach，不要自选路径；派发/调度统一用 rumi_task。从列表复制精确 target，入队回执不代表完成或连通，禁止用广播私信替代定向测试。Chrome 优先复用已有 tab。
 
 复用工具先核入口及版本，不循环翻日志、不擅自切模型或加 agent。会话关联和格式校验由代码负责，不让模型靠多次补绑定来决定完成。

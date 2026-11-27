@@ -134,7 +134,7 @@
 | 207 | 单行进度、取证阶段、终稿、Changes、保密 | 保留为模型指引 | PROGRESS 唯一版本 |
 | 211 | 一个不确定性、最短路径、并行/连续合并、失败停核 | 保留为模型指引 | EXECUTION |
 | 213 | 两败换路、有界等待、超时核副作用、大输出落盘 | 保留为模型指引 | EXECUTION；脚本错误传播留 TOOL_EFFICIENCY |
-| 217 | 设备 list/ping，精确 target，assign 非完成，禁广播 | 保留为模型指引 | TOOL_EFFICIENCY；设备工具能约束参数，不能证明模型没另用其他工具 |
+| 217 | 设备仅 list，reach 探针，task 派发，入队非完成，禁广播 | 保留为模型指引 | TOOL_EFFICIENCY；工具层仅能约束入口，不能证明模型没另用其他工具 |
 | 219 | Chrome 复用 tab | 保留为模型指引 | TOOL_EFFICIENCY |
 | 221 | 减少往返但不降标准，一次一个阶段 | 删除（重复或过时） | EXECUTION 合并 |
 | 223 | 复用入口/版本，一次定向查找后建最小工具 | 保留为模型指引 | TOOL_EFFICIENCY |

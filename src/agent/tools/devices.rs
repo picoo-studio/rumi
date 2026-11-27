@@ -141,22 +141,6 @@ fn request_with_route(args: DeviceArgs) -> Result<Value, String> {
     }
 }
 
-pub(crate) fn connection_status(data: &std::path::Path, target: &str) -> Result<Value, String> {
-    if target.trim().is_empty() {
-        return Err("连接状态需要从设备列表取得精确 target".into());
-    }
-    let result = request_from_data(
-        data,
-        DeviceArgs {
-            action: DeviceAction::Ping,
-            target: target.into(),
-            text: String::new(),
-        },
-        String::new(),
-    )?;
-    Ok(json!({"hub_authenticated":true,"device":result}))
-}
-
 pub(crate) fn device_status(data: &std::path::Path, target: &str) -> Result<Value, String> {
     let mut result = request_from_data(
         data,

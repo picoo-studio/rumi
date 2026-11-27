@@ -835,9 +835,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
                         发布指定 agent 规则
   rumi device sync      从 Tailscale 同步设备到 rumi 配置
   rumi device list      查看设备配置与 roles
-  rumi device status    查看 Hub 汇总的源码、release 与进程状态
-  rumi device connection-status --device TARGET [--data DIR]
-                        验证已配置 Hub 的认证及目标设备回执
+  rumi device status    查看 Hub 汇总的源码、release 与进程状态（可加 --device）
   rumi device tunnel-connect --device TARGET --local-port PORT --remote-port PORT [--data DIR]
   rumi device tunnel-status [--data DIR]
   rumi device role ...  设置设备通用职能标签

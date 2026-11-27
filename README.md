@@ -75,7 +75,7 @@ rumi jobs               # 任务历史
 rumi aide sessions      # AIDE 会话列表
 rumi aide show ID       # AIDE 会话详情
 rumi notify test        # 测试 webhook
-rumi devices list       # 设备列表（via rumi_devices 工具）
+rumi device list        # 设备列表
 ```
 
 ## 开发

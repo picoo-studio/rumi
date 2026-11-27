@@ -117,7 +117,7 @@ pub(crate) fn entry(args: &[String]) -> i32 {
             }
             0
         }
-        "status" | "connection-status" => {
+        "status" => {
             if !role.is_empty()
                 || !roles.is_empty()
                 || local_port.is_some()
@@ -127,11 +127,7 @@ pub(crate) fn entry(args: &[String]) -> i32 {
                 return 1;
             }
             let dir = crate::cli::data_dir(data.as_deref());
-            let result = if action == "status" {
-                crate::agent::tools::devices::device_status(&dir, &device)
-            } else {
-                crate::agent::tools::devices::connection_status(&dir, &device)
-            };
+            let result = crate::agent::tools::devices::device_status(&dir, &device);
             match result {
                 Ok(result) => {
                     println!("{result}");
@@ -257,7 +253,7 @@ pub(crate) fn entry(args: &[String]) -> i32 {
         }
         _ => {
             eprintln!(
-                "用法: rumi device sync [--data DIR]\n      rumi device list [--data DIR]\n      rumi device connection-status --device TARGET [--data DIR]\n      rumi device tunnel-connect --device TARGET --local-port PORT --remote-port PORT [--data DIR]\n      rumi device tunnel-status [--data DIR]\n      rumi device role <set|add|remove> ..."
+                "用法: rumi device sync [--data DIR]\n      rumi device list [--data DIR]\n      rumi device status [--device TARGET] [--data DIR]\n      rumi device tunnel-connect --device TARGET --local-port PORT --remote-port PORT [--data DIR]\n      rumi device tunnel-status [--data DIR]\n      rumi device role <set|add|remove> ..."
             );
             1
         }
