@@ -2,9 +2,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(crate) fn is_repository_card(text: &str) -> bool {
-    ["【修复卡】", "【代码修改卡】"]
-        .iter()
-        .any(|header| text.trim_start().starts_with(header))
+    let _ = text;
+    false
 }
 
 pub(crate) fn task_branch(task_id: &str) -> String {
@@ -18,16 +17,8 @@ pub(crate) fn task_id_from_state(state: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn is_repository_card_state(state: Option<&str>) -> bool {
-    let Some(state) = state else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(state) else {
-        return false;
-    };
-    ["goal", "original_request", "task", "title"]
-        .iter()
-        .filter_map(|field| value[*field].as_str())
-        .any(is_repository_card)
+    let _ = state;
+    false
 }
 
 pub(crate) fn task_worktree_path(repo_root: &Path, task_id: &str) -> Result<PathBuf, String> {
@@ -609,6 +600,15 @@ mod tests {
         let other = Fixture::new();
         assert_ne!(target, cargo_target_dir(&other.repo, &home, None).unwrap());
         assert!(task_worktree_path(&f.repo, "../escape").is_err());
+    }
+
+    #[test]
+    fn repository_card_headers_no_longer_trigger_policy() {
+        assert!(!is_repository_card("【修复卡】fictional"));
+        assert!(!is_repository_card("【代码修改卡】fictional"));
+        assert!(!is_repository_card_state(Some(
+            r#"{"goal":"【修复卡】fictional"}"#
+        )));
     }
 
     #[test]
