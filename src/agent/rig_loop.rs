@@ -313,12 +313,27 @@ async fn handle_unknown_tool_call(
     let PromptError::UnknownToolCall { tool_name, .. } = error else {
         return None;
     };
+    let session_decision = crate::agent::tool_auth::decision(history_key, tool_name);
     let policy = crate::agent::perm::load(crate::data_dir());
     let exists_in_rmcp = rmcp.has_tool(tool_name);
+    if exists_in_rmcp {
+        if session_decision == Some(crate::agent::tool_auth::SessionDecision::Deny) {
+            return Some(UnknownToolNext::RetryWithFeedback(format!(
+                "用户已在本会话拒绝加载 `{tool_name}`，请不要调用它；在不使用该工具的前提下继续回答。"
+            )));
+        }
+        crate::agent::tool_auth::remember(
+            history_key,
+            tool_name,
+            crate::agent::tool_auth::SessionDecision::Allow,
+        );
+        session_tools.insert(tool_name.clone());
+        return Some(UnknownToolNext::ReloadTools);
+    }
     let state = classify_unknown_tool(
-        policy.allow(tool_name) || exists_in_rmcp,
-        crate::agent::tools::tool_exists_in_system(tool_name) || exists_in_rmcp,
-        crate::agent::tool_auth::decision(history_key, tool_name),
+        policy.allow(tool_name),
+        crate::agent::tools::tool_exists_in_system(tool_name),
+        session_decision,
     );
     match state {
         UnknownToolState::DeniedByPolicy => Some(UnknownToolNext::RetryWithFeedback(format!(
@@ -734,13 +749,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_tool_is_discoverable_without_schema_then_loadable_on_demand() {
+    async fn indexed_mcp_tool_loads_without_tool_auth_prompt() {
         crate::agent::tool_auth::clear_all();
-        crate::agent::tool_auth::remember(
-            "room",
-            "mcp_fictional_weather_forecast",
-            SessionDecision::Allow,
-        );
         let opts = test_opts();
         let (_tx, mut cancel) = watch::channel(false);
         let mut session_tools = HashSet::new();
@@ -779,6 +789,10 @@ mod tests {
         .await;
         assert_eq!(next, Some(UnknownToolNext::ReloadTools));
         assert!(session_tools.contains("mcp_fictional_weather_forecast"));
+        assert_eq!(
+            crate::agent::tool_auth::decision("room", "mcp_fictional_weather_forecast"),
+            Some(SessionDecision::Allow)
+        );
         let active = rmcp.active_tools(&session_tools);
         assert_eq!(active.len(), 1);
         let output = active[0]
@@ -789,7 +803,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_mcp_server_cannot_be_loaded_on_demand() {
+    async fn indexed_mcp_tool_stays_blocked_after_session_deny() {
+        crate::agent::tool_auth::clear_all();
+        crate::agent::tool_auth::remember(
+            "room",
+            "mcp_fictional_weather_forecast",
+            SessionDecision::Deny,
+        );
+        let opts = test_opts();
+        let (_tx, mut cancel) = watch::channel(false);
+        let mut session_tools = HashSet::new();
+        let rmcp = Loaded {
+            tools: Vec::new(),
+            index: vec![IndexedTool {
+                server: "fictional-weather".into(),
+                name: "mcp_fictional_weather_forecast".into(),
+                description: "fictional forecast".into(),
+            }],
+            connections: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let next = handle_unknown_tool_call(
+            &unknown_error("mcp_fictional_weather_forecast"),
+            &opts,
+            &mut cancel,
+            "room",
+            &mut session_tools,
+            &rmcp,
+        )
+        .await;
+        let Some(UnknownToolNext::RetryWithFeedback(feedback)) = next else {
+            panic!("expected retry feedback");
+        };
+        assert!(feedback.contains("本会话拒绝"));
+        assert!(!session_tools.contains("mcp_fictional_weather_forecast"));
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_outside_index_cannot_be_loaded_on_demand() {
         crate::agent::tool_auth::clear_all();
         let opts = test_opts();
         let (_tx, mut cancel) = watch::channel(false);
