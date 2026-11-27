@@ -279,6 +279,10 @@ fn push_record(
     {
         let mut spans = Vec::new();
         if index == 0 && stop {
+            let name_at = indent.saturating_sub(1);
+            if name_at > 0 {
+                spans.push(Span::raw(" ".repeat(name_at)));
+            }
             spans.push(Span::styled(
                 "X ",
                 Style::default()
