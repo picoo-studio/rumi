@@ -62,7 +62,6 @@ pub(super) fn sample() -> UiState {
         comp_key: String::new(),
         stop_queued: false,
         stop_side: false,
-        ctrl_c_armed_at: None,
         want_restart: false,
         want_reload: false,
         want_update: false,

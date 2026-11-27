@@ -141,7 +141,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         comp_key: String::new(),
         stop_queued: false,
         stop_side: false,
-        ctrl_c_armed_at: None,
         want_restart: false,
         want_reload: false,
         want_update: false,
@@ -612,6 +611,19 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     }
                 } else {
                     if let ServerMsg::Cancel { ref job_id } = msg {
+                        if let Some(job) = cancel_queued(&mut queue, job_id) {
+                            ui.queued = queue.len();
+                            match &net_tx {
+                                Some(net) => {
+                                    if let Err(error) =
+                                        net.send(prog(&job, Phase::Error, STOPPED.into())).await
+                                    {
+                                        ui.toast = format!("排队停止结果发送失败: {error}");
+                                    }
+                                }
+                                None => ui.toast = "未连接，排队停止结果未发送".into(),
+                            }
+                        }
                         for slot in [&inflight, &side].into_iter().flatten() {
                             if slot.job.job_id == *job_id {
                                 let _ = slot.cancel.send(true);
@@ -647,6 +659,7 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                     }
                     let joined = matches!(msg, ServerMsg::Ok { .. });
                     apply_server(&mut ui, msg);
+                    base_commands::send_pending_stop(&mut ui, net_tx.as_ref());
                     if joined {
                         if let Some(net) = &net_tx {
                             let snapshot = crate::client::device::local_update_snapshot();

@@ -8,6 +8,13 @@ pub(super) fn stop_job(inflight: &mut Option<Inflight>) {
     }
 }
 
+pub(super) fn cancel_queued(queue: &mut VecDeque<JobReq>, id: &str) -> Option<JobReq> {
+    let index = queue
+        .iter()
+        .position(|job| !job.reissue && job.job_id == id)?;
+    queue.remove(index)
+}
+
 pub(super) fn drop_cleared_work(
     inflight: &mut Option<Inflight>,
     side: &mut Option<Inflight>,
@@ -266,6 +273,7 @@ pub(super) fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String>
     if job.text.trim().is_empty() {
         return Err("任务内容是空的".into());
     }
+
     if job.asker != name {
         return Err("不是你发起的，需要对方重试".into());
     }
@@ -326,5 +334,49 @@ pub(super) fn reissue_msg(job: &JobReq, name: &str) -> Result<ClientMsg, String>
                 id: String::new(),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(id: &str, reissue: bool) -> JobReq {
+        JobReq {
+            job_id: id.into(),
+            runner: String::new(),
+            scope: Scope::Room,
+            asker: String::new(),
+            to: None,
+            text: String::new(),
+            mcp_config: None,
+            images: vec![],
+            transcript: vec![],
+            edit: false,
+            rumi: false,
+            review: false,
+            reissue,
+            voice: String::new(),
+            prior: String::new(),
+            duty: String::new(),
+            chat: false,
+            task: false,
+            foreground: false,
+            context_state: None,
+            execution_device: String::new(),
+            execution_role: String::new(),
+        }
+    }
+
+    #[test]
+    fn cancel_removes_only_the_matching_live_queued_job() {
+        let mut queue = VecDeque::from([job("other", false), job("target", false), job("", true)]);
+        assert_eq!(
+            cancel_queued(&mut queue, "target").unwrap().job_id,
+            "target"
+        );
+        assert_eq!(queue.len(), 2);
+        assert!(cancel_queued(&mut queue, "").is_none());
+        assert_eq!(queue.front().unwrap().job_id, "other");
     }
 }

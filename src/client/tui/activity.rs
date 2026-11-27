@@ -14,6 +14,8 @@ pub(super) struct Submission {
     id: Option<String>,
     active_job: Option<String>,
     settled_jobs: Vec<String>,
+    stop_requested: bool,
+    stop_sent: bool,
 }
 
 pub(super) fn message_id() -> String {
@@ -57,6 +59,8 @@ pub(super) fn sending(ui: &mut UiState, text: &str, room: bool, id: &str) {
         id: None,
         active_job: None,
         settled_jobs: Vec::new(),
+        stop_requested: false,
+        stop_sent: false,
     });
 }
 
@@ -90,6 +94,9 @@ pub(super) fn sync_submission(ui: &mut UiState) {
     });
     let active_terminal = ui.progress.submission.as_ref().and_then(|submission| {
         submission.active_job.as_deref().and_then(|job_id| {
+            if !job_matches_submission(ui, submission, job_id) {
+                return None;
+            }
             ui.bubbles.iter().rev().find(|bubble| {
                 bubble.kind != Kind::Human
                     && bubble.scope == submission.scope
@@ -140,6 +147,11 @@ pub(super) fn settle_submission(
         phase,
         Phase::Done | Phase::Error | Phase::Accepted | Phase::Blocked
     );
+    let matches_submission = ui
+        .progress
+        .submission
+        .as_ref()
+        .is_some_and(|submission| job_matches_submission(ui, submission, id));
     if let Some(submission) = &mut ui.progress.submission {
         if submission.local_id == id {
             ui.progress.submission = None;
@@ -147,6 +159,7 @@ pub(super) fn settle_submission(
         }
         let same_thread = submission.scope == scope && submission.peer.as_deref() == peer;
         if same_thread
+            && matches_submission
             && submission.active_job.is_none()
             && matches!(
                 phase,
@@ -155,7 +168,11 @@ pub(super) fn settle_submission(
         {
             submission.active_job = Some(id.into());
         }
-        if terminal && same_thread && submission.active_job.as_deref() == Some(id) {
+        if terminal
+            && same_thread
+            && matches_submission
+            && submission.active_job.as_deref() == Some(id)
+        {
             ui.progress.submission = None;
             return;
         }
@@ -164,6 +181,14 @@ pub(super) fn settle_submission(
         }
     }
     sync_submission(ui);
+}
+
+fn job_matches_submission(ui: &UiState, submission: &Submission, job_id: &str) -> bool {
+    ui.task_pool.as_ref().is_none_or(|pool| {
+        pool.turns
+            .iter()
+            .any(|turn| turn.job_id == job_id && turn.submission_id == submission.local_id)
+    })
 }
 
 pub(super) fn active_submission_job(ui: &UiState) -> Option<&str> {
@@ -176,9 +201,44 @@ pub(super) fn active_submission_job(ui: &UiState) -> Option<&str> {
     .and(bubble.job_id.as_deref())
 }
 
+pub(super) fn submission_job(ui: &UiState) -> Option<&str> {
+    let submission = ui.progress.submission.as_ref()?;
+    match &ui.task_pool {
+        Some(pool) => pool.turns.iter().rev().find_map(|turn| {
+            (turn.submission_id == submission.local_id
+                && !submission.settled_jobs.contains(&turn.job_id))
+            .then_some(turn.job_id.as_str())
+        }),
+        None => active_submission_job(ui),
+    }
+}
+
+pub(super) fn pending_stop(ui: &UiState) -> bool {
+    ui.progress
+        .submission
+        .as_ref()
+        .is_some_and(|s| s.stop_requested && !s.stop_sent)
+}
+
+pub(super) fn request_submission_stop(ui: &mut UiState) {
+    if let Some(submission) = &mut ui.progress.submission {
+        submission.stop_requested = true;
+    }
+}
+
+pub(super) fn submission_stop_sent(ui: &mut UiState) {
+    if let Some(submission) = &mut ui.progress.submission {
+        submission.stop_sent = true;
+    }
+}
+
 fn submission_bubble(ui: &UiState) -> Option<&Bubble> {
     let submission = ui.progress.submission.as_ref()?;
-    if let Some(job_id) = submission.active_job.as_deref() {
+    if let Some(job_id) = submission
+        .active_job
+        .as_deref()
+        .filter(|id| job_matches_submission(ui, submission, id))
+    {
         if let Some(bubble) = ui.bubbles.iter().rev().find(|bubble| {
             bubble.kind != Kind::Human
                 && bubble.scope == submission.scope

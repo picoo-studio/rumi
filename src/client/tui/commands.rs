@@ -31,12 +31,16 @@ fn task_running(task: &rumi_core::protocol::Task) -> bool {
         == super::task_view::group("running")
 }
 
-fn selected_running_task(ui: &UiState) -> Option<String> {
+fn selected_stoppable_task(ui: &UiState) -> Option<String> {
     let selected = ui.tasks.selected_id()?;
     ui.tasks
         .records()
         .iter()
-        .find(|task| task.id == selected && visible_task(ui, task) && task_running(task))
+        .find(|task| {
+            task.id == selected
+                && visible_task(ui, task)
+                && (task_running(task) || task.status == "queued")
+        })
         .map(|task| task.id.clone())
 }
 
@@ -53,12 +57,12 @@ fn explicit_stop_target(ui: &UiState, id: &str) -> StopTarget {
 }
 
 fn current_stop_target(ui: &UiState) -> Option<StopTarget> {
-    super::activity::active_submission_job(ui)
+    super::activity::submission_job(ui)
         .map(|id| StopTarget::Job(id.into()))
         .or_else(|| {
-            (ui.tasks.page == tasks::Page::Tasks)
+            (ui.progress.submission.is_none() && ui.tasks.page == tasks::Page::Tasks)
                 .then_some(())
-                .and_then(|_| selected_running_task(ui).map(StopTarget::Task))
+                .and_then(|_| selected_stoppable_task(ui).map(StopTarget::Task))
         })
 }
 
@@ -87,37 +91,39 @@ pub(super) fn request_stop(
     target: Option<&str>,
     source: StopSource,
 ) -> StopResult {
-    let local = inflight.is_some();
-    stop_job(inflight);
-    ui.stop_side = true;
+    let implicit = target.is_none();
     let target = target
         .map(|id| explicit_stop_target(ui, id))
         .or_else(|| current_stop_target(ui));
     match target {
         Some(target) => match send_stop(net_tx, target) {
             Ok(()) => {
+                if implicit && super::activity::pending_stop(ui) {
+                    super::activity::submission_stop_sent(ui);
+                }
                 ui.toast = match source {
-                    StopSource::Esc => "Esc 已中断当前运行".into(),
-                    StopSource::CtrlC => "Ctrl-C 已中断当前运行".into(),
-                    StopSource::Command => "/stop 已中断当前运行".into(),
+                    StopSource::Esc => "Esc 已发送停止排队或会话请求".into(),
+                    StopSource::CtrlC => "Ctrl-C 已发送停止排队或会话请求".into(),
+                    StopSource::Command => "/stop 已发送停止排队或会话请求".into(),
                 };
                 StopResult::Stopped
             }
             Err(reason) => {
-                ui.toast = if local {
-                    format!("{reason}；已停本地运行")
-                } else {
-                    reason.into()
-                };
-                if local {
-                    StopResult::Stopped
-                } else {
-                    StopResult::Failed
-                }
+                ui.toast = reason.into();
+                StopResult::Failed
             }
         },
         None => {
-            if local {
+            if implicit && ui.progress.submission.is_some() {
+                if net_tx.is_none() {
+                    ui.toast = "还没连上，无法停止排队或会话".into();
+                    return StopResult::Failed;
+                }
+                super::activity::request_submission_stop(ui);
+                ui.toast = "等待提交分配后停止排队或会话".into();
+                StopResult::Stopped
+            } else if inflight.is_some() {
+                stop_job(inflight);
                 ui.toast = match source {
                     StopSource::Esc => "Esc 已停本地运行".into(),
                     StopSource::CtrlC => "Ctrl-C 已停本地运行".into(),
@@ -128,6 +134,22 @@ pub(super) fn request_stop(
                 StopResult::NoTarget
             }
         }
+    }
+}
+
+pub(super) fn send_pending_stop(ui: &mut UiState, net_tx: Option<&mpsc::Sender<ClientMsg>>) {
+    if !super::activity::pending_stop(ui) {
+        return;
+    }
+    let Some(id) = super::activity::submission_job(ui).map(str::to_owned) else {
+        return;
+    };
+    match send_stop(net_tx, StopTarget::Job(id)) {
+        Ok(()) => {
+            super::activity::submission_stop_sent(ui);
+            ui.toast = "已发送停止排队或会话请求".into();
+        }
+        Err(reason) => ui.toast = reason.into(),
     }
 }
 

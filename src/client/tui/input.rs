@@ -219,10 +219,12 @@ pub(super) fn handle_key(
             false
         }
         Event::Key(key) if key.kind != KeyEventKind::Release => {
-            if is_copy_key(&key) && copy_selection(ui) {
-                return false;
-            }
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::SUPER | KeyModifiers::SHIFT)
+                && key.code == KeyCode::Char('c')
+            {
                 match super::commands::request_stop(
                     ui,
                     net_tx,
@@ -231,34 +233,15 @@ pub(super) fn handle_key(
                     super::commands::StopSource::CtrlC,
                 ) {
                     super::commands::StopResult::Stopped | super::commands::StopResult::Failed => {
-                        ui.ctrl_c_armed_at = None;
                         return false;
                     }
                     super::commands::StopResult::NoTarget => {}
                 }
-                if !ui.input.is_empty() || !ui.images.is_empty() {
-                    ui.input.clear();
-                    ui.images.clear();
-                    ui.cursor = 0;
-                    ui.comp_key.clear();
-                    ui.comp_i = 0;
-                    ui.ctrl_c_armed_at = None;
-                    ui.toast = "已清空输入".into();
-                    return false;
-                }
-                let now = Instant::now();
-                let armed = ui
-                    .ctrl_c_armed_at
-                    .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(1200));
-                ui.ctrl_c_armed_at = if armed { None } else { Some(now) };
-                ui.toast = if armed {
-                    String::new()
-                } else {
-                    "再按一次 Ctrl-C 退出".into()
-                };
-                return armed;
+                return true;
             }
-            ui.ctrl_c_armed_at = None;
+            if is_copy_key(&key) && copy_selection(ui) {
+                return false;
+            }
             room_key_tracked(
                 ui,
                 key,
@@ -1017,36 +1000,12 @@ mod tests {
     }
 
     #[test]
-    fn idle_ctrl_c_clears_non_empty_input_without_exiting() {
+    fn idle_ctrl_c_exits_even_with_a_draft() {
         let mut ui = super::super::tests::sample();
         ui.input = "fictional input".into();
         ui.cursor = ui.input.chars().count();
         let mut hist = InputHist::default();
         let mut inflight = None;
-        assert!(!handle_key(
-            &mut ui,
-            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            &mut hist,
-            None,
-            &mut inflight
-        ));
-        assert!(ui.input.is_empty());
-        assert_eq!(ui.cursor, 0);
-    }
-
-    #[test]
-    fn idle_empty_ctrl_c_requires_double_press_to_exit() {
-        let mut ui = super::super::tests::sample();
-        let mut hist = InputHist::default();
-        let mut inflight = None;
-        assert!(!handle_key(
-            &mut ui,
-            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            &mut hist,
-            None,
-            &mut inflight
-        ));
-        assert_eq!(ui.toast, "再按一次 Ctrl-C 退出");
         assert!(handle_key(
             &mut ui,
             press(KeyCode::Char('c'), KeyModifiers::CONTROL),
@@ -1054,5 +1013,145 @@ mod tests {
             None,
             &mut inflight
         ));
+        assert_eq!(ui.input, "fictional input");
+    }
+
+    #[test]
+    fn idle_empty_ctrl_c_exits_immediately() {
+        let mut ui = super::super::tests::sample();
+        let mut hist = InputHist::default();
+        let mut inflight = None;
+        assert!(handle_key(
+            &mut ui,
+            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut hist,
+            None,
+            &mut inflight
+        ));
+    }
+
+    #[test]
+    fn ctrl_c_exits_even_when_text_is_selected() {
+        let mut ui = super::super::tests::sample();
+        ui.selectable_lines = vec!["selected".into()];
+        ui.selection_anchor = Some((0, 0));
+        ui.selection_end = Some((3, 0));
+        assert!(handle_key(
+            &mut ui,
+            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut InputHist::default(),
+            None,
+            &mut None,
+        ));
+    }
+
+    #[test]
+    fn ctrl_c_stops_queued_submission_by_its_job_id() {
+        let mut ui = super::super::tests::sample();
+        super::super::activity::sending(&mut ui, "queued", true, "submission");
+        ui.task_pool = Some(rumi_core::protocol::TaskPool {
+            slots: vec![],
+            devices: vec![],
+            queued: 1,
+            turns: vec![
+                rumi_core::protocol::LiveTurn {
+                    job_id: "other".into(),
+                    submission_id: "other-submission".into(),
+                },
+                rumi_core::protocol::LiveTurn {
+                    job_id: "queued-job".into(),
+                    submission_id: "submission".into(),
+                },
+            ],
+        });
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(!handle_key(
+            &mut ui,
+            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut InputHist::default(),
+            Some(&tx),
+            &mut None,
+        ));
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::JobCancel { id, .. } if id == "queued-job")
+        );
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(ui.toast.contains("停止排队"));
+    }
+
+    #[test]
+    fn ctrl_c_before_job_assignment_defers_stop_until_mapping_arrives() {
+        let mut ui = super::super::tests::sample();
+        super::super::activity::sending(&mut ui, "queued", true, "submission");
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(!handle_key(
+            &mut ui,
+            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut InputHist::default(),
+            Some(&tx),
+            &mut None,
+        ));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        ui.task_pool = Some(rumi_core::protocol::TaskPool {
+            slots: vec![],
+            devices: vec![],
+            queued: 1,
+            turns: vec![rumi_core::protocol::LiveTurn {
+                job_id: "queued-job".into(),
+                submission_id: "submission".into(),
+            }],
+        });
+        super::super::commands::send_pending_stop(&mut ui, Some(&tx));
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::JobCancel { id, .. } if id == "queued-job")
+        );
+        super::super::commands::send_pending_stop(&mut ui, Some(&tx));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn ctrl_c_does_not_cancel_unrelated_progress_before_submission_mapping() {
+        let mut ui = super::super::tests::sample();
+        super::super::activity::sending(&mut ui, "queued", true, "submission");
+        super::super::activity::settle_submission(&mut ui, "j", Scope::Room, None, Phase::Thinking);
+        ui.task_pool = Some(rumi_core::protocol::TaskPool {
+            slots: vec![],
+            devices: vec![],
+            queued: 0,
+            turns: vec![rumi_core::protocol::LiveTurn {
+                job_id: "j".into(),
+                submission_id: "other-submission".into(),
+            }],
+        });
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(!handle_key(
+            &mut ui,
+            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut InputHist::default(),
+            Some(&tx),
+            &mut None,
+        ));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(ui.toast.contains("等待提交分配"));
+    }
+
+    #[test]
+    fn ctrl_c_stops_selected_queued_task() {
+        let mut ui = super::super::tests::sample();
+        ui.tasks
+            .sync(vec![task("queued-task", "queued-job", "queued")]);
+        ui.tasks.page = tasks::Page::Tasks;
+        tasks::open_task(&mut ui, "queued-task");
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(!handle_key(
+            &mut ui,
+            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut InputHist::default(),
+            Some(&tx),
+            &mut None,
+        ));
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientMsg::TaskControl { id, action: rumi_core::protocol::TaskAction::Stop, .. } if id == "queued-task")
+        );
     }
 }
