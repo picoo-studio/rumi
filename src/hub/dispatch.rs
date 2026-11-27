@@ -964,7 +964,7 @@ impl Inner {
                     text,
                     runner,
                     to,
-                    true,
+                    false,
                     0,
                     Vec::new(),
                     Vec::new(),

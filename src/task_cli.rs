@@ -148,7 +148,10 @@ pub(crate) async fn entry(args: &[String]) -> i32 {
             let (Some(para), Some(bucket)) = (opts.para, opts.bucket.as_deref()) else {
                 return fail("file 必须指定 --para 和 --bucket");
             };
-            match task::file_manually(&data, id, para, bucket) {
+            let Some(task_id) = resolve_task_id(&data, id) else {
+                return fail(format!("没有任务 {id}"));
+            };
+            match task::file_manually(&data, &task_id, para, bucket) {
                 Ok(()) => show(&data, id, opts.json),
                 Err(error) => fail(error),
             }
@@ -360,7 +363,7 @@ pub(crate) fn render_record(rec: &task::TaskRecord) -> String {
         }
     }
     out.push_str(&format!(
-        "来源 {} · {} · jobs {}（rumi jobs show <id>）\n",
+        "来源 {} · {} · jobs {}（rumi task show <id>）\n",
         rec.source.kind.as_str(),
         rec.source.from,
         rec.jobs.join(" ")
@@ -389,14 +392,17 @@ fn print_json(value: &impl serde::Serialize) -> i32 {
 }
 
 fn show(data: &Path, id: &str, json: bool) -> i32 {
-    let Some(rec) = task::projected(data, id) else {
-        return fail(format!("没有任务 {id}（旧任务用 rumi jobs show）"));
+    let Some(task_id) = resolve_task_id(data, id) else {
+        return fail(format!("没有任务 {id}"));
+    };
+    let Some(rec) = task::projected(data, &task_id) else {
+        return fail(format!("没有任务 {id}"));
     };
     if json {
         return print_json(&record_json(&rec));
     }
     print!("{}", render_record(&rec));
-    for line in task::read_log(data, id)
+    for line in task::read_log(data, &task_id)
         .iter()
         .rev()
         .take(10)
@@ -531,6 +537,9 @@ fn board(data: &Path, done_limit: usize, json: bool) -> i32 {
 }
 
 fn link(data: &Path, id: &str, opts: &Opts) -> i32 {
+    let Some(task_id) = resolve_task_id(data, id) else {
+        return fail(format!("没有任务 {id}"));
+    };
     let Some(kind) = opts.link_kind.as_ref() else {
         return fail("link 需要 --kind");
     };
@@ -543,14 +552,14 @@ fn link(data: &Path, id: &str, opts: &Opts) -> i32 {
         open: sanitize_open(
             opts.link_url
                 .clone()
-                .unwrap_or_else(|| format!("rumi task show {id}")),
+                .unwrap_or_else(|| format!("rumi task show {task_id}")),
         ),
         label: opts
             .link_label
             .clone()
             .unwrap_or_else(|| format!("{}:{}", kind, reference)),
     };
-    match task::add_external_link(data, id, link) {
+    match task::add_external_link(data, &task_id, link) {
         Ok(()) => show(data, id, opts.json),
         Err(error) => fail(error),
     }
@@ -658,7 +667,10 @@ pub(crate) fn continue_message(id: &str, from: &str, text: &str) -> ClientMsg {
 }
 
 async fn continue_task(data: &Path, opts: &Opts, id: &str) -> i32 {
-    let Some(record) = task::load(data, id) else {
+    let Some(task_id) = resolve_task_id(data, id) else {
+        return fail(format!("没有任务 {id}"));
+    };
+    let Some(record) = task::load(data, &task_id) else {
         return fail(format!("没有任务 {id}"));
     };
     let request = match continue_request(&record, opts.text.as_deref()) {
@@ -678,7 +690,10 @@ async fn continue_task(data: &Path, opts: &Opts, id: &str) -> i32 {
         Ok(Some(Ok(ServerMsg::Err { message }))) => return fail(message),
         _ => return fail("登录没有回应"),
     }
-    if let Err(error) = client.send(continue_message(id, from, &request.text)).await {
+    if let Err(error) = client
+        .send(continue_message(&task_id, from, &request.text))
+        .await
+    {
         return fail(error);
     }
     let reply = async {
@@ -700,6 +715,9 @@ async fn continue_task(data: &Path, opts: &Opts, id: &str) -> i32 {
 }
 
 async fn control(data: &Path, opts: &Opts, id: &str, action: Option<TaskAction>) -> i32 {
+    let Some(task_id) = resolve_task_id(data, id) else {
+        return fail(format!("没有任务 {id}"));
+    };
     if action.is_none()
         && opts.priority.is_none()
         && opts.resources.is_none()
@@ -717,7 +735,7 @@ async fn control(data: &Path, opts: &Opts, id: &str, action: Option<TaskAction>)
     let from = opts
         .from
         .clone()
-        .or_else(|| task::load(data, id).map(|r| r.source.from))
+        .or_else(|| task::load(data, &task_id).map(|r| r.source.from))
         .filter(|s| !s.trim().is_empty());
     let Some(from) = from else {
         return fail("缺少 --from（找不到任务发起人）");
@@ -734,12 +752,12 @@ async fn control(data: &Path, opts: &Opts, id: &str, action: Option<TaskAction>)
     }
     let msg = match action {
         Some(action) => ClientMsg::TaskControl {
-            id: id.into(),
+            id: task_id.clone(),
             action,
             from: Some(from),
         },
         None => ClientMsg::TaskUpdate {
-            id: id.into(),
+            id: task_id.clone(),
             priority: opts.priority,
             resources: opts.resources.clone(),
             depends_on: opts.depends_on.clone(),
@@ -763,7 +781,10 @@ async fn control(data: &Path, opts: &Opts, id: &str, action: Option<TaskAction>)
 }
 
 async fn answer(data: &Path, opts: &Opts, id: &str) -> i32 {
-    let record = task::load(data, id);
+    let Some(task_id) = resolve_task_id(data, id) else {
+        return fail(format!("没有任务 {id}"));
+    };
+    let record = task::load(data, &task_id);
     let confirmation = record
         .as_ref()
         .and_then(|record| record.confirmation.as_ref());
@@ -809,7 +830,7 @@ async fn answer(data: &Path, opts: &Opts, id: &str) -> i32 {
         return fail("找不到确认问题；远程回答需 --question-id 和 --version");
     };
     let answer = rumi_core::protocol::TaskAnswer {
-        task_id: id.into(),
+        task_id: task_id.clone(),
         question_id,
         version,
         submission_id: opts
@@ -886,6 +907,19 @@ fn print_help() {
     );
 }
 
+fn resolve_task_id(data: &Path, id: &str) -> Option<String> {
+    if task::load(data, id).is_some() {
+        return Some(id.to_string());
+    }
+    if let Some(task_id) = task::owner(data, id) {
+        return Some(task_id);
+    }
+    match crate::jobs::find(data, id) {
+        crate::jobs::Found::One(row) => task::owner(data, &row.id),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,7 +947,7 @@ mod tests {
             .push(rumi_core::protocol::TaskExternalLink {
                 kind: "llm".into(),
                 r#ref: "fictional-job".into(),
-                open: "rumi jobs show fictional-job".into(),
+                open: "rumi task show fictional-job".into(),
                 label: "LLM 续看".into(),
             });
         assert!(continue_request(&record, Some("fictional input")).is_err());

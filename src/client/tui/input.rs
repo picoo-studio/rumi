@@ -467,7 +467,7 @@ fn room_key_tracked(
                 return false;
             }
             KeyCode::Char('n' | 'N') => {
-                tasks::begin_compose(ui, false, String::new());
+                tasks::begin_compose(ui, String::new());
                 return false;
             }
             KeyCode::Char('c' | 'C') if key.modifiers.is_empty() => {

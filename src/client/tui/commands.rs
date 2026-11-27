@@ -18,8 +18,7 @@ pub(super) fn handle_cmd(
         match cmd {
             "tasks" => tasks::toggle(ui),
             "cron" => cron::command(ui, net_tx, arg),
-            "task" | "chat" => tasks::send(ui, net_tx, arg, cmd == "chat"),
-            "fix" => tasks::fix(ui, net_tx, arg),
+            "task" | "chat" => tasks::send(ui, net_tx, arg),
             "quit" | "q" => return true,
             "update" => ui.want_update = true,
             "restart" => {
@@ -76,7 +75,7 @@ pub(super) fn handle_cmd(
                 ui.toast = if ui.name.is_empty() {
                     "/name 起名，Tab 补本机名".into()
                 } else {
-                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /task 提交任务  /fix 一句话直接创建修复卡  /reload 空闲后重载旧版本 hub 和 TUI  /stop 停下  /clear 清空  /compact 压缩上下文".into()
+                    "/agent 列出  /agent 名字 [--cwd 目录] [--context 文件] 挂上  /agent -名字 卸下  /task 提交任务（/chat 兼容同义）  /reload 空闲后重载旧版本 hub 和 TUI  /stop 停下  /clear 清空  /compact 压缩上下文".into()
                 };
             }
             _ => {
@@ -300,6 +299,24 @@ pub(super) fn send_ask(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_command_submits_managed_task() {
+        let mut ui = super::super::tests::sample();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut inflight = None;
+        assert!(!handle_cmd(
+            &mut ui,
+            "/chat @rumi-bot fictional",
+            Some(&tx),
+            &mut inflight
+        ));
+        let msg = rx.try_recv().expect("chat command should submit task");
+        assert!(matches!(msg, ClientMsg::Task { .. }));
+        assert_eq!(ui.toast, "已提交任务请求");
+    }
+
     #[test]
     fn update_command_keeps_tui_flag_behavior() {
         let mut ui = crate::client::tui::tests::sample();

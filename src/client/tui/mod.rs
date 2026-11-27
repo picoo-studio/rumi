@@ -842,173 +842,13 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     Ok(ui.want_restart)
 }
 
-const AIDE_PREVIEW_HEADER: &str = "【/aide 草稿预览｜未提交】";
-const AIDE_CONFIRM: &str = "/aide confirm";
-const AIDE_CANCEL: &str = "/aide cancel";
-const AIDE_RUNNER: &str = "max-bridge";
-
 pub(super) fn handle_cmd(
     ui: &mut UiState,
     text: &str,
     net_tx: Option<&mpsc::Sender<ClientMsg>>,
     inflight: &mut Option<Inflight>,
 ) -> bool {
-    if let Some(exit) = handle_aide_cmd(ui, text, net_tx) {
-        return exit;
-    }
-    if auto_submit_aide_for_declared_agent(ui, text, net_tx) {
-        return false;
-    }
     base_commands::handle_cmd(ui, text, net_tx, inflight)
-}
-
-fn handle_aide_cmd(
-    ui: &mut UiState,
-    text: &str,
-    net_tx: Option<&mpsc::Sender<ClientMsg>>,
-) -> Option<bool> {
-    let Some(rest) = text
-        .strip_prefix("/aide")
-        .filter(|_| !attachments::starts_with_image(text))
-    else {
-        return None;
-    };
-    let raw = rest.trim();
-    if raw.is_empty() {
-        ui.toast =
-            "用法 /aide 一句话需求描述（生成草稿）；/aide confirm 提交；/aide cancel 取消".into();
-        return Some(false);
-    }
-    if raw == "cancel" {
-        if drop_latest_aide_preview(ui) {
-            ui.toast = "已取消 /aide 草稿".into();
-        } else {
-            ui.toast = "没有待确认的 /aide 草稿".into();
-        }
-        return Some(false);
-    }
-    if raw == "confirm" {
-        let Some(card) = latest_aide_preview_card(ui) else {
-            ui.toast = "没有待确认的 /aide 草稿".into();
-            return Some(false);
-        };
-        let msg = ClientMsg::Task {
-            text: card,
-            runner: AIDE_RUNNER.into(),
-            to: None,
-            priority: crate::jobs::task::AUTO_PRIORITY,
-            resources: Vec::new(),
-            depends_on: Vec::new(),
-        };
-        return Some(
-            match net_tx
-                .ok_or("没有发出去，请检查连接")
-                .and_then(|tx| tx.try_send(msg).map_err(|_| "没有发出去，请检查连接"))
-            {
-                Ok(()) => {
-                    drop_latest_aide_preview(ui);
-                    ui.toast = "已提交 /aide AIDE 卡任务请求".into();
-                    false
-                }
-                Err(message) => {
-                    ui.toast = message.into();
-                    ui.input = AIDE_CONFIRM.into();
-                    ui.cursor = ui.input.chars().count();
-                    false
-                }
-            },
-        );
-    }
-    let card = crate::client::send::infer_aide_card_from_brief(raw);
-    let preview = crate::client::send::format_aide_card(raw, &card);
-    ui.bubbles.push(Bubble {
-        job_id: None,
-        scope: Scope::Room,
-        peer: None,
-        kind: Kind::Sys,
-        from: RUMI.into(),
-        text: format!(
-            "{AIDE_PREVIEW_HEADER}\n{preview}\n\n确认：{AIDE_CONFIRM}\n取消：{AIDE_CANCEL}"
-        ),
-        status: String::new(),
-        phase: Phase::Done,
-        ts: rumi_core::protocol::now_ms(),
-    });
-    ui.follow = true;
-    ui.scroll = 0;
-    ui.toast = "已生成 /aide 草稿，输入 /aide confirm 提交".into();
-    Some(false)
-}
-
-fn auto_submit_aide_for_declared_agent(
-    ui: &mut UiState,
-    text: &str,
-    net_tx: Option<&mpsc::Sender<ClientMsg>>,
-) -> bool {
-    if text.starts_with('/') {
-        return false;
-    }
-    let Some(AgentRoute::Peer(runner)) = agent_route(ui, text) else {
-        return false;
-    };
-    if !runner_declares_aide(&runner) {
-        return false;
-    }
-    let Some(brief) = aide_mention_body(text) else {
-        return false;
-    };
-    let card = crate::client::send::infer_aide_card_from_brief(brief);
-    let msg = ClientMsg::Task {
-        text: crate::client::send::format_aide_card(brief, &card),
-        runner,
-        to: None,
-        priority: crate::jobs::task::AUTO_PRIORITY,
-        resources: Vec::new(),
-        depends_on: Vec::new(),
-    };
-    match net_tx
-        .ok_or("没有发出去，请检查连接")
-        .and_then(|tx| tx.try_send(msg).map_err(|_| "没有发出去，请检查连接"))
-    {
-        Ok(()) => {
-            ui.toast = "目标 agent 声明 AIDE 能力：已自动套用 AIDE 卡模板并提交任务".into();
-            true
-        }
-        Err(message) => {
-            ui.toast = message.into();
-            base_commands::restore_draft(ui, text);
-            true
-        }
-    }
-}
-
-fn aide_mention_body(text: &str) -> Option<&str> {
-    let rest = text.trim().strip_prefix('@')?;
-    let (_, body) = rest.split_once(char::is_whitespace)?;
-    let body = body.trim();
-    (!body.is_empty()).then_some(body)
-}
-
-fn runner_declares_aide(runner: &str) -> bool {
-    let Some(dir) = crate::data_dir() else {
-        return false;
-    };
-    let agent = rumi_core::protocol::device_agent_parts(runner)
-        .map(|(_, _, agent)| agent)
-        .unwrap_or_else(|| runner.to_string());
-    let Some(duty) = crate::agent::backends::duty(dir, &agent) else {
-        return false;
-    };
-    crate::agent::prompt::declares_aide_capability(&duty)
-}
-
-fn latest_aide_preview_card(ui: &UiState) -> Option<String> {
-    let marker = format!("{AIDE_PREVIEW_HEADER}\n");
-    ui.bubbles.iter().rev().find_map(|bubble| {
-        let rest = bubble.text.strip_prefix(&marker)?;
-        let (card, _) = rest.split_once("\n\n确认：")?;
-        Some(card.to_string())
-    })
 }
 
 fn apply_update_result(ui: &mut UiState, result: Result<String, String>) {
@@ -1016,19 +856,6 @@ fn apply_update_result(ui: &mut UiState, result: Result<String, String>) {
         Ok(summary) => ui.toast = summary,
         Err(e) => ui.toast = e,
     }
-}
-
-fn drop_latest_aide_preview(ui: &mut UiState) -> bool {
-    let marker = format!("{AIDE_PREVIEW_HEADER}\n");
-    let Some(index) = ui
-        .bubbles
-        .iter()
-        .rposition(|bubble| bubble.text.starts_with(&marker))
-    else {
-        return false;
-    };
-    ui.bubbles.remove(index);
-    true
 }
 
 #[cfg(test)]
