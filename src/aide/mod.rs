@@ -262,15 +262,7 @@ impl Client {
         if title.trim().is_empty() {
             return Err(Error::InvalidRequest("title must not be empty"));
         }
-        let portfolio_version = self
-            .config
-            .portfolio_version
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or(Error::InvalidRequest(
-                "portfolio_version (portfolioVersionCode) is required for scenario=code",
-            ))?;
+        let portfolio_version = self.resolve_portfolio_version_for_create().await?;
         let envelope = self
             .post_envelope(
                 "createSession",
@@ -301,6 +293,22 @@ impl Client {
         }
         self.remember_transport(&session.session_id, session.magic_link.as_deref())?;
         Ok(session)
+    }
+
+    async fn resolve_portfolio_version_for_create(&self) -> Result<String, Error> {
+        if let Some(value) = self
+            .config
+            .portfolio_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Ok(value.to_owned());
+        }
+        let page = self.list_workspace_sessions(1, 100, None).await?;
+        pick_portfolio_version_from_sessions(&page.sessions).ok_or(Error::InvalidRequest(
+            "cannot resolve portfolioVersionCode from config or session list",
+        ))
     }
 
     fn transport_path(&self, session_id: &str) -> PathBuf {
@@ -650,6 +658,56 @@ fn parse_magic_link(value: &str) -> Result<reqwest::Url, Error> {
         ));
     }
     Ok(url)
+}
+
+fn pick_portfolio_version_from_sessions(sessions: &[Session]) -> Option<String> {
+    pick_portfolio_version(sessions, true).or_else(|| pick_portfolio_version(sessions, false))
+}
+
+fn pick_portfolio_version(sessions: &[Session], code_only: bool) -> Option<String> {
+    let mut best: Option<(u64, String)> = None;
+    for session in sessions {
+        let scenario = session
+            .extra
+            .get("scenario")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if code_only && scenario != "code" {
+            continue;
+        }
+        let pvc = session
+            .extra
+            .get("portfolioVersionCode")
+            .or_else(|| session.extra.get("portfolio_version_code"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let Some(pvc) = pvc else {
+            continue;
+        };
+        let activity = session
+            .extra
+            .get("lastActiveAt")
+            .and_then(parse_timestamp)
+            .or_else(|| session.extra.get("createdAt").and_then(parse_timestamp))
+            .unwrap_or(0);
+        if best
+            .as_ref()
+            .is_none_or(|(best_activity, _)| activity > *best_activity)
+        {
+            best = Some((activity, pvc));
+        }
+    }
+    best.map(|(_, pvc)| pvc)
+}
+
+fn parse_timestamp(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().and_then(|v| (v >= 0).then_some(v as u64)))
+        .or_else(|| value.as_str().and_then(|v| v.trim().parse::<u64>().ok()))
 }
 
 fn parse_created_session(data: Value) -> Result<CreatedSession, Error> {

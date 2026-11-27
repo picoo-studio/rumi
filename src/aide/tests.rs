@@ -34,8 +34,26 @@ impl Fixture {
         Config::from_file(&path).unwrap()
     }
 
+    fn config_without_pvc(&self, url: &str) -> Config {
+        let path = self.0.join("aide-no-pvc.json");
+        std::fs::write(
+            &path,
+            json!({
+                "url": url, "workspace": "fictional-workspace", "tenant": "fictional-tenant",
+                "portfolio": "fictional-portfolio", "key_file": "key.json"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        Config::from_file(&path).unwrap()
+    }
+
     fn client(&self, url: &str) -> Client {
         Client::new(self.config(url), Duration::from_secs(2)).unwrap()
+    }
+
+    fn client_without_pvc(&self, url: &str) -> Client {
+        Client::new(self.config_without_pvc(url), Duration::from_secs(2)).unwrap()
     }
 }
 
@@ -622,26 +640,102 @@ async fn aide_create_session_accepts_missing_magic_link() {
 }
 
 #[tokio::test]
-async fn aide_create_session_requires_portfolio_version() {
+async fn aide_create_session_uses_configured_pvc_without_listing() {
     let fixture = Fixture::new();
-    let path = fixture.0.join("aide-no-pvc.json");
-    std::fs::write(
-        &path,
-        json!({
-            "url": "https://aide.example.test",
-            "workspace": "fictional-workspace",
-            "tenant": "fictional-tenant",
-            "portfolio": "fictional-portfolio",
-            "key_file": "key.json"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let client = Client::new(Config::from_file(&path).unwrap(), Duration::from_secs(2)).unwrap();
-    let error = client.create_session("Fictional Session").await.unwrap_err();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().route(
+        "/v3/max/orca/public/session/:method",
+        post(|uri: OriginalUri, body: Bytes| async move {
+            let path = uri.0.path().to_string();
+            if path.ends_with("/listWorkspaceSessions") {
+                panic!("create with configured PVC must not call listWorkspaceSessions");
+            }
+            assert!(path.ends_with("/createSession"));
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                req["request"]["portfolioVersionCode"],
+                "PVC_fictional_version"
+            );
+            axum::Json(json!({"code":1,"data":{"sessionId":"fictional-session"}}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    fixture
+        .client(&url)
+        .create_session("Fictional Session")
+        .await
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn aide_create_session_resolves_pvc_from_list_then_creates() {
+    let fixture = Fixture::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().route(
+        "/v3/max/orca/public/session/:method",
+        post(|uri: OriginalUri, body: Bytes| async move {
+            let path = uri.0.path().to_string();
+            if path.ends_with("/listWorkspaceSessions") {
+                return axum::Json(json!({
+                    "code":1,
+                    "data":{
+                        "sessions":[
+                            {"sessionId":"s1","scenario":"chat","portfolioVersionCode":"PVC_chat","lastActiveAt":999},
+                            {"sessionId":"s2","scenario":"code","portfolioVersionCode":"PVC_old","lastActiveAt":100},
+                            {"sessionId":"s3","scenario":"code","portfolioVersionCode":"PVC_new","lastActiveAt":200}
+                        ],
+                        "total":3
+                    }
+                }));
+            }
+            assert!(path.ends_with("/createSession"));
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(req["request"]["scenario"], "code");
+            assert_eq!(req["request"]["portfolioVersionCode"], "PVC_new");
+            axum::Json(json!({"code":1,"data":{"sessionId":"fictional-session"}}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    fixture
+        .client_without_pvc(&url)
+        .create_session("Fictional Session")
+        .await
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn aide_create_session_reports_missing_resolved_pvc_without_create_request() {
+    let fixture = Fixture::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().route(
+        "/v3/max/orca/public/session/:method",
+        post(|uri: OriginalUri| async move {
+            let path = uri.0.path().to_string();
+            if path.ends_with("/createSession") {
+                panic!("missing resolved PVC must not call createSession");
+            }
+            assert!(path.ends_with("/listWorkspaceSessions"));
+            axum::Json(json!({
+                "code":1,
+                "data":{"sessions":[{"sessionId":"s1","scenario":"code"}],"total":1}
+            }))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let error = fixture
+        .client_without_pvc(&url)
+        .create_session("Fictional Session")
+        .await
+        .unwrap_err();
+    server.abort();
     assert_eq!(
         error,
-        Error::InvalidRequest("portfolio_version (portfolioVersionCode) is required for scenario=code")
+        Error::InvalidRequest("cannot resolve portfolioVersionCode from config or session list")
     );
 }
 
@@ -713,6 +807,118 @@ fn aide_workspace_magic_link_url_uses_wss_workspace_path() {
     assert_eq!(
         url.as_str(),
         "wss://api.example.test/v3/max/magic-link/ws/workspaces/fictional-workspace"
+    );
+}
+
+#[test]
+fn aide_pick_portfolio_version_prefers_code_and_recent_activity() {
+    let sessions = vec![
+        Session {
+            session_id: "s1".into(),
+            title: None,
+            status: None,
+            extra: serde_json::from_value(json!({
+                "scenario":"chat",
+                "portfolioVersionCode":"PVC_chat",
+                "lastActiveAt":999
+            }))
+            .unwrap(),
+        },
+        Session {
+            session_id: "s2".into(),
+            title: None,
+            status: None,
+            extra: serde_json::from_value(json!({
+                "scenario":"code",
+                "portfolioVersionCode":"PVC_code_old",
+                "lastActiveAt":100
+            }))
+            .unwrap(),
+        },
+        Session {
+            session_id: "s3".into(),
+            title: None,
+            status: None,
+            extra: serde_json::from_value(json!({
+                "scenario":"code",
+                "portfolioVersionCode":"PVC_code_new",
+                "lastActiveAt":200
+            }))
+            .unwrap(),
+        },
+    ];
+    assert_eq!(
+        pick_portfolio_version_from_sessions(&sessions).as_deref(),
+        Some("PVC_code_new")
+    );
+}
+
+#[test]
+fn aide_pick_portfolio_version_falls_back_to_created_at_then_order() {
+    let sessions = vec![
+        Session {
+            session_id: "s1".into(),
+            title: None,
+            status: None,
+            extra: serde_json::from_value(json!({
+                "scenario":"code",
+                "portfolioVersionCode":"PVC_first"
+            }))
+            .unwrap(),
+        },
+        Session {
+            session_id: "s2".into(),
+            title: None,
+            status: None,
+            extra: serde_json::from_value(json!({
+                "scenario":"code",
+                "portfolioVersionCode":"PVC_created_recent",
+                "createdAt":20
+            }))
+            .unwrap(),
+        },
+        Session {
+            session_id: "s3".into(),
+            title: None,
+            status: None,
+            extra: serde_json::from_value(json!({
+                "scenario":"code",
+                "portfolioVersionCode":"PVC_created_old",
+                "createdAt":10
+            }))
+            .unwrap(),
+        },
+    ];
+    assert_eq!(
+        pick_portfolio_version_from_sessions(&sessions).as_deref(),
+        Some("PVC_created_recent")
+    );
+
+    let without_timestamps = vec![
+        Session {
+            session_id: "s4".into(),
+            title: None,
+            status: None,
+            extra: serde_json::from_value(json!({
+                "scenario":"code",
+                "portfolioVersionCode":"PVC_order_first"
+            }))
+            .unwrap(),
+        },
+        Session {
+            session_id: "s5".into(),
+            title: None,
+            status: None,
+            extra: serde_json::from_value(json!({
+                "scenario":"code",
+                "portfolioVersionCode":"PVC_order_second"
+            }))
+            .unwrap(),
+        },
+    ];
+    assert_eq!(
+        pick_portfolio_version_from_sessions(&without_timestamps).as_deref(),
+        Some("PVC_order_first")
     );
 }
 
