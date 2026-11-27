@@ -233,15 +233,21 @@ fn run_checked_target(
     {
         return Err("18787 本地 hub 受保护，已跳过".into());
     }
-    if activation_target(data)?.is_some() {
-        return Err("activation_pending：等待上一版本启用".into());
-    }
+    clear_activation_request(data)?;
     let repo = crate::client::device::primary_repo(cwd)?;
     let sha = sha_query(&repo)?;
     if expected.is_some_and(|expected| expected != sha) {
         return Err("主线已变化".into());
     }
     attempt_once(&storage(&repo)?, &sha, || action(data, &repo, &sha))
+}
+
+fn clear_activation_request(data: &Path) -> Result<(), String> {
+    match std::fs::remove_file(data.join("update-activate.json")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("清理启用请求失败：{error}")),
+    }
 }
 
 fn build_and_activate(data: &Path, repo: &Path, sha: &str) -> Result<String, String> {
@@ -986,22 +992,68 @@ mod tests {
     }
 
     #[test]
-    fn run_checked_target_keeps_activation_pending_protection() {
+    fn run_checked_target_clears_stale_activation_and_continues() {
         let repo = setup_repo();
         let data = repo.join(".rumi-data");
         std::fs::create_dir_all(&data).expect("create data dir");
         let pending_target = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         write_json(&data.join("update-activate.json"), &pending_target)
             .expect("write pending activation");
-        let error = run_checked_target(
+        let queried_sha = std::cell::Cell::new(false);
+        let ran_action = std::cell::Cell::new(false);
+        let output = run_checked_target(
             &data,
             &repo,
             None,
-            |_repo| panic!("activation pending should return before querying origin sha"),
-            |_data, _repo, _sha| panic!("activation pending should return before update action"),
+            |_repo| {
+                queried_sha.set(true);
+                Ok("1234567890abcdef1234567890abcdef12345678".into())
+            },
+            |_data, _repo, _sha| {
+                ran_action.set(true);
+                Ok("updated".into())
+            },
         )
-        .expect_err("activation pending should block update");
-        assert_eq!(error, "activation_pending：等待上一版本启用");
+        .expect("stale activation should be cleared before updating");
+        assert_eq!(output, "updated");
+        assert!(queried_sha.get(), "sha query should run after clearing stale flag");
+        assert!(ran_action.get(), "update action should run after clearing stale flag");
+        assert!(
+            !data.join("update-activate.json").exists(),
+            "stale activation flag should be removed",
+        );
+    }
+
+    #[test]
+    fn run_checked_target_clears_broken_activation_flag_and_continues() {
+        let repo = setup_repo();
+        let data = repo.join(".rumi-data");
+        std::fs::create_dir_all(&data).expect("create data dir");
+        std::fs::write(data.join("update-activate.json"), b"not-json")
+            .expect("write broken activation flag");
+        let queried_sha = std::cell::Cell::new(false);
+        let ran_action = std::cell::Cell::new(false);
+        let output = run_checked_target(
+            &data,
+            &repo,
+            None,
+            |_repo| {
+                queried_sha.set(true);
+                Ok("1234567890abcdef1234567890abcdef12345678".into())
+            },
+            |_data, _repo, _sha| {
+                ran_action.set(true);
+                Ok("updated".into())
+            },
+        )
+        .expect("broken activation flag should be cleared before updating");
+        assert_eq!(output, "updated");
+        assert!(queried_sha.get(), "sha query should run after clearing broken flag");
+        assert!(ran_action.get(), "update action should run after clearing broken flag");
+        assert!(
+            !data.join("update-activate.json").exists(),
+            "broken activation flag should be removed",
+        );
     }
 
     fn sample_sha(seed: u8) -> String {
