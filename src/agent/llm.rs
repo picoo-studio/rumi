@@ -2850,19 +2850,15 @@ fn worker_params(
     };
     let models: HashMap<String, String> = serde_json::from_str(&text)
         .map_err(|error| format!("agent-models.json 格式不对：{error}"))?;
-    // rumi 工作区任务 hub 传空 voice；回退 rumi-bot / default，否则钉死模型不生效。
+    // rumi 工作区任务 hub 传空 voice；回退 rumi / default，否则钉死模型不生效。
     let key = voice
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .unwrap_or("rumi-bot");
+        .unwrap_or("rumi");
     let model = models
         .get(key)
         .or_else(|| models.get("default"))
-        .or_else(|| {
-            (key != "rumi-bot")
-                .then(|| models.get("rumi-bot"))
-                .flatten()
-        });
+        .or_else(|| (key != "rumi").then(|| models.get("rumi")).flatten());
     if let Some(model) = model {
         if model.is_empty()
             || !model

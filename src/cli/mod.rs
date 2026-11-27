@@ -850,8 +850,8 @@ rumi — 多客户端聊天室，驱动本机 LLM
   断线后进程内指数退避重连，同一 data 目录只运行一个实例；launchd 仅负责开机拉起。
 
 房间：聊天与会话
-  Enter                发送；房间消息未写 @ 时交给 rumi-bot
-  @名字 内容           发给指定对象；@rumi、@llm 为 @rumi-bot 的别名
+  Enter                发送；房间消息未写 @ 时交给 rumi
+  @名字 内容           发给指定对象；@rumi、@llm 为 @rumi 的别名
   Tab                  补全 /命令、@名字；未起名时补全本机名
   /name [名字]         起名或改名，记住后下次直接进入
   /stop                停止当前执行并清空待执行队列
@@ -872,7 +872,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
   角色正文不进房间，列表只显示目录和上下文状态。
   状态：就绪 = 进程已启动；在线 = 主人在、进程拉起中；已挂 = 主人不在。
   也可对 rumi 说「建一个叫名字的 agent」，未提供名字时会询问。
-  rumi-bot 及其别名共用执行池；工具按修改授权和 permissions.json 放行。
+  rumi 及其别名共用执行池；工具按修改授权和 permissions.json 放行。
 
 房间：连接与更新
   /reconnect           手动重连
@@ -888,7 +888,7 @@ rumi — 多客户端聊天室，驱动本机 LLM
 派发选项（rumi send）
   --from SOURCE        通知来源，默认 Grok Bot；仅写通知，不进入房间
   --to RUNNER          指定执行 agent；省略时选唯一在线 agent，否则列出
-  --device NAME        指定执行设备（设备表/Tailscale 名）；默认 agent 为 rumi-bot
+  --device NAME        指定执行设备（设备表/Tailscale 名）；默认 agent 为 rumi
                         可与 --to 组合，不可与 --dm 同用
   --dm PEER            改发私信，忽略 --to
   --no-wait            派发后立即退出

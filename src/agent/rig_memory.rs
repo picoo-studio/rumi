@@ -659,10 +659,10 @@ mod tests {
     fn drops_duplicate_current_prompt() {
         let turns = vec![
             turn("m1", 1, "陈思远", "先看日程"),
-            turn("m2", 2, "rumi-bot", "日程已列出"),
+            turn("m2", 2, "rumi", "日程已列出"),
             turn("m3", 3, "陈思远", "继续"),
         ];
-        let (selected, messages) = turns_as_messages(&turns, "陈思远", "rumi-bot", "继续");
+        let (selected, messages) = turns_as_messages(&turns, "陈思远", "rumi", "继续");
         assert_eq!(selected.len(), 2);
         assert_eq!(messages.len(), 2);
         assert_eq!(selected[0].id, "m1");
@@ -672,41 +672,41 @@ mod tests {
     #[test]
     fn keeps_non_matching_last_user_turn() {
         let turns = vec![turn("m1", 1, "陈思远", "先看日程")];
-        let (selected, _) = turns_as_messages(&turns, "陈思远", "rumi-bot", "继续");
+        let (selected, _) = turns_as_messages(&turns, "陈思远", "rumi", "继续");
         assert_eq!(selected.len(), 1);
     }
 
     #[test]
     fn labels_other_speakers() {
         let turns = vec![turn("m1", 1, "林秋白", "这个问题交给你")];
-        let (_, messages) = turns_as_messages(&turns, "陈思远", "rumi-bot", "跟进");
+        let (_, messages) = turns_as_messages(&turns, "陈思远", "rumi", "跟进");
         assert!(message_text(&messages[0]).contains("林秋白"));
         assert!(message_text(&messages[0]).contains("这个问题交给你"));
     }
 
     #[test]
     fn treats_copilot_suffix_as_assistant() {
-        assert!(is_assistant("mac-mini·copilot", "rumi-bot"));
-        assert!(is_assistant("rumi-bot", "rumi-bot"));
-        assert!(!is_assistant("陈思远", "rumi-bot"));
+        assert!(is_assistant("mac-mini·copilot", "rumi"));
+        assert!(is_assistant("rumi", "rumi"));
+        assert!(!is_assistant("陈思远", "rumi"));
     }
 
     #[test]
     fn history_key_is_stable_and_safe() {
-        let key = history_key(Scope::Dm, "陈思远", Some("林秋白"), "rumi-bot");
+        let key = history_key(Scope::Dm, "陈思远", Some("林秋白"), "rumi");
         assert!(key.starts_with("dm-"));
         assert!(!key.contains('/'));
         assert!(!key.contains('\0'));
-        let swapped = history_key(Scope::Dm, "林秋白", Some("陈思远"), "rumi-bot");
+        let swapped = history_key(Scope::Dm, "林秋白", Some("陈思远"), "rumi");
         assert_eq!(key, swapped);
-        assert_eq!(history_key(Scope::Room, "陈思远", None, "rumi-bot"), "room");
+        assert_eq!(history_key(Scope::Room, "陈思远", None, "rumi"), "room");
     }
 
     #[test]
     fn under_budget_sends_full_original_even_with_checkpoint() {
         let turns = vec![
             turn("m1", 1, "陈思远", "先看日程"),
-            turn("m2", 2, "rumi-bot", "日程已列出"),
+            turn("m2", 2, "rumi", "日程已列出"),
         ];
         let checkpoint = Checkpoint {
             version: 1,
@@ -723,7 +723,7 @@ mod tests {
             &turns,
             "继续",
             "陈思远",
-            "rumi-bot",
+            "rumi",
             "room",
             Some(checkpoint),
             false,
@@ -751,7 +751,7 @@ mod tests {
             turns.push(turn(
                 &format!("a{i}"),
                 i * 2 + 1,
-                "rumi-bot",
+                "rumi",
                 &"对应回复细节，".repeat(80),
             ));
         }
@@ -770,7 +770,7 @@ mod tests {
             &turns,
             "请继续跟进那个",
             "陈思远",
-            "rumi-bot",
+            "rumi",
             "room",
             Some(checkpoint),
             false,
@@ -812,7 +812,7 @@ mod tests {
             turns.push(turn(
                 &format!("a{i}"),
                 i * 2 + 1,
-                "rumi-bot",
+                "rumi",
                 &"助手答复内容，".repeat(60),
             ));
         }
@@ -823,7 +823,7 @@ mod tests {
             &turns,
             "继续",
             "陈思远",
-            "rumi-bot",
+            "rumi",
             "room",
             None,
             false,
@@ -844,7 +844,7 @@ mod tests {
             &turns,
             "继续",
             "陈思远",
-            "rumi-bot",
+            "rumi",
             "room",
             None,
             false,
@@ -878,7 +878,7 @@ mod tests {
             &turns,
             "继续",
             "陈思远",
-            "rumi-bot",
+            "rumi",
             "room",
             Some(stored.clone()),
             true,
@@ -896,7 +896,7 @@ mod tests {
         let dir = crate::test_util::scratch();
         let path = dir.join("hist.json");
         std::fs::write(&path, "not-json").unwrap();
-        let turns = load_turns(&path, "room", "陈思远", "", "rumi-bot");
+        let turns = load_turns(&path, "room", "陈思远", "", "rumi");
         assert!(turns.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not-json");
         assert!(!dir.join("hist.json.bak").exists());
@@ -910,8 +910,8 @@ mod tests {
             "room": [
                 {"t":"sys","text":"忽略系统","ts":1},
                 {"t":"msg","id":"m1","scope":"room","from":"陈思远","text":"房间提问","ts":2},
-                {"t":"prog","job_id":"j1","scope":"room","asker":"陈思远","runner":"rumi-bot","phase":"thinking","text":"进行中","ts":3},
-                {"t":"prog","job_id":"j2","scope":"room","asker":"陈思远","runner":"rumi-bot","phase":"done","text":"房间答复","ts":4}
+                {"t":"prog","job_id":"j1","scope":"room","asker":"陈思远","runner":"rumi","phase":"thinking","text":"进行中","ts":3},
+                {"t":"prog","job_id":"j2","scope":"room","asker":"陈思远","runner":"rumi","phase":"done","text":"房间答复","ts":4}
             ],
             "dms": [
                 {"a":"陈思远","b":"林秋白","log":[
@@ -921,11 +921,11 @@ mod tests {
             ]
         });
         std::fs::write(&path, disk.to_string()).unwrap();
-        let room = load_turns(&path, "room", "陈思远", "", "rumi-bot");
+        let room = load_turns(&path, "room", "陈思远", "", "rumi");
         assert_eq!(room.len(), 2);
         assert_eq!(room[0].text, "房间提问");
         assert_eq!(room[1].text, "房间答复");
-        let dm = load_turns(&path, "dm-x", "陈思远", "林秋白", "rumi-bot");
+        let dm = load_turns(&path, "dm-x", "陈思远", "林秋白", "rumi");
         assert_eq!(dm.len(), 2);
         assert_eq!(dm[0].text, "私聊提问");
     }
@@ -947,7 +947,7 @@ mod tests {
             &[],
             "继续",
             "陈思远",
-            "rumi-bot",
+            "rumi",
             "room",
             Some(checkpoint),
             false,
@@ -975,7 +975,7 @@ mod tests {
             &[],
             "继续",
             "陈思远",
-            "rumi-bot",
+            "rumi",
             "room",
             Some(checkpoint),
             true,
@@ -990,7 +990,7 @@ mod tests {
     fn checkpoint_is_ignored_when_covered_id_missing() {
         let turns = vec![
             turn("m1", 1, "陈思远", "先看日程"),
-            turn("m2", 2, "rumi-bot", "日程已列出"),
+            turn("m2", 2, "rumi", "日程已列出"),
         ];
         let checkpoint = Checkpoint {
             version: 1,
@@ -1007,7 +1007,7 @@ mod tests {
             &turns,
             "继续",
             "陈思远",
-            "rumi-bot",
+            "rumi",
             "room",
             Some(checkpoint),
             true,

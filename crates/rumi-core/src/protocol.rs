@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-pub const RUMI: &str = "rumi-bot";
+pub const RUMI: &str = "rumi";
 
 pub fn is_rumi(name: &str) -> bool {
     let name = if is_device_agent_target(name) {
@@ -14,7 +14,7 @@ pub fn is_rumi(name: &str) -> bool {
     } else {
         name
     };
-    matches!(name, RUMI | "rumi" | "llm")
+    matches!(name, RUMI | "llm")
 }
 
 /// Old desktop retry captions are presentation, not a new task body.

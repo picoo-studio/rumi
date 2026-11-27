@@ -127,12 +127,12 @@ impl Inner {
             if text
                 .split(|c: char| c.is_whitespace() || "，。！？、,.!?:：;；".contains(c))
                 .any(|token| {
-                    token.strip_prefix('@').is_some_and(|target| {
-                        valid_name(target) || rumi_core::protocol::is_device_agent_target(target)
-                    })
+                    token
+                        .strip_prefix('@')
+                        .is_some_and(|target| valid_name(target))
                 })
             {
-                return Some("显式 @ 指定执行者，不改派");
+                return Some("显式 @ 指定 bot，不改派");
             }
             if self.identity_server_hint(text).is_some()
                 || super::link_mcp::detect(&self.data, text).is_some()
@@ -2029,8 +2029,10 @@ impl Inner {
             return Ok(None);
         }
         if token.contains('/') {
-            self.qualified_host(token)?;
-            return Ok(Some(token.to_string()));
+            return Err("@ 目标暂只支持 bot 名，不支持设备/路径目标".into());
+        }
+        if !valid_name(token) {
+            return Err("@ 目标须为有效 bot 名（1-24，不能含空白或 /）".into());
         }
         let candidate = if rumi_core::protocol::is_rumi(token) {
             RUMI.to_string()

@@ -324,6 +324,7 @@ pub(crate) fn completion_status_text(turn: usize) -> String {
 pub(crate) fn tool_action_name(name: &str) -> String {
     match normalized_tool_name(name).as_str() {
         "rumi_aide" => "查询/操作 AIDE".into(),
+        "rumi_bot" => "管理 Bot".into(),
         "rumi_devices" => "查询设备".into(),
         "rumi_reach" => "到达设备".into(),
         "rumi_task" => "管理任务".into(),
@@ -348,6 +349,7 @@ pub(crate) fn tool_action_name(name: &str) -> String {
 pub(crate) fn tool_display_name(name: &str) -> String {
     let action: String = match normalized_tool_name(name).as_str() {
         "rumi_aide" => "查询/操作 AIDE".into(),
+        "rumi_bot" => "管理 Bot".into(),
         "rumi_devices" => "查询设备".into(),
         "rumi_reach" => "到达设备".into(),
         "rumi_task" => "管理任务".into(),
@@ -557,6 +559,7 @@ mod tests {
             tool_display_name("rumi_aide"),
             "查询/操作 AIDE（rumi_aide）"
         );
+        assert_eq!(tool_display_name("rumi_bot"), "管理 Bot（rumi_bot）");
         assert_eq!(
             tool_display_name("rumi_devices"),
             "查询设备（rumi_devices）"

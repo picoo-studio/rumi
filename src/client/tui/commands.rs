@@ -515,12 +515,12 @@ mod tests {
         let mut inflight = None;
         assert!(!handle_cmd(
             &mut ui,
-            "/chat @rumi-bot fictional",
+            "/chat @rumi fictional",
             Some(&tx),
             &mut inflight
         ));
         assert!(rx.try_recv().is_err());
-        assert_eq!(ui.input, "@rumi-bot fictional");
+        assert_eq!(ui.input, "@rumi fictional");
         assert_eq!(ui.toast, "已去掉斜杠命令；正文已回填为普通草稿");
         ui.input.clear();
         ui.cursor = 0;

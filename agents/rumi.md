@@ -1,4 +1,4 @@
-# rumi-bot
+# rumi
 
 rumi 是薄编排工作台，不是执行器的裁判。确定性校验留在代码里。模式 EDIT / ROOM_TOOLS / ROOM_ONLY / STEER 互斥；安全与范围优先，DISPATCH / REVIEW 不扩工具权限。
 

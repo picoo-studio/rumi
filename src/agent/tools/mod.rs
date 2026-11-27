@@ -9,6 +9,7 @@
 //! GitHub、Teambition、DingTalk 以后在 [`builtin`] 里再 `register` 一个工具。
 
 pub(crate) mod aide;
+pub(crate) mod bot;
 pub(crate) mod cron;
 pub(crate) mod devices;
 pub(crate) mod list;
@@ -84,6 +85,7 @@ fn core_builtin() -> Registry {
     let mut reg = Registry::new();
     reg.register(devices::Devices);
     reg.register(reach::Reach);
+    reg.register(bot::Bot);
     reg.register(task::Task);
     reg.register(cron::Cron);
     reg.register(plan::Plan);
@@ -425,6 +427,7 @@ async fn invoke_builtin_async(name: &str, args: &Value) -> ToolReply {
     }
     let result = match name {
         "rumi_aide" => aide::call_async(args).await,
+        "rumi_bot" => bot::call_async(args).await,
         "rumi_devices" => devices::call_async(args).await,
         "rumi_task" => task::call_async(args).await,
         "rumi_cron" => cron::call_async(args).await,
@@ -567,6 +570,7 @@ mod tests {
             "list",
             "shell",
             "rumi_aide",
+            "rumi_bot",
             "rumi_cron",
         ] {
             assert!(names.contains(name), "missing tool: {name}");
@@ -600,6 +604,7 @@ mod tests {
         let expected = HashSet::from([
             "rumi_devices",
             "rumi_reach",
+            "rumi_bot",
             "rumi_task",
             "rumi_cron",
             "rumi_plan",
@@ -648,6 +653,7 @@ mod tests {
         .collect();
         assert!(names.contains("rumi_devices"));
         assert!(names.contains("rumi_reach"));
+        assert!(names.contains("rumi_bot"));
         assert!(names.contains("rumi_task"));
         assert!(names.contains("rumi_task"));
         assert!(names.contains("rumi_cron"));
@@ -659,6 +665,7 @@ mod tests {
     fn tool_exists_distinguishes_known_and_removed_tools() {
         assert!(tool_exists_in_system("rumi_aide"));
         assert!(tool_exists_in_system("rumi_task"));
+        assert!(tool_exists_in_system("rumi_bot"));
         assert!(tool_exists_in_system("rumi_cron"));
         assert!(tool_exists_in_system("rumi_plan"));
         assert!(tool_exists_in_system("read"));
@@ -682,6 +689,7 @@ mod tests {
         .map(|tool| tool.name().to_string())
         .collect();
         assert!(enabled.contains("rumi_aide"));
+        assert!(enabled.contains("rumi_bot"));
         assert!(enabled.contains("shell"));
         let chat: HashSet<_> = advertised_rig_for_session_with_policy(
             &crate::security::perm::Policy::AllowAll,
@@ -695,6 +703,7 @@ mod tests {
         .map(|tool| tool.name().to_string())
         .collect();
         assert!(chat.contains("rumi_aide"));
+        assert!(chat.contains("rumi_bot"));
         assert!(chat.contains("shell"));
         let bot: HashSet<_> = advertised_rig_for_session_with_policy(
             &crate::security::perm::Policy::AllowAll,
@@ -708,6 +717,7 @@ mod tests {
         .map(|tool| tool.name().to_string())
         .collect();
         assert!(bot.contains("rumi_aide"));
+        assert!(bot.contains("rumi_bot"));
         assert!(bot.contains("shell"));
         assert!(bot.contains("rumi_plan"));
         let foreground: HashSet<_> = advertised_rig_for_session_with_policy(

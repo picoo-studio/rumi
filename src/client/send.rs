@@ -1,4 +1,4 @@
-//! `rumi send`：静默派发。房间留一行系统通知，再由指定 agent 开跑。
+//! `rumi send`：静默派发。房间留一行系统通知，再由指定 bot 开跑。
 //!
 //! 派发连接不进 peers，不写进入/离开。任务全文进 Job，通知过长会截断。
 
@@ -152,10 +152,19 @@ where
     }
     if let Some(peer) = dm.as_deref() {
         if device.is_some() {
-            return Err("--device 不能与 --dm 同用，请用 --to 指定执行 agent".into());
+            return Err("--device 不能与 --dm 同用，请用 --to 指定执行 bot".into());
         }
         if !valid_name(peer) {
             return Err("--dm 座位名须为 1-24 字符，不能含空白、/ 或使用 rumi 别名".into());
+        }
+    }
+    if let Some(target) = runner.as_deref() {
+        let target = target.trim();
+        if target.contains('/') {
+            return Err("--to 暂只支持 bot 名，不支持设备/路径目标".into());
+        }
+        if !valid_name(target) {
+            return Err("--to 目标须为有效 bot 名（1-24，不能含空白或 /）".into());
         }
     }
     let resources = Vec::new();
@@ -209,7 +218,7 @@ where
         .ok_or_else(|| format!("缺少 {flag}"))
 }
 
-/// 不给 runner 时，在线 agent 只有一个就用它，否则列出。
+/// 不给 runner 时，在线 bot 只有一个就用它，否则列出。
 pub(crate) fn pick_runner(explicit: Option<&str>, agents: &[String]) -> Result<String, String> {
     if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(name.to_string());
@@ -222,8 +231,8 @@ pub(crate) fn pick_runner(explicit: Option<&str>, agents: &[String]) -> Result<S
     }
     match names.as_slice() {
         [one] => Ok(one.clone()),
-        [] => Err("没有在线 runner".into()),
-        many => Err(format!("多个 runner，用 --to 指定: {}", many.join(", "))),
+        [] => Err("没有在线 bot".into()),
+        many => Err(format!("多个 bot，用 --to 指定: {}", many.join(", "))),
     }
 }
 
@@ -499,6 +508,23 @@ mod tests {
         let error = parse_send_args(["--goal", "fictional", "fictional task"])
             .expect_err("removed aide card flags must fail");
         assert!(error.contains("AIDE 卡包装已下线"));
+    }
+
+    #[test]
+    fn parse_rejects_non_bot_to_target() {
+        let error = parse_send_args(["--to", "dev/device/bot", "fictional task"])
+            .expect_err("non-bot target must fail");
+        assert!(error.contains("--to 暂只支持 bot 名"));
+    }
+
+    #[test]
+    fn parse_accepts_plain_bot_to_target() {
+        let parsed = parse_send_args(["--to", "buffet", "fictional task"])
+            .expect("plain bot target should pass");
+        match parsed {
+            Parsed::Send(opts) => assert_eq!(opts.runner.as_deref(), Some("buffet")),
+            Parsed::Help => panic!("unexpected help result"),
+        }
     }
 }
 
