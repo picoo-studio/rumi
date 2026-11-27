@@ -158,9 +158,23 @@ pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, cr
         }
         Action::Create { title } => {
             let session = client.create_session(&title).await?;
-            Ok(json!({"session_id":session.session_id}))
+            // create 的返回只代表服务端受理过，不代表会话已可发送；回读列表确认它真的存在。
+            let confirmed = visible_in_list(client, &session.session_id).await;
+            let mut body = json!({
+                "session_id": session.session_id,
+                "confirmed_in_list": confirmed,
+                "stage": create_stage(confirmed),
+            });
+            if session.magic_link.is_some() {
+                body["has_magic_link"] = json!(true);
+            }
+            Ok(body)
         }
-        Action::Get { session_id, since } => client.get_aide_session(&session_id, since).await,
+        Action::Get { session_id, since } => {
+            let mut body = client.get_aide_session(&session_id, since).await?;
+            body["stage"] = json!(get_stage(&body));
+            Ok(body)
+        }
         Action::Bind { .. } => Err(crate::aide::Error::InvalidRequest(
             "bind is a local task action",
         )),
@@ -179,39 +193,108 @@ pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, cr
             magic_link,
             text,
         } => {
-            if let Some(session_id) = non_empty(session_id) {
-                client.send_prompt(&session_id, &text).await?;
-            } else {
-                let magic_link = validated_magic_link(magic_link)?;
-                client.send_prompt_with_magic_link(&magic_link, &text).await?;
-            }
-            Ok(json!({"sent":true}))
+            let resolved = match non_empty(session_id) {
+                Some(session_id) => {
+                    client.send_prompt(&session_id, &text).await?;
+                    session_id
+                }
+                None => {
+                    let magic_link = validated_magic_link(magic_link)?;
+                    client.send_prompt_with_magic_link(&magic_link, &text).await?;
+                    magic_link
+                }
+            };
+            Ok(json!({
+                "sent": true,
+                "target": resolved,
+                "stage": SENT_STAGE,
+            }))
         }
         Action::Answer {
             session_id,
             magic_link,
             text,
         } => {
-            if let Some(session_id) = non_empty(session_id) {
-                client.send_answer(&session_id, &text).await?;
-            } else {
-                let magic_link = validated_magic_link(magic_link)?;
-                client.send_answer_with_magic_link(&magic_link, &text).await?;
-            }
-            Ok(json!({"answered":true}))
+            let resolved = match non_empty(session_id) {
+                Some(session_id) => {
+                    client.send_answer(&session_id, &text).await?;
+                    session_id
+                }
+                None => {
+                    let magic_link = validated_magic_link(magic_link)?;
+                    client.send_answer_with_magic_link(&magic_link, &text).await?;
+                    magic_link
+                }
+            };
+            Ok(json!({
+                "answered": true,
+                "target": resolved,
+                "stage": ANSWERED_STAGE,
+            }))
         }
         Action::Stop {
             session_id,
             magic_link,
         } => {
-            if let Some(session_id) = non_empty(session_id) {
-                client.interrupt(&session_id).await?;
-            } else {
-                let magic_link = validated_magic_link(magic_link)?;
-                client.interrupt_with_magic_link(&magic_link).await?;
-            }
-            Ok(json!({"stopped":true}))
+            let resolved = match non_empty(session_id) {
+                Some(session_id) => {
+                    client.interrupt(&session_id).await?;
+                    session_id
+                }
+                None => {
+                    let magic_link = validated_magic_link(magic_link)?;
+                    client.interrupt_with_magic_link(&magic_link).await?;
+                    magic_link
+                }
+            };
+            Ok(json!({
+                "stopped": true,
+                "target": resolved,
+                "stage": STOPPED_STAGE,
+            }))
         }
+    }
+}
+
+/// create 只说明服务端受理过建会话，不说明会话已可接收内容。
+const SENT_STAGE: &'static str = "服务端已受理发送请求，尚未产出结果；不能证明会话已收到此句，需 get 回读确认。";
+const ANSWERED_STAGE: &'static str = "回答已受理，尚未产出结果；需 get 回读确认。";
+const STOPPED_STAGE: &'static str = "已发出终止请求；未回读会话，未证实已停下。";
+
+/// 把状态翻成一句阶段描述，不给模型留空字段自己脑补。
+fn create_stage(confirmed: bool) -> &'static str {
+    if confirmed {
+        "会话已建立并在列表中可见；尚未发送内容，暂无 AI 回复。"
+    } else {
+        "建会话请求已返回 session_id，但列表回读未见该会话；不能断定已创建成功，需 list 复核。"
+    }
+}
+
+fn get_stage(body: &Value) -> &'static str {
+    let state = body["effective_state"].as_str().unwrap_or("");
+    if body["pending_question"].is_object() {
+        return "等待输入：会话已抛出问题，用 answer 回复。";
+    }
+    match state {
+        "IDLE" | "STOPPED" | "ERROR" | "LIMIT_REACHED" => {
+            if body["last_ai_message"].is_string() {
+                "已结束；last_ai_message 即回复正文。"
+            } else {
+                "已结束，但没有回复正文；无正文可报，不要推定内容。"
+            }
+        }
+        _ => "进行中；本次没有最终正文，只能报中间事件，需再次 get。",
+    }
+}
+
+/// 回读列表确认会话真的存在；查不到就如实报 false。
+async fn visible_in_list(client: &Client, session_id: &str) -> bool {
+    match client.list_workspace_sessions(1, 100, Some(&[session_id.to_owned()])).await {
+        Ok(page) => page
+            .sessions
+            .iter()
+            .any(|session| session.session_id == session_id),
+        Err(_) => false,
     }
 }
 

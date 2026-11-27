@@ -453,6 +453,8 @@ async fn aide_native_card_mocks_registered_create_send_read_answer_stop_without_
         [
             "listWorkspaceSessions",
             "createSession",
+            // create 后回读一次列表，确认会话真的存在。
+            "listWorkspaceSessions",
             "listWorkspaceSessions",
             "getChatMessageHistory",
             "getChatMessageHistory"
