@@ -166,6 +166,16 @@ pub(super) fn settle_submission(
     sync_submission(ui);
 }
 
+pub(super) fn active_submission_job(ui: &UiState) -> Option<&str> {
+    let bubble = submission_bubble(ui)?;
+    matches!(
+        bubble.phase,
+        Phase::Thinking | Phase::Streaming | Phase::Replace | Phase::Note
+    )
+    .then_some(())
+    .and(bubble.job_id.as_deref())
+}
+
 fn submission_bubble(ui: &UiState) -> Option<&Bubble> {
     let submission = ui.progress.submission.as_ref()?;
     if let Some(job_id) = submission.active_job.as_deref() {

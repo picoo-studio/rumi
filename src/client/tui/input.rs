@@ -223,20 +223,39 @@ pub(super) fn handle_key(
                 return false;
             }
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                if inflight.is_some()
-                    || ui.queued > 0
-                    || ui
-                        .task_pool
-                        .as_ref()
-                        .is_some_and(|pool| pool.slots.iter().any(Option::is_some))
-                {
-                    stop_job(inflight);
-                    ui.stop_queued = true;
-                    ui.toast = "Ctrl-C 已停".into();
+                if super::commands::request_stop(
+                    ui,
+                    net_tx,
+                    inflight,
+                    None,
+                    super::commands::StopSource::CtrlC,
+                ) {
+                    ui.ctrl_c_armed_at = None;
                     return false;
                 }
-                return true;
+                if !ui.input.is_empty() || !ui.images.is_empty() {
+                    ui.input.clear();
+                    ui.images.clear();
+                    ui.cursor = 0;
+                    ui.comp_key.clear();
+                    ui.comp_i = 0;
+                    ui.ctrl_c_armed_at = None;
+                    ui.toast = "已清空输入".into();
+                    return false;
+                }
+                let now = Instant::now();
+                let armed = ui
+                    .ctrl_c_armed_at
+                    .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(1200));
+                ui.ctrl_c_armed_at = if armed { None } else { Some(now) };
+                ui.toast = if armed {
+                    String::new()
+                } else {
+                    "再按一次 Ctrl-C 退出".into()
+                };
+                return armed;
             }
+            ui.ctrl_c_armed_at = None;
             room_key_tracked(
                 ui,
                 key,
@@ -635,9 +654,15 @@ fn room_key_tracked(
             ui.cursor = ui.input.chars().count()
         }
         KeyCode::Esc => {
-            stop_job(inflight);
-            ui.stop_side = true;
-            ui.toast = "Esc 已停".into();
+            if !super::commands::request_stop(
+                ui,
+                net_tx,
+                inflight,
+                None,
+                super::commands::StopSource::Esc,
+            ) {
+                ui.toast = "当前没有可中断的运行".into();
+            }
         }
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
             insert_at(&mut ui.input, &mut ui.cursor, c);
@@ -857,4 +882,99 @@ pub(super) fn spawn_keys(tx: mpsc::UnboundedSender<Note>) -> std::thread::JoinHa
             Err(_) => break,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mark_running_submission(ui: &mut UiState, job_id: &str) {
+        super::super::activity::sending(ui, "fictional", true, "local-submission");
+        super::super::activity::acknowledged(ui, "local-submission", Scope::Room);
+        super::super::activity::settle_submission(ui, job_id, Scope::Room, None, Phase::Thinking);
+    }
+
+    fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new(code, modifiers))
+    }
+
+    #[test]
+    fn esc_interrupts_running_submission_without_exiting() {
+        let mut ui = super::super::tests::sample();
+        mark_running_submission(&mut ui, "j");
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut hist = InputHist::default();
+        let mut inflight = None;
+        assert!(!handle_key(
+            &mut ui,
+            press(KeyCode::Esc, KeyModifiers::NONE),
+            &mut hist,
+            Some(&tx),
+            &mut inflight
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::JobCancel { id, from: None } if id == "j"
+        ));
+    }
+
+    #[test]
+    fn ctrl_c_interrupts_running_submission_without_exiting() {
+        let mut ui = super::super::tests::sample();
+        mark_running_submission(&mut ui, "j");
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut hist = InputHist::default();
+        let mut inflight = None;
+        assert!(!handle_key(
+            &mut ui,
+            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut hist,
+            Some(&tx),
+            &mut inflight
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientMsg::JobCancel { id, from: None } if id == "j"
+        ));
+    }
+
+    #[test]
+    fn idle_ctrl_c_clears_non_empty_input_without_exiting() {
+        let mut ui = super::super::tests::sample();
+        ui.input = "fictional input".into();
+        ui.cursor = ui.input.chars().count();
+        let mut hist = InputHist::default();
+        let mut inflight = None;
+        assert!(!handle_key(
+            &mut ui,
+            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut hist,
+            None,
+            &mut inflight
+        ));
+        assert!(ui.input.is_empty());
+        assert_eq!(ui.cursor, 0);
+    }
+
+    #[test]
+    fn idle_empty_ctrl_c_requires_double_press_to_exit() {
+        let mut ui = super::super::tests::sample();
+        let mut hist = InputHist::default();
+        let mut inflight = None;
+        assert!(!handle_key(
+            &mut ui,
+            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut hist,
+            None,
+            &mut inflight
+        ));
+        assert_eq!(ui.toast, "再按一次 Ctrl-C 退出");
+        assert!(handle_key(
+            &mut ui,
+            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut hist,
+            None,
+            &mut inflight
+        ));
+    }
 }

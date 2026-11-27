@@ -4229,6 +4229,27 @@ mod progress_query_tests {
     }
 
     #[tokio::test]
+    async fn cancel_job_signals_local_runner_cancel_channel() {
+        let hub = hub().await;
+        let data;
+        {
+            let mut inner = hub.inner.lock().await;
+            data = inner.data.clone();
+            let id = task(&mut inner);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            inner.local_job_cancels.insert(id.clone(), cancel_tx);
+            if let Some(job) = inner.jobs.get_mut(&id) {
+                job.life = Life::Inflight;
+                job.host = HUB_CHAT_HOST.into();
+            }
+            inner.cancel_job("fiction-owner", &id).unwrap();
+            assert!(*cancel_rx.borrow());
+        }
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
     async fn gateway_diag_is_written_to_hub_job_log() {
         let hub = hub().await;
         let data;

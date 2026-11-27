@@ -111,6 +111,7 @@ pub(super) struct UiState {
     pub(super) comp_key: String,
     pub(super) stop_queued: bool,
     pub(super) stop_side: bool,
+    pub(super) ctrl_c_armed_at: Option<Instant>,
     pub(super) want_restart: bool,
     pub(super) want_reload: bool,
     pub(super) want_update: bool,
