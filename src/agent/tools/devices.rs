@@ -97,12 +97,33 @@ impl Tool for Devices {
     }
 }
 
+pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
+    let args: DeviceArgs = serde_json::from_value(args.clone())
+        .map_err(|error| format!("设备工具参数无效：{error}"))?;
+    if args.action != DeviceAction::List {
+        return Err("rumi_devices 仅支持 list；探针请改用 rumi_reach".into());
+    }
+    if !args.target.is_empty() || !args.text.is_empty() {
+        return Err("list 不接受 target/text 参数".into());
+    }
+    list_devices_async().await
+}
+
 pub(crate) fn list_devices() -> Result<Value, String> {
     request_with_route(DeviceArgs {
         action: DeviceAction::List,
         target: String::new(),
         text: String::new(),
     })
+}
+
+pub(crate) async fn list_devices_async() -> Result<Value, String> {
+    request_with_route_async(DeviceArgs {
+        action: DeviceAction::List,
+        target: String::new(),
+        text: String::new(),
+    })
+    .await
 }
 
 pub(crate) fn ping_device(target: &str) -> Result<Value, String> {
@@ -113,11 +134,28 @@ pub(crate) fn ping_device(target: &str) -> Result<Value, String> {
     })
 }
 
+pub(crate) async fn ping_device_async(target: &str) -> Result<Value, String> {
+    request_with_route_async(DeviceArgs {
+        action: DeviceAction::Ping,
+        target: target.trim().to_string(),
+        text: String::new(),
+    })
+    .await
+}
+
 pub(crate) fn reach_connection_status(target: &str) -> Result<Value, String> {
     if target.trim().is_empty() {
         return Err("连接状态需要从设备列表取得精确 target".into());
     }
     let result = ping_device(target)?;
+    Ok(json!({"hub_authenticated":true,"device":result}))
+}
+
+pub(crate) async fn reach_connection_status_async(target: &str) -> Result<Value, String> {
+    if target.trim().is_empty() {
+        return Err("连接状态需要从设备列表取得精确 target".into());
+    }
+    let result = ping_device_async(target).await?;
     Ok(json!({"hub_authenticated":true,"device":result}))
 }
 
@@ -138,6 +176,26 @@ fn request_with_route(args: DeviceArgs) -> Result<Value, String> {
         }
         DeviceRoute::HubLocal { owner } => request_from_hub_dispatch(args, owner),
         DeviceRoute::PreferredHub { data, owner } => request_from_data(&data, args, owner),
+    }
+}
+
+async fn request_with_route_async(args: DeviceArgs) -> Result<Value, String> {
+    let route = resolve_device_route(
+        CONNECTION.get().is_some(),
+        hub_dispatch_available(),
+        crate::data_dir(),
+        crate::client::saved_name(),
+        || crate::cli::data_dir(None),
+    );
+    match route {
+        DeviceRoute::InProcess => {
+            let connection = CONNECTION
+                .get()
+                .ok_or("当前进程没有 Rumi 连接，设备工具不可用")?;
+            request_async(connection, args).await
+        }
+        DeviceRoute::HubLocal { owner } => request_from_hub_dispatch(args, owner),
+        DeviceRoute::PreferredHub { data, owner } => request_from_data_async(&data, args, owner).await,
     }
 }
 
@@ -186,10 +244,12 @@ where
 
 fn request_from_data(data: &Path, args: DeviceArgs, owner: String) -> Result<Value, String> {
     let connection = resolve_connection(data, owner)?;
-    let result = std::thread::spawn(move || request(&connection, args))
-        .join()
-        .map_err(|_| "连接状态检查线程异常退出".to_string())??;
-    Ok(result)
+    request(&connection, args)
+}
+
+async fn request_from_data_async(data: &Path, args: DeviceArgs, owner: String) -> Result<Value, String> {
+    let connection = resolve_connection(data, owner)?;
+    request_async(&connection, args).await
 }
 
 fn request_from_hub_dispatch(args: DeviceArgs, owner: String) -> Result<Value, String> {
@@ -273,66 +333,92 @@ fn request(connection: &Connection, args: DeviceArgs) -> Result<Value, String> {
         .lock()
         .map_err(|_| "设备工具连接身份不可用")?
         .clone();
-    // Tool handlers run on the RPC blocking pool; reuse the normal framed client.
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("设备工具运行时创建失败：{error}"))?
-        .block_on(async {
-            tokio::time::timeout(WAIT, async {
-                let mut client =
-                    Client::connect_silent(&connection.host, connection.port, &connection.token)
-                        .await
-                        .map_err(|error| format!("连接 Hub 失败：{error}"))?;
-                async fn receive(client: &mut Client) -> Result<ServerMsg, String> {
-                    client
-                        .recv()
-                        .await
-                        .ok_or("Hub 已断开，未取得设备回执")?
-                        .map_err(|error| format!("设备响应读取失败：{error}"))
-                }
-                match receive(&mut client).await? {
-                    ServerMsg::Ok { .. } => {}
-                    ServerMsg::Err { message } => return Err(message),
-                    _ => return Err("Hub 未确认设备工具登录".into()),
-                }
-                let request_id = rumi_core::protocol::nid();
-                client
-                    .send(ClientMsg::Devices {
-                        id: request_id.clone(),
-                        action: args.action,
-                        target: args.target,
-                        text: args.text,
-                        from,
-                    })
-                    .await
-                    .map_err(|error| format!("设备请求写出失败（提交结果须核对）：{error}"))?;
-                loop {
-                    match receive(&mut client).await? {
-                        ServerMsg::DeviceReply { id, result, error } if id == request_id => {
-                            if let Some(error) = error {
-                                return Err(error);
-                            }
-                            return result.ok_or_else(|| "设备工具响应缺少结果".into());
-                        }
-                        ServerMsg::Err { message } => return Err(message),
-                        _ => {}
-                    }
-                }
+    let host = connection.host.clone();
+    let port = connection.port;
+    let token = connection.token.clone();
+    super::run_async_in_new_thread(
+        "设备工具运行时创建失败",
+        "连接状态检查线程异常退出",
+        move || request_inner(host, port, token, from, args),
+    )
+}
+
+async fn request_async(connection: &Connection, args: DeviceArgs) -> Result<Value, String> {
+    let from = connection
+        .owner
+        .lock()
+        .map_err(|_| "设备工具连接身份不可用")?
+        .clone();
+    request_inner(
+        connection.host.clone(),
+        connection.port,
+        connection.token.clone(),
+        from,
+        args,
+    )
+    .await
+}
+
+async fn request_inner(
+    host: String,
+    port: u16,
+    token: String,
+    from: String,
+    args: DeviceArgs,
+) -> Result<Value, String> {
+    tokio::time::timeout(WAIT, async {
+        let mut client = Client::connect_silent(&host, port, &token)
+            .await
+            .map_err(|error| format!("连接 Hub 失败：{error}"))?;
+        async fn receive(client: &mut Client) -> Result<ServerMsg, String> {
+            client
+                .recv()
+                .await
+                .ok_or("Hub 已断开，未取得设备回执")?
+                .map_err(|error| format!("设备响应读取失败：{error}"))
+        }
+        match receive(&mut client).await? {
+            ServerMsg::Ok { .. } => {}
+            ServerMsg::Err { message } => return Err(message),
+            _ => return Err("Hub 未确认设备工具登录".into()),
+        }
+        let request_id = rumi_core::protocol::nid();
+        client
+            .send(ClientMsg::Devices {
+                id: request_id.clone(),
+                action: args.action,
+                target: args.target,
+                text: args.text,
+                from,
             })
             .await
-            .map_err(|_| "设备操作超时，未取得回执；派发结果未知时不可直接重发".to_string())?
-        })
+            .map_err(|error| format!("设备请求写出失败（提交结果须核对）：{error}"))?;
+        loop {
+            match receive(&mut client).await? {
+                ServerMsg::DeviceReply { id, result, error } if id == request_id => {
+                    if let Some(error) = error {
+                        return Err(error);
+                    }
+                    return result.ok_or_else(|| "设备工具响应缺少结果".into());
+                }
+                ServerMsg::Err { message } => return Err(message),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| "设备操作超时，未取得回执；派发结果未知时不可直接重发".to_string())?
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{request_from_data, resolve_device_route, DeviceArgs, DeviceRoute, Devices};
+    use super::{request, request_from_data, resolve_device_route, Connection, DeviceArgs, DeviceRoute, Devices};
     use crate::agent::tools::Tool;
     use crate::cli::{HubLaunch, HubMeta};
     use rumi_core::protocol::DeviceAction;
     use serde_json::json;
     use std::path::PathBuf;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -495,5 +581,49 @@ mod tests {
             .call(&json!({"action":"tunnel_connect","target":"fictional","local_port":22,"remote_port":22}))
             .unwrap_err();
         assert!(tunnel.contains("设备工具参数无效"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn request_does_not_panic_inside_multi_thread_runtime_worker() {
+        let result = tokio::task::spawn(async move {
+            request(
+                &Connection {
+                    host: "fictional-host".into(),
+                    port: 8787,
+                    token: "fictional-token".into(),
+                    owner: Mutex::new("fictional-owner".into()),
+                },
+                DeviceArgs {
+                    action: DeviceAction::List,
+                    target: String::new(),
+                    text: String::new(),
+                },
+            )
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_does_not_panic_inside_current_thread_runtime_worker() {
+        let result = tokio::task::spawn(async move {
+            request(
+                &Connection {
+                    host: "fictional-host".into(),
+                    port: 8787,
+                    token: "fictional-token".into(),
+                    owner: Mutex::new("fictional-owner".into()),
+                },
+                DeviceArgs {
+                    action: DeviceAction::List,
+                    target: String::new(),
+                    text: String::new(),
+                },
+            )
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
     }
 }

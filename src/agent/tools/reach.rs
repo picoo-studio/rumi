@@ -40,12 +40,33 @@ impl Tool for Reach {
     }
 }
 
+pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
+    let args: Args =
+        serde_json::from_value(args.clone()).map_err(|error| format!("到机参数无效：{error}"))?;
+    if args.target.trim().is_empty() {
+        return Err("到机缺少 target".into());
+    }
+    reach_target_async(&args.target).await
+}
+
 fn reach_target(target: &str) -> Result<Value, String> {
     reach_with(
         target,
         crate::agent::tools::devices::reach_connection_status,
         crate::agent::tools::tailscale::reach_probe,
     )
+}
+
+async fn reach_target_async(target: &str) -> Result<Value, String> {
+    match crate::agent::tools::devices::reach_connection_status_async(target).await {
+        Ok(result) => Ok(json!({"route":"hub","result":result})),
+        Err(error) if crate::agent::tools::devices::is_hub_unconfigured_error(&error) => Err(error),
+        Err(hub_error) => Ok(json!({
+            "route":"ssh_fallback",
+            "hub_error":hub_error,
+            "result":crate::agent::tools::tailscale::reach_probe(target)?
+        })),
+    }
 }
 
 fn reach_with<FH, FS>(target: &str, hub: FH, ssh: FS) -> Result<Value, String>
@@ -112,5 +133,25 @@ mod tests {
             err,
             "未配置 Hub 地址（未发现 prefer-hub host，且本机没有可用的 hub 地址），设备工具不可用"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn call_async_does_not_panic_inside_multi_thread_runtime_worker() {
+        let result = tokio::task::spawn(async move {
+            call_async(&json!({"target":" "})).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err(), "到机缺少 target");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn call_async_does_not_panic_inside_current_thread_runtime_worker() {
+        let result = tokio::task::spawn(async move {
+            call_async(&json!({"target":" "})).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err(), "到机缺少 target");
     }
 }

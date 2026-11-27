@@ -113,20 +113,16 @@ impl Tool for Aide {
                 conclusion,
                 document_paths,
             } => bind_session(&task_id, &session_id, &conclusion, &document_paths),
-            action => std::thread::spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|error| format!("AIDE 工具运行时创建失败：{error}"))?
-                    .block_on(async {
-                        let client = Client::configured().map_err(|error| error.to_string())?;
-                        execute(&client, action)
-                            .await
-                            .map_err(|error| error.to_string())
-                    })
-            })
-            .join()
-            .map_err(|_| "AIDE 工具线程异常退出".to_string())?,
+            action => super::run_async_in_new_thread(
+                "AIDE 工具运行时创建失败",
+                "AIDE 工具线程异常退出",
+                move || async move {
+                    let client = Client::configured().map_err(|error| error.to_string())?;
+                    execute(&client, action)
+                        .await
+                        .map_err(|error| error.to_string())
+                },
+            ),
         }
     }
 }
@@ -541,5 +537,25 @@ mod tests {
         assert!(description.contains("Only state what this tool actually returns"));
         assert!(description.contains("send/answer/stop success means only accepted by server"));
         assert!(description.contains("If last_ai_message is empty/missing, never fabricate reply text"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn call_does_not_panic_inside_multi_thread_runtime_worker() {
+        let result = tokio::task::spawn(async move {
+            Aide.call(&json!({"action":"fictional-action"}))
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().contains("rumi_aide 参数无效"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn call_does_not_panic_inside_current_thread_runtime_worker() {
+        let result = tokio::task::spawn(async move {
+            Aide.call(&json!({"action":"fictional-action"}))
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().contains("rumi_aide 参数无效"));
     }
 }

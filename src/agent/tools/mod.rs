@@ -18,6 +18,7 @@ pub(crate) mod tailscale;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::{future::Future, thread};
 
 use rig_core::message::ToolName;
 use rig_core::serve::adapters::ToolAdapter;
@@ -187,18 +188,7 @@ fn rig_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec<
                 move |_context, arguments| {
                     let name = tool_name.clone();
                     Box::pin(async move {
-                        let reply = if name == "rumi_aide" {
-                            if !current_policy().allow(&name) {
-                                ToolReply::failure(format!("工具未获授权: {name}"))
-                            } else {
-                                match aide::call_async(&arguments).await {
-                                    Ok(value) => ToolReply::success(text_of(value)),
-                                    Err(error) => ToolReply::failure(error),
-                                }
-                            }
-                        } else {
-                            invoke_builtin(&name, &arguments)
-                        };
+                        let reply = invoke_builtin_async(&name, &arguments).await;
                         if reply.result_type == "failure" {
                             Err(ToolExecutionError::other(reply.text))
                         } else {
@@ -425,6 +415,44 @@ pub fn invoke(
 
 fn invoke_builtin(name: &str, args: &Value) -> ToolReply {
     invoke(&core_builtin(), &current_policy(), name, args)
+}
+
+async fn invoke_builtin_async(name: &str, args: &Value) -> ToolReply {
+    if !current_policy().allow(name) {
+        return ToolReply::failure(format!("工具未获授权: {name}"));
+    }
+    let result = match name {
+        "rumi_aide" => aide::call_async(args).await,
+        "rumi_devices" => devices::call_async(args).await,
+        "rumi_task" => task::call_async(args).await,
+        "rumi_reach" => reach::call_async(args).await,
+        _ => return invoke_builtin(name, args),
+    };
+    match result {
+        Ok(value) => ToolReply::success(text_of(value)),
+        Err(error) => ToolReply::failure(error),
+    }
+}
+
+pub(crate) fn run_async_in_new_thread<F, Fut, T>(
+    runtime_create_failure: &'static str,
+    thread_join_failure: &'static str,
+    make_future: F,
+) -> Result<T, String>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, String>> + Send + 'static,
+    T: Send + 'static,
+{
+    thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("{runtime_create_failure}：{error}"))?
+            .block_on(make_future())
+    })
+    .join()
+    .map_err(|_| thread_join_failure.to_string())?
 }
 
 fn text_of(value: Value) -> String {
@@ -760,6 +788,63 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.message().contains("引号或转义不完整"), "{error:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_async_in_new_thread_does_not_panic_inside_multi_thread_runtime_worker() {
+        let result = tokio::task::spawn(async {
+            run_async_in_new_thread("运行时创建失败", "线程异常退出", || async { Ok::<_, String>(1) })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_async_in_new_thread_does_not_panic_inside_current_thread_runtime_worker() {
+        let result = tokio::task::spawn(async {
+            run_async_in_new_thread("运行时创建失败", "线程异常退出", || async { Ok::<_, String>(1) })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rig_tool_dispatch_uses_async_path_for_rumi_task() {
+        let tool = advertised_rig_for_at(
+            &crate::agent::perm::Policy::AllowAll,
+            None,
+            default_shell_timeout(),
+        )
+        .into_iter()
+        .find(|tool| tool.name().as_str() == "rumi_task")
+        .unwrap();
+        let result = tokio::task::spawn(async move {
+            tool.run(json!({"action":"fictional-action"})).await
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rig_tool_dispatch_uses_async_path_for_rumi_devices() {
+        let tool = advertised_rig_for_at(
+            &crate::agent::perm::Policy::AllowAll,
+            None,
+            default_shell_timeout(),
+        )
+        .into_iter()
+        .find(|tool| tool.name().as_str() == "rumi_devices")
+        .unwrap();
+        let result = tokio::task::spawn(async move {
+            tool.run(json!({"action":"ping","target":"fictional-target"}))
+                .await
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
     }
 
     #[test]
