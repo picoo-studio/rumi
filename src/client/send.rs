@@ -43,8 +43,6 @@ struct SendOpts {
     data: Option<String>,
     no_wait: bool,
     timeout: Duration,
-    /// 默认开。失败或没做完会再派，直到验收、交接或卡住。
-    loop_on: bool,
     priority: Option<i32>,
     resources: Vec<String>,
     text: String,
@@ -83,7 +81,6 @@ where
     let mut data = None;
     let mut no_wait = false;
     let mut timeout = Duration::from_secs(600);
-    let mut loop_on = true;
     let mut help = false;
     let mut text = Vec::new();
 
@@ -115,8 +112,6 @@ where
             "--token" => token = next_flag(&mut it, "--token")?,
             "--data" => data = Some(next_flag(&mut it, "--data")?),
             "--no-wait" => no_wait = true,
-            "--loop" => loop_on = true,
-            "--no-loop" => loop_on = false,
             "--type" => {
                 let ty = next_flag(&mut it, "--type")?;
                 return Err(format!("send --type {ty} 已移除；请改用 rumi task"));
@@ -181,7 +176,6 @@ where
         data,
         no_wait,
         timeout,
-        loop_on,
         priority,
         resources,
         text,
@@ -243,8 +237,6 @@ struct Watch {
     dm: Option<String>,
     job_id: Option<String>,
     acked: bool,
-    /// 开了就等到验收、交接或卡住。中途的 done / error 只是一轮。
-    looping: bool,
 }
 
 enum Step {
@@ -291,22 +283,11 @@ fn watch_msg(watch: &mut Watch, msg: &ServerMsg) -> Step {
                 return Step::Quiet;
             }
             match phase {
-                Phase::Done if watch.looping => Step::Line(text.clone()),
                 Phase::Done => Step::Done(text.clone()),
-                Phase::Error if watch.looping && !hard_stop(text) => Step::Line(text.clone()),
                 Phase::Error => Step::Failed(text.clone()),
                 Phase::Accepted => Step::Done(String::new()),
                 Phase::Blocked => Step::Failed(text.clone()),
                 Phase::Handoff => Step::Done(text.clone()),
-                Phase::Continue if watch.looping => {
-                    let next = text.trim();
-                    if !next.is_empty() {
-                        watch.job_id = Some(next.to_string());
-                        Step::Line(format!("继续 {next}"))
-                    } else {
-                        Step::Quiet
-                    }
-                }
                 _ if text.is_empty() => Step::Quiet,
                 _ => Step::Line(format!("{runner}: {text}")),
             }
@@ -405,7 +386,6 @@ async fn execute(opts: SendOpts) -> i32 {
             &from,
             Some(runner.clone()),
             opts.dm.clone(),
-            Some(opts.loop_on),
             opts.priority,
             opts.resources.clone(),
             Vec::new(),
@@ -421,7 +401,6 @@ async fn execute(opts: SendOpts) -> i32 {
         dm: opts.dm,
         job_id: None,
         acked: false,
-        looping: opts.loop_on,
     };
     let deadline = Instant::now() + opts.timeout;
     loop {

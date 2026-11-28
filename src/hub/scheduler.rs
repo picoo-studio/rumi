@@ -220,7 +220,6 @@ impl Inner {
             if self.jobs.values().any(|job| {
                 job.parent == pending.parent
                     && job.runner == pending.runner
-                    && job.iter == pending.iter
                     && job.text == pending.text
             }) {
                 record.pending.remove(0);
@@ -263,8 +262,6 @@ impl Inner {
             }
             let mut flags = AskFlags::task(pending.watch.clone());
             flags.parent = pending.parent.clone();
-            flags.iter = pending.iter;
-            flags.loop_on = pending.loop_on;
             flags.relay_path = pending.relay_path.clone();
             flags.edit = pending.edit;
             flags.rumi = pending.rumi;

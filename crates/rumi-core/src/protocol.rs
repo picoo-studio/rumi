@@ -397,10 +397,6 @@ pub enum ClientMsg {
         /// DM peer. Empty means the room.
         #[serde(default)]
         to: Option<String>,
-        /// `Some(true)` 开闭环：失败或没做完会再派，直到验收、交接、阻塞或总体续跑上限。
-        /// 省略表示这一次派发不开，房间里 @ 出来的任务另算。
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        loop_on: Option<bool>,
     },
     Say {
         text: String,

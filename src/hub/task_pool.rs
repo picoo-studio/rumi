@@ -271,7 +271,6 @@ mod tests {
         let mut flags = AskFlags::task(None);
         flags.managed = !foreground;
         flags.foreground = foreground;
-        flags.loop_on = false;
         flags.submission_id = format!("request-{runner}");
         flags.resources = vec![format!("resource-{runner}")];
         inner

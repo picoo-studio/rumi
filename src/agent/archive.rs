@@ -350,7 +350,6 @@ pub(crate) fn append_job_submission(
     task: &str,
     result: &str,
     parent: &str,
-    iter: u32,
     kind: &str,
     scope: &str,
     submission_id: &str,
@@ -378,16 +377,9 @@ pub(crate) fn append_job_submission(
     escape_into(&mut line, &task);
     line.push('\t');
     escape_into(&mut line, &result);
-    if !parent.is_empty()
-        || iter > 0
-        || !kind.is_empty()
-        || !scope.is_empty()
-        || !submission_id.is_empty()
-    {
+    if !parent.is_empty() || !kind.is_empty() || !scope.is_empty() || !submission_id.is_empty() {
         line.push('\t');
         escape_into(&mut line, parent);
-        line.push('\t');
-        line.push_str(&iter.to_string());
     }
     if !kind.is_empty() || !scope.is_empty() || !submission_id.is_empty() {
         line.push('\t');
@@ -464,7 +456,6 @@ pub(crate) struct JobLine {
     pub task: String,
     pub result: String,
     pub parent: String,
-    pub iter: u32,
     pub kind: String,
     pub scope: String,
 }
@@ -502,7 +493,6 @@ fn parse_job_line(raw: &str) -> Option<JobLine> {
         task: fields[5].clone(),
         result: fields[6].clone(),
         parent: fields.get(7).cloned().unwrap_or_default(),
-        iter: fields.get(8).and_then(|s| s.parse().ok()).unwrap_or(0),
         kind: fields.get(9).cloned().unwrap_or_default(),
         scope: fields.get(10).cloned().unwrap_or_default(),
     })

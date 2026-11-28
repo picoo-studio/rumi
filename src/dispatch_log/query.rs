@@ -28,8 +28,6 @@ pub struct JobRecord {
     pub updated_ms: u64,
     /// 上一棒的 job id。空表示这条自己开头。
     pub parent: String,
-    /// 自动续跑次数。0 是旧记录，没有这一栏。不作为展示用的轮次。
-    pub iter: u32,
     pub kind: String,
     pub scope: String,
 }
@@ -54,7 +52,6 @@ pub(super) struct Ev {
     pub(super) task: String,
     pub(super) result: String,
     pub(super) parent: String,
-    pub(super) iter: u32,
     pub(super) kind: String,
     pub(super) scope: String,
 }
@@ -100,7 +97,6 @@ pub fn query(data: &Path, q: &JobQuery) -> Vec<JobRecord> {
             created_ms: record.created_ms,
             updated_ms: record.created_ms,
             parent: String::new(),
-            iter: 0,
             kind: "managed_task".into(),
             scope: record.scope,
         });
@@ -396,7 +392,6 @@ fn append_snapshot_roots(data: &Path, rows: &mut Vec<JobRecord>) {
             created_ms: record.created_ms,
             updated_ms,
             parent: String::new(),
-            iter: 0,
             kind: "managed_task".into(),
             scope: record.scope,
         });
@@ -422,7 +417,6 @@ fn line_ev(line: JobLine) -> Ev {
         task: line.task,
         result: line.result,
         parent: line.parent,
-        iter: line.iter,
         kind: line.kind,
         scope: line.scope,
     }
@@ -437,7 +431,6 @@ pub(super) fn fold(id: &str, evs: &[Ev]) -> JobRecord {
     let mut result = String::new();
     let mut answer = String::new();
     let mut parent = String::new();
-    let mut iter = 0u32;
     let mut kind = String::new();
     let mut scope = String::new();
     let mut created_ms = evs[0].ts;
@@ -472,9 +465,6 @@ pub(super) fn fold(id: &str, evs: &[Ev]) -> JobRecord {
         }
         if !ev.parent.is_empty() {
             parent = ev.parent.clone();
-        }
-        if ev.iter > 0 {
-            iter = ev.iter;
         }
         if !ev.kind.is_empty() {
             kind = ev.kind.clone();
@@ -511,7 +501,6 @@ pub(super) fn fold(id: &str, evs: &[Ev]) -> JobRecord {
         created_ms,
         updated_ms,
         parent,
-        iter,
         kind,
         scope,
     }
@@ -618,7 +607,6 @@ fn push_hist(out: &mut Vec<Ev>, item: &Hist) {
             text.clone()
         },
         parent: String::new(),
-        iter: 0,
         kind: String::new(),
         scope: match scope {
             rumi_core::protocol::Scope::Room => "room",

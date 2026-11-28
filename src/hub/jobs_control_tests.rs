@@ -92,7 +92,7 @@ async fn manual_continue_dispatches_registered_sessions_and_records_same_card_wi
             let job = inner.jobs.values().next().unwrap().clone();
             assert_eq!(job.runner, "fiction-worker");
             assert_eq!(task::owner(&data, &job.id).as_deref(), Some(id.as_str()));
-            assert!(!job.loop_on && !job.managed);
+            assert!(!job.managed);
             assert_eq!(
                 inner.offline_queue_pin_reason(&job),
                 Some("手动继续绑定原会话，不改派")
@@ -152,7 +152,6 @@ fn row(data: &std::path::Path, id: &str, parent: &str, phase: &str, kind: &str, 
         "",
         ts,
         parent,
-        1,
         kind,
         "room",
         "",

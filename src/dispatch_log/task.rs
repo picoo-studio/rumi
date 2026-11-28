@@ -415,6 +415,8 @@ pub struct RequirementUpdate {
     pub acceptance: String,
 }
 
+pub use rumi_core::protocol::AcceptanceResult;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PendingContinuation {
@@ -422,9 +424,6 @@ pub struct PendingContinuation {
     pub runner: String,
     pub text: String,
     pub ready_at_ms: u64,
-    /// 自动续跑次数，只用于总体上限。旧记录里的轮次字段不再驱动执行。
-    pub iter: u32,
-    pub loop_on: bool,
     pub watch: Option<String>,
     pub relay_path: Vec<String>,
     pub edit: bool,
@@ -433,8 +432,6 @@ pub struct PendingContinuation {
     pub submission_id: String,
     pub to: Option<String>,
 }
-
-pub use rumi_core::protocol::AcceptanceResult;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1135,22 +1132,8 @@ fn reconcile_in_repo(data: &Path, repo: &Path) -> std::io::Result<()> {
 }
 
 fn consume_started_continuations(record: &mut TaskRecord, rows: &[super::JobRecord]) {
-    record.pending.retain(|pending| {
-        // 手动续跑可能替换提示正文，但不能再执行此前同一轮的自动续跑。
-        !(pending.loop_on
-            && pending.ready_at_ms > 0
-            && pending.submission_id.is_empty()
-            && pending.review_of.is_empty()
-            && rows.iter().any(|row| {
-                row.kind != "review"
-                    && record.jobs.contains(&row.id)
-                    && row.id != pending.parent
-                    && row.parent == pending.parent
-                    && row.runner == pending.runner
-                    && row.iter == pending.iter
-                    && row.created_ms >= pending.ready_at_ms
-            }))
-    });
+    let _ = rows;
+    record.pending.clear();
 }
 
 fn project_accepted(

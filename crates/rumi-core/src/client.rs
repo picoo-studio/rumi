@@ -141,39 +141,17 @@ impl Client {
         runner: Option<String>,
         to: Option<String>,
     ) -> io::Result<()> {
-        self.assign_with(text, from, runner, to, None).await
+        self.assign_task_with(text, from, runner, to, None, Vec::new(), Vec::new())
+            .await
     }
 
-    /// [`Client::assign`] plus the closed loop. `loop_on` omitted leaves the hub default.
-    pub async fn assign_with(
-        &self,
-        text: impl Into<String>,
-        from: impl Into<String>,
-        runner: Option<String>,
-        to: Option<String>,
-        loop_on: Option<bool>,
-    ) -> io::Result<()> {
-        self.assign_task_with(
-            text,
-            from,
-            runner,
-            to,
-            loop_on,
-            None,
-            Vec::new(),
-            Vec::new(),
-        )
-        .await
-    }
-
-    /// [`Client::assign_with`] plus scheduling controls for managed tasks.
+    /// Assign a task with scheduling controls for managed tasks.
     pub async fn assign_task_with(
         &self,
         text: impl Into<String>,
         from: impl Into<String>,
         runner: Option<String>,
         to: Option<String>,
-        loop_on: Option<bool>,
         priority: Option<i32>,
         resources: Vec<String>,
         depends_on: Vec<String>,
@@ -188,7 +166,6 @@ impl Client {
             resources,
             depends_on,
             to: to.filter(|t| !t.is_empty()),
-            loop_on,
         })
         .await
     }

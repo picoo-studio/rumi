@@ -42,8 +42,6 @@ pub struct DispatchReq {
     pub runner: Option<String>,
     pub to: Option<String>,
     pub wait: bool,
-    /// 开了就等到验收、交接或卡住，不把第一轮 done 当成结束。
-    pub loop_on: bool,
 }
 
 #[derive(Clone)]
@@ -291,7 +289,6 @@ fn parse_assign(bytes: &[u8]) -> Result<DispatchReq, String> {
         runner: field_string(obj, "runner")?,
         to: field_string(obj, "to")?,
         wait: field_bool(obj, "wait")?,
-        loop_on: field_bool(obj, "loop")?,
     })
 }
 
@@ -327,7 +324,6 @@ fn webhook_object(obj: &Map<String, Value>) -> Result<DispatchReq, String> {
         runner: field_string(obj, "runner")?,
         to: field_string(obj, "to")?,
         wait: field_bool(obj, "wait")?,
-        loop_on: field_bool(obj, "loop")?,
     })
 }
 
@@ -338,7 +334,6 @@ fn plain_req(text: String) -> DispatchReq {
         runner: None,
         to: None,
         wait: false,
-        loop_on: false,
     }
 }
 
@@ -545,12 +540,14 @@ async fn dispatch(hub: SocketAddr, token: &str, req: &DispatchReq) -> Result<Out
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| DEFAULT_FROM.to_string());
     client
-        .assign_with(
+        .assign_task_with(
             req.text.clone(),
             from.clone(),
             req.runner.clone(),
             req.to.clone(),
-            Some(req.loop_on),
+            None,
+            Vec::new(),
+            Vec::new(),
         )
         .await
         .map_err(|_| HttpError::new(StatusCode::BAD_GATEWAY, "连接断了"))?;
@@ -562,7 +559,6 @@ async fn dispatch(hub: SocketAddr, token: &str, req: &DispatchReq) -> Result<Out
         to: req.to.clone(),
         job_id: None,
         acked: false,
-        looping: req.loop_on,
     };
     let ack_deadline = Instant::now() + ACK_WAIT;
     let wait_deadline = Instant::now() + WAIT_LIMIT;
@@ -655,7 +651,6 @@ struct Watch {
     to: Option<String>,
     job_id: Option<String>,
     acked: bool,
-    looping: bool,
 }
 
 enum Step {
@@ -706,21 +701,6 @@ fn watch_step(watch: &mut Watch, msg: &ServerMsg) -> Step {
                 return Step::Pending;
             }
             match phase {
-                Phase::Continue if watch.looping => {
-                    let next = text.trim();
-                    if !next.is_empty() {
-                        watch.job_id = Some(next.to_string());
-                    }
-                    Step::Update
-                }
-                Phase::Done if watch.looping => Step::Update,
-                Phase::Error
-                    if watch.looping
-                        && text != rumi_core::protocol::STOPPED
-                        && text != "断线取消" =>
-                {
-                    Step::Update
-                }
                 Phase::Done | Phase::Accepted | Phase::Handoff => Step::Done(text.clone()),
                 Phase::Error | Phase::Blocked => Step::Failed(text.clone()),
                 _ => Step::Update,

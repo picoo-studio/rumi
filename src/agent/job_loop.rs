@@ -3,8 +3,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub(crate) const CONTINUATION_BUDGET: u32 = 32;
-
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Checkpoint {
@@ -18,7 +16,6 @@ pub(crate) struct Checkpoint {
 pub(crate) struct Input<'a> {
     pub failed: bool,
     pub text: &'a str,
-    pub loop_on: bool,
     pub review: bool,
     pub source_status: Option<&'a str>,
 }
@@ -27,20 +24,7 @@ pub(crate) struct Input<'a> {
 pub(crate) enum Verdict {
     Pass,
     Accept,
-    Continue {
-        task: String,
-        checkpoint: Checkpoint,
-    },
-    Handoff {
-        to: String,
-        task: String,
-    },
-    Blocked {
-        reason: String,
-    },
-    Error {
-        reason: String,
-    },
+    Blocked { reason: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -52,10 +36,6 @@ pub(crate) struct ConfirmationFulfillment {
     pub choice: Option<String>,
     pub text: String,
     pub evidence: String,
-}
-
-pub(crate) fn continuation_allowed(completed: u32) -> bool {
-    completed < CONTINUATION_BUDGET
 }
 
 pub(crate) fn progress_query_reference(text: &str) -> Option<&str> {
@@ -129,9 +109,6 @@ pub(crate) fn resume_task(job: &crate::dispatch_log::JobRecord, update: &str) ->
 }
 
 pub(crate) fn review(input: &Input<'_>) -> Verdict {
-    if !input.loop_on {
-        return Verdict::Pass;
-    }
     if input.failed {
         Verdict::Blocked {
             reason: "执行任务失败".into(),
@@ -166,26 +143,6 @@ pub(crate) fn has_explicit_conclusion(text: &str) -> bool {
 
 pub(crate) fn public_text(text: &str) -> String {
     text.to_string()
-}
-
-pub(crate) fn continuation_task(
-    origin: &str,
-    step: &str,
-    previous: &str,
-    checkpoint: &Checkpoint,
-) -> String {
-    let _ = previous;
-    let task_id = origin;
-    let mut text = format!("原任务见 task_id={task_id}。\n下一步：{}\n", step.trim());
-    if !checkpoint.acceptance.trim().is_empty() {
-        text.push_str("\n下一步验收点：\n");
-        text.push_str(&crate::agent::prompt::clip_head(
-            checkpoint.acceptance.trim(),
-            240,
-        ));
-        text.push('\n');
-    }
-    text
 }
 
 fn field(value: &Value, key: &str) -> String {

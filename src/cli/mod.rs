@@ -535,7 +535,7 @@ fn client_args_with_preferred_hub(mut raw: Vec<String>) -> Result<Vec<String>, S
                     _ => unreachable!(),
                 }
             }
-            "--no-wait" | "--loop" | "--no-loop" => {}
+            "--no-wait" => {}
             flag if flag.starts_with("--") => {
                 // Skip option values so a literal "--host" or "--help" is not a flag.
                 it.next();
@@ -893,9 +893,6 @@ rumi — 多客户端聊天室，驱动本机 LLM
   --dm PEER            改发私信，忽略 --to
   --no-wait            派发后立即退出
   --timeout SECS       等待超时，默认 600 秒
-  --loop / --no-loop   开启 / 关闭闭环，默认开启。一次执行内连续完成，直到完成、阻塞、需要人或总体续跑上限
-
-  连接与数据选项同上。进度写入 stdout；闭环等待验收、交接或卡住。
   房间仅留「从 SOURCE 收到：…」通知，过长截断；完整任务写入 Job，
   不写进入/离开记录。退出码：0 完成或已交接，1 失败或卡住，2 超时。
 

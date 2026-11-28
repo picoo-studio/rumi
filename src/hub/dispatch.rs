@@ -604,7 +604,6 @@ impl Inner {
         let mut flags = AskFlags::task(None);
         flags.task = true;
         flags.managed = false;
-        flags.loop_on = false;
         flags.parent = record
             .jobs
             .last()
@@ -1216,10 +1215,9 @@ impl Inner {
                 resources,
                 depends_on,
                 to,
-                loop_on,
             } => {
                 return self.dispatch(
-                    name, text, runner, from, priority, resources, depends_on, to, loop_on,
+                    name, text, runner, from, priority, resources, depends_on, to,
                 );
             }
             ClientMsg::Rename { name: next } => return self.rename(name, &next),
@@ -1361,7 +1359,6 @@ impl Inner {
                     flags.images = images;
                     flags.submission_id = id;
                     flags.chat = true;
-                    flags.loop_on = false;
                     self.assign(&runner, Scope::Room, &who, None, text, flags)
                 } else {
                     None
@@ -1449,7 +1446,6 @@ impl Inner {
                     flags.images = images;
                     flags.submission_id = id;
                     flags.chat = true;
-                    flags.loop_on = false;
                     self.assign(&to, Scope::Dm, &who, Some(to.clone()), text, flags);
                 }
             }
@@ -1576,7 +1572,6 @@ impl Inner {
         let mut flags = AskFlags::task(None);
         flags.parent = source.id.clone();
         flags.goal = Some(origin.task.clone());
-        flags.iter = source.iter.max(1);
         flags.images = images;
         flags.edit = rumi_core::protocol::is_rumi(&source.runner) && self.editors.contains(who);
         flags.rumi = rumi_core::protocol::is_rumi(&source.runner);
@@ -1674,9 +1669,8 @@ impl Inner {
                 resources,
                 depends_on,
                 to,
-                loop_on,
             } => self.dispatch(
-                name, text, runner, from, priority, resources, depends_on, to, loop_on,
+                name, text, runner, from, priority, resources, depends_on, to,
             ),
             ClientMsg::JobCancel { id, from } => {
                 let who = from.unwrap_or_default().trim().to_string();
@@ -1767,7 +1761,6 @@ impl Inner {
         resources: Vec<String>,
         depends_on: Vec<String>,
         to: Option<String>,
-        loop_on: Option<bool>,
     ) -> String {
         let text = text.trim().to_string();
         if text.is_empty() {
@@ -1835,7 +1828,6 @@ impl Inner {
             let mut flags = AskFlags::task(Some(session.to_string()));
             flags.task = true;
             flags.managed = true;
-            flags.loop_on = loop_on.unwrap_or(false);
             flags.rumi = rumi_core::protocol::is_rumi(&peer);
             flags.edit = flags.rumi && self.editors.contains(&from);
             flags.priority = priority;
@@ -1872,7 +1864,6 @@ impl Inner {
         let mut flags = AskFlags::task(Some(session.to_string()));
         flags.task = true;
         flags.managed = true;
-        flags.loop_on = loop_on.unwrap_or(false);
         flags.rumi = rumi_core::protocol::is_rumi(&runner);
         flags.edit = flags.rumi && self.editors.contains(&from);
         flags.priority = priority;

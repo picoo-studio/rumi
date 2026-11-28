@@ -249,8 +249,8 @@ pub fn answer(
         });
     }
     rec.confirmation.as_mut().unwrap().answer = Some(answer.clone());
-    task::archive_confirmation(&mut rec);
     rec.pending.push(continuation);
+    task::archive_confirmation(&mut rec);
     rec.status = TaskStatus::Queued;
     rec.updated_ms = rumi_core::protocol::now_ms();
     task::save(data, &rec).map_err(|error| {

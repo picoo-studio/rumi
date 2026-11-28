@@ -9,8 +9,6 @@
 mod control_tests;
 
 const DISCONNECTED: &str = "断线取消";
-const CONTINUE_BACKOFF_BASE_MS: u64 = 1_500;
-const CONTINUE_BACKOFF_MAX_MS: u64 = 15_000;
 const RUNNER_HEARTBEAT_LEASE_MS: u64 = 180_000;
 use super::*;
 
@@ -549,7 +547,6 @@ pub(super) fn project_paused_task_jobs(data: &std::path::Path) {
             &result,
             now_ms(),
             &row.parent,
-            row.iter,
             &row.kind,
             &row.scope,
             &row.submission_id,
@@ -1003,7 +1000,6 @@ impl Inner {
             "",
             ts,
             &job.parent,
-            job.iter,
             kind,
             scope,
             &job.submission_id,
@@ -1088,7 +1084,6 @@ impl Inner {
             result,
             ts,
             &job.parent,
-            job.iter,
             kind,
             scope,
             &job.submission_id,
@@ -1288,7 +1283,6 @@ impl Inner {
         flags.task = !chat;
         flags.managed = !chat;
         flags.chat = chat;
-        flags.loop_on = !chat;
         flags.priority = priority;
         flags.resources = resources;
         flags.depends_on = depends_on;
@@ -1476,8 +1470,6 @@ impl Inner {
             let mut flags = AskFlags::task(None);
             if let Some(job) = related.iter().rev().find(|job| job.life == Life::Inflight) {
                 flags.parent = job.id.clone();
-                flags.iter = job.iter.saturating_add(1);
-                flags.loop_on = job.loop_on;
                 flags.watch = job.watch.clone();
                 flags.relay_path = job.relay_path.clone();
                 flags.edit = job.edit;
@@ -1671,8 +1663,6 @@ impl Inner {
                 parent: parent.clone(),
                 runner: runner.clone(),
                 text,
-                iter: source.iter.max(1).saturating_add(1),
-                loop_on: true,
                 edit: rumi_core::protocol::is_rumi(&runner) && self.editors.contains(who),
                 rumi: rumi_core::protocol::is_rumi(&runner),
                 submission_id: answer.submission_id.clone(),
@@ -1906,7 +1896,6 @@ impl Inner {
                 STOPPED,
                 now_ms(),
                 &row.parent,
-                row.iter,
                 &row.kind,
                 &row.scope,
                 &row.submission_id,
@@ -1980,7 +1969,7 @@ impl Inner {
                 }
                 for job_id in &ids {
                     crate::dispatch_log::persist_meta(
-                        &self.data, job_id, "", "", "cleared", "", "", ts, "", 0, "", "", "",
+                        &self.data, job_id, "", "", "cleared", "", "", ts, "", "", "", "",
                     );
                 }
                 if rec.is_none() {
@@ -2100,10 +2089,6 @@ impl Inner {
                 flags.task = true;
                 flags.managed = true;
                 flags.parent = task.job_id.clone();
-                flags.iter = rows
-                    .iter()
-                    .find(|row| row.id == task.job_id)
-                    .map_or(1, |row| row.iter.saturating_add(1));
                 let goal = rec
                     .as_ref()
                     .map_or(origin.task.as_str(), |record| record.goal.as_str());
@@ -2444,7 +2429,6 @@ impl Inner {
                     "断线取消",
                     now_ms(),
                     "",
-                    0,
                     "",
                     "",
                     "",
@@ -2525,12 +2509,10 @@ impl Inner {
         {
             flags.task = false;
             flags.managed = false;
-            flags.loop_on = false;
             flags.edit = false;
             flags.foreground = true;
             flags.parent.clear();
             flags.goal = None;
-            flags.continue_of = None;
         }
         let runner = if runner.contains('/') {
             flags.rumi = self.qualified_rumi(runner) || rumi_core::protocol::is_rumi(runner);
@@ -2563,8 +2545,6 @@ impl Inner {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         let job_id = nid();
-        let continue_parent = flags.continue_of.clone();
-        let continue_watch = flags.watch.clone();
         let review_of = flags.review_of.clone();
         self.jobs.insert(
             job_id.clone(),
@@ -2589,9 +2569,7 @@ impl Inner {
                 rumi: flags.rumi,
                 watch: flags.watch,
                 relay_path: flags.relay_path,
-                loop_on: flags.loop_on,
                 parent: flags.parent,
-                iter: flags.iter.max(1),
                 task: flags.task,
                 review_of: flags.review_of,
                 chat: flags.chat,
@@ -2629,33 +2607,6 @@ impl Inner {
         self.remember_job(&job_id, "queued", "");
         let runner = shown_runner(self.jobs.get(&job_id).unwrap());
         self.update_status(&job_id, format!("{runner} 正在处理（排队中）"));
-        if let Some(parent) = continue_parent {
-            if let Some(watch) = continue_watch {
-                let (scope, asker, runner_name, to) = {
-                    let job = self.jobs.get(&job_id).unwrap();
-                    (
-                        job.scope,
-                        job.asker.clone(),
-                        shown_runner(job),
-                        job.to.clone(),
-                    )
-                };
-                self.send_to(
-                    &watch,
-                    &ServerMsg::Prog {
-                        job_id: parent,
-                        scope,
-                        asker,
-                        runner: runner_name,
-                        to,
-                        phase: Phase::Continue,
-                        text: job_id.clone(),
-                        ts: now_ms(),
-                        gateway_diag: None,
-                    },
-                );
-            }
-        }
         self.schedule();
         Some(job_id)
     }
@@ -3136,7 +3087,6 @@ impl Inner {
         if self.is_progress_job(&job) {
             job.task = false;
             job.managed = false;
-            job.loop_on = false;
             job.parent.clear();
             self.emit_terminal_with_archive_detail(
                 &job,
@@ -3206,7 +3156,6 @@ impl Inner {
         let verdict = crate::agent::job_loop::review(&crate::agent::job_loop::Input {
             failed: phase == Phase::Error,
             text: &full,
-            loop_on: job.loop_on,
             review: !job.review_of.is_empty(),
             source_status: source_status.as_deref(),
         });
@@ -3223,41 +3172,30 @@ impl Inner {
         }
         let runner = job.runner.clone();
         job.task |= crate::agent::job_loop::is_task(&full)
-            || matches!(
-                verdict,
-                crate::agent::job_loop::Verdict::Continue { .. }
-                    | crate::agent::job_loop::Verdict::Handoff { .. }
-                    | crate::agent::job_loop::Verdict::Blocked { .. }
-            );
+            || matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. });
         if job.foreground && crate::agent::job_loop::task_id(&full).is_ok_and(|id| !id.is_empty()) {
             job.task = false;
         }
         let verdict = self.enforce_completion_gate(&job, phase, &full, verdict);
-        let (verdict, question) = if matches!(
-            verdict,
-            crate::agent::job_loop::Verdict::Blocked { .. }
-        ) && job.review_of.is_empty()
-        {
-            match crate::agent::job_loop::question(&full) {
-                Ok(Some(question)) => (verdict, Some(question)),
-                result => {
-                    let error = result.err().unwrap_or_else(|| "缺少 question".into());
-                    (
-                        crate::agent::job_loop::Verdict::Continue {
-                            task: format!(
-                                "待决问题尚不可回答：{error}。先判断是否确需用户提供信息、授权或实质决策；\
-                                 技术问题自行恢复，已有授权则继续执行。确需用户回答时说明具体缺项或取舍；\
-                                 不从旧正文猜选项，不编造用户决策，保留原目标与验收。"
-                            ),
-                            checkpoint: crate::agent::job_loop::Checkpoint::default(),
-                        },
-                        None,
-                    )
+        let (verdict, question) =
+            if matches!(verdict, crate::agent::job_loop::Verdict::Blocked { .. })
+                && job.review_of.is_empty()
+            {
+                match crate::agent::job_loop::question(&full) {
+                    Ok(Some(question)) => (verdict, Some(question)),
+                    result => {
+                        let error = result.err().unwrap_or_else(|| "缺少 question".into());
+                        (
+                            crate::agent::job_loop::Verdict::Blocked {
+                                reason: format!("待决问题尚不可回答：{error}"),
+                            },
+                            None,
+                        )
+                    }
                 }
-            }
-        } else {
-            (verdict, None)
-        };
+            } else {
+                (verdict, None)
+            };
         if phase == Phase::Done
             && matches!(
                 verdict,
@@ -3304,7 +3242,7 @@ impl Inner {
                     gateway_archive_detail.as_deref(),
                     gateway_diag.clone(),
                 );
-                if job.loop_on || job.task {
+                if job.task {
                     self.archive(&job, "accepted", "");
                     self.tell(&job, Phase::Accepted, &shown);
                 }
@@ -3314,21 +3252,6 @@ impl Inner {
                 if !relayed {
                     self.queue_review(&job, phase, &full);
                 }
-                self.ack_review(&job);
-            }
-            crate::agent::job_loop::Verdict::Continue { task, checkpoint } => {
-                self.spawn_continue(&job, &task, &full, &checkpoint);
-            }
-            crate::agent::job_loop::Verdict::Handoff { to, task } => {
-                let shown = room_line(&full, &task);
-                self.emit_terminal_with_archive_detail(
-                    &job,
-                    phase,
-                    shown,
-                    gateway_archive_detail.as_deref(),
-                    gateway_diag.clone(),
-                );
-                self.handoff(&job, &to, &task, &full);
                 self.ack_review(&job);
             }
             crate::agent::job_loop::Verdict::Blocked { reason } => {
@@ -3387,12 +3310,7 @@ impl Inner {
                     })();
                     if let Err(message) = saved {
                         self.review_error(&job.asker, &message);
-                        self.spawn_continue(
-                            job,
-                            &format!("{message}；核查保存结果后重交原 question，不重做业务操作。"),
-                            &full,
-                            &crate::agent::job_loop::Checkpoint::default(),
-                        );
+
                         self.promote(&runner);
                         return;
                     }
@@ -3415,10 +3333,6 @@ impl Inner {
                 if job.review_of.is_empty() {
                     self.queue_review(&job, Phase::Blocked, &full);
                 }
-                self.ack_review(&job);
-            }
-            crate::agent::job_loop::Verdict::Error { reason } => {
-                self.emit_terminal(&job, Phase::Error, reason);
                 self.ack_review(&job);
             }
         }
@@ -3452,10 +3366,8 @@ impl Inner {
         if implementation {
             let planned = record.as_ref().is_some_and(|rec| !rec.steps.is_empty());
             if !planned {
-                return crate::agent::job_loop::Verdict::Continue {
-                    task: "代码实施类任务必须先有 plan；先用 rumi_plan 写出步骤并标注状态，再继续实施并按原验收标准验证。"
-                        .into(),
-                    checkpoint: crate::agent::job_loop::Checkpoint::default(),
+                return crate::agent::job_loop::Verdict::Blocked {
+                    reason: "代码实施类任务缺少 rumi_plan 步骤".into(),
                 };
             }
             return verdict;
@@ -3463,10 +3375,8 @@ impl Inner {
         if crate::agent::job_loop::has_explicit_conclusion(full) {
             verdict
         } else {
-            crate::agent::job_loop::Verdict::Continue {
-                task: "分析类任务必须给出明确结论；请补充可交付结论并与证据对应后再提交完成。"
-                    .into(),
-                checkpoint: crate::agent::job_loop::Checkpoint::default(),
+            crate::agent::job_loop::Verdict::Blocked {
+                reason: "分析类任务缺少明确结论".into(),
             }
         }
     }
@@ -3505,35 +3415,6 @@ impl Inner {
         Ok(linked)
     }
 
-    fn continue_backoff_ms(completed: u32) -> u64 {
-        let exp = completed.saturating_sub(1).min(4);
-        let delay = CONTINUE_BACKOFF_BASE_MS.saturating_mul(1u64 << exp);
-        delay.min(CONTINUE_BACKOFF_MAX_MS)
-    }
-
-    fn technical_continue_reason(task: &str) -> Option<String> {
-        let prefix = "技术障碍，不是产品取舍。真实错误：";
-        let rest = task.trim().strip_prefix(prefix)?;
-        let reason = rest.split('。').next().map(str::trim).unwrap_or_default();
-        (!reason.is_empty()).then(|| reason.to_string())
-    }
-
-    fn is_preflight_place_or_path_error(reason: &str) -> bool {
-        [
-            "工作目录不存在",
-            "工作目录不是文件夹",
-            "上下文文件不存在",
-            "上下文不是文件",
-            "改用 ~/... 重新挂载",
-            "无法解析执行 agent 或机器",
-            "未知设备",
-            "设备名",
-            "不唯一",
-        ]
-        .iter()
-        .any(|needle| reason.contains(needle))
-    }
-
     pub(super) fn spawn_continue(
         &mut self,
         job: &Job,
@@ -3542,15 +3423,6 @@ impl Inner {
         checkpoint: &crate::agent::job_loop::Checkpoint,
     ) {
         if self.is_progress_job(job) {
-            return;
-        }
-        if !crate::agent::job_loop::continuation_allowed(job.iter) {
-            let reason = format!(
-                "自动续跑已达总体上限（{}），本次执行已停止。请核对卡点后手动继续。",
-                crate::agent::job_loop::CONTINUATION_BUDGET
-            );
-            self.emit_terminal(job, Phase::Error, reason);
-            self.ack_review(job);
             return;
         }
         let source = job;
@@ -3589,7 +3461,7 @@ impl Inner {
         let mut owner_record = owner
             .as_ref()
             .and_then(|id| crate::dispatch_log::task::load(&self.data, id));
-        let technical_reason = Self::technical_continue_reason(task);
+        let technical_reason: Option<String> = None;
         if let (Some(id), Some(record)) = (owner.as_ref(), owner_record.as_ref()) {
             if record.deleted
                 || record.status == crate::dispatch_log::task::TaskStatus::Cancelled
@@ -3650,7 +3522,7 @@ impl Inner {
                 &source.id,
                 &format!("检测到第 {streak} 次技术错误：{reason}"),
             );
-            if Self::is_preflight_place_or_path_error(&reason) || streak >= 2 {
+            if streak >= 2 {
                 let blocked_reason = format!(
                     "停止自动续跑：{reason}；目标执行者 {runner} 需在其挂载设备上执行（离线则等待，不改派）",
                     runner = shown_runner(source)
@@ -3759,7 +3631,7 @@ impl Inner {
             if source.foreground
                 || record
                     .as_ref()
-                    .is_some_and(|record| source.iter == 1 && source.goal != record.goal)
+                    .is_some_and(|record| source.goal != record.goal)
             {
                 match crate::dispatch_log::task::merge_requirement(
                     &self.data,
@@ -3793,19 +3665,15 @@ impl Inner {
             },
             "",
         );
-        let next = crate::agent::job_loop::continuation_task(&goal, task, full, checkpoint);
         let mut flags = AskFlags::task(job.watch.clone());
         flags.edit = job.edit;
         flags.rumi = job.rumi;
         flags.relay_path = job.relay_path.clone();
-        flags.loop_on = job.loop_on;
         flags.parent = parent.clone();
         flags.submission_id = job.submission_id.clone();
-        flags.iter = job.iter.saturating_add(1);
         flags.task = job.task;
         flags.managed = job.managed;
         flags.review_of = job.review_of.clone();
-        flags.continue_of = Some(job.id.clone());
         flags.goal = Some(goal);
         flags.priority = job.priority;
         flags.resources = job.resources.clone();
@@ -3839,10 +3707,8 @@ impl Inner {
                         .push(crate::dispatch_log::task::PendingContinuation {
                             parent: parent.clone(),
                             runner: runner.clone(),
-                            text: next,
-                            ready_at_ms: now_ms() + Self::continue_backoff_ms(source.iter),
-                            iter: flags.iter,
-                            loop_on: flags.loop_on,
+                            text: String::new(),
+                            ready_at_ms: 0,
                             watch: flags.watch,
                             relay_path: flags.relay_path,
                             edit: flags.edit,
@@ -3869,10 +3735,8 @@ impl Inner {
                     .push(crate::dispatch_log::task::PendingContinuation {
                         parent: parent.clone(),
                         runner: runner.clone(),
-                        text: next,
-                        ready_at_ms: now_ms() + Self::continue_backoff_ms(source.iter),
-                        iter: flags.iter,
-                        loop_on: flags.loop_on,
+                        text: String::new(),
+                        ready_at_ms: 0,
                         watch: flags.watch,
                         relay_path: flags.relay_path,
                         edit: flags.edit,
@@ -3890,7 +3754,14 @@ impl Inner {
                 return;
             }
         }
-        self.assign(&runner, job.scope, &job.asker, job.to.clone(), next, flags);
+        self.assign(
+            &runner,
+            job.scope,
+            &job.asker,
+            job.to.clone(),
+            task.to_string(),
+            flags,
+        );
     }
 
     fn cancel_task_chain_for_followup(&mut self, task_id: &str, requester_job: &str) -> usize {
@@ -4009,7 +3880,6 @@ impl Inner {
         } else {
             job.id.clone()
         };
-        flags.loop_on = true;
         flags.task = linked.task;
         flags.managed = linked.managed;
         flags.goal = Some(linked.goal.clone());
@@ -4106,7 +3976,6 @@ impl Inner {
         let mut flags = AskFlags::task(None);
         flags.relay_path = relay_path;
         flags.parent = job.id.clone();
-        flags.loop_on = job.loop_on;
         flags.task = job.task;
         flags.managed = job.managed;
         self.note(&dispatch_notice(&sender, body));
@@ -4314,7 +4183,6 @@ mod progress_query_tests {
                 job.chat = true;
                 job.task = false;
                 job.managed = false;
-                job.loop_on = false;
             }
             inner.finish_inflight(
                 "fiction-executor",

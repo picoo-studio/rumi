@@ -430,7 +430,6 @@ impl Inner {
         let mut flags = AskFlags::task(None);
         flags.task = true;
         flags.managed = true;
-        flags.loop_on = true;
         flags.submission_id = format!(
             "{}{}:{}",
             crate::dispatch_log::task::CRON_SUBMISSION,

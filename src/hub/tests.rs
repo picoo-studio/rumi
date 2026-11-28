@@ -567,7 +567,6 @@ async fn same_person_two_devices_and_stable_reconnect() {
             resources: Vec::new(),
             depends_on: Vec::new(),
             to: None,
-            loop_on: None,
         })
         .await;
     let job = until(&mut again, |m| matches!(m, ServerMsg::Job { .. })).await;
