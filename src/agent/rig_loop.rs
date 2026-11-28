@@ -20,7 +20,10 @@ use crate::agent::rig_memory::{
 use crate::security::perm::PermissionPolicy;
 use rumi_core::protocol::{ExecutionState, STOPPED};
 
-pub(crate) const RIG_PREAMBLE: &str = "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。";
+pub(crate) const RIG_PREAMBLE: &str = concat!(
+    "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。\n",
+    include_str!("../../agents/rumi.md")
+);
 
 fn chat_additional_params(config: &ChatConfig) -> serde_json::Value {
     json!({
@@ -508,6 +511,13 @@ mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
     use tokio::sync::watch;
+
+    #[test]
+    fn rig_preamble_includes_slim_rumi_rules() {
+        assert!(RIG_PREAMBLE.contains("rumi 是薄编排工作台"));
+        assert!(RIG_PREAMBLE.contains("RUMI_LOOP"));
+        assert!(RIG_PREAMBLE.len() < 2_000);
+    }
 
     #[test]
     fn strips_chat_completion_suffix() {
