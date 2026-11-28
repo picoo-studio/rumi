@@ -442,7 +442,7 @@ impl Inner {
             Some(job_id) => {
                 run.task_id = job_id;
                 self.note(&format!(
-                    "定时任务「{}」开始运行{}",
+                    "⏰ 定时任务「{}」开始运行{}",
                     def.name,
                     if dry { "（试跑）" } else { "" }
                 ));
