@@ -3198,7 +3198,6 @@ impl Inner {
                 }
             }
         }
-        let marked = crate::agent::job_loop::has_marker(&full);
         let source_status = if job.review_of.is_empty() {
             None
         } else {
@@ -3247,9 +3246,7 @@ impl Inner {
                         crate::agent::job_loop::Verdict::Continue {
                             task: format!(
                                 "待决问题尚不可回答：{error}。先判断是否确需用户提供信息、授权或实质决策；\
-                                 技术问题自行恢复，已有授权则继续执行。确需用户回答时，\
-                                 在 RUMI_LOOP 中补齐 question={{\"prompt\":\"具体缺项或取舍\",\
-                                 \"options\":[],\"allow_input\":true}}，有实质选项时再填 options；\
+                                 技术问题自行恢复，已有授权则继续执行。确需用户回答时说明具体缺项或取舍；\
                                  不从旧正文猜选项，不编造用户决策，保留原目标与验收。"
                             ),
                             checkpoint: crate::agent::job_loop::Checkpoint::default(),
@@ -3311,8 +3308,7 @@ impl Inner {
                     self.archive(&job, "accepted", "");
                     self.tell(&job, Phase::Accepted, &shown);
                 }
-                let relayed = !marked
-                    && phase == Phase::Done
+                let relayed = phase == Phase::Done
                     && job.scope == Scope::Room
                     && self.relay_answer(&job, &full);
                 if !relayed {

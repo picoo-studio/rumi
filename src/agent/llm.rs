@@ -265,13 +265,7 @@ fn budget_error(stage: &str, budget: Duration, changes: &[String]) -> String {
 }
 
 fn technical_error(reason: &str) -> String {
-    format!(
-        "{reason}\n{} {}",
-        crate::agent::job_loop::MARK,
-        json!({"decision":"continue", "kind":"task", "blocker_kind":"technical",
-            "task":format!("先核对已执行工具的结果，再修复或更换工具桥/执行环境；不得盲目重放。真实错误：{reason}"),
-            "reason":reason})
-    )
+    reason.to_string()
 }
 
 pub struct Opts {
@@ -2506,9 +2500,7 @@ impl Engine {
         }
         .await;
         abort |= result.is_err();
-        abort |= result
-            .as_ref()
-            .is_err_and(|error| error == STOPPED || crate::agent::job_loop::has_marker(error));
+        abort |= result.as_ref().is_err_and(|error| error == STOPPED);
         self.rpc.events.lock().unwrap().remove(&sid);
         while let Ok(event) = events.try_recv() {
             let line = event.to_string();
@@ -2537,10 +2529,7 @@ impl Engine {
                     if text.trim().is_empty() {
                         return Err("闲聊没有返回正文；未执行任何任务".into());
                     }
-                    Ok(format!(
-                        "{}\nRUMI_LOOP {{\"decision\":\"done\"}}",
-                        text.trim()
-                    ))
+                    Ok(text.trim().to_string())
                 } else {
                     Ok(with_changes(&acc, s, opts.kind == "review"))
                 }
@@ -2551,12 +2540,7 @@ impl Engine {
                 } else if opts.kind == "compact" {
                     crate::agent::job_loop::public_text(&s)
                 } else {
-                    let s = if crate::agent::job_loop::has_marker(&s) {
-                        s
-                    } else {
-                        technical_error(&s)
-                    };
-                    with_changes(&acc, s, false)
+                    with_changes(&acc, technical_error(&s), false)
                 }
             });
         if abort && !self.rpc.dead.load(Ordering::SeqCst) {
@@ -3742,7 +3726,7 @@ function handle(msg) {
       ev("tool.execution_start", {toolCallId:id, toolName:"view", arguments:{path:"fictional.txt"}});
       ev("tool.execution_complete", {toolCallId:id, toolName:"view", success:true});
     }
-    ev("assistant.message", {content:"虚构结论：三步都在这一次执行里完成。\nRUMI_LOOP {\"kind\":\"task\",\"decision\":\"done\"}"});
+    ev("assistant.message", {content:"虚构结论：三步都在这一次执行里完成。"});
     ev("session.idle", {});
     return;
   }

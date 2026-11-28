@@ -515,7 +515,6 @@ mod tests {
     #[test]
     fn rig_preamble_includes_slim_rumi_rules() {
         assert!(RIG_PREAMBLE.contains("rumi 是薄编排工作台"));
-        assert!(RIG_PREAMBLE.contains("RUMI_LOOP"));
         assert!(RIG_PREAMBLE.len() < 2_000);
     }
 

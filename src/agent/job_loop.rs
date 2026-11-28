@@ -3,7 +3,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub(crate) const MARK: &str = "RUMI_LOOP";
 pub(crate) const CONTINUATION_BUDGET: u32 = 32;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -44,22 +43,6 @@ pub(crate) enum Verdict {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Decision {
-    Continue {
-        task: String,
-        checkpoint: Checkpoint,
-    },
-    Handoff {
-        to: String,
-        task: String,
-    },
-    Done,
-    Blocked {
-        reason: String,
-    },
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct ConfirmationFulfillment {
@@ -73,10 +56,6 @@ pub(crate) struct ConfirmationFulfillment {
 
 pub(crate) fn continuation_allowed(completed: u32) -> bool {
     completed < CONTINUATION_BUDGET
-}
-
-pub(crate) fn has_marker(text: &str) -> bool {
-    text.contains(MARK)
 }
 
 pub(crate) fn progress_query_reference(text: &str) -> Option<&str> {
@@ -98,10 +77,7 @@ pub(crate) fn progress_text(text: &str) -> String {
 }
 
 pub(crate) fn guard_reason(text: &str) -> Option<String> {
-    let value = marked_value(text)
-        .ok()
-        .flatten()
-        .or_else(|| serde_json::from_str(text).ok())?;
+    let value = serde_json::from_str::<Value>(text.trim()).ok()?;
     if value.get("kind")?.as_str()? != "guard" {
         return None;
     }
@@ -115,67 +91,30 @@ pub(crate) fn guard_reason(text: &str) -> Option<String> {
 }
 
 pub(crate) fn is_task(text: &str) -> bool {
-    marked_value(text)
-        .ok()
-        .flatten()
-        .is_some_and(|value| field(&value, "kind") == "task")
+    let _ = text;
+    false
 }
 
 pub(crate) fn task_id(text: &str) -> Result<String, String> {
-    Ok(marked_value(text)?
-        .map(|value| field(&value, "task_id"))
-        .unwrap_or_default())
+    let _ = text;
+    Ok(String::new())
 }
 
 pub(crate) fn question(text: &str) -> Result<Option<rumi_core::protocol::TaskQuestion>, String> {
-    let Some(value) = marked_value(text)? else {
-        return Ok(None);
-    };
-    let Some(value) = value.get("question").filter(|value| !value.is_null()) else {
-        return Ok(None);
-    };
-    let question: rumi_core::protocol::TaskQuestion = serde_json::from_value(value.clone())
-        .map_err(|error| format!("确认问题解析失败：{error}"))?;
-    question.validate().map_err(str::to_string)?;
-    Ok(Some(question))
+    let _ = text;
+    Ok(None)
 }
 
 pub(crate) fn answers_confirmation(text: &str) -> Result<Option<ConfirmationFulfillment>, String> {
-    let Some(value) = marked_value(text)? else {
-        return Ok(None);
-    };
-    let Some(value) = value
-        .get("answers_confirmation")
-        .filter(|value| !value.is_null())
-    else {
-        return Ok(None);
-    };
-    let payload: ConfirmationFulfillment = serde_json::from_value(value.clone())
-        .map_err(|error| format!("answers_confirmation 解析失败：{error}"))?;
-    if payload.task_id.trim().is_empty()
-        || payload.question_id.trim().is_empty()
-        || payload.version.trim().is_empty()
-        || payload.evidence.trim().is_empty()
-    {
-        return Err("answers_confirmation 缺少 task_id/question_id/version/evidence".into());
-    }
-    Ok(Some(payload))
+    let _ = text;
+    Ok(None)
 }
 
 pub(crate) fn acceptance_results(
     text: &str,
 ) -> Result<Option<Vec<rumi_core::protocol::AcceptanceResult>>, String> {
-    let Some(value) = marked_value(text)? else {
-        return Ok(None);
-    };
-    let Some(results) = value.get("acceptance_result").filter(|v| !v.is_null()) else {
-        return Ok(None);
-    };
-    let results: Vec<rumi_core::protocol::AcceptanceResult> =
-        serde_json::from_value(results.clone())
-            .map_err(|error| format!("验收回报解析失败：{error}"))?;
-    rumi_core::protocol::validate_acceptance_results(&results)?;
-    Ok(Some(results))
+    let _ = text;
+    Ok(None)
 }
 
 pub(crate) fn resume_task(job: &crate::dispatch_log::JobRecord, update: &str) -> String {
@@ -193,45 +132,14 @@ pub(crate) fn review(input: &Input<'_>) -> Verdict {
     if !input.loop_on {
         return Verdict::Pass;
     }
-    let Ok(marked) = marked(input.text) else {
-        return Verdict::Blocked {
-            reason: "闭环决定解析不了".into(),
-        };
-    };
-    match marked {
-        Some(Decision::Continue { task, checkpoint }) => {
-            let task = if task.trim().is_empty() {
-                "按原任务把没做完的做完。".into()
-            } else {
-                task.trim().to_string()
-            };
-            Verdict::Continue { task, checkpoint }
+    if input.failed {
+        Verdict::Blocked {
+            reason: "执行任务失败".into(),
         }
-        Some(Decision::Handoff { to, task }) => Verdict::Handoff {
-            to,
-            task: if task.trim().is_empty() {
-                "接手上一棒。".into()
-            } else {
-                task.trim().to_string()
-            },
-        },
-        Some(Decision::Done) => {
-            if has_explicit_conclusion(input.text) {
-                Verdict::Accept
-            } else {
-                Verdict::Blocked {
-                    reason: "完成态缺少明确结论".into(),
-                }
-            }
-        }
-        Some(Decision::Blocked { reason }) => Verdict::Blocked {
-            reason: if reason.trim().is_empty() {
-                "任务阻塞".into()
-            } else {
-                reason.trim().to_string()
-            },
-        },
-        None => Verdict::Pass,
+    } else if has_explicit_conclusion(input.text) {
+        Verdict::Accept
+    } else {
+        Verdict::Pass
     }
 }
 
@@ -257,27 +165,7 @@ pub(crate) fn has_explicit_conclusion(text: &str) -> bool {
 }
 
 pub(crate) fn public_text(text: &str) -> String {
-    if !text.contains(MARK) {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    for line in text.lines() {
-        let Some(at) = line.find(MARK) else {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(line);
-            continue;
-        };
-        let head = line[..at].trim_end();
-        if !head.is_empty() {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(head);
-        }
-    }
-    out.trim().to_string()
+    text.to_string()
 }
 
 pub(crate) fn continuation_task(
@@ -286,12 +174,8 @@ pub(crate) fn continuation_task(
     previous: &str,
     checkpoint: &Checkpoint,
 ) -> String {
-    let task_id = marked_value(previous)
-        .ok()
-        .flatten()
-        .map(|value| field(&value, "task_id"))
-        .filter(|id| !id.is_empty())
-        .unwrap_or_else(|| origin.to_string());
+    let _ = previous;
+    let task_id = origin;
     let mut text = format!("原任务见 task_id={task_id}。\n下一步：{}\n", step.trim());
     if !checkpoint.acceptance.trim().is_empty() {
         text.push_str("\n下一步验收点：\n");
@@ -302,45 +186,6 @@ pub(crate) fn continuation_task(
         text.push('\n');
     }
     text
-}
-
-fn marked(text: &str) -> Result<Option<Decision>, String> {
-    let Some(value) = marked_value(text)? else {
-        return Ok(None);
-    };
-    let decision = field(&value, "decision");
-    let task = field(&value, "task");
-    let to = field(&value, "to");
-    let reason = field(&value, "reason");
-    match decision.as_str() {
-        "continue" => {
-            let checkpoint = match value.get("checkpoint") {
-                Some(value) => serde_json::from_value(value.clone())
-                    .map_err(|_| "闭环检查点解析不了".to_string())?,
-                None => Checkpoint::default(),
-            };
-            Ok(Some(Decision::Continue { task, checkpoint }))
-        }
-        "handoff" if to.is_empty() => Err("交接没有目标".into()),
-        "handoff" => Ok(Some(Decision::Handoff { to, task })),
-        "done" => Ok(Some(Decision::Done)),
-        "blocked" => Ok(Some(Decision::Blocked { reason })),
-        _ => Err("闭环决定不认识".into()),
-    }
-}
-
-fn marked_value(text: &str) -> Result<Option<Value>, String> {
-    let Some(at) = text.rfind(MARK) else {
-        return Ok(None);
-    };
-    let rest = text[at + MARK.len()..].trim_start();
-    let rest = rest.trim_start_matches([':', ' ']);
-    if !rest.starts_with('{') {
-        return Err("闭环决定解析不了".into());
-    }
-    let mut de = serde_json::Deserializer::from_str(rest);
-    let value = Value::deserialize(&mut de).map_err(|_| "闭环决定解析不了".to_string())?;
-    Ok(Some(value))
 }
 
 fn field(value: &Value, key: &str) -> String {

@@ -116,10 +116,7 @@ process.stdin.on("end", () => process.exit(0));
         script
             .replace(
                 "FINAL_TEXT",
-                &serde_json::to_string(&format!(
-                    "{final_text}\nRUMI_LOOP {{\"decision\":\"done\",\"kind\":\"task\"}}"
-                ))
-                .unwrap(),
+                &serde_json::to_string(&format!("{}", final_text)).unwrap(),
             )
             .replace("SHORT", if entry == "short" { "true" } else { "false" }),
     )

@@ -162,15 +162,9 @@ fn span(task: &Task, step: &TaskStep, next: Option<&TaskStep>, now: u64, active:
 
 fn visible_step_line(line: &str) -> bool {
     let line = line.replace(['*', '`'], "");
-    ![
-        "RUMI_LOOP",
-        "acceptance_done",
-        "闭环继续",
-        "验收结论",
-        "验收通过",
-    ]
-    .iter()
-    .any(|forbidden| line.contains(forbidden))
+    !["acceptance_done", "闭环继续", "验收结论", "验收通过"]
+        .iter()
+        .any(|forbidden| line.contains(forbidden))
 }
 
 fn waiting_targets(task: &Task, live: Option<&str>) -> Vec<String> {
