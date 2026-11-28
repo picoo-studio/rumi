@@ -71,7 +71,7 @@ impl Tool for Devices {
     }
 
     fn description(&self) -> &'static str {
-        "List exact device targets on the current Rumi hub. Use rumi_reach to probe connectivity."
+        "List exact device targets on the current Rumi hub."
     }
 
     fn parameters(&self) -> Value {

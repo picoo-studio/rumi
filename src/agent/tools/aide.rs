@@ -23,14 +23,6 @@ pub(crate) enum Action {
         #[serde(default)]
         since: u64,
     },
-    Bind {
-        task_id: String,
-        session_id: String,
-        #[serde(default)]
-        conclusion: String,
-        #[serde(default)]
-        document_paths: Vec<String>,
-    },
     History {
         session_id: String,
         #[serde(default = "default_page")]
@@ -66,14 +58,14 @@ impl Tool for Aide {
     }
 
     fn description(&self) -> &'static str {
-        "The only AIDE session tool: list/create/get/bind/history/send/answer/stop using local aide.json, never MCP. Only state what this tool actually returns (especially stage); do not invent missing fields/results. send/answer/stop success means only accepted by server, not finished and not final reply. If last_ai_message is empty/missing, never fabricate reply text. If session_id is absent in return, do not claim it exists. Never echo magic_link/token. get reads state and incremental events once; history returns one raw paginated history page. Bind the session to the task. Do not use aide_wait loop tracking; for long-running follow-up, schedule cron and later continue the task explicitly with confirmed session output."
+        "Manage AIDE sessions only: list/create/get/history/send/answer/stop using local aide state and MCP sessions. Report only returned state and success semantics; send/answer/stop acceptance is not proof of completion or a final reply. Use rumi_task.link(kind=aide, reference=session_id) to associate a session with a task."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type":"object",
             "properties":{
-                "action":{"type":"string","enum":["list","create","get","bind","history","send","answer","stop"]},
+                "action":{"type":"string","enum":["list","create","get","history","send","answer","stop"]},
                 "page":{"type":"integer","minimum":1},
                 "size":{"type":"integer","minimum":1,"maximum":200},
                 "title":{"type":"string"},
@@ -91,7 +83,6 @@ impl Tool for Aide {
                 {"properties":{"action":{"const":"list"},"size":{"maximum":100}}},
                 {"properties":{"action":{"const":"create"}},"required":["title"]},
                 {"properties":{"action":{"const":"get"}},"required":["session_id"]},
-                {"properties":{"action":{"const":"bind"}},"required":["task_id","session_id"]},
                 {"properties":{"action":{"const":"history"}},"required":["session_id"]},
                 {"properties":{"action":{"const":"send"}},"required":["session_id","text"]},
                 {"properties":{"action":{"const":"send"}},"required":["magic_link","text"]},
@@ -107,12 +98,6 @@ impl Tool for Aide {
         let action: Action = serde_json::from_value(args.clone())
             .map_err(|error| format!("rumi_aide 参数无效：{error}"))?;
         match action {
-            Action::Bind {
-                task_id,
-                session_id,
-                conclusion,
-                document_paths,
-            } => bind_session(&task_id, &session_id, &conclusion, &document_paths),
             action => super::run_async_in_new_thread(
                 "AIDE 工具运行时创建失败",
                 "AIDE 工具线程异常退出",
@@ -131,12 +116,6 @@ pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
     let action: Action = serde_json::from_value(args.clone())
         .map_err(|error| format!("rumi_aide 参数无效：{error}"))?;
     match action {
-        Action::Bind {
-            task_id,
-            session_id,
-            conclusion,
-            document_paths,
-        } => bind_session(&task_id, &session_id, &conclusion, &document_paths),
         action => {
             let client = Client::configured().map_err(|error| error.to_string())?;
             execute(&client, action)
@@ -168,9 +147,6 @@ pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, cr
             body["stage"] = json!(get_stage(&body));
             Ok(body)
         }
-        Action::Bind { .. } => Err(crate::aide::Error::InvalidRequest(
-            "bind is a local task action",
-        )),
         Action::History {
             session_id,
             page,
@@ -370,23 +346,6 @@ fn validated_magic_link(value: Option<String>) -> Result<String, crate::aide::Er
         ));
     }
     Ok(value)
-}
-
-fn bind_session(
-    task_id: &str,
-    session_id: &str,
-    conclusion: &str,
-    document_paths: &[String],
-) -> Result<Value, String> {
-    let data = crate::data_dir().ok_or("缺少数据目录，无法绑定 AIDE 会话")?;
-    let session = crate::aide::AideSession {
-        session_id: session_id.to_string(),
-        conclusion: conclusion.to_string(),
-        document_paths: document_paths.to_vec(),
-    };
-    crate::dispatch_log::task::bind_aide(data, task_id, &[session])
-        .map_err(|error| format!("AIDE 会话绑定失败：{error}"))?;
-    Ok(json!({"bound":true,"task_id":task_id,"session_id":session_id}))
 }
 
 #[cfg(test)]

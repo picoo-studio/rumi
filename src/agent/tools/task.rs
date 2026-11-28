@@ -148,6 +148,12 @@ struct TaskArgs {
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    document_paths: Option<Vec<String>>,
+    #[serde(default)]
     para: Option<String>,
     #[serde(default)]
     bucket: Option<String>,
@@ -169,7 +175,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "Manage background task sessions from natural chat: create/list/board/show/continue/handoff/answer/update/link/file/pause/stop/cancel/delete/resume/start. cancel maps to stop. This manages cross-session task lifecycle only. It is not the current-session step checklist; use rumi_plan only for in-session steps/progress display."
+        "Manage persistent task lifecycle across sessions: create/list/board/show/continue/send/handoff/answer/update/link/file/pause/stop/cancel/delete/resume/start. cancel maps to stop. Use rumi_plan for in-session checklist and progress display only; use rumi_bot.send for bot-to-bot messages that are not task continuation."
     }
 
     fn parameters(&self) -> Value {
@@ -193,6 +199,9 @@ impl Tool for Task {
                 "reference":{"type":"string","description":"Link reference for action=link"},
                 "open":{"type":"string","description":"Open command/url for action=link"},
                 "label":{"type":"string","description":"Link label for action=link"},
+                "session_id":{"type":"string","description":"AIDE session ID for action=link with kind=aide"},
+                "conclusion":{"type":"string","description":"Optional AIDE session association conclusion"},
+                "document_paths":{"type":"array","items":{"type":"string"},"description":"Optional AIDE document paths to associate"},
                 "para":{"type":"string","description":"action=file 时必填：inbox|project|area|resource|archive"},
                 "bucket":{"type":"string","description":"action=file 时必填（inbox 可空）"},
                 "choice":{"type":"string","description":"action=answer 可选"},
@@ -644,6 +653,27 @@ fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or("link 需要 kind")?;
+    if kind.eq_ignore_ascii_case("aide") {
+        let session_id = args
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or("link kind=aide 需要 session_id")?;
+        let session = crate::aide::AideSession {
+            session_id: session_id.to_string(),
+            conclusion: args.conclusion.clone().unwrap_or_default(),
+            document_paths: args.document_paths.clone().unwrap_or_default(),
+        };
+        crate::dispatch_log::task::bind_aide(data, id, &[session])
+            .map_err(|error| error.to_string())?;
+        return Ok(json!({
+            "phase":"linked",
+            "task_id": id,
+            "kind":"aide",
+            "reference": session_id
+        }));
+    }
     let reference = args
         .reference
         .as_deref()

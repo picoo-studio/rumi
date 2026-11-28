@@ -161,7 +161,7 @@ impl Tool for Bot {
     }
 
     fn description(&self) -> &'static str {
-        "Manage bot identity/session shell only: create/list/get/update/archive, set/get memory, start/stop/list sessions, send/list_messages between bots. It never creates/updates/stops tasks (use rumi_task), never manages step progress (use rumi_plan), never touches AIDE sessions (use rumi_aide), and never does device/cron operations."
+        "Manage bot identity and bot-to-bot messaging: create/list/get/update/archive, set/get memory, start/stop/list sessions, and send/list_messages. send/list_messages have no task lifecycle side effects. Use rumi_task.continue/send to advance a specific task, rumi_plan for in-session steps, rumi_aide for AIDE sessions, and rumi_cron for schedules."
     }
 
     fn parameters(&self) -> Value {

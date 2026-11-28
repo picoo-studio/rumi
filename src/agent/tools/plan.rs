@@ -114,7 +114,7 @@ impl super::Tool for Plan {
     }
 
     fn description(&self) -> &'static str {
-        "Current-session steps/progress only. It never creates/schedules/closes tasks or sessions. Use rumi_task for task lifecycle (create/list/show/continue/pause/stop). Simple task: set goal + acceptance, no items. Multi-stage task: send items as steps 1..N (complete list) and update statuses; at most one running. Done steps only reset with redo. Report acceptance_result as a complete verification snapshot: exact acceptance text, pass/fail/unverified, evidence, optional corresponding step number. Only evidence-backed pass checks an item; completing a step does not. Omit results to preserve them; [] clears them."
+        "Current-session plan and checklist only. It maintains an in-memory planning view (goal, scope, steps, progress and acceptance evidence) for the current working session; it does not create, schedule or close persistent tasks or sessions. Use rumi_task for any task lifecycle or cross-session state. Tool arguments are the source of truth for the session snapshot."
     }
 
     fn parameters(&self) -> Value {
@@ -141,6 +141,7 @@ impl super::Tool for Plan {
                 },
                 "items": {
                     "type": "array", "maxItems": 32,
+                    "description": "当前会话步骤快照：1..N 的完整列表；最多一个 running；completed/done 不应仅因步骤完成就算验收通过。",
                     "items": {
                         "type": "object", "additionalProperties": false,
                         "properties": {

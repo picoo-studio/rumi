@@ -81,7 +81,7 @@ impl Tool for Cron {
     }
 
     fn description(&self) -> &'static str {
-        "Manage cron schedules: list/show/create/update/run/dry/pause/resume/delete/approve/builtin and clean_plan/clean_archive/clean_verify/clean_remove."
+        "Manage cron schedules: list/show/create/update/run/dry/pause/resume/delete/approve/builtin. Maintenance actions clean_plan/clean_archive/clean_verify/clean_remove are separate archive cleanup operations."
     }
 
     fn parameters(&self) -> Value {
