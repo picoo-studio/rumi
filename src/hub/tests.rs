@@ -127,6 +127,42 @@ fn scratch() -> PathBuf {
     crate::test_util::scratch()
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_rumi_agent_is_restored_and_routes_to_editor() {
+    let data = scratch();
+    let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+        .await
+        .unwrap();
+    let target = data.join("agents/rumi.md");
+    assert!(std::fs::symlink_metadata(&target).unwrap().is_symlink());
+    let mut editor = Conn::edit(hub.addr, "fiction-editor").await;
+    let _ = until(&mut editor, |m| matches!(m, ServerMsg::Ok { .. })).await;
+    std::fs::remove_file(&target).unwrap();
+    editor
+        .send(&ClientMsg::Task {
+            text: "fiction task".into(),
+            runner: RUMI.into(),
+            to: None,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+        })
+        .await;
+    let job = until(&mut editor, |m| {
+        matches!(m, ServerMsg::Job { .. } | ServerMsg::Err { .. })
+    })
+    .await;
+    assert!(
+        matches!(&job, ServerMsg::Job { rumi: true, duty, .. }
+        if duty == crate::agent::prompt::DEFAULT_AGENT.trim()),
+        "{job:?}"
+    );
+    assert!(std::fs::symlink_metadata(&target).unwrap().is_symlink());
+    hub.shutdown().await;
+    std::fs::remove_dir_all(data).unwrap();
+}
+
 async fn result(conn: &mut Conn, id: &str, text: &str) {
     conn.send(&ClientMsg::Prog {
         job_id: id.into(),

@@ -1252,7 +1252,10 @@ impl Inner {
             && self.resolve_runner(Some(runner)).is_err()
         {
             Some("执行者不在线")
-        } else if !runner.contains('/') && !rumi_core::protocol::valid_name(runner) {
+        } else if !runner.contains('/')
+            && !rumi_core::protocol::is_rumi(runner)
+            && !rumi_core::protocol::valid_name(runner)
+        {
             Some("执行者名称不合法")
         } else {
             None

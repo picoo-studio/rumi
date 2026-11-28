@@ -383,6 +383,12 @@ pub fn duty(dir: &Path, name: &str) -> Option<String> {
     if let Some(text) = local_duty(dir, name) {
         return Some(text);
     }
+    if is_rumi(name) {
+        if let Err(e) = crate::agent::prompt::init_agent(dir) {
+            crate::log_err(dir, &format!("恢复 rumi agent 入口失败：{e}"));
+        }
+        return local_duty(dir, name);
+    }
     let _ = sync_authority_duty(dir, name);
     local_duty(dir, name)
 }

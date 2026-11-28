@@ -361,6 +361,41 @@ mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_starts_with_missing_other_agent_duty() {
+        let (hub, data, agent) = fixture().await;
+        let mut mounts = crate::agent::backends::load(&data);
+        mounts.insert(
+            "fiction-missing".into(),
+            crate::agent::backends::Mount {
+                owner: "fiction-owner".into(),
+                ..Default::default()
+            },
+        );
+        crate::agent::backends::save(&data, &mounts);
+        hub.inner.lock().await.mounts = mounts;
+        let mut opts = options(&hub, &data);
+        let bin = backend(&data);
+        let (stop, mut stopped) = watch::channel(false);
+        let cwd = data.clone();
+        let process = tokio::spawn(async move {
+            runner::connection_once(&mut opts, &bin, &cwd, &mut stopped, &mut None).await
+        });
+        wait_for(&hub, |inner| {
+            inner.registered_mount_host(&agent).flatten().is_some()
+        })
+        .await;
+        assert!(crate::agent::backends::load(&data).contains_key("fiction-missing"));
+        assert!(std::fs::read_to_string(data.join("error.log"))
+            .unwrap()
+            .contains("agents/fiction-missing.md"));
+        stop.send(true).unwrap();
+        process.await.unwrap().unwrap();
+        hub.shutdown().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
     #[tokio::test]
     async fn runner_and_tui_share_one_executor_in_both_login_orders() {
         for runner_first in [true, false] {

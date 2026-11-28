@@ -40,6 +40,27 @@ fn place_error_for_device(error: String, device: &str) -> String {
     format!("{error}（执行设备：{device}）")
 }
 
+fn available_mounts(
+    data: &Path,
+    owner: &str,
+    mounts: &HashMap<String, backends::Mount>,
+) -> HashMap<String, backends::Mount> {
+    mounts
+        .iter()
+        .filter(|(agent, mount)| agent.as_str() != RUMI && mount.owner == owner)
+        .filter_map(|(agent, mount)| {
+            if backends::duty(data, agent).is_some() {
+                Some((agent.clone(), mount.clone()))
+            } else {
+                let message = format!("本机缺少 agents/{agent}.md 职责正文，暂不启用该 agent");
+                eprintln!("{message}");
+                crate::log_err(data, &message);
+                None
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TurnChunkDisk {
     seq: u64,
@@ -413,16 +434,11 @@ pub(crate) async fn connection_once(
     )
     .await
     .map_err(|e| e.to_string())?;
-    let mut mounts: HashMap<_, _> = backends::load(&opts.data)
-        .into_iter()
-        .filter(|(agent, mount)| agent.as_str() != RUMI && mount.owner == name)
-        .collect();
+    let mut all_mounts = backends::load(&opts.data);
+    let mut mounts = available_mounts(&opts.data, &name, &all_mounts);
     let mut sync_rows = Vec::new();
     let mut changed = false;
     for (agent, mount) in mounts.iter_mut() {
-        if backends::duty(&opts.data, agent).is_none() {
-            return Err(format!("本机缺少 agents/{agent}.md 职责正文"));
-        }
         let (cwd, context) = backends::check_paths(
             (!mount.cwd.is_empty()).then_some(mount.cwd.as_str()),
             (!mount.context.is_empty()).then_some(mount.context.as_str()),
@@ -439,8 +455,10 @@ pub(crate) async fn connection_once(
         sync_rows.push((agent.clone(), cwd, context));
     }
     if changed {
-        backends::save(&opts.data, &mounts);
+        all_mounts.extend(mounts.clone());
+        backends::save(&opts.data, &all_mounts);
     }
+
     for (agent, cwd, context) in sync_rows {
         write_msg_with_timeout(
             &mut write,

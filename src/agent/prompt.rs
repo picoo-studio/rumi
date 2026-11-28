@@ -5,8 +5,30 @@ pub(crate) const TASK_FROM: &str = "[rumi task state]";
 pub(crate) const PRIOR_BODY_CHARS: usize = 1_600;
 
 pub(crate) fn init_agent(dir: &std::path::Path) -> std::io::Result<()> {
-    let _ = dir;
-    Ok(())
+    let target = dir.join("agents").join("rumi.md");
+    match std::fs::symlink_metadata(&target) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("agents")
+        .join("rumi.md");
+    let source = std::fs::canonicalize(&source).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("无法找到 rumi agent 权威源 {}: {e}", source.display()),
+        )
+    })?;
+    std::fs::create_dir_all(dir.join("agents"))?;
+    #[cfg(unix)]
+    let result = std::os::unix::fs::symlink(&source, &target);
+    #[cfg(windows)]
+    let result = std::os::windows::fs::symlink_file(&source, &target);
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
 }
 
 pub(crate) fn section_from(body: &str, name: &str) -> Result<String, String> {
@@ -123,5 +145,28 @@ fn push_block(out: &mut String, block: &str) {
     out.push_str(block);
     if !block.ends_with('\n') {
         out.push('\n');
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_restores_missing_entry_and_preserves_existing_entries() {
+        let data = crate::test_util::scratch();
+        let target = data.join("agents/rumi.md");
+        init_agent(&data).unwrap();
+        assert!(std::fs::symlink_metadata(&target).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), DEFAULT_AGENT);
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&target, "custom duty").unwrap();
+        init_agent(&data).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "custom duty");
+        std::fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(data.join("missing"), &target).unwrap();
+        init_agent(&data).unwrap();
+        assert_eq!(std::fs::read_link(&target).unwrap(), data.join("missing"));
+        std::fs::remove_dir_all(data).unwrap();
     }
 }
