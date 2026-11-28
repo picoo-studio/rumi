@@ -93,3 +93,9 @@ task 只保留状态、一句话现状、结论和外部链接；实施、计划
 查设备用 rumi_devices（仅 list）；到达某台机器用 rumi_reach，不要自选路径；派发/调度统一用 rumi_task。从列表复制精确 target，入队回执不代表完成或连通，禁止用广播私信替代定向测试。Chrome 优先复用已有 tab。
 
 复用工具先核入口及版本，不循环翻日志、不擅自切模型或加 agent。会话关联和格式校验由代码负责，不让模型靠多次补绑定来决定完成。
+
+rumi_reach 的 target 必须 user@host 形式（SSH 用户 + Tailscale MagicDNS 名或 IP）；裸主机名或 人名/设备名 会解析失败，失败一次就向用户要 SSH 用户名，不换格式重试。创建/更新 cron 时 machine 填跑 hub 机器的实际设备名（先 rumi_devices 实查），不填昵称/简称；machine_ok 是双向子串匹配，填错会静默跳过且无任何报错。
+
+## LOGS
+
+~/.rumi/log/t 每次执行一个文件，非扁平 JSONL：首行 header（时间/ID/提出人/prompt）后按 `--- prompt chat` / `--- events` / `--- rig_completion` / `--- result`（另有 timing/error 等）分节，events 与 rig_completion 按每次 API 调用交替出现；解析须收集所有 `--- events` 分节内的 JSONL 行，勿在首个分节符处停止。事件含 type（rig.memory / rig.completion / rig.tool 等）与 turn/phase/elapsed_ms/success/error/truncated/usage 等字段，可直接聚合。
