@@ -548,7 +548,8 @@ fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
     let mut i = 0;
     let mut plain = 0;
     while i < text.len() {
-        if text.as_bytes()[i] == b'@' && lead_boundary(text, i) {
+        let ch = text[i..].chars().next().unwrap();
+        if ch == '@' && lead_boundary(text, i) {
             if let Some((end, color)) = mention_at(ui, text, i) {
                 if plain < i {
                     spans.push(Span::styled(text[plain..i].to_string(), base));
@@ -559,7 +560,21 @@ fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
                 continue;
             }
         }
-        i += text[i..].chars().next().unwrap().len_utf8();
+        if ch == '【' {
+            if let Some(close) = term_at(text, i) {
+                if plain < i {
+                    spans.push(Span::styled(text[plain..i].to_string(), base));
+                }
+                spans.push(Span::styled(
+                    text[i + '【'.len_utf8()..close].to_string(),
+                    base.fg(ui.palette.term).add_modifier(Modifier::UNDERLINED),
+                ));
+                i = close + '】'.len_utf8();
+                plain = i;
+                continue;
+            }
+        }
+        i += ch.len_utf8();
     }
     if plain < text.len() {
         spans.push(Span::styled(text[plain..].to_string(), base));
@@ -568,6 +583,17 @@ fn paint_mentions(ui: &UiState, text: &str, base: Style) -> Vec<Span<'static>> {
         spans.push(Span::styled(String::new(), base));
     }
     spans
+}
+
+/// 词条 `【X】`：返回 `】` 的下标；无匹配或词体非法时不识别，原样显示。
+fn term_at(text: &str, at: usize) -> Option<usize> {
+    let body = &text[at + '【'.len_utf8()..];
+    let close = body.find('】')?;
+    let name = &body[..close];
+    if name.is_empty() || name.contains(['【', '】', '\n']) {
+        return None;
+    }
+    Some(at + '【'.len_utf8() + close)
 }
 
 fn mention_at(ui: &UiState, text: &str, at: usize) -> Option<(usize, Color)> {
@@ -1221,5 +1247,77 @@ mod tests {
             .expect("mention span");
         assert_eq!(mention.style.fg, Some(ui.palette.mention));
         assert!(mention.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn markdown_term_brackets_are_stripped_and_styled() {
+        let (lines, rows, ui) = render("见【词条】这里", 80);
+        assert!(
+            lines.iter().any(|line| line == "见词条这里"),
+            "括号应去掉：{lines:?}"
+        );
+        let term = rows
+            .iter()
+            .flatten()
+            .find(|span| span.content.as_ref() == "词条")
+            .expect("term span");
+        assert_eq!(term.style.fg, Some(ui.palette.term));
+        assert!(term.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(rows
+            .iter()
+            .flatten()
+            .all(|span| !span.content.as_ref().contains('【')
+                && !span.content.as_ref().contains('】')));
+    }
+
+    #[test]
+    fn markdown_term_inside_bold_keeps_bold() {
+        let (_, rows, ui) = render("**【重点词条】**", 120);
+        let term = rows
+            .iter()
+            .flatten()
+            .find(|span| span.content.as_ref() == "重点词条")
+            .expect("term span");
+        assert_eq!(term.style.fg, Some(ui.palette.term));
+        assert!(term.style.add_modifier.contains(Modifier::BOLD));
+        assert!(term.style.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn markdown_term_invalid_markup_stays_plain() {
+        let (lines, rows, ui) = render("未闭合【词条与空【】括号", 80);
+        assert!(
+            lines.iter().any(|line| line.contains("未闭合【词条与空【】括号")),
+            "非法标记应原样显示：{lines:?}"
+        );
+        assert!(!rows
+            .iter()
+            .flatten()
+            .any(|span| span.style.fg == Some(ui.palette.term)),
+            "非法标记不应上词条色：{rows:?}");
+    }
+
+    #[test]
+    fn markdown_term_next_to_mention_both_styled() {
+        let (lines, rows, ui) = render("看【词条】和 @bob 各占一个色", 80);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "看词条和 @bob 各占一个色"),
+            "{lines:?}"
+        );
+        let term = rows
+            .iter()
+            .flatten()
+            .find(|span| span.content.as_ref() == "词条")
+            .expect("term span");
+        assert_eq!(term.style.fg, Some(ui.palette.term));
+        let mention = rows
+            .iter()
+            .flatten()
+            .find(|span| span.content.as_ref() == "@bob")
+            .expect("mention span");
+        assert_eq!(mention.style.fg, Some(ui.palette.mention));
+        assert!(!mention.style.add_modifier.contains(Modifier::UNDERLINED));
     }
 }

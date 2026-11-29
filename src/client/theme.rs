@@ -43,6 +43,8 @@ pub struct Palette {
     pub rule: Color,
     pub mention: Color,
     pub reply: Color,
+    /// 正文词条 `【X】`：主题紫提亮，靠下划线区分而非强对比。
+    pub term: Color,
 }
 
 const ACCENT: (u8, u8, u8) = (186, 154, 255);
@@ -61,6 +63,12 @@ const ERR: (u8, u8, u8) = (232, 112, 112);
 const ONLINE: (u8, u8, u8) = (72, 199, 116);
 const RULE: (u8, u8, u8) = (189, 147, 249);
 const MENTION: (u8, u8, u8) = (90, 170, 255);
+/// ACCENT 向白提亮 35%，与正文白差异刻意收窄。
+const TERM: (u8, u8, u8) = (
+    (ACCENT.0 as u16 + (SELF_CORNER.0 as u16 - ACCENT.0 as u16) * 35 / 100) as u8,
+    (ACCENT.1 as u16 + (SELF_CORNER.1 as u16 - ACCENT.1 as u16) * 35 / 100) as u8,
+    SELF_CORNER.2,
+);
 /// 168。灰阶 248 = 8 + 16×10。
 const REPLY: (u8, u8, u8) = (168, 168, 168);
 /// 行内代码底：略亮于黑底，保证浅色字可读。
@@ -204,6 +212,7 @@ impl Palette {
             rule: Color::Reset,
             mention: Color::Reset,
             reply: Color::Reset,
+            term: Color::Reset,
         }
     }
 
@@ -225,6 +234,7 @@ impl Palette {
                 rule: rgb(RULE),
                 mention: rgb(MENTION),
                 reply: rgb(REPLY),
+                term: rgb(TERM),
             },
             ColorLevel::Ansi256 => Self {
                 accent: idx(ACCENT),
@@ -242,6 +252,7 @@ impl Palette {
                 rule: idx(RULE),
                 mention: idx(MENTION),
                 reply: Color::Indexed(REPLY_RAMP),
+                term: idx(TERM),
             },
             ColorLevel::Basic => Self {
                 accent: Color::LightMagenta,
@@ -259,6 +270,7 @@ impl Palette {
                 rule: Color::LightMagenta,
                 mention: Color::LightBlue,
                 reply: Color::Gray,
+                term: Color::LightMagenta,
             },
             ColorLevel::None => Self::plain(),
         }
@@ -283,6 +295,7 @@ impl Palette {
                 rule: Color::Indexed(238),
                 mention: Color::Indexed(253),
                 reply: Color::Indexed(REPLY_RAMP),
+                term: Color::Indexed(253),
             },
             ColorLevel::Basic => Self {
                 self_corner: Color::White,
@@ -300,6 +313,7 @@ impl Palette {
                 rule: Color::DarkGray,
                 mention: Color::White,
                 reply: Color::Gray,
+                term: Color::White,
             },
             ColorLevel::None => Self::plain(),
         }
@@ -325,4 +339,29 @@ fn cube(c: (u8, u8, u8)) -> u8 {
             .unwrap_or(0)
     };
     16 + 36 * q(c.0) + 6 * q(c.1) + q(c.2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn term_is_accent_lightened_35_percent_toward_white() {
+        assert_eq!(TERM, (210, 189, 255));
+        let p = Palette::vivid();
+        assert_eq!(p.term, Color::Rgb(210, 189, 255));
+        assert_ne!(p.term, p.accent);
+    }
+
+    #[test]
+    fn term_resolves_at_every_color_level() {
+        for level in [ColorLevel::Basic, ColorLevel::Ansi256, ColorLevel::TrueColor] {
+            let p = Palette::resolve(ThemeKind::Color, level);
+            assert!(!matches!(p.term, Color::Reset), "term @ {level:?}");
+            let g = Palette::resolve(ThemeKind::Gray, level);
+            assert!(!matches!(g.term, Color::Reset), "gray term @ {level:?}");
+        }
+        let plain = Palette::resolve(ThemeKind::Color, ColorLevel::None);
+        assert!(matches!(plain.term, Color::Reset));
+    }
 }
