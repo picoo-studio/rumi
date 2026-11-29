@@ -8,6 +8,8 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(super) const PROMPT: &str = "❯ ";
+/// 1 列内容间距 + 1 列滚动条 + 1 列右边距。
+pub(super) const SCROLLBAR_RESERVE: u16 = 3;
 
 pub(super) fn scrollbar(
     frame: &mut Frame,
@@ -20,13 +22,52 @@ pub(super) fn scrollbar(
     if area.is_empty() || area.width <= 1 || content_length <= viewport {
         return;
     }
+    render_scrollbar(frame, area, content_length, position, palette, palette.accent);
+}
+
+pub(super) fn scrollbar_always(
+    frame: &mut Frame,
+    area: Rect,
+    content_length: usize,
+    position: usize,
+    palette: &crate::client::theme::Palette,
+) {
+    let viewport = area.height as usize;
+    if area.is_empty() || area.width <= 1 {
+        return;
+    }
+    let thumb = if content_length > viewport {
+        palette.accent
+    } else {
+        palette.dim
+    };
+    render_scrollbar(
+        frame,
+        area,
+        content_length.max(viewport),
+        position,
+        palette,
+        thumb,
+    );
+}
+
+fn render_scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    content_length: usize,
+    position: usize,
+    palette: &crate::client::theme::Palette,
+    thumb_color: ratatui::style::Color,
+) {
+    let viewport = area.height as usize;
     let bar_area = Rect {
         width: area.width.saturating_sub(1),
         ..area
     };
+    let max_scroll = content_length.saturating_sub(viewport);
     // Ratatui 0.29 adds the viewport when calculating the thumb's size.
-    let mut state = ScrollbarState::new(content_length - viewport + 1)
-        .position(position.min(content_length - viewport))
+    let mut state = ScrollbarState::new(max_scroll + 1)
+        .position(position.min(max_scroll))
         .viewport_content_length(viewport);
     frame.render_stateful_widget(
         Scrollbar::new(ScrollbarOrientation::VerticalRight)
@@ -35,7 +76,7 @@ pub(super) fn scrollbar(
             .track_symbol(Some("│"))
             .track_style(Style::default().fg(palette.dim))
             .thumb_symbol("│")
-            .thumb_style(Style::default().fg(palette.accent)),
+            .thumb_style(Style::default().fg(thumb_color)),
         bar_area,
         &mut state,
     );
@@ -174,4 +215,28 @@ pub(super) fn clip_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'sta
         break;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn scrollbar_always_renders_one_char_from_right_even_without_overflow() {
+        let palette = crate::client::theme::Palette::vivid();
+        let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
+        terminal
+            .draw(|frame| {
+                scrollbar_always(frame, frame.area(), 2, 0, &palette);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        for y in 0..6 {
+            assert_eq!(buf[(18, y)].symbol(), "│");
+            assert_eq!(buf[(18, y)].fg, palette.dim);
+            assert_eq!(buf[(19, y)].symbol(), " ");
+        }
+    }
 }

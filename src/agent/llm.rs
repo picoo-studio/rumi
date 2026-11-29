@@ -291,6 +291,7 @@ pub struct Opts {
     pub runner: String,
     pub gateway_diag: Option<Arc<Mutex<Option<rumi_core::protocol::GatewayDiag>>>>,
     pub tool_auth: Option<crate::agent::tool_auth::Runtime>,
+    pub task_id: Option<String>,
 }
 
 /// One warm `llm --headless --stdio`. Chat and full stay on separate processes.
@@ -2040,6 +2041,7 @@ impl Drop for PendingCall<'_> {
 impl Drop for Unlisten<'_> {
     fn drop(&mut self) {
         self.rpc.events.lock().unwrap().remove(&self.sid);
+        crate::agent::tools::unregister_session_task(&self.sid);
     }
 }
 
@@ -2375,6 +2377,9 @@ impl Engine {
             .await?;
             if created["sessionId"].as_str() != Some(sid.as_str()) {
                 return Err(technical_error("会话创建/续接返回缺失或不匹配的 sessionId；请求未发送，未尝试新建替代会话"));
+            }
+            if let Some(task_id) = opts.task_id.as_deref().filter(|id| !id.trim().is_empty()) {
+                crate::agent::tools::register_session_task(&sid, task_id);
             }
             if !matches!(opts.kind, "chat" | "steer" | "compact") {
                 tx.send(Ev::ToolEvent {
@@ -2919,7 +2924,17 @@ impl Rpc {
             }
             // 协议 v2。v3 走 external_tool.requested，见 on_event。
             "tool.call" => {
-                let params = params.clone();
+                let mut params = params.clone();
+                if params.get("sessionId").and_then(Value::as_str).is_none() {
+                    let events = self.events.lock().unwrap();
+                    if events.len() == 1 {
+                        if let Some(sid) = events.keys().next() {
+                            if let Some(obj) = params.as_object_mut() {
+                                obj.insert("sessionId".into(), json!(sid));
+                            }
+                        }
+                    }
+                }
                 let result = tokio::task::spawn_blocking(move || {
                     crate::agent::tools::tool_call_result(&params)
                 })
@@ -3517,6 +3532,7 @@ mod tests {
             runner: String::new(),
             gateway_diag: None,
             tool_auth: None,
+            task_id: None,
         };
         let enabled = turn_params("fictional-session", &opts);
         assert!(enabled.get("availableTools").is_none());
@@ -3598,6 +3614,7 @@ process.stdin.on("data", c => {
             runner: String::new(),
             gateway_diag: None,
             tool_auth: None,
+            task_id: None,
         };
         let (tx, mut rx) = mpsc::channel(32);
         let (_cancel, mut cancelled) = watch::channel(false);
@@ -3697,6 +3714,7 @@ process.stdin.on("data", c => {
             runner: String::new(),
             gateway_diag: None,
             tool_auth: None,
+            task_id: None,
         };
         let (tx, mut rx) = mpsc::channel(64);
         let (_cancel, mut cancelled) = watch::channel(false);
@@ -3867,6 +3885,7 @@ process.stdin.on("end", () => process.exit(0));
             runner: String::new(),
             gateway_diag: None,
             tool_auth: None,
+            task_id: None,
         };
         let run = tokio::spawn(async move { run(opts, tx, crx).await });
         let saw = tokio::time::timeout(Duration::from_secs(8), async {
@@ -4012,6 +4031,7 @@ process.stdin.on("end", () => process.exit(0));
             runner: String::new(),
             gateway_diag: None,
             tool_auth: None,
+            task_id: None,
         }
     }
 
@@ -4126,6 +4146,7 @@ process.stdin.on("end", () => process.exit(0));
             runner: String::new(),
             gateway_diag: None,
             tool_auth: None,
+            task_id: None,
         };
         let (tx, _rx) = mpsc::channel(4);
         let (_cancel, mut cancel) = watch::channel(false);
@@ -4185,6 +4206,7 @@ process.stdin.on("end", () => process.exit(0));
             runner: String::new(),
             gateway_diag: None,
             tool_auth: None,
+            task_id: None,
         };
         let err = run_gateway_turn(&fail_opts, &tx, &mut cancel, &fail_config)
             .await
@@ -4279,6 +4301,7 @@ process.stdin.on("end", () => process.exit(0));
             runner: String::new(),
             gateway_diag: Some(slot.clone()),
             tool_auth: None,
+            task_id: None,
         };
         let (tx, _rx) = mpsc::channel(4);
         let (_cancel, mut cancel) = watch::channel(false);
@@ -4357,6 +4380,7 @@ process.stdin.on("end", () => process.exit(0));
             runner: String::new(),
             gateway_diag: None,
             tool_auth: None,
+            task_id: None,
         };
         let (tx, _rx) = mpsc::channel(4);
         let (_cancel, mut cancel) = watch::channel(false);
@@ -4414,6 +4438,7 @@ process.stdin.on("end", () => process.exit(0));
             runner: String::new(),
             gateway_diag: None,
             tool_auth: None,
+            task_id: None,
         };
         let (tx, _rx) = mpsc::channel(4);
         let (_cancel, mut cancel) = watch::channel(false);

@@ -686,6 +686,7 @@ impl Inner {
                 runner: runner.clone(),
                 gateway_diag: Some(gateway_diag.clone()),
                 tool_auth: Some(tool_auth),
+                task_id: None,
             };
             let forward = async {
                 while let Some(ev) = ev_rx.recv().await {

@@ -95,37 +95,48 @@ impl Tool for Aide {
     }
 
     fn call(&self, args: &Value) -> Result<Value, String> {
+        self.call_task(args, None)
+    }
+
+    fn call_task(&self, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
         let action: Action = serde_json::from_value(args.clone())
             .map_err(|error| format!("rumi_aide 参数无效：{error}"))?;
-        match action {
-            action => super::run_async_in_new_thread(
-                "AIDE 工具运行时创建失败",
-                "AIDE 工具线程异常退出",
-                move || async move {
-                    let client = Client::configured().map_err(|error| error.to_string())?;
-                    execute(&client, action)
-                        .await
-                        .map_err(|error| error.to_string())
-                },
-            ),
-        }
+        let task_ctx = task_ctx.map(str::to_string);
+        super::run_async_in_new_thread(
+            "AIDE 工具运行时创建失败",
+            "AIDE 工具线程异常退出",
+            move || async move {
+                let client = Client::configured().map_err(|error| error.to_string())?;
+                execute_with_task(&client, action, task_ctx.as_deref(), crate::data_dir())
+                    .await
+                    .map_err(|error| error.to_string())
+            },
+        )
     }
 }
 
 pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
-    let action: Action = serde_json::from_value(args.clone())
-        .map_err(|error| format!("rumi_aide 参数无效：{error}"))?;
-    match action {
-        action => {
-            let client = Client::configured().map_err(|error| error.to_string())?;
-            execute(&client, action)
-                .await
-                .map_err(|error| error.to_string())
-        }
-    }
+    call_async_task(args, None).await
 }
 
-pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, crate::aide::Error> {
+pub(crate) async fn call_async_task(
+    args: &Value,
+    task_ctx: Option<&str>,
+) -> Result<Value, String> {
+    let action: Action = serde_json::from_value(args.clone())
+        .map_err(|error| format!("rumi_aide 参数无效：{error}"))?;
+    let client = Client::configured().map_err(|error| error.to_string())?;
+    execute_with_task(&client, action, task_ctx, crate::data_dir())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn execute_with_task(
+    client: &Client,
+    action: Action,
+    task_ctx: Option<&str>,
+    data: Option<&std::path::Path>,
+) -> Result<Value, crate::aide::Error> {
     match action {
         Action::List { page, size } => {
             serde_json::to_value(client.list_workspace_sessions(page, size, None).await?)
@@ -139,6 +150,11 @@ pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, cr
             });
             if session.magic_link.is_some() {
                 body["has_magic_link"] = json!(true);
+            }
+            if let Some(task_id) = task_ctx.map(str::trim).filter(|id| !id.is_empty()) {
+                if let Some(data) = data {
+                    attach_created_session_to_task(data, task_id, &session.session_id, &mut body);
+                }
             }
             Ok(body)
         }
@@ -213,6 +229,31 @@ pub(crate) async fn execute(client: &Client, action: Action) -> Result<Value, cr
                 }
             };
             Ok(stop_result(session_id.as_deref()))
+        }
+    }
+}
+
+fn attach_created_session_to_task(
+    data: &std::path::Path,
+    task_id: &str,
+    session_id: &str,
+    body: &mut Value,
+) {
+    let bound = crate::dispatch_log::task::bind_aide(
+        data,
+        task_id,
+        &[crate::aide::AideSession {
+            session_id: session_id.to_string(),
+            conclusion: String::new(),
+            document_paths: Vec::new(),
+        }],
+    );
+    match bound {
+        Ok(()) => {
+            body["bound_task_id"] = json!(task_id);
+        }
+        Err(error) => {
+            body["bind_warning"] = json!(format!("自动绑定任务 {task_id} 失败：{error}"));
         }
     }
 }
@@ -513,5 +554,35 @@ mod tests {
                 .await
                 .unwrap();
         assert!(result.unwrap_err().contains("rumi_aide 参数无效"));
+    }
+
+    #[test]
+    fn attach_created_session_binds_task_and_warns_on_missing_task() {
+        let data = crate::test_util::scratch();
+        let record = crate::dispatch_log::task::TaskRecord {
+            id: "fictional-task".into(),
+            ..Default::default()
+        };
+        crate::dispatch_log::task::save(&data, &record).unwrap();
+
+        let mut ok_body = json!({"session_id": "aide-sess-1"});
+        attach_created_session_to_task(&data, "fictional-task", "aide-sess-1", &mut ok_body);
+        assert_eq!(ok_body["bound_task_id"], "fictional-task");
+        assert!(ok_body.get("bind_warning").is_none());
+        let reloaded = crate::dispatch_log::task::load(&data, "fictional-task").unwrap();
+        assert!(reloaded
+            .aide_sessions
+            .iter()
+            .any(|s| s.session_id == "aide-sess-1"));
+
+        let mut warn_body = json!({"session_id": "aide-sess-2"});
+        attach_created_session_to_task(&data, "missing-task", "aide-sess-2", &mut warn_body);
+        assert_eq!(warn_body["session_id"], "aide-sess-2");
+        assert!(warn_body.get("bound_task_id").is_none());
+        assert!(warn_body["bind_warning"]
+            .as_str()
+            .unwrap_or("")
+            .contains("自动绑定任务 missing-task 失败"));
+        std::fs::remove_dir_all(data).unwrap();
     }
 }

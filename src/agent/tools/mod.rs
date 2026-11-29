@@ -20,8 +20,8 @@ pub(crate) mod tailscale;
 pub(crate) mod task;
 
 use std::path::Path;
-use std::sync::Arc;
-use std::{future::Future, thread};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::{collections::HashMap, future::Future, thread};
 
 use rig_core::message::ToolName;
 use rig_core::serve::adapters::ToolAdapter;
@@ -40,6 +40,34 @@ pub trait Tool: Send + Sync {
     /// JSON Schema。CLI 把它交给模型。
     fn parameters(&self) -> Value;
     fn call(&self, args: &Value) -> Result<Value, String>;
+    /// 带任务上下文的调用。`task_ctx` 是当前会话绑定的任务 id（无则 None）；
+    /// 默认忽略上下文直接转发 `call`。
+    fn call_task(&self, args: &Value, _task_ctx: Option<&str>) -> Result<Value, String> {
+        self.call(args)
+    }
+}
+
+/// 会话（引擎 sid）→ 任务 id 的进程内绑定。任务会话的工具调用从这里取上下文；
+/// 查不到就 fail open，不当产品取舍。
+static SESSION_TASK: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn session_task_map() -> &'static Mutex<HashMap<String, String>> {
+    SESSION_TASK.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn register_session_task(sid: &str, task_id: &str) {
+    session_task_map()
+        .lock()
+        .unwrap()
+        .insert(sid.to_string(), task_id.to_string());
+}
+
+pub(crate) fn unregister_session_task(sid: &str) {
+    session_task_map().lock().unwrap().remove(sid);
+}
+
+pub(crate) fn session_task(sid: &str) -> Option<String> {
+    session_task_map().lock().unwrap().get(sid).cloned()
 }
 
 /// 进程内注册表。先注册的同名工具保留，后注册的同名工具被丢掉。
@@ -110,19 +138,21 @@ pub(crate) fn tool_exists_in_system(name: &str) -> bool {
 }
 
 pub(crate) fn advertised_rig_for_session(
-    _kind: &str,
+    kind: &str,
     allow_tools: bool,
     cwd: &Path,
     session_tools: &std::collections::HashSet<String>,
     shell_timeout: ShellTimeoutSettings,
+    task_id: Option<&str>,
 ) -> Vec<DynamicTool> {
     advertised_rig_for_session_with_policy(
         &current_policy(),
-        _kind,
+        kind,
         allow_tools,
         cwd,
         session_tools,
         shell_timeout,
+        task_id,
     )
 }
 
@@ -140,8 +170,9 @@ fn advertised_rig_for_at(
     policy: &dyn PermissionPolicy,
     cwd: Option<&Path>,
     shell_timeout: ShellTimeoutSettings,
+    task_id: Option<&str>,
 ) -> Vec<DynamicTool> {
-    let mut tools = rig_tools_for(&core_builtin().tools, policy);
+    let mut tools = rig_tools_for(&core_builtin().tools, policy, task_id);
     tools.extend(coding_tools_for(policy, cwd, shell_timeout));
     tools
 }
@@ -153,8 +184,9 @@ fn advertised_rig_for_session_with_policy(
     cwd: &Path,
     session_tools: &std::collections::HashSet<String>,
     shell_timeout: ShellTimeoutSettings,
+    task_id: Option<&str>,
 ) -> Vec<DynamicTool> {
-    let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout);
+    let mut tools = advertised_rig_for_at(policy, Some(cwd), shell_timeout, task_id);
     if kind == "foreground" {
         tools.retain(|tool| tool.name().as_str() == "rumi_task");
     }
@@ -178,7 +210,11 @@ fn rmcp_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec
         .collect()
 }
 
-fn rig_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec<DynamicTool> {
+fn rig_tools_for(
+    tools: &[Box<dyn Tool>],
+    policy: &dyn PermissionPolicy,
+    task_id: Option<&str>,
+) -> Vec<DynamicTool> {
     tools
         .iter()
         .filter(|tool| cli_name_ok(tool.name()) && policy.allow(tool.name()))
@@ -187,14 +223,17 @@ fn rig_tools_for(tools: &[Box<dyn Tool>], policy: &dyn PermissionPolicy) -> Vec<
             let description = tool.description().to_string();
             let parameters = tool.parameters();
             let tool_name = tool.name().to_string();
+            let task_id = task_id.map(str::to_string);
             Some(DynamicTool::new_with_context(
                 name,
                 description,
                 parameters,
                 move |_context, arguments| {
                     let name = tool_name.clone();
+                    let task_id = task_id.clone();
                     Box::pin(async move {
-                        let reply = invoke_builtin_async(&name, &arguments).await;
+                        let reply =
+                            invoke_builtin_async_task(&name, &arguments, task_id.as_deref()).await;
                         if reply.result_type == "failure" {
                             Err(ToolExecutionError::other(reply.text))
                         } else {
@@ -400,12 +439,13 @@ fn cli_name_ok(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// 按策略执行一个已注册工具。未知工具和拒绝都不调用 `call`。
+/// 按策略执行一个已注册工具。未知工具和拒绝都不调用 `call`。`task_ctx` 是当前会话绑定的任务 id。
 pub fn invoke(
     reg: &Registry,
     policy: &dyn PermissionPolicy,
     name: &str,
     args: &Value,
+    task_ctx: Option<&str>,
 ) -> ToolReply {
     if !policy.allow(name) {
         return ToolReply::failure(format!("工具未获授权: {name}"));
@@ -413,28 +453,32 @@ pub fn invoke(
     let Some(tool) = reg.get(name) else {
         return ToolReply::failure(format!("未知工具: {name}"));
     };
-    match tool.call(args) {
+    match tool.call_task(args, task_ctx) {
         Ok(value) => ToolReply::success(text_of(value)),
         Err(err) => ToolReply::failure(err),
     }
 }
 
-fn invoke_builtin(name: &str, args: &Value) -> ToolReply {
-    invoke(&core_builtin(), &current_policy(), name, args)
+fn invoke_builtin(name: &str, args: &Value, task_ctx: Option<&str>) -> ToolReply {
+    invoke(&core_builtin(), &current_policy(), name, args, task_ctx)
 }
 
-async fn invoke_builtin_async(name: &str, args: &Value) -> ToolReply {
+async fn invoke_builtin_async_task(
+    name: &str,
+    args: &Value,
+    task_ctx: Option<&str>,
+) -> ToolReply {
     if !current_policy().allow(name) {
         return ToolReply::failure(format!("工具未获授权: {name}"));
     }
     let result = match name {
-        "rumi_aide" => aide::call_async(args).await,
-        "rumi_bot" => bot::call_async(args).await,
+        "rumi_aide" => aide::call_async_task(args, task_ctx).await,
+        "rumi_bot" => bot::call_async_task(args, task_ctx).await,
         "rumi_devices" => devices::call_async(args).await,
         "rumi_task" => task::call_async(args).await,
         "rumi_cron" => cron::call_async(args).await,
         "rumi_reach" => reach::call_async(args).await,
-        _ => return invoke_builtin(name, args),
+        _ => return invoke_builtin(name, args, task_ctx),
     };
     match result {
         Ok(value) => ToolReply::success(text_of(value)),
@@ -494,7 +538,7 @@ pub fn handle_event(sid: &str, event: &Value) -> Result<Option<Value>, String> {
     Ok(Some(json!({
         "sessionId": sid,
         "requestId": request_id,
-        "result": invoke_builtin(name, &args).wire(),
+        "result": invoke_builtin(name, &args, session_task(sid).as_deref()).wire(),
     })))
 }
 
@@ -502,7 +546,12 @@ pub fn handle_event(sid: &str, event: &Value) -> Result<Option<Value>, String> {
 pub fn tool_call_result(params: &Value) -> Value {
     let name = params.get("toolName").and_then(Value::as_str).unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-    json!({ "result": invoke_builtin(name, &args).wire() })
+    // v2 不保证带 sessionId；best-effort 查任务上下文，查不到就 fail open。
+    let task_ctx = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .and_then(session_task);
+    json!({ "result": invoke_builtin(name, &args, task_ctx.as_deref()).wire() })
 }
 
 #[cfg(test)]
@@ -551,7 +600,7 @@ mod tests {
     fn advertised_rig_uses_allowed_tool_name() {
         let mut reg = Registry::new();
         assert!(reg.register(Dummy));
-        let tools = rig_tools_for(&reg.tools, &crate::security::perm::Policy::AllowAll);
+        let tools = rig_tools_for(&reg.tools, &crate::security::perm::Policy::AllowAll, None);
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name(), "rumi_dummy");
     }
@@ -562,6 +611,7 @@ mod tests {
             &crate::security::perm::Policy::AllowAll,
             None,
             default_shell_timeout(),
+            None,
         );
         let names: HashSet<_> = tools.iter().map(|tool| tool.name().to_string()).collect();
         for name in [
@@ -636,6 +686,7 @@ mod tests {
                 &crate::security::perm::Policy::AllowAll,
                 name,
                 &Value::Object(Default::default()),
+                None,
             );
             assert!(
                 !reply.text.contains("未知工具"),
@@ -650,6 +701,7 @@ mod tests {
             &crate::security::perm::Policy::AllowAll,
             None,
             default_shell_timeout(),
+            None,
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -688,6 +740,7 @@ mod tests {
             cwd,
             &HashSet::new(),
             default_shell_timeout(),
+            None,
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -702,6 +755,7 @@ mod tests {
             cwd,
             &HashSet::new(),
             default_shell_timeout(),
+            None,
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -716,6 +770,7 @@ mod tests {
             cwd,
             &HashSet::new(),
             default_shell_timeout(),
+            None,
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -731,6 +786,7 @@ mod tests {
             cwd,
             &HashSet::new(),
             default_shell_timeout(),
+            None,
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -747,6 +803,7 @@ mod tests {
             cwd,
             &HashSet::new(),
             default_shell_timeout(),
+            None,
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -760,6 +817,7 @@ mod tests {
             cwd,
             &HashSet::from(["rumi_aide".to_string()]),
             default_shell_timeout(),
+            None,
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -781,6 +839,7 @@ mod tests {
             cwd,
             &HashSet::new(),
             default_shell_timeout(),
+            None,
         )
         .into_iter()
         .map(|tool| tool.name().to_string())
@@ -841,6 +900,7 @@ mod tests {
             &crate::security::perm::Policy::AllowAll,
             None,
             default_shell_timeout(),
+            None,
         )
         .into_iter()
         .find(|tool| tool.name().as_str() == "rumi_task")
@@ -858,6 +918,7 @@ mod tests {
             &crate::security::perm::Policy::AllowAll,
             None,
             default_shell_timeout(),
+            None,
         )
         .into_iter()
         .find(|tool| tool.name().as_str() == "rumi_devices")
@@ -876,7 +937,9 @@ mod tests {
         let policy = crate::security::perm::Policy::AllowList {
             patterns: vec!["read".into()],
         };
-        let names: HashSet<_> = advertised_rig_for_at(&policy, None, default_shell_timeout())
+        let names: HashSet<_> = advertised_rig_for_at(
+            &policy, None, default_shell_timeout(), None
+        )
             .into_iter()
             .map(|tool| tool.name().to_string())
             .collect();
@@ -907,6 +970,32 @@ mod tests {
             apply_shell_timeout(json!({"command":"pwd","timeout_secs":null}), 60, 600),
             json!({"command":"pwd","timeout_secs":60})
         );
+    }
+
+    #[test]
+    fn session_task_registry_blocks_bot_send_via_tool_call_result() {
+        let sid = format!("sid-{}", rumi_core::protocol::nid());
+        register_session_task(&sid, "task-guard-1");
+        assert_eq!(session_task(&sid).as_deref(), Some("task-guard-1"));
+
+        let res = tool_call_result(&json!({
+            "sessionId": sid,
+            "toolName": "rumi_bot",
+            "arguments": {
+                "action": "send",
+                "from_bot": "alpha",
+                "to_bot": "beta",
+                "text": "hello"
+            }
+        }));
+        assert_eq!(res["result"]["resultType"], "failure");
+        assert!(res["result"]["textResultForLlm"]
+            .as_str()
+            .unwrap_or("")
+            .contains("rumi_task.continue"));
+
+        unregister_session_task(&sid);
+        assert_eq!(session_task(&sid), None);
     }
 
     fn default_shell_timeout() -> ShellTimeoutSettings {

@@ -7,7 +7,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
-use super::paint::scrollbar;
+use super::paint::scrollbar_always;
 use super::{composer, status, suggest, sync_comp, tasks, term_links, transcript, UiState};
 
 pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
@@ -49,7 +49,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
     };
     let scrollbar_area = work;
     let work = Rect {
-        width: work.width.saturating_sub(2),
+        width: work.width.saturating_sub(super::paint::SCROLLBAR_RESERVE),
         ..work
     };
     let (lines, marks, replies, names) = transcript::lines(ui, work.width);
@@ -124,7 +124,7 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState) {
         .map(|(line, line_content)| highlight_selection(ui, line, line_content))
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(window), transcript_area);
-    scrollbar(
+    scrollbar_always(
         frame,
         Rect {
             height: height as u16,
@@ -304,4 +304,127 @@ fn footer(ui: &UiState, width: u16) -> Vec<Line<'static>> {
     lines.push(rule);
     lines.push(status::hint(ui, cols));
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use rumi_core::protocol::{CronItem, Phase, Scope, Task};
+
+    fn assert_aligned_scrollbar(
+        buf: &ratatui::buffer::Buffer,
+        width: u16,
+        rows: std::ops::Range<u16>,
+    ) {
+        let gap_x = width - 3;
+        let bar_x = width - 2;
+        let edge_x = width - 1;
+        let mut saw_bar = false;
+        for y in rows {
+            if buf[(bar_x, y)].symbol() == "│" {
+                saw_bar = true;
+                assert_eq!(buf[(gap_x, y)].symbol(), " ", "gap at ({gap_x}, {y})");
+                assert_eq!(buf[(edge_x, y)].symbol(), " ", "edge at ({edge_x}, {y})");
+            }
+        }
+        assert!(saw_bar, "expected scrollbar at column {bar_x}");
+    }
+
+    #[test]
+    fn scrollbar_position_and_margins_match_across_all_three_pages() {
+        let width = 80;
+        let height = 16;
+
+        // 1. Current page (with right-aligned self bubble filling width)
+        let mut ui = super::super::tests::sample();
+        ui.bubbles.push(super::super::Bubble {
+            job_id: None,
+            scope: Scope::Room,
+            peer: None,
+            kind: super::super::Kind::Human,
+            from: "alice".into(),
+            text: "这是一段足够长的消息用于验证当前页内容与右侧滚动条之间保留一列空白".into(),
+            status: String::new(),
+            phase: Phase::Done,
+            ts: 1_700_000_000_000,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        assert_aligned_scrollbar(terminal.backend().buffer(), width, 2..height - 3);
+        assert_eq!(ui.transcript_origin.0 + ui.transcript_size.0, width - 3);
+
+        // 2. Tasks page (Split)
+        let long_detail = (0..30)
+            .map(|i| format!("第 {i} 行任务详情内容填充足够长以触发折行并检查右侧边距"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let task = Task {
+            id: "fictional-task".into(),
+            job_id: "fictional-task".into(),
+            jobs: Vec::new(),
+            scope: Scope::Room,
+            peer: None,
+            from: "alice".into(),
+            runner: "rumi".into(),
+            execution_device: String::new(),
+            context_bytes: Some(0),
+            title: "测试任务".into(),
+            status: "done".into(),
+            result: long_detail.clone(),
+            created_ms: 1_700_000_000_000,
+            updated_ms: 1_700_000_000_000,
+            priority: 0,
+            resources: Vec::new(),
+            depends_on: Vec::new(),
+            queue_order: 0,
+            todos: Vec::new(),
+            kind: String::new(),
+            source: String::new(),
+            cursor: 0,
+            steps: Vec::new(),
+            goal: long_detail.clone(),
+            scope_note: String::new(),
+            no_go: Vec::new(),
+            acceptance: Vec::new(),
+            acceptance_result: Vec::new(),
+            external_links: Vec::new(),
+            cron: String::new(),
+            confirmation: None,
+        };
+        ui.tasks.sync(vec![task]);
+        ui.tasks.page = tasks::Page::Tasks;
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        assert_aligned_scrollbar(terminal.backend().buffer(), width, 3..height - 2);
+        assert_eq!(ui.transcript_origin.0 + ui.transcript_size.0, width - 3);
+
+        // 3. Cron page
+        let item = CronItem {
+            id: "fictional-cron".into(),
+            name: "fictional".into(),
+            human: "每天 03:00".into(),
+            expr: "0 3 * * *".into(),
+            tz: "Asia/Shanghai".into(),
+            machine: String::new(),
+            runner: String::new(),
+            owner: String::new(),
+            enabled: true,
+            dry_run: false,
+            confirm_first: false,
+            next_run: 0,
+            fail_streak: 0,
+            paused_reason: String::new(),
+            goal: long_detail,
+            steps: Vec::new(),
+            acceptance: Vec::new(),
+            runs: Vec::new(),
+        };
+        ui.tasks.cron.items = vec![item];
+        ui.tasks.cron.selected = Some("fictional-cron".into());
+        ui.tasks.page = tasks::Page::Cron;
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        assert_aligned_scrollbar(terminal.backend().buffer(), width, 3..height - 1);
+        assert_eq!(ui.transcript_origin.0 + ui.transcript_size.0, width - 3);
+    }
 }

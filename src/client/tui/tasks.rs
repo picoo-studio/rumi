@@ -1673,7 +1673,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     };
     let detail_column = Rect {
         y: detail_column.y + detail_column.height.min(1),
-        width: detail_column.width.saturating_sub(2),
         height: detail_column.height.saturating_sub(1),
         ..detail_column
     };
@@ -1682,7 +1681,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         let list_area = Rect {
             x: list_column.x.saturating_add(2),
             y: list_column.y + list_column.height.min(1),
-            width: list_column.width.saturating_sub(3),
+            width: list_column.width.saturating_sub(2),
             height: list_column.height.saturating_sub(2),
             ..list_column
         };
@@ -1730,7 +1729,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                         pending_tabs.push(Rect::new(
                             list_area.x,
                             list_area.y + i as u16,
-                            list_area.width.saturating_sub(2),
+                            list_area.width.saturating_sub(paint::SCROLLBAR_RESERVE),
                             1,
                         ));
                         // 兜底渲染“待开始”，即使 secondary tabs 空间不足也不让首行丢失标题。
@@ -1796,7 +1795,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 "",
             );
             let context = crate::dispatch_log::context::label(task.context_bytes);
-            let width = list_area.width.saturating_sub(2) as usize;
+            let width = list_area.width.saturating_sub(paint::SCROLLBAR_RESERVE) as usize;
             // Reserve a title cell even when metadata fills a narrow pane.
             let prefix_width =
                 width.saturating_sub(unicode_width::UnicodeWidthStr::width(context.as_str()) + 2);
@@ -1851,7 +1850,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         frame.render_widget(
             Paragraph::new(lines),
             Rect {
-                width: list_area.width.saturating_sub(2),
+                width: list_area.width.saturating_sub(paint::SCROLLBAR_RESERVE),
                 ..list_area
             },
         );
@@ -1939,7 +1938,10 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .constraints([Constraint::Min(0), Constraint::Length(1)])
         .split(detail_column);
     let detail_area = Rect {
-        width: parts[0].width.saturating_sub(1),
+        width: parts[0]
+            .width
+            .saturating_sub(paint::SCROLLBAR_RESERVE)
+            .max(1),
         ..parts[0]
     };
     let width = detail_area.width.max(1) as usize;
@@ -2532,7 +2534,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     paint::scrollbar(
         frame,
         Rect {
-            width: detail_column.width,
+            width: content.right().saturating_sub(body_area.x),
             ..body_area
         },
         content_length,

@@ -256,6 +256,7 @@ async fn run_manual_continue(
     );
     attach_session(&mut opts, &job);
     opts.mcp_config = job.mcp_config.clone();
+    opts.task_id = Some(request.task_id.clone());
     let (tx, mut rx) = mpsc::channel(32);
     let forward = async {
         while let Some(event) = rx.recv().await {
@@ -617,6 +618,7 @@ pub(super) fn packed(
         runner: String::new(),
         gateway_diag: None,
         tool_auth: None,
+        task_id: None,
     }
 }
 
@@ -760,6 +762,9 @@ fn prepare_task_context(opts: &mut Opts, job: &JobReq) {
     let Some(state) = job.context_state.as_deref() else {
         return;
     };
+    if opts.task_id.is_none() {
+        opts.task_id = crate::repo_policy::task_id_from_state(Some(state));
+    }
     let base = std::mem::take(&mut opts.prompt);
     opts.prompt = crate::dispatch_log::context::assemble(&base, state);
     if let Some(logged) = opts.prompt_log.take() {

@@ -134,6 +134,7 @@ pub(crate) async fn run(
             &opts.cwd,
             &session_tools,
             brake_settings.shell_timeout(),
+            opts.task_id.as_deref(),
         );
         tools.extend(rmcp.active_tools(&session_tools));
         let agent = AgentBuilder::new(model.clone())
@@ -615,6 +616,7 @@ mod tests {
             runner: "rumi".into(),
             gateway_diag: None,
             tool_auth: None,
+            task_id: None,
         }
     }
 

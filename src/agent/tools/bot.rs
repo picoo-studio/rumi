@@ -161,7 +161,7 @@ impl Tool for Bot {
     }
 
     fn description(&self) -> &'static str {
-        "Manage bot identity and bot-to-bot messaging: create/list/get/update/archive, set/get memory, start/stop/list sessions, and send/list_messages. send/list_messages have no task lifecycle side effects. Use rumi_task.continue/send to advance a specific task, rumi_plan for in-session steps, rumi_aide for AIDE sessions, and rumi_cron for schedules."
+        "Manage bot identity and bot-to-bot messaging: create/list/get/update/archive, set/get memory, start/stop/list sessions, and send/list_messages. send is only for non-task bot-to-bot chatter or notices; in a task session it is refused, and task-related communication must go through rumi_task.continue. start_session only opens a plain session, never starts task work (use rumi_task.create/continue). Use rumi_plan for in-session steps, rumi_aide for AIDE sessions, and rumi_cron for schedules."
     }
 
     fn parameters(&self) -> Value {
@@ -178,7 +178,7 @@ impl Tool for Bot {
                 "session_id":{"type":"string","description":"会话 ID（stop_session）"},
                 "title":{"type":"string","description":"会话标题（start_session）"},
                 "context":{"type":"string","description":"会话上下文摘要（start_session）"},
-                "task_id":{"type":"string","description":"关联任务 ID（start_session/send/list_messages）"},
+                "task_id":{"type":"string","description":"list_messages 过滤（遗留记录）；start_session/send 不再接受"},
                 "from_bot":{"type":"string","description":"发送方 bot（send/list_messages）"},
                 "to_bot":{"type":"string","description":"接收方 bot（send/list_messages）"},
                 "text":{"type":"string","description":"消息正文（send）"},
@@ -192,21 +192,44 @@ impl Tool for Bot {
         let data = crate::data_dir()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| crate::cli::data_dir(None));
-        execute(&data, args)
+        execute(&data, args, None)
+    }
+
+    fn call_task(&self, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
+        let data = crate::data_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| crate::cli::data_dir(None));
+        execute(&data, args, task_ctx)
     }
 }
 
-pub(crate) async fn call_async(args: &Value) -> Result<Value, String> {
+pub(crate) async fn call_async_task(args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     let data = crate::data_dir()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| crate::cli::data_dir(None));
-    execute(&data, args)
+    execute(&data, args, task_ctx)
 }
 
-fn execute(data: &Path, args: &Value) -> Result<Value, String> {
+fn execute(data: &Path, args: &Value, task_ctx: Option<&str>) -> Result<Value, String> {
     let args: Args = serde_json::from_value(args.clone())
         .map_err(|error| format!("rumi_bot 参数无效：{error}"))?;
     let action = Action::parse(&args.action)?;
+    match action {
+        Action::StartSession | Action::Send => {
+            if args.task_id.is_some() {
+                return Err(format!(
+                    "start_session/send 不再接受 task_id；任务相关沟通走 rumi_task.continue"
+                ));
+            }
+            if action == Action::Send && task_ctx.is_some() {
+                return Err(
+                    "任务会话里 bot 间沟通必须走 rumi_task.continue；rumi_bot.send 只接非任务通知"
+                        .into(),
+                );
+            }
+        }
+        _ => {}
+    }
     let mut bots: Vec<BotRecord> = load_json(&bots_path(data))?;
     let mut sessions: Vec<BotSession> = load_json(&sessions_path(data))?;
     let mut messages: Vec<BotMessage> = load_json(&messages_path(data))?;
@@ -361,12 +384,13 @@ fn start_session(
         return Err(format!("bot 已归档，不可启动会话：{bot}"));
     }
     let id = format!("bot-{}", rumi_core::protocol::nid());
+    // task_id 不再由 start_session 设置：任务会话由 task.continue 驱动。
     let session = BotSession {
         id: id.clone(),
         bot: bot.clone(),
         title: args.title.clone().unwrap_or_default().trim().to_string(),
         context: args.context.clone().unwrap_or_default().trim().to_string(),
-        task_id: args.task_id.clone().unwrap_or_default().trim().to_string(),
+        task_id: String::new(),
         started_ms: rumi_core::protocol::now_ms(),
         stopped_ms: None,
         status: "running".into(),
@@ -439,13 +463,9 @@ fn send_between_bots(
         from_bot,
         to_bot,
         text,
-        task_id: args.task_id.clone().unwrap_or_default().trim().to_string(),
-        session_id: args
-            .session_id
-            .clone()
-            .unwrap_or_default()
-            .trim()
-            .to_string(),
+        // task_id 不再写入：任务相关消息不存在 bot 通道，遗留字段恒空。
+        task_id: String::new(),
+        session_id: String::new(),
         ts_ms: rumi_core::protocol::now_ms(),
     };
     messages.push(msg.clone());
@@ -572,10 +592,11 @@ mod tests {
         let created = execute(
             &root,
             &json!({"action":"create","bot":"buffet","memory":"first memory"}),
+            None,
         )
         .unwrap();
         assert_eq!(created["ok"], true);
-        let got = execute(&root, &json!({"action":"get","bot":"buffet"})).unwrap();
+        let got = execute(&root, &json!({"action":"get","bot":"buffet"}), None).unwrap();
         assert_eq!(got["bot"]["bot"], "buffet");
         assert_eq!(got["bot"]["memory"], "first memory");
     }
@@ -583,35 +604,70 @@ mod tests {
     #[test]
     fn send_requires_existing_non_archived_bots() {
         let root = temp_data_dir("send-check");
-        execute(&root, &json!({"action":"create","bot":"alpha"})).unwrap();
-        execute(&root, &json!({"action":"create","bot":"beta"})).unwrap();
-        execute(&root, &json!({"action":"archive","bot":"beta"})).unwrap();
+        execute(&root, &json!({"action":"create","bot":"alpha"}), None).unwrap();
+        execute(&root, &json!({"action":"create","bot":"beta"}), None).unwrap();
+        execute(&root, &json!({"action":"archive","bot":"beta"}), None).unwrap();
         let error = execute(
             &root,
             &json!({"action":"send","from_bot":"alpha","to_bot":"beta","text":"hello"}),
+            None,
         )
         .unwrap_err();
         assert!(error.contains("已归档"));
     }
 
     #[test]
+    fn send_refused_in_task_session_and_rejects_task_id() {
+        let root = temp_data_dir("send-task-guard");
+        execute(&root, &json!({"action":"create","bot":"alpha"}), None).unwrap();
+        execute(&root, &json!({"action":"create","bot":"beta"}), None).unwrap();
+
+        let err = execute(
+            &root,
+            &json!({"action":"send","from_bot":"alpha","to_bot":"beta","text":"hi"}),
+            Some("task-1"),
+        )
+        .unwrap_err();
+        assert!(err.contains("rumi_task.continue"));
+
+        let err = execute(
+            &root,
+            &json!({"action":"send","from_bot":"alpha","to_bot":"beta","text":"hi","task_id":"task-1"}),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("不再接受 task_id"));
+
+        let err = execute(
+            &root,
+            &json!({"action":"start_session","bot":"alpha","task_id":"task-1"}),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("不再接受 task_id"));
+    }
+
+    #[test]
     fn session_start_and_stop() {
         let root = temp_data_dir("session-start-stop");
-        execute(&root, &json!({"action":"create","bot":"chef"})).unwrap();
+        execute(&root, &json!({"action":"create","bot":"chef"}), None).unwrap();
         let started = execute(
             &root,
             &json!({"action":"start_session","bot":"chef","title":"prep"}),
+            None,
         )
         .unwrap();
         let id = started["session"]["id"].as_str().unwrap().to_string();
-        let stopped = execute(&root, &json!({"action":"stop_session","session_id":id})).unwrap();
+        let stopped =
+            execute(&root, &json!({"action":"stop_session","session_id":id}), None).unwrap();
         assert_eq!(stopped["session"]["status"], "stopped");
     }
 
     #[test]
     fn tool_rejects_invalid_bot_name() {
         let root = temp_data_dir("invalid-name");
-        let error = execute(&root, &json!({"action":"create","bot":"invalid/name"})).unwrap_err();
+        let error = execute(&root, &json!({"action":"create","bot":"invalid/name"}), None)
+            .unwrap_err();
         assert!(error.contains("bot 名无效"));
     }
 

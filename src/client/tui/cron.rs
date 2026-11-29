@@ -257,13 +257,10 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     let list_area = Rect {
         x: cols[0].x.saturating_add(2),
         y: cols[0].y + cols[0].height.min(1),
-        width: cols[0].width.saturating_sub(3),
+        width: cols[0].width.saturating_sub(2),
         height: cols[0].height.saturating_sub(2),
     };
-    let detail_area = Rect {
-        width: cols[2].width.saturating_sub(2),
-        ..cols[2]
-    };
+    let detail_area = cols[2];
     {
         let st = &mut ui.tasks.cron;
         st.list = list_area;
@@ -367,14 +364,17 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     frame.render_widget(
         Paragraph::new(lines),
         Rect {
-            width: list_area.width.saturating_sub(2),
+            width: list_area.width.saturating_sub(super::paint::SCROLLBAR_RESERVE),
             ..list_area
         },
     );
     super::paint::scrollbar(frame, list_area, rows.len(), offset, &ui.palette);
     let current = ui.tasks.cron.current().cloned();
     let detail_content_area = Rect {
-        width: detail_area.width.saturating_sub(3).max(1),
+        width: detail_area
+            .width
+            .saturating_sub(super::paint::SCROLLBAR_RESERVE)
+            .max(1),
         ..detail_area
     };
     let detail_width = detail_content_area.width as usize;
@@ -751,4 +751,51 @@ pub(super) fn command(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>, a
 fn prefill(ui: &mut UiState) {
     ui.input = "/cron ".into();
     ui.cursor = ui.input.len();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn detail_scrollbar_leaves_one_char_right_margin() {
+        let mut ui = super::super::tests::sample();
+        let long_prompt = (0..30)
+            .map(|i| format!("第 {i} 行定时任务详情说明内容"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let item = CronItem {
+            id: "fictional-cron".into(),
+            name: "fictional".into(),
+            human: "每天 03:00".into(),
+            expr: "0 3 * * *".into(),
+            tz: "Asia/Shanghai".into(),
+            machine: String::new(),
+            runner: String::new(),
+            owner: String::new(),
+            enabled: true,
+            dry_run: false,
+            confirm_first: false,
+            next_run: 0,
+            fail_streak: 0,
+            paused_reason: String::new(),
+            goal: long_prompt,
+            steps: Vec::new(),
+            acceptance: Vec::new(),
+            runs: Vec::new(),
+        };
+        ui.tasks.cron.items = vec![item];
+        ui.tasks.cron.selected = Some("fictional-cron".into());
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(frame, &mut ui, frame.area());
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(78, 3)].symbol(), "│");
+        assert_eq!(buf[(79, 3)].symbol(), " ");
+    }
 }
