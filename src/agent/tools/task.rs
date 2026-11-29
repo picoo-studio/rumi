@@ -79,7 +79,6 @@ enum Action {
     Handoff,
     Update,
     Link,
-    File,
     Answer,
     Stop,
     Pause,
@@ -100,7 +99,6 @@ impl Action {
             "handoff" => Ok(Self::Handoff),
             "update" => Ok(Self::Update),
             "link" => Ok(Self::Link),
-            "file" => Ok(Self::File),
             "answer" => Ok(Self::Answer),
             "stop" => Ok(Self::Stop),
             "pause" => Ok(Self::Pause),
@@ -154,10 +152,6 @@ struct TaskArgs {
     #[serde(default)]
     document_paths: Option<Vec<String>>,
     #[serde(default)]
-    para: Option<String>,
-    #[serde(default)]
-    bucket: Option<String>,
-    #[serde(default)]
     choice: Option<String>,
     #[serde(default)]
     question_id: Option<String>,
@@ -175,7 +169,7 @@ impl Tool for Task {
     }
 
     fn description(&self) -> &'static str {
-        "Manage persistent task lifecycle across sessions: create/list/board/show/continue/send/handoff/answer/update/link/file/pause/stop/cancel/delete/resume/start. cancel maps to stop. Use rumi_plan for in-session checklist and progress display only; use rumi_bot.send for bot-to-bot messages that are not task continuation."
+        "Manage persistent task lifecycle across sessions: create/list/board/show/continue/send/handoff/answer/update/link/pause/stop/cancel/delete/resume/start. cancel maps to stop. Use rumi_plan for in-session checklist and progress display only; use rumi_bot.send for bot-to-bot messages that are not task continuation. Persistent documents belong to rumi_note; attach them with action=link, kind=note."
     }
 
     fn parameters(&self) -> Value {
@@ -183,7 +177,7 @@ impl Tool for Task {
             "type":"object",
             "additionalProperties":false,
             "properties":{
-                "action":{"type":"string","enum":["create","list","board","show","continue","send","handoff","update","link","file","answer","pause","stop","cancel","delete","resume","start"]},
+                "action":{"type":"string","enum":["create","list","board","show","continue","send","handoff","update","link","answer","pause","stop","cancel","delete","resume","start"]},
                 "task_id":{"type":"string","description":"Task ID or resolvable id (same behavior as `rumi task show`)"},
                 "text":{"type":"string","description":"Task text for create/continue"},
                 "runner":{"type":"string","description":"Deprecated alias of assignee_bot; defaults to hub resolver"},
@@ -195,15 +189,13 @@ impl Tool for Task {
                 "depends_on":{"type":"array","items":{"type":"string"}},
                 "limit":{"type":"integer","minimum":1},
                 "done_limit":{"type":"integer","minimum":1,"description":"Optional done rows limit for board"},
-                "kind":{"type":"string","description":"Link kind for action=link"},
+                "kind":{"type":"string","description":"Link kind for action=link: aide|note|pr 等；note 的 reference 为笔记名"},
                 "reference":{"type":"string","description":"Link reference for action=link"},
                 "open":{"type":"string","description":"Open command/url for action=link"},
                 "label":{"type":"string","description":"Link label for action=link"},
                 "session_id":{"type":"string","description":"AIDE session ID for action=link with kind=aide"},
                 "conclusion":{"type":"string","description":"Optional AIDE session association conclusion"},
                 "document_paths":{"type":"array","items":{"type":"string"},"description":"Optional AIDE document paths to associate"},
-                "para":{"type":"string","description":"action=file 时必填：inbox|project|area|resource|archive"},
-                "bucket":{"type":"string","description":"action=file 时必填（inbox 可空）"},
                 "choice":{"type":"string","description":"action=answer 可选"},
                 "question_id":{"type":"string","description":"action=answer 可选；默认读取任务待确认问题"},
                 "version":{"type":"string","description":"action=answer 可选；默认读取任务待确认版本"},
@@ -327,7 +319,6 @@ pub(crate) fn execute(data: &Path, args: &Value) -> Result<Value, String> {
             )
         }
         Action::Link => link_task(data, &args),
-        Action::File => file_task(data, &args),
         Action::Answer => {
             let answer = build_answer(data, &args)?;
             let from = resolve_from(data, &answer.task_id, args.from)?;
@@ -441,7 +432,6 @@ async fn execute_async(data: &Path, args: &Value) -> Result<Value, String> {
             .await
         }
         Action::Link => link_task(data, &args),
-        Action::File => file_task(data, &args),
         Action::Answer => {
             let answer = build_answer(data, &args)?;
             let from = resolve_from(data, &answer.task_id, args.from)?;
@@ -699,30 +689,6 @@ fn link_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
                 .unwrap_or_else(|| format!("rumi task show {task_id}"))
         ),
         "label": args.label.clone().unwrap_or_else(|| format!("{kind}:{reference}")),
-    }))
-}
-
-fn file_task(data: &Path, args: &TaskArgs) -> Result<Value, String> {
-    let task_id = resolve_task(data, require_task_id(args)?)?;
-    let para = args
-        .para
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or("file 需要 para")?;
-    let para = crate::dispatch_log::filing::Para::parse(para)?;
-    let bucket = args
-        .bucket
-        .as_deref()
-        .map(str::trim)
-        .ok_or("file 需要 bucket")?;
-    crate::dispatch_log::task::file_manually(data, &task_id, para, bucket)
-        .map_err(|error| error.to_string())?;
-    Ok(json!({
-        "phase":"filed",
-        "task_id": task_id,
-        "para": para,
-        "bucket": bucket,
     }))
 }
 
@@ -1189,12 +1155,12 @@ mod tests {
                 "handoff 需要 handoff_to_bot",
             ),
             (
-                json!({"action":"file","task_id":"fictional-task"}),
+                json!({"action":"answer","task_id":"fictional-task"}),
                 "找不到任务",
             ),
             (
-                json!({"action":"answer","task_id":"fictional-task"}),
-                "找不到任务",
+                json!({"action":"file","task_id":"fictional-task"}),
+                "未知 action",
             ),
         ] {
             let error = execute(&data, &args).unwrap_err();
@@ -1558,36 +1524,6 @@ mod tests {
         let saved = task::load(&data, "fictional-task").unwrap();
         assert_eq!(saved.external_links.len(), 1);
         assert_eq!(saved.external_links[0].label, "PR-42");
-        std::fs::remove_dir_all(data).unwrap();
-    }
-
-    #[test]
-    fn file_updates_task_filing() {
-        let data = crate::test_util::scratch();
-        task::save(
-            &data,
-            &TaskRecord {
-                id: "fictional-task".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let filed = execute(
-            &data,
-            &json!({
-                "action":"file",
-                "task_id":"fictional-task",
-                "para":"project",
-                "bucket":"rumi"
-            }),
-        )
-        .unwrap();
-        assert_eq!(filed["phase"], "filed");
-        let saved = task::load(&data, "fictional-task").unwrap();
-        assert_eq!(
-            saved.filing.unwrap().para,
-            crate::dispatch_log::filing::Para::Project
-        );
         std::fs::remove_dir_all(data).unwrap();
     }
 

@@ -790,9 +790,18 @@ impl Inner {
                 if phase == Phase::Note {
                     crate::dispatch_log::task::on_progress(&self.data, &job_id, &text);
                 }
+                let display_text = if phase == Phase::Note {
+                    text.lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    text
+                };
                 let ts = now_ms();
                 if let Some(job) = self.jobs.get_mut(&job_id) {
-                    let step = text.trim();
+                    let step = display_text.trim();
                     if !step.is_empty() {
                         job.status = step.to_string();
                     }
@@ -810,7 +819,7 @@ impl Inner {
                     runner: shown_runner(job),
                     to: job.to.clone(),
                     phase,
-                    text,
+                    text: display_text,
                     ts,
                     gateway_diag: None,
                 };

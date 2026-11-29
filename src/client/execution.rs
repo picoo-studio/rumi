@@ -274,6 +274,9 @@ async fn run_manual_continue(
                         })
                         .await;
                 }
+                Ev::Milestone(text) => {
+                    let _ = net.send(prog(job, Phase::Note, text)).await;
+                }
                 Ev::Execution(state) => {
                     let _ = net
                         .send(prog(

@@ -8,7 +8,9 @@ use rig_agent::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
     HookContext, OutcomeAction, OutcomeEvent,
 };
+use rig_core::completion::CompletionResponse;
 use rig_core::effect::EffectKind;
+use rig_core::message::AssistantContent;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -20,6 +22,11 @@ use rumi_core::protocol::{now_ms, ExecutionState};
 pub(crate) const TOOL_RESULT_MAX_CHARS: usize = 48 * 1024;
 /// 写进轮次日志的失败原因上限（字符）。正文已经过脱敏。
 const LOG_REASON_MAX_CHARS: usize = 240;
+/// 写进进行中任务的单轮推理/思路摘要上限。
+const THINKING_NOTE_MAX_CHARS: usize = 600;
+const THINKING_NOTE_MAX_LINES: usize = 8;
+/// 工具事件目标摘要上限（低于 dispatch_log 的 96 字符校验上限）。
+const TOOL_TARGET_MAX_CHARS: usize = 80;
 
 struct Pending {
     started: Instant,
@@ -199,9 +206,10 @@ impl AgentHook for ObservabilityHook {
 
                 let result = tool_event_result(failed, truncated, elapsed_ms);
                 let action = tool_action_name(&name);
+                let target = tool_event_target(&name, args);
                 self.emit(Ev::ToolEvent {
                     action: action.clone(),
-                    target: String::new(),
+                    target,
                     result: result.clone(),
                 })
                 .await;
@@ -234,17 +242,20 @@ impl AgentHook for ObservabilityHook {
                         _ => None,
                     })
                     .unwrap_or(event.turn);
-                let (success, http_status, error, usage) = match event.outcome {
+                let (success, http_status, error, usage, thinking_note) = match event.outcome {
                     Ok(answered) => {
-                        let usage = event.completion().map(|response| {
+                        let response = event.completion();
+                        let usage = response.map(|response| {
                             json!({
                                 "input_tokens": response.usage.input_tokens,
                                 "output_tokens": response.usage.output_tokens,
                                 "total_tokens": response.usage.total_tokens,
                             })
                         });
+                        let thinking_note = response
+                            .and_then(|response| completion_thinking_note(turn, response));
                         let _ = answered;
-                        (true, None, None, usage)
+                        (true, None, None, usage, thinking_note)
                     }
                     Err(report) => (
                         false,
@@ -254,8 +265,12 @@ impl AgentHook for ObservabilityHook {
                             LOG_REASON_MAX_CHARS,
                         ))),
                         None,
+                        None,
                     ),
                 };
+                if let Some(note) = &thinking_note {
+                    self.emit(Ev::Milestone(note.clone())).await;
+                }
                 let payload = json!({
                     "type": "rig.completion",
                     "phase": "end",
@@ -266,6 +281,7 @@ impl AgentHook for ObservabilityHook {
                     "http_status": http_status,
                     "error": error,
                     "usage": usage,
+                    "thinking_note": thinking_note,
                 });
                 self.log_event(payload.clone());
                 self.log_section("rig_completion", &payload);
@@ -322,7 +338,9 @@ pub(crate) fn tool_action_name(name: &str) -> String {
     match normalized_tool_name(name).as_str() {
         "rumi_aide" => "查询/操作 AIDE".into(),
         "rumi_bot" => "管理 Bot".into(),
+        "rumi_cron" => "管理定时".into(),
         "rumi_devices" => "查询设备".into(),
+        "rumi_note" => "管理笔记".into(),
         "rumi_reach" => "到达设备".into(),
         "rumi_task" => "管理任务".into(),
         "rumi_plan" => "更新计划".into(),
@@ -347,7 +365,9 @@ pub(crate) fn tool_display_name(name: &str) -> String {
     let action: String = match normalized_tool_name(name).as_str() {
         "rumi_aide" => "查询/操作 AIDE".into(),
         "rumi_bot" => "管理 Bot".into(),
+        "rumi_cron" => "管理定时".into(),
         "rumi_devices" => "查询设备".into(),
+        "rumi_note" => "管理笔记".into(),
         "rumi_reach" => "到达设备".into(),
         "rumi_task" => "管理任务".into(),
         "rumi_plan" => "更新计划".into(),
@@ -370,6 +390,200 @@ pub(crate) fn tool_display_name(name: &str) -> String {
 
 pub(crate) fn tool_completion_status(action: &str, result: &str) -> String {
     format!("{action} · {result}")
+}
+
+/// 从单轮模型返回中提取脱敏后的推理/思路摘要，写入进行中任务的步骤明细。
+pub(crate) fn completion_thinking_note(
+    turn: usize,
+    response: &CompletionResponse,
+) -> Option<String> {
+    let mut reasoning_parts = Vec::new();
+    let mut prose_parts = Vec::new();
+    let mut tools = Vec::new();
+
+    for item in &response.choice {
+        match item {
+            AssistantContent::Reasoning(reasoning) if !reasoning.redacted => {
+                let text = reasoning.text.trim();
+                if !text.is_empty() {
+                    reasoning_parts.push(text.to_string());
+                }
+            }
+            AssistantContent::Text(text) => {
+                let (thinks, prose) = extract_think_blocks(&text.text);
+                reasoning_parts.extend(thinks);
+                if !prose.is_empty() {
+                    prose_parts.push(prose);
+                }
+            }
+            AssistantContent::ToolCall(call) => {
+                let label = tool_action_name(&call.function.name);
+                if !tools.contains(&label) {
+                    tools.push(label);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let has_tools = !tools.is_empty();
+    let (kind, raw_body) = if !reasoning_parts.is_empty() {
+        let mut combined = reasoning_parts.join("\n");
+        if has_tools && !prose_parts.is_empty() {
+            let prose = prose_parts.join("\n");
+            if !combined.contains(&prose) {
+                combined.push('\n');
+                combined.push_str(&prose);
+            }
+        }
+        ("推理", combined)
+    } else if has_tools && !prose_parts.is_empty() {
+        ("思路", prose_parts.join("\n"))
+    } else {
+        return None;
+    };
+
+    let body = format_thinking_body(&raw_body);
+    if body.is_empty() {
+        return None;
+    }
+    let turn_label = turn.max(1);
+    let header = if has_tools {
+        let shown: Vec<&str> = tools.iter().take(3).map(String::as_str).collect();
+        let suffix = if tools.len() > 3 {
+            format!(" 等 {} 项", tools.len())
+        } else {
+            String::new()
+        };
+        format!("第 {turn_label} 轮{kind} → {}{suffix}", shown.join("、"))
+    } else {
+        format!("第 {turn_label} 轮{kind}")
+    };
+    Some(format!("{header}\n{body}"))
+}
+
+fn extract_think_blocks(text: &str) -> (Vec<String>, String) {
+    let mut thinks = Vec::new();
+    let mut prose = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(start) = rest.find("<think>") else {
+            prose.push_str(rest);
+            break;
+        };
+        prose.push_str(&rest[..start]);
+        let after = &rest[start + "<think>".len()..];
+        let Some(end) = after.find("</think>") else {
+            let trimmed = after.trim();
+            if !trimmed.is_empty() {
+                thinks.push(trimmed.to_string());
+            }
+            break;
+        };
+        let block = after[..end].trim();
+        if !block.is_empty() {
+            thinks.push(block.to_string());
+        }
+        rest = &after[end + "</think>".len()..];
+    }
+    (thinks, prose.trim().to_string())
+}
+
+fn format_thinking_body(raw: &str) -> String {
+    let sanitized = sanitize_log_text(raw);
+    let mut kept = Vec::new();
+    let mut used_chars = 0usize;
+    let mut clipped = false;
+    for line in sanitized.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if kept.len() >= THINKING_NOTE_MAX_LINES {
+            clipped = true;
+            break;
+        }
+        let line_chars = line.chars().count();
+        let sep = usize::from(!kept.is_empty());
+        if used_chars + sep + line_chars > THINKING_NOTE_MAX_CHARS {
+            let remain = THINKING_NOTE_MAX_CHARS.saturating_sub(used_chars + sep);
+            if remain > 1 {
+                kept.push(clip_chars(line, remain));
+            } else {
+                clipped = true;
+            }
+            break;
+        }
+        kept.push(line.to_string());
+        used_chars += sep + line_chars;
+    }
+    let mut out = kept.join("\n");
+    if clipped && !out.ends_with('…') {
+        out.push('…');
+    }
+    out
+}
+
+/// 从工具入参 JSON 中提取脱敏后的短目标，写入任务事件标题以便追溯。
+pub(crate) fn tool_event_target(name: &str, args: &str) -> String {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(args) else {
+        return String::new();
+    };
+    let field = |keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|key| {
+            map.get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string)
+        })
+    };
+    let raw = match normalized_tool_name(name).as_str() {
+        "read" | "write" | "edit" | "list" => field(&["path", "file_path", "dir"]),
+        "search" => match (field(&["pattern", "query"]), field(&["path", "paths"])) {
+            (Some(pat), Some(path)) => Some(format!("{pat} ({path})")),
+            (Some(pat), None) => Some(pat),
+            (None, Some(path)) => Some(path),
+            (None, None) => None,
+        },
+        "shell" => field(&["command", "cmd"]),
+        "rumi_aide" => join_action_target(
+            field(&["action"]),
+            field(&["session_id", "title", "query"]),
+        ),
+        "rumi_task" => join_action_target(field(&["action"]), field(&["task_id", "id"])),
+        "rumi_note" => join_action_target(field(&["action"]), field(&["name", "path"])),
+        "rumi_cron" | "rumi_bot" | "rumi_devices" | "rumi_reach" => {
+            join_action_target(field(&["action"]), field(&["id", "name", "device"]))
+        }
+        "rumi_plan" => field(&["title", "summary"]),
+        _ => field(&[
+            "action",
+            "path",
+            "file_path",
+            "pattern",
+            "query",
+            "command",
+            "name",
+            "id",
+        ]),
+    };
+    let Some(raw) = raw else {
+        return String::new();
+    };
+    let clean = sanitize_log_text(&raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>();
+    clip_chars(clean.trim(), TOOL_TARGET_MAX_CHARS)
+}
+
+fn join_action_target(action: Option<String>, target: Option<String>) -> Option<String> {
+    match (action, target) {
+        (Some(a), Some(t)) => Some(format!("{a} {t}")),
+        (Some(a), None) => Some(a),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    }
 }
 
 fn one_line_tool_name(name: &str) -> String {
@@ -522,6 +736,68 @@ fn redact_prefix(text: &str, prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mock_completion(choice: Value) -> CompletionResponse {
+        serde_json::from_value(json!({
+            "choice": choice,
+            "usage": { "input_tokens": 10, "output_tokens": 20, "total_tokens": 30 },
+            "origin": { "api": "openai", "provider": "openai", "model": "fictional" },
+            "raw": null
+        }))
+        .expect("valid mock completion response")
+    }
+
+    #[test]
+    fn completion_thinking_note_captures_reasoning_and_planned_tools() {
+        let resp = mock_completion(json!([
+            { "type": "reasoning", "text": "先核对配置路径，token=secret-123\n再查日志定位根因" },
+            {
+                "type": "toolcall",
+                "id": { "provider": "call_1" },
+                "function": { "name": "search", "arguments": { "pattern": "foo" } }
+            }
+        ]));
+        let note = completion_thinking_note(2, &resp).expect("should emit thinking note");
+        assert!(note.starts_with("第 2 轮推理 → 检索代码\n"));
+        assert!(note.contains("先核对配置路径，token=[REDACTED]"));
+        assert!(note.contains("再查日志定位根因"));
+        assert!(!note.contains("secret-123"));
+    }
+
+    #[test]
+    fn completion_thinking_note_handles_think_tags_and_skips_plain_final_answer() {
+        let with_think = mock_completion(json!([
+            { "type": "text", "text": "<think>对比 A/B 两种方案，选 A</think>\n最终结论" }
+        ]));
+        let note = completion_thinking_note(3, &with_think).expect("should extract think block");
+        assert_eq!(note, "第 3 轮推理\n对比 A/B 两种方案，选 A");
+
+        let plain_final = mock_completion(json!([
+            { "type": "text", "text": "最终结论" }
+        ]));
+        assert!(completion_thinking_note(3, &plain_final).is_none());
+    }
+
+    #[test]
+    fn tool_event_target_extracts_sanitized_targets() {
+        assert_eq!(
+            tool_event_target("read", r#"{"path":"src/agent/rig_hook.rs"}"#),
+            "src/agent/rig_hook.rs"
+        );
+        assert_eq!(
+            tool_event_target("search", r#"{"pattern":"on_outcome","path":"src/agent"}"#),
+            "on_outcome (src/agent)"
+        );
+        assert_eq!(
+            tool_event_target("rumi_task", r#"{"action":"show","task_id":"1a2262ffa71-105"}"#),
+            "show 1a2262ffa71-105"
+        );
+        let shell_target = tool_event_target("shell", r#"{"command":"curl -H token=abc https://example.test/x"}"#);
+        assert!(!shell_target.contains("abc"));
+        assert!(shell_target.contains("[REDACTED]"));
+        assert!(shell_target.contains("[url]"));
+    }
+
     #[test]
     fn clip_tool_result_keeps_short_text() {
         let text = "fictional-short-output";

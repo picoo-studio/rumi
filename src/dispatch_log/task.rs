@@ -1374,21 +1374,23 @@ fn append_step_note(rec: &mut TaskRecord, note: &str) -> Option<u32> {
 }
 
 fn append_progress_event(rec: &mut TaskRecord, job_id: &str, text: &str, ts: u64) -> Option<u32> {
-    if rec
-        .events
-        .last()
-        .is_some_and(|step| step.job_id == job_id && step.title == text)
-    {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let title = lines.next()?;
+    let summary = lines.collect::<Vec<_>>().join("\n");
+    if rec.events.last().is_some_and(|step| {
+        step.job_id == job_id && step.title == title && step.summary == summary
+    }) {
         return None;
     }
     let n = rec.events.last().map_or(1, |step| step.n.saturating_add(1));
     rec.events.push(TaskStep {
         n,
-        title: text.to_string(),
+        title: title.to_string(),
         status: StepStatus::Running,
         agent: rec.runner.clone(),
         started_ms: ts,
         ended_ms: 0,
+        summary,
         job_id: job_id.to_string(),
         ..TaskStep::default()
     });
@@ -2696,4 +2698,38 @@ pub fn mark_paused_with_reason(data: &Path, id: &str, reason: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn multiline_progress_splits_title_and_summary_in_events() {
+        let mut rec = TaskRecord {
+            id: "fictional-task".into(),
+            runner: "rumi".into(),
+            ..Default::default()
+        };
+        let n = append_progress_event(
+            &mut rec,
+            "fictional-job",
+            "第 2 轮推理 → 检索代码\n先排查配置解析\n再验证超时分支",
+            1000,
+        );
+        assert_eq!(n, Some(1));
+        assert_eq!(rec.events.len(), 1);
+        assert_eq!(rec.events[0].title, "第 2 轮推理 → 检索代码");
+        assert_eq!(rec.events[0].summary, "先排查配置解析\n再验证超时分支");
+        // Duplicate note is deduplicated.
+        assert_eq!(
+            append_progress_event(
+                &mut rec,
+                "fictional-job",
+                "第 2 轮推理 → 检索代码\n先排查配置解析\n再验证超时分支",
+                1001,
+            ),
+            None
+        );
+    }
 }
