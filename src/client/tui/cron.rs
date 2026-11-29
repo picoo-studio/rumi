@@ -507,6 +507,11 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
                 .collect()
         })
         .collect();
+    let detail_lines = detail_lines
+        .into_iter()
+        .enumerate()
+        .map(|(row, line)| super::frame::highlight_selection(ui, row, line))
+        .collect::<Vec<_>>();
     frame.render_widget(Clear, cols[2]);
     frame.render_widget(
         Paragraph::new(detail_lines).wrap(Wrap { trim: false }),
@@ -797,5 +802,52 @@ mod tests {
         let buf = terminal.backend().buffer();
         assert_eq!(buf[(78, 3)].symbol(), "│");
         assert_eq!(buf[(79, 3)].symbol(), " ");
+    }
+
+    #[test]
+    fn detail_selection_highlights_background() {
+        let mut ui = super::super::tests::sample();
+        let item = CronItem {
+            id: "fictional-cron".into(),
+            name: "daily-check".into(),
+            human: "每天 03:00".into(),
+            expr: "0 3 * * *".into(),
+            tz: "Asia/Shanghai".into(),
+            machine: String::new(),
+            runner: String::new(),
+            owner: String::new(),
+            enabled: true,
+            dry_run: false,
+            confirm_first: false,
+            next_run: 0,
+            fail_streak: 0,
+            paused_reason: String::new(),
+            goal: "hello world".into(),
+            steps: Vec::new(),
+            acceptance: Vec::new(),
+            runs: Vec::new(),
+        };
+        ui.tasks.cron.items = vec![item];
+        ui.tasks.cron.selected = Some("fictional-cron".into());
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(frame, &mut ui, frame.area());
+            })
+            .unwrap();
+        let (ox, oy) = ui.transcript_origin;
+        ui.selection_anchor = Some((ox, oy));
+        ui.selection_end = Some((ox + 5, oy));
+        terminal
+            .draw(|frame| {
+                draw(frame, &mut ui, frame.area());
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        for x in ox..ox + 5 {
+            assert_eq!(buf[(x, oy)].bg, ui.palette.accent);
+            assert_eq!(buf[(x, oy)].fg, ui.palette.ink);
+        }
+        assert_ne!(buf[(ox + 5, oy)].bg, ui.palette.accent);
     }
 }
