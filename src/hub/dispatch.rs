@@ -858,11 +858,7 @@ impl Inner {
 
         if self.is_extra(name) {
             match &msg {
-                ClientMsg::Grant { .. }
-                | ClientMsg::Mount { .. }
-                | ClientMsg::Rumi { .. }
-                | ClientMsg::Clear { .. }
-                | ClientMsg::Compact { .. } => {
+                ClientMsg::Grant { .. } | ClientMsg::Mount { .. } | ClientMsg::Rumi { .. } => {
                     self.send_to(
                         name,
                         &ServerMsg::Err {
@@ -1232,15 +1228,23 @@ impl Inner {
             ClientMsg::Rumi { to, text } => return self.rumi_say(name, &to, &text),
             ClientMsg::Clear { to } => return self.clear(name, to),
             ClientMsg::Compact { to } => {
-                if let Err(message) = self.start_compact(name, to) {
-                    self.send_to(name, &ServerMsg::Err { message });
-                }
+                let _ = to;
+                self.send_to(
+                    name,
+                    &ServerMsg::Err {
+                        message: "/compact 已移除".into(),
+                    },
+                );
                 return name.to_string();
             }
             ClientMsg::CompactResult { id, summary, error } => {
-                if let Err(message) = self.finish_compact(name, &id, summary, error) {
-                    self.send_to(name, &ServerMsg::Err { message });
-                }
+                let _ = (id, summary, error);
+                self.send_to(
+                    name,
+                    &ServerMsg::Err {
+                        message: "/compact 已移除".into(),
+                    },
+                );
                 return name.to_string();
             }
             ClientMsg::Retry { job_id, images } => {

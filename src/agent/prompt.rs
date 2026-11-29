@@ -31,21 +31,6 @@ pub(crate) fn init_agent(dir: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-pub(crate) fn section_from(body: &str, name: &str) -> Result<String, String> {
-    let heading = format!("## {name}");
-    let mut lines = body.lines().skip_while(|line| *line != heading);
-    lines.next();
-    let text = lines
-        .take_while(|line| !line.starts_with("## "))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(format!("agents/rumi.md 缺少非空的 {name} 描述"));
-    }
-    Ok(format!("{text}\n"))
-}
-
 /// Keep preface separate from message body in logs.
 pub(crate) fn split_turn(prompt: &str) -> (&str, &str) {
     if !prompt.starts_with("身份:\n")

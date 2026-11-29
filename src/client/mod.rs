@@ -1,7 +1,5 @@
 //! Connection, sending and desktop UI implementations; wiring only.
 
-#[cfg(test)]
-pub(crate) mod core_client;
 pub(crate) mod device;
 mod execution;
 pub(crate) mod handshake;

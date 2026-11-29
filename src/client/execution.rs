@@ -1,7 +1,6 @@
 //! Shared job execution. Transport and UI lifecycles live in their callers.
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 
 use super::mention::prompt_text;
@@ -512,9 +511,8 @@ pub(super) fn chat_context(job: &JobReq) -> Option<bool> {
 }
 
 pub(super) fn local_chat_candidate(job: &JobReq, asked: &str) -> bool {
-    chat_context(job) == Some(false)
-        && !asked.trim().is_empty()
-        && asked.chars().count() <= crate::agent::local_intent::MAX_CHARS
+    let _ = (job, asked);
+    false
 }
 
 pub(super) async fn chat_route(
@@ -525,6 +523,7 @@ pub(super) async fn chat_route(
     cancel: &watch::Receiver<bool>,
     rec: Option<&crate::agent::archive::Rec>,
 ) -> Result<bool, String> {
+    let _ = (asked, side, data, cancel, rec);
     if job.chat {
         return Ok(true);
     }
@@ -534,36 +533,7 @@ pub(super) async fn chat_route(
     if light_chat(job, asked) {
         return Ok(true);
     }
-    if side || !local_chat_candidate(job, asked) {
-        return Ok(false);
-    }
-    let started = Instant::now();
-    let mut cancelled = cancel.clone();
-    let result = tokio::select! {
-        biased;
-        _ = async { let _ = cancelled.wait_for(|value| *value).await; } => return Err(STOPPED.into()),
-        result = crate::agent::local_intent::classify(data, asked) => result,
-    };
-    let (label, fallback) = match result {
-        Ok(None) => return Ok(false),
-        Ok(Some(label)) => (Some(label), None),
-        Err(error) => {
-            crate::log_err_here(&format!("本地意图回退任务路径：{error}"));
-            (None, Some(error))
-        }
-    };
-    let chat = label == Some(crate::agent::local_intent::Label::Chat);
-    if let Some(rec) = rec {
-        rec.section(
-            "intent",
-            &serde_json::json!({
-                "source":"local", "label":label, "chat":chat,
-                "elapsed_ms":started.elapsed().as_millis(), "fallback":fallback
-            })
-            .to_string(),
-        );
-    }
-    Ok(chat)
+    Ok(false)
 }
 
 pub(super) fn bot_prompt(agent: &str, job: &JobReq, asked: &str) -> Result<String, String> {
@@ -627,7 +597,7 @@ pub(super) fn packed(
         prompt_log: None,
         images: Vec::new(),
         kind,
-        allow_tools: !matches!(kind, "steer" | "compact"),
+        allow_tools: !matches!(kind, "steer"),
         mcp_config: None,
         rec,
         source_device: String::new(),
@@ -753,7 +723,7 @@ pub(super) async fn drive(
 }
 
 fn prepare_preferences(opts: &mut Opts, job: &JobReq) -> Result<(), String> {
-    if matches!(opts.kind, "chat" | "steer" | "compact") {
+    if matches!(opts.kind, "chat" | "steer") {
         return Ok(());
     }
     let mut entries = Vec::new();
@@ -897,17 +867,6 @@ mod tests {
             None,
         );
         assert!(opts.allow_tools);
-        assert!(
-            packed(
-                std::path::PathBuf::from("fictional-bin"),
-                std::path::PathBuf::from("."),
-                "hello".into(),
-                "compact",
-                None,
-            )
-            .allow_tools
-                == false
-        );
         assert!(
             packed(
                 std::path::PathBuf::from("fictional-bin"),

@@ -421,9 +421,7 @@ pub(super) fn apply_server(ui: &mut UiState, msg: ServerMsg) {
             }
         }
         ServerMsg::Job { .. } | ServerMsg::Compact { .. } | ServerMsg::McpConfig { .. } => {}
-        ServerMsg::Compacted { chars } => {
-            ui.toast = format!("上下文已压缩为 {chars} 字；聊天和任务记录保留");
-        }
+        ServerMsg::Compacted { .. } => {}
         ServerMsg::Cleared { scope, a, b } => apply_cleared(ui, scope, &a, &b),
     }
 }

@@ -3,11 +3,9 @@
 pub(crate) mod archive;
 pub(crate) mod backends;
 pub(crate) mod brakes;
-pub(crate) mod compact;
 pub(crate) mod cron_wizard;
 pub(crate) mod job_loop;
 pub(crate) mod llm;
-pub(crate) mod local_intent;
 pub(crate) mod local_model;
 pub(crate) mod prompt;
 pub(crate) mod rig_hook;

@@ -145,6 +145,21 @@ pub(super) fn job_host(job: &Job) -> &str {
     }
 }
 
+pub(super) fn person_hint(raw: &str) -> &str {
+    let name = raw.trim();
+    if !name.starts_with('/') {
+        return name;
+    }
+    let mut parts = name.split('/');
+    let _ = parts.next();
+    let person = parts.next().unwrap_or_default();
+    let device = parts.next().unwrap_or_default();
+    if !person.is_empty() && !device.is_empty() && valid_name(person) {
+        return person;
+    }
+    name
+}
+
 pub(super) fn settled_hist(h: &Hist) -> bool {
     !matches!(
         h,

@@ -1,6 +1,7 @@
 //! Hub history responsibility.
 
 use super::*;
+use std::io::BufRead;
 
 impl Inner {
     pub(super) fn send_person(&mut self, person: &str, msg: &ServerMsg) {
@@ -143,7 +144,7 @@ pub(super) struct Disk {
     #[serde(default)]
     pub(super) dms: Vec<DmLog>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub(super) contexts: HashMap<String, crate::agent::compact::Context>,
+    pub(super) contexts: HashMap<String, Context>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(super) reviews: HashMap<String, ReviewEvent>,
 }
@@ -160,7 +161,7 @@ pub(super) struct DmLog {
 pub(super) type HistoryState = (
     VecDeque<Hist>,
     HashMap<String, VecDeque<Hist>>,
-    HashMap<String, crate::agent::compact::Context>,
+    HashMap<String, Context>,
     HashMap<String, ReviewEvent>,
 );
 
@@ -199,6 +200,8 @@ pub(super) fn load_disk(dir: &Path) -> HistoryState {
     trim(&mut room);
     let mut dms = HashMap::new();
     for mut item in disk.dms {
+        item.a = super::util::person_hint(&item.a).to_string();
+        item.b = super::util::person_hint(&item.b).to_string();
         if item.a.is_empty() || item.b.is_empty() || item.a == item.b {
             continue;
         }
@@ -212,6 +215,62 @@ pub(super) fn load_disk(dir: &Path) -> HistoryState {
         trim(log);
     }
     (room, dms, disk.contexts, disk.reviews)
+}
+
+pub(super) fn fallback_room_from_chat(dir: &Path, limit: usize) -> Vec<Hist> {
+    let path = dir.join("log/chat");
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut rows = std::collections::VecDeque::new();
+    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+        let mut parts = line.splitn(4, '\t');
+        let ts = parts
+            .next()
+            .and_then(|x| x.parse::<u64>().ok())
+            .unwrap_or_else(now_ms);
+        let scope = parts.next().unwrap_or_default();
+        let from = parts.next().unwrap_or_default();
+        let text = parts.next().unwrap_or_default();
+        if scope != "room" {
+            continue;
+        }
+        rows.push_back(Hist::Msg {
+            id: format!("chat-{ts}-{}", rows.len()),
+            scope: Scope::Room,
+            from: from.to_string(),
+            to: None,
+            text: unescape_chat(text),
+            ts,
+        });
+        while rows.len() > limit.max(1) {
+            rows.pop_front();
+        }
+    }
+    rows.into_iter().collect()
+}
+
+fn unescape_chat(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn drop_peer_on_delivery_fail(msg: &ServerMsg) -> bool {

@@ -272,8 +272,8 @@ impl Inner {
         let mut dm = Vec::new();
         for (pair_key, log) in &self.dms {
             let mut parts = pair_key.split('\0');
-            let a = parts.next().unwrap_or("");
-            let b = parts.next().unwrap_or("");
+            let a = super::util::person_hint(parts.next().unwrap_or(""));
+            let b = super::util::person_hint(parts.next().unwrap_or(""));
             if a == person || b == person {
                 dm.extend(log.iter().cloned());
             }
@@ -285,6 +285,12 @@ impl Inner {
             Vec::new()
         };
         let mut room: Vec<_> = self.room.iter().cloned().collect();
+        if room.is_empty() {
+            room = super::history::fallback_room_from_chat(&self.data, HISTORY)
+                .into_iter()
+                .filter(settled_hist)
+                .collect();
+        }
         let mut jobs: Vec<_> = self.jobs.values().collect();
         jobs.sort_by_key(|job| job.seq);
         for job in jobs {
@@ -341,7 +347,11 @@ impl Inner {
                 active_jobs: Some(self.jobs.len()),
                 peers: self.peers(),
                 agents: self.dispatch_agents(),
-                room: self.room.iter().cloned().collect(),
+                room: if self.room.is_empty() {
+                    super::history::fallback_room_from_chat(&self.data, HISTORY)
+                } else {
+                    self.room.iter().cloned().collect()
+                },
                 dm: vec![],
                 owned: vec![],
                 devices: self.device_list(),
@@ -360,7 +370,6 @@ impl Inner {
 
     pub(super) fn drop_peer(&mut self, name: &str, why: Option<&str>) {
         self.draining_runners.remove(name);
-        self.compacting.retain(|_, pending| pending.owner != name);
         let runner_pair = self.has_runner_pair(name);
         if runner_pair {
             self.requeue_runner_host(name);
@@ -647,12 +656,6 @@ impl Inner {
             }
             event.runner = rename_device_target(&event.runner, old, new);
         }
-        for pending in self.compacting.values_mut() {
-            if let Some(target) = host_map.get(&pending.owner) {
-                pending.owner = target.clone();
-            }
-            pending.key = rename_pair_key(&pending.key, old, new);
-        }
         let device_mounts = std::mem::take(&mut self.device_mounts);
         self.device_mounts = device_mounts
             .into_iter()
@@ -680,8 +683,6 @@ impl Inner {
             crate::log_err(&self.data, &format!("改名后的任务队列保存失败：{error}"));
             self.note(&error);
         }
-        self.route_epoch = self.route_epoch.wrapping_add(1);
-
         for (target, _) in moved {
             self.send_to(
                 &target,
@@ -720,9 +721,6 @@ impl Inner {
                 event.asker = new.to_string();
             }
         }
-        self.compacting.retain(|_, pending| {
-            pending.owner != old && !pending.key.split('\0').any(|p| p == old)
-        });
         let context_keys: Vec<_> = self
             .contexts
             .keys()
@@ -775,12 +773,4 @@ fn rename_device_target(value: &str, old: &str, new: &str) -> String {
         &device,
         if agent == old { new } else { &agent },
     )
-}
-
-fn rename_pair_key(value: &str, old: &str, new: &str) -> String {
-    value
-        .split('\0')
-        .map(|part| if part == old { new } else { part })
-        .collect::<Vec<_>>()
-        .join("\0")
 }

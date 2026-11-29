@@ -1,6 +1,9 @@
 //! input responsibility extracted from the event loop.
 
 use super::*;
+use std::path::{Path, PathBuf};
+
+const INPUT_HISTORY_LIMIT: usize = 200;
 
 #[derive(Default)]
 pub(super) struct InputHist {
@@ -13,6 +16,53 @@ pub(super) struct InputHist {
 pub(super) struct OneShotKeys {
     pub(super) track_releases: bool,
     held: HashSet<KeyCode>,
+}
+
+fn input_history_path(data: &Path) -> PathBuf {
+    data.join("input-history.json")
+}
+
+pub(super) fn load_persisted_history(data: &Path) -> Vec<String> {
+    let path = input_history_path(data);
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(mut items) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return Vec::new();
+    };
+    items.retain(|item| !item.trim().is_empty());
+    if items.len() > INPUT_HISTORY_LIMIT {
+        items.drain(..items.len() - INPUT_HISTORY_LIMIT);
+    }
+    items
+}
+
+pub(super) fn save_persisted_history(data: &Path, items: &[String]) {
+    let path = input_history_path(data);
+    let mut values: Vec<String> = items
+        .iter()
+        .filter_map(|item| {
+            let text = item.trim();
+            (!text.is_empty()).then(|| text.to_string())
+        })
+        .collect();
+    if values.len() > INPUT_HISTORY_LIMIT {
+        values.drain(..values.len() - INPUT_HISTORY_LIMIT);
+    }
+    if let Err(error) = std::fs::create_dir_all(data) {
+        crate::log_err(data, &format!("输入历史目录创建失败: {error}"));
+        return;
+    }
+    let encoded = match serde_json::to_vec(&values) {
+        Ok(encoded) => encoded,
+        Err(error) => {
+            crate::log_err(data, &format!("输入历史编码失败: {error}"));
+            return;
+        }
+    };
+    if let Err(error) = std::fs::write(&path, encoded) {
+        crate::log_err(data, &format!("输入历史写入失败: {error}"));
+    }
 }
 
 impl OneShotKeys {
@@ -1124,6 +1174,23 @@ mod tests {
         );
         super::super::commands::send_pending_stop(&mut ui, Some(&tx));
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn persisted_history_roundtrip_keeps_latest_non_empty_items() {
+        let data = crate::test_util::scratch();
+        let mut items = Vec::new();
+        for idx in 0..(INPUT_HISTORY_LIMIT + 8) {
+            items.push(format!("  line-{idx}  "));
+        }
+        items.push(String::new());
+        save_persisted_history(&data, &items);
+        let loaded = load_persisted_history(&data);
+        assert_eq!(loaded.len(), INPUT_HISTORY_LIMIT);
+        assert_eq!(loaded.first().map(String::as_str), Some("line-8"));
+        let last = format!("line-{}", INPUT_HISTORY_LIMIT + 7);
+        assert_eq!(loaded.last().map(String::as_str), Some(last.as_str()));
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

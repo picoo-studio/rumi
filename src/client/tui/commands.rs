@@ -251,25 +251,6 @@ pub(super) fn handle_cmd(
                     };
                 }
             },
-            "compact" => {
-                if !arg.is_empty() {
-                    ui.toast = "用法 /compact".into();
-                } else if ui.name.is_empty() {
-                    ui.toast = "先起名，再压缩".into();
-                } else if let Some(tx) = net_tx {
-                    let to = match &ui.view {
-                        View::Room => None,
-                        View::Dm(peer) => Some(peer.clone()),
-                    };
-                    ui.toast = if tx.try_send(ClientMsg::Compact { to }).is_ok() {
-                        "正在请求压缩上下文".into()
-                    } else {
-                        "压缩请求没发出去".into()
-                    };
-                } else {
-                    ui.toast = "还没连上，压缩不了".into();
-                }
-            }
             "reconnect" => ui.want_reconnect = true,
             "name" | "名称" => set_name(ui, net_tx, arg),
             "agent" => ui.toast = "/agent 已移除；请用 @bot 直接发起".into(),
@@ -277,7 +258,7 @@ pub(super) fn handle_cmd(
                 ui.toast = if ui.name.is_empty() {
                     "/name 起名，Tab 补本机名".into()
                 } else {
-                    "/reload 空闲后重载旧版本 hub 和 TUI  /stop 停下  /clear 清空  /compact 压缩上下文".into()
+                    "/reload 空闲后重载旧版本 hub 和 TUI  /stop 停下  /clear 清空".into()
                 };
             }
             _ => {

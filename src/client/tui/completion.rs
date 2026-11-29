@@ -43,7 +43,6 @@ pub(super) const CMDS: &[(&str, &str, bool)] = &[
     ("name", "起名或改名", true),
     ("stop", "停掉当前任务", false),
     ("clear", "清空当前会话", false),
-    ("compact", "压缩当前会话上下文", false),
     ("restart", "只重启当前 TUI", false),
     (
         "reload",

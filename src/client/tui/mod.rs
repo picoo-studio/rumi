@@ -190,6 +190,8 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
         let _ = llm::warm(warm_bin, true).await;
     });
     let mut input_hist = InputHist::default();
+    input_hist.items = load_persisted_history(&opts.data);
+    let mut input_hist_saved_len = input_hist.items.len();
     input_hist.one_shot.track_releases = term.iterm_key_releases;
 
     if !ui.login.is_empty() {
@@ -277,6 +279,10 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
             Note::Key(ev) => {
                 if handle_key(&mut ui, ev, &mut input_hist, net_tx.as_ref(), &mut inflight) {
                     break;
+                }
+                if input_hist.items.len() != input_hist_saved_len {
+                    save_persisted_history(&opts.data, &input_hist.items);
+                    input_hist_saved_len = input_hist.items.len();
                 }
                 if ui.want_reload {
                     ui.want_reload = false;
@@ -490,24 +496,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
                         crate::client::device::import_mcp_config_if_missing(&opts.data, config)
                     {
                         ui.toast = error;
-                    }
-                } else if let ServerMsg::Compact { id, prompt } = msg {
-                    if let Some(net) = net_tx.clone() {
-                        let bin = bin.clone();
-                        let cwd = cwd.clone();
-                        ui.toast = "正在压缩上下文".into();
-                        tokio::spawn(async move {
-                            let (summary, error) = match llm::compact(bin, cwd, prompt).await {
-                                Ok(summary) => (summary, String::new()),
-                                Err(error) => (String::new(), error),
-                            };
-                            if let Err(e) = net
-                                .send(ClientMsg::CompactResult { id, summary, error })
-                                .await
-                            {
-                                crate::log_err_here(&format!("压缩结果发送失败：{e}"));
-                            }
-                        });
                     }
                 } else if let ServerMsg::DeviceUpdate { .. } = msg {
                 } else if matches!(msg, ServerMsg::Job { .. }) {

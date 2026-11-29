@@ -1,4 +1,4 @@
-//! Bounded Ollama and OpenAI-compatible chat transports.
+//! Bounded OpenAI-compatible chat transport.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -13,8 +13,6 @@ use serde_json::Value;
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum ModelError {
     InvalidConfiguration(String),
-    Unavailable(String),
-    TimedOut,
     GatewayTimedOut {
         phase: &'static str,
         connect_ms: Option<u128>,
@@ -65,120 +63,6 @@ pub(crate) struct GatewayHttpError {
     pub http: HttpRecord,
 }
 
-pub(crate) struct ModelConfig {
-    pub address: SocketAddr,
-    pub model: String,
-    pub timeout: Duration,
-    pub max_response_bytes: usize,
-}
-
-impl ModelConfig {
-    pub(crate) fn validate(&self) -> Result<(), ModelError> {
-        if !self.address.ip().is_loopback()
-            || self.address.port() == 0
-            || self.model.is_empty()
-            || self.model.len() > 128
-            || self.model.to_ascii_lowercase().contains("cloud")
-            || !self
-                .model
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/".contains(&byte))
-            || self.timeout < Duration::from_millis(100)
-            || self.timeout > Duration::from_secs(60)
-            || self.max_response_bytes == 0
-            || self.max_response_bytes > 1024 * 1024
-        {
-            return Err(ModelError::InvalidConfiguration(
-                "model transport requires a local model, loopback port and bounded timeout/response"
-                    .into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-pub(crate) struct LocalModelAdapter {
-    config: ModelConfig,
-    client: Client,
-}
-
-impl LocalModelAdapter {
-    pub(crate) fn new(config: ModelConfig) -> Result<Self, ModelError> {
-        config.validate()?;
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| {
-                ModelError::Unavailable(format!("local HTTP client failed: {error}"))
-            })?;
-        Ok(Self { config, client })
-    }
-
-    pub(crate) async fn chat_content(&self, payload: Value) -> Result<String, ModelError> {
-        if payload["model"] != self.config.model
-            || payload["stream"] != false
-            || payload["think"] != false
-        {
-            return Err(ModelError::InvalidConfiguration(
-                "invalid local chat payload".into(),
-            ));
-        }
-        if serde_json::to_vec(&payload)
-            .map_err(|_| {
-                ModelError::InvalidConfiguration("chat payload cannot be serialized".into())
-            })?
-            .len()
-            > 128 * 1024
-        {
-            return Err(ModelError::InvalidConfiguration(
-                "local chat request exceeds 128 KiB".into(),
-            ));
-        }
-        let mut response = self
-            .client
-            .post(format!("http://{}/api/chat", self.config.address))
-            .timeout(self.config.timeout)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(transport_error)?;
-        if !response.status().is_success() {
-            return Err(ModelError::HttpStatus(response.status().as_u16()));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-            if chunk.len() > self.config.max_response_bytes.saturating_sub(body.len()) {
-                return Err(ModelError::ResponseTooLarge);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        #[derive(Deserialize)]
-        struct Message {
-            content: String,
-        }
-        #[derive(Deserialize)]
-        struct Response {
-            message: Message,
-            done: bool,
-        }
-        let response: Response =
-            serde_json::from_slice(&body).map_err(|_| ModelError::InvalidResponse)?;
-        if !response.done {
-            return Err(ModelError::InvalidResponse);
-        }
-        Ok(response.message.content)
-    }
-}
-
-fn transport_error(error: reqwest::Error) -> ModelError {
-    if error.is_timeout() {
-        ModelError::TimedOut
-    } else {
-        ModelError::Unavailable(format!("local HTTP request failed: {error}"))
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ChatConfig {
@@ -205,10 +89,6 @@ pub(crate) struct ChatConfig {
     pub turn_log_archive_max_bytes: u64,
     #[serde(default = "default_failure_public_ip_probe_url")]
     pub failure_public_ip_probe_url: String,
-    #[serde(default = "default_soft_turn_limit")]
-    pub soft_turn_limit: usize,
-    #[serde(default = "default_hard_turn_limit")]
-    pub hard_turn_limit: usize,
     #[serde(default = "default_run_timeout_secs")]
     pub run_timeout_secs: u64,
     #[serde(default = "default_consecutive_tool_fail_limit")]
@@ -260,14 +140,6 @@ fn default_failure_public_ip_probe_url() -> String {
     }
 }
 
-fn default_soft_turn_limit() -> usize {
-    crate::agent::brakes::DEFAULT_SOFT_TURN_LIMIT
-}
-
-fn default_hard_turn_limit() -> usize {
-    crate::agent::brakes::DEFAULT_HARD_TURN_LIMIT
-}
-
 fn default_run_timeout_secs() -> u64 {
     crate::agent::brakes::DEFAULT_RUN_TIMEOUT_SECS
 }
@@ -299,8 +171,6 @@ impl Default for ChatConfig {
             turn_log_active_max_bytes: default_turn_log_active_max_bytes(),
             turn_log_archive_max_bytes: default_turn_log_archive_max_bytes(),
             failure_public_ip_probe_url: default_failure_public_ip_probe_url(),
-            soft_turn_limit: default_soft_turn_limit(),
-            hard_turn_limit: default_hard_turn_limit(),
             run_timeout_secs: default_run_timeout_secs(),
             consecutive_tool_fail_limit: default_consecutive_tool_fail_limit(),
             shell_timeout_secs: default_shell_timeout_secs(),
@@ -1025,9 +895,8 @@ mod tests {
         DEFAULT_FAILURE_PUBLIC_IP_PROBE_URL,
     };
     use crate::agent::brakes::{
-        BrakeSettings, DEFAULT_CONSECUTIVE_TOOL_FAIL_LIMIT, DEFAULT_HARD_TURN_LIMIT,
-        DEFAULT_RUN_TIMEOUT_SECS, DEFAULT_SHELL_TIMEOUT_MAX_SECS, DEFAULT_SHELL_TIMEOUT_SECS,
-        DEFAULT_SOFT_TURN_LIMIT,
+        BrakeSettings, DEFAULT_CONSECUTIVE_TOOL_FAIL_LIMIT, DEFAULT_RUN_TIMEOUT_SECS,
+        DEFAULT_SHELL_TIMEOUT_MAX_SECS, DEFAULT_SHELL_TIMEOUT_SECS,
     };
     use std::time::Duration;
 
@@ -1115,8 +984,6 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(config.soft_turn_limit, DEFAULT_SOFT_TURN_LIMIT);
-        assert_eq!(config.hard_turn_limit, DEFAULT_HARD_TURN_LIMIT);
         assert_eq!(config.run_timeout_secs, DEFAULT_RUN_TIMEOUT_SECS);
         assert_eq!(
             config.consecutive_tool_fail_limit,
@@ -1136,8 +1003,6 @@ mod tests {
                 "url":"https://example.invalid/v1/chat/completions",
                 "model":"test-model",
                 "key_file":"./llm.key",
-                "soft_turn_limit":28,
-                "hard_turn_limit":40,
                 "run_timeout_secs":700,
                 "consecutive_tool_fail_limit":4,
                 "shell_timeout_secs":90,
@@ -1145,8 +1010,6 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(config.soft_turn_limit, 28);
-        assert_eq!(config.hard_turn_limit, 40);
         assert_eq!(config.run_timeout_secs, 700);
         assert_eq!(config.consecutive_tool_fail_limit, 4);
         assert_eq!(config.shell_timeout_secs, 90);
@@ -1160,8 +1023,6 @@ mod tests {
                 "url":"https://example.invalid/v1/chat/completions",
                 "model":"test-model",
                 "key_file":"./llm.key",
-                "soft_turn_limit":35,
-                "hard_turn_limit":35,
                 "run_timeout_secs":0,
                 "consecutive_tool_fail_limit":0,
                 "shell_timeout_secs":120,

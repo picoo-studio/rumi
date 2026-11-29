@@ -1453,47 +1453,6 @@ pub async fn run_side(
     engine.turn(&opts, &tx, &mut cancel, started).await
 }
 
-pub(crate) async fn compact(bin: PathBuf, cwd: PathBuf, prompt: String) -> Result<String, String> {
-    let opts = Opts {
-        bin,
-        cwd,
-        prompt,
-        images: Vec::new(),
-        prompt_log: None,
-        kind: "compact",
-        allow_tools: false,
-        mcp_config: None,
-        rec: None,
-        source_device: String::new(),
-        source_role: String::new(),
-        source_job_id: None,
-        history_key: String::new(),
-        history_peer: String::new(),
-        asker: String::new(),
-        runner: String::new(),
-        gateway_diag: None,
-        tool_auth: None,
-    };
-    if let Some(config) = load_gateway_config_if_present()? {
-        let (tx, _rx) = mpsc::channel(1);
-        let (_cancel, mut cancelled) = watch::channel(false);
-        return run_gateway_turn(&opts, &tx, &mut cancelled, &config).await;
-    }
-    let (tx, mut rx) = mpsc::channel(32);
-    let (_cancel, mut cancelled) = watch::channel(false);
-    let run = async {
-        let started = Instant::now();
-        let key = format!("compact\0{}", opts.bin.display());
-        let engine = engine_for_key(&key, &opts.bin, false, None, None).await?;
-        engine.turn(&opts, &tx, &mut cancelled, started).await
-    };
-    let drain = async { while rx.recv().await.is_some() {} };
-    tokio::select! {
-        result = run => result,
-        _ = drain => Err("压缩事件流中断".into()),
-    }
-}
-
 fn side_key(bin: &Path, mcp_config: Option<&str>) -> String {
     format!("side\0{}\0{}", bin.display(), mcp_fingerprint(mcp_config))
 }
@@ -1554,11 +1513,9 @@ pub async fn warm_voice(voice: &str, bin: PathBuf, cwd: &Path) -> Result<(), Str
 
 fn gateway_error(error: ModelError) -> String {
     match error {
-        ModelError::TimedOut => "LLM 网关超时".into(),
         ModelError::GatewayTimedOut { .. } => "LLM 网关超时".into(),
         ModelError::HttpStatus(code) => format!("LLM 网关返回 HTTP {code}"),
         ModelError::InvalidConfiguration(reason) => format!("LLM 配置无效：{reason}"),
-        ModelError::Unavailable(reason) => format!("LLM 不可用：{reason}"),
         ModelError::InvalidResponse => "LLM 响应格式无效".into(),
         ModelError::ResponseTooLarge => "LLM 响应过大".into(),
     }
@@ -3566,7 +3523,7 @@ mod tests {
 
     #[tokio::test]
     async fn mock_bin_returns_pong() {
-        mock_turn(false, false).await;
+        mock_turn(false).await;
     }
 
     #[test]
@@ -3803,10 +3760,10 @@ process.stdin.on("data", c => {
 
     #[tokio::test]
     async fn mock_bin_receives_image_blob_attachments() {
-        mock_turn(true, false).await;
+        mock_turn(true).await;
     }
 
-    async fn mock_turn(with_images: bool, compact_mode: bool) {
+    async fn mock_turn(with_images: bool) {
         let path = crate::test_util::scratch().join("fiction-mock.js");
         let _stop = Stop(path.clone());
         let shebang = test_node_shebang();
@@ -3910,39 +3867,6 @@ process.stdin.on("end", () => process.exit(0));
             let mut perm = std::fs::metadata(&path).unwrap().permissions();
             perm.set_mode(0o755);
             std::fs::set_permissions(&path, perm).unwrap();
-        }
-        if compact_mode {
-            let prompt = crate::agent::compact::prompt(
-                "",
-                &[
-                    Line {
-                        from: "alice".into(),
-                        text: "你好".into(),
-                    },
-                    Line {
-                        from: "alice".into(),
-                        text: "修复登录；验收登录测试".into(),
-                    },
-                    Line {
-                        from: "alice".into(),
-                        text: "修复登录；仍待复现".into(),
-                    },
-                ],
-                &json!([]),
-            )
-            .unwrap();
-            let summary = tokio::time::timeout(
-                Duration::from_secs(8),
-                compact(path.clone(), path.parent().unwrap().to_path_buf(), prompt),
-            )
-            .await
-            .expect("compact mock 超时")
-            .unwrap();
-            assert_eq!(
-                summary,
-                format!("{}登录修复：待复现；验收登录测试", "已验证；".repeat(700))
-            );
-            return;
         }
         let (tx, mut rx) = mpsc::channel(8);
         let (_ctx, crx) = watch::channel(false);

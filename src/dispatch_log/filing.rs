@@ -174,10 +174,6 @@ async fn classify(config: &ChatConfig, rec: &TaskRecord) -> Result<Filing, Strin
         {"role": "user", "content": input.to_string()}
     ]);
     let content = chat_completion(config, messages).await.map_err(|error| match error {
-            ModelError::TimedOut => {
-                "timeout phase=connect connect_ms=n/a first_byte_ms=n/a total_ms=n/a host=<unknown>"
-                    .to_string()
-            }
             ModelError::GatewayTimedOut {
                 phase,
                 connect_ms,

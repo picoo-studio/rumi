@@ -818,6 +818,36 @@ async fn hist_survives_restart() {
 }
 
 #[tokio::test]
+async fn extra_device_join_sees_person_dm_history_even_if_old_seat_key_exists() {
+    let hub = start_hub("127.0.0.1", 0, String::new(), scratch())
+        .await
+        .unwrap();
+    {
+        let mut inner = hub.inner.lock().await;
+        inner.dms.insert(
+            pair("/ada/mac/s1", "bob"),
+            std::collections::VecDeque::from([Hist::Msg {
+                id: "m1".into(),
+                scope: Scope::Dm,
+                from: "ada".into(),
+                to: Some("bob".into()),
+                text: "legacy dm".into(),
+                ts: now_ms(),
+            }]),
+        );
+    }
+    let mut phone = Conn::enter_device(hub.addr, "ada", false, "Pixel", ClientKind::Phone).await;
+    let ok = phone.recv().await;
+    let ServerMsg::Ok { dm, .. } = ok else {
+        panic!("{ok:?}");
+    };
+    assert!(dm
+        .iter()
+        .any(|h| matches!(h, Hist::Msg { text, .. } if text == "legacy dm")));
+    hub.shutdown().await;
+}
+
+#[tokio::test]
 async fn task_runner_disconnect_pauses_task_and_resume_continues() {
     let data = scratch();
     let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())

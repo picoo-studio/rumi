@@ -40,9 +40,10 @@ fn archive_session_checkpoint(data: &Path, history_key: &str) -> Result<Option<P
 impl Inner {
     /// 清空当前这列。不写终态，避免清完又留下一行。不改 log/chat。
     pub(super) fn clear(&mut self, name: &str, to: Option<String>) -> String {
+        let who = self.person_of(name);
         if let Some(peer) = to {
             let peer = peer.trim().to_string();
-            if peer.is_empty() || peer == name || !valid_name(&peer) {
+            if peer.is_empty() || peer == who || !valid_name(&peer) {
                 self.send_to(
                     name,
                     &ServerMsg::Err {
@@ -52,27 +53,26 @@ impl Inner {
                 return name.to_string();
             }
             let session_key =
-                crate::agent::rig_memory::history_key(Scope::Dm, name, Some(&peer), RUMI);
-            self.dms.remove(&pair(name, &peer));
-            self.clear_context(&pair(name, &peer));
-            self.drop_cleared_jobs(Scope::Dm, name, &peer);
+                crate::agent::rig_memory::history_key(Scope::Dm, &who, Some(&peer), RUMI);
+            self.dms.remove(&pair(&who, &peer));
+            self.clear_context(&pair(&who, &peer));
+            self.drop_cleared_jobs(Scope::Dm, &who, &peer);
             crate::agent::tool_auth::clear_session(&session_key);
             if let Err(error) = archive_session_checkpoint(&self.data, &session_key) {
                 crate::log_err(&self.data, &error);
             }
-            self.pending_tool_auth.remove(name);
+            self.pending_tool_auth.remove(&who);
             self.save();
             self.fanout(
                 &ServerMsg::Cleared {
                     scope: Scope::Dm,
-                    a: name.to_string(),
+                    a: who,
                     b: peer,
                 },
                 None,
             );
             return name.to_string();
         }
-        self.route_epoch = self.route_epoch.wrapping_add(1);
         self.room.clear();
         let managed: HashSet<_> = crate::dispatch_log::query(
             &self.data,
@@ -92,7 +92,7 @@ impl Inner {
         if let Err(error) = archive_session_checkpoint(&self.data, "room") {
             crate::log_err(&self.data, &error);
         }
-        self.pending_tool_auth.remove(name);
+        self.pending_tool_auth.remove(&who);
         self.save();
         self.fanout(
             &ServerMsg::Cleared {
@@ -107,144 +107,6 @@ impl Inner {
 
     pub(super) fn clear_context(&mut self, key: &str) {
         self.contexts.remove(key);
-        self.compacting.retain(|_, pending| pending.key != key);
-    }
-
-    pub(super) fn start_compact(&mut self, name: &str, to: Option<String>) -> Result<(), String> {
-        if !self.seats.get(name).is_some_and(|seat| seat.agent) {
-            return Err("这台没有模型执行能力，不能压缩".into());
-        }
-        let key = match to {
-            Some(peer) => {
-                let peer = peer.trim();
-                if peer == name || !valid_name(peer) {
-                    return Err("用法 /compact".into());
-                }
-                pair(name, peer)
-            }
-            None => String::new(),
-        };
-        if self.compacting.values().any(|pending| pending.key == key) {
-            return Err("这列正在压缩".into());
-        }
-        let log = if key.is_empty() {
-            Some(&self.room)
-        } else {
-            self.dms.get(&key)
-        };
-        let previous = self.contexts.get(&key).cloned().unwrap_or_default();
-        let mut covered = HashSet::new();
-        let mut lines = Vec::new();
-        let mut ids = HashSet::new();
-        for hist in log.into_iter().flatten() {
-            let Some(id) = crate::agent::compact::key(hist) else {
-                continue;
-            };
-            if !previous.covered.contains(&id) {
-                if let Some(line) = hist_line(hist) {
-                    lines.push(line);
-                }
-                if let Hist::Prog { job_id, .. } = hist {
-                    ids.insert(job_id.clone());
-                }
-            }
-            covered.insert(id);
-        }
-        if lines.is_empty() && ids.is_empty() && previous.summary.is_empty() {
-            return Err("这列没有需要压缩的上下文".into());
-        }
-        let rows = crate::dispatch_log::query(
-            &self.data,
-            &crate::dispatch_log::JobQuery {
-                id: None,
-                limit: usize::MAX,
-            },
-        );
-        let scope = if key.is_empty() { "room" } else { "dm" };
-        let by_id: HashMap<_, _> = rows
-            .iter()
-            .filter(|row| row.scope == scope)
-            .map(|row| (row.id.as_str(), row))
-            .collect();
-        for id in ids.clone() {
-            let mut cursor = id.as_str();
-            let mut seen = HashSet::new();
-            while let Some(row) = by_id.get(cursor) {
-                if row.parent.is_empty() || !seen.insert(cursor) {
-                    break;
-                }
-                if !by_id.contains_key(row.parent.as_str()) {
-                    break;
-                }
-                ids.insert(row.parent.clone());
-                cursor = &row.parent;
-            }
-        }
-        let tasks: Vec<_> = rows
-            .into_iter()
-            .filter(|row| ids.contains(&row.id))
-            .map(|row| {
-                serde_json::json!({
-                    "id": row.id, "parent": row.parent, "from": row.from,
-                    "runner": row.runner, "task": row.task, "status": row.phase,
-                    "result": row.result, "kind": row.kind,
-                })
-            })
-            .collect();
-        let prompt =
-            crate::agent::compact::prompt(&previous.summary, &lines, &serde_json::json!(tasks))?;
-        let id = nid();
-        // Register before delivery: a failed socket may synchronously drop its pending work.
-        self.compacting.insert(
-            id.clone(),
-            CompactPending {
-                owner: name.to_string(),
-                key,
-                covered,
-            },
-        );
-        self.send_to(name, &ServerMsg::Compact { id, prompt });
-        Ok(())
-    }
-
-    pub(super) fn finish_compact(
-        &mut self,
-        name: &str,
-        id: &str,
-        summary: String,
-        error: String,
-    ) -> Result<(), String> {
-        let Some(pending) = self.compacting.get(id) else {
-            return Err("压缩请求已失效，旧上下文未改".into());
-        };
-        if pending.owner != name {
-            return Err("不能提交别人的压缩结果".into());
-        }
-        let pending = self.compacting.remove(id).unwrap();
-        if !error.is_empty() {
-            return Err(format!("压缩失败，旧上下文未改：{error}"));
-        }
-        let chars = summary.chars().count();
-        let previous = self.contexts.insert(
-            pending.key.clone(),
-            crate::agent::compact::Context {
-                summary,
-                covered: pending.covered,
-            },
-        );
-        if let Err(e) = self.try_save() {
-            match previous {
-                Some(context) => {
-                    self.contexts.insert(pending.key, context);
-                }
-                None => {
-                    self.contexts.remove(&pending.key);
-                }
-            }
-            return Err(format!("压缩保存失败，旧上下文未改：{e}"));
-        }
-        self.send_to(name, &ServerMsg::Compacted { chars });
-        Ok(())
     }
 
     pub(super) fn drop_cleared_jobs(&mut self, scope: Scope, a: &str, b: &str) {
@@ -384,14 +246,14 @@ mod tests {
             );
             inner.contexts.insert(
                 "".into(),
-                crate::agent::compact::Context {
+                Context {
                     summary: "room summary".into(),
                     covered: std::collections::HashSet::from(["r1".to_string()]),
                 },
             );
             inner.contexts.insert(
                 dm_key.clone(),
-                crate::agent::compact::Context {
+                Context {
                     summary: "dm summary".into(),
                     covered: std::collections::HashSet::from(["d1".to_string()]),
                 },
@@ -519,21 +381,21 @@ mod tests {
             );
             inner.contexts.insert(
                 target_dm_key.clone(),
-                crate::agent::compact::Context {
+                Context {
                     summary: "target summary".into(),
                     covered: std::collections::HashSet::from(["d1".to_string()]),
                 },
             );
             inner.contexts.insert(
                 other_dm_key.clone(),
-                crate::agent::compact::Context {
+                Context {
                     summary: "other summary".into(),
                     covered: std::collections::HashSet::from(["d2".to_string()]),
                 },
             );
             inner.contexts.insert(
                 "".into(),
-                crate::agent::compact::Context {
+                Context {
                     summary: "room summary".into(),
                     covered: std::collections::HashSet::from(["r1".to_string()]),
                 },
@@ -653,5 +515,67 @@ mod tests {
         hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&data);
         crate::agent::tool_auth::clear_all();
+    }
+
+    #[tokio::test]
+    async fn clear_dm_from_extra_seat_uses_person_identity() {
+        let data = crate::test_util::scratch();
+        let hub = start_hub("127.0.0.1", 0, String::new(), data.clone())
+            .await
+            .expect("start hub");
+        let extra = "/fiction-a/mac/s1";
+        let dm_key = pair("fiction-a", "fiction-b");
+        {
+            let mut inner = hub.inner.lock().await;
+            inner.seats.insert(
+                extra.into(),
+                Seat {
+                    person: "fiction-a".into(),
+                    device: "mac".into(),
+                    kind: ClientKind::Desktop,
+                    sha: String::new(),
+                    update_state: String::new(),
+                    update_error: String::new(),
+                    deployment: None,
+                    agent: false,
+                    editor: false,
+                    gen: 1,
+                    session: "s1".into(),
+                },
+            );
+            inner.dms.insert(
+                dm_key.clone(),
+                VecDeque::from([msg(
+                    "d1",
+                    Scope::Dm,
+                    "fiction-a",
+                    Some("fiction-b"),
+                    "target",
+                    2,
+                )]),
+            );
+            inner.contexts.insert(
+                dm_key.clone(),
+                Context {
+                    summary: "target summary".into(),
+                    covered: std::collections::HashSet::from(["d1".to_string()]),
+                },
+            );
+            inner.pending_tool_auth.insert(
+                "fiction-a".into(),
+                PendingToolAuth {
+                    tool_name: "fiction_tool".into(),
+                    reply: None,
+                },
+            );
+            inner.clear(extra, Some("fiction-b".into()));
+        }
+        let inner = hub.inner.lock().await;
+        assert!(!inner.dms.contains_key(&dm_key));
+        assert!(!inner.contexts.contains_key(&dm_key));
+        assert!(!inner.pending_tool_auth.contains_key("fiction-a"));
+        drop(inner);
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

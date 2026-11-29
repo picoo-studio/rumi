@@ -59,8 +59,7 @@ pub(super) struct Inner {
     editors: HashSet<String>,
     room: VecDeque<Hist>,
     dms: HashMap<String, VecDeque<Hist>>,
-    contexts: HashMap<String, crate::agent::compact::Context>,
-    compacting: HashMap<String, CompactPending>,
+    contexts: HashMap<String, Context>,
     reviews: HashMap<String, ReviewEvent>,
     jobs: HashMap<String, Job>,
     /// Per-login LLM MCP config. Never included in chat, task, or progress records.
@@ -75,7 +74,6 @@ pub(super) struct Inner {
     pending_tool_auth: HashMap<String, PendingToolAuth>,
     data: PathBuf,
     seq: u64,
-    route_epoch: u64,
     /// 本机的机器名（`RUMI_MACHINE`、电脑名、hostname），定时任务按它判定归属。
     machine: Vec<String>,
     /// 最近一次数据清理时间（ms）。
@@ -221,7 +219,6 @@ pub async fn start_hub(
         room,
         dms,
         contexts,
-        compacting: HashMap::new(),
         reviews,
         jobs,
         mcp_configs,
@@ -235,7 +232,6 @@ pub async fn start_hub(
         pending_tool_auth: HashMap::new(),
         data,
         seq,
-        route_epoch: 0,
         machine: cron::machine_names(),
         last_prune_ms: 0,
     }));
@@ -374,7 +370,7 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
             biased;
             msg = read_msg::<ClientMsg>(&mut read) => {
                 match msg {
-                    Ok(mut m) => {
+                    Ok(m) => {
                         let mut h = hub.lock().await;
                         if seat.is_none() {
                             match h.join(&out, m) {
@@ -393,33 +389,6 @@ async fn handle(sock: TcpStream, hub: Arc<Mutex<Inner>>) {
                         let Some(who) = h.current_seat_key(&who, gen) else {
                             break;
                         };
-                        if let Some(request) = h.agent_route_request(&who, &m) {
-                            drop(h);
-                            let result = crate::agent::local_intent::route(
-                                &request.data, &request.text, &request.agents,
-                            ).await;
-                            h = hub.lock().await;
-                            if h.route_epoch != request.epoch
-                                || !h.seats.get(&who).is_some_and(|seat| seat.gen == gen)
-                            {
-                                continue;
-                            }
-                            match result {
-                                Ok(Some(crate::agent::local_intent::Destination::Agent(target))) => {
-                                    if h.agent_route_request(&who, &m).as_ref() == Some(&request) {
-                                        if let ClientMsg::Say { runner, .. } = &mut m {
-                                            *runner = Some(target);
-                                        }
-                                    } else {
-                                        crate::log_err(&h.data, "本地 agent 候选或任务状态已变化，交回 rumi");
-                                    }
-                                }
-                                Err(error) => {
-                                    crate::log_err(&h.data, &format!("本地 agent 分派回退 rumi：{error}"));
-                                }
-                                Ok(_) => {}
-                            }
-                        }
                         let probe = matches!(&m, ClientMsg::Devices {
                             action: rumi_core::protocol::DeviceAction::Ping, ..
                         });

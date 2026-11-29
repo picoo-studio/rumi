@@ -157,17 +157,10 @@ pub(super) struct Seat {
     pub(super) session: String,
 }
 
-pub(super) struct CompactPending {
-    pub(super) owner: String,
-    pub(super) key: String,
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Context {
+    #[serde(default)]
+    pub(super) summary: String,
+    #[serde(default)]
     pub(super) covered: HashSet<String>,
-}
-
-#[derive(PartialEq, Eq)]
-pub(super) struct AgentRouteRequest {
-    pub(super) data: PathBuf,
-    pub(super) text: String,
-    pub(super) agents: Vec<crate::agent::local_intent::Agent>,
-    pub(super) hosts: Vec<String>,
-    pub(super) epoch: u64,
 }

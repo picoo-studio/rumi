@@ -8,9 +8,7 @@ use rig_core::providers::openai::OpenAIConfig;
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
-use crate::agent::brakes::{
-    close_fallback_text, rig_max_turns, BrakeController, BrakeReason, BrakeSettings,
-};
+use crate::agent::brakes::{close_fallback_text, BrakeController, BrakeReason, BrakeSettings};
 use crate::agent::llm::{Ev, Opts};
 use crate::agent::local_model::{chat_completion, ChatConfig};
 use crate::agent::rig_memory::{
@@ -19,6 +17,9 @@ use crate::agent::rig_memory::{
 };
 use crate::security::perm::PermissionPolicy;
 use rumi_core::protocol::{ExecutionState, STOPPED};
+
+// rig API 强制要求传入 usize；不设轮次上限，使用 usize::MAX，停止依赖总耗时/连续失败刹车与 cancel 路径。
+const RIG_MAX_TURNS: usize = usize::MAX;
 
 pub(crate) const RIG_PREAMBLE: &str = concat!(
     "你是 rumi 的执行助手。输出可读结论，必要时给出下一步。\n",
@@ -178,9 +179,7 @@ pub(crate) async fn run(
         prepared.elapsed_ms = started.elapsed().as_millis() as u64;
         log_memory(opts.rec.as_ref(), &prepared, overflowed);
 
-        let mut run = agent
-            .prompt(opts.prompt.as_str())
-            .max_turns(rig_max_turns(brake_settings));
+        let mut run = agent.prompt(opts.prompt.as_str()).max_turns(RIG_MAX_TURNS);
         if !prepared.history.is_empty() {
             run = run.history(prepared.history);
         }
@@ -203,9 +202,6 @@ pub(crate) async fn run(
                 return Ok(answer);
             }
             Err(error) => {
-                if let PromptError::MaxTurns { .. } = error {
-                    return finalize_brake_fallback(tx, BrakeReason::HardTurnLimit).await;
-                }
                 let message = format!("Rig loop 失败：{error}");
                 if !overflowed && is_context_overflow(&message) {
                     overflowed = true;
@@ -447,8 +443,7 @@ async fn summarize_or_cancel(
 fn model_error_text(error: crate::agent::local_model::ModelError) -> String {
     use crate::agent::local_model::ModelError;
     match error {
-        ModelError::InvalidConfiguration(text) | ModelError::Unavailable(text) => text,
-        ModelError::TimedOut => "网关超时".into(),
+        ModelError::InvalidConfiguration(text) => text,
         ModelError::GatewayTimedOut { phase, .. } => format!("网关超时：{phase}"),
         ModelError::HttpStatus(status) => format!("网关 HTTP {status}"),
         ModelError::InvalidResponse => "网关响应无效".into(),
@@ -530,11 +525,9 @@ mod tests {
     }
 
     #[test]
-    fn rig_loop_turn_limit_uses_hard_plus_one() {
-        let settings = BrakeSettings::default();
-        assert_eq!(rig_max_turns(settings), settings.hard_turn_limit + 1);
-        assert_ne!(rig_max_turns(settings), usize::MAX);
-        assert_ne!(rig_max_turns(settings), 6);
+    fn rig_loop_turn_limit_is_effectively_unbounded() {
+        assert_eq!(RIG_MAX_TURNS, usize::MAX);
+        assert!(RIG_MAX_TURNS > 6);
     }
 
     #[test]

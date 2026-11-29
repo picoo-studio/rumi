@@ -13,8 +13,6 @@ use rig_core::message::ToolChoice;
 
 use crate::agent::local_model::ChatConfig;
 
-pub(crate) const DEFAULT_SOFT_TURN_LIMIT: usize = 25;
-pub(crate) const DEFAULT_HARD_TURN_LIMIT: usize = 35;
 pub(crate) const DEFAULT_RUN_TIMEOUT_SECS: u64 = 600;
 pub(crate) const DEFAULT_CONSECUTIVE_TOOL_FAIL_LIMIT: usize = 3;
 pub(crate) const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 60;
@@ -28,8 +26,6 @@ pub(crate) struct ShellTimeoutSettings {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BrakeSettings {
-    pub soft_turn_limit: usize,
-    pub hard_turn_limit: usize,
     pub run_timeout_secs: u64,
     pub consecutive_tool_fail_limit: usize,
     pub shell_timeout_secs: u64,
@@ -39,8 +35,6 @@ pub(crate) struct BrakeSettings {
 impl Default for BrakeSettings {
     fn default() -> Self {
         Self {
-            soft_turn_limit: DEFAULT_SOFT_TURN_LIMIT,
-            hard_turn_limit: DEFAULT_HARD_TURN_LIMIT,
             run_timeout_secs: DEFAULT_RUN_TIMEOUT_SECS,
             consecutive_tool_fail_limit: DEFAULT_CONSECUTIVE_TOOL_FAIL_LIMIT,
             shell_timeout_secs: DEFAULT_SHELL_TIMEOUT_SECS,
@@ -52,8 +46,6 @@ impl Default for BrakeSettings {
 impl BrakeSettings {
     pub(crate) fn from_config(config: &ChatConfig) -> Self {
         let mut settings = Self {
-            soft_turn_limit: config.soft_turn_limit,
-            hard_turn_limit: config.hard_turn_limit,
             run_timeout_secs: config.run_timeout_secs,
             consecutive_tool_fail_limit: config.consecutive_tool_fail_limit,
             shell_timeout_secs: config.shell_timeout_secs,
@@ -71,16 +63,6 @@ impl BrakeSettings {
     }
 
     fn clamp(&mut self) {
-        if self.soft_turn_limit == 0 {
-            self.soft_turn_limit = DEFAULT_SOFT_TURN_LIMIT;
-        }
-        if self.hard_turn_limit == 0 {
-            self.hard_turn_limit = DEFAULT_HARD_TURN_LIMIT;
-        }
-        if self.soft_turn_limit >= self.hard_turn_limit {
-            self.soft_turn_limit = DEFAULT_SOFT_TURN_LIMIT;
-            self.hard_turn_limit = DEFAULT_HARD_TURN_LIMIT;
-        }
         if self.run_timeout_secs == 0 {
             self.run_timeout_secs = DEFAULT_RUN_TIMEOUT_SECS;
         }
@@ -102,7 +84,6 @@ impl BrakeSettings {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BrakeReason {
-    HardTurnLimit,
     RunTimeout,
     ConsecutiveToolFailures,
 }
@@ -110,7 +91,6 @@ pub(crate) enum BrakeReason {
 impl BrakeReason {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::HardTurnLimit => "硬轮次上限",
             Self::RunTimeout => "总耗时上限",
             Self::ConsecutiveToolFailures => "连续工具失败",
         }
@@ -153,17 +133,12 @@ impl AgentHook for BrakeHook {
     ) -> CompletionCallAction {
         let mut state = self.state.lock().unwrap();
         match state.on_completion_call() {
-            CompletionPlan::Continue => CompletionCallAction::Continue,
-            CompletionPlan::SoftHint => {
-                CompletionCallAction::patch(RequestPatch::new().context(soft_limit_context(
-                    state.settings.soft_turn_limit,
-                    state.settings.hard_turn_limit,
-                )))
+            CompletionPlan::Continue | CompletionPlan::AlreadyForced => {
+                CompletionCallAction::Continue
             }
             CompletionPlan::ForceClose(reason) => {
                 CompletionCallAction::patch(force_close_patch(reason))
             }
-            CompletionPlan::AlreadyForced => CompletionCallAction::Continue,
         }
     }
 
@@ -199,8 +174,6 @@ impl AgentHook for BrakeHook {
 struct BrakeState {
     settings: BrakeSettings,
     started_at: Instant,
-    completion_turn: usize,
-    soft_hint_sent: bool,
     forced_reason: Option<BrakeReason>,
     close_patch_sent: bool,
     consecutive_tool_failures: usize,
@@ -211,8 +184,6 @@ impl BrakeState {
         Self {
             settings,
             started_at: Instant::now(),
-            completion_turn: 0,
-            soft_hint_sent: false,
             forced_reason: None,
             close_patch_sent: false,
             consecutive_tool_failures: 0,
@@ -228,21 +199,13 @@ impl BrakeState {
     }
 
     fn on_completion_call(&mut self) -> CompletionPlan {
-        self.completion_turn = self.completion_turn.saturating_add(1);
         self.check_timeout();
-        if self.forced_reason.is_none() && self.completion_turn >= self.settings.hard_turn_limit {
-            self.forced_reason = Some(BrakeReason::HardTurnLimit);
-        }
         if let Some(reason) = self.forced_reason {
             if self.close_patch_sent {
                 return CompletionPlan::AlreadyForced;
             }
             self.close_patch_sent = true;
             return CompletionPlan::ForceClose(reason);
-        }
-        if !self.soft_hint_sent && self.completion_turn == self.settings.soft_turn_limit {
-            self.soft_hint_sent = true;
-            return CompletionPlan::SoftHint;
         }
         CompletionPlan::Continue
     }
@@ -265,19 +228,8 @@ impl BrakeState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompletionPlan {
     Continue,
-    SoftHint,
     ForceClose(BrakeReason),
     AlreadyForced,
-}
-
-fn soft_limit_context(soft: usize, hard: usize) -> Document {
-    Document {
-        id: "rumi-brake-soft-limit".into(),
-        text: format!(
-            "你已接近本轮轮次上限（第 {soft} 轮，硬上限 {hard}）。请立即收敛，优先整理已有信息，避免继续发散探索。"
-        ),
-        additional_props: HashMap::new(),
-    }
 }
 
 fn force_close_patch(reason: BrakeReason) -> RequestPatch {
@@ -298,10 +250,6 @@ fn force_close_context(reason: BrakeReason) -> Document {
     }
 }
 
-pub(crate) fn rig_max_turns(settings: BrakeSettings) -> usize {
-    settings.hard_turn_limit.saturating_add(1)
-}
-
 pub(crate) fn close_fallback_text(reason: BrakeReason) -> String {
     format!(
         "已触发{}刹车，已停止继续调工具。本轮未拿到完整收口内容，请基于现有信息继续下一步。",
@@ -316,8 +264,6 @@ mod tests {
     #[test]
     fn default_settings_match_product_limits() {
         let settings = BrakeSettings::default();
-        assert_eq!(settings.soft_turn_limit, 25);
-        assert_eq!(settings.hard_turn_limit, 35);
         assert_eq!(settings.run_timeout_secs, 600);
         assert_eq!(settings.consecutive_tool_fail_limit, 3);
         assert_eq!(settings.shell_timeout_secs, 60);
@@ -325,30 +271,23 @@ mod tests {
     }
 
     #[test]
-    fn completion_plans_cover_soft_hard_and_no_double_close() {
+    fn completion_calls_are_not_limited_by_turn_count() {
         let mut state = BrakeState::new(BrakeSettings::default());
-        for _ in 1..DEFAULT_SOFT_TURN_LIMIT {
+        for _ in 0..100 {
             assert_eq!(state.on_completion_call(), CompletionPlan::Continue);
         }
-        assert_eq!(state.on_completion_call(), CompletionPlan::SoftHint);
-        for _ in (DEFAULT_SOFT_TURN_LIMIT + 1)..DEFAULT_HARD_TURN_LIMIT {
-            assert_eq!(state.on_completion_call(), CompletionPlan::Continue);
-        }
-        assert_eq!(
-            state.on_completion_call(),
-            CompletionPlan::ForceClose(BrakeReason::HardTurnLimit)
-        );
-        assert_eq!(state.on_completion_call(), CompletionPlan::AlreadyForced);
+        assert_eq!(state.forced_reason, None);
     }
 
     #[test]
-    fn timeout_forces_close() {
+    fn timeout_forces_close_once() {
         let mut state = BrakeState::new(BrakeSettings::default());
         state.started_at = Instant::now() - Duration::from_secs(DEFAULT_RUN_TIMEOUT_SECS + 1);
         assert_eq!(
             state.on_completion_call(),
             CompletionPlan::ForceClose(BrakeReason::RunTimeout)
         );
+        assert_eq!(state.on_completion_call(), CompletionPlan::AlreadyForced);
     }
 
     #[test]
@@ -370,7 +309,6 @@ mod tests {
 
     #[test]
     fn close_texts_contain_brake_type_in_chinese() {
-        assert!(close_fallback_text(BrakeReason::HardTurnLimit).contains("硬轮次上限"));
         assert!(close_fallback_text(BrakeReason::RunTimeout).contains("总耗时上限"));
         assert!(close_fallback_text(BrakeReason::ConsecutiveToolFailures).contains("连续工具失败"));
         assert!(force_close_context(BrakeReason::RunTimeout)
@@ -379,18 +317,8 @@ mod tests {
     }
 
     #[test]
-    fn rig_max_turns_is_hard_plus_one() {
-        let settings = BrakeSettings::default();
-        assert_eq!(rig_max_turns(settings), settings.hard_turn_limit + 1);
-        assert_ne!(rig_max_turns(settings), usize::MAX);
-        assert_ne!(rig_max_turns(settings), 6);
-    }
-
-    #[test]
     fn invalid_limits_clamp_to_defaults() {
         let mut settings = BrakeSettings {
-            soft_turn_limit: 40,
-            hard_turn_limit: 35,
             run_timeout_secs: 0,
             consecutive_tool_fail_limit: 0,
             shell_timeout_secs: 80,

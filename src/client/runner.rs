@@ -680,19 +680,6 @@ pub(crate) async fn connection_once(
                                 break 'connection Err(error.to_string());
                             }
                         }
-                        ServerMsg::Compact { id, prompt } => {
-                            let net = net.clone();
-                            let bin = bin.to_path_buf();
-                            let cwd = cwd.to_path_buf();
-                            running.tasks.spawn(async move {
-                                let (summary, error) = match llm::compact(bin, cwd, prompt).await {
-                                    Ok(summary) => (summary, String::new()),
-                                    Err(error) => (String::new(), error),
-                                };
-                                let _ = net.send(ClientMsg::CompactResult { id, summary, error }).await;
-                                String::new()
-                            });
-                        }
                         ServerMsg::Err { message } => {
                             crate::log_err(&opts.data, &format!("runner hub: {message}"));
                             eprintln!("rumi runner: {message}");
