@@ -2102,29 +2102,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 ));
                 continue;
             }
-            if let Detail::ExternalLink { label, open } = line {
-                let start = all_lines.len();
-                let indent = 2.min(width.saturating_sub(1));
-                for (row, spans) in paint::wrap_spans(
-                    vec![Span::styled(
-                        label.clone(),
-                        external_link_style(&ui.palette, Style::default()),
-                    )],
-                    width.saturating_sub(indent).max(1),
-                )
-                .into_iter()
-                .enumerate()
-                {
-                    let mut line = vec![Span::raw(fit_plain(
-                        if row == 0 { "- " } else { "  " },
-                        indent,
-                    ))];
-                    line.extend(spans);
-                    all_lines.push(Line::from(line));
-                }
-                all_answer_hits.push((start, all_lines.len(), Action::ExternalLink(open.clone())));
-                continue;
-            }
             if let Detail::Goal(text) | Detail::Markdown(text) | Detail::Result(text) = line {
                 for line in super::markdown::paint_markdown(
                     ui,
@@ -2179,8 +2156,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 Detail::Goal(_)
                 | Detail::Markdown(_)
                 | Detail::Result(_)
-                | Detail::Addition { .. }
-                | Detail::ExternalLink { .. } => {
+                | Detail::Addition { .. } => {
                     unreachable!()
                 }
                 Detail::Progress(t) => (t, Style::default().fg(ui.palette.summary)),
@@ -2520,23 +2496,6 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         let end = end.min(ui.tasks.detail_scroll + height);
         if start < end {
             let y = start - ui.tasks.detail_scroll;
-            if let Action::ExternalLink(open) = &action {
-                for row in start..end {
-                    mark_external_spans(
-                        &mut ui.tasks.external_links,
-                        &mut ui.tasks.hits,
-                        &lines[row],
-                        Rect::new(
-                            body_area.x,
-                            body_area.y + (row - ui.tasks.detail_scroll) as u16,
-                            body_area.width,
-                            1,
-                        ),
-                        open,
-                    );
-                }
-                continue;
-            }
             ui.tasks.hits.push((
                 Rect {
                     x: body_area.x,
@@ -3490,7 +3449,7 @@ mod tests {
                     matches!(action, Action::ExternalLink(_)).then_some(*rect)
                 })
                 .collect();
-            assert_eq!(labels.len(), if mode == PaneMode::Split { 2 } else { 1 });
+            assert_eq!(labels.len(), if mode == PaneMode::DetailOnly { 0 } else { 1 });
             for rect in labels {
                 let buffer = terminal.backend().buffer();
                 let text = (rect.x..rect.right())
@@ -3653,7 +3612,7 @@ mod tests {
                 .unwrap();
             let buffer = terminal.backend().buffer();
             let links = super::super::term_links::screen_links(&ui, buffer.area);
-            assert_eq!(links.len(), if mode == PaneMode::Split { 2 } else { 1 });
+            assert_eq!(links.len(), if mode == PaneMode::DetailOnly { 0 } else { 1 });
             for (rect, uri) in &links {
                 assert_eq!(uri, url);
                 let text = (rect.x..rect.right())
@@ -3669,16 +3628,14 @@ mod tests {
                 assert!(!buffer[(rect.right(), rect.y)]
                     .modifier
                     .contains(Modifier::UNDERLINED));
-                if mode == PaneMode::DetailOnly {
-                    assert_eq!(buffer[(rect.x - 2, rect.y)].symbol(), "-");
-                    assert_eq!(buffer[(rect.x - 1, rect.y)].symbol(), " ");
-                }
             }
-            let output = super::super::terminal::test_link_output(buffer, &links);
-            let osc8 = format!("\x1b]8;;{url}\x1b\\");
-            assert!(output.contains(&osc8));
-            assert!(output.contains("PR #12"));
-            assert!(!output.replace(&osc8, "").contains(url));
+            if mode != PaneMode::DetailOnly {
+                let output = super::super::terminal::test_link_output(buffer, &links);
+                let osc8 = format!("\x1b]8;;{url}\x1b\\");
+                assert!(output.contains(&osc8));
+                assert!(output.contains("PR #12"));
+                assert!(!output.replace(&osc8, "").contains(url));
+            }
 
             // A redraw with no links must remove stale screen marks.
             ui.tasks.records[0].external_links.clear();
@@ -3695,59 +3652,50 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_external_links_keep_indentation_unstyled_and_commands_out_of_osc8() {
+    fn detail_pane_does_not_render_external_links() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
         let mut ui = super::super::tests::sample();
-        let mut card = task("fictional-wrap", "done");
-        let label = "虚构链接abcdefghijklmnopqrstuvwx";
+        let mut card = task("fictional-detail", "done");
         card.external_links = vec![
             rumi_core::protocol::TaskExternalLink {
                 kind: "pr".into(),
-                label: label.into(),
+                label: "PR #12".into(),
                 r#ref: "12".into(),
                 open: "https://fictional.example/12".into(),
             },
             rumi_core::protocol::TaskExternalLink {
                 kind: "llm".into(),
-                label: "fictional command".into(),
+                label: "LLM 续看".into(),
                 r#ref: "fictional-session".into(),
-                open: "llm --resume fictional-session".into(),
+                open: "rumi task show fictional-detail".into(),
             },
         ];
         ui.tasks.records = vec![card];
         ui.tasks.page = Page::Tasks;
         ui.tasks.pane_mode = PaneMode::DetailOnly;
-        let mut terminal = Terminal::new(TestBackend::new(24, 80)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
         terminal
             .draw(|frame| {
                 layout(frame, &mut ui, frame.area());
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        let links = screen_links(&ui, buffer.area);
-        assert!(links.len() > 1);
-        let mut visible_label = String::new();
-        for (index, (rect, uri)) in links.iter().enumerate() {
-            assert_eq!(uri, "https://fictional.example/12");
-            assert_eq!(
-                buffer[(rect.x - 2, rect.y)].symbol(),
-                if index == 0 { "-" } else { " " }
-            );
-            assert!(!buffer[(rect.x - 2, rect.y)]
-                .modifier
-                .contains(Modifier::UNDERLINED));
-            assert!(!buffer[(rect.x - 1, rect.y)]
-                .modifier
-                .contains(Modifier::UNDERLINED));
-            let mut x = rect.x;
-            while x < rect.right() {
-                let symbol = buffer[(x, rect.y)].symbol();
-                visible_label.push_str(symbol);
-                x += unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16;
-            }
-        }
-        assert_eq!(visible_label, label);
+        assert!(screen_links(&ui, buffer.area).is_empty());
+        assert!(!ui
+            .tasks
+            .hits
+            .iter()
+            .any(|(_, action)| matches!(action, Action::ExternalLink(_))));
+        let rendered: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(!rendered.contains("外部链接"));
+        assert!(!rendered.contains("LLM 续看"));
     }
 
     #[test]

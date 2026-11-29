@@ -80,10 +80,6 @@ pub(super) enum Detail {
     },
     Progress(String),
     Body(String),
-    ExternalLink {
-        label: String,
-        open: String,
-    },
     Meta(String),
     StepsStart,
     Step(StepStatus, String),
@@ -741,15 +737,6 @@ pub(super) fn detail(
             task.depends_on.join(", ")
         )));
     }
-    if !task.external_links.is_empty() {
-        out.push(Detail::Meta("外部链接：".into()));
-        for link in &task.external_links {
-            out.push(Detail::ExternalLink {
-                label: external_link_label(link),
-                open: link.open.clone(),
-            });
-        }
-    }
     out.push(Detail::Meta(format!(
         "{} · 更新 {updated} · {}",
         task.from, task.id
@@ -815,30 +802,20 @@ old fictional note"
     }
 
     #[test]
-    fn external_link_label_uses_short_name() {
+    fn detail_omits_external_links_section() {
         let mut task = sample_task();
-        task.external_links
-            .push(rumi_core::protocol::TaskExternalLink {
-                kind: "pr".into(),
-                label: String::new(),
-                r#ref: "12".into(),
-                open: "https://fictional.example/project/pull/12".into(),
-            });
+        let link = rumi_core::protocol::TaskExternalLink {
+            kind: "pr".into(),
+            label: String::new(),
+            r#ref: "12".into(),
+            open: "https://fictional.example/project/pull/12".into(),
+        };
+        assert_eq!(external_link_label(&link), "PR #12");
+        task.external_links.push(link);
         let rows = detail(&task, &[], None, "just-now");
-        let links: Vec<_> = rows
-            .into_iter()
-            .filter_map(|row| match row {
-                Detail::ExternalLink { label, open } => Some((label, open)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            links,
-            vec![(
-                "PR #12".into(),
-                "https://fictional.example/project/pull/12".into()
-            )]
-        );
+        assert!(!rows
+            .iter()
+            .any(|row| matches!(row, Detail::Meta(t) if t.contains("外部链接"))));
     }
 
     #[test]
