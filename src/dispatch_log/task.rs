@@ -1373,6 +1373,20 @@ fn append_step_note(rec: &mut TaskRecord, note: &str) -> Option<u32> {
     Some(n)
 }
 
+fn settle_running_events(events: &mut [TaskStep], ts: u64) {
+    for step in events {
+        if step.status == StepStatus::Running {
+            step.status = StepStatus::Done;
+            if step.started_ms == 0 {
+                step.started_ms = ts;
+            }
+            if step.ended_ms == 0 {
+                step.ended_ms = ts.max(step.started_ms);
+            }
+        }
+    }
+}
+
 fn append_progress_event(rec: &mut TaskRecord, job_id: &str, text: &str, ts: u64) -> Option<u32> {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let title = lines.next()?;
@@ -1382,6 +1396,7 @@ fn append_progress_event(rec: &mut TaskRecord, job_id: &str, text: &str, ts: u64
     }) {
         return None;
     }
+    settle_running_events(&mut rec.events, ts);
     let n = rec.events.last().map_or(1, |step| step.n.saturating_add(1));
     rec.events.push(TaskStep {
         n,
@@ -1582,6 +1597,7 @@ pub fn record_tool_event(
     }) {
         return Ok(());
     }
+    settle_running_events(&mut rec.events, event.ts);
     let n = rec.events.last().map_or(1, |step| step.n.saturating_add(1));
     let success = matches!(
         tool_event_result_kind(&event.result),
@@ -1860,6 +1876,15 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
         }
         rec.events
             .sort_by_key(|step| (step.started_ms, step.job_id.clone(), step.n));
+        if let Some(last_finished) = rec.events.iter().rposition(|step| {
+            matches!(
+                step.status,
+                StepStatus::Done | StepStatus::Failed | StepStatus::Skipped
+            )
+        }) {
+            let settle_ts = rec.events[last_finished].started_ms.max(ev.ts);
+            settle_running_events(&mut rec.events[..last_finished], settle_ts);
+        }
         for (index, step) in rec.events.iter_mut().enumerate() {
             step.n = index as u32 + 1;
         }
@@ -2731,5 +2756,10 @@ mod progress_tests {
             ),
             None
         );
+        let n2 = append_progress_event(&mut rec, "fictional-job", "第 3 轮推理", 1002);
+        assert_eq!(n2, Some(2));
+        assert_eq!(rec.events[0].status, StepStatus::Done);
+        assert_eq!(rec.events[0].ended_ms, 1002);
+        assert_eq!(rec.events[1].status, StepStatus::Running);
     }
 }

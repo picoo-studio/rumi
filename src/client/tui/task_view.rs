@@ -129,11 +129,38 @@ fn active_running_step_index(task: &Task, steps: &[TaskStep]) -> Option<usize> {
     if task_ended(task) {
         return None;
     }
-    steps
+    let index = steps
         .iter()
         .enumerate()
         .rfind(|(_, step)| step.status == StepStatus::Running)
-        .map(|(index, _)| index)
+        .map(|(index, _)| index)?;
+    let has_finished_after = steps[index + 1..].iter().any(|step| {
+        matches!(
+            step.status,
+            StepStatus::Done | StepStatus::Failed | StepStatus::Skipped
+        )
+    });
+    (!has_finished_after).then_some(index)
+}
+
+fn is_inline_step_outcome(status: StepStatus, trimmed: &str) -> bool {
+    match status {
+        StepStatus::Done => {
+            trimmed == "完成" || (trimmed.starts_with("完成（") && trimmed.ends_with('）'))
+        }
+        StepStatus::Failed => trimmed.starts_with("失败（") && trimmed.ends_with('）'),
+        _ => false,
+    }
+}
+
+fn step_outcome(status: StepStatus, inline: Option<&str>) -> String {
+    if let Some(text) = inline {
+        return format!(" · {text}");
+    }
+    match status {
+        StepStatus::Done => String::new(),
+        _ => outcome(status).to_string(),
+    }
 }
 
 fn span(task: &Task, step: &TaskStep, next: Option<&TaskStep>, now: u64, active: bool) -> String {
@@ -638,10 +665,37 @@ pub(super) fn detail(
             } else {
                 s.status
             };
-            let outcome = if s.status == StepStatus::Running && !active {
+            let summary = crate::dispatch_log::step_summary::with_progress(
+                &s.summary,
+                if active { live.take() } else { None },
+                display_status,
+            );
+            let mut inline_outcome = None;
+            let mut body_lines = Vec::new();
+            for line in summary.lines().filter(|line| visible_step_line(line)) {
+                let trimmed = line.trim();
+                if trimmed.is_empty()
+                    || trimmed == "过"
+                    || (display_status == StepStatus::Failed && trimmed == "失败")
+                {
+                    continue;
+                }
+                if inline_outcome.is_none() && is_inline_step_outcome(display_status, trimmed) {
+                    inline_outcome = Some(trimmed.to_string());
+                    continue;
+                }
+                body_lines.push(line);
+            }
+            let outcome = if s.status == StepStatus::Running && !active && inline_outcome.is_none()
+            {
                 String::new()
             } else {
-                outcome(display_status).to_string()
+                step_outcome(display_status, inline_outcome.as_deref())
+            };
+            let elapsed = if inline_outcome.is_some() {
+                String::new()
+            } else {
+                span(task, s, steps.get(index + 1), now, active)
             };
             out.push(Detail::Step(
                 display_status,
@@ -651,25 +705,17 @@ pub(super) fn detail(
                     s.n,
                     title,
                     outcome,
-                    span(task, s, steps.get(index + 1), now, active)
+                    elapsed
                 ),
             ));
-            let summary = crate::dispatch_log::step_summary::with_progress(
-                &s.summary,
-                if active { live.take() } else { None },
-                s.status,
-            );
-            for line in summary.lines().filter(|line| visible_step_line(line)) {
-                if !line.trim().is_empty()
-                    && line.trim() != "过"
-                    && !(s.status == StepStatus::Failed && line.trim() == "失败")
-                {
-                    out.push(if crate::dispatch_log::step_summary::is_action(line) {
-                        Detail::Meta(format!("  {line}"))
-                    } else {
+            for line in body_lines {
+                out.push(
+                    if active && !crate::dispatch_log::step_summary::is_action(line) {
                         progress(line)
-                    });
-                }
+                    } else {
+                        Detail::Meta(format!("  {line}"))
+                    },
+                );
             }
             for confirmation in &s.confirmations {
                 if !task
@@ -687,15 +733,35 @@ pub(super) fn detail(
             }
         }
         if let Some(live) = live {
-            let status = if active_running.is_some() {
+            let live_running = !task_ended(task) && !paused;
+            let status = if live_running {
                 StepStatus::Running
             } else {
                 StepStatus::Done
             };
             let live = crate::dispatch_log::step_summary::normalize(live, status);
-            for line in live.lines().filter(|line| visible_step_line(line)) {
-                if let Some(text) = step_progress_text(line) {
-                    out.push(progress(&text));
+            let mut live_lines = live
+                .lines()
+                .filter(|line| visible_step_line(line))
+                .filter_map(step_progress_text);
+            if live_running {
+                if let Some(first) = live_lines.next() {
+                    let next_n = steps.last().map_or(1, |s| s.n.saturating_add(1));
+                    out.push(Detail::Step(
+                        StepStatus::Running,
+                        format!(
+                            "{} {:>2}. {first}",
+                            crate::dispatch_log::control::mark(StepStatus::Running),
+                            next_n
+                        ),
+                    ));
+                    for text in live_lines {
+                        out.push(progress(&text));
+                    }
+                }
+            } else {
+                for text in live_lines {
+                    out.push(Detail::Meta(format!("  {text}")));
                 }
             }
         }
@@ -829,6 +895,55 @@ old fictional note"
         assert!(rows
             .iter()
             .any(|row| matches!(row, Detail::Result(t) if t.contains("结论：已完成"))));
+    }
+
+    #[test]
+    fn step_replaces_pass_marker_with_inline_completion_and_keeps_running_last() {
+        let task = sample_task();
+        let steps = vec![
+            TaskStep {
+                n: 1,
+                title: "检索代码 foo".into(),
+                status: StepStatus::Done,
+                summary: "完成（12ms）".into(),
+                ..Default::default()
+            },
+            TaskStep {
+                n: 2,
+                title: "第 2 轮推理".into(),
+                status: StepStatus::Running,
+                ..Default::default()
+            },
+            TaskStep {
+                n: 3,
+                title: "读取文件 bar".into(),
+                status: StepStatus::Done,
+                summary: "完成（8ms）".into(),
+                ..Default::default()
+            },
+        ];
+        let rows = detail(&task, &steps, Some("正在汇总分析结果"), "just-now");
+        let step_rows: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                Detail::Step(status, text) => Some((*status, text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(step_rows.len(), 4);
+        assert_eq!(step_rows[0].0, StepStatus::Done);
+        assert!(step_rows[0].1.contains("· 完成（12ms）"), "{}", step_rows[0].1);
+        assert!(!step_rows[0].1.contains("· 过"), "{}", step_rows[0].1);
+        assert_eq!(step_rows[1].0, StepStatus::Done);
+        assert!(!step_rows[1].1.contains("· 过"), "{}", step_rows[1].1);
+        assert_eq!(step_rows[2].0, StepStatus::Done);
+        assert!(step_rows[2].1.contains("· 完成（8ms）"), "{}", step_rows[2].1);
+        assert_eq!(step_rows[3].0, StepStatus::Running);
+        assert!(step_rows[3].1.contains("正在汇总分析结果"), "{}", step_rows[3].1);
+        assert!(!rows.iter().any(|row| matches!(
+            row,
+            Detail::Progress(t) | Detail::Meta(t) if t.contains("完成（12ms）") || t.contains("完成（8ms）")
+        )));
     }
 }
 

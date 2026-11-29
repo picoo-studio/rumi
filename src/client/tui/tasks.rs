@@ -42,6 +42,8 @@ pub(super) struct State {
     detail_max: usize,
     expanded_goal: Option<String>,
     goal_toggle: bool,
+    expanded_thinking: Option<String>,
+    thinking_toggle: bool,
     tabs: [Rect; 3],
     page_area: Rect,
     list: Rect,
@@ -151,6 +153,7 @@ struct DetailLayoutKey {
     height: usize,
     palette: crate::client::theme::Palette,
     expanded_goal: bool,
+    expanded_thinking: bool,
     focus: Option<usize>,
     draft_choice: Option<String>,
     draft_text: String,
@@ -172,6 +175,7 @@ struct DetailLayoutCache {
     answer_hits: Vec<(usize, usize, Action)>,
     focused_row: Option<usize>,
     goal_toggle: bool,
+    thinking_toggle: bool,
 }
 
 #[derive(Clone)]
@@ -184,6 +188,7 @@ enum Action {
     AnswerInput,
     AnswerSubmit,
     ToggleGoal,
+    ToggleThinking,
     MergeGoal(usize),
     MergeSubmit,
     MergeCancel,
@@ -269,6 +274,8 @@ impl State {
         self.detail_scroll = 0;
         self.expanded_goal = None;
         self.goal_toggle = false;
+        self.expanded_thinking = None;
+        self.thinking_toggle = false;
         self.hits.clear();
         self.answer_focus = None;
         self.clear_detail_cache();
@@ -1871,6 +1878,8 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.detail_max = 0;
         ui.tasks.goal_toggle = false;
         ui.tasks.expanded_goal = None;
+        ui.tasks.thinking_toggle = false;
+        ui.tasks.expanded_thinking = None;
         ui.transcript_size = (0, 0);
         ui.selectable_lines.clear();
         if !detail_column.is_empty() {
@@ -1880,6 +1889,9 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     };
     if ui.tasks.expanded_goal.as_ref() != Some(&task.id) {
         ui.tasks.expanded_goal = None;
+    }
+    if ui.tasks.expanded_thinking.as_ref() != Some(&task.id) {
+        ui.tasks.expanded_thinking = None;
     }
     let updated = crate::dispatch_log::format_ts(task.updated_ms);
     let live = task_live_status(ui, &task.job_id).or_else(|| {
@@ -1961,6 +1973,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         .as_ref()
         .map(|confirmation| &confirmation.question);
     let expanded = ui.tasks.expanded_goal.as_ref() == Some(&task.id);
+    let expanded_thinking = ui.tasks.expanded_thinking.as_ref() == Some(&task.id);
     let focus = ui
         .tasks
         .answer_focus
@@ -1974,6 +1987,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         height: detail_area.height as usize,
         palette: ui.palette,
         expanded_goal: expanded,
+        expanded_thinking,
         focus,
         draft_choice: draft.choice.clone(),
         draft_text: draft.text.clone(),
@@ -1992,6 +2006,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let mut answer_hits: Vec<(usize, usize, Action)> = Vec::new();
     let mut focused_row: Option<usize> = None;
     let mut goal_toggle = false;
+    let mut thinking_toggle = false;
     let mut cache_used = false;
     if let Some(cache) = ui.tasks.detail_cache.as_mut() {
         if cache.key == key && cache.detail == detail {
@@ -2001,6 +2016,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             answer_hits = cache.answer_hits.clone();
             focused_row = cache.focused_row;
             goal_toggle = cache.goal_toggle;
+            thinking_toggle = cache.thinking_toggle;
             cache_used = true;
         } else if cache.key == key {
             if let Some(appended) = can_incremental_append_additions(&cache.detail, &detail) {
@@ -2023,6 +2039,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 answer_hits = cache.answer_hits.clone();
                 focused_row = cache.focused_row;
                 goal_toggle = cache.goal_toggle;
+                thinking_toggle = cache.thinking_toggle;
                 cache_used = true;
             }
         }
@@ -2085,8 +2102,42 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             .unwrap_or(2)
             .max(2);
         let dot_column = 4 + number_width;
+        const THINKING_PREVIEW_ROWS: usize = 2;
         let mut in_steps = false;
         let mut current_step_last = false;
+        let mut current_step_running = false;
+        let mut current_step_thinking = false;
+        let mut thinking_rows_in_step = 0usize;
+        let mut thinking_folded_rows = 0usize;
+        let flush_folded_thinking =
+            |folded: &mut usize,
+             step_last: bool,
+             step_running: bool,
+             all_lines: &mut Vec<Line<'static>>,
+             all_answer_hits: &mut Vec<(usize, usize, Action)>| {
+                if *folded == 0 {
+                    return;
+                }
+                let lead = if step_last { "  " } else { "│ " };
+                let connector_style = if step_running {
+                    Style::default().fg(ui.palette.accent)
+                } else {
+                    Style::default().fg(ui.palette.dim)
+                };
+                let notice = format!(
+                    "{lead}{}  … 已折叠 {} 行（按 t 展开）",
+                    " ".repeat(dot_column - 2),
+                    *folded
+                );
+                let row_start = all_lines.len();
+                all_lines.push(Line::from(styled_step_prefix(
+                    &notice,
+                    Style::default().fg(ui.palette.dim),
+                    connector_style,
+                )));
+                all_answer_hits.push((row_start, all_lines.len(), Action::ToggleThinking));
+                *folded = 0;
+            };
         for (index, line) in detail.iter().enumerate() {
             use super::task_view::Detail;
             if matches!(line, Detail::Head(_))
@@ -2130,6 +2181,15 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     continue;
                 }
                 Detail::Blank => {
+                    flush_folded_thinking(
+                        &mut thinking_folded_rows,
+                        current_step_last,
+                        current_step_running,
+                        &mut all_lines,
+                        &mut all_answer_hits,
+                    );
+                    current_step_thinking = false;
+                    thinking_rows_in_step = 0;
                     all_lines.push(Line::default());
                     continue;
                 }
@@ -2232,12 +2292,32 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             }
             match line {
                 Detail::Head(_) => {
+                    flush_folded_thinking(
+                        &mut thinking_folded_rows,
+                        current_step_last,
+                        current_step_running,
+                        &mut all_lines,
+                        &mut all_answer_hits,
+                    );
                     in_steps = false;
                     current_step_last = false;
+                    current_step_running = false;
+                    current_step_thinking = false;
+                    thinking_rows_in_step = 0;
                 }
-                Detail::Step(..) => {
+                Detail::Step(status, step_text) => {
+                    flush_folded_thinking(
+                        &mut thinking_folded_rows,
+                        current_step_last,
+                        current_step_running,
+                        &mut all_lines,
+                        &mut all_answer_hits,
+                    );
                     in_steps = true;
                     current_step_last = step_last.contains(&index);
+                    current_step_running = *status == StepStatus::Running;
+                    current_step_thinking = is_thinking_step(step_text);
+                    thinking_rows_in_step = 0;
                 }
                 _ => {}
             }
@@ -2364,18 +2444,25 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                             continuation.truncate(continuation.len() - 2);
                             continuation.push_str("  ");
                         }
+                        let connector_style = if current_step_running {
+                            Style::default().fg(ui.palette.accent)
+                        } else {
+                            Style::default().fg(ui.palette.dim)
+                        };
                         paint::wrap_spans(styled(body), width.saturating_sub(indent).max(1))
                             .into_iter()
                             .enumerate()
                             .map(|(wrapped_row, content)| {
-                                let mut spans = vec![Span::styled(
-                                    if row == 0 && wrapped_row == 0 {
-                                        prefix.to_string()
-                                    } else {
-                                        continuation.clone()
-                                    },
-                                    style,
-                                )];
+                                let head = if row == 0 && wrapped_row == 0 {
+                                    prefix
+                                } else {
+                                    continuation.as_str()
+                                };
+                                let mut spans = if in_steps {
+                                    styled_step_prefix(head, style, connector_style)
+                                } else {
+                                    vec![Span::styled(head.to_string(), style)]
+                                };
                                 spans.extend(content);
                                 spans
                             })
@@ -2389,7 +2476,27 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                     Style::default().fg(ui.palette.dim),
                 ));
             }
-            all_lines.extend(rendered_lines);
+            let is_thinking_body = in_steps
+                && current_step_thinking
+                && matches!(line, Detail::Meta(_) | Detail::Progress(_));
+            if is_thinking_body {
+                let total = thinking_rows_in_step + rendered_lines.len();
+                if total > THINKING_PREVIEW_ROWS {
+                    thinking_toggle = true;
+                }
+                if expanded_thinking {
+                    thinking_rows_in_step = total;
+                    all_lines.extend(rendered_lines);
+                } else {
+                    let keep = THINKING_PREVIEW_ROWS.saturating_sub(thinking_rows_in_step);
+                    let hidden = rendered_lines.len().saturating_sub(keep);
+                    thinking_rows_in_step += rendered_lines.len().min(keep);
+                    thinking_folded_rows += hidden;
+                    all_lines.extend(rendered_lines.into_iter().take(keep));
+                }
+            } else {
+                all_lines.extend(rendered_lines);
+            }
             if matches!(line, Detail::FoldedSteps(_)) {
                 all_lines.push(Line::styled(
                     format!("│ {}. ", " ".repeat(dot_column - 2)),
@@ -2407,6 +2514,13 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
                 all_answer_hits.push((start, all_lines.len(), action));
             }
         }
+        flush_folded_thinking(
+            &mut thinking_folded_rows,
+            current_step_last,
+            current_step_running,
+            &mut all_lines,
+            &mut all_answer_hits,
+        );
         let _goal_rows = goal_end.saturating_sub(goal_start);
         let title_height = title_end.min(detail_area.height as usize);
         let body_area = Rect {
@@ -2438,6 +2552,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
             answer_hits: built_hits,
             focused_row: built_focus,
             goal_toggle,
+            thinking_toggle,
         };
         title_lines = cache.title_lines.clone();
         lines = cache.body_lines.clone();
@@ -2446,6 +2561,7 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.detail_cache = Some(cache);
     }
     ui.tasks.goal_toggle = goal_toggle;
+    ui.tasks.thinking_toggle = thinking_toggle;
     let title_height = title_lines.len().min(detail_area.height as usize);
     let body_area = Rect {
         y: detail_area.y + title_height as u16,
@@ -2456,6 +2572,16 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
     let mut controls = Vec::new();
     if ui.tasks.goal_toggle && expanded {
         controls.push((Action::ToggleGoal, "收起目标 e"));
+    }
+    if ui.tasks.thinking_toggle {
+        controls.push((
+            Action::ToggleThinking,
+            if expanded_thinking {
+                "收起推理 t"
+            } else {
+                "展开推理 t"
+            },
+        ));
     }
     let mut spans = Vec::new();
     let mut x = 0u16;
@@ -2541,6 +2667,23 @@ fn draw_tasks(frame: &mut Frame, ui: &mut UiState, inner: Rect, records: &[Task]
         ui.tasks.detail_scroll,
         &ui.palette,
     );
+}
+
+fn is_thinking_step(step_text: &str) -> bool {
+    step_text.contains("轮推理") || step_text.contains("轮思路")
+}
+
+fn styled_step_prefix(prefix: &str, style: Style, connector_style: Style) -> Vec<Span<'static>> {
+    for connector in ["├ ", "└ ", "│ "] {
+        if let Some(rest) = prefix.strip_prefix(connector) {
+            let mut spans = vec![Span::styled(connector.to_string(), connector_style)];
+            if !rest.is_empty() {
+                spans.push(Span::styled(rest.to_string(), style));
+            }
+            return spans;
+        }
+    }
+    vec![Span::styled(prefix.to_string(), style)]
 }
 
 fn fullscreen_detail_column(content: Rect) -> Rect {
@@ -3042,6 +3185,8 @@ pub(super) fn delete_key(ui: &mut UiState, net: Option<&mpsc::Sender<ClientMsg>>
     ui.tasks.detail_scroll = 0;
     ui.tasks.expanded_goal = None;
     ui.tasks.goal_toggle = false;
+    ui.tasks.expanded_thinking = None;
+    ui.tasks.thinking_toggle = false;
     ui.toast = "已删除任务".into();
 }
 
@@ -3107,6 +3252,17 @@ pub(super) fn toggle_goal(ui: &mut UiState) {
         ui.tasks.selected.clone()
     };
     ui.tasks.detail_scroll = 0;
+}
+
+pub(super) fn toggle_thinking(ui: &mut UiState) {
+    if !ui.tasks.thinking_toggle {
+        return;
+    }
+    ui.tasks.expanded_thinking = if ui.tasks.expanded_thinking == ui.tasks.selected {
+        None
+    } else {
+        ui.tasks.selected.clone()
+    };
     ui.tasks.hits.clear();
 }
 
@@ -3139,6 +3295,8 @@ fn set_pending_filter(ui: &mut UiState, index: usize) {
     ui.tasks.detail_scroll = 0;
     ui.tasks.expanded_goal = None;
     ui.tasks.goal_toggle = false;
+    ui.tasks.expanded_thinking = None;
+    ui.tasks.thinking_toggle = false;
     ui.tasks.answer_focus = None;
     ui.tasks.hits.clear();
     ui.toast = format!(
@@ -3235,8 +3393,11 @@ pub(super) fn click_modified(
             ui.tasks.detail_scroll = 0;
             ui.tasks.expanded_goal = None;
             ui.tasks.goal_toggle = false;
+            ui.tasks.expanded_thinking = None;
+            ui.tasks.thinking_toggle = false;
         }
         Some(Action::ToggleGoal) => toggle_goal(ui),
+        Some(Action::ToggleThinking) => toggle_thinking(ui),
         Some(Action::AnswerChoice(index)) => {
             focus_answer(ui, index);
             choose_answer(ui, index);
@@ -3374,6 +3535,8 @@ pub(super) fn move_selection(ui: &mut UiState, delta: isize) {
     ui.tasks.selected = Some(records[task_index].id.clone());
     ui.tasks.expanded_goal = None;
     ui.tasks.goal_toggle = false;
+    ui.tasks.expanded_thinking = None;
+    ui.tasks.thinking_toggle = false;
     ui.tasks.delete_confirm = None;
     let visible = ui.tasks.list.height.max(1) as usize;
     // 首行留给吸顶标题，选中任务不能滚到标题下面。
@@ -3698,6 +3861,143 @@ mod tests {
             .collect();
         assert!(!rendered.contains("外部链接"));
         assert!(!rendered.contains("LLM 续看"));
+    }
+
+    #[test]
+    fn step_connectors_highlight_only_for_running_step() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut ui = super::super::tests::sample();
+        let mut card = task("fictional-connectors", "running");
+        card.steps = vec![
+            rumi_core::protocol::TaskStep {
+                n: 1,
+                title: "检索代码 foo".into(),
+                status: StepStatus::Done,
+                summary: "完成（12ms）\n命中 2 处".into(),
+                ..Default::default()
+            },
+            rumi_core::protocol::TaskStep {
+                n: 2,
+                title: "执行命令".into(),
+                status: StepStatus::Failed,
+                summary: "失败（15ms）".into(),
+                ..Default::default()
+            },
+            rumi_core::protocol::TaskStep {
+                n: 3,
+                title: "正在整理结果".into(),
+                status: StepStatus::Running,
+                summary: "汇总输出".into(),
+                ..Default::default()
+            },
+            rumi_core::protocol::TaskStep {
+                n: 4,
+                title: "后续核对".into(),
+                status: StepStatus::Pending,
+                ..Default::default()
+            },
+        ];
+        ui.tasks.records = vec![card];
+        ui.tasks.selected = Some("fictional-connectors".into());
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                layout(frame, &mut ui, frame.area());
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut checked = 0;
+        for y in 0..buffer.area.height {
+            let row: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .replace(' ', "");
+            let Some(x) = (0..buffer.area.width)
+                .find(|&x| matches!(buffer[(x, y)].symbol(), "├" | "└" | "│"))
+            else {
+                continue;
+            };
+            let fg = buffer[(x, y)].fg;
+            if row.contains("正在整理结果") || row.contains("汇总输出") {
+                assert_eq!(
+                    fg, ui.palette.accent,
+                    "running connector should highlight: {row}"
+                );
+                checked += 1;
+            } else if row.contains("检索代码")
+                || row.contains("命中2处")
+                || row.contains("执行命令")
+                || row.contains("后续核对")
+            {
+                assert_eq!(
+                    fg, ui.palette.dim,
+                    "non-running connector must stay dim: {row}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 5, "expected step rows to be checked, got {checked}");
+    }
+
+    #[test]
+    fn thinking_step_folds_by_default_and_expands_on_toggle() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut ui = super::super::tests::sample();
+        let mut card = task("fictional-thinking", "running");
+        card.steps = vec![rumi_core::protocol::TaskStep {
+            n: 1,
+            title: "第 1 轮推理 → 检索代码".into(),
+            status: StepStatus::Done,
+            summary: "line1-alpha\nline2-beta\nline3-gamma\nline4-delta\nline5-epsilon".into(),
+            ..Default::default()
+        }];
+        ui.tasks.records = vec![card];
+        ui.tasks.selected = Some("fictional-thinking".into());
+        ui.tasks.page = Page::Tasks;
+        ui.tasks.pane_mode = PaneMode::DetailOnly;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        let render_text = |terminal: &mut Terminal<TestBackend>, ui: &mut UiState| -> String {
+            terminal.clear().unwrap();
+            terminal
+                .draw(|frame| {
+                    layout(frame, ui, frame.area());
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let folded = render_text(&mut terminal, &mut ui);
+        assert!(folded.contains("line1-alpha"), "{folded}");
+        assert!(folded.contains("line2-beta"), "{folded}");
+        assert!(!folded.contains("line3-gamma"), "{folded}");
+        assert!(folded.replace(' ', "").contains("已折叠3行"), "{folded}");
+        assert!(folded.replace(' ', "").contains("[展开推理t]"), "{folded}");
+        assert!(ui.tasks.thinking_toggle);
+
+        toggle_thinking(&mut ui);
+        let expanded = render_text(&mut terminal, &mut ui);
+        assert!(expanded.contains("line1-alpha"), "{expanded}");
+        assert!(expanded.contains("line5-epsilon"), "{expanded}");
+        assert!(!expanded.replace(' ', "").contains("已折叠"), "{expanded}");
+        assert!(expanded.replace(' ', "").contains("[收起推理t]"), "{expanded}");
+
+        toggle_thinking(&mut ui);
+        let refolded = render_text(&mut terminal, &mut ui);
+        assert!(!refolded.contains("line5-epsilon"), "{refolded}");
+        assert!(refolded.replace(' ', "").contains("已折叠3行"), "{refolded}");
     }
 
     #[test]

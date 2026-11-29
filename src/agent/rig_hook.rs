@@ -22,9 +22,6 @@ use rumi_core::protocol::{now_ms, ExecutionState};
 pub(crate) const TOOL_RESULT_MAX_CHARS: usize = 48 * 1024;
 /// 写进轮次日志的失败原因上限（字符）。正文已经过脱敏。
 const LOG_REASON_MAX_CHARS: usize = 240;
-/// 写进进行中任务的单轮推理/思路摘要上限。
-const THINKING_NOTE_MAX_CHARS: usize = 600;
-const THINKING_NOTE_MAX_LINES: usize = 8;
 /// 工具事件目标摘要上限（低于 dispatch_log 的 96 字符校验上限）。
 const TOOL_TARGET_MAX_CHARS: usize = 80;
 
@@ -490,34 +487,12 @@ fn extract_think_blocks(text: &str) -> (Vec<String>, String) {
 }
 
 fn format_thinking_body(raw: &str) -> String {
-    let sanitized = sanitize_log_text(raw);
-    let mut kept = Vec::new();
-    let mut used_chars = 0usize;
-    let mut clipped = false;
-    for line in sanitized.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if kept.len() >= THINKING_NOTE_MAX_LINES {
-            clipped = true;
-            break;
-        }
-        let line_chars = line.chars().count();
-        let sep = usize::from(!kept.is_empty());
-        if used_chars + sep + line_chars > THINKING_NOTE_MAX_CHARS {
-            let remain = THINKING_NOTE_MAX_CHARS.saturating_sub(used_chars + sep);
-            if remain > 1 {
-                kept.push(clip_chars(line, remain));
-            } else {
-                clipped = true;
-            }
-            break;
-        }
-        kept.push(line.to_string());
-        used_chars += sep + line_chars;
-    }
-    let mut out = kept.join("\n");
-    if clipped && !out.ends_with('…') {
-        out.push('…');
-    }
-    out
+    sanitize_log_text(raw)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// 从工具入参 JSON 中提取脱敏后的短目标，写入任务事件标题以便追溯。
@@ -762,6 +737,22 @@ mod tests {
         assert!(note.contains("先核对配置路径，token=[REDACTED]"));
         assert!(note.contains("再查日志定位根因"));
         assert!(!note.contains("secret-123"));
+    }
+
+    #[test]
+    fn completion_thinking_note_keeps_full_long_reasoning() {
+        let long_reasoning = (1..=15)
+            .map(|i| format!("第 {i} 条推理分析：{}", "内容".repeat(30)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(long_reasoning.chars().count() > 800);
+        let resp = mock_completion(json!([
+            { "type": "reasoning", "text": long_reasoning }
+        ]));
+        let note = completion_thinking_note(1, &resp).expect("should emit full note");
+        assert!(note.contains("第 1 条推理分析："));
+        assert!(note.contains("第 15 条推理分析："));
+        assert!(!note.ends_with('…'));
     }
 
     #[test]
