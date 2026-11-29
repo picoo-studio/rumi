@@ -27,6 +27,8 @@ use rumi_core::wire::{frame_of, read_msg, skippable_frame, write_frame};
 
 mod runner_seats;
 
+pub(crate) const TASK_FROM: &str = "[rumi task state]";
+
 const HISTORY: usize = 80;
 const PROG_KEEP: usize = 4;
 const OUT_SOFT: usize = 48;
@@ -183,7 +185,7 @@ pub async fn start_hub(
     token: String,
     data: PathBuf,
 ) -> std::io::Result<Hub> {
-    crate::agent::prompt::init_agent(&data)?;
+    crate::agent::init_agent(&data)?;
     let listener = TcpListener::bind((host, port)).await?;
     let addr = listener.local_addr()?;
     let notify = crate::notify::start(data.clone())?;

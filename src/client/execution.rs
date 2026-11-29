@@ -219,11 +219,32 @@ pub(super) async fn run_rumi(
 }
 
 pub(super) fn pin_prior(prompt: String, prior: &str, stopped: bool, log: &str) -> String {
-    let block = crate::agent::prompt::prior_progress(prior, stopped, log);
+    let block = prior_progress(prior, stopped, log);
     if block.is_empty() {
         return prompt;
     }
     insert_before_ask(prompt, &block)
+}
+
+fn prior_progress(prior: &str, stopped: bool, log: &str) -> String {
+    let log = log.trim();
+    if log.is_empty() {
+        if prior.is_empty() {
+            return String::new();
+        }
+        let state = if stopped {
+            "前一段已停"
+        } else {
+            "前一段还在进行"
+        };
+        return format!("前一段:\n{state}。进度：{prior}\n");
+    }
+    let state = if stopped {
+        "前一段已停。\n"
+    } else {
+        "前一段还在进行。\n"
+    };
+    format!("前一段:\n{state}运行日志:\n{log}\n")
 }
 
 async fn run_manual_continue(
@@ -491,7 +512,7 @@ pub(super) fn chat_context(job: &JobReq) -> Option<bool> {
     }
     let mut has_tasks = false;
     for line in &job.transcript {
-        if line.from != crate::agent::prompt::TASK_FROM {
+        if line.from != crate::hub::TASK_FROM {
             continue;
         }
         let Ok(state) = serde_json::from_str::<serde_json::Value>(&line.text) else {

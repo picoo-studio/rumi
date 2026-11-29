@@ -166,7 +166,7 @@ pub fn plan(data: &Path, limit: usize) -> Plan {
         }
         out.entries.push(Entry {
             id: rec.id.clone(),
-            title: redact(&crate::agent::prompt::clip_head(&rec.title, 80)),
+            title: redact(&crate::clip_head(&rec.title, 80)),
             status: rec.status.as_str().into(),
             from: rec.source.from.clone(),
             updated_ms: rec.updated_ms,

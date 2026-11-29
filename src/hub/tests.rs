@@ -155,7 +155,7 @@ async fn missing_rumi_agent_is_restored_and_routes_to_editor() {
     .await;
     assert!(
         matches!(&job, ServerMsg::Job { rumi: true, duty, .. }
-        if duty == crate::agent::prompt::DEFAULT_AGENT.trim()),
+        if duty == crate::agent::DEFAULT_AGENT.trim()),
         "{job:?}"
     );
     assert!(std::fs::symlink_metadata(&target).unwrap().is_symlink());

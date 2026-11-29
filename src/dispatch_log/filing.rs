@@ -165,7 +165,7 @@ fn confidence_to_percent(value: &serde_json::Value) -> Option<u8> {
 async fn classify(config: &ChatConfig, rec: &TaskRecord) -> Result<Filing, String> {
     let input = serde_json::json!({
         "title": rec.title,
-        "summary": crate::agent::prompt::clip_head(&rec.result, 1000),
+        "summary": crate::clip_head(&rec.result, 1000),
         "repository": rec.repository,
         "changed_files": rec.commit_files.iter().take(100).collect::<Vec<_>>()
     });

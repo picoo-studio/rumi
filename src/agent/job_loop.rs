@@ -101,8 +101,8 @@ pub(crate) fn resume_task(job: &crate::dispatch_log::JobRecord, update: &str) ->
     format!(
         "未完成 task（{}）：\n{}\n\n上次结果或卡点：\n{}\n\n来自 {} 的新消息：\n{}",
         job.id,
-        crate::agent::prompt::clip_head(&job.task, 6_000),
-        crate::agent::prompt::clip_head(&job.result, 1_200),
+        crate::clip_head(&job.task, 6_000),
+        crate::clip_head(&job.result, 1_200),
         job.from,
         update,
     )

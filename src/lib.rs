@@ -66,6 +66,39 @@ pub(crate) fn short_path(path: &Path) -> String {
     path.display().to_string()
 }
 
+pub(crate) fn clip_head(s: &str, max: usize) -> String {
+    if max == 0 || s.is_empty() {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max {
+        return s.to_string();
+    }
+    let keep = max - 1;
+    let mut out: String = s.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+pub(crate) fn clip_ends(s: &str, max: usize) -> String {
+    if max == 0 || s.is_empty() {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max {
+        return s.to_string();
+    }
+    let keep = max - 1;
+    let head_n = keep / 2;
+    let tail_n = keep - head_n;
+    let mut out: String = s.chars().take(head_n).collect();
+    out.push('…');
+    if tail_n > 0 {
+        out.extend(s.chars().skip(count - tail_n));
+    }
+    out
+}
+
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     cli::run().await
 }

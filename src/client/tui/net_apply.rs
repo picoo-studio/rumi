@@ -502,7 +502,7 @@ pub(super) fn work_status(previous: &str, text: &str) -> String {
     for step in next.into_iter().take(3) {
         if !step.trim_start_matches("接下来：").trim().is_empty() {
             result.push('\n');
-            result.push_str(&crate::agent::prompt::clip_head(step, 96));
+            result.push_str(&crate::clip_head(step, 96));
         }
     }
     result

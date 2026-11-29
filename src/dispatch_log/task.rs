@@ -980,7 +980,7 @@ pub fn merge(
     let ts = rumi_core::protocol::now_ms();
     let mut record = TaskRecord {
         id: format!("merge-{}", rumi_core::protocol::nid()),
-        title: crate::agent::prompt::clip_head(goal.trim().lines().next().unwrap_or_default(), 200),
+        title: crate::clip_head(goal.trim().lines().next().unwrap_or_default(), 200),
         goal: format!(
             "{}\n\n围绕主题目标整合来源任务，先核对已有进度，保留原范围、约束及每条原验收。冲突工作排队，不抢占、暂停、取消或删除来源执行；执行前重检冲突。\n",
             goal.trim()
@@ -1835,7 +1835,7 @@ pub fn on_job(data: &Path, ev: &JobEvent) -> Option<TaskRecord> {
     let mut rec = existing.unwrap_or_else(|| TaskRecord {
         id: id.clone(),
         parent_task,
-        title: crate::agent::prompt::clip_head(ev.text.lines().next().unwrap_or(""), 200),
+        title: crate::clip_head(ev.text.lines().next().unwrap_or(""), 200),
         goal: ev.text.to_string(),
         original_request: ev.text.to_string(),
         source: TaskSource {
@@ -2307,7 +2307,7 @@ pub fn on_plan_update(
     let now = rumi_core::protocol::now_ms();
     if let Some(meta) = meta {
         if !meta.goal.trim().is_empty() {
-            rec.title = crate::agent::prompt::clip_head(
+            rec.title = crate::clip_head(
                 meta.goal.trim().lines().next().unwrap_or_default(),
                 200,
             );
@@ -2566,7 +2566,7 @@ fn view_in_repo(
             };
             if !title.is_empty() {
                 task.title =
-                    crate::agent::prompt::clip_head(title.lines().next().unwrap_or_default(), 200);
+                    crate::clip_head(title.lines().next().unwrap_or_default(), 200);
             }
             task.kind = kind_str(rec.kind).into();
             task.source = rec.source.kind.as_str().into();
@@ -2602,7 +2602,7 @@ fn view_in_repo(
                 || rec.result.contains(WRITEBACK_ERROR_NOTE_PREFIX)
             {
                 task.runner = rec.runner.clone();
-                task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
+                task.result = crate::clip_ends(&rec.result, 2000);
             }
             task.priority = rec.priority;
             task.created_ms = rec.created_ms;
@@ -2612,7 +2612,7 @@ fn view_in_repo(
             if task.status == "paused"
                 && (rec.status == TaskStatus::Paused || task.result.is_empty())
             {
-                task.result = crate::agent::prompt::clip_ends(&rec.result, 2000);
+                task.result = crate::clip_ends(&rec.result, 2000);
             }
         } else {
             let origin = super::root(&rows, &task.job_id).expect("task has an origin row");
@@ -2643,9 +2643,9 @@ fn view_in_repo(
             _ => continue,
         };
         let title = if row.task.starts_with("[WIP]") {
-            crate::agent::prompt::clip_head(&row.task, 600)
+            crate::clip_head(&row.task, 600)
         } else {
-            crate::agent::prompt::clip_head(&format!("[WIP] {}", row.task), 600)
+            crate::clip_head(&format!("[WIP] {}", row.task), 600)
         };
         tasks.push(Task {
             id: row.id.clone(),
@@ -2663,7 +2663,7 @@ fn view_in_repo(
             })),
             title,
             status: row.phase.clone(),
-            result: crate::agent::prompt::clip_ends(&row.result, 2000),
+            result: crate::clip_ends(&row.result, 2000),
             created_ms: row.created_ms,
             updated_ms: row.updated_ms,
             priority: 0,

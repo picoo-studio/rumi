@@ -2790,7 +2790,7 @@ impl Inner {
                         None
                     } else {
                         crate::agent::backends::duty(&self.data, &backend.name)
-                            .map(|body| crate::agent::prompt::clip_head(&body, 600))
+                            .map(|body| crate::clip_head(&body, 600))
                     };
                     serde_json::json!({"name": backend.name, "state": backend.state, "duty": duty})
                 })
@@ -2798,7 +2798,7 @@ impl Inner {
             let mut tasks = crate::dispatch_log::room_tasks(&rows, owner, Some(&job.parent));
             tasks.retain(|task| task["id"] != id);
             transcript.push(Line {
-                from: crate::agent::prompt::TASK_FROM.into(),
+                from: crate::hub::TASK_FROM.into(),
                 text: serde_json::json!({
                     "request_id": id, "from": owner,
                     "related_task": job.parent, "goal": job.goal,

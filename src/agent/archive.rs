@@ -290,15 +290,43 @@ pub fn prompt_note(dir: Option<&Path>, ask: &str, skip: &str) -> String {
         .filter_map(|l| parse_hit(&l))
         .find(|h| h.id != skip);
     let Some(prev) = prev else {
-        return crate::agent::prompt::prior_section(None, asked, None);
+        return prior_section(None, asked, None);
     };
     let summary = format!("{}：{}（{}）", prev.asker, prev.line, prev.id);
     if !asked {
-        return crate::agent::prompt::prior_section(Some(&summary), false, None);
+        return prior_section(Some(&summary), false, None);
     }
-    let body = read_turn(dir, prev.ts, &prev.id)
-        .map(|raw| crate::agent::prompt::clip_ends(&raw, crate::agent::prompt::PRIOR_BODY_CHARS));
-    crate::agent::prompt::prior_section(Some(&summary), true, body.as_deref())
+    let body = read_turn(dir, prev.ts, &prev.id).map(|raw| crate::clip_ends(&raw, PRIOR_BODY_CHARS));
+    prior_section(Some(&summary), true, body.as_deref())
+}
+
+const PRIOR_BODY_CHARS: usize = 1_600;
+
+fn prior_section(summary: Option<&str>, asked: bool, excerpt: Option<&str>) -> String {
+    if summary.is_none() && !asked {
+        return String::new();
+    }
+    let mut s = String::from("上一轮:\n");
+    match summary {
+        Some(line) => push_block(&mut s, line),
+        None => s.push_str("还没有上一轮。\n"),
+    }
+    if !asked {
+        return s;
+    }
+    s.push_str("上一轮摘录:\n");
+    match excerpt.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(body) => push_block(&mut s, body),
+        None => s.push_str("（没有可附的摘录。）\n"),
+    }
+    s
+}
+
+fn push_block(out: &mut String, block: &str) {
+    out.push_str(block);
+    if !block.ends_with('\n') {
+        out.push('\n');
+    }
 }
 
 pub(crate) fn wants(ask: &str) -> bool {

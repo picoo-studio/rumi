@@ -177,7 +177,7 @@ impl Wizard {
     }
 
     fn name(&self) -> String {
-        crate::agent::prompt::clip_head(&self.goal, 20)
+        crate::clip_head(&self.goal, 20)
     }
 
     pub fn card(&self) -> String {

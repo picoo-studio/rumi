@@ -178,9 +178,9 @@ pub(crate) fn task_list(rows: &[JobRecord], person: &str) -> Vec<rumi_core::prot
                 runner: row.runner.clone(),
                 execution_device: String::new(),
                 context_bytes: None,
-                title: crate::agent::prompt::clip_head(&origin.task, 600),
+                title: crate::clip_head(&origin.task, 600),
                 status: row.phase.clone(),
-                result: crate::agent::prompt::clip_ends(&row.result, 2000),
+                result: crate::clip_ends(&row.result, 2000),
                 created_ms: origin.created_ms,
                 updated_ms: row.updated_ms,
                 priority: 0,
@@ -266,9 +266,9 @@ pub(crate) fn room_tasks(
             Some(serde_json::json!({
                 "id": row.id, "root": origin.id, "from": origin.from,
                 "runner": row.runner, "status": row.phase, "detail": detail,
-                "goal": if detail { origin.task.clone() } else { crate::agent::prompt::clip_ends(&origin.task, 160) },
-                "task": if detail { row.task.clone() } else { crate::agent::prompt::clip_ends(&row.task, 160) },
-                "result": if detail { row.result.clone() } else { crate::agent::prompt::clip_ends(&row.result, 240) },
+                "goal": if detail { origin.task.clone() } else { crate::clip_ends(&origin.task, 160) },
+                "task": if detail { row.task.clone() } else { crate::clip_ends(&row.task, 160) },
+                "result": if detail { row.result.clone() } else { crate::clip_ends(&row.result, 240) },
             }))
         })
         .collect()
@@ -310,7 +310,7 @@ pub(crate) fn pending_tasks(data: &Path, asker: Option<&str>) -> Vec<JobRecord> 
                     root.id,
                     root.task,
                     row.id,
-                    crate::agent::prompt::clip_head(&row.task, 1_200),
+                    crate::clip_head(&row.task, 1_200),
                 );
             }
             Some(pending)
@@ -480,12 +480,12 @@ pub(super) fn fold(id: &str, evs: &[Ev]) -> JobRecord {
         if answer.contains(&result) {
             result = answer;
         } else {
-            let reason = crate::agent::prompt::clip_head(
+            let reason = crate::clip_head(
                 &format!("卡点：{result}\n\n"),
                 archive::JOB_TEXT_CHARS,
             );
             let budget = archive::JOB_TEXT_CHARS.saturating_sub(reason.chars().count());
-            result = reason + &crate::agent::prompt::clip_ends(&answer, budget);
+            result = reason + &crate::clip_ends(&answer, budget);
         }
     }
     let snippet = snippet_of(&task, &result);

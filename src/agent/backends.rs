@@ -29,7 +29,7 @@ pub const READY: &str = "ready";
 
 pub const AGENT_USAGE: &str = "用法 /agent 名字 [--cwd 目录] [--context 文件]，卸下用 /agent -名字";
 
-/// How much of a role file is read. The model sees at most [`crate::agent::prompt::ROLE_CHARS`].
+/// How much of a role file is read.
 const CONTEXT_BYTES: u64 = 64 * 1024;
 
 /// One saved mount. `cwd` and `context` empty means "not set".
@@ -384,7 +384,7 @@ pub fn duty(dir: &Path, name: &str) -> Option<String> {
         return Some(text);
     }
     if is_rumi(name) {
-        if let Err(e) = crate::agent::prompt::init_agent(dir) {
+        if let Err(e) = crate::agent::init_agent(dir) {
             crate::log_err(dir, &format!("恢复 rumi agent 入口失败：{e}"));
         }
         return local_duty(dir, name);

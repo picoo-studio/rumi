@@ -191,7 +191,7 @@ impl Inner {
         let task_id = format!("pref-{}", rumi_core::protocol::nid());
         let mut record = crate::dispatch_log::task::TaskRecord {
             id: task_id.clone(),
-            title: crate::agent::prompt::clip_head(&format!("偏好候选确认：{}", content), 80),
+            title: crate::clip_head(&format!("偏好候选确认：{}", content), 80),
             goal: format!("检测到长期偏好候选：{content}"),
             original_request: content.clone(),
             source: crate::dispatch_log::task::TaskSource {

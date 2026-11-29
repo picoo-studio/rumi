@@ -344,9 +344,9 @@ pub fn prompt_for(
     if !recent.is_empty() {
         out.push_str("最近消息:\n");
         for (from, body) in recent {
-            out.push_str(&crate::agent::prompt::clip_head(&from, 32));
+            out.push_str(&crate::clip_head(&from, 32));
             out.push_str(": ");
-            out.push_str(&crate::agent::prompt::clip_head(&body, 180));
+            out.push_str(&crate::clip_head(&body, 180));
             out.push('\n');
         }
     }
@@ -2655,8 +2655,7 @@ fn redact_prefix(input: &str, marker: &str) -> String {
 }
 
 fn send_params(sid: &str, opts: &Opts) -> Value {
-    let (_, turn) = crate::agent::prompt::split_turn(&opts.prompt);
-    let mut params = json!({"sessionId": sid, "prompt": turn});
+    let mut params = json!({"sessionId": sid, "prompt": opts.prompt});
     if !opts.images.is_empty() {
         params["attachments"] = Value::Array(
             opts.images
@@ -2692,10 +2691,7 @@ fn approx_tokens(text: &str) -> u64 {
 
 fn prompt_token_breakdown(prompt: &str) -> PromptTokenBreakdown {
     let mut sections = serde_json::Map::new();
-    let (identity, turn) = crate::agent::prompt::split_turn(prompt);
-    if !identity.is_empty() {
-        sections.insert("identity".into(), json!(approx_tokens(identity)));
-    }
+    let turn = prompt;
     if !turn.is_empty() {
         sections.insert("turn".into(), json!(approx_tokens(turn)));
     }
@@ -2736,33 +2732,6 @@ fn prompt_token_breakdown(prompt: &str) -> PromptTokenBreakdown {
 
 fn turn_params(sid: &str, opts: &Opts) -> Value {
     let mut params = create_params(sid, &opts.cwd, opts.allow_tools);
-    let (identity, _) = crate::agent::prompt::split_turn(&opts.prompt);
-    if !identity.is_empty() {
-        params["systemMessage"] = if opts.kind == "chat" {
-            json!({
-                "mode": "customize",
-                "sections": {
-                    "identity": {"action": "replace", "content": identity},
-                    "tone": {"action": "remove"},
-                    "tool_efficiency": {"action": "remove"},
-                    "environment_context": {"action": "remove"},
-                    "code_change_rules": {"action": "remove"},
-                    "guidelines": {"action": "remove"},
-                    "tool_instructions": {"action": "remove"},
-                    "custom_instructions": {"action": "remove"},
-                    "last_instructions": {"action": "remove"}
-                }
-            })
-        } else {
-            json!({
-                "mode": "customize",
-                "sections": {
-                    "identity": {"action": "append", "content": identity},
-                    "tool_efficiency": {"action": "remove"}
-                }
-            })
-        };
-    }
     if opts.kind == "chat" {
         params["reasoningEffort"] = json!("low");
     }
