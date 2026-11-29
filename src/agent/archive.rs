@@ -19,8 +19,6 @@ use sha2::{Digest, Sha256};
 
 use rumi_core::protocol::{Hist, Phase, Scope};
 
-const CAP: usize = 24 * 1024;
-
 pub struct Rec {
     file: Mutex<BufWriter<File>>,
     headed: AtomicBool,
@@ -284,54 +282,12 @@ pub fn prompt_note(dir: Option<&Path>, ask: &str, skip: &str) -> String {
     String::new()
 }
 
-const PRIOR_BODY_CHARS: usize = 1_600;
-
-fn prior_section(summary: Option<&str>, asked: bool, excerpt: Option<&str>) -> String {
-    let _ = (summary, asked, excerpt);
-    String::new()
-}
-
-fn push_block(out: &mut String, block: &str) {
-    out.push_str(block);
-    if !block.ends_with('\n') {
-        out.push('\n');
-    }
-}
-
 pub(crate) fn wants(ask: &str) -> bool {
     ask.contains("日志") || ask.contains("留档")
 }
 
 fn turn_name(ts: u64, id: &str) -> String {
     format!("{ts:020}-{id}")
-}
-
-fn read_turn(dir: &Path, ts: u64, id: &str) -> Option<String> {
-    if !safe_id(id) {
-        return None;
-    }
-    let tdir = dir.join("log/t");
-    let mut f = match File::open(tdir.join(turn_name(ts, id))) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => File::open(tdir.join(id)).ok()?,
-        Err(_) => return None,
-    };
-    let len = f.metadata().ok()?.len() as usize;
-    if len <= CAP {
-        let mut s = String::new();
-        f.read_to_string(&mut s).ok()?;
-        return Some(s);
-    }
-    let half = CAP / 2;
-    let mut head = vec![0u8; half];
-    f.read_exact(&mut head).ok()?;
-    f.seek(SeekFrom::End(-(half as i64))).ok()?;
-    let mut tail = vec![0u8; half];
-    f.read_exact(&mut tail).ok()?;
-    let mut s = String::from_utf8_lossy(&head).into_owned();
-    s.push_str(&format!("\n…截断，全文 {len} 字节…\n"));
-    s.push_str(&String::from_utf8_lossy(&tail));
-    Some(s)
 }
 
 /// 任务原文最多留这么多字。再长的结果仍在 log/t 和当时的 hist 里。
@@ -673,29 +629,6 @@ fn append_index(dir: &Path, line: &str) -> std::io::Result<()> {
     f.flush()
 }
 
-fn index_lines(dir: &Path) -> Vec<String> {
-    let _g = index_mu().lock().unwrap();
-    let mut f = match File::open(dir.join("log/index")) {
-        Ok(f) => f,
-        Err(_) => return Vec::new(),
-    };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let take = len.min(4096);
-    if f.seek(SeekFrom::End(-(take as i64))).is_err() {
-        return Vec::new();
-    }
-    let mut buf = String::new();
-    if f.read_to_string(&mut buf).is_err() {
-        return Vec::new();
-    }
-    let body = if len > take {
-        buf.split_once('\n').map(|(_, r)| r).unwrap_or("")
-    } else {
-        buf.as_str()
-    };
-    body.lines().map(str::to_string).collect()
-}
-
 fn index_mu() -> &'static Mutex<()> {
     static M: OnceLock<Mutex<()>> = OnceLock::new();
     M.get_or_init(|| Mutex::new(()))
@@ -803,24 +736,17 @@ fn scan_index_for_cache(dir: &Path) -> std::io::Result<(Vec<(String, u64)>, u64,
 struct Hit {
     ts: u64,
     id: String,
-    asker: String,
-    line: String,
 }
 
 fn parse_hit(raw: &str) -> Option<Hit> {
     let mut p = raw.splitn(4, ' ');
     let ts = p.next()?.parse().ok()?;
     let id = p.next()?.to_string();
-    let asker = p.next()?.to_string();
+    let asker = p.next()?;
     if !safe_id(&id) || asker.is_empty() {
         return None;
     }
-    Some(Hit {
-        ts,
-        id,
-        asker,
-        line: p.next().unwrap_or("").to_string(),
-    })
+    Some(Hit { ts, id })
 }
 
 fn scope_name(scope: Scope) -> &'static str {

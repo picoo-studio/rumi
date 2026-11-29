@@ -486,20 +486,6 @@ pub fn resume_prompt(task_id: &str, goal: &str, last: &str, rec: Option<&TaskRec
     }
     format!("{}\n\n{}", goal.trim(), last.trim())
 }
-
-fn checkpoint_note(rec: Option<&TaskRecord>) -> String {
-    let Some(rec) = rec else {
-        return String::new();
-    };
-    let mut out = String::new();
-    if rec.checkpoint != Default::default() {
-        out.push_str(&format!(
-            "\n持久检查点（非验收）：{}",
-            serde_json::to_string(&rec.checkpoint).expect("checkpoint serializes")
-        ));
-    }
-    out
-}
 /// 步骤标记：✓ 完成 ● 运行中 ○ 待跑 ✗ 失败 – 跳过。
 pub fn mark(status: StepStatus) -> &'static str {
     match status {

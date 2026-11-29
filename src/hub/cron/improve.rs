@@ -6,8 +6,6 @@ use serde::Deserialize;
 use crate::dispatch_log::cron::{CardTemplate, CronDef, CronRun};
 use crate::dispatch_log::task::{self, SourceKind, TaskKind, TaskRecord, TaskSource, TaskStatus};
 
-pub(super) const OUTPUT_CONTRACT: &str = "";
-
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Action {

@@ -725,31 +725,6 @@ pub fn file_manually(
     save_snapshot(data, rec)
 }
 
-pub(super) fn apply_model_filing(
-    data: &Path,
-    original: &TaskRecord,
-    filing: super::filing::Filing,
-) -> std::io::Result<()> {
-    let _lock = snapshot_lock(data, &original.id)?;
-    let Some(mut rec) = load_disk(data, &original.id) else {
-        return Ok(());
-    };
-    if !rec.deleted
-        && super::filing::terminal(&rec)
-        && rec.filing == original.filing
-        && rec.title == original.title
-        && rec.result == original.result
-        && rec.repository == original.repository
-        && rec.commit_files == original.commit_files
-        && rec.project == original.project
-        && rec.parent_task == original.parent_task
-    {
-        rec.filing = Some(filing);
-        save_snapshot(data, rec)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn bind_aide(
     data: &Path,
     id: &str,
@@ -868,7 +843,7 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     let previous = super::cache::fresh_record(data, &rec.id)
         .unwrap_or_else(|| load_disk(data, &rec.id))
         .and_then(|r| r.filing);
-    let needs_model = super::filing::prepare(data, &mut rec);
+    super::filing::prepare(data, &mut rec);
     if rec.filing != previous {
         if let Some(filing) = &rec.filing {
             super::filing::append(data, &rec.id, filing)?;
@@ -883,9 +858,6 @@ fn save_snapshot(data: &Path, mut rec: TaskRecord) -> std::io::Result<()> {
     std::fs::rename(tmp, dir.join(format!("{}.json", rec.id)))?;
     crate::notify::saved(data, &rec);
     super::cache::saved(data, rec.clone());
-    if needs_model {
-        super::filing::schedule(data, rec);
-    }
     Ok(())
 }
 

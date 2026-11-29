@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::cron::{CardStep, CardTemplate, CreatedBy, CronDef, Decision, Schedule};
+use super::cron::{CardTemplate, CreatedBy, CronDef, Schedule};
 use super::task::{self, TaskRecord, TaskStatus};
 
 pub const BUILTIN_ID: &str = "c-daily-archive";
@@ -376,15 +376,6 @@ fn home(s: &str) -> String {
 
 /// 内置模板。默认 03:00、Studio、首次待确认；dry-run 只做 1、3、4。不自动安装。
 pub fn builtin(from: &str, now: i64) -> CronDef {
-    let step =
-        |n: u32, title: &str, target: &str, check: &str, deps: Vec<u32>, dry: bool| CardStep {
-            n,
-            title: title.into(),
-            target: target.into(),
-            check: check.into(),
-            deps,
-            dry,
-        };
     CronDef {
         id: BUILTIN_ID.into(),
         name: "每日归档清理+分析".into(),
