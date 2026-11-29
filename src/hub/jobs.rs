@@ -4028,16 +4028,8 @@ pub(super) fn handoff_prompt(
     source_text: &str,
     task: &str,
 ) -> String {
-    let mut out = task.trim().to_string();
-    out.push_str(&format!(
-        "\n\n---\n来源任务：{source_id}（来自 {sender}）\n回溯全文：rumi task show {source_id}"
-    ));
-    let original = source_text.trim();
-    if !original.is_empty() && original != task.trim() {
-        out.push_str("\n原任务全文：\n");
-        out.push_str(original);
-    }
-    out
+    let _ = (source_id, sender, source_text);
+    task.trim().to_string()
 }
 
 fn gateway_diag_archive_detail(result: &str, diag: &rumi_core::protocol::GatewayDiag) -> String {

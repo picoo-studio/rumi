@@ -227,24 +227,8 @@ pub(super) fn pin_prior(prompt: String, prior: &str, stopped: bool, log: &str) -
 }
 
 fn prior_progress(prior: &str, stopped: bool, log: &str) -> String {
-    let log = log.trim();
-    if log.is_empty() {
-        if prior.is_empty() {
-            return String::new();
-        }
-        let state = if stopped {
-            "前一段已停"
-        } else {
-            "前一段还在进行"
-        };
-        return format!("前一段:\n{state}。进度：{prior}\n");
-    }
-    let state = if stopped {
-        "前一段已停。\n"
-    } else {
-        "前一段还在进行。\n"
-    };
-    format!("前一段:\n{state}运行日志:\n{log}\n")
+    let _ = (prior, stopped, log);
+    String::new()
 }
 
 async fn run_manual_continue(

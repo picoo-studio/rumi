@@ -2307,10 +2307,7 @@ pub fn on_plan_update(
     let now = rumi_core::protocol::now_ms();
     if let Some(meta) = meta {
         if !meta.goal.trim().is_empty() {
-            rec.title = crate::clip_head(
-                meta.goal.trim().lines().next().unwrap_or_default(),
-                200,
-            );
+            rec.title = crate::clip_head(meta.goal.trim().lines().next().unwrap_or_default(), 200);
             if rec.requirement_updates.is_empty() {
                 rec.goal = meta.goal.trim().to_string();
             }
@@ -2565,8 +2562,7 @@ fn view_in_repo(
                 title
             };
             if !title.is_empty() {
-                task.title =
-                    crate::clip_head(title.lines().next().unwrap_or_default(), 200);
+                task.title = crate::clip_head(title.lines().next().unwrap_or_default(), 200);
             }
             task.kind = kind_str(rec.kind).into();
             task.source = rec.source.kind.as_str().into();

@@ -280,46 +280,15 @@ pub fn keep(dir: &Path, item: &Hist) {
 /// 上一轮进提示的那一段。自动只有一行摘要；点名要日志才附摘录。
 /// 没有数据目录、或没有上一轮且没点名时，返回空串。
 pub fn prompt_note(dir: Option<&Path>, ask: &str, skip: &str) -> String {
-    let Some(dir) = dir else {
-        return String::new();
-    };
-    let asked = wants(ask);
-    let prev = index_lines(dir)
-        .into_iter()
-        .rev()
-        .filter_map(|l| parse_hit(&l))
-        .find(|h| h.id != skip);
-    let Some(prev) = prev else {
-        return prior_section(None, asked, None);
-    };
-    let summary = format!("{}：{}（{}）", prev.asker, prev.line, prev.id);
-    if !asked {
-        return prior_section(Some(&summary), false, None);
-    }
-    let body = read_turn(dir, prev.ts, &prev.id).map(|raw| crate::clip_ends(&raw, PRIOR_BODY_CHARS));
-    prior_section(Some(&summary), true, body.as_deref())
+    let _ = (dir, ask, skip);
+    String::new()
 }
 
 const PRIOR_BODY_CHARS: usize = 1_600;
 
 fn prior_section(summary: Option<&str>, asked: bool, excerpt: Option<&str>) -> String {
-    if summary.is_none() && !asked {
-        return String::new();
-    }
-    let mut s = String::from("上一轮:\n");
-    match summary {
-        Some(line) => push_block(&mut s, line),
-        None => s.push_str("还没有上一轮。\n"),
-    }
-    if !asked {
-        return s;
-    }
-    s.push_str("上一轮摘录:\n");
-    match excerpt.map(str::trim).filter(|b| !b.is_empty()) {
-        Some(body) => push_block(&mut s, body),
-        None => s.push_str("（没有可附的摘录。）\n"),
-    }
-    s
+    let _ = (summary, asked, excerpt);
+    String::new()
 }
 
 fn push_block(out: &mut String, block: &str) {

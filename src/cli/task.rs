@@ -631,10 +631,7 @@ pub(crate) struct ContinueRequest {
 
 impl ContinueRequest {
     pub(crate) fn prompt(&self) -> String {
-        format!(
-            "上一轮结论：\n{}\n\n用户这句：\n{}",
-            self.previous, self.text
-        )
+        self.text.clone()
     }
 
     pub(crate) fn encode(&self) -> String {

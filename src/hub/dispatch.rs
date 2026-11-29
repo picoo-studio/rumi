@@ -211,7 +211,7 @@ impl Inner {
         let question = rumi_core::protocol::TaskQuestion {
             id: task_id.clone(),
             version: format!("{task_id}:{now}"),
-            prompt: format!("是否将以下偏好设为生效？\n{}", candidate.content),
+            prompt: String::new(),
             options: vec![
                 rumi_core::protocol::TaskOption {
                     id: "confirm".to_string(),
@@ -290,7 +290,7 @@ impl Inner {
                         id: job_id.to_string(),
                         version: format!("{task_id}:{}", now_ms()),
                         title: title.to_string(),
-                        prompt: reason.to_string(),
+                        prompt: String::new(),
                         default_option: options.first().map(|option| option.id.clone()),
                         options,
                         allow_input: title != "离线排队超时",

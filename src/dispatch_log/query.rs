@@ -480,10 +480,7 @@ pub(super) fn fold(id: &str, evs: &[Ev]) -> JobRecord {
         if answer.contains(&result) {
             result = answer;
         } else {
-            let reason = crate::clip_head(
-                &format!("卡点：{result}\n\n"),
-                archive::JOB_TEXT_CHARS,
-            );
+            let reason = crate::clip_head(&format!("卡点：{result}\n\n"), archive::JOB_TEXT_CHARS);
             let budget = archive::JOB_TEXT_CHARS.saturating_sub(reason.chars().count());
             result = reason + &crate::clip_ends(&answer, budget);
         }

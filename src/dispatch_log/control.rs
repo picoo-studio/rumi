@@ -480,69 +480,11 @@ pub fn check(action: TaskAction, status: &str, alive: bool) -> Result<(), &'stat
 
 /// 续跑 prompt。有步骤：已完成摘要 + 从第 N 步开始 + 来源引用；没有步骤：旧的「目标＋上次结果」。
 pub fn resume_prompt(task_id: &str, goal: &str, last: &str, rec: Option<&TaskRecord>) -> String {
-    let steps = rec.map(|r| r.steps.as_slice()).unwrap_or_default();
-    if steps.is_empty() {
-        let acceptance_done = rec
-            .map(|r| matches!(r.status, TaskStatus::Done))
-            .unwrap_or(false);
-        return format!(
-            "续跑任务 [{task_id}]。继续前先核对已有结果，避免重复。\n目标：{goal}\n\
-步骤与进展：\n  ○ 1. plan：明确目标/范围/验收\n\
-验收完成标志：{}\n\
-上次结果：{last}{}",
-            if acceptance_done {
-                "已完成"
-            } else {
-                "未完成"
-            },
-            checkpoint_note(rec),
-        );
+    let _ = (task_id, rec);
+    if last.trim().is_empty() {
+        return goal.trim().to_string();
     }
-    let cursor = rec.map_or(0, |r| r.cursor);
-    let next = steps.iter().find(|s| s.n == cursor).or_else(|| {
-        steps
-            .iter()
-            .find(|s| !matches!(s.status, StepStatus::Done | StepStatus::Skipped))
-    });
-    let mut out = format!(
-        "续跑任务 [{task_id}]。来源：`rumi task show {task_id}`，过程记录 log/task/{task_id}.log。\n目标：{goal}\n"
-    );
-    let done: Vec<_> = steps
-        .iter()
-        .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
-        .collect();
-    if !done.is_empty() {
-        out.push_str("已完成步骤（不要重做）：\n");
-        for s in &done {
-            let summary = if s.summary.is_empty() {
-                "已完成"
-            } else {
-                s.summary.as_str()
-            };
-            out.push_str(&format!("  ✓ {}. {} — {}\n", s.n, s.title, summary));
-        }
-    }
-    match next {
-        Some(next) => {
-            out.push_str(&format!("从第 {} 步开始：{}\n", next.n, next.title));
-            let rest: Vec<_> = steps.iter().filter(|s| s.n > next.n).collect();
-            if !rest.is_empty() {
-                out.push_str("之后：\n");
-                for s in rest {
-                    out.push_str(&format!("  ○ {}. {}\n", s.n, s.title));
-                }
-            }
-            out.push_str("先核对第 ");
-            out.push_str(&next.n.to_string());
-            out.push_str(" 步是否做到一半，再接着做；用 rumi_plan 更新进度。");
-        }
-        None => out.push_str("步骤都已完成，只做收尾核对与验收。"),
-    }
-    if !last.is_empty() {
-        out.push_str(&format!("\n上次结果：{last}"));
-    }
-    out.push_str(&checkpoint_note(rec));
-    out
+    format!("{}\n\n{}", goal.trim(), last.trim())
 }
 
 fn checkpoint_note(rec: Option<&TaskRecord>) -> String {
