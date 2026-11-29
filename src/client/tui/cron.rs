@@ -272,6 +272,8 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     }
     if ui.tasks.cron.items.is_empty() {
         ui.tasks.cron.offset = 0;
+        ui.transcript_size = (0, 0);
+        ui.selectable_lines.clear();
         frame.render_widget(
             Paragraph::new("在对话里说：/cron new 每天03:00 做什么")
                 .style(Style::default().fg(ui.palette.dim))
@@ -494,6 +496,17 @@ pub(super) fn draw(frame: &mut Frame, ui: &mut UiState, area: Rect) {
     }
     let detail_scroll = ui.tasks.cron.detail_scroll;
     let detail_lines: Vec<_> = out.into_iter().skip(detail_scroll).take(detail_h).collect();
+    ui.transcript_origin = (detail_content_area.x, detail_content_area.y);
+    ui.transcript_size = (detail_content_area.width, detail_content_area.height);
+    ui.selectable_lines = detail_lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        })
+        .collect();
     frame.render_widget(Clear, cols[2]);
     frame.render_widget(
         Paragraph::new(detail_lines).wrap(Wrap { trim: false }),

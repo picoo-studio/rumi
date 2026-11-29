@@ -93,7 +93,6 @@ pub async fn run_client(opts: ClientOpts) -> io::Result<bool> {
     let _runtime =
         crate::device_state::Registration::new(&opts.data, "tui").map_err(io::Error::other)?;
     let mut _device_reporter = None;
-    crate::agent::tools::devices::configure(&opts.host, opts.port, &opts.token);
     crate::agent::tools::task::configure(&opts.host, opts.port, &opts.token);
     let mut term = RawTerm::enter()?;
     let (tx, mut rx) = mpsc::unbounded_channel::<Note>();

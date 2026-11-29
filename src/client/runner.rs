@@ -144,7 +144,6 @@ pub(crate) async fn run(mut opts: ClientOpts) -> Result<(), Box<dyn std::error::
     opts.name = Some(name);
     let lock = instance_lock(&opts.data)?;
     let _runtime = crate::device_state::Registration::new(&opts.data, "runner")?;
-    crate::agent::tools::devices::configure(&opts.host, opts.port, &opts.token);
     crate::agent::tools::task::configure(&opts.host, opts.port, &opts.token);
     let bin = llm::which_bin();
     let cwd = llm::cwd();
