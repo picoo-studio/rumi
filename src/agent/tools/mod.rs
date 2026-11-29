@@ -13,6 +13,7 @@ pub(crate) mod bot;
 pub(crate) mod cron;
 pub(crate) mod devices;
 pub(crate) mod list;
+pub(crate) mod note;
 pub(crate) mod plan;
 pub(crate) mod reach;
 pub(crate) mod tailscale;
@@ -89,6 +90,7 @@ fn core_builtin() -> Registry {
     reg.register(task::Task);
     reg.register(cron::Cron);
     reg.register(plan::Plan);
+    reg.register(note::Note);
     reg.register(aide::Aide);
     reg
 }
@@ -608,6 +610,7 @@ mod tests {
             "rumi_task",
             "rumi_cron",
             "rumi_plan",
+            "rumi_note",
             "rumi_aide",
         ]);
         assert_eq!(names, expected);
@@ -668,6 +671,7 @@ mod tests {
         assert!(tool_exists_in_system("rumi_bot"));
         assert!(tool_exists_in_system("rumi_cron"));
         assert!(tool_exists_in_system("rumi_plan"));
+        assert!(tool_exists_in_system("rumi_note"));
         assert!(tool_exists_in_system("read"));
         assert!(tool_exists_in_system("shell"));
         assert!(!tool_exists_in_system("rumi_echo"));

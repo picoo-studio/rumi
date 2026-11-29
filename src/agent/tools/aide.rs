@@ -491,10 +491,9 @@ mod tests {
     fn description_contains_fact_boundaries() {
         let tool = Aide;
         let description = tool.description();
-        assert!(description.contains("Only state what this tool actually returns"));
-        assert!(description.contains("send/answer/stop success means only accepted by server"));
+        assert!(description.contains("Report only returned state and success semantics"));
         assert!(
-            description.contains("If last_ai_message is empty/missing, never fabricate reply text")
+            description.contains("acceptance is not proof of completion or a final reply")
         );
     }
 
